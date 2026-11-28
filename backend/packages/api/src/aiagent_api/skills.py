@@ -108,6 +108,32 @@ def _replay(
     return existing
 
 
+def _recover(
+    registry: SkillRegistry,
+    *,
+    tenant_id: str,
+    actor_user_id: str,
+    request_id: str,
+    action: str,
+    payload: dict[str, Any],
+    error: Exception,
+) -> dict[str, Any]:
+    """A concurrent same-key commit may make a precheck fail after the first replay miss."""
+    recovered = _replay(
+        registry,
+        tenant_id=tenant_id,
+        actor_user_id=actor_user_id,
+        request_id=request_id,
+        action=action,
+        payload=payload,
+    )
+    if recovered is not None:
+        return {"receipt": recovered.to_wire()}
+    if isinstance(error, SkillError):
+        _raise(error)
+    raise error
+
+
 def _requested_digest(release: SkillRelease) -> str:
     return capability_digest(validate_requested(release.manifest.requested_capabilities))
 
@@ -332,7 +358,20 @@ def build_skills_router(
         policy = policy_or_400(body.policy_revision)
         release = get_release(scope, release_id)
         if release.content_digest != body.expected_content_digest:
-            raise HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"})
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="install",
+                payload={
+                    "releaseId": release_id,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
+            )
         approval = _approval(
             scope=scope,
             action="install",
@@ -391,12 +430,54 @@ def build_skills_router(
         try:
             installation = registry.store.get_installation(tenant_id, installation_id)
         except SkillError as exc:
-            _raise(exc)
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="enable",
+                payload={
+                    "installationId": installation_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=exc,
+            )
         if installation.owner_user_id != user_id:
-            raise HTTPException(404, detail={"error": "SKILL_NOT_FOUND"})
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="enable",
+                payload={
+                    "installationId": installation_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=HTTPException(404, detail={"error": "SKILL_NOT_FOUND"}),
+            )
         release = get_release(scope, installation.release_id)
         if release.content_digest != body.expected_content_digest:
-            raise HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"})
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="enable",
+                payload={
+                    "installationId": installation_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
+            )
         approval = _approval(
             scope=scope,
             action="enable",
@@ -422,7 +503,21 @@ def build_skills_router(
                 request_ttl_seconds=body.ttl_seconds,
             )
         except SkillError as exc:
-            _raise(exc)
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="enable",
+                payload={
+                    "installationId": installation_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=exc,
+            )
         return {"receipt": receipt.to_wire()}
 
     @router.post("/v1/extensions/skills/installations/{installation_id}/disable")
@@ -493,7 +588,23 @@ def build_skills_router(
         policy = policy_or_400(body.policy_revision)
         target = get_release(scope, body.target_release_id)
         if target.content_digest != body.expected_content_digest:
-            raise HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"})
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="update",
+                payload={
+                    "installationId": installation_id,
+                    "targetReleaseId": body.target_release_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "enableAfter": body.enable_after,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
+            )
         approval = _approval(
             scope=scope,
             action="update",
@@ -523,7 +634,23 @@ def build_skills_router(
                 request_ttl_seconds=body.ttl_seconds,
             )
         except SkillError as exc:
-            _raise(exc)
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="update",
+                payload={
+                    "installationId": installation_id,
+                    "targetReleaseId": body.target_release_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "enableAfter": body.enable_after,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=exc,
+            )
         return {"receipt": receipt.to_wire()}
 
     @router.post("/v1/extensions/skills/installations/{installation_id}/rollback")
@@ -559,7 +686,23 @@ def build_skills_router(
         policy = policy_or_400(body.policy_revision)
         target = get_release(scope, body.target_release_id)
         if target.content_digest != body.expected_content_digest:
-            raise HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"})
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="rollback",
+                payload={
+                    "installationId": installation_id,
+                    "targetReleaseId": body.target_release_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "reenable": body.reenable,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
+            )
         approval = _approval(
             scope=scope,
             action="rollback",
@@ -589,7 +732,23 @@ def build_skills_router(
                 request_ttl_seconds=body.ttl_seconds,
             )
         except SkillError as exc:
-            _raise(exc)
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="rollback",
+                payload={
+                    "installationId": installation_id,
+                    "targetReleaseId": body.target_release_id,
+                    "expectedRevision": body.expected_revision,
+                    "expectedContentDigest": body.expected_content_digest,
+                    "reenable": body.reenable,
+                    "policyRevision": body.policy_revision,
+                    "ttlSeconds": body.ttl_seconds,
+                },
+                error=exc,
+            )
         return {"receipt": receipt.to_wire()}
 
     @router.post("/v1/extensions/skills/installations/{installation_id}/remove")

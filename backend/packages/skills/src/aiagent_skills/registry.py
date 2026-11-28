@@ -423,9 +423,8 @@ class SkillRegistry:
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
     ) -> OperationReceipt:
-        timestamp = now or utc_instant()
-
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
+            timestamp = now or utc_instant()
             release = self.store.get_release(tenant_id, release_id)
             if release.owner_user_id not in (None, owner_user_id):
                 raise SkillScopeViolation("release belongs to another owner")
@@ -433,8 +432,7 @@ class SkillRegistry:
                 raise ReleaseRevoked("release is revoked")
             if release.state is not ReleaseState.STAGED_FOR_REVIEW:
                 raise LifecycleConflict("release is not ready for installation")
-            if release.scan is not None:
-                assert_release_installable(release, release.scan)
+            assert_release_installable(release, release.scan)
             self.resolve_dependencies(tenant_id, owner_user_id, release)
             existing = self.store.find_installation_by_name(tenant_id, owner_user_id, release.manifest.name)
             if existing is not None:
@@ -495,14 +493,12 @@ class SkillRegistry:
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
     ) -> OperationReceipt:
-        timestamp = now or utc_instant()
-
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
+            timestamp = now or utc_instant()
             installation = self.store.get_installation(tenant_id, installation_id)
             assert_owner(installation, owner_user_id)
             release = self.store.get_release(tenant_id, installation.release_id)
-            if release.scan is not None:
-                assert_release_installable(release, release.scan)
+            assert_release_installable(release, release.scan)
             self.resolve_dependencies(tenant_id, owner_user_id, release)
             self._approval(
                 approval=approval,
@@ -592,9 +588,8 @@ class SkillRegistry:
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
     ) -> OperationReceipt:
-        timestamp = now or utc_instant()
-
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
+            timestamp = now or utc_instant()
             installation = self.store.get_installation(tenant_id, installation_id)
             assert_owner(installation, owner_user_id)
             current = self.store.get_release(tenant_id, installation.release_id)
@@ -606,8 +601,7 @@ class SkillRegistry:
             assert_same_lineage(current.manifest.source, target.manifest.source, owner_user_id)
             if target.state is ReleaseState.REVOKED:
                 raise ReleaseRevoked("release is revoked")
-            if target.scan is not None:
-                assert_release_installable(target, target.scan)
+            assert_release_installable(target, target.scan)
             self.resolve_dependencies(tenant_id, owner_user_id, target)
             self._approval(
                 approval=approval,
@@ -686,9 +680,8 @@ class SkillRegistry:
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
     ) -> OperationReceipt:
-        timestamp = now or utc_instant()
-
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
+            timestamp = now or utc_instant()
             installation = self.store.get_installation(tenant_id, installation_id)
             assert_owner(installation, owner_user_id)
             target = self.store.get_release(tenant_id, target_release_id)
@@ -700,8 +693,7 @@ class SkillRegistry:
             assert_same_lineage(current.manifest.source, target.manifest.source, owner_user_id)
             if target.id == installation.release_id:
                 raise LifecycleConflict("installation already points at the rollback target")
-            if target.scan is not None:
-                assert_release_installable(target, target.scan)
+            assert_release_installable(target, target.scan)
             self.resolve_dependencies(tenant_id, owner_user_id, target)
             history = self.store.list_history(tenant_id, installation_id)
             if target_release_id not in history:
@@ -1032,6 +1024,8 @@ class SkillRegistry:
         verify_run_pin(pin, installation=installation, release=release, snapshot=True)
         self._assert_dependencies_current(tenant_id, installation.owner_user_id, pin)
         assert_manifest_consistent(release, files)
+        if release.scan is None or not release.scan.allows_disclosure(release.manifest.entry):
+            raise SkillError("scan coverage does not permit disclosure of the entry body")
         backend = ImmutableSkillBackend(files)
         body = backend.read_bytes(release.manifest.entry)
         return disclose_text(

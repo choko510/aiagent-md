@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from aiagent_domain.canonical import sha256_hex
 
 from .contracts import ScanResult, SecurityFinding, Severity, SkillFile
+from .errors import ScanEvidenceInvalid
 
 ENGINE_VERSION = "skill-scan/1"
+SCAN_SCHEMA_VERSION = 1
+SCAN_LIMITATIONS = "A scanner PASS is not a proof of safety; review the findings and source."
 MAX_FINDINGS = 500
 
 
@@ -161,15 +165,93 @@ def _excerpt(line: str) -> str:
     return ""
 
 
-def scan_files(files: dict[str, bytes], entries: tuple[SkillFile, ...]) -> ScanResult:
+def _scan_evidence(
+    *,
+    engine_version: str,
+    content_digest: str | None,
+    complete: bool,
+    findings: tuple[SecurityFinding, ...],
+    covered: tuple[str, ...],
+    uncovered: tuple[tuple[str, str], ...],
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": SCAN_SCHEMA_VERSION,
+        "engineVersion": engine_version,
+        "contentDigest": content_digest,
+        "complete": complete,
+        "covered": list(covered),
+        "uncovered": [{"path": path, "reason": reason} for path, reason in uncovered],
+        "findings": [finding.to_wire() for finding in findings],
+        "limitations": SCAN_LIMITATIONS,
+    }
+
+
+def scan_digest(
+    *,
+    engine_version: str,
+    content_digest: str | None,
+    complete: bool,
+    findings: tuple[SecurityFinding, ...],
+    covered: tuple[str, ...],
+    uncovered: tuple[tuple[str, str], ...],
+) -> str:
+    """Canonical evidence digest: content identity, coverage, engine and every finding."""
+    return sha256_hex(
+        _scan_evidence(
+            engine_version=engine_version,
+            content_digest=content_digest,
+            complete=complete,
+            findings=findings,
+            covered=covered,
+            uncovered=uncovered,
+        )
+    )
+
+
+def scan_files(
+    files: dict[str, bytes],
+    entries: tuple[SkillFile, ...],
+    *,
+    content_digest: str | None = None,
+) -> ScanResult:
     findings: list[SecurityFinding] = []
     media = {entry.relative_path: entry.media_type for entry in entries}
+    covered: list[str] = []
+    uncovered: dict[str, str] = {}
     truncated = False
+
+    def add_finding(rule_id: str, severity: Severity, path: str, text: str, start: int, end: int) -> None:
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", end)
+        if line_end < 0:
+            line_end = len(text)
+        line_no = text.count("\n", 0, start) + 1
+        findings.append(
+            SecurityFinding(
+                rule_id=rule_id,
+                severity=severity,
+                path=path,
+                line=line_no,
+                column=start - line_start + 1,
+                excerpt=_excerpt(text[line_start:line_end]),
+                rationale=next(rule.rationale for rule in RULES if rule.rule_id == rule_id)
+                if rule_id != "SKL-SCRIPT-001"
+                else "Bundle contains a script. Script execution is disabled; the file is review-only data.",
+                recommendation=next(rule.recommendation for rule in RULES if rule.rule_id == rule_id)
+                if rule_id != "SKL-SCRIPT-001"
+                else "Review the script manually. Do not enable execution.",
+                engine_version=ENGINE_VERSION,
+                heuristic=True,
+            )
+        )
+
     for path, payload in sorted(files.items()):
         if len(findings) >= MAX_FINDINGS:
             truncated = True
+            uncovered[path] = "truncated"
             break
-        if path.casefold().startswith(("scripts/", "bin/")) or media.get(path) == "text/x-shellscript":
+        script_only = path.casefold().startswith(("scripts/", "bin/")) or media.get(path) == "text/x-shellscript"
+        if script_only:
             findings.append(
                 SecurityFinding(
                     rule_id="SKL-SCRIPT-001",
@@ -186,11 +268,16 @@ def scan_files(files: dict[str, bytes], entries: tuple[SkillFile, ...]) -> ScanR
             )
         suffix = "." + path.rsplit(".", 1)[-1].casefold() if "." in path else ""
         if suffix not in _TEXTUAL:
+            if not script_only:
+                uncovered[path] = "unsupported-media"
+            else:
+                uncovered[path] = "script-review-only"
             continue
         try:
             text = payload.decode("utf-8")
         except UnicodeDecodeError:
-            text = payload.decode("utf-8", errors="replace")
+            uncovered[path] = "invalid-utf8"
+            continue
         for rule in RULES:
             if len(findings) >= MAX_FINDINGS:
                 truncated = True
@@ -199,40 +286,32 @@ def scan_files(files: dict[str, bytes], entries: tuple[SkillFile, ...]) -> ScanR
                 if len(findings) >= MAX_FINDINGS:
                     truncated = True
                     break
-                line_start = text.rfind("\n", 0, match.start()) + 1
-                line_end = text.find("\n", match.end())
-                if line_end < 0:
-                    line_end = len(text)
-                line_no = text.count("\n", 0, match.start()) + 1
-                col = match.start() - line_start + 1
-                findings.append(
-                    SecurityFinding(
-                        rule_id=rule.rule_id,
-                        severity=rule.severity,
-                        path=path,
-                        line=line_no,
-                        column=col,
-                        excerpt=_excerpt(text[line_start:line_end]),
-                        rationale=rule.rationale,
-                        recommendation=rule.recommendation,
-                        engine_version=ENGINE_VERSION,
-                        heuristic=True,
-                    )
-                )
+                add_finding(rule.rule_id, rule.severity, path, text, match.start(), match.end())
             if truncated:
                 break
         if truncated:
+            uncovered[path] = "truncated"
             break
+        if script_only:
+            uncovered[path] = "script-review-only"
+        else:
+            covered.append(path)
+    for path in files:
+        if path not in covered and path not in uncovered:
+            uncovered[path] = "truncated" if truncated else "unsupported-media"
     unique = {(f.rule_id, f.path, f.line, f.column): f for f in findings}
     ordered = tuple(unique[key] for key in sorted(unique, key=lambda k: (k[0], k[1], k[2] or 0, k[3] or 0)))
     blocking = any(f.severity is Severity.BLOCKING for f in ordered)
     complete = not truncated
-    digest = sha256_hex(
-        {
-            "engineVersion": ENGINE_VERSION,
-            "complete": complete,
-            "findings": [finding.to_wire() for finding in ordered],
-        }
+    covered_tuple = tuple(sorted(covered))
+    uncovered_tuple = tuple(sorted(uncovered.items()))
+    digest = scan_digest(
+        engine_version=ENGINE_VERSION,
+        content_digest=content_digest,
+        complete=complete,
+        findings=ordered,
+        covered=covered_tuple,
+        uncovered=uncovered_tuple,
     )
     return ScanResult(
         findings=ordered,
@@ -240,4 +319,155 @@ def scan_files(files: dict[str, bytes], entries: tuple[SkillFile, ...]) -> ScanR
         digest=digest,
         blocking=blocking,
         complete=complete,
+        content_digest=content_digest,
+        covered=covered_tuple,
+        uncovered=uncovered_tuple,
+    )
+
+
+def _exact_keys(value: object, expected: set[str], label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ScanEvidenceInvalid(f"{label} is missing or has unknown fields")
+    return value
+
+
+def restore_scan(
+    data: object,
+    *,
+    content_digest: str,
+    expected_digest: str,
+) -> ScanResult:
+    """Rebuild saved scan evidence and fail closed on any inconsistency or old schema."""
+    evidence = _exact_keys(
+        data,
+        {
+            "schemaVersion",
+            "engineVersion",
+            "contentDigest",
+            "complete",
+            "truncated",
+            "digest",
+            "blocking",
+            "covered",
+            "uncovered",
+            "findings",
+            "limitations",
+        },
+        "scan evidence",
+    )
+    if evidence["schemaVersion"] != SCAN_SCHEMA_VERSION:
+        raise ScanEvidenceInvalid("unsupported scan evidence schema")
+    engine_version = evidence["engineVersion"]
+    if not isinstance(engine_version, str) or engine_version != ENGINE_VERSION:
+        raise ScanEvidenceInvalid("scan evidence uses an unknown scanner engine")
+    if evidence["contentDigest"] != content_digest:
+        raise ScanEvidenceInvalid("scan evidence belongs to a different bundle")
+    complete = evidence["complete"]
+    truncated = evidence["truncated"]
+    if not isinstance(complete, bool) or not isinstance(truncated, bool) or truncated is complete:
+        raise ScanEvidenceInvalid("scan completeness is not a consistent boolean")
+    if not isinstance(evidence["digest"], str):
+        raise ScanEvidenceInvalid("scan digest is missing")
+    covered = evidence["covered"]
+    if not isinstance(covered, list) or not all(isinstance(item, str) and item for item in covered):
+        raise ScanEvidenceInvalid("scan coverage is malformed")
+    if covered != sorted(set(covered)):
+        raise ScanEvidenceInvalid("scan coverage is not canonical")
+    raw_uncovered = evidence["uncovered"]
+    if not isinstance(raw_uncovered, list):
+        raise ScanEvidenceInvalid("scan gap evidence is malformed")
+    uncovered: list[tuple[str, str]] = []
+    for item in raw_uncovered:
+        entry = _exact_keys(item, {"path", "reason"}, "scan gap")
+        path, reason = entry["path"], entry["reason"]
+        if not isinstance(path, str) or not path or not isinstance(reason, str) or not reason:
+            raise ScanEvidenceInvalid("scan gap is malformed")
+        uncovered.append((path, reason))
+    if uncovered != sorted(set(uncovered)) or {path for path, _reason in uncovered} & set(covered):
+        raise ScanEvidenceInvalid("scan gaps are not canonical")
+    raw_findings = evidence["findings"]
+    if not isinstance(raw_findings, list) or len(raw_findings) > MAX_FINDINGS:
+        raise ScanEvidenceInvalid("scan findings are missing or exceed the cap")
+    findings: list[SecurityFinding] = []
+    for item in raw_findings:
+        finding = _exact_keys(
+            item,
+            {
+                "ruleId",
+                "severity",
+                "path",
+                "line",
+                "column",
+                "excerpt",
+                "rationale",
+                "recommendation",
+                "engineVersion",
+                "heuristic",
+            },
+            "scan finding",
+        )
+        if finding["engineVersion"] != engine_version or finding["excerpt"] != "":
+            raise ScanEvidenceInvalid("scan finding engine or redaction is inconsistent")
+        if not isinstance(finding["heuristic"], bool):
+            raise ScanEvidenceInvalid("scan finding heuristic flag is malformed")
+        path = finding["path"]
+        rule_id = finding["ruleId"]
+        if not isinstance(path, str) or not path or not isinstance(rule_id, str) or not rule_id:
+            raise ScanEvidenceInvalid("scan finding identity is malformed")
+        line, column = finding["line"], finding["column"]
+        if line is not None and (not isinstance(line, int) or line < 1):
+            raise ScanEvidenceInvalid("scan finding line is malformed")
+        if column is not None and (not isinstance(column, int) or column < 1):
+            raise ScanEvidenceInvalid("scan finding column is malformed")
+        try:
+            severity = Severity(finding["severity"])
+        except (TypeError, ValueError):
+            raise ScanEvidenceInvalid("scan finding severity is unknown") from None
+        if not isinstance(finding["rationale"], str) or not isinstance(finding["recommendation"], str):
+            raise ScanEvidenceInvalid("scan finding text is malformed")
+        findings.append(
+            SecurityFinding(
+                rule_id=rule_id,
+                severity=severity,
+                path=path,
+                line=line,
+                column=column,
+                excerpt="",
+                rationale=finding["rationale"],
+                recommendation=finding["recommendation"],
+                engine_version=engine_version,
+                heuristic=finding["heuristic"],
+            )
+        )
+
+    def key(finding: SecurityFinding) -> tuple[str, str, int, int]:
+        return (finding.rule_id, finding.path, finding.line or 0, finding.column or 0)
+
+    ordered = tuple(findings)
+    if tuple(sorted(ordered, key=key)) != ordered or len({key(item) for item in ordered}) != len(ordered):
+        raise ScanEvidenceInvalid("scan findings are not canonical")
+    recomputed_blocking = any(finding.severity is Severity.BLOCKING for finding in ordered)
+    if evidence["blocking"] is not recomputed_blocking:
+        raise ScanEvidenceInvalid("scan blocking flag does not match its findings")
+    if evidence["limitations"] != SCAN_LIMITATIONS:
+        raise ScanEvidenceInvalid("scan limitations evidence is inconsistent")
+    digest = scan_digest(
+        engine_version=engine_version,
+        content_digest=content_digest,
+        complete=complete,
+        findings=ordered,
+        covered=tuple(covered),
+        uncovered=tuple(uncovered),
+    )
+    if digest != evidence["digest"] or digest != expected_digest:
+        raise ScanEvidenceInvalid("scan evidence digest does not match its content")
+    return ScanResult(
+        findings=ordered,
+        engine_version=engine_version,
+        digest=digest,
+        blocking=recomputed_blocking,
+        complete=complete,
+        content_digest=content_digest,
+        covered=tuple(covered),
+        uncovered=tuple(uncovered),
     )

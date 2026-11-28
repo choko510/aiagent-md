@@ -20,6 +20,7 @@ from .bundle import (
     BundleLimits,
     ValidatedBundle,
     _entry_kind,
+    _validate_entry_metadata,
     _validate_path_kinds,
     inspect_zip,
     normalize_member_path,
@@ -48,44 +49,43 @@ def _rewrite_github_archive(archive: bytes, subdir: str | None) -> bytes:
                 raise ArchiveRejected("GitHub archive has too many entries")
             limits = BundleLimits()
             declared_raw_total = 0
-            raw_paths: list[tuple[str, str]] = []
+            raw_entries: list[tuple[str, str, zipfile.ZipInfo]] = []
             for info in all_infos:
+                if "\x00" in info.orig_filename:
+                    raise ArchiveRejected("GitHub archive entry name contains NUL")
                 path = normalize_member_path(info.filename, limits)
+                raw_path = normalize_member_path(info.orig_filename, limits)
+                if raw_path != path:
+                    raise ArchiveRejected("GitHub archive entry name and raw metadata disagree")
                 kind = _entry_kind(info)
-                raw_paths.append((path, kind))
-                if kind == "dir":
-                    continue
-                if info.flag_bits & 0x1:
-                    raise ArchiveRejected("encrypted GitHub archive entries are not supported")
-                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                    raise ArchiveRejected("unsupported GitHub archive compression")
-                if info.file_size > 0 and info.compress_size == 0:
-                    raise ArchiveRejected("GitHub archive entry has an invalid compression ratio")
-                if info.compress_size and info.file_size > info.compress_size * limits.max_compression_ratio:
-                    raise ArchiveRejected("GitHub archive entry exceeds the compression ratio limit")
-                declared_raw_total += info.file_size
-                if declared_raw_total > 64 * 1024 * 1024:
-                    raise ArchiveRejected("GitHub archive expands beyond the safe limit")
-            _validate_path_kinds(raw_paths)
-            infos = [info for info in all_infos if not info.is_dir()]
+                _validate_entry_metadata(info, kind)
+                if kind != "dir":
+                    if info.file_size > 0 and info.compress_size == 0:
+                        raise ArchiveRejected("GitHub archive entry has an invalid compression ratio")
+                    if info.compress_size and info.file_size > info.compress_size * limits.max_compression_ratio:
+                        raise ArchiveRejected("GitHub archive entry exceeds the compression ratio limit")
+                    declared_raw_total += info.file_size
+                    if declared_raw_total > 64 * 1024 * 1024:
+                        raise ArchiveRejected("GitHub archive expands beyond the safe limit")
+                raw_entries.append((path, kind, info))
+            _validate_path_kinds([(path, kind) for path, kind, _info in raw_entries])
+            infos = [(path, info) for path, kind, info in raw_entries if kind != "dir"]
             if not infos:
                 raise SourceUnavailable("GitHub archive is empty")
-            roots = {info.filename.split("/", 1)[0] for info in infos}
+            roots = {path.split("/", 1)[0] for path, _info in infos}
             root = next(iter(roots)) if len(roots) == 1 else ""
             prefix = f"{root}/" if root else ""
             if subdir:
                 prefix += subdir.strip("/") + "/"
-            selected = [info for info in infos if info.filename.startswith(prefix)]
+            selected = [(path, info) for path, info in infos if path.startswith(prefix)]
             if not selected:
                 raise SourceUnavailable("GitHub archive does not contain the requested Skill subdirectory")
-            _validate_path_kinds(
-                [(normalize_member_path(info.filename, limits)[len(prefix) :], _entry_kind(info)) for info in selected]
-            )
+            _validate_path_kinds([(path[len(prefix) :], "file") for path, _info in selected])
             buffer = io.BytesIO()
             total = 0
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as rewritten:
-                for info in selected:
-                    relative = info.filename[len(prefix) :]
+                for path, info in selected:
+                    relative = path[len(prefix) :]
                     parts = relative.split("/")
                     if not relative or relative.startswith("/") or any(part in ("", ".", "..") for part in parts):
                         raise ArchiveRejected("GitHub archive contains an unsafe path")

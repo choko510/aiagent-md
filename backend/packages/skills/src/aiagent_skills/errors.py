@@ -42,6 +42,11 @@ class DigestMismatch(SkillError):
     code = "DIGEST_MISMATCH"
 
 
+class ScanEvidenceInvalid(SkillError):
+    code = "SKILL_SCAN_EVIDENCE_INVALID"
+    http_status = 409
+
+
 class NameCollision(SkillError):
     code = "SKILL_NAME_COLLISION"
     http_status = 409

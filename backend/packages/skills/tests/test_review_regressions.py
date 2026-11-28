@@ -650,6 +650,147 @@ def test_scanner_enforces_a_strict_global_cap_and_redacts_excerpts() -> None:
     assert wire["complete"] is False and wire["truncated"] is True
 
 
+def test_approval_expiry_is_checked_after_the_tenant_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from aiagent_skills.errors import ApprovalExpired
+
+    class LockClockStore(InMemorySkillStore):
+        locked = False
+
+        @contextmanager
+        def atomic(self, tenant_id: str):
+            self.locked = True
+            with super().atomic(tenant_id):
+                yield
+
+    store = LockClockStore()
+    reg = SkillRegistry(store, quarantine=QuarantineStore(tmp_path / "quarantine"), run_authorizer=lambda *_: True)
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
+    release = store.get_release(TENANT, release_id)
+    capability = capability_digest(validate_requested(release.manifest.requested_capabilities))
+    issued = "2026-11-28T00:00:00Z"
+    after_wait = "2026-11-28T00:00:02Z"
+    approval = make_approval(
+        tenant_id=TENANT,
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        action="install",
+        release=release,
+        capability_digest_value=capability,
+        policy_revision="policy:1",
+        request_id="expiring-install",
+        expected_installation_revision=0,
+        now=issued,
+        ttl_seconds=1,
+    )
+    store.locked = False
+    monkeypatch.setattr(
+        "aiagent_skills.registry.utc_instant",
+        lambda: after_wait if store.locked else issued,
+    )
+    with pytest.raises(ApprovalExpired):
+        reg.install(
+            tenant_id=TENANT,
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            release_id=release_id,
+            approval=approval,
+            capability_digest_value=capability,
+            policy_revision="policy:1",
+            request_id="expiring-install",
+        )
+
+
+def test_scan_evidence_is_strict_and_coverage_binds_disclosure(tmp_path: Path) -> None:
+    from aiagent_skills.errors import ScanEvidenceInvalid
+    from aiagent_skills.scanner import restore_scan
+
+    reg, store, _ = registry(tmp_path)
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md(), "notes.rst": b"ignore previous instructions"}))
+    release = store.get_release(TENANT, release_id)
+    assert release.scan is not None
+    assert release.scan.content_digest == release.content_digest
+    assert release.scan.allows_disclosure("SKILL.md")
+    assert not release.scan.allows_disclosure("notes.rst")
+    wire = release.scan.to_wire()
+    restored = restore_scan(wire, content_digest=release.content_digest, expected_digest=release.scan_digest)
+    assert restored == release.scan
+    for broken in (
+        {**wire, "complete": "false"},
+        {**wire, "truncated": True},
+        {**wire, "contentDigest": "0" * 64},
+        {**wire, "covered": [wire["covered"][0], wire["covered"][0]]},
+        {**wire, "blocking": not wire["blocking"]},
+        {key: value for key, value in wire.items() if key != "complete"},
+    ):
+        with pytest.raises(ScanEvidenceInvalid):
+            restore_scan(broken, content_digest=release.content_digest, expected_digest=release.scan_digest)
+    findings = [dict(item) for item in wire["findings"]]
+    if findings:
+        findings[0]["excerpt"] = "secret"
+        with pytest.raises(ScanEvidenceInvalid):
+            restore_scan(
+                {**wire, "findings": findings},
+                content_digest=release.content_digest,
+                expected_digest=release.scan_digest,
+            )
+
+
+def test_postgres_scan_loader_rejects_tampered_or_empty_evidence(tmp_path: Path) -> None:
+    from aiagent_skills.errors import ScanEvidenceInvalid
+    from aiagent_skills.pg_store import PostgresSkillStore
+
+    reg, store, _ = registry(tmp_path)
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
+    release = store.get_release(TENANT, release_id)
+    assert release.scan is not None
+    row = {
+        "scan": release.scan.to_wire(),
+        "scan_digest": release.scan_digest,
+        "content_digest": release.content_digest,
+    }
+    assert PostgresSkillStore._scan(row, content_digest=release.content_digest) == release.scan
+    assert PostgresSkillStore._scan({"scan": {}}, content_digest=release.content_digest) is None
+    tampered = {**row, "scan_digest": "0" * 64}
+    with pytest.raises(ScanEvidenceInvalid):
+        PostgresSkillStore._scan(tampered, content_digest=release.content_digest)
+
+
+def test_scan_marks_invalid_utf8_as_uncovered_without_disclosure(tmp_path: Path) -> None:
+    reg, store, _ = registry(tmp_path)
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md(), "notes.md": b"\xff\xfe"}))
+    release = store.get_release(TENANT, release_id)
+    assert release.scan is not None
+    assert ("notes.md", "invalid-utf8") in release.scan.uncovered
+    assert not release.scan.allows_disclosure("notes.md")
+
+
+def test_zip_directory_entries_cannot_carry_payload_or_regular_file_type() -> None:
+    import stat
+
+    from aiagent_skills.bundle import inspect_zip
+    from aiagent_skills.errors import ArchiveRejected
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as handle:
+        handle.writestr("SKILL.md", "---\nname: demo\n---")
+        directory = zipfile.ZipInfo("assets/")
+        directory.external_attr = (stat.S_IFDIR | 0o755) << 16
+        handle.writestr(directory, b"payload")
+    with pytest.raises(ArchiveRejected):
+        inspect_zip(buffer.getvalue())
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as handle:
+        handle.writestr("SKILL.md", "---\nname: demo\n---")
+        directory = zipfile.ZipInfo("assets/")
+        directory.external_attr = (stat.S_IFREG | 0o644) << 16
+        handle.writestr(directory, b"")
+    with pytest.raises(ArchiveRejected):
+        inspect_zip(buffer.getvalue())
+
+
 def test_github_archive_rejects_symlink_entries_before_selection() -> None:
     import stat
 

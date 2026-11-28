@@ -158,6 +158,26 @@ def _entry_kind(info: zipfile.ZipInfo) -> str:
     return "file"
 
 
+def _validate_entry_metadata(info: zipfile.ZipInfo, kind: str) -> None:
+    """Validate metadata for every entry, including directories that are never extracted."""
+    if info.flag_bits & 0x1:
+        _reject("ENCRYPTED", "encrypted archive entries are not supported")
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        _reject("COMPRESSION_UNSUPPORTED", "unsupported archive compression method")
+    mode = info.external_attr >> 16
+    file_type = stat.S_IFMT(mode)
+    if kind == "dir":
+        if file_type and not stat.S_ISDIR(mode):
+            _reject("DIRECTORY_METADATA", "directory entry has a non-directory file type")
+        if info.file_size != 0 or info.compress_size != 0:
+            _reject("DIRECTORY_PAYLOAD", "directory entry carries payload bytes")
+        return
+    if file_type and not stat.S_ISREG(mode):
+        _reject("SPECIAL_FILE", "only regular files and directories are accepted")
+    if info.file_size > 0 and info.compress_size == 0:
+        _reject("ZIP_BOMB", "archive entry declares non-zero size with no compressed bytes")
+
+
 def _validate_path_kinds(entries: list[tuple[str, str]]) -> None:
     """Reject duplicate, case-aliased, marker, and file/directory prefix paths before extraction."""
     folded_kind: dict[str, str] = {}
@@ -238,7 +258,11 @@ def inspect_zip(data: bytes, *, limits: BundleLimits | None = None, require_entr
             if "\x00" in info.orig_filename:
                 _reject("NUL_IN_PATH", "archive entry name contains NUL")
             path = normalize_member_path(info.filename, limits)
+            raw_path = normalize_member_path(info.orig_filename, limits)
+            if raw_path != path:
+                _reject("PATH_METADATA_MISMATCH", "archive entry name and raw metadata disagree")
             kind = _entry_kind(info)
+            _validate_entry_metadata(info, kind)
             described.append((path, kind, info))
         _validate_path_kinds([(path, kind) for path, kind, _info in described])
         for path, kind, info in described:

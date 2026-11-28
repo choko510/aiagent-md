@@ -20,14 +20,13 @@ from .contracts import (
     ReleaseState,
     RunSkillPin,
     ScanResult,
-    SecurityFinding,
-    Severity,
     SkillInstallation,
     SkillRelease,
     TrustLevel,
 )
 from .errors import IdempotencyKeyReused, InstallationConflict, LifecycleConflict, SkillNotFound, StaleRevision
 from .manifest import manifest_from_wire
+from .scanner import restore_scan
 
 
 def run_is_owned(db: Database, tenant_id: str, run_id: str, owner_user_id: str) -> bool:
@@ -409,35 +408,18 @@ class PostgresSkillStore:
             artifact_digest=row["artifact_digest"],
             tenant_id=str(row["tenant_id"]),
             owner_user_id=str(row["owner_user_id"]),
-            scan=PostgresSkillStore._scan(row),
+            scan=PostgresSkillStore._scan(row, content_digest=str(row["content_digest"])),
         )
 
     @staticmethod
-    def _scan(row: Row) -> ScanResult | None:
+    def _scan(row: Row, *, content_digest: str) -> ScanResult | None:
         data = row.get("scan")
-        if not isinstance(data, dict) or "findings" not in data:
+        if not isinstance(data, dict) or not data:
             return None
-        findings = tuple(
-            SecurityFinding(
-                rule_id=str(item["ruleId"]),
-                severity=Severity(str(item["severity"])),
-                path=str(item["path"]),
-                line=item.get("line"),
-                column=item.get("column"),
-                excerpt=str(item.get("excerpt", "")),
-                rationale=str(item.get("rationale", "")),
-                recommendation=str(item.get("recommendation", "")),
-                engine_version=str(item.get("engineVersion", "skill-scan/1")),
-                heuristic=bool(item.get("heuristic", True)),
-            )
-            for item in data["findings"]
-        )
-        return ScanResult(
-            findings=findings,
-            engine_version=str(data.get("engineVersion", "skill-scan/1")),
-            digest=str(data.get("digest", row["scan_digest"])),
-            blocking=bool(data.get("blocking", False)),
-            complete=bool(data.get("complete", not bool(data.get("truncated", False)))),
+        return restore_scan(
+            data,
+            content_digest=content_digest,
+            expected_digest=str(row["scan_digest"]),
         )
 
     @staticmethod

@@ -214,16 +214,27 @@ class ScanResult:
     digest: str
     blocking: bool
     complete: bool = True
+    content_digest: str | None = None
+    covered: tuple[str, ...] = ()
+    uncovered: tuple[tuple[str, str], ...] = ()
+    limitations: str = "A scanner PASS is not a proof of safety; review the findings and source."
+
+    def allows_disclosure(self, path: str) -> bool:
+        return path in self.covered
 
     def to_wire(self) -> dict[str, Any]:
         return {
+            "schemaVersion": 1,
             "engineVersion": self.engine_version,
             "digest": self.digest,
             "blocking": self.blocking,
             "complete": self.complete,
             "truncated": not self.complete,
+            "contentDigest": self.content_digest,
+            "covered": list(self.covered),
+            "uncovered": [{"path": path, "reason": reason} for path, reason in self.uncovered],
             "findings": [f.to_wire() for f in self.findings],
-            "limitations": "A scanner PASS is not a proof of safety; review the findings and source.",
+            "limitations": self.limitations,
         }
 
 

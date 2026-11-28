@@ -269,3 +269,47 @@ lease/workspace/attempt binding (R3-05), Gateway-effective capability evidence a
 durability/GC/read policy (R3-07/R3-11), source provenance/raw-vs-normalized digest separation (R3-08), the remainder of
 YAML/capability/signature trust and catalog scale (R3-12), pin idempotency-key receipts (R3-04), and Slice B runtime
 wiring (run-keyed graph, Gateway-mediated loading). PostgreSQL fault/concurrency tests remain CI-only evidence.
+
+## 11. Fourth-review hardening (R4, still Draft)
+
+This pass starts from `ece07bd` and keeps `AIAGENT_SKILLS_ENABLED` default-off. It does not claim `CODE_READY` or
+`MERGE_READY`. The changes below close local contract/test gaps; they do not turn the lifecycle into a runtime
+integration or production authorization.
+
+Implemented in the working tree:
+
+- **R4-01 approval time:** the approval timestamp is now read inside the store transaction/tenant lock for install,
+  enable, update, and rollback. A clock-injection regression proves an approval that expires while waiting for the lock
+  is rejected. Independent persisted reviewer identity and one-time consumption remain open.
+- **R4-02 API race/replay:** the four mutation routes retry an exact idempotent replay once after a stale precheck or
+  registry error, so a concurrent same-key commit is not reported as a new conflict. The payload still binds the raw
+  requested policy revision/TTL. A dedicated run-pin idempotency key and the remaining internal-payload hardening are
+  still open.
+- **R4-07 persisted scan evidence:** saved scans are rebuilt only through `restore_scan`, which requires the current
+  schema/engine, exact keys, canonical coverage/findings, no excerpts, a matching content digest, and a recomputed
+  evidence digest. Missing, truncated, legacy, or tampered evidence fails closed. Migration 0029 creates new tables, so
+  there are no legacy rows in this PR; a future schema change needs an explicit backfill/version migration rather than a
+  permissive reader.
+- **R4-08 coverage:** scan evidence records covered paths and every uncovered path/reason (unsupported media,
+  script-review-only, invalid UTF-8, truncation). A release is installable only when its entry is covered. Disclosure
+  also checks coverage before reading the entry. Binary review-only behavior and non-text scanning remain open.
+- **R4-09 ZIP metadata:** directory entries with payload bytes, non-directory file types on a directory path, encrypted
+  entries, unsupported compression, and raw-vs-normalized name disagreement are rejected. Filesystem durability/ACL/GC
+  and quarantine lifecycle remain open.
+- **R4-10 source boundary:** the GitHub rewrite validates every raw entry (including directories and raw names) before
+  selection and rewrites only normalized paths. Signature/provenance verification and raw-artifact separation remain
+  open.
+
+Tests added in this pass: strict scan restore (missing/malformed fields, digest/content mismatch, duplicate coverage,
+blocking mismatch), invalid-UTF-8 coverage, directory payload/metadata rejection, and approval expiry after the tenant
+lock and the PostgreSQL scan loader. The focused local run is
+`uv run pytest packages/skills/tests tests/test_skill_api.py -q` (62 passed). The full local backend suite is 277
+passed / 396 skipped / 4 environment failures (no local PostgreSQL and Windows
+`O_DIRECTORY`). PostgreSQL concurrency/fault tests remain CI-only evidence.
+
+Still open after R4: persisted independent reviewer identity and single-use approvals (R4-01), run-pin idempotency key
+and remaining API internal payload hardening (R4-02), Run fence/lease/attempt binding (R4-03/R4-04), Gateway-effective
+capability and owner-aware RLS (R4-05), durable prepare/recovery (R4-06), non-text/signature/source provenance
+(R4-08/R4-10), manifest/catalog remaining strictness (R4-11/R4-12), and the Slice B runtime wiring (run-keyed graph,
+Gateway-mediated Skill loading, per-run catalog). The runtime still builds one static graph per profile with a static
+`/skills/` route; no per-run Skill behavior is claimed.
