@@ -182,6 +182,27 @@ def test_pinned_body_survives_update(tmp_path: Path) -> None:
     assert loaded.content_digest == release1.content_digest
 
 
+def test_run_ownership_reuses_the_transaction_connection() -> None:
+    from aiagent_skills.pg_store import _ACTIVE_CONNECTION, run_is_owned
+
+    class Connection:
+        def execute(self, _sql: str, _params: object) -> Connection:
+            return self
+
+        def fetchone(self) -> dict[str, int]:
+            return {"exists": 1}
+
+    class NoConnect:
+        def tx(self, _tenant: str) -> None:
+            raise AssertionError("run_is_owned must not open a nested transaction")
+
+    token = _ACTIVE_CONNECTION.set((TENANT, Connection()))  # type: ignore[arg-type]
+    try:
+        assert run_is_owned(NoConnect(), TENANT, "run", OWNER)  # type: ignore[arg-type]
+    finally:
+        _ACTIVE_CONNECTION.reset(token)
+
+
 def test_missing_scan_evidence_is_denied_by_catalog_pin_and_load(tmp_path: Path) -> None:
     from aiagent_skills.pinning import dependency_digest
     from aiagent_skills.policy import validate_requested

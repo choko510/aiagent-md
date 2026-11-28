@@ -35,7 +35,9 @@ def run_is_owned(db: Database, tenant_id: str, run_id: str, owner_user_id: str) 
     Runtime lease/fencing remains the runtime's authoritative check; this closes the public API hole where any
     caller could name an arbitrary UUID and attach a Skill surface to another Run.
     """
-    with db.tx(tenant_id) as conn:
+    active = _ACTIVE_CONNECTION.get()
+    context = _reuse_active(active[1]) if active is not None and active[0] == tenant_id else db.tx(tenant_id)
+    with context as conn:
         row = conn.execute(
             """SELECT 1 FROM agent.runs AS r
                JOIN agent.tasks AS t ON t.tenant_id = r.tenant_id AND t.id = r.task_id
@@ -44,6 +46,12 @@ def run_is_owned(db: Database, tenant_id: str, run_id: str, owner_user_id: str) 
             (tenant_id, run_id, owner_user_id),
         ).fetchone()
     return row is not None
+
+
+@contextmanager
+def _reuse_active(conn: psycopg.Connection[Any]) -> Iterator[psycopg.Connection[Any]]:
+    """Reuse the transaction-owned connection so a pool of one cannot deadlock on itself."""
+    yield conn
 
 
 _ACTIVE_CONNECTION: ContextVar[tuple[str, psycopg.Connection[Any]] | None] = ContextVar(
