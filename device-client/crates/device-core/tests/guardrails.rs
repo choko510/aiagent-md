@@ -7,6 +7,137 @@ use aiagent_device_core::{
 use tempfile::tempdir;
 
 #[test]
+fn journal_child_process() {
+    use std::io::{BufRead, Write};
+    let Some(path) = std::env::var_os("AIAGENT_JOURNAL_CHILD_DB") else {
+        return;
+    };
+    let mut journal = LocalJournal::open(std::path::Path::new(&path), &scope("A")).unwrap();
+    journal
+        .save_control(&aiagent_device_core::ControlRecord {
+            stopped: false,
+            revoked: false,
+            audit: vec!["CHILD_FIXTURE".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        journal
+            .begin(
+                "child-intent",
+                "fingerprint",
+                "1",
+                "grant-child",
+                "permit-child"
+            )
+            .unwrap(),
+        aiagent_device_core::BeginResult::StartedNew
+    );
+    println!("JOURNAL_CHILD_READY");
+    std::io::stdout().flush().unwrap();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).unwrap();
+    if line.trim() == "finish" {
+        journal
+            .finish("child-intent", EffectState::CompletedLocal)
+            .unwrap();
+    }
+}
+
+#[test]
+fn live_and_killed_writer_are_not_replayed() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let dir = tempdir().unwrap();
+    for finish in [true, false] {
+        let db = dir
+            .path()
+            .join(if finish { "live.db" } else { "killed.db" });
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "journal_child_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AIAGENT_JOURNAL_CHILD_DB", &db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut announced = false;
+            while output.read_line(&mut line).unwrap_or(0) != 0 {
+                if !announced && line.contains("JOURNAL_CHILD_READY") {
+                    let _ = sender.send(());
+                    announced = true;
+                }
+                line.clear();
+            }
+        });
+        if receiver
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not become ready");
+        }
+        let mut observer = LocalJournal::open(&db, &scope("A")).unwrap();
+        assert_eq!(
+            observer.state("child-intent").unwrap(),
+            Some(EffectState::Unknown)
+        );
+        assert!(observer
+            .finish("child-intent", EffectState::CompletedLocal)
+            .is_err());
+        if finish {
+            child.stdin.take().unwrap().write_all(b"finish\n").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("child did not finish");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert!(status.success());
+            assert_eq!(
+                observer.state("child-intent").unwrap(),
+                Some(EffectState::CompletedLocal)
+            );
+        } else {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            drop(observer);
+            let mut reopened = LocalJournal::open(&db, &scope("A")).unwrap();
+            assert_eq!(
+                reopened.state("child-intent").unwrap(),
+                Some(EffectState::Unknown)
+            );
+            assert!(matches!(
+                reopened
+                    .begin(
+                        "child-intent",
+                        "fingerprint",
+                        "1",
+                        "grant-child",
+                        "new-permit"
+                    )
+                    .unwrap(),
+                aiagent_device_core::BeginResult::Replay(EffectState::Started)
+            ));
+        }
+    }
+}
+
+#[test]
 fn hardlinked_journal_key_is_rejected_without_changing_target() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("journal.db");
