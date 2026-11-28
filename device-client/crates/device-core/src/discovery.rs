@@ -9,6 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_ENTRIES: usize = 2048;
 const MAX_DEPTH: usize = 3;
@@ -158,9 +159,8 @@ impl WorkspaceRoot {
 
 pub(crate) fn valid_component(name: &str) -> bool {
     if name.is_empty()
-        || !name.is_ascii()
         || name.ends_with([' ', '.'])
-        || name.contains([':', '/', '\\'])
+        || name.contains([':', '/', '\\', '<', '>', '"', '|', '?', '*'])
         || name.chars().any(char::is_control)
     {
         return false;
@@ -231,7 +231,8 @@ fn scan(
         if !valid_component(text) {
             continue;
         }
-        if !names.insert(text.to_ascii_lowercase()) {
+        let normalized: String = text.nfc().flat_map(char::to_lowercase).nfc().collect();
+        if !names.insert(normalized) {
             return Err("CASE_COLLISION");
         }
         let kind = entry.file_type().map_err(|_| "DISCOVERY_IO")?;
@@ -430,6 +431,32 @@ mod tests {
         assert!(ws
             .local_relative_path(&next[0].candidate_id, next[0].generation)
             .is_none());
+    }
+
+    #[test]
+    fn discovers_unicode_project_names_without_disclosing_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("開発プロジェクト");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("Cargo.toml"), b"").unwrap();
+        let mut ws = WorkspaceRoot::open_selected(root.path()).unwrap();
+        let found = ws.discover().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            ws.local_relative_path(&found[0].candidate_id, found[0].generation),
+            Some(Path::new("開発プロジェクト"))
+        );
+        assert!(!format!("{found:?}").contains("開発"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalization_collisions_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("é")).unwrap();
+        fs::create_dir(root.path().join("e\u{301}")).unwrap();
+        let mut ws = WorkspaceRoot::open_selected(root.path()).unwrap();
+        assert_eq!(ws.discover(), Err("CASE_COLLISION"));
     }
 
     #[test]
