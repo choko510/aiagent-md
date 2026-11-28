@@ -10,6 +10,7 @@ import os
 import secrets
 import ssl
 import sys
+import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -329,6 +330,39 @@ def test_cleanup_worker_is_finite_and_honors_stop(service: PairingService, monke
 
     asyncio.run(exercise())
     assert calls == [(owner, 100)]
+
+
+def test_cleanup_worker_waits_for_thread_after_repeated_cancellation(
+    service: PairingService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def delayed(scope, limit):
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("test thread did not receive release")
+        finished.set()
+        return (0, 0)
+
+    monkeypatch.setattr(service, "cleanup_expired", delayed)
+
+    async def exercise() -> None:
+        task = asyncio.create_task(run_cleanup(service, make_scope(), asyncio.Event(), max_cycles=1))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert finished.is_set()
+        finally:
+            release.set()
+
+    asyncio.run(exercise())
 
 
 def test_pairing_lock_wait_is_bounded(service: PairingService) -> None:

@@ -29,9 +29,20 @@ async def run_cleanup(
     for cycle in range(max_cycles):
         if stop.is_set():
             return
-        # Cooperative stop waits for the current DB transaction. Cancellation
-        # of this task can leave the to_thread operation in flight.
-        await asyncio.to_thread(service.cleanup_expired, scope, batch_size)
+        # A Python thread cannot be cancelled. Delay cancellation until this
+        # transaction has finished, including if cancellation is requested twice.
+        work = asyncio.create_task(asyncio.to_thread(service.cleanup_expired, scope, batch_size))
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(work)
+                break
+            except asyncio.CancelledError:
+                if work.cancelled():
+                    raise
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
         if stop.is_set() or cycle + 1 == max_cycles:
             return
         try:
