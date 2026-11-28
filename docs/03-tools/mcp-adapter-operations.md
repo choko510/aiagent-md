@@ -1,8 +1,8 @@
 # MCP Adapter — Operations Note
 
 > Draft implementation note. Status: **IMPLEMENTED_PARTIAL / NOT DEPLOYABLE YET**. The package and
-> executor work in tests, but production registration, PostgreSQL persistence and a real-provider
-> verification are still gated (see `mcp-adapter-implementation.md` and `mcp-adapter-security.md`).
+> executor and standalone PostgreSQL authority work in tests, but production registration/migration
+> wiring, the dynamic model surface and a real-provider verification are still gated (see `mcp-adapter-implementation.md` and `mcp-adapter-security.md`).
 
 ## 1. Feature flag and configuration
 
@@ -89,7 +89,7 @@ implemented as stored state or API in this change.
 
 | Stage | Gate |
 |---|---|
-| Local tests | 98 adapter tests pass (this change) |
+| Local tests | 115 adapter tests pass: 105 without a PostgreSQL URL, 10 PostgreSQL tests with the local PG14 fixture (this change) |
 | Staging shadow | real provider, no write tools; verify TLS/auth/list/call/read normalization |
 | Staging writes | approval + ledger + UNKNOWN reconciliation; kill/restart test |
 | Multi-tenant | PostgreSQL RLS test, tenant-filtered model surface, cross-tenant denial test |

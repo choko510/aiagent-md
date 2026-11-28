@@ -25,6 +25,18 @@ class SnapshotKey:
 
 
 @dataclass(frozen=True)
+class RunScope:
+    """The Run admission identity a pin belongs to. It cannot be changed by a later provider pin."""
+
+    tenant_id: str
+    owner_user_id: str
+    workspace_id: str = ""
+    task_id: str = ""
+    lease_epoch: int = 0
+    goal_revision: int = 0
+
+
+@dataclass(frozen=True)
 class RunPin:
     run_id: str
     key: SnapshotKey
@@ -36,6 +48,7 @@ class RunPin:
     expires_at: datetime
     endpoint_fingerprint: str = ""
     invalidation_epoch: int = 0
+    config_epoch: int = 0
     revoked: bool = False
 
 
@@ -45,9 +58,12 @@ class SnapshotStore:
     _current: dict[SnapshotKey, RegistrySnapshot] = field(default_factory=dict)
     _history: dict[SnapshotKey, list[RegistrySnapshot]] = field(default_factory=dict)
     _pins: dict[tuple[str, SnapshotKey], RunPin] = field(default_factory=dict)
+    _run_scopes: dict[str, RunScope] = field(default_factory=dict)
+    _run_revoked: dict[str, RunScope] = field(default_factory=dict)
     _revoked_keys: set[SnapshotKey] = field(default_factory=set)
     _last_generation: dict[SnapshotKey, int] = field(default_factory=dict)
     _invalidation_epoch: dict[SnapshotKey, int] = field(default_factory=dict)
+    _config_epoch: dict[SnapshotKey, int] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     history_depth: int = 4
 
@@ -60,6 +76,18 @@ class SnapshotStore:
                 raise McpError(ErrorCode.POLICY_DENIED, "provider_revoked")
             _validate_snapshot(snapshot)
             current = self._live(key)
+            if snapshot.config_epoch < self._config_epoch.get(key, 0):
+                # A config authority may retire a snapshot but must never move the security
+                # epoch backwards (endpoint A -> B -> A must not revive a pin from before B).
+                raise McpError(ErrorCode.BINDING_MISMATCH, "stale_config_epoch")
+            if (
+                current is not None
+                and snapshot.config_epoch == self._config_epoch.get(key, 0)
+                and _surface_changed(current, snapshot)
+            ):
+                # A changed provider surface needs a new config epoch. Without this, the same
+                # epoch could publish A -> B -> A and make the epoch-only fence meaningless.
+                raise McpError(ErrorCode.BINDING_MISMATCH, "config_epoch_not_advanced")
             if snapshot.invalidation_epoch != self._invalidation_epoch.get(key, 0):
                 # The scan that produced this snapshot began before an invalidation. Publishing it
                 # would resurrect exactly the surface that list_changed/revocation fenced.
@@ -80,6 +108,7 @@ class SnapshotStore:
                 # This is deliberately broader than per-entry diffing: a tool that disappears and
                 # later reappears with an identical descriptor must not revive an old pin.
                 self._revoke_pins_locked(key)
+            self._config_epoch[key] = max(self._config_epoch.get(key, 0), frozen.config_epoch)
             self._current[key] = frozen
             self._last_generation[key] = frozen.generation
             history = self._history.setdefault(key, [])
@@ -117,10 +146,14 @@ class SnapshotStore:
         run_id: str,
         ttl_s: float | None = None,
         now: datetime | None = None,
+        run_scope: RunScope | None = None,
     ) -> RunPin:
         if not run_id:
             raise McpError(ErrorCode.BINDING_MISMATCH, "run_id_required")
         _validate_snapshot(snapshot)
+        scope = run_scope or RunScope(snapshot.tenant_id, snapshot.owner_user_id)
+        if scope.tenant_id != snapshot.tenant_id or scope.owner_user_id != snapshot.owner_user_id:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "run_scope_mismatch")
         key = SnapshotKey(snapshot.tenant_id, snapshot.owner_user_id, snapshot.provider_id)
         pinned_at = now or utc_now()
         pin = RunPin(
@@ -134,10 +167,16 @@ class SnapshotStore:
             expires_at=pinned_at + timedelta(seconds=ttl_s or self.limits.snapshot_ttl_s),
             endpoint_fingerprint=snapshot.endpoint_fingerprint,
             invalidation_epoch=snapshot.invalidation_epoch,
+            config_epoch=snapshot.config_epoch,
         )
         async with self._lock:
             pin_id = (run_id, pin.key)
             existing = self._pins.get(pin_id)
+            if run_id in self._run_revoked:
+                raise McpError(ErrorCode.POLICY_DENIED, "run_revoked")
+            known_scope = self._run_scopes.get(run_id)
+            if known_scope is not None and known_scope != scope:
+                raise McpError(ErrorCode.BINDING_MISMATCH, "run_scope_mismatch")
             if pin.key in self._revoked_keys:
                 raise McpError(ErrorCode.POLICY_DENIED, "provider_revoked")
             if existing is not None:
@@ -160,6 +199,7 @@ class SnapshotStore:
                     or current.surface_digest != existing.surface_digest
                     or current.endpoint_fingerprint != existing.endpoint_fingerprint
                     or current.invalidation_epoch != existing.invalidation_epoch
+                    or current.config_epoch != existing.config_epoch
                 ):
                     raise McpError(ErrorCode.SNAPSHOT_EXPIRED, "run_pin_requires_current_snapshot")
                 return existing
@@ -170,13 +210,20 @@ class SnapshotStore:
                 or current.surface_digest != snapshot.surface_digest
                 or current.endpoint_fingerprint != snapshot.endpoint_fingerprint
                 or current.invalidation_epoch != snapshot.invalidation_epoch
+                or current.config_epoch != snapshot.config_epoch
             ):
                 raise McpError(ErrorCode.SNAPSHOT_EXPIRED, "run_pin_requires_current_snapshot")
             self._pins[pin_id] = pin
+            self._run_scopes[run_id] = scope
         return pin
 
     def resolve_pinned(self, run_id: str, ref: ToolRef, *, now: datetime | None = None) -> ToolEntry:
         key = SnapshotKey(ref.tenant_id, ref.owner_user_id, ref.provider_id)
+        if run_id in self._run_revoked:
+            raise McpError(ErrorCode.POLICY_DENIED, "run_revoked")
+        scope = self._run_scopes.get(run_id)
+        if scope is not None and (scope.tenant_id != ref.tenant_id or scope.owner_user_id != ref.owner_user_id):
+            raise McpError(ErrorCode.BINDING_MISMATCH, "run_scope_mismatch")
         pin = self._pins.get((run_id, key))
         if pin is None:
             raise McpError(ErrorCode.BINDING_MISMATCH, "run_not_pinned")
@@ -207,6 +254,8 @@ class SnapshotStore:
             raise McpError(ErrorCode.STALE_TOOL_REF, "surface_changed_since_pin")
         if current.endpoint_fingerprint != pin.endpoint_fingerprint:
             raise McpError(ErrorCode.STALE_TOOL_REF, "endpoint_changed_since_pin")
+        if current.config_epoch != pin.config_epoch:
+            raise McpError(ErrorCode.POLICY_DENIED, "config_epoch_changed")
         pinned_entry = _entry_for(snapshot, ref)
         current_entry = _entry_for(current, ref)
         if (
@@ -235,6 +284,8 @@ class SnapshotStore:
 
     def pinned_endpoint_fingerprint(self, run_id: str, ref: ToolRef) -> str:
         key = SnapshotKey(ref.tenant_id, ref.owner_user_id, ref.provider_id)
+        if run_id in self._run_revoked:
+            raise McpError(ErrorCode.POLICY_DENIED, "run_revoked")
         pin = self._pins.get((run_id, key))
         if pin is None:
             raise McpError(ErrorCode.BINDING_MISMATCH, "run_not_pinned")
@@ -256,9 +307,15 @@ class SnapshotStore:
                 return snapshot
         return None
 
-    async def revoke_run(self, run_id: str) -> None:
+    async def revoke_run(self, run_id: str, *, run_scope: RunScope | None = None) -> None:
         async with self._lock:
-            # A run may pin tools from more than one provider. Revocation fences all of them.
+            known_scope = self._run_scopes.get(run_id)
+            if run_scope is not None and known_scope is not None and run_scope != known_scope:
+                raise McpError(ErrorCode.BINDING_MISMATCH, "run_scope_mismatch")
+            # A run may pin tools from more than one provider. Revocation fences all of them, and
+            # the tombstone fences providers the run had not pinned yet (including after restart
+            # once the durable authority owns this state).
+            self._run_revoked[run_id] = run_scope or known_scope or RunScope("", "")
             for pin_id, pin in list(self._pins.items()):
                 if pin_id[0] == run_id:
                     self._pins[pin_id] = _revoked_pin(pin)
@@ -289,6 +346,16 @@ class SnapshotStore:
         # the same run identifier after TTL expiry. A separate retention job may prune them only
         # after the run is terminally settled.
         return removed
+
+
+def _surface_changed(left: RegistrySnapshot, right: RegistrySnapshot) -> bool:
+    return (
+        left.surface_digest != right.surface_digest
+        or left.endpoint_fingerprint != right.endpoint_fingerprint
+        or left.credential_version != right.credential_version
+        or left.policy_revision != right.policy_revision
+        or left.protocol_revision != right.protocol_revision
+    )
 
 
 def _revoked_pin(pin: RunPin) -> RunPin:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from aiagent_mcp_adapter.policy import PolicySet
 
 from .helpers import descriptor
@@ -90,6 +91,19 @@ def test_policy_record_identity_and_integrity_are_bound() -> None:
         policies={"echo": replace(record, policy_revision=approved.revision + 1)},
     )
     assert future.decide(desc).reason == "policy_revision_mismatch"
+
+
+def test_policy_set_is_immutable_and_has_a_stable_set_digest() -> None:
+    desc = descriptor()
+    approved = PolicySet(provider_id="provider-a", revision=1, allowlist=frozenset({"echo"})).approve(
+        desc, risk_class="read", approval_required=False, actor="admin"
+    )
+    with pytest.raises(AttributeError):
+        approved.revision = 2  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        approved._policies["echo"] = approved._policies["echo"]  # type: ignore[index]
+    assert approved.set_digest() == approved.set_digest()
+    assert approved.set_digest() != approved.with_allowlist(("other",)).set_digest()
 
 
 def test_allowlist_and_policy_must_both_match() -> None:

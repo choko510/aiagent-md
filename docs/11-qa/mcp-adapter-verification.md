@@ -2,13 +2,15 @@
 
 > Status: **HOST_VERIFIED for the local adapter slice; not PRODUCTION_VERIFIED**. Executed on Windows,
 > CPython 3.13, branch `feat/mcp-adapter-foundation`, base `53ac14c5` (2026-11-26). No external MCP service,
-> Docker, KVM, browser or production credential was used. A WSL2 PostgreSQL 14 instance was used only for
-> the repository's existing migration suite; no MCP persistence/RLS schema exists. The 2026-11-27 review-fix
+> Docker, KVM, browser or production credential was used. A WSL2 PostgreSQL 14 instance was used for the
+> existing migration suite and the standalone MCP authority/RLS fixture. The 2026-11-27 review-fix
 > pass adds regression coverage for P1-01..P1-09; the second-review Slice A2 pass adds invalidation-epoch/
 > live-pin, policy-scope, output-contract, deadline, JSON-recursion and bounded-SSE coverage; the third-review
 > pass adds historical-resurrection, policy-record-integrity, broker/call-slot deadline, structured-write and
-> cancellation-cleanup coverage. Real Sentinel/PostgreSQL authority, durable MCP state and the Gateway
-> integration path remain unexecuted (P1-12).
+> cancellation-cleanup coverage. The fourth-review B/C pass adds a standalone durable PostgreSQL authority,
+> tenant RLS, run-wide tombstones, monotonic config epochs, policy CAS, an opt-in `ToolGateway.submit_mcp`
+> path and a real executor pin/send/revoke test. Real Sentinel issuance/consumption, the model-visible
+> dynamic tool surface and production migration wiring remain unexecuted.
 
 ## 1. Commands and result
 
@@ -17,7 +19,8 @@ From `backend`:
 ```powershell
 $env:PYTHONPATH='packages/mcp_adapter/src;packages/gateways/src;.'
 .venv\Scripts\python.exe -m pytest tests/mcp_adapter -q --no-header -p no:cacheprovider
-# 98 passed
+# 105 passed, 10 skipped without a PostgreSQL URL
+# 115 passed with AIAGENT_TEST_PG_URL (local PostgreSQL 14 fixture)
 
 .venv\Scripts\python.exe -m ruff format --check packages/mcp_adapter/src packages/gateways/src/aiagent_gateways/mcp_executor.py tests/mcp_adapter
 # 29 files already formatted
@@ -45,16 +48,17 @@ escape hatch.
 | File | Tests | What is executed |
 |---|---:|---|
 | `test_schema_validation.py` | 8 | strict JSON, 2020-12 only, external refs, depth/property/regex caps, argument/output validation, description sanitization |
-| `test_registry.py` | 16 | CAS publish, stale generation, monotonic high-watermark after TTL, TTL, immutable/current-only run pin, invalidation epoch/current removal, stale-scan publish denial, live descriptor change denial, removed/reintroduced descriptor cannot revive a pin, endpoint change denial, expired-pin tombstone, revoke, explicit re-enable, schema/risk/policy mismatch denial |
+| `test_registry.py` | 21 | CAS publish, stale generation, monotonic high-watermark after TTL, TTL, immutable/current-only run pin, invalidation epoch/current removal, stale-scan publish denial, live descriptor change denial, removed/reintroduced descriptor cannot revive a pin, endpoint change denial, expired-pin tombstone, revoke, explicit re-enable, schema/risk/policy mismatch denial |
 | `test_discovery.py` | 10 | multi-page opaque cursors, cursor loop, duplicate names, tool cap, malformed schema, list_changed invalidation, concurrent refresh, provider/tenant/owner/policy-revision scope |
 | `test_normalization.py` | 8 | text caps/control chars, binary hashing, resource links, `isError`, empty text, output schema required/mismatch, structured-content cap |
 | `test_egress.py` | 10 | absolute-form request, permit header, origin allowlist, denial proof, duplicate security header, truncated/oversized response, oversized request, bounded SSE JSON, timeout classification |
-| `test_executor.py` | 21 | pinned ref/argument digest and input schema, mutation after prepare, endpoint/policy/credential/disable revision changes, current-send/open fence, list_changed pin invalidation, read failure vs write UNKNOWN, text-only/empty/whitespace/link-only/empty-object/truncated/isError writes, permit requirement, no auto-retry, no trusted receipt |
+| `test_executor.py` | 22 | pinned ref/argument digest and input schema, mutation after prepare, endpoint/policy/credential/disable revision changes, current-send/open fence, list_changed pin invalidation, read failure vs write UNKNOWN, text-only/empty/whitespace/link-only/empty-object/truncated/isError writes, permit requirement, no auto-retry, no trusted receipt |
 | `test_sdk_protocol.py` | 5 | real initialize/list/call, credential header, stale credential refusal, admitted permit override, SDK session-loss classification |
 | `test_session_manager.py` | 9 | feature flag, disabled/revoked provider, missing credential, credential handoff, credential-broker deadline, post-semaphore open fence, expired overall deadline, call-slot deadline, call-slot concurrency |
-| `test_policy.py` | 5 | provider/tenant/owner-scoped policy record, record name/revision/digest integrity, named approver, allowlist/policy intersection |
+| `test_policy.py` | 6 | provider/tenant/owner-scoped policy record, record name/revision/digest integrity, named approver, allowlist/policy intersection |
+| `test_authority_pg.py` | 10 | PostgreSQL durable run tombstone/revoke-before-pin, cross-tenant RLS, config-epoch monotonicity/ABA, restore-incarnation fencing, append-only policy CAS, real Gateway `submit_mcp` and real MCP executor pin/send path |
 | `test_errors.py` | 6 | trusted pre-send denial vs post-send 401/403/429/5xx/redirect uncertainty, retryability, `-32601` call uncertainty, cancellation cleanup |
-| **Total** | **98** | |
+| **Total** | **115** | 10 PostgreSQL tests skip without `AIAGENT_TEST_PG_URL`. |
 
 ## 3. Canonical MCP-T coverage
 
@@ -144,13 +148,32 @@ durable state, Gateway integration or streaming work is complete.
 | R3-07 CPU/RSS/streaming/envelope bounds | PARTIAL | strict JSON, duplicate security headers, bounded buffered SSE and response caps exist; no streaming SSE proxy, parser differential fuzz or hard CPU/RSS limit. |
 | R3-08 Gateway/durable state | OPEN / BLOCKED | no Gateway registration, tenant-scoped model surface, PostgreSQL snapshot/policy store or ledger E2E. |
 
+## 4.3 Fourth-review (5076aff) B/C disposition
+
+Fourth review verdict: **REQUEST_CHANGES / IMPLEMENTED_PARTIAL / NOT MERGE_READY**. This pass implements the
+requested B (Authority/durable registry) and C (Gateway/Runtime) vertical slice locally, with PostgreSQL
+execution. It deliberately does not claim the remaining security/reliability gates.
+
+| Finding | Disposition | Evidence / remaining gap |
+|---|---|---|
+| R4-01 run-wide/durable/restart tombstone | IMPLEMENTED_PARTIAL | PG `mcp_run_authority` locks and run-wide revoke; revoke-before-first-pin; restart via a second `Database`; cross-tenant scope rejection; real executor send fence. Automatic terminal/lease-expiry transitions and production call sites remain open. |
+| R4-02 config/endpoint ABA prevention | IMPLEMENTED_PARTIAL | monotonic `config_epoch`, publish CAS/generation, pin records the epoch and rejects A→B→A; PG policy revision/digest CAS. Full credential/endpoint scope key and all admin write paths remain open. |
+| R4-03 policy authority/provenance | PARTIAL | `PolicySet` is immutable and has a stable set digest; PG policy records are server-digested, append-only and CAS-guarded. A server-authenticated human actor and real Sentinel provenance are not implemented. |
+| R4-04 deadline/send fence | PARTIAL | executor computes a deadline and re-resolves the pin immediately before send; admitted deadline handoff and proxy-side fence are not implemented. |
+| R4-05 real Sentinel permit issuance/consumption | OPEN | tests use a fake issuer; no real single-use consumption. |
+| R4-06 cancellation/ExceptionGroup | PARTIAL | cleanup is awaited before re-raise; real remote cancel and full mapping remain untested. |
+| R4-07 semantic write receipt | PARTIAL | non-empty structured result is required; no generic business-receipt semantics. |
+| R4-08 resource/stream bounds | PARTIAL | schema/result/SSE caps exist; no streaming proxy, fuzz or hard CPU/RSS bound. |
+| R4-09 Gateway/dynamic surface | IMPLEMENTED_PARTIAL | `submit_mcp` verifies claim/admission/task/workspace, pins through the authority, installs the admitted context before dispatch and uses a dynamic `ToolSpec`/ledger; a real Gateway test passes. The Runtime/Model Gateway still does not advertise MCP aliases to models. |
+
 ## 5. Not verified (must not be reported as Verified)
 
-- MCP PostgreSQL persistence, CAS/RLS and a numbered migration (blocked on PR #122). The repository's
-  existing migration suite was executed against local PostgreSQL 14 (12 passed), but no MCP schema exists
-  and PostgreSQL 16 parity was not exercised. The generation high-watermark and pin tombstones are
-  process-local.
-- Gateway registration/model-surface filtering and end-to-end `ToolGateway.submit → McpToolExecutor`.
+- Production MCP migration/bootstrap (blocked on PR #122). The standalone PG authority/RLS fixture was
+  executed on PostgreSQL 14; CI PostgreSQL 16 parity was not exercised. The in-memory store remains
+  process-local even though the opt-in PG authority is durable.
+- The model-visible dynamic MCP surface and Runtime/Model Gateway registration. The explicit
+  `ToolGateway.submit_mcp → McpToolExecutor` path was executed against PostgreSQL; the ordinary model
+  request path that would call it is still missing.
 - Real remote HTTPS MCP provider, OAuth refresh/revocation, redirects, DNS rebinding. The adapter does
   not terminate TLS; a reviewed Sentinel/proxy TLS-terminating connector is an unexecuted prerequisite,
   not proof that remote HTTPS is architecturally impossible.
@@ -172,5 +195,5 @@ PostgreSQL 14 URL (`AIAGENT_TEST_PG_URL=postgresql://postgres:ci@127.0.0.1:5432/
   uses POSIX `os.O_DIRECTORY`, which does not exist on Windows.
 
 These are not evidence of MCP adapter correctness, and they do not turn the PostgreSQL, browser or sandbox
-gates into PASS. The adapter-specific 98-test result above is the executed evidence for this change. This
+gates into PASS. The adapter-specific 115-test result above is the executed evidence for this change. This
 local run is not Linux/CI parity and is not PostgreSQL 16 parity.

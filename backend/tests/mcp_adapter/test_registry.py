@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 from aiagent_mcp_adapter.contracts import utc_now
 from aiagent_mcp_adapter.errors import ErrorCode, McpError
-from aiagent_mcp_adapter.registry_snapshot import SnapshotKey, SnapshotStore, ref_from_entry
+from aiagent_mcp_adapter.registry_snapshot import RunScope, SnapshotKey, SnapshotStore, ref_from_entry
 
 from .helpers import descriptor, entry, limits, snapshot
 
@@ -166,9 +166,10 @@ async def test_removed_then_reintroduced_descriptor_cannot_revive_old_pin() -> N
     absent = snapshot(
         entry(desc=descriptor("other"), generation=2),
         generation=2,
+        config_epoch=1,
     )
     await store.publish(absent, expected_generation=1)
-    third = snapshot(entry(generation=3), generation=3)
+    third = snapshot(entry(generation=3), generation=3, config_epoch=2)
     await store.publish(third, expected_generation=2)
 
     with pytest.raises(McpError) as err:
@@ -185,6 +186,7 @@ async def test_endpoint_change_invalidates_an_old_pin_even_with_same_surface() -
     second = snapshot(
         entry(generation=2),
         generation=2,
+        config_epoch=1,
         endpoint_fingerprint="sha256:different-endpoint",
     )
     await store.publish(second, expected_generation=1)
@@ -220,11 +222,111 @@ async def test_old_pin_is_denied_when_live_descriptor_changed() -> None:
     ref = ref_from_entry(first.entries[0])
     await store.pin_run(first, run_id="run-changed")
     changed = entry(desc=descriptor("echo", description="Changed semantics."), generation=2)
-    await store.publish(snapshot(changed, generation=2), expected_generation=1)
+    await store.publish(snapshot(changed, generation=2, config_epoch=1), expected_generation=1)
     with pytest.raises(McpError) as err:
         store.resolve_pinned("run-changed", ref)
     assert err.value.code is ErrorCode.POLICY_DENIED
     assert err.value.detail == "run_revoked"
+
+
+async def test_run_revoke_tombstones_providers_not_yet_pinned() -> None:
+    store = SnapshotStore(limits())
+    first = snapshot(entry(provider_id="provider-a"))
+    second = snapshot(entry(provider_id="provider-b"))
+    await store.publish(first, expected_generation=0)
+    await store.publish(second, expected_generation=0)
+    scope = RunScope(tenant_id="tenant-a", owner_user_id="owner-a", workspace_id="w-1", task_id="t-1")
+    await store.pin_run(first, run_id="run-wide", run_scope=scope)
+    await store.revoke_run("run-wide", run_scope=scope)
+
+    with pytest.raises(McpError) as err:
+        await store.pin_run(second, run_id="run-wide", run_scope=scope)
+    assert err.value.code is ErrorCode.POLICY_DENIED
+    assert err.value.detail == "run_revoked"
+
+
+async def test_revoke_before_first_pin_cannot_be_undone() -> None:
+    store = SnapshotStore(limits())
+    first = snapshot(entry())
+    await store.publish(first, expected_generation=0)
+    scope = RunScope(tenant_id="tenant-a", owner_user_id="owner-a", workspace_id="w-1", task_id="t-1")
+    await store.revoke_run("run-unpinned", run_scope=scope)
+    with pytest.raises(McpError) as err:
+        await store.pin_run(first, run_id="run-unpinned", run_scope=scope)
+    assert err.value.code is ErrorCode.POLICY_DENIED
+
+
+async def test_same_run_id_cannot_be_reused_by_another_scope() -> None:
+    store = SnapshotStore(limits())
+    first = snapshot(entry())
+    await store.publish(first, expected_generation=0)
+    await store.pin_run(
+        first,
+        run_id="run-scoped",
+        run_scope=RunScope(tenant_id="tenant-a", owner_user_id="owner-a", workspace_id="w-1", task_id="t-1"),
+    )
+    with pytest.raises(McpError) as err:
+        await store.pin_run(
+            first,
+            run_id="run-scoped",
+            run_scope=RunScope(tenant_id="tenant-b", owner_user_id="owner-b", workspace_id="w-2", task_id="t-2"),
+        )
+    assert err.value.code is ErrorCode.BINDING_MISMATCH
+    assert err.value.detail == "run_scope_mismatch"
+
+
+async def test_config_epoch_prevents_endpoint_aba_revival() -> None:
+    store = SnapshotStore(limits())
+    first = snapshot(entry(), config_epoch=1, endpoint_fingerprint="sha256:endpoint-a")
+    await store.publish(first, expected_generation=0)
+    await store.pin_run(first, run_id="run-aba")
+    changed = snapshot(
+        entry(generation=2),
+        generation=2,
+        config_epoch=2,
+        endpoint_fingerprint="sha256:endpoint-b",
+    )
+    await store.publish(changed, expected_generation=1)
+    restored = snapshot(
+        entry(generation=3),
+        generation=3,
+        config_epoch=3,
+        endpoint_fingerprint="sha256:endpoint-a",
+    )
+    await store.publish(restored, expected_generation=2)
+    with pytest.raises(McpError) as err:
+        store.resolve_pinned("run-aba", ref_from_entry(first.entries[0]))
+    assert err.value.code is ErrorCode.POLICY_DENIED
+    assert err.value.detail == "config_epoch_changed"
+
+
+async def test_config_epoch_cannot_move_backwards() -> None:
+    store = SnapshotStore(limits())
+    await store.publish(snapshot(entry(), config_epoch=5), expected_generation=0)
+    with pytest.raises(McpError) as err:
+        await store.publish(
+            snapshot(entry(generation=2), generation=2, config_epoch=4),
+            expected_generation=1,
+        )
+    assert err.value.code is ErrorCode.BINDING_MISMATCH
+    assert err.value.detail == "stale_config_epoch"
+
+
+async def test_config_epoch_must_advance_when_the_surface_changes() -> None:
+    store = SnapshotStore(limits())
+    await store.publish(snapshot(entry(), config_epoch=5), expected_generation=0)
+    with pytest.raises(McpError) as err:
+        await store.publish(
+            snapshot(
+                entry(generation=2),
+                generation=2,
+                config_epoch=5,
+                endpoint_fingerprint="sha256:endpoint-b",
+            ),
+            expected_generation=1,
+        )
+    assert err.value.code is ErrorCode.BINDING_MISMATCH
+    assert err.value.detail == "config_epoch_not_advanced"
 
 
 async def test_expired_pin_is_not_silently_re_pinned() -> None:

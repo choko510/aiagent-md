@@ -131,6 +131,7 @@ class RegistrySnapshot(BaseModel):
     provider_id: str
     generation: int = Field(ge=1)
     invalidation_epoch: int = Field(default=0, ge=0)
+    config_epoch: int = Field(default=0, ge=0)
     policy_revision: int = Field(ge=1)
     credential_version: int = Field(ge=1)
     protocol_revision: str
@@ -323,6 +324,7 @@ def snapshot_from_entries(
     ttl_s: float,
     now: datetime | None = None,
     invalidation_epoch: int = 0,
+    config_epoch: int = 0,
 ) -> RegistrySnapshot:
     created = now or utc_now()
     return RegistrySnapshot(
@@ -331,6 +333,7 @@ def snapshot_from_entries(
         provider_id=provider_id,
         generation=generation,
         invalidation_epoch=invalidation_epoch,
+        config_epoch=config_epoch,
         policy_revision=policy_revision,
         credential_version=credential_version,
         protocol_revision=protocol_revision,

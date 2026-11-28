@@ -120,34 +120,44 @@ Gateway execution path**. Two existing Gateway facts block a safe drop-in:
    tenant-scoped entry/destination from the current callback. It deliberately raises
    `ExecutorFailed("mcp_destination_requires_admitted_identity")` instead of guessing an origin.
 
-The integration layer must do one of the following under a separate reviewed change:
+The explicit C-slice entry point is now `ToolGateway.submit_mcp(claim, call_id, alias, args, admission=...,
+snapshot=..., entry=...)`. It verifies the claim/admission/task/workspace binding, pins through the durable
+authority when configured, installs the admitted `McpCallContext` before dispatch, resolves the destination
+from the pinned entry, and then uses the ordinary proposal/approval/budget/ledger path with a dynamic
+`ToolSpec`. The old `destination_for_tool` path remains **intentionally fail-closed**.
 
-- resolve the tenant-scoped alias and admitted identity before destination resolution (and pass a bound
-  request), then register a per-tenant dynamic tool source that is filtered before model exposure; or
-- change Gateway ordering so `executor.context` is populated before `destination_for_tool`, and add a
-  tenant-scoped dynamic registry rather than mutating global `TOOLS`.
+An approval continuation is supported: when `submit_mcp` returns `PENDING_APPROVAL`, the Gateway retains the
+dynamic spec/context in-process so the ordinary approval `submit` path can complete it. That retained binding
+is not restart-durable and must move into the same migration as the authority before production use.
 
-Until that change lands, calling `McpToolExecutor.destination_for_tool` is **intentionally fail-closed**.
-Do not work around this by calling the adapter directly from the model/runtime or by bypassing Sentinel.
+What is still missing is the model-visible surface: the Runtime/Model Gateway still exposes only the static
+`TOOLS`/`PROFILE_TOOLS` catalog, so a dynamic MCP alias is not yet advertised to a model. Do not solve that by
+mutating global `TOOLS` or by calling the adapter directly from the model/runtime.
 
 ## 5. Persistence status
 
 `SnapshotStore` is an in-memory, process-local reference implementation with CAS/TTL/pin/revoke semantics.
 It is adequate for the tested vertical slice but is **not** the production source of truth.
 
-PostgreSQL persistence is **BLOCKED_ON_PR_122**:
+A standalone PostgreSQL authority now exists in
+`packages/gateways/src/aiagent_gateways/mcp_authority.{py,sql}`. It implements durable run admission and
+run-wide revoke tombstones (including revoke before the first pin), provider/snapshot generations, monotonic
+config epochs, run pins, append-only policy records with CAS, and tenant RLS. `test_authority_pg.py` executes
+it against PostgreSQL, including a real `ToolGateway.submit_mcp` call and a real `McpToolExecutor`
+pin/send/revoke path.
+
+Formal migration integration is still **BLOCKED_ON_PR_122**:
 
 - `origin/main` currently owns schema version 28; PR #122 owns migration `0029_autonomous_development`.
 - This change must not add `0029`/`0030` to `backend/migrations` or edit shared migration numbering.
   The root `uv.lock` was regenerated only to add the new workspace package; resolve any conflict with
   PR #122 by regenerating, not by hand-editing dependency entries.
-- The package-local DDL and tenant/owner RLS policies are therefore not present in this PR. No
-  MCP-specific PostgreSQL/RLS test was executed. The repository's existing migration suite was executed
-  against a local PostgreSQL 14 instance (12 passed); this is not PostgreSQL 16 parity and does not verify
-  MCP persistence or RLS. Do not claim RLS verified.
+- The standalone DDL is applied explicitly by the fixture/bootstrap; it is not a numbered migration and is not
+  yet part of the production process bootstrap. Local execution used PostgreSQL 14; CI uses PostgreSQL 16.
+  This is not production verification.
 
-A follow-up must add package-local SQL and a numbered migration **after** PR #122 lands, with real
-PostgreSQL tests for tenant/owner isolation, CAS publish, TTL expiry and pinned-run resolution.
+A follow-up must move the DDL into the shared migration runner after PR #122 lands and wire the authority as
+the production owner of pins/tombstones/epochs.
 
 ## 6. Failure semantics
 
@@ -182,21 +192,25 @@ refusal through the adapter transport. They do not contact an external service.
 
 ## 8. Test evidence
 
-`98` adapter tests pass locally (Python 3.13, Windows). Detailed mapping is in
+`115` adapter tests pass locally (Python 3.13, Windows; `105` pass and `10` PostgreSQL tests skip without `AIAGENT_TEST_PG_URL`). Detailed mapping is in
 `docs/11-qa/mcp-adapter-verification.md`. This is local execution evidence only; it is not a production
 verification or a remote-provider certification.
 
 ## 9. Known limitations / follow-ups
 
-- Gateway registration and tenant-scoped dynamic tool surface (blocked as described in §4).
-- PostgreSQL snapshot/policy persistence, RLS and migration (blocked on PR #122).
+- Model-visible dynamic tool surface and Runtime/Model Gateway registration (blocked as described in §4).
+- Restart-durable approval binding for dynamic MCP intents (currently an in-process map).
+- Production PostgreSQL bootstrap/migration and process ownership (standalone authority and PG tests exist;
+  numbered migration remains blocked on PR #122).
+- Server-authenticated policy actor and real Sentinel permit issuance/consumption are not implemented; the
+  local policy digest is integrity evidence, not cryptographic authority.
 - Real `tools/list_changed` SSE delivery through a streaming proxy is not yet exercised; the current
   notification path is unit-tested with a callback. `EgressHttpTransport` buffers a complete response, so
   it cannot hold a long-lived GET SSE stream; a streaming egress connector is required for real
   server-initiated notifications.
-- The generation high-watermark, invalidation epoch and pin tombstones are process-local. A restart loses
-  them until the PostgreSQL-backed store is added; do not treat the in-memory store as a durable
-  anti-replay boundary.
+- The in-memory `SnapshotStore` remains process-local. The PostgreSQL authority is durable and restart-tested,
+  but is opt-in through `submit_mcp`/`admission`; do not treat the in-memory store as a durable anti-replay
+  boundary in production.
 - The Gateway-to-executor admitted-context/destination port and the tenant-scoped dynamic model surface
   remain unimplemented; the executor is not registered in the production Gateway path.
 - No real remote MCP/OAuth provider was contacted. The current egress path is absolute-form HTTP; the

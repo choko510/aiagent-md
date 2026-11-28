@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from aiagent_mcp_adapter.canonical import digest
 from aiagent_mcp_adapter.config import AdapterLimits, ProviderConfig
@@ -44,6 +44,8 @@ class McpCallContext:
     run_id: str
     intent_id: str
     arguments_digest: str
+    entry: ToolEntry | None = None
+    admission: Any | None = None
 
 
 @dataclass
@@ -53,6 +55,7 @@ class McpToolExecutor:
     providers: dict[str, ProviderConfig]
     limits: AdapterLimits
     telemetry: TelemetrySink
+    authority: Any = None
     context: dict[str, McpCallContext] = field(default_factory=dict)
 
     def destination(self) -> Destination | None:
@@ -75,6 +78,7 @@ class McpToolExecutor:
         run_id: str,
         intent_id: str,
         arguments_digest: str,
+        admission: Any | None = None,
     ) -> McpCallContext:
         key = (snapshot.tenant_id, snapshot.owner_user_id, snapshot.provider_id)
         if (entry.tenant_id, entry.owner_user_id, entry.provider_id) != key:
@@ -99,13 +103,18 @@ class McpToolExecutor:
             raise ExecutorFailed("mcp_credential_version_changed")
         if snapshot.endpoint_fingerprint != provider.endpoint_fingerprint:
             raise ExecutorFailed("mcp_endpoint_fingerprint_changed")
-        await self.store.pin_run(snapshot, run_id=run_id)
+        if self.authority is not None and admission is not None:
+            await asyncio.to_thread(self.authority.pin_run, admission, snapshot)
+        else:
+            await self.store.pin_run(snapshot, run_id=run_id)
         ctx = McpCallContext(
             effect_key=effect_key,
             tool_ref=ref_from_entry(entry),
             run_id=run_id,
             intent_id=intent_id,
             arguments_digest=arguments_digest,
+            entry=entry,
+            admission=admission,
         )
         self.context[effect_key] = ctx
         return ctx
@@ -117,7 +126,7 @@ class McpToolExecutor:
         if not permit:
             raise ExecutorFailed("mcp_permit_missing")
         try:
-            entry = self.store.resolve_pinned(ctx.run_id, ctx.tool_ref)
+            entry = self._resolve_pinned(ctx)
             provider = self._provider(entry.provider_id)
             self._validate_current(provider, entry, ctx)
             # Copy before any await: the caller's dict is untrusted mutable input, and the digest
@@ -153,9 +162,10 @@ class McpToolExecutor:
         async def on_list_changed() -> None:
             # A notification invalidates every pin for this provider. The run must refresh its
             # snapshot; continuing on an old ref is strictly forbidden.
-            await self.store.invalidate_pins(
-                SnapshotKey(provider.tenant_id, provider.owner_user_id, provider.provider_id)
-            )
+            key = SnapshotKey(provider.tenant_id, provider.owner_user_id, provider.provider_id)
+            if self.authority is not None:
+                await asyncio.to_thread(self.authority.invalidate_pins, key)
+            await self.store.invalidate_pins(key)
             self.telemetry.emit("mcp.tools.list_changed", {"provider_id": provider.provider_id})
 
         try:
@@ -226,6 +236,20 @@ class McpToolExecutor:
         # server-specific evidence recorded outside this adapter.
         return None
 
+    def _resolve_pinned(self, ctx: McpCallContext) -> ToolEntry:
+        if self.authority is not None and ctx.admission is not None:
+            return cast(ToolEntry, self.authority.resolve_pinned(ctx.admission, ctx.tool_ref))
+        return self.store.resolve_pinned(ctx.run_id, ctx.tool_ref)
+
+    def _pinned_endpoint(self, ctx: McpCallContext) -> str:
+        if self.authority is not None and ctx.admission is not None:
+            pinned = cast(ToolEntry, self.authority.resolve_pinned(ctx.admission, ctx.tool_ref))
+            state = self.authority.provider_state(
+                SnapshotKey(pinned.tenant_id, pinned.owner_user_id, pinned.provider_id)
+            )
+            return str(state["endpoint_fingerprint"])
+        return self.store.pinned_endpoint_fingerprint(ctx.run_id, ctx.tool_ref)
+
     def _provider(self, provider_id: str) -> ProviderConfig:
         provider = self.providers.get(provider_id)
         if provider is None:
@@ -236,7 +260,7 @@ class McpToolExecutor:
         """Fence the exact tools/call send against revocation, TTL, policy and endpoint changes."""
         if time.time() >= deadline_epoch_s:
             raise McpError(ErrorCode.BUDGET_EXCEEDED, "call_deadline_exceeded")
-        entry = self.store.resolve_pinned(ctx.run_id, ctx.tool_ref)
+        entry = self._resolve_pinned(ctx)
         provider = self._provider(entry.provider_id)
         if self.sessions.is_revoked(provider.provider_id):
             raise McpError(ErrorCode.POLICY_DENIED, "provider_revoked")
@@ -253,7 +277,7 @@ class McpToolExecutor:
             raise McpError(ErrorCode.POLICY_DENIED, "policy_revision_changed")
         if provider.credential_version != entry.credential_version:
             raise McpError(ErrorCode.CREDENTIAL_STALE, "credential_version_changed")
-        pinned_endpoint = self.store.pinned_endpoint_fingerprint(ctx.run_id, ctx.tool_ref)
+        pinned_endpoint = self._pinned_endpoint(ctx)
         if pinned_endpoint != provider.endpoint_fingerprint:
             raise McpError(ErrorCode.BINDING_MISMATCH, "endpoint_fingerprint_changed")
 

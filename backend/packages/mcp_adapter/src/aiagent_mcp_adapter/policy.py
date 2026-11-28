@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+from types import MappingProxyType
 from typing import Literal
 
 from .canonical import digest
@@ -67,13 +68,31 @@ class PolicySet:
     ) -> None:
         if revision < 1:
             raise ValueError("policy revision must be >= 1")
+        object.__setattr__(self, "_frozen", False)
         self.provider_id = provider_id
         self.tenant_id = tenant_id
         self.owner_user_id = owner_user_id
         self.revision = revision
         self.allowlist = allowlist
-        self._policies = dict(policies or {})
+        self._policies = MappingProxyType(dict(policies or {}))
         self.revoked = revoked
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if getattr(self, "_frozen", False):
+            raise AttributeError("PolicySet is immutable; produce a new revision")
+        object.__setattr__(self, name, value)
+
+    def set_digest(self) -> str:
+        return digest(
+            {
+                "provider_id": self.provider_id,
+                "revision": self.revision,
+                "allowlist": sorted(self.allowlist),
+                "revoked": sorted(self.revoked),
+                "records": sorted(p.record_digest for p in self._policies.values()),
+            }
+        )
 
     def decide(self, descriptor: ToolDescriptor) -> PolicyDecision:
         name = descriptor.source_name
