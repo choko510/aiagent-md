@@ -818,6 +818,7 @@ class SkillRegistry:
             if release.state is ReleaseState.REVOKED:
                 continue
             try:
+                assert_release_installable(release, release.scan)
                 self.resolve_dependencies(tenant_id, owner_user_id, release)
             except SkillError:
                 # A skill whose required dependency is disabled, revoked or moved is not discoverable.
@@ -837,6 +838,10 @@ class SkillRegistry:
                 continue
             dependency_release = self.store.get_release(tenant_id, installation.release_id)
             if dependency_release.state is ReleaseState.REVOKED:
+                continue
+            try:
+                assert_release_installable(dependency_release, dependency_release.scan)
+            except SkillError:
                 continue
             key = (dependency_release.manifest.name, dependency_release.manifest.version)
             enabled[key] = dependency_release
@@ -890,6 +895,10 @@ class SkillRegistry:
             release = self.store.get_release(tenant_id, dependency.release_id)
             if installation.effective is not InstallationState.ENABLED or release.state is ReleaseState.REVOKED:
                 raise ReleaseRevoked("pinned dependency is no longer enabled")
+            try:
+                assert_release_installable(release, release.scan)
+            except SkillError as exc:
+                raise ReleaseRevoked("pinned dependency scan evidence is not admissible") from exc
             if (
                 installation.release_id != dependency.release_id
                 or installation.skill_name != dependency.skill_name
@@ -941,6 +950,7 @@ class SkillRegistry:
                 raise ReleaseRevoked("installation is not enabled")
             if release.state is ReleaseState.REVOKED:
                 raise ReleaseRevoked("release is revoked")
+            assert_release_installable(release, release.scan)
             catalog = self.catalog(tenant_id, installation.owner_user_id)
             if installation.skill_name not in {entry.name for entry in catalog.all_entries()}:
                 raise SkillScopeViolation("Skill is not enabled")
@@ -984,6 +994,7 @@ class SkillRegistry:
         self._assert_live_installation(installation, pin)
         if release.state is ReleaseState.REVOKED:
             raise ReleaseRevoked("release is revoked")
+        assert_release_installable(release, release.scan)
         self._assert_dependencies_current(tenant_id, installation.owner_user_id, pin)
         if self.quarantine is None:
             raise QuarantineUnavailable("quarantine is not configured")
@@ -1021,6 +1032,7 @@ class SkillRegistry:
         self._assert_live_installation(installation, pin)
         if release.state is ReleaseState.REVOKED:
             raise ReleaseRevoked("pinned Skill is revoked")
+        assert_release_installable(release, release.scan)
         verify_run_pin(pin, installation=installation, release=release, snapshot=True)
         self._assert_dependencies_current(tenant_id, installation.owner_user_id, pin)
         assert_manifest_consistent(release, files)

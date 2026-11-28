@@ -169,7 +169,10 @@ def _validate_entry_metadata(info: zipfile.ZipInfo, kind: str) -> None:
     if kind == "dir":
         if file_type and not stat.S_ISDIR(mode):
             _reject("DIRECTORY_METADATA", "directory entry has a non-directory file type")
-        if info.file_size != 0 or info.compress_size != 0:
+        # A DEFLATE-encoded empty directory commonly has compress_size > 0 (the empty deflate block)
+        # while file_size is 0. Only declared payload bytes are unsafe; the archive-wide size limits
+        # still bound a junk compressed stream attached to a directory entry.
+        if info.file_size != 0:
             _reject("DIRECTORY_PAYLOAD", "directory entry carries payload bytes")
         return
     if file_type and not stat.S_ISREG(mode):
@@ -267,6 +270,10 @@ def inspect_zip(data: bytes, *, limits: BundleLimits | None = None, require_entr
         _validate_path_kinds([(path, kind) for path, kind, _info in described])
         for path, kind, info in described:
             if kind == "dir":
+                # Decompress an empty DEFLATE stream so CRC and the real zero-byte expansion are checked;
+                # a directory must not smuggle an unverified stream past the archive limits.
+                if info.compress_size and _read_entry(zf, info, limits):
+                    _reject("DIRECTORY_PAYLOAD", "directory entry expands to payload bytes")
                 continue
             declared_total += info.file_size
             if declared_total > limits.max_bundle_bytes:

@@ -182,6 +182,41 @@ def test_pinned_body_survives_update(tmp_path: Path) -> None:
     assert loaded.content_digest == release1.content_digest
 
 
+def test_missing_scan_evidence_is_denied_by_catalog_pin_and_load(tmp_path: Path) -> None:
+    from aiagent_skills.pinning import dependency_digest
+    from aiagent_skills.policy import validate_requested
+
+    reg, store, _ = registry(tmp_path)
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
+    installation_id = install_and_enable(reg, store, release_id)
+    release = store.get_release(TENANT, release_id)
+    cap = capability_digest(validate_requested(release.manifest.requested_capabilities))
+    pin = reg.pin_for_run(
+        tenant_id=TENANT,
+        run_id="run-before-scan-loss",
+        installation_id=installation_id,
+        capability_digest_value=cap,
+        dependency_digest_value=dependency_digest({}),
+    )
+    assert pin.release_id == release_id
+    store.put_release(replace(release, scan=None))
+    assert reg.catalog(TENANT, OWNER).all_entries() == ()
+    with pytest.raises(SkillError):
+        reg.pin_for_run(
+            tenant_id=TENANT,
+            run_id="run-after-scan-loss",
+            installation_id=installation_id,
+            capability_digest_value=cap,
+            dependency_digest_value=dependency_digest({}),
+        )
+    with pytest.raises(SkillError):
+        reg.load_pinned_body(
+            tenant_id=TENANT,
+            run_id="run-before-scan-loss",
+            installation_id=installation_id,
+        )
+
+
 def test_update_disable_then_reenable_does_not_revive_old_pin(tmp_path: Path) -> None:
     reg, store, _ = registry(tmp_path)
     v1 = ingest(reg, make_zip({"SKILL.md": skill_md(version="1.0.0")}))
@@ -716,6 +751,23 @@ def test_scan_evidence_is_strict_and_coverage_binds_disclosure(tmp_path: Path) -
     wire = release.scan.to_wire()
     restored = restore_scan(wire, content_digest=release.content_digest, expected_digest=release.scan_digest)
     assert restored == release.scan
+    expected = tuple((item.relative_path, item.sha256, item.byte_size) for item in release.manifest.files)
+    assert (
+        restore_scan(
+            wire,
+            content_digest=release.content_digest,
+            expected_digest=release.scan_digest,
+            expected_files=expected,
+        )
+        == release.scan
+    )
+    with pytest.raises(ScanEvidenceInvalid):
+        restore_scan(
+            wire,
+            content_digest=release.content_digest,
+            expected_digest=release.scan_digest,
+            expected_files=tuple(item for item in expected if item[0] != "notes.rst"),
+        )
     for broken in (
         {**wire, "complete": "false"},
         {**wire, "truncated": True},
@@ -749,6 +801,7 @@ def test_postgres_scan_loader_rejects_tampered_or_empty_evidence(tmp_path: Path)
         "scan": release.scan.to_wire(),
         "scan_digest": release.scan_digest,
         "content_digest": release.content_digest,
+        "manifest": release.manifest.to_wire(),
     }
     assert PostgresSkillStore._scan(row, content_digest=release.content_digest) == release.scan
     assert PostgresSkillStore._scan({"scan": {}}, content_digest=release.content_digest) is None
@@ -764,6 +817,19 @@ def test_scan_marks_invalid_utf8_as_uncovered_without_disclosure(tmp_path: Path)
     assert release.scan is not None
     assert ("notes.md", "invalid-utf8") in release.scan.uncovered
     assert not release.scan.allows_disclosure("notes.md")
+
+
+def test_zip_accepts_a_deflated_empty_directory() -> None:
+    from aiagent_skills.bundle import inspect_zip
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as handle:
+        handle.writestr("SKILL.md", "---\nname: demo\n---")
+        directory = zipfile.ZipInfo("assets/")
+        directory.external_attr = 0o40755 << 16
+        handle.writestr(directory, b"")
+    bundle = inspect_zip(buffer.getvalue())
+    assert bundle.files == {"SKILL.md": b"---\nname: demo\n---"}
 
 
 def test_zip_directory_entries_cannot_carry_payload_or_regular_file_type() -> None:

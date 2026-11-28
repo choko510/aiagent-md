@@ -416,10 +416,13 @@ class PostgresSkillStore:
         data = row.get("scan")
         if not isinstance(data, dict) or not data:
             return None
+        manifest = manifest_from_wire(row["manifest"])
+        expected = tuple((item.relative_path, item.sha256, item.byte_size) for item in manifest.files)
         return restore_scan(
             data,
             content_digest=content_digest,
             expected_digest=str(row["scan_digest"]),
+            expected_files=expected,
         )
 
     @staticmethod

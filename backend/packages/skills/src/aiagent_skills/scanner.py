@@ -20,6 +20,7 @@ ENGINE_VERSION = "skill-scan/1"
 SCAN_SCHEMA_VERSION = 1
 SCAN_LIMITATIONS = "A scanner PASS is not a proof of safety; review the findings and source."
 MAX_FINDINGS = 500
+_UNCOVERED_REASONS = frozenset({"invalid-utf8", "script-review-only", "unsupported-media", "truncated"})
 
 
 @dataclass(frozen=True)
@@ -336,8 +337,14 @@ def restore_scan(
     *,
     content_digest: str,
     expected_digest: str,
+    expected_files: tuple[tuple[str, str, int], ...] | None = None,
 ) -> ScanResult:
-    """Rebuild saved scan evidence and fail closed on any inconsistency or old schema."""
+    """Rebuild saved scan evidence and fail closed on any inconsistency or old schema.
+
+    When `expected_files` is supplied (the trusted manifest file list as path, sha256, byte_size),
+    coverage must be an exact, disjoint partition of it. A self-consistent scan of a different file
+    set is not evidence for this release.
+    """
     evidence = _exact_keys(
         data,
         {
@@ -355,7 +362,7 @@ def restore_scan(
         },
         "scan evidence",
     )
-    if evidence["schemaVersion"] != SCAN_SCHEMA_VERSION:
+    if type(evidence["schemaVersion"]) is not int or evidence["schemaVersion"] != SCAN_SCHEMA_VERSION:
         raise ScanEvidenceInvalid("unsupported scan evidence schema")
     engine_version = evidence["engineVersion"]
     if not isinstance(engine_version, str) or engine_version != ENGINE_VERSION:
@@ -380,11 +387,21 @@ def restore_scan(
     for item in raw_uncovered:
         entry = _exact_keys(item, {"path", "reason"}, "scan gap")
         path, reason = entry["path"], entry["reason"]
-        if not isinstance(path, str) or not path or not isinstance(reason, str) or not reason:
+        if not isinstance(path, str) or not path or not isinstance(reason, str) or reason not in _UNCOVERED_REASONS:
             raise ScanEvidenceInvalid("scan gap is malformed")
         uncovered.append((path, reason))
+    if complete and any(reason == "truncated" for _path, reason in uncovered):
+        raise ScanEvidenceInvalid("complete scan evidence claims truncation")
+    if not complete and not any(reason == "truncated" for _path, reason in uncovered):
+        raise ScanEvidenceInvalid("incomplete scan evidence has no truncated file")
     if uncovered != sorted(set(uncovered)) or {path for path, _reason in uncovered} & set(covered):
         raise ScanEvidenceInvalid("scan gaps are not canonical")
+    if expected_files is not None:
+        expected_paths = {path for path, _sha, _size in expected_files}
+        if len(expected_paths) != len(expected_files):
+            raise ScanEvidenceInvalid("trusted manifest file list is not unique")
+        if set(covered) | {path for path, _reason in uncovered} != expected_paths:
+            raise ScanEvidenceInvalid("scan coverage does not partition the manifest file list")
     raw_findings = evidence["findings"]
     if not isinstance(raw_findings, list) or len(raw_findings) > MAX_FINDINGS:
         raise ScanEvidenceInvalid("scan findings are missing or exceed the cap")
@@ -415,9 +432,9 @@ def restore_scan(
         if not isinstance(path, str) or not path or not isinstance(rule_id, str) or not rule_id:
             raise ScanEvidenceInvalid("scan finding identity is malformed")
         line, column = finding["line"], finding["column"]
-        if line is not None and (not isinstance(line, int) or line < 1):
+        if line is not None and (type(line) is not int or line < 1):
             raise ScanEvidenceInvalid("scan finding line is malformed")
-        if column is not None and (not isinstance(column, int) or column < 1):
+        if column is not None and (type(column) is not int or column < 1):
             raise ScanEvidenceInvalid("scan finding column is malformed")
         try:
             severity = Severity(finding["severity"])

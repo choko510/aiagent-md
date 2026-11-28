@@ -313,3 +313,34 @@ capability and owner-aware RLS (R4-05), durable prepare/recovery (R4-06), non-te
 (R4-08/R4-10), manifest/catalog remaining strictness (R4-11/R4-12), and the Slice B runtime wiring (run-keyed graph,
 Gateway-mediated Skill loading, per-run catalog). The runtime still builds one static graph per profile with a static
 `/skills/` route; no per-run Skill behavior is claimed.
+## 12. Fifth-review follow-up (R5, still Draft — not B0/B1 complete)
+
+This pass starts from `6287da8`. It does **not** claim `CODE_READY`, `MERGE_READY`, or runtime
+integration. The fifth review requires B0 authority/DB and B1 one-Skill vertical integration; those remain
+unimplemented and are not hidden behind a feature flag.
+
+Implemented locally in this pass:
+
+- **R5-05 PARTIAL — one admission gate:** `assert_release_installable` is now also called by the enabled
+  catalog, dependency resolution, dependency-snapshot validation, pin creation/replay, and body load. A missing or
+  tampered scan evidence row cannot be advertised, pinned, or disclosed even if an ENABLED installation row survives
+  an internal restore. This is not yet a Gateway-effective authority or a checkpoint-restore fence.
+- **R5-06 PARTIAL — coverage partition:** PostgreSQL scan restore now receives the trusted manifest file list and
+  requires covered + uncovered to be an exact path partition. Uncovered reasons are a closed enum, `truncated`
+  must agree with `complete`, and schema/line/column reject bool-as-int. Hash/size/media binding into the scan
+  digest, rule identity/version checks, and finding locators remain open.
+- **R5-07 FIXED_LOCAL — DEFLATE empty directory:** a directory may declare zero uncompressed bytes while its
+  compressed stream is non-empty. The archive reader now decompresses that bounded stream, checks CRC and real
+  zero-byte expansion, and still rejects declared payload bytes, non-directory types, and oversized streams.
+  A standard-library `ZIP_DEFLATED` empty-directory fixture is included.
+
+Open after R5: persisted review plan/human decision/single-use consume and canonical command reservation (R5-01/02);
+same-connection Run lease/attempt fence and owner/workspace SQL enforcement (R5-03); Gateway-effective capability and
+exact closure approval (R5-04); hash/size/media and ruleset evidence (R5-06 remainder); quarantine preview durability,
+ACL/reparse, bounded read, GC (R5-08); prepare outside the tenant lock (R5-09); and the whole B1 runtime path (R5-10).
+The runtime still builds one static graph per profile and serves the static `/skills/` route. No per-Run catalog,
+pin consumption, Gateway-mediated Skill body read, or model-driven Skill test exists.
+
+Local focused run: `uv run pytest packages/skills/tests tests/test_skill_api.py -q` (64 passed). Full local backend
+suite: 277 passed / 396 skipped / 4 environment failures (no local PostgreSQL and Windows `O_DIRECTORY`). PostgreSQL
+concurrency/fault evidence remains CI-only.
