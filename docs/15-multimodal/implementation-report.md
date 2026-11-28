@@ -145,6 +145,8 @@ $env:PYTHONPATH='packages/multimodal/src'
 
 結果: ruff all checks passed、mypy `Success: no issues found in 35 source files`（`packages/multimodal/src` + `packages/api/src`）。
 
+GitHub Actions（HEAD `155d94e`）: 12 check-runs all success。main run `46169472139`（static、host-verification、runtime-faults、integration py3.12/py3.13、cell-and-compose）を含む。CIは統合試験であり、実parser jail/VM・悪性corpus・現HEADブラウザE2Eの証拠ではない。
+
 ### 4.3 Web build
 
 ```powershell
