@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Component, Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -52,14 +54,63 @@ pub enum GitHead {
 pub struct WorkspaceRoot {
     root: Dir,
     nonce: [u8; 32],
-    local_paths: HashMap<String, LocalCandidate>,
+    cache: Arc<(Mutex<CandidateCache>, Condvar)>,
+    reaper: Option<JoinHandle<()>>,
     generation: u64,
+}
+
+#[derive(Default)]
+struct CandidateCache {
+    paths: HashMap<String, LocalCandidate>,
     valid_until: Option<Instant>,
+    stopped: bool,
 }
 
 struct LocalCandidate {
     path: PathBuf,
     dir: Dir,
+}
+
+impl Drop for WorkspaceRoot {
+    fn drop(&mut self) {
+        let (lock, signal) = &*self.cache;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stopped = true;
+        state.paths.clear();
+        signal.notify_all();
+        drop(state);
+        if let Some(handle) = self.reaper.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn reap_candidates(cache: Arc<(Mutex<CandidateCache>, Condvar)>) {
+    let (lock, signal) = &*cache;
+    let Ok(mut state) = lock.lock() else { return };
+    loop {
+        if state.stopped {
+            return;
+        }
+        match state.valid_until {
+            Some(deadline) if Instant::now() >= deadline => {
+                state.paths.clear();
+                state.valid_until = None;
+            }
+            Some(deadline) => {
+                let Ok((next, _)) =
+                    signal.wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                else {
+                    return;
+                };
+                state = next;
+            }
+            None => {
+                let Ok(next) = signal.wait(state) else { return };
+                state = next;
+            }
+        }
+    }
 }
 
 impl WorkspaceRoot {
@@ -78,19 +129,25 @@ impl WorkspaceRoot {
             return Err("SENSITIVE_ROOT_DENIED");
         }
         let root = open_root(path)?;
+        let nonce = crate::security::random_bytes().map_err(|_| "RANDOM_UNAVAILABLE")?;
+        let cache = Arc::new((Mutex::new(CandidateCache::default()), Condvar::new()));
+        let worker_cache = Arc::clone(&cache);
+        let reaper = thread::Builder::new()
+            .name("device-candidate-expiry".into())
+            .spawn(move || reap_candidates(worker_cache))
+            .map_err(|_| "EXPIRY_WORKER_UNAVAILABLE")?;
         Ok(Self {
             root,
-            nonce: crate::security::random_bytes().map_err(|_| "RANDOM_UNAVAILABLE")?,
-            local_paths: HashMap::new(),
+            nonce,
+            cache,
+            reaper: Some(reaper),
             generation: 0,
-            valid_until: None,
         })
     }
 
     /// Returns pathless local metadata only. No project content is read or sent.
     pub fn discover(&mut self) -> Result<Vec<ProjectCandidate>, &'static str> {
-        self.local_paths.clear();
-        self.valid_until = None;
+        self.invalidate_candidates()?;
         self.generation = self
             .generation
             .checked_add(1)
@@ -120,40 +177,78 @@ impl WorkspaceRoot {
             candidate.observed_at_ms = observed;
         }
         out.sort_by(|a, b| a.candidate_id.cmp(&b.candidate_id));
-        self.local_paths = paths;
-        self.valid_until = Some(Instant::now() + Duration::from_secs(60));
+        let (lock, signal) = &*self.cache;
+        let mut state = lock.lock().map_err(|_| "CANDIDATE_CACHE_UNAVAILABLE")?;
+        state.paths = paths;
+        state.valid_until = Some(Instant::now() + Duration::from_secs(60));
+        signal.notify_all();
         Ok(out)
     }
 
+    /// Called for local Stop, account switch, or root removal; closes candidates.
+    pub fn invalidate_candidates(&self) -> Result<(), &'static str> {
+        let (lock, signal) = &*self.cache;
+        let mut state = lock.lock().map_err(|_| "CANDIDATE_CACHE_UNAVAILABLE")?;
+        state.paths.clear();
+        state.valid_until = None;
+        signal.notify_all();
+        Ok(())
+    }
+
     /// Local display only: never send to Cloud or use as a file-open authority.
-    pub fn local_relative_path(&self, candidate_id: &str, generation: u64) -> Option<&Path> {
+    pub fn local_relative_path(&self, candidate_id: &str, generation: u64) -> Option<PathBuf> {
+        let state = self.cache.0.lock().ok()?;
         if generation != self.generation
-            || self
+            || state
                 .valid_until
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
             return None;
         }
-        self.local_paths
+        state
+            .paths
             .get(candidate_id)
-            .map(|candidate| candidate.path.as_path())
+            .map(|candidate| candidate.path.clone())
     }
 
     /// Uses the directory handle retained from discovery, not a reopened path.
     /// The result is an observation, never a source-revision or execution grant.
     pub fn probe_git(&self, candidate_id: &str, generation: u64) -> Result<GitHead, &'static str> {
+        let dir = {
+            let state = self
+                .cache
+                .0
+                .lock()
+                .map_err(|_| "CANDIDATE_CACHE_UNAVAILABLE")?;
+            if generation != self.generation
+                || state
+                    .valid_until
+                    .is_none_or(|deadline| Instant::now() >= deadline)
+            {
+                return Err("STALE_CANDIDATE");
+            }
+            state
+                .paths
+                .get(candidate_id)
+                .ok_or("UNKNOWN_CANDIDATE")?
+                .dir
+                .try_clone()
+                .map_err(|_| "DISCOVERY_IO")?
+        };
+        let result = crate::git_probe::observe(&dir);
+        let state = self
+            .cache
+            .0
+            .lock()
+            .map_err(|_| "CANDIDATE_CACHE_UNAVAILABLE")?;
         if generation != self.generation
-            || self
+            || state
                 .valid_until
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
             return Err("STALE_CANDIDATE");
         }
-        let candidate = self
-            .local_paths
-            .get(candidate_id)
-            .ok_or("UNKNOWN_CANDIDATE")?;
-        Ok(crate::git_probe::observe(&candidate.dir))
+        Ok(result)
     }
 }
 
@@ -418,7 +513,7 @@ mod tests {
         assert_eq!(found[0].dirty_state, "UNKNOWN_DIRTY_STATE");
         assert_eq!(
             ws.local_relative_path(&found[0].candidate_id, found[0].generation),
-            Some(Path::new("demo"))
+            Some(PathBuf::from("demo"))
         );
         assert!(!format!("{found:?}").contains("demo"));
         let next = ws.discover().unwrap();
@@ -427,7 +522,11 @@ mod tests {
         assert!(ws
             .local_relative_path(&found[0].candidate_id, found[0].generation)
             .is_none());
-        ws.valid_until = Some(Instant::now());
+        {
+            let mut state = ws.cache.0.lock().unwrap();
+            state.valid_until = Some(Instant::now());
+            ws.cache.1.notify_all();
+        }
         assert!(ws
             .local_relative_path(&next[0].candidate_id, next[0].generation)
             .is_none());
@@ -444,9 +543,42 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(
             ws.local_relative_path(&found[0].candidate_id, found[0].generation),
-            Some(Path::new("開発プロジェクト"))
+            Some(PathBuf::from("開発プロジェクト"))
         );
         assert!(!format!("{found:?}").contains("開発"));
+    }
+
+    #[test]
+    fn candidate_handles_are_released_after_expiry_and_invalidation() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("demo");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("Cargo.toml"), b"").unwrap();
+        let mut ws = WorkspaceRoot::open_selected(root.path()).unwrap();
+        let found = ws.discover().unwrap();
+        {
+            let mut state = ws.cache.0.lock().unwrap();
+            assert_eq!(state.paths.len(), 1);
+            state.valid_until = Some(Instant::now() + Duration::from_millis(30));
+            ws.cache.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if ws.cache.0.lock().unwrap().paths.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expiry worker did not release candidates"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ws
+            .local_relative_path(&found[0].candidate_id, found[0].generation)
+            .is_none());
+        ws.discover().unwrap();
+        ws.invalidate_candidates().unwrap();
+        assert!(ws.cache.0.lock().unwrap().paths.is_empty());
     }
 
     #[cfg(unix)]
