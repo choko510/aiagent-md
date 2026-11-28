@@ -425,7 +425,7 @@ mod windows {
     use super::*;
     use crate::security::{
         current_user_sid, protect_identity_key, random_bytes, restrict_path_owner_only,
-        unprotect_identity_key, verify_owner_only_acl,
+        unprotect_identity_key, verify_file_owner_only_acl, verify_owner_only_acl,
     };
     use std::{
         fs::{self, OpenOptions},
@@ -527,7 +527,7 @@ mod windows {
             .file_attributes()
             & FILE_ATTRIBUTE_REPARSE_POINT
             != 0
-            || !verify_owner_only_acl(&temporary.0).map_err(|_| "STORE_ACL_FAILED")?
+            || !verify_file_owner_only_acl(&file).map_err(|_| "STORE_ACL_FAILED")?
         {
             return Err("STORE_ACL_FAILED");
         }
@@ -566,7 +566,7 @@ mod windows {
             || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || meta.len() > 4096
             || links != 1
-            || !verify_owner_only_acl(&path).map_err(|_| "STORE_ACL_FAILED")?
+            || !verify_file_owner_only_acl(&file).map_err(|_| "STORE_ACL_FAILED")?
         {
             return Err("STORE_ACL_FAILED");
         }
@@ -907,5 +907,19 @@ mod tests {
         assert!(store.load(binding.clone()).is_err());
         std::fs::remove_file(leftover).unwrap();
         assert_eq!(store.load(binding).unwrap().public_key(), winner);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn acl_check_uses_open_file_after_path_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let moved = dir.path().join("moved");
+        std::fs::write(&path, b"fixture").unwrap();
+        crate::security::restrict_path_owner_only(&path, false).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(!path.exists());
+        assert!(crate::security::verify_file_owner_only_acl(&file).unwrap());
     }
 }

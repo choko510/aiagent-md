@@ -81,6 +81,11 @@ pub fn verify_owner_only_acl(path: &Path) -> Result<bool, String> {
 }
 
 #[cfg(windows)]
+pub(crate) fn verify_file_owner_only_acl(file: &std::fs::File) -> Result<bool, String> {
+    windows_acl::verify_file_owner_only(file)
+}
+
+#[cfg(windows)]
 pub(crate) fn current_user_sid() -> Result<String, String> {
     windows_acl::current_user_sid_string()
 }
@@ -674,6 +679,16 @@ mod windows_acl {
             pp_sacl: *mut *mut c_void,
             pp_security_descriptor: *mut *mut c_void,
         ) -> u32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
     }
 
     const TOKEN_QUERY: u32 = 0x0008;
@@ -838,7 +853,6 @@ mod windows_acl {
     }
 
     pub fn verify_owner_only(path: &Path) -> Result<bool, String> {
-        let user_sid = current_user_sid_bytes()?;
         let path_w = wide(path.as_os_str());
         let mut sd: *mut c_void = core::ptr::null_mut();
         let mut owner: *mut c_void = core::ptr::null_mut();
@@ -858,6 +872,34 @@ mod windows_acl {
             return Err(format!("GetNamedSecurityInfoW failed: error {rc}"));
         }
         let _sd_guard = LocalGuard(sd);
+        verify_descriptor(sd, owner)
+    }
+
+    pub fn verify_file_owner_only(file: &std::fs::File) -> Result<bool, String> {
+        use std::os::windows::io::AsRawHandle;
+        let mut sd: *mut c_void = core::ptr::null_mut();
+        let mut owner: *mut c_void = core::ptr::null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("GetSecurityInfo failed: error {rc}"));
+        }
+        let _sd_guard = LocalGuard(sd);
+        verify_descriptor(sd, owner)
+    }
+
+    fn verify_descriptor(sd: *mut c_void, owner: *mut c_void) -> Result<bool, String> {
+        let user_sid = current_user_sid_bytes()?;
         if owner.is_null() || unsafe { EqualSid(owner, user_sid.as_ptr().cast()) } == 0 {
             return Ok(false);
         }
