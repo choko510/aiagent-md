@@ -24,6 +24,7 @@ from backend.device_gateway.connections import (
     ConnectionService,
     connection_proof_bytes,
 )
+from backend.device_gateway.maintenance import run_cleanup
 from backend.device_gateway.pairing import (
     PairingRejected,
     PairingService,
@@ -259,6 +260,75 @@ def service() -> Iterator[PairingService]:
 
 def make_scope() -> Scope:
     return Scope(str(uuid.uuid4()), str(uuid.uuid4()))
+
+
+def test_cleanup_is_scoped_bounded_and_skips_locked_rows(service: PairingService) -> None:
+    owner, other = make_scope(), make_scope()
+    first, second, foreign = service.begin(owner), service.begin(owner), service.begin(other)
+    identity_id, _, _, _ = registered_device(service, owner)
+    challenge = ConnectionService(service, 1).challenge(
+        owner.tenant_id, owner.user_id, identity_id, ConnectionChannel()
+    )
+    for scope in (owner, other):
+        with service._connect() as conn, conn.transaction():
+            service._scope(conn, scope.tenant_id, scope.user_id)
+            conn.execute(
+                "UPDATE device_gateway.pairing_requests SET issued_ms=0, expires_ms=1 WHERE state <> 'CONSUMED'"
+            )
+            conn.execute("UPDATE device_gateway.connection_challenges SET issued_ms=0, expires_ms=1")
+    with service._connect() as conn, conn.transaction():
+        service._scope(conn, owner.tenant_id, owner.user_id)
+        conn.execute("SELECT id FROM device_gateway.pairing_requests WHERE id=%s FOR UPDATE", (first.pairing_id,))
+        assert service.cleanup_expired(owner, limit=1) == (1, 1)
+        assert service.status(owner, first.pairing_id).state == "EXPIRED"
+    assert service.cleanup_expired(owner, limit=1) == (1, 0)
+    for ticket in (first, second):
+        with pytest.raises(PairingRejected):
+            service.status(owner, ticket.pairing_id)
+    assert service.status(other, foreign.pairing_id).state == "EXPIRED"
+    assert service.cleanup_expired(other, limit=1) == (1, 0)
+    # The consumed request and registered identity remain reconciliation evidence.
+    with service._connect() as conn, conn.transaction():
+        service._scope(conn, owner.tenant_id, owner.user_id)
+        assert (
+            conn.execute("SELECT count(*) AS n FROM device_gateway.pairing_requests WHERE state='CONSUMED'").fetchone()[
+                "n"
+            ]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM device_gateway.device_identities WHERE id=%s", (identity_id,)
+            ).fetchone()["n"]
+            == 1
+        )
+    assert challenge.expires_ms > 0
+    for invalid in (0, 101, True):
+        with pytest.raises(ValueError):
+            service.cleanup_expired(owner, invalid)
+
+
+def test_cleanup_worker_is_finite_and_honors_stop(service: PairingService, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = make_scope()
+    calls = []
+    original = service.cleanup_expired
+
+    def record(scope, limit):
+        calls.append((scope, limit))
+        return original(scope, limit)
+
+    monkeypatch.setattr(service, "cleanup_expired", record)
+
+    async def exercise() -> None:
+        stopped = asyncio.Event()
+        stopped.set()
+        await run_cleanup(service, owner, stopped, interval_seconds=1, max_cycles=1)
+        await run_cleanup(service, owner, asyncio.Event(), interval_seconds=1, max_cycles=1)
+        with pytest.raises(ValueError):
+            await run_cleanup(service, owner, asyncio.Event(), max_cycles=0)
+
+    asyncio.run(exercise())
+    assert calls == [(owner, 100)]
 
 
 def test_pairing_lock_wait_is_bounded(service: PairingService) -> None:

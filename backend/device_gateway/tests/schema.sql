@@ -61,6 +61,8 @@ CREATE TABLE device_gateway.connection_sessions (
   valid boolean NOT NULL DEFAULT true,
   FOREIGN KEY (tenant_id, owner_id, identity_id) REFERENCES device_gateway.device_identities (tenant_id, owner_id, id)
 );
+CREATE INDEX pairing_expiry_fixture_idx ON device_gateway.pairing_requests (tenant_id, owner_id, expires_ms, id);
+CREATE INDEX challenge_expiry_fixture_idx ON device_gateway.connection_challenges (tenant_id, owner_id, expires_ms, identity_id);
 ALTER TABLE device_gateway.pairing_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE device_gateway.pairing_requests FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_pairing ON device_gateway.pairing_requests

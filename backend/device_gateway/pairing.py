@@ -24,6 +24,7 @@ from psycopg.rows import dict_row
 
 TTL_MS = 120_000
 MAX_FAILURES = 5
+EXPIRED_RETENTION_MS = 24 * 60 * 60 * 1000
 DOMAIN = b"aiagent-device-pairing-proof-candidate-v1"
 
 
@@ -205,6 +206,35 @@ class PairingService:
 
     def _connect(self) -> psycopg.Connection:
         return psycopg.connect(self._dsn, autocommit=True, row_factory=dict_row, connect_timeout=5)
+
+    def cleanup_expired(self, scope: AuthenticatedScope, limit: int = 100) -> tuple[int, int]:
+        """Bounded maintenance for a trusted owner scope; consumed evidence is retained.
+
+        Not scheduled or exposed by the development listener. A production caller
+        must derive scope from trusted administration and set a retention policy.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid cleanup limit")
+        with self._connect() as conn, conn.transaction():
+            self._scope(conn, scope.tenant_id, scope.user_id)
+            now = self._now(conn)
+            cutoff = now - EXPIRED_RETENTION_MS
+            pairings = conn.execute(
+                "WITH candidates AS (SELECT id FROM device_gateway.pairing_requests "
+                "WHERE tenant_id=%s AND owner_id=%s AND state<>'CONSUMED' AND issued_ms<=%s AND expires_ms<=%s "
+                "ORDER BY expires_ms,id FOR UPDATE SKIP LOCKED LIMIT %s) "
+                "DELETE FROM device_gateway.pairing_requests p USING candidates c WHERE p.id=c.id RETURNING p.id",
+                (scope.tenant_id, scope.user_id, now, cutoff, limit),
+            ).fetchall()
+            challenges = conn.execute(
+                "WITH candidates AS (SELECT identity_id,channel_digest FROM device_gateway.connection_challenges "
+                "WHERE tenant_id=%s AND owner_id=%s AND issued_ms<=%s AND expires_ms<=%s "
+                "ORDER BY expires_ms,identity_id,channel_digest FOR UPDATE SKIP LOCKED LIMIT %s) "
+                "DELETE FROM device_gateway.connection_challenges p USING candidates c "
+                "WHERE p.identity_id=c.identity_id AND p.channel_digest=c.channel_digest RETURNING p.identity_id",
+                (scope.tenant_id, scope.user_id, now, cutoff, limit),
+            ).fetchall()
+        return len(pairings), len(challenges)
 
     @staticmethod
     def _scope(conn: psycopg.Connection, tenant: str, owner: str) -> None:
