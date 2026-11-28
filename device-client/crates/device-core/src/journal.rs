@@ -525,6 +525,39 @@ impl LocalJournal {
         })
         .transpose()
     }
+
+    /// A final simulator admission check, not an atomic OS-delivery fence.
+    pub fn check_before_delivery(&self, intent_id: &str) -> Result<(), String> {
+        if !self.started_here.contains(intent_id) {
+            return Err("effect not owned by this journal instance".into());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        verify_effect_integrity(&tx, &self.master_key, &self.scope_hash)?;
+        let (stopped, revoked, sealed): (i64, i64, String) = tx
+            .query_row(
+                "SELECT stopped, revoked, audit_json FROM local_control WHERE scope_hash=?1",
+                params![self.scope_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| "MISSING_LOCAL_CONTROL")?;
+        if is_legacy_payload(&sealed) {
+            return Err("LEGACY_CONTROL_REQUIRES_MIGRATION".into());
+        }
+        let raw = open_payload(&self.master_key, &self.scope_hash, "local_control", &sealed)?;
+        let payload: SealedControlPayload =
+            serde_json::from_slice(&raw).map_err(|_| "invalid control envelope")?;
+        if payload.v != 2 || payload.stopped != (stopped != 0) || payload.revoked != (revoked != 0)
+        {
+            return Err("tampered local_control flags or unsupported version".into());
+        }
+        if payload.stopped || payload.revoked {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        Ok(())
+    }
     pub fn precheck(
         &self,
         intent_id: &str,
@@ -1021,6 +1054,47 @@ mod tests {
             .query_row("SELECT count(*) FROM used_permits", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn stop_after_started_is_observed_before_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let scope = Scope {
+            os_user: "u".into(),
+            tenant_id: "t".into(),
+            owner_user_id: "o".into(),
+            device_identity_id: "i".into(),
+            device_id: "d".into(),
+        };
+        let mut writer = LocalJournal::open(&path, &scope).unwrap();
+        writer
+            .save_control(&ControlRecord {
+                stopped: false,
+                revoked: false,
+                audit: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            writer
+                .begin("intent", "fingerprint", "1", "grant", "permit")
+                .unwrap(),
+            BeginResult::StartedNew
+        );
+        let mut other = LocalJournal::open(&path, &scope).unwrap();
+        other
+            .save_control(&ControlRecord {
+                stopped: true,
+                revoked: false,
+                audit: vec!["STOP".into()],
+            })
+            .unwrap();
+        assert_eq!(
+            writer.check_before_delivery("intent").unwrap_err(),
+            "LOCAL_STOP_OR_REVOKED"
+        );
+        writer.finish("intent", EffectState::Failed).unwrap();
+        assert_eq!(writer.state("intent").unwrap(), Some(EffectState::Failed));
     }
 
     #[test]

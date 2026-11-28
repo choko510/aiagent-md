@@ -333,6 +333,28 @@ impl<C: AuthenticatedChannelPort, A: AdapterPorts> Agent<C, A> {
             Err(_) => return Decision::StorageError,
             Ok(BeginResult::StartedNew) => {}
         }
+        // STARTED reserves the intent but does not mean delivery occurred. This
+        // simulator check reduces the window; real adapters need an atomic
+        // reservation/fence shared with Stop and must remain disabled until then.
+        if self.stopped
+            || self.revoked
+            || self.phase != ConnectionPhase::OnlineMock
+            || !self.channel.online()
+            || self
+                .journal
+                .check_before_delivery(&request.tool_intent_id)
+                .is_err()
+        {
+            return if self
+                .journal
+                .finish(&request.tool_intent_id, EffectState::Failed)
+                .is_ok()
+            {
+                Decision::Denied("STOP_OR_OFFLINE_BEFORE_DELIVERY")
+            } else {
+                Decision::Unknown
+            };
+        }
         let delivery = match request.operation {
             Operation::DesktopInspect | Operation::DesktopClick => self.adapters.desktop(request),
             Operation::BrowserInspect | Operation::BrowserClick => self.adapters.chrome(request),
