@@ -49,12 +49,13 @@ class Session:
 class ConnectionChannel:
     """Server-owned per-socket context, never deserialized from a client message."""
 
-    __slots__ = ("_closed", "_digest", "_lock", "_scope")
+    __slots__ = ("_closed", "_digest", "_lock", "_overflow_challenge", "_scope")
 
     def __init__(self) -> None:
         self._digest = hashlib.sha256(b"aiagent-device-channel-v1" + secrets.token_bytes(32)).digest()
         self._closed = False
         self._scope: tuple[str, str, uuid.UUID] | None = None
+        self._overflow_challenge: tuple[Challenge, int, int] | None = None
         self._lock = threading.Lock()
 
     def _bind(self, tenant: str, owner: str, identity: uuid.UUID) -> bool:
@@ -74,7 +75,30 @@ class ConnectionChannel:
             if self._scope != (tenant, owner, identity):
                 return False
             self._closed = True
+            self._overflow_challenge = None
             return True
+
+    def _overflow(self, generation: int, restore: int, revocation: int, now: int) -> Challenge | None:
+        with self._lock:
+            if self._closed:
+                return None
+            existing = self._overflow_challenge
+            if existing is not None and existing[0].issued_ms > now:
+                return None
+            if (
+                existing is not None
+                and existing[0].expires_ms > now
+                and existing[0].generation == generation
+                and existing[1:] == (restore, revocation)
+            ):
+                return existing[0]
+            challenge = Challenge(secrets.token_bytes(32), self._digest, generation, now, now + CHALLENGE_TTL_MS)
+            self._overflow_challenge = (challenge, restore, revocation)
+            return challenge
+
+    def _get_overflow(self) -> tuple[Challenge, int, int] | None:
+        with self._lock:
+            return None if self._closed else self._overflow_challenge
 
 
 def connection_proof_bytes(
@@ -170,7 +194,12 @@ class ConnectionService:
                         (identity_id,),
                     ).fetchone()["n"]
                     if pending is None and count >= 64:
-                        raise ConnectionRejected()
+                        result = channel._overflow(
+                            next_generation, self._restore, identity["revocation_generation"], now
+                        )
+                        if result is None:
+                            raise ConnectionRejected()
+                        return result
                     nonce = secrets.token_bytes(32)
                     conn.execute(
                         "INSERT INTO device_gateway.connection_challenges "
@@ -213,6 +242,20 @@ class ConnectionService:
                 "SELECT * FROM device_gateway.connection_challenges WHERE identity_id=%s AND channel_digest=%s FOR UPDATE",
                 (identity_id, channel._digest),
             ).fetchone()
+            if challenge is None:
+                overflow = channel._get_overflow()
+                if overflow is not None:
+                    pending, restore, revocation = overflow
+                    challenge = {
+                        "nonce": pending.nonce,
+                        "channel_digest": pending.channel_digest,
+                        "generation": pending.generation,
+                        "issued_ms": pending.issued_ms,
+                        "expires_ms": pending.expires_ms,
+                        "restore_incarnation": restore,
+                        "revocation_generation": revocation,
+                        "used": False,
+                    }
             now = self._pairing._now(conn)
             if (
                 identity is not None

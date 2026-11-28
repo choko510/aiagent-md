@@ -950,14 +950,28 @@ def test_challenge_flood_does_not_replace_existing_proof(service: PairingService
     first = gateway.challenge(owner.tenant_id, owner.user_id, identity_id, legitimate)
     for _ in range(63):
         gateway.challenge(owner.tenant_id, owner.user_id, identity_id, ConnectionChannel())
-    with pytest.raises(ConnectionRejected):
-        gateway.challenge(owner.tenant_id, owner.user_id, identity_id, ConnectionChannel())
+    overflow_channel = ConnectionChannel()
+    overflow = gateway.challenge(owner.tenant_id, owner.user_id, identity_id, overflow_channel)
+    assert overflow == gateway.challenge(owner.tenant_id, owner.user_id, identity_id, overflow_channel)
     signature = key.sign(
         connection_proof_bytes(
             digest, public, first.nonce, first.channel_digest, first.generation, first.issued_ms, first.expires_ms
         )
     )
     gateway.authenticate(owner.tenant_id, owner.user_id, identity_id, legitimate, signature)
+    overflow_signature = key.sign(
+        connection_proof_bytes(
+            digest,
+            public,
+            overflow.nonce,
+            overflow.channel_digest,
+            overflow.generation,
+            overflow.issued_ms,
+            overflow.expires_ms,
+        )
+    )
+    with pytest.raises(ConnectionRejected):
+        gateway.authenticate(owner.tenant_id, owner.user_id, identity_id, overflow_channel, overflow_signature)
     with service._connect() as conn, conn.transaction():
         service._scope(conn, owner.tenant_id, owner.user_id)
         assert (
@@ -967,6 +981,31 @@ def test_challenge_flood_does_not_replace_existing_proof(service: PairingService
             == 0
         )
     gateway.challenge(owner.tenant_id, owner.user_id, identity_id, ConnectionChannel())
+
+
+def test_legitimate_connection_after_full_unauthenticated_challenge_table(service: PairingService) -> None:
+    owner = make_scope()
+    identity_id, key, public, digest = registered_device(service, owner)
+    gateway = ConnectionService(service, 1)
+    for _ in range(64):
+        gateway.challenge(owner.tenant_id, owner.user_id, identity_id, ConnectionChannel())
+    channel = ConnectionChannel()
+    challenge = gateway.challenge(owner.tenant_id, owner.user_id, identity_id, channel)
+    signature = key.sign(
+        connection_proof_bytes(
+            digest,
+            public,
+            challenge.nonce,
+            challenge.channel_digest,
+            challenge.generation,
+            challenge.issued_ms,
+            challenge.expires_ms,
+        )
+    )
+    session = gateway.authenticate(owner.tenant_id, owner.user_id, identity_id, channel, signature)
+    gateway._heartbeat_unchecked_for_tests(
+        owner.tenant_id, owner.user_id, identity_id, channel, session.generation, session.token
+    )
 
 
 def test_concurrent_channel_binding_has_one_owner(service: PairingService) -> None:

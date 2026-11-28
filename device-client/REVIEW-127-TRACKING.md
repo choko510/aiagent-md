@@ -4,7 +4,7 @@ Review baseline: `2fdcc32ad42b7439e2300b986bebfeb55b468d55`. Status is based on 
 
 | Finding | Status | Evidence or remaining work |
 |---|---|---|
-| P1-01 | PARTIAL | Test-schema challenges are channel-scoped; a 64-row limit and expiry cleanup are implemented. A valid existing proof survives a flood; fair admission under saturation and production migration remain open. |
+| P1-01 | PARTIAL | Challenges are channel-scoped; a full 64-row test-schema table falls back to a socket-owned challenge, and a legitimate proof succeeds after saturation. Global socket/IP admission fairness, production migration and full rate-limit validation remain open. |
 | P1-02 | PARTIAL | Pairing wire v3 recomputes binding from server fields and a key-derived client commitment; a correctly signed arbitrary digest is rejected. Rust/Python vectors and TLS/PG tests pass. The commitment is not OS-user attestation; generated types, authenticated enrollment and explicit prior-draft re-enrollment remain required. |
 | P1-03 | PARTIAL | `begin`, `load_control` and `save_control` reject a deleted control row when its initialization marker remains; marker and record creation share a transaction. Simultaneous marker deletion, old snapshots, DB/key deletion and independent rollback fencing remain unresolved; this is not a production enrollment authority. |
 | P1-04 | PARTIAL | Simulator Core stop, revoke and unpair latch immediately and persist through the journal; direct reopen is tested. Persistence-failure recovery, process ownership and final delivery fencing remain required. |
