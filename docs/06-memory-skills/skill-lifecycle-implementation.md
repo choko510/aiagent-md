@@ -335,12 +335,13 @@ Implemented locally in this pass:
   A standard-library `ZIP_DEFLATED` empty-directory fixture is included.
 
 Open after R5: persisted review plan/human decision/single-use consume and canonical command reservation (R5-01/02);
-same-connection Run lease/attempt fence and owner/workspace SQL enforcement (R5-03); Gateway-effective capability and
+Run lease/attempt identity and owner/workspace SQL enforcement (R5-03, which now reuses the transaction connection but
+still has no lease/attempt fence); Gateway-effective capability and
 exact closure approval (R5-04); hash/size/media and ruleset evidence (R5-06 remainder); quarantine preview durability,
 ACL/reparse, bounded read, GC (R5-08); prepare outside the tenant lock (R5-09); and the whole B1 runtime path (R5-10).
 The runtime still builds one static graph per profile and serves the static `/skills/` route. No per-Run catalog,
 pin consumption, Gateway-mediated Skill body read, or model-driven Skill test exists.
 
-Local focused run: `uv run pytest packages/skills/tests tests/test_skill_api.py -q` (64 passed). Full local backend
+Local focused run: `uv run pytest packages/skills/tests tests/test_skill_api.py -q` (65 passed). Full local backend
 suite: 277 passed / 396 skipped / 4 environment failures (no local PostgreSQL and Windows `O_DIRECTORY`). PostgreSQL
 concurrency/fault evidence remains CI-only.
