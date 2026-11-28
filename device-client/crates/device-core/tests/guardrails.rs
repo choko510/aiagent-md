@@ -32,6 +32,22 @@ fn symlinked_journal_key_is_rejected() {
     assert!(LocalJournal::open(&db, &scope("A")).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn unsafe_journal_key_permissions_are_not_silently_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("journal.db");
+    drop(LocalJournal::open(&db, &scope("A")).unwrap());
+    let key = aiagent_device_core::security::key_file_path(&db);
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(LocalJournal::open(&db, &scope("A")).is_err());
+    assert_eq!(
+        std::fs::metadata(key).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
 fn scope(owner: &str) -> Scope {
     Scope {
         os_user: "sid-1".into(),

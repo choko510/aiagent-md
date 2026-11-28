@@ -164,12 +164,25 @@ fn read_existing_journal_key(path: &Path) -> Result<Vec<u8>, String> {
         use cap_std::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = dir.open_with(name, &options).map_err(|e| e.to_string())?;
+    let file = dir.open_with(name, &options).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     let links = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| meta.nlink()))
         .map_err(|_| "key link count unavailable")?;
-    if !meta.is_file() || links != 1 || meta.len() > 4096 || !verify_owner_only_acl(path)? {
+    if !meta.is_file() || links != 1 || meta.len() > 4096 {
         return Err("unsafe journal key file".into());
+    }
+    let mut file = file.into_std();
+    #[cfg(windows)]
+    if !verify_file_owner_only_acl(&file)? {
+        return Err("unsafe journal key ACL".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err("unsafe journal key ACL".into());
+        }
     }
     let mut raw = Vec::new();
     (&mut file)
