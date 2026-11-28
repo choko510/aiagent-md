@@ -171,8 +171,10 @@ def build_router(
         expected_bytes = body.get("byteLength")
         if type(expected_bytes) is not int or expected_bytes < 0:
             raise HTTPException(422, detail={"error": "INVALID_BYTELENGTH"})
+        service = get_service()
         try:
-            result = get_service().begin_upload(
+            result = await asyncio.to_thread(
+                service.begin_upload,
                 p,
                 original_filename=_string(body, "fileName", max_len=255),
                 declared_media_type=_string(body, "declaredMediaType", max_len=128, required=False)
@@ -206,8 +208,9 @@ def build_router(
             parts.append(part)
         if not parts:
             raise HTTPException(422, detail={"error": "EMPTY_CHUNK"})
+        service = get_service()
         try:
-            result = get_service().put_chunk(p, upload_id, index, b"".join(parts), x_chunk_sha256)
+            result = await asyncio.to_thread(service.put_chunk, p, upload_id, index, b"".join(parts), x_chunk_sha256)
         except MmiError as exc:
             raise _http(exc) from None
         return JSONResponse(result)

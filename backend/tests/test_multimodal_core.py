@@ -494,6 +494,16 @@ def test_malformed_grouping_and_truncated_date_are_not_values() -> None:
     assert not [c for c in extraction.candidates if c.field_key == "date"]
 
 
+def test_context_search_reaches_rows_beyond_the_old_400_chunk_cap() -> None:
+    from aiagent_multimodal.context import retrieve
+
+    lines = ["item,price"] + [f"item{i},{i}" for i in range(1, 401)] + ["needle,999"]
+    doc = CsvParser().parse(make_input("csv", ("\n".join(lines) + "\n").encode()))
+    selected = retrieve(doc, "needle", limit=1, max_chars=5_000)
+    assert selected
+    assert "needle" in selected[0].text
+
+
 def test_context_projects_formula_state_and_cell_locators() -> None:
     from aiagent_multimodal.context import chunks_for
 
@@ -516,15 +526,26 @@ def test_context_projects_formula_state_and_cell_locators() -> None:
 def test_hidden_sheet_price_is_unknown_and_flagged() -> None:
     from aiagent_multimodal.context import chunks_for
 
-    data = xlsx_bytes([["Item", "Price"], ["A", "100"]], hidden_sheet=True)
+    data = xlsx_bytes(
+        [["Item", "Price"], ["A", None]],
+        formulas={"B2": ("1+1", "100")},
+        formula_types={"B2": "str"},
+        hidden_sheet=True,
+    )
     doc = XlsxParser().parse(make_input("xlsx", data))
     extraction = extract_candidates(doc, ["amount"])
     amount = next(c for c in extraction.candidates if c.field_key == "amount")
     assert amount.value_state == "unknown"
     assert "hidden_source" in amount.conditions
-    row = next(chunk for chunk in chunks_for(doc) if chunk.kind == "table_row" and "A" in chunk.text)
+    row = next(chunk for chunk in chunks_for(doc) if chunk.kind == "table_row" and "[hidden]" in chunk.text)
     assert row.value_state == "unknown"
     assert "hidden_source" in row.flags
+    # Hidden raw values/formulas are omitted from the prompt/context projection, not merely labelled.
+    assert "100" not in row.text
+    b2 = next(observation for observation in row.observations if observation["column"] == 2)
+    assert b2["text"] is None
+    assert b2["formula"] is None
+    assert b2["hidden"] is True
 
 
 def test_ocr_block_context_is_estimated_with_confidence() -> None:
@@ -578,6 +599,98 @@ def test_date_replay_accepts_slash_form() -> None:
     extraction = extract_candidates(doc, ["date"])
     result = verify_candidates(doc, extraction.candidates, data)
     assert result.anchored == 1
+
+
+def test_non_price_label_without_colon_does_not_become_the_amount() -> None:
+    data = 'memo\n"価格 100円 送料 500円"\n'.encode()
+    doc = CsvParser().parse(make_input("csv", data))
+    extraction = extract_candidates(doc, ["amount"])
+    amounts = [c.raw_text for c in extraction.candidates if c.field_key == "amount" and c.raw_text]
+    assert amounts == ["100円"]
+
+
+def test_xlsx_shipping_column_is_not_the_amount() -> None:
+    data = xlsx_bytes([["item", "price", "送料"], ["apple", "100", "500"]])
+    doc = XlsxParser().parse(make_input("xlsx", data))
+    extraction = extract_candidates(doc, ["amount"])
+    amounts = [c.raw_text for c in extraction.candidates if c.field_key == "amount" and c.raw_text]
+    assert amounts == ["100"]
+
+
+def test_xlsx_unit_price_and_total_are_not_promoted_to_the_amount() -> None:
+    data = xlsx_bytes([["item", "単価", "合計金額"], ["apple", "100", "200"]])
+    doc = XlsxParser().parse(make_input("xlsx", data))
+    extraction = extract_candidates(doc, ["amount"])
+    assert [c for c in extraction.candidates if c.field_key == "amount" and c.raw_text] == []
+
+
+def test_compound_price_labels_do_not_shift_the_role() -> None:
+    total_doc = CsvParser().parse(make_input("csv", 'memo\n"合計金額 200円"\n'.encode()))
+    total_amounts = [
+        c.raw_text
+        for c in extract_candidates(total_doc, ["amount"]).candidates
+        if c.field_key == "amount" and c.raw_text
+    ]
+    assert total_amounts == []
+    price_doc = CsvParser().parse(make_input("csv", 'memo\n"税込価格 100円"\n'.encode()))
+    price_amounts = [
+        c.raw_text
+        for c in extract_candidates(price_doc, ["amount"]).candidates
+        if c.field_key == "amount" and c.raw_text
+    ]
+    assert price_amounts == ["100円"]
+
+
+def test_context_budget_skips_an_oversized_first_hit() -> None:
+    from aiagent_multimodal.context import retrieve
+
+    def locator(record: int) -> MmiSourceLocator:
+        return MmiSourceLocator(
+            kind="csv",
+            artifact_id="a",
+            source_sha256="0" * 64,
+            record1=record,
+            field1=1,
+            byte_start="0",
+            byte_end="1",
+            format="csv",
+        )
+
+    big = TextBlock("b1", "paragraph", "apple " + "x" * 300, locator(1))
+    small = TextBlock("b2", "paragraph", "banana apple 100", locator(2))
+    doc = Document(
+        source_artifact_id="a",
+        source_sha256="0" * 64,
+        format="csv",
+        sections=[Section("s1", "body", 1, "body", None, blocks=[big, small])],
+        parser_revision="1",
+        build_digest="d",
+    )
+    selected = retrieve(doc, "apple", max_chars=500)
+    assert any("banana" in chunk.text for chunk in selected)
+
+
+def test_expired_deadline_stops_extraction_and_verification() -> None:
+    data = b"item,price\napple,100\n"
+    doc = CsvParser().parse(make_input("csv", data))
+    expiry = 0.0
+    with pytest.raises(MmiError) as extraction:
+        extract_candidates(doc, ["amount"], deadline_monotonic=expiry)
+    assert extraction.value.code == "PARSE_TIMEOUT"
+    candidates = extract_candidates(doc, ["amount"]).candidates
+    with pytest.raises(MmiError) as verification:
+        verify_candidates(doc, candidates, data, deadline_monotonic=expiry)
+    assert verification.value.code == "PARSE_TIMEOUT"
+
+
+def test_csv_record_field_locator_is_independently_checked() -> None:
+    data = b"item,price\napple,100\n"
+    doc = CsvParser().parse(make_input("csv", data))
+    candidate = next(c for c in extract_candidates(doc, ["amount"]).candidates if c.field_key == "amount")
+    assert candidate.locator is not None
+    forged = dataclasses.replace(candidate, locator=dataclasses.replace(candidate.locator, field1=1))
+    result = verify_candidates(doc, [forged], data)
+    assert result.candidates[0].verification == "contradicted"
 
 
 def test_concurrent_chunk_publish_does_not_overwrite(tmp_path) -> None:

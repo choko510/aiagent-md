@@ -9,10 +9,14 @@ cannot be re-read stays `unverified`; a value whose source now disagrees is
 
 from __future__ import annotations
 
+import csv
+import io
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import date
+from functools import lru_cache
 from hashlib import sha256
 
 from .contracts import MmiCandidate
@@ -40,6 +44,7 @@ def verify_candidates(
     *,
     owner_revoked: bool = False,
     locale: str | None = None,
+    deadline_monotonic: float | None = None,
 ) -> VerificationResult:
     if owner_revoked:
         raise MmiError("OWNER_REVOKED", "source owner revoked access during verification")
@@ -48,6 +53,8 @@ def verify_candidates(
     out: list[MmiCandidate] = []
     counts = {"anchored": 0, "unverified": 0, "contradicted": 0}
     for candidate in candidates:
+        if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+            raise MmiError("PARSE_TIMEOUT", "verification deadline exceeded", retryable=True)
         state, reason = _verify_one(document, candidate, raw_bytes, locale)
         metadata = dict(candidate.provenance)
         metadata["verificationReason"] = reason[:_MAX_REASON]
@@ -86,6 +93,14 @@ def _verify_one(document: Document, candidate: MmiCandidate, raw_bytes: bytes, l
     return "unverified", "unsupported locator kind"
 
 
+@lru_cache(maxsize=1)
+def _csv_rows(raw_bytes: bytes, encoding: str, delimiter: str) -> tuple[tuple[str, ...], ...]:
+    source_text = raw_bytes.decode("utf-8-sig" if encoding.lower() == "utf-8" else encoding, "strict")
+    return tuple(
+        tuple(row) for row in csv.reader(io.StringIO(source_text, newline=""), delimiter=delimiter, strict=True)
+    )
+
+
 def _verify_csv(document: Document, candidate: MmiCandidate, raw_bytes: bytes, locale: str | None) -> tuple[str, str]:
     locator = candidate.locator
     assert locator is not None
@@ -101,6 +116,21 @@ def _verify_csv(document: Document, candidate: MmiCandidate, raw_bytes: bytes, l
         text = raw_bytes[start:end].decode(encoding, "strict")
     except (UnicodeDecodeError, LookupError):
         return "contradicted", "CSV byte span does not decode in the recorded encoding"
+    # Reconstruct the logical record/field with a separate strict RFC4180 reader. A byte span that
+    # merely contains the raw text does not prove the field/record locator is correct.
+    try:
+        delimiter = str(document.metadata.get("delimiter", ","))
+        rows = _csv_rows(raw_bytes, encoding, delimiter)
+        record1 = locator.record1
+        field1 = locator.field1
+        if record1 is None or field1 is None:
+            return "unverified", "CSV locator has no logical record/field"
+        field_value = rows[record1 - 1][field1 - 1]
+    except (UnicodeDecodeError, LookupError, csv.Error, IndexError):
+        return "unverified", "CSV logical record/field is not independently reconstructible"
+    raw_text = (candidate.raw_text or "").strip()
+    if candidate.field_key == "amount" and raw_text and raw_text not in field_value:
+        return "contradicted", "CSV record/field does not contain the candidate raw text"
     return _compare_text(candidate, text, locale)
 
 

@@ -10,7 +10,7 @@ import uuid
 import pytest
 from aiagent_core import admin
 from aiagent_multimodal.errors import MmiError
-from aiagent_multimodal.store import PostgresStore, Principal
+from aiagent_multimodal.store import PostgresStore, Principal, UploadSession
 
 
 def _principal(tenant: dict[str, str]) -> Principal:
@@ -192,6 +192,47 @@ def test_postgres_chunk_transaction_serializes_writers(pg, tenant) -> None:
     assert not writer.is_alive()
     assert failure == []
     assert store.get_chunk(principal, upload_id, 0) == (4, "a" * 64)
+
+
+def test_postgres_direct_append_cannot_bypass_chunk_lock(pg, tenant) -> None:
+    store = PostgresStore(pg.db("api", max_size=4))
+    principal = _principal(tenant)
+    upload_id = _upload(store, principal, key="direct-lock")
+    entered = threading.Event()
+    outcome: list[BaseException | UploadSession] = []
+
+    def writer() -> None:
+        entered.set()
+        try:
+            outcome.append(
+                store.append_chunk(principal, upload_id=upload_id, index=0, byte_length=4, chunk_sha256="a" * 64)
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion
+            outcome.append(exc)
+
+    with store.chunk_transaction(principal, upload_id, 0) as chunk:
+        assert chunk.get() is None
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert entered.wait(2)
+        time.sleep(0.2)
+        assert thread.is_alive()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert not isinstance(outcome[0], BaseException), outcome
+    assert store.get_chunk(principal, upload_id, 0) == (4, "a" * 64)
+
+
+def test_postgres_lock_timeout_is_a_typed_retryable_error(pg, tenant) -> None:
+    store = PostgresStore(pg.db("api", max_size=4))
+    principal = _principal(tenant)
+    upload_id = _upload(store, principal, key="timeout")
+    with store.chunk_transaction(principal, upload_id, 0):
+        with pytest.raises(MmiError) as timeout:
+            store.append_chunk(principal, upload_id=upload_id, index=0, byte_length=4, chunk_sha256="a" * 64)
+    assert timeout.value.code == "STALE_LEASE"
+    assert timeout.value.retryable is True
+    assert timeout.value.http_status == 503
 
 
 def test_postgres_complete_upload_is_cross_process_fenced(pg, tenant) -> None:

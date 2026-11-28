@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Final
 
 from ..contracts import MmiCandidate, MmiSourceLocator
+from ..errors import MmiError
 from ..limits import MmiLimits
 from ..parsers.base import Document
 from .normalization import NORMALIZER_VERSION, MoneyParse, parse_money, tax_condition
@@ -45,6 +47,7 @@ class TextSource:
     cached_error: str | None = None
     flags: tuple[str, ...] = ()
     column_header: str = ""
+    column_role: str | None = None
     row_context: str = ""
 
 
@@ -61,6 +64,7 @@ def extract_candidates(
     *,
     locale: str | None = None,
     limits: MmiLimits | None = None,
+    deadline_monotonic: float | None = None,
 ) -> Extraction:
     fields = [_canonical(name) for name in requested_fields] or ["amount"]
     sources, truncated = _sources(document)
@@ -71,11 +75,13 @@ def extract_candidates(
     seen: set[str] = set()
 
     for source in sources:
+        if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+            raise MmiError("PARSE_TIMEOUT", "extraction deadline exceeded", retryable=True)
         tax = tax_condition(source.text)
         money_parses = _money_matches(source, locale)
         if "amount" in fields:
-            for raw, parsed in money_parses:
-                candidate = _money_candidate(document, source, raw, parsed, tax, fields=("amount",))
+            for raw, parsed, role in money_parses:
+                candidate = _money_candidate(document, source, raw, parsed, tax, role=role, fields=("amount",))
                 _add(out, seen, candidate, "amount")
             if not source.text and (source.cached_error or source.formula or source.value_state == "unknown"):
                 reason = "FORMULA_CACHED_ERROR" if source.cached_error else "UNKNOWN_FORMULA_VALUE"
@@ -86,7 +92,7 @@ def extract_candidates(
                     "amount",
                 )
         if "currency" in fields and money_parses:
-            raw, parsed = money_parses[0]
+            _raw, parsed, _role = money_parses[0]
             if parsed.currency is None:
                 _add(out, seen, _unknown(document, source, "currency", parsed.reason or "UNKNOWN_CURRENCY"), "currency")
             else:
@@ -126,7 +132,7 @@ def extract_candidates(
                     "tax",
                 )
         if "amount" in fields or "effective_price" in fields:
-            for _raw, parsed in money_parses:
+            for _raw, parsed, _role in money_parses:
                 if "effective_price" in fields:
                     _add(
                         out,
@@ -221,7 +227,9 @@ def _sources(document: Document) -> tuple[list[TextSource], bool]:
         by_row: dict[int, list[str]] = {}
         for cell in table.cells:
             if cell.text:
-                by_row.setdefault(cell.row, []).append(cell.text)
+                hidden = cell.hidden or (cell.locator.hidden_state not in {None, "visible"})
+                if not hidden:
+                    by_row.setdefault(cell.row, []).append(cell.text)
         for cell in table.cells:
             header = headers[cell.column - 1] if 0 < cell.column <= len(headers) else ""
             row_context = " ".join(by_row.get(cell.row) or [])
@@ -238,6 +246,7 @@ def _sources(document: Document) -> tuple[list[TextSource], bool]:
                         cached_error=cell.cached_error,
                         flags=cell.flags,
                         column_header=header,
+                        column_role=_header_role(header),
                         row_context=row_context,
                     )
                 )
@@ -257,26 +266,69 @@ def _cell_method(fmt: str) -> str:
     )
 
 
-_MONEY_HEADERS: Final = frozenset(
-    {"price", "amount", "total", "cost", "unit price", "subtotal", "価格", "金額", "料金", "単価", "小計", "合計"}
-)
-_MONEY_LABEL: Final = re.compile(r"(?:price|amount|total|cost|価格|金額|料金|単価|合計)\s*[:：]", re.IGNORECASE)
-_NON_PRICE_LABEL: Final = re.compile(
-    r"(?:送料|手数料|消費税|税|割引|値引|ポイント|shipping|tax|discount|fee|handling)\s*[:：]", re.IGNORECASE
+_NON_PRICE_ROLES: Final = frozenset({"unit_price", "shipping", "tax", "discount", "fee", "points", "total", "subtotal"})
+_ROLE_LABELS: Final = tuple(
+    (re.compile(pattern, re.IGNORECASE), role)
+    for pattern, role in (
+        (r"(?:unit\s*price|単価|定価)", "unit_price"),
+        (r"(?:小計金額|subtotal|小計)", "subtotal"),
+        (r"(?:shipping|handling|送料|配送料)", "shipping"),
+        (r"(?:discount|割引|値引)", "discount"),
+        (r"(?:fee|手数料)", "fee"),
+        (r"(?:tax|消費税|税)", "tax"),
+        (r"(?:points?|ポイント)", "points"),
+        (r"(?:合計金額|支払金額|総額|total|合計)", "total"),
+        (r"(?:販売価格|税込価格|税抜価格|通常価格|セール価格|price|価格)", "price"),
+        (r"(?:amount|cost|金額|料金)", "amount"),
+    )
 )
 
 
-def _money_matches(source: TextSource, locale: str | None) -> list[tuple[str, MoneyParse]]:
+def _header_role(header: str) -> str | None:
+    value = " ".join(header.strip().casefold().split())
+    if not value:
+        return None
+    # Header labels commonly carry units/parentheses ("送料（円）", "Price (JPY)"). Prefer the
+    # most specific token so "合計金額" is total and "税込価格" is price, not the substring roles.
+    found: tuple[tuple[int, int], str] | None = None
+    for pattern, role in _ROLE_LABELS:
+        match = pattern.search(value)
+        if match is None:
+            continue
+        key = (-len(match.group(0)), match.start())
+        if found is None or key < found[0]:
+            found = (key, role)
+    return found[1] if found is not None else None
+
+
+def _label_role(prefix: str) -> str | None:
+    # The label nearest the number owns it ("価格 100円 送料 500円"). For a compound label at
+    # the same end position ("合計金額"), prefer the longer, more specific token.
+    role: str | None = None
+    best: tuple[int, int] | None = None
+    for pattern, candidate in _ROLE_LABELS:
+        for match in pattern.finditer(prefix):
+            key = (match.end(), len(match.group(0)))
+            if best is None or key > best:
+                role = candidate
+                best = key
+    return role
+
+
+def _money_matches(source: TextSource, locale: str | None) -> list[tuple[str, MoneyParse, str]]:
     text = source.text
     near_text = f"{text} {source.row_context}"
     has_explicit_currency = bool(re.search(r"[¥￥$€£]|円|ドル|ユーロ", text))
-    has_header = source.column_header.strip().casefold() in _MONEY_HEADERS
-    has_label = bool(_MONEY_LABEL.search(text))
-    if not (has_explicit_currency or has_header or has_label):
+    header_role = source.column_role or _header_role(source.column_header)
+    if header_role in _NON_PRICE_ROLES:
+        # A shipping/tax/total column is not the item price, even when its cell has a currency.
+        return []
+    has_label = _label_role(text) is not None
+    if not (has_explicit_currency or header_role or has_label):
         # A bare integer in a serial/quantity/date column is not a price. The caller may
         # still request a generic field, but amount extraction must not guess.
         return []
-    out: list[tuple[str, MoneyParse]] = []
+    out: list[tuple[str, MoneyParse, str]] = []
     for match in _AMOUNT.finditer(text):
         matched = match.group(0)
         raw = matched.strip()
@@ -290,14 +342,12 @@ def _money_matches(source: TextSource, locale: str | None) -> list[tuple[str, Mo
             continue
         if after.isalnum() or (after and after in "_%,./"):
             continue
-        # A non-price label closer to this amount than any price label marks shipping/tax/fee,
-        # not the price. `価格: 100円、送料: 500円` must not report both as amount.
-        prefix = text[:start]
-        last_price = max((m.start() for m in _MONEY_LABEL.finditer(prefix)), default=-1)
-        last_other = max((m.start() for m in _NON_PRICE_LABEL.finditer(prefix)), default=-1)
-        if last_other > last_price:
+        # The closest preceding column/label role owns this number. `価格: 100円、送料: 500円`
+        # must not report 500 as the price, with or without a colon.
+        role = header_role or _label_role(text[:start]) or "unclassified"
+        if role in _NON_PRICE_ROLES:
             continue
-        out.append((raw, parse_money(raw, locale=locale, near_text=near_text)))
+        out.append((raw, parse_money(raw, locale=locale, near_text=near_text), role))
     return out
 
 
@@ -308,9 +358,10 @@ def _money_candidate(
     parsed: MoneyParse,
     tax: str,
     *,
+    role: str,
     fields: tuple[str, ...],
 ) -> MmiCandidate:
-    conditions = [f"tax:{tax}"]
+    conditions = [f"tax:{tax}", f"role:{role}"]
     if source.hidden:
         conditions.append("hidden_source")
     if source.method == "ocr" and source.confidence is not None and source.confidence < 70:

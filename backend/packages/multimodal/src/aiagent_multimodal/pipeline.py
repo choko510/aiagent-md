@@ -113,11 +113,22 @@ class Pipeline:
         document = self.registry.parse(inp)
         if document.source_sha256 != source_sha256 or document.source_artifact_id != source_artifact_id:
             raise MmiError("SOURCE_MISMATCH", "verifier returned a document for a different source")
+        if time.monotonic() > deadline:
+            raise MmiError("PARSE_TIMEOUT", "parse deadline exceeded before extraction", retryable=True)
         extraction = extract_candidates(
-            document, request.requested_fields, locale=request.preferred_locale, limits=self.limits
+            document,
+            request.requested_fields,
+            locale=request.preferred_locale,
+            limits=self.limits,
+            deadline_monotonic=deadline,
         )
         verification = verify_candidates(
-            document, extraction.candidates, raw, owner_revoked=owner_revoked, locale=request.preferred_locale
+            document,
+            extraction.candidates,
+            raw,
+            owner_revoked=owner_revoked,
+            locale=request.preferred_locale,
+            deadline_monotonic=deadline,
         )
         candidates = verification.candidates
         requested = tuple(request.requested_fields) or ("amount",)

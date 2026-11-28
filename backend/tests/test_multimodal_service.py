@@ -113,6 +113,60 @@ def test_answer_binds_an_entity_to_its_own_row(service: MultimodalService) -> No
     assert service.ask(principal, artifact_id, "What is the price of pineapple?")["status"] == "unknown"
 
 
+def test_price_ignores_shipping_and_total_columns(service: MultimodalService) -> None:
+    principal = _principal()
+    data = "item,price,送料（円）,合計金額\napple,100円,500円,600円\n".encode()
+    artifact_id = _upload(service, principal, data)
+    job = service.start_parse(principal, artifact_id, request=_request(artifact_id), idempotency_key="roles")
+    finished = service.run_job(principal, job.id)
+    assert finished.outcome is not None
+    amounts = [c for c in finished.outcome["candidates"] if c["fieldKey"] == "amount"]
+    assert amounts and all("role:price" in c["conditions"] for c in amounts)
+    answer = service.ask(principal, artifact_id, "What is the price of apple?")
+    assert answer["status"] == "conditional"
+    assert "100" in answer["answer"]
+    assert "500" not in answer["answer"] and "600" not in answer["answer"]
+
+
+def test_description_is_not_treated_as_the_entity(service: MultimodalService) -> None:
+    principal = _principal()
+    data = "product,description,price\nbanana,apple flavor,100円\n".encode()
+    artifact_id = _upload(service, principal, data)
+    job = service.start_parse(principal, artifact_id, request=_request(artifact_id), idempotency_key="desc")
+    service.run_job(principal, job.id)
+    assert service.ask(principal, artifact_id, "What is the price of apple?")["status"] == "unknown"
+    assert service.ask(principal, artifact_id, "What is the price of banana?")["status"] == "conditional"
+
+
+def test_two_prices_for_one_entity_are_ambiguous(service: MultimodalService) -> None:
+    principal = _principal()
+    data = "item,price\napple,100円\napple,200円\n".encode()
+    artifact_id = _upload(service, principal, data)
+    job = service.start_parse(principal, artifact_id, request=_request(artifact_id), idempotency_key="ambiguous")
+    service.run_job(principal, job.id)
+    assert service.ask(principal, artifact_id, "What is the price of apple?")["status"] == "unknown"
+
+
+def test_completed_retry_cannot_reopen_a_revoked_artifact(service: MultimodalService) -> None:
+    principal = _principal()
+    digest = hashlib.sha256(CSV).hexdigest()
+    started = service.begin_upload(
+        principal,
+        original_filename="revoked.csv",
+        declared_media_type="text/csv",
+        expected_bytes=len(CSV),
+        content_sha256=digest,
+        idempotency_key="revoked-upload",
+    )
+    upload_id = started["uploadId"]
+    service.put_chunk(principal, upload_id, 0, CSV, digest)
+    artifact = service.complete_upload(principal, upload_id)
+    service.revoke_artifact(principal, artifact["artifactId"])
+    with pytest.raises(MmiError) as denied:
+        service.complete_upload(principal, upload_id)
+    assert denied.value.code == "POLICY_DENIED"
+
+
 def test_chunk_replay_is_idempotent_and_conflicts_survive(service: MultimodalService) -> None:
     principal = _principal()
     data = b"a,b\n1,2\n"

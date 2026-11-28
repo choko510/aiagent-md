@@ -35,14 +35,18 @@ def _plus(seconds: int) -> str:
     return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
 
 
-def _deadline_elapsed(value: str) -> bool:
+def _deadline_seconds(value: str) -> float:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        return True
+        return 0.0
     if parsed.tzinfo is None:
-        return True
-    return parsed <= datetime.now(UTC)
+        return 0.0
+    return (parsed - datetime.now(UTC)).total_seconds()
+
+
+def _deadline_elapsed(value: str) -> bool:
+    return _deadline_seconds(value) <= 0.0
 
 
 def safe_display_name(raw: str) -> str:
@@ -181,13 +185,19 @@ class MultimodalService:
         if session is None:
             raise MmiError("POLICY_DENIED", "upload not found")
         if session.state == "completed" and session.artifact_id:
+            # A retry after a lost ACK must obey the same authorization as get_artifact. Returning
+            # a revoked/expired projection here would reopen access through the completion path.
+            # Do not delete staging here: a cross-process finalizer may still be reading it. Its
+            # cleanup needs the durable FINALIZING reservation and reader grace period (R5-02).
             artifact = self.store.get_artifact(principal, session.artifact_id)
-            if artifact is None:
-                raise MmiError("POLICY_DENIED", "artifact not found")
+            if artifact is None or artifact.quarantine_state == "revoked" or artifact.expires_at < _now():
+                raise MmiError("POLICY_DENIED", "artifact not found or expired")
             if artifact.quarantine_state == "quarantined":
                 # Complete committed but admission did not. Re-running complete repairs it instead of
                 # returning a quarantined artifact that no parse job can use.
                 artifact = self.store.admit_artifact(principal, artifact.id)
+            if artifact.quarantine_state != "admitted":
+                raise MmiError("POLICY_DENIED", "artifact is not admitted")
             return _artifact_projection(artifact)
         if session.state != "open" or session.expires_at < _now():
             raise MmiError("POLICY_DENIED", "upload is not open")
@@ -322,8 +332,9 @@ class MultimodalService:
         try:
             raw = self.blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length)
             request = MmiRequestV1.from_dict(job.request)
-            if _deadline_elapsed(request.deadline_at):
-                raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before parsing")
+            remaining = _deadline_seconds(request.deadline_at)
+            if remaining <= 0.0:
+                raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before parsing", retryable=True)
             detection = self.pipeline.detect(
                 raw,
                 file_name=artifact.original_filename,
@@ -331,7 +342,8 @@ class MultimodalService:
             )
             if detection.format != artifact.detected_format:
                 raise MmiError("MIME_MISMATCH", "format changed since quarantine admission")
-            deadline = time.monotonic() + min(self.limits.wall_clock_seconds, self.config.lease_seconds)
+            budget = min(float(self.limits.wall_clock_seconds), float(self.config.lease_seconds), remaining)
+            deadline = time.monotonic() + max(0.001, budget)
             result = self.pipeline.process(
                 source_artifact_id=artifact.id,
                 source_sha256=artifact.content_sha256,
@@ -341,6 +353,8 @@ class MultimodalService:
                 run_ocr=request.allow_local_ocr,
                 deadline_monotonic=deadline,
             )
+            if _deadline_elapsed(request.deadline_at):
+                raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)
             ok = self.store.finish_job(
                 principal,
                 job.id,

@@ -625,12 +625,21 @@ class _MemoryChunkTxn:
         )
 
 
+def _advisory_lock(c: Any, key: str) -> None:
+    try:
+        c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+    except Exception as exc:
+        if type(exc).__name__ == "LockNotAvailable":
+            raise MmiError("STALE_LEASE", "lock wait timed out", retryable=True, http_status=503) from None
+        raise
+
+
 def _append_chunk_row(
     c: Any, principal: Principal, upload_id: str, index: int, byte_length: int, chunk_sha256: str
 ) -> UploadSession:
     row = c.execute(
         "SELECT * FROM agent.mmi_upload_sessions WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
-        " AND expires_at > now() FOR UPDATE",
+        " AND expires_at > clock_timestamp() FOR UPDATE",
         (principal.tenant_id, upload_id, principal.owner_user_id),
     ).fetchone()
     if row is None or row["state"] != "open":
@@ -773,14 +782,17 @@ class PostgresStore:
     def chunk_transaction(self, principal: Principal, upload_id: str, index: int) -> Iterator[ChunkTxn]:
         key = f"{principal.tenant_id}:{upload_id}:{index}"
         with self.db.tx(principal.tenant_id) as c:
-            c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+            c.execute("SET LOCAL lock_timeout = '5s'")
+            _advisory_lock(c, key)
             yield _PgChunkTxn(c, principal, upload_id, index)
 
     def append_chunk(
         self, principal: Principal, *, upload_id: str, index: int, byte_length: int, chunk_sha256: str
     ) -> UploadSession:
-        with self.db.tx(principal.tenant_id) as c:
-            return _append_chunk_row(c, principal, upload_id, index, byte_length, chunk_sha256)
+        # Direct Store callers must walk the same serialization point as the service. Otherwise
+        # they could bypass the FS-publish reservation and race a coordinated writer.
+        with self.chunk_transaction(principal, upload_id, index) as chunk:
+            return chunk.append(byte_length=byte_length, chunk_sha256=chunk_sha256)
 
     def complete_upload(
         self,
@@ -796,9 +808,10 @@ class PostgresStore:
     ) -> ArtifactRecord:
         key = f"finalize:{principal.tenant_id}:{upload_id}"
         with self.db.tx(principal.tenant_id) as c:
+            c.execute("SET LOCAL lock_timeout = '5s'")
             # Cross-process finalize fence. The second finalizer waits, then observes the
             # completed session and returns the first artifact instead of creating a second one.
-            c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+            _advisory_lock(c, key)
             session = c.execute(
                 "SELECT * FROM agent.mmi_upload_sessions WHERE tenant_id=%s AND id=%s AND owner_user_id=%s FOR UPDATE",
                 (principal.tenant_id, upload_id, principal.owner_user_id),
@@ -807,10 +820,15 @@ class PostgresStore:
                 raise MmiError("POLICY_DENIED", "upload not found")
             if session["state"] == "completed" and session["artifact_id"]:
                 row = c.execute(
-                    "SELECT * FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s",
-                    (principal.tenant_id, session["artifact_id"]),
+                    "SELECT * FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                    (principal.tenant_id, session["artifact_id"], principal.owner_user_id),
                 ).fetchone()
-                return _artifact(row)
+                if row is None:
+                    raise MmiError("POLICY_DENIED", "artifact not found")
+                artifact = _artifact(row)
+                if artifact.quarantine_state == "revoked" or artifact.expires_at <= _now():
+                    raise MmiError("POLICY_DENIED", "artifact revoked or expired")
+                return artifact
             if session["state"] != "open":
                 raise MmiError("POLICY_DENIED", "upload is not open")
             if session["received_bytes"] != session["expected_bytes"] or content_sha256 != session["content_sha256"]:
