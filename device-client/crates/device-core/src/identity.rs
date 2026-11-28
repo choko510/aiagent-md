@@ -438,6 +438,13 @@ mod windows {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const HEADER: &[u8] = b"ADI1";
 
+    struct PendingFile(PathBuf);
+    impl Drop for PendingFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     fn check_path(path: &Path) -> Result<(), &'static str> {
         use std::path::{Component, Prefix};
         if !path.is_absolute() {
@@ -504,20 +511,23 @@ mod windows {
         let key = SigningKey::from_bytes(&seed);
         let blob = protect_identity_key(seed.as_ref(), &binding.digest())
             .map_err(|_| "KEY_PROTECTION_FAILED")?;
+        let random_name =
+            crate::protocol::hex_digest(&random_bytes::<16>().map_err(|_| "RANDOM_UNAVAILABLE")?);
+        let temporary = PendingFile(root.join(format!(".pending-{random_name}")));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
+            .open(&temporary.0)
             .map_err(|_| "IDENTITY_CREATE_FAILED")?;
-        restrict_path_owner_only(&path, false).map_err(|_| "STORE_ACL_FAILED")?;
+        restrict_path_owner_only(&temporary.0, false).map_err(|_| "STORE_ACL_FAILED")?;
         if file
             .metadata()
             .map_err(|_| "STORE_UNAVAILABLE")?
             .file_attributes()
             & FILE_ATTRIBUTE_REPARSE_POINT
             != 0
-            || !verify_owner_only_acl(&path).map_err(|_| "STORE_ACL_FAILED")?
+            || !verify_owner_only_acl(&temporary.0).map_err(|_| "STORE_ACL_FAILED")?
         {
             return Err("STORE_ACL_FAILED");
         }
@@ -525,6 +535,12 @@ mod windows {
             .and_then(|_| file.write_all(&blob))
             .and_then(|_| file.sync_all())
             .map_err(|_| "IDENTITY_WRITE_FAILED")?;
+        drop(file);
+        // CreateHardLink is an atomic no-replace publication on the same volume.
+        // A crash can leave a temporary hardlink; cleanup and directory durability
+        // require a separate recovery protocol before production enablement.
+        fs::hard_link(&temporary.0, &path).map_err(|_| "IDENTITY_CREATE_FAILED")?;
+        fs::remove_file(&temporary.0).map_err(|_| "IDENTITY_PUBLISH_UNKNOWN")?;
         Ok(DeviceIdentity { binding, key })
     }
 
@@ -539,9 +555,17 @@ mod windows {
             .open(&path)
             .map_err(|_| "IDENTITY_NOT_FOUND")?;
         let meta = file.metadata().map_err(|_| "STORE_UNAVAILABLE")?;
+        let cap_file =
+            cap_std::fs::File::from_std(file.try_clone().map_err(|_| "STORE_UNAVAILABLE")?);
+        let cap_meta = cap_file.metadata().map_err(|_| "STORE_UNAVAILABLE")?;
+        let links = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cap_fs_ext::MetadataExt::nlink(&cap_meta)
+        }))
+        .map_err(|_| "STORE_UNAVAILABLE")?;
         if !meta.is_file()
             || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || meta.len() > 4096
+            || links != 1
             || !verify_owner_only_acl(&path).map_err(|_| "STORE_ACL_FAILED")?
         {
             return Err("STORE_ACL_FAILED");
@@ -843,5 +867,45 @@ mod tests {
             IdentityStore::open(Path::new(r"\\server\share")),
             Err("INVALID_STORE_PATH")
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_key_publication_has_one_winner() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        crate::security::restrict_path_owner_only(dir.path(), true).unwrap();
+        let store = Arc::new(IdentityStore::open(dir.path()).unwrap());
+        let binding =
+            IdentityBinding::current_user("t", "alice", "i", "d", "https://example.com", 1)
+                .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let binding = binding.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.create(binding).map(|key| key.public_key())
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let winner = *results
+            .iter()
+            .find_map(|result| result.as_ref().ok())
+            .unwrap();
+        assert_eq!(store.load(binding.clone()).unwrap().public_key(), winner);
+        let published = windows::checked_path(&store.root, &binding).unwrap();
+        let leftover = store.root.join(".pending-test-leftover");
+        std::fs::hard_link(&published, &leftover).unwrap();
+        assert!(store.load(binding.clone()).is_err());
+        std::fs::remove_file(leftover).unwrap();
+        assert_eq!(store.load(binding).unwrap().public_key(), winner);
     }
 }
