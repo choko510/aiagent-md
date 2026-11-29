@@ -170,10 +170,11 @@ async def run_sandbox_cell_preview_debug_async(  # noqa: PLR0912, PLR0915
     call_task = asyncio.create_task(client.call("preview.debug", {"capability": signed_cap}))
     watch_task: asyncio.Task[None] | None = None
     watcher_triggered = False
+    cancel_rpc_confirmed = False
     if lease_alive_check is not None:
 
         async def _watch_lease() -> None:
-            nonlocal watcher_triggered
+            nonlocal watcher_triggered, cancel_rpc_confirmed
             cancel_client = RpcClient(endpoint, caller_identity, rpc_key, timeout_s=5.0)
             while not call_task.done():
                 await asyncio.sleep(0.3)
@@ -189,6 +190,7 @@ async def run_sandbox_cell_preview_debug_async(  # noqa: PLR0912, PLR0915
                         await cancel_client.call(
                             "preview.cancel", {"tenantId": tenant_id, "capabilityId": capability_id}
                         )
+                        cancel_rpc_confirmed = True
                     except (RpcError, RpcAuthError, OSError, TimeoutError) as exc:
                         logging.getLogger("aiagent.development.browser_debugger").warning(
                             "preview.cancel RPC failed (%s)", type(exc).__name__
@@ -201,15 +203,22 @@ async def run_sandbox_cell_preview_debug_async(  # noqa: PLR0912, PLR0915
 
         watch_task = asyncio.create_task(_watch_lease())
 
+    def _watcher_revoked_code() -> str:
+        return (
+            "PREVIEW_LEASE_REVOKED_OR_WATCHER_FAILED"
+            if cancel_rpc_confirmed
+            else "PREVIEW_LEASE_REVOKED_CANCEL_UNCONFIRMED_UNKNOWN"
+        )
+
     try:
         res: dict[str, Any] = await call_task
     except asyncio.CancelledError:
         if watcher_triggered:
-            raise ScopeDenied("PREVIEW_LEASE_REVOKED_OR_WATCHER_FAILED") from None
+            raise ScopeDenied(_watcher_revoked_code()) from None
         raise
     except (RpcError, RpcAuthError, OSError, TimeoutError) as exc:
         if watcher_triggered:
-            raise ScopeDenied("PREVIEW_LEASE_REVOKED_OR_WATCHER_FAILED") from None
+            raise ScopeDenied(_watcher_revoked_code()) from None
         raise RuntimeError(f"BROWSER_DEBUG_SANDBOX_RPC_FAILED:{type(exc).__name__}:{exc}") from exc
     finally:
         if watch_task is not None:
@@ -217,7 +226,7 @@ async def run_sandbox_cell_preview_debug_async(  # noqa: PLR0912, PLR0915
             await asyncio.gather(watch_task, return_exceptions=True)
 
     if watcher_triggered:
-        raise ScopeDenied("PREVIEW_LEASE_REVOKED_OR_WATCHER_FAILED")
+        raise ScopeDenied(_watcher_revoked_code())
     return _parse_debug_result(res, expected_attempt_id=attempt_id)
 
 

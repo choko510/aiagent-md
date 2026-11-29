@@ -12,9 +12,11 @@ Hardens P1-09, R2-08, and R3-10:
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from .contracts import ProjectScope, ScopeDenied, require_sha
@@ -58,6 +60,9 @@ class GuardianEvaluation:
     should_repair: bool
     escalated: bool
     merge_readiness: str = "UNKNOWN"  # MERGEABLE | CONFLICT | PENDING | BLOCKED | UNKNOWN
+    observed_at: str | None = None
+    protection_revision: str | None = None
+    expected_base_branch: str | None = None
 
 
 def _classify_merge_readiness(mergeable: Any, mergeable_state: str) -> str:
@@ -369,37 +374,56 @@ class PrGuardian:
 
         return _merge_required_rules((), rules), True
 
+    @staticmethod
+    def _track_unique_ids(items: Sequence[Any], seen_ids: set[int]) -> bool:
+        for item in items:
+            if isinstance(item, dict) and type(item.get("id")) is int:
+                sid = int(item["id"])
+                if sid in seen_ids:
+                    return False
+                seen_ids.add(sid)
+        return True
+
     def _fetch_commit_statuses(
         self, scope: ProjectScope, intent_ref: str, head_sha: str
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Fetch and paginate GitHub commit statuses, failing closed if total_count exceeds fetched items (R4-07)."""
+        """Fetch and paginate GitHub commit statuses, failing closed if total_count drifts or duplicates appear (R4-07/DEV-J03)."""
         st_status, status_data = self._read(
             scope,
             intent_ref,
             f"/repos/{scope.repository}/commits/{head_sha}/status?per_page={_PER_PAGE}&page=1",
         )
-        if st_status != 200 or not isinstance(status_data, dict):
-            return None, False
-        raw_statuses = status_data.get("statuses")
-        if not isinstance(raw_statuses, list):
+        raw_statuses = status_data.get("statuses") if isinstance(status_data, dict) else None
+        if st_status != 200 or not isinstance(status_data, dict) or not isinstance(raw_statuses, list):
             return None, False
         all_statuses = list(raw_statuses)
         status_total = status_data.get("total_count")
-        if type(status_total) is int and status_total > len(all_statuses):
+        seen_ids: set[int] = set()
+        ok = self._track_unique_ids(all_statuses, seen_ids)
+        if ok and type(status_total) is int and status_total > len(all_statuses):
             for spage in range(2, _MAX_CHECK_PAGES + 1):
                 st_s2, s2_data = self._read(
                     scope,
                     intent_ref,
                     f"/repos/{scope.repository}/commits/{head_sha}/status?per_page={_PER_PAGE}&page={spage}",
                 )
-                if st_s2 != 200 or not isinstance(s2_data, dict) or not isinstance(s2_data.get("statuses"), list):
-                    return None, False
-                page_st = s2_data["statuses"]
+                page_st = s2_data.get("statuses") if isinstance(s2_data, dict) else None
+                page_total = s2_data.get("total_count") if isinstance(s2_data, dict) else None
+                if (
+                    st_s2 != 200
+                    or not isinstance(page_st, list)
+                    or (type(page_total) is int and page_total != status_total)
+                    or not self._track_unique_ids(page_st, seen_ids)
+                ):
+                    ok = False
+                    break
                 all_statuses.extend(page_st)
                 if not page_st or len(all_statuses) >= status_total:
                     break
             if len(all_statuses) < status_total:
-                return None, False
+                ok = False
+        if not ok:
+            return None, False
         return (
             {
                 **status_data,
@@ -409,14 +433,51 @@ class PrGuardian:
             True,
         )
 
+    def _paginate_check_runs(
+        self, scope: ProjectScope, intent_ref: str, head_sha: str, *, initial_ok: bool
+    ) -> tuple[list[dict[str, Any]], int | None, bool]:
+        all_runs: list[dict[str, Any]] = []
+        total_count: int | None = None
+        seen_run_ids: set[int] = set()
+        pagination_complete = initial_ok
+        for page in range(1, _MAX_CHECK_PAGES + 1):
+            st_chk, chk_data = self._read(
+                scope,
+                intent_ref,
+                f"/repos/{scope.repository}/commits/{head_sha}/check-runs?per_page={_PER_PAGE}&page={page}",
+            )
+            page_runs = chk_data.get("check_runs") if isinstance(chk_data, dict) else None
+            if st_chk != 200 or not isinstance(chk_data, dict) or not isinstance(page_runs, list):
+                pagination_complete = False
+                break
+            if isinstance(chk_data.get("total_count"), int):
+                if total_count is not None and chk_data["total_count"] != total_count:
+                    pagination_complete = False
+                    break
+                total_count = chk_data["total_count"]
+            if not self._track_unique_ids(page_runs, seen_run_ids):
+                pagination_complete = False
+                break
+            all_runs.extend(page_runs)
+            if len(page_runs) < _PER_PAGE or (total_count is not None and len(all_runs) >= total_count):
+                break
+        else:
+            if total_count is None or len(all_runs) < total_count:
+                pagination_complete = False
+        return all_runs, total_count, pagination_complete
+
     def _resolve_base_branch_checks(
         self, scope: ProjectScope, intent_ref: str, pr_data: dict[str, Any], base_branch: str | None
     ) -> tuple[tuple[RequiredCheckRule, ...], bool]:
-        resolved_base = base_branch
-        if not resolved_base and isinstance(pr_data.get("base"), dict):
-            raw_ref = pr_data["base"].get("ref")
-            if isinstance(raw_ref, str) and raw_ref.strip():
-                resolved_base = raw_ref.strip()
+        pr_base = pr_data.get("base")
+        actual_base: str | None = None
+        if isinstance(pr_base, dict) and isinstance(pr_base.get("ref"), str) and pr_base["ref"].strip():
+            actual_base = pr_base["ref"].strip()
+        if base_branch is not None and (
+            not _is_valid_branch_name(base_branch) or (actual_base is not None and actual_base != base_branch)
+        ):
+            return (), False
+        resolved_base = base_branch or actual_base
         if resolved_base is not None and not _is_valid_branch_name(resolved_base):
             return (), False
         return self._fetch_branch_protection_checks(scope, intent_ref, resolved_base)
@@ -436,40 +497,90 @@ class PrGuardian:
         if pr_number < 1:
             raise ScopeDenied("invalid pr_number")
         require_sha(head_sha)
+        observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         st_pr, pr_data = self._read(scope, intent_ref, f"/repos/{scope.repository}/pulls/{pr_number}")
         if st_pr != 200 or not isinstance(pr_data, dict):
-            return GuardianEvaluation("UNKNOWN", (), tuple(required_checks), None, "unknown", False, False)
+            return GuardianEvaluation(
+                "UNKNOWN",
+                (),
+                tuple(required_checks),
+                None,
+                "unknown",
+                False,
+                False,
+                observed_at=observed_at,
+                expected_base_branch=base_branch,
+            )
+
+        init_head = str((pr_data.get("head") or {}).get("sha") or "") if isinstance(pr_data.get("head"), dict) else ""
+        init_base = str((pr_data.get("base") or {}).get("ref") or "") if isinstance(pr_data.get("base"), dict) else ""
+        init_merged = bool(pr_data.get("merged", False))
+        if base_branch is not None and init_base != base_branch:
+            return GuardianEvaluation(
+                "UNKNOWN",
+                (),
+                tuple(required_checks),
+                init_head or None,
+                str(pr_data.get("mergeable_state") or "unknown").lower(),
+                False,
+                False,
+                observed_at=observed_at,
+                expected_base_branch=base_branch,
+            )
 
         bp_rules, bp_ok = self._resolve_base_branch_checks(scope, intent_ref, pr_data, base_branch)
-
-        all_runs: list[dict[str, Any]] = []
-        total_count: int | None = None
-        pagination_complete = bp_ok
-        for page in range(1, _MAX_CHECK_PAGES + 1):
-            st_chk, chk_data = self._read(
-                scope,
-                intent_ref,
-                f"/repos/{scope.repository}/commits/{head_sha}/check-runs?per_page={_PER_PAGE}&page={page}",
-            )
-            if st_chk != 200 or not isinstance(chk_data, dict):
-                pagination_complete = False
-                break
-            page_runs = chk_data.get("check_runs")
-            if not isinstance(page_runs, list):
-                pagination_complete = False
-                break
-            if isinstance(chk_data.get("total_count"), int):
-                total_count = chk_data["total_count"]
-            all_runs.extend(page_runs)
-            if len(page_runs) < _PER_PAGE or (total_count is not None and len(all_runs) >= total_count):
-                break
-        else:
-            if total_count is None or len(all_runs) < total_count:
-                pagination_complete = False
-
+        prot_payload = "|".join(f"{r.context}:{r.app_id or ''}" for r in bp_rules)
+        protection_revision = hashlib.sha256(prot_payload.encode("utf-8")).hexdigest()[:16]
+        all_runs, total_count, pagination_complete = self._paginate_check_runs(
+            scope, intent_ref, head_sha, initial_ok=bp_ok
+        )
         merged_status_payload, status_ok = self._fetch_commit_statuses(scope, intent_ref, head_sha)
-        return evaluate_pr_checks(
-            pr_payload=pr_data,
+
+        # DEV-J03: Re-verify PR head/base/merged state AFTER all protection/check/status pagination completes.
+        st_final, final_pr = self._read(scope, intent_ref, f"/repos/{scope.repository}/pulls/{pr_number}")
+        final_head = (
+            str((final_pr.get("head") or {}).get("sha") or "")
+            if isinstance(final_pr, dict) and isinstance(final_pr.get("head"), dict)
+            else ""
+        )
+        final_base = (
+            str((final_pr.get("base") or {}).get("ref") or "")
+            if isinstance(final_pr, dict) and isinstance(final_pr.get("base"), dict)
+            else ""
+        )
+        final_merged = bool(final_pr.get("merged", False)) if isinstance(final_pr, dict) else False
+        if (
+            st_final != 200
+            or not isinstance(final_pr, dict)
+            or final_head != init_head
+            or final_head != head_sha
+            or final_base != init_base
+            or final_merged != init_merged
+            or (base_branch is not None and final_base != base_branch)
+        ):
+            state_code = (
+                "STALE_HEAD"
+                if st_final == 200
+                and isinstance(final_pr, dict)
+                and (final_head != init_head or final_head != head_sha)
+                else "UNKNOWN"
+            )
+            ms = str(final_pr.get("mergeable_state") or "unknown").lower() if isinstance(final_pr, dict) else "unknown"
+            return GuardianEvaluation(
+                state_code,
+                (),
+                tuple(r.context for r in bp_rules) or tuple(required_checks),
+                (final_head or None) if isinstance(final_pr, dict) else (init_head or None),
+                ms,
+                False,
+                False,
+                observed_at=observed_at,
+                protection_revision=protection_revision,
+                expected_base_branch=base_branch or init_base or None,
+            )
+
+        ev = evaluate_pr_checks(
+            pr_payload=final_pr,
             check_runs_payload={
                 "total_count": total_count if total_count is not None else len(all_runs),
                 "check_runs": all_runs,
@@ -482,4 +593,17 @@ class PrGuardian:
             repair_attempts=repair_attempts,
             max_repair_attempts=max_repair_attempts,
             pagination_complete=pagination_complete,
+        )
+        return GuardianEvaluation(
+            ci_state=ev.ci_state,
+            failing_checks=ev.failing_checks,
+            missing_required_checks=ev.missing_required_checks,
+            observed_head_sha=ev.observed_head_sha,
+            mergeable_state=ev.mergeable_state,
+            should_repair=ev.should_repair,
+            escalated=ev.escalated,
+            merge_readiness=ev.merge_readiness,
+            observed_at=observed_at,
+            protection_revision=protection_revision,
+            expected_base_branch=base_branch or init_base or None,
         )

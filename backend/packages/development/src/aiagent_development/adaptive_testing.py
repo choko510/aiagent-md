@@ -24,6 +24,7 @@ from .contracts import ExecutionEvidence, ExecutionRequest, ProjectScope, RunFen
 from .ports import SandboxExecutionPort
 
 _MANDATORY_FALLBACK_SUFFIXES = frozenset({".sql", ".yml", ".yaml", ".toml", ".json", ".ts", ".tsx"})
+_ALLOWED_TOOLCHAIN_BINARIES = frozenset({"pytest", "python", "python3", "ruff", "mypy"})
 ReceiptVerifier = Callable[[ExecutionRequest, ExecutionEvidence], bool]
 
 
@@ -34,6 +35,81 @@ class AdaptiveTestPlan:
     mandatory_tests: tuple[str, ...]
     fallback_to_full: bool
     fallback_reasons: tuple[str, ...]
+    target_commit_sha: str = ""
+    snapshot_digest: str = ""
+    selection_digest: str = ""
+
+
+def compute_adaptive_selection_digest(
+    *,
+    changed_paths: tuple[str, ...],
+    impacted_tests: tuple[str, ...],
+    fallback_to_full: bool,
+    fallback_reasons: tuple[str, ...],
+    target_commit_sha: str = "",
+    snapshot_digest: str = "",
+) -> str:
+    payload = "\n".join(
+        [
+            "adaptive-plan-v1",
+            target_commit_sha,
+            snapshot_digest,
+            "1" if fallback_to_full else "0",
+            ",".join(changed_paths),
+            ",".join(impacted_tests),
+            ",".join(fallback_reasons),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_trusted_command_prefix(cmd: Sequence[str], *, allow_static: bool = False) -> bool:
+    if not cmd:
+        return False
+    head = PurePosixPath(str(cmd[0])).name
+    if head not in _ALLOWED_TOOLCHAIN_BINARIES:
+        return False
+    if head in ("python", "python3"):
+        return (
+            len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] in (("pytest", "ruff", "mypy") if allow_static else ("pytest",))
+        )
+    return allow_static or head not in ("ruff", "mypy")
+
+
+def _adaptive_plan_valid(
+    *,
+    adaptive_plan: AdaptiveTestPlan,
+    target_commit_sha: str | None,
+    expected_changed_paths: Sequence[str] | None,
+    expected_snapshot_digest: str | None,
+    expected_full_suite: Sequence[str] | None,
+) -> bool:
+    ok = True
+    if adaptive_plan.selection_digest:
+        expected_digest = compute_adaptive_selection_digest(
+            changed_paths=adaptive_plan.changed_paths,
+            impacted_tests=adaptive_plan.impacted_tests,
+            fallback_to_full=adaptive_plan.fallback_to_full,
+            fallback_reasons=adaptive_plan.fallback_reasons,
+            target_commit_sha=adaptive_plan.target_commit_sha,
+            snapshot_digest=adaptive_plan.snapshot_digest,
+        )
+        ok = ok and adaptive_plan.selection_digest == expected_digest
+    if (
+        adaptive_plan.target_commit_sha
+        and target_commit_sha is not None
+        and adaptive_plan.target_commit_sha != target_commit_sha
+    ):
+        ok = False
+    if expected_snapshot_digest is not None and adaptive_plan.snapshot_digest != expected_snapshot_digest:
+        ok = False
+    if expected_changed_paths is not None and tuple(adaptive_plan.changed_paths) != tuple(expected_changed_paths):
+        ok = False
+    if adaptive_plan.fallback_to_full:
+        ok = ok and bool(adaptive_plan.impacted_tests)
+        if expected_full_suite is not None:
+            ok = ok and set(expected_full_suite).issubset(set(adaptive_plan.impacted_tests))
+    return ok
 
 
 @dataclass(frozen=True)
@@ -82,6 +158,8 @@ def plan_adaptive_tests(
     *,
     full_suite_tests: Sequence[str] | None = None,
     allow_text_only_narrowing: bool = False,
+    target_commit_sha: str = "",
+    snapshot_digest: str = "",
 ) -> AdaptiveTestPlan:
     res = impact(reader, inv, changed)
     inv_map = {item.entry.path: item for item in inv.files}
@@ -112,12 +190,24 @@ def plan_adaptive_tests(
 
     fallback_to_full = bool(reasons)
     selected_impacted = fallback_suite if fallback_to_full else impacted_test_files
+    fb_reasons = tuple(dict.fromkeys(reasons))
+    sel_digest = compute_adaptive_selection_digest(
+        changed_paths=res.changed,
+        impacted_tests=selected_impacted,
+        fallback_to_full=fallback_to_full,
+        fallback_reasons=fb_reasons,
+        target_commit_sha=target_commit_sha,
+        snapshot_digest=snapshot_digest,
+    )
     return AdaptiveTestPlan(
         changed_paths=res.changed,
         impacted_tests=selected_impacted,
         mandatory_tests=task_plan.required_tests,
         fallback_to_full=fallback_to_full,
-        fallback_reasons=tuple(dict.fromkeys(reasons)),
+        fallback_reasons=fb_reasons,
+        target_commit_sha=target_commit_sha,
+        snapshot_digest=snapshot_digest,
+        selection_digest=sel_digest,
     )
 
 
@@ -146,11 +236,14 @@ class AdaptiveTestingGate:
         intent_prefix: str,
         target_commit_sha: str | None = None,
         snapshot_revision: int | None = None,
+        expected_changed_paths: Sequence[str] | None = None,
+        expected_snapshot_digest: str | None = None,
+        expected_full_suite: Sequence[str] | None = None,
         test_command: Sequence[str] | None = None,
         static_command: Sequence[str] | None = None,
         run_mandatory: bool = True,
     ) -> AdaptiveGateResult:
-        if self._receipt_verifier is None and not self._allow_unverified_for_test:
+        def _fail() -> AdaptiveGateResult:
             return AdaptiveGateResult(
                 plan=adaptive_plan,
                 impacted_status="FAILED",
@@ -159,10 +252,24 @@ class AdaptiveTestingGate:
                 impacted_evidence=(),
                 mandatory_evidence=(),
             )
+
         test_base = tuple(test_command or ("pytest", "-q"))
         static_base = tuple(static_command or ("ruff", "check"))
-        # Always derive authoritative mandatory tests from TaskPlan, never trusting an altered adaptive_plan list.
         authoritative_mandatory = plan.required_tests
+        if (
+            (self._receipt_verifier is None and not self._allow_unverified_for_test)
+            or not _is_trusted_command_prefix(test_base, allow_static=False)
+            or not _is_trusted_command_prefix(static_base, allow_static=True)
+            or not _adaptive_plan_valid(
+                adaptive_plan=adaptive_plan,
+                target_commit_sha=target_commit_sha,
+                expected_changed_paths=expected_changed_paths,
+                expected_snapshot_digest=expected_snapshot_digest,
+                expected_full_suite=expected_full_suite,
+            )
+            or not authoritative_mandatory
+        ):
+            return _fail()
         impacted_ev: list[ExecutionEvidence] = []
         mandatory_ev: list[ExecutionEvidence] = []
 

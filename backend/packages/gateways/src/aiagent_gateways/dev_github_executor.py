@@ -55,6 +55,77 @@ def normalize_api_origin(url: str) -> tuple[str, str, int, str]:
     return scheme, host, port, origin
 
 
+def _allowed_pr_web_hosts(api_host: str) -> frozenset[str]:
+    h = api_host.lower()
+    if h == "api.github.com":
+        return frozenset({"github.com"})
+    if h.startswith("api."):
+        return frozenset({h, h.removeprefix("api.")})
+    return frozenset({h})
+
+
+def validate_pr_receipt(
+    item: Mapping[str, Any],
+    *,
+    expected_repo: str,
+    expected_branch: str,
+    expected_sha: str,
+    expected_base: str,
+    expected_draft: bool,
+    expected_title: str,
+    expected_body: str,
+    api_host: str,
+) -> tuple[int, str] | None:
+    """Common semantic PR receipt check shared by POST response handling and paginated reconciliation (DEV-J02)."""
+    num = item.get("number")
+    pr_url = item.get("html_url")
+    hd = item.get("head")
+    bs = item.get("base")
+    if (
+        type(num) is not int
+        or num < 1
+        or not isinstance(pr_url, str)
+        or not pr_url
+        or not isinstance(hd, dict)
+        or not isinstance(bs, dict)
+    ):
+        return None
+    pu = urlsplit(pr_url)
+    web_host = (pu.hostname or "").lower()
+    if (
+        pu.scheme.lower() not in ("http", "https")
+        or not web_host
+        or web_host not in _allowed_pr_web_hosts(api_host)
+        or pu.path != f"/{expected_repo}/pull/{num}"
+    ):
+        return None
+    head_repo = hd.get("repo")
+    base_repo = bs.get("repo")
+    if (
+        isinstance(head_repo, dict)
+        and head_repo.get("full_name") is not None
+        and str(head_repo.get("full_name")) != expected_repo
+    ):
+        return None
+    if (
+        isinstance(base_repo, dict)
+        and base_repo.get("full_name") is not None
+        and str(base_repo.get("full_name")) != expected_repo
+    ):
+        return None
+    if (
+        str(hd.get("sha") or "") != expected_sha
+        or str(hd.get("ref") or "") != expected_branch
+        or str(bs.get("ref") or "") != expected_base
+        or type(item.get("draft")) is not bool
+        or bool(item.get("draft")) is not expected_draft
+        or str(item.get("title") or "")[:200] != expected_title[:200]
+        or str(item.get("body") or "") != expected_body
+    ):
+        return None
+    return num, pr_url
+
+
 def resolve_binding_github_token(
     *,
     tenant_id: str,
@@ -377,32 +448,35 @@ class DevGitHubPrExecutor:
         if not callable(reconcile_issuer):
             raise ExecutorFailed("REF_VERIFY_PERMIT_ISSUER_UNAVAILABLE")
 
-        # P1-04: verify remote branch ref SHA via Sentinel-authorized GET BEFORE POST /pulls
+        async def _verify_remote_ref_sha() -> None:
+            ref_permit = await reconcile_issuer(Destination(scheme, host, port, "GET", target_path=ref_path))
+            try:
+                st_ref, _, raw_ref = await send_via_forward_proxy(
+                    proxy_url,
+                    identity="tool_gateway",
+                    permit=ref_permit,
+                    method="GET",
+                    target_url=f"{origin}{ref_path}",
+                    host_header=host_hdr,
+                    headers=base_headers,
+                    body=None,
+                    timeout_s=self._timeout_s,
+                )
+            except ForwardProxyError as exc:
+                raise ExecutorFailed(f"REMOTE_REF_CHECK_FAILED:{exc.code}") from exc
+            if st_ref != 200:
+                raise ExecutorFailed(f"REMOTE_REF_UNAVAILABLE:{st_ref}")
+            try:
+                ref_obj = json.loads(raw_ref)
+            except ValueError as exc:
+                raise ExecutorFailed("REMOTE_REF_MALFORMED") from exc
+            remote_sha = str((ref_obj.get("object") or {}).get("sha") or "") if isinstance(ref_obj, dict) else ""
+            if remote_sha != str(args["headSha"]):
+                raise ExecutorFailed("STALE_REMOTE_HEAD")
+
+        # P1-04 / DEV-J01: verify remote branch ref SHA via Sentinel-authorized GET BEFORE listing & again right before POST
         ref_path = f"/repos/{args['repository']}/git/ref/heads/{args['branch']}"
-        ref_permit = await reconcile_issuer(Destination(scheme, host, port, "GET", target_path=ref_path))
-        try:
-            st_ref, _, raw_ref = await send_via_forward_proxy(
-                proxy_url,
-                identity="tool_gateway",
-                permit=ref_permit,
-                method="GET",
-                target_url=f"{origin}{ref_path}",
-                host_header=host_hdr,
-                headers=base_headers,
-                body=None,
-                timeout_s=self._timeout_s,
-            )
-        except ForwardProxyError as exc:
-            raise ExecutorFailed(f"REMOTE_REF_CHECK_FAILED:{exc.code}") from exc
-        if st_ref != 200:
-            raise ExecutorFailed(f"REMOTE_REF_UNAVAILABLE:{st_ref}")
-        try:
-            ref_obj = json.loads(raw_ref)
-        except ValueError as exc:
-            raise ExecutorFailed("REMOTE_REF_MALFORMED") from exc
-        remote_sha = str((ref_obj.get("object") or {}).get("sha") or "") if isinstance(ref_obj, dict) else ""
-        if remote_sha != str(args["headSha"]):
-            raise ExecutorFailed("STALE_REMOTE_HEAD")
+        await _verify_remote_ref_sha()
 
         # R3-07: Snapshot pre-existing PRs BEFORE POST /pulls so reconcile can NEVER confuse a pre-existing PR
         # with the outcome of this intent, and refuse if the same intent correlation marker already exists.
@@ -429,13 +503,29 @@ class DevGitHubPrExecutor:
             num = item.get("number")
             if type(num) is int and num >= 1:
                 pre_existing_nums.append(num)
+        expected_sha = str(args["headSha"])
         with self._db.tx() as c:
-            c.execute(
+            snap_row = c.execute(
                 "UPDATE agent.tool_intents"
                 " SET result_json = coalesce(result_json, '{}'::jsonb) || %s::jsonb"
-                " WHERE tenant_id=%s AND id=%s AND status_code='SENDING'",
-                (Jsonb({"preExistingPrNumbers": sorted(set(pre_existing_nums))}), claim.tenant_id, intent_id),
-            )
+                " WHERE tenant_id=%s AND id=%s AND status_code='SENDING' RETURNING id",
+                (
+                    Jsonb(
+                        {
+                            "preExistingPrNumbers": sorted(set(pre_existing_nums)),
+                            "expectedHeadSha": expected_sha,
+                            "branchBindingMode": "mutable_branch_ref_verified_pre_send",
+                        }
+                    ),
+                    claim.tenant_id,
+                    intent_id,
+                ),
+            ).fetchone()
+            if snap_row is None:
+                raise ExecutorFailed("PR_SNAPSHOT_INTENT_STATE_LOST")
+
+        # DEV-J01: Final pre-send branch ref check immediately before POST to narrow mutable-branch TOCTOU window.
+        await _verify_remote_ref_sha()
 
         # Send canonical GitHub PR creation POST (with intent correlation marker in body) through Sentinel EgressProxy
         post_path = f"/repos/{args['repository']}/pulls"
@@ -464,23 +554,35 @@ class DevGitHubPrExecutor:
         if st not in (200, 201) or not isinstance(data, dict):
             raise ExecutorUnknown(f"GITHUB_POST_HTTP_{st}")
 
-        pr_num = data.get("number")
-        pr_url = str(data.get("html_url") or "")
-        resp_head = data.get("head")
-        resp_sha = str(resp_head.get("sha") or "") if isinstance(resp_head, dict) else ""
-        if type(pr_num) is not int or pr_num < 1 or not pr_url or resp_sha != str(args["headSha"]):
+        expected_body = render_pr_body_with_marker(
+            str(args["body"]), intent_id=intent_id, request_sha256=request_sha256
+        )
+        validated = validate_pr_receipt(
+            data,
+            expected_repo=str(args["repository"]),
+            expected_branch=str(args["branch"]),
+            expected_sha=expected_sha,
+            expected_base=str(args["baseBranch"]),
+            expected_draft=bool(args["draft"]),
+            expected_title=str(args["title"]),
+            expected_body=expected_body,
+            api_host=host,
+        )
+        if validated is None:
             raise ExecutorUnknown("GITHUB_POST_HEAD_OR_RECEIPT_MISMATCH")
+        pr_num, pr_url = validated
         if pr_num in pre_existing_nums:
             raise ExecutorUnknown("GITHUB_POST_RETURNED_PREEXISTING_PR")
 
-        receipt = f"github-pr:{args['repository']}#{pr_num}:{resp_sha[:12]}:{intent_id[:8]}"
+        receipt = f"github-pr:{args['repository']}#{pr_num}:{expected_sha[:12]}:{intent_id[:8]}"
         return {
             "receipt": receipt[:120],
             "prNumber": pr_num,
             "prUrl": pr_url,
-            "headSha": resp_sha,
+            "headSha": expected_sha,
             "baseBranch": str(args["baseBranch"]),
             "draft": bool(args["draft"]),
+            "branchBindingMode": "mutable_branch_ref_verified_pre_send",
         }
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
@@ -570,31 +672,25 @@ class DevGitHubPrExecutor:
         expected_body = render_pr_body_with_marker(
             str(args["body"]), intent_id=intent_id, request_sha256=request_sha256
         )
-        matches: list[dict[str, Any]] = []
+        matches: list[tuple[int, str]] = []
         for item in items:
-            hd = item.get("head")
-            bs = item.get("base")
-            num = item.get("number")
-            if not isinstance(hd, dict) or not isinstance(bs, dict) or type(num) is not int or num < 1:
+            validated = validate_pr_receipt(
+                item,
+                expected_repo=str(args["repository"]),
+                expected_branch=expected_branch,
+                expected_sha=expected_sha,
+                expected_base=expected_base,
+                expected_draft=expected_draft,
+                expected_title=expected_title,
+                expected_body=expected_body,
+                api_host=host,
+            )
+            if validated is None or validated[0] in pre_existing:
                 continue
-            if num in pre_existing:
-                continue
-            if (
-                str(hd.get("sha") or "") == expected_sha
-                and str(hd.get("ref") or "") == expected_branch
-                and str(bs.get("ref") or "") == expected_base
-                and bool(item.get("draft")) is expected_draft
-                and str(item.get("title") or "")[:200] == expected_title
-                and str(item.get("body") or "") == expected_body
-                and isinstance(item.get("html_url"), str)
-                and bool(item["html_url"])
-            ):
-                matches.append(item)
+            matches.append(validated)
         if len(matches) != 1:
             return None
-        found = matches[0]
-        pr_num = int(found["number"])
-        pr_url = str(found["html_url"])
+        pr_num, pr_url = matches[0]
         receipt = f"github-pr:{args['repository']}#{pr_num}:{expected_sha[:12]}:{intent_id[:8]}"
         return {
             "sent": True,

@@ -881,3 +881,202 @@ def test_round5_pr_guardian_status_page1_50_items_and_untrusted_base_ref() -> No
         )
         assert ev_bad.ci_state == "UNKNOWN"
         assert not any("/branches/" in p or "/rules/" in p for p in queried_paths)
+
+
+def test_dev_review_j03_j04_hardening(tmp_path: Path) -> None:
+    """DEV-J03/J04: PrGuardian final PR re-check & pagination integrity, AdaptiveTestingGate digest/fallback/command checks."""
+    repo, sha = _make_git_repo(tmp_path)
+    scope = ProjectScope("t1", "u1", "p1", "w1", "org/demo", "feat/x", sha, "1")
+    pr_calls = [0]
+
+    def _moving_head_read(_scope: ProjectScope, _intent: str, path: str) -> tuple[int, object]:
+        if path.endswith("/pulls/9"):
+            pr_calls[0] += 1
+            live_sha = sha if pr_calls[0] == 1 else ("f" * 40 if sha != "f" * 40 else "e" * 40)
+            return 200, {
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "head": {"sha": live_sha},
+                "base": {"ref": "main"},
+            }
+        if path.endswith("/branches/main"):
+            return 200, {"name": "main", "protected": False}
+        if "/branches/main/protection/" in path or "/rules/branches/" in path:
+            return 404, {}
+        if "/check-runs?" in path:
+            return 200, {
+                "total_count": 1,
+                "check_runs": [{"id": 1, "name": "static", "status": "completed", "conclusion": "success"}],
+            }
+        if "/status?" in path:
+            return 200, {"state": "pending", "total_count": 0, "statuses": []}
+        return 404, {}
+
+    ev_moved = PrGuardian(_moving_head_read).inspect_pr(
+        scope=scope,
+        intent_ref="int-1",
+        pr_number=9,
+        head_sha=sha,
+        repair_attempts=0,
+        max_repair_attempts=2,
+        required_checks=("static",),
+        base_branch="main",
+    )
+    assert ev_moved.ci_state == "STALE_HEAD"
+    assert ev_moved.observed_at is not None and ev_moved.protection_revision is not None
+
+    def _dup_checks_read(_scope: ProjectScope, _intent: str, path: str) -> tuple[int, object]:
+        if path.endswith("/pulls/9"):
+            return 200, {"mergeable": True, "mergeable_state": "clean", "head": {"sha": sha}, "base": {"ref": "main"}}
+        if path.endswith("/branches/main"):
+            return 200, {"name": "main", "protected": False}
+        if "/branches/main/protection/" in path or "/rules/branches/" in path:
+            return 404, {}
+        if "/check-runs?" in path:
+            return 200, {
+                "total_count": 2,
+                "check_runs": [
+                    {"id": 7, "name": "static", "status": "completed", "conclusion": "success"},
+                    {"id": 7, "name": "static", "status": "completed", "conclusion": "success"},
+                ],
+            }
+        if "/status?" in path:
+            return 200, {"state": "pending", "total_count": 0, "statuses": []}
+        return 404, {}
+
+    ev_dup = PrGuardian(_dup_checks_read).inspect_pr(
+        scope=scope,
+        intent_ref="int-1",
+        pr_number=9,
+        head_sha=sha,
+        repair_attempts=0,
+        max_repair_attempts=2,
+        required_checks=("static",),
+        base_branch="main",
+    )
+    assert ev_dup.ci_state == "UNKNOWN"
+
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    opened = open_snapshot(
+        AuthorizedSnapshot(Identity("t1", "u1", "b1", "1", sha), repo.resolve()),
+        Path(git_bin).resolve(),
+    )
+    assert opened.reader is not None
+    inv = inventory(opened.reader)
+    task_plan = TaskPlan("plan-j04", "cr-1", ("tests/test_other.py",), 1)
+    ad_plan = plan_adaptive_tests(
+        opened.reader,
+        inv,
+        ("pkg_a/app.py",),
+        task_plan,
+        full_suite_tests=("tests/test_app.py", "tests/test_other.py"),
+        allow_text_only_narrowing=True,
+        target_commit_sha=sha,
+        snapshot_digest="snap-1",
+    )
+    assert ad_plan.selection_digest
+
+    class _OkSandbox:
+        def execute(self, request: ExecutionRequest) -> ExecutionEvidence:
+            return ExecutionEvidence(
+                intent_ref=request.intent_ref,
+                run=request.run,
+                kind=request.kind,
+                exit_code=0,
+                executed=True,
+                artifact_sha256="1" * 64,
+                toolchain_digest=request.toolchain_digest,
+                stdout="ok",
+                stderr="",
+                source_commit_sha=sha,
+                test_id=request.test_id,
+                receipt_ref=f"rcpt:{request.intent_ref}",
+                timed_out=False,
+                truncated=False,
+            )
+
+    def _ok_rcpt(req: ExecutionRequest, ev: ExecutionEvidence) -> bool:
+        return ev.receipt_ref == f"rcpt:{req.intent_ref}"
+
+    tc_digest = "1" * 64
+    gate = AdaptiveTestingGate(_OkSandbox(), receipt_verifier=_ok_rcpt)
+    run = RunFence("t", "r", 1, 1, 0)
+
+    tampered = AdaptiveTestPlan(
+        changed_paths=ad_plan.changed_paths,
+        impacted_tests=("tests/test_other.py",),
+        mandatory_tests=ad_plan.mandatory_tests,
+        fallback_to_full=ad_plan.fallback_to_full,
+        fallback_reasons=ad_plan.fallback_reasons,
+        target_commit_sha=ad_plan.target_commit_sha,
+        snapshot_digest=ad_plan.snapshot_digest,
+        selection_digest=ad_plan.selection_digest,
+    )
+    assert not gate.run_gate(
+        scope=scope,
+        run=run,
+        plan=task_plan,
+        adaptive_plan=tampered,
+        toolchain_digest=tc_digest,
+        intent_prefix="t1",
+        target_commit_sha=sha,
+    ).overall_passed
+    assert not gate.run_gate(
+        scope=scope,
+        run=run,
+        plan=task_plan,
+        adaptive_plan=ad_plan,
+        toolchain_digest=tc_digest,
+        intent_prefix="t2",
+        target_commit_sha=sha,
+        expected_snapshot_digest="snap-wrong",
+    ).overall_passed
+    assert not gate.run_gate(
+        scope=scope,
+        run=run,
+        plan=task_plan,
+        adaptive_plan=ad_plan,
+        toolchain_digest=tc_digest,
+        intent_prefix="t3",
+        target_commit_sha=sha,
+        test_command=("sh", "-c", "pytest"),
+    ).overall_passed
+    fb = plan_adaptive_tests(
+        opened.reader,
+        inv,
+        ("pyproject.toml",),
+        task_plan,
+        full_suite_tests=("tests/test_app.py", "tests/test_other.py"),
+        target_commit_sha=sha,
+        snapshot_digest="snap-2",
+    )
+    assert fb.fallback_to_full is True
+    partial_fb = AdaptiveTestPlan(
+        changed_paths=fb.changed_paths,
+        impacted_tests=("tests/test_app.py",),
+        mandatory_tests=fb.mandatory_tests,
+        fallback_to_full=True,
+        fallback_reasons=fb.fallback_reasons,
+    )
+    assert not gate.run_gate(
+        scope=scope,
+        run=run,
+        plan=task_plan,
+        adaptive_plan=partial_fb,
+        toolchain_digest=tc_digest,
+        intent_prefix="t4",
+        target_commit_sha=sha,
+        expected_full_suite=("tests/test_app.py", "tests/test_other.py"),
+    ).overall_passed
+    assert gate.run_gate(
+        scope=scope,
+        run=run,
+        plan=task_plan,
+        adaptive_plan=ad_plan,
+        toolchain_digest=tc_digest,
+        intent_prefix="t5",
+        target_commit_sha=sha,
+        expected_changed_paths=("pkg_a/app.py",),
+        expected_snapshot_digest="snap-1",
+    ).overall_passed
