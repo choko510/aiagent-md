@@ -184,9 +184,11 @@ execution. It deliberately does not claim the remaining security/reliability gat
 
 ## 6. Full backend suite context
 
-The full backend suite was also run with the CI-equivalent ignores at this revision and a local WSL2
+The full backend suite was also run with the CI-equivalent ignores at `5076aff` and a local WSL2
 PostgreSQL 14 URL (`AIAGENT_TEST_PG_URL=postgresql://postgres:ci@127.0.0.1:5432/postgres`):
-**557 passed, 106 skipped, 19 failed in 296.78 s**.
+**557 passed, 106 skipped, 19 failed in 296.78 s**. It was not rerun locally after the B/C authority and
+Gateway changes; the targeted adapter/gateway suite (136 passed) and all configured PR checks at
+`696f6c0` are the evidence for that revision.
 
 - The 12 `tests/test_db_migrations.py` tests passed, including the three that fail without a PG URL.
 - 18 browser/UI integration failures are environmental: Playwright Chromium is not installed and
