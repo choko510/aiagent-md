@@ -48,6 +48,7 @@ CREATE TABLE agent.skill_installations (
   updated_at timestamptz NOT NULL,
   revoked_at timestamptz,
   UNIQUE (tenant_id, id),
+  UNIQUE (tenant_id, id, owner_user_id),
   FOREIGN KEY (tenant_id, release_id, owner_user_id)
     REFERENCES agent.skill_releases (tenant_id, id, owner_user_id)
 );
@@ -71,7 +72,7 @@ CREATE TABLE agent.skill_receipts (
   actor_user_id uuid NOT NULL,
   request_id text NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
   payload_sha256 char(64) NOT NULL CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
-  action text NOT NULL CHECK (action IN ('ingest','install','enable','disable','update','rollback','remove','revoke')),
+  action text NOT NULL CHECK (action IN ('ingest','approve','install','enable','disable','update','rollback','remove','revoke','pin')),
   installation_id uuid,
   release_id uuid,
   result jsonb NOT NULL,
@@ -83,6 +84,7 @@ CREATE TABLE agent.skill_run_pins (
   tenant_id uuid NOT NULL,
   run_id uuid NOT NULL,
   installation_id uuid NOT NULL,
+  owner_user_id uuid NOT NULL,
   release_id uuid NOT NULL,
   content_digest char(64) NOT NULL CHECK (content_digest ~ '^[0-9a-f]{64}$'),
   activation_generation integer NOT NULL,
@@ -95,10 +97,43 @@ CREATE TABLE agent.skill_run_pins (
   skill_surface_digest char(64) NOT NULL,
   created_at timestamptz NOT NULL,
   PRIMARY KEY (tenant_id, run_id, installation_id),
-  FOREIGN KEY (tenant_id, installation_id) REFERENCES agent.skill_installations (tenant_id, id),
-  FOREIGN KEY (tenant_id, release_id) REFERENCES agent.skill_releases (tenant_id, id),
+  FOREIGN KEY (tenant_id, installation_id, owner_user_id)
+    REFERENCES agent.skill_installations (tenant_id, id, owner_user_id),
+  FOREIGN KEY (tenant_id, release_id, owner_user_id)
+    REFERENCES agent.skill_releases (tenant_id, id, owner_user_id),
   FOREIGN KEY (tenant_id, run_id) REFERENCES agent.runs (tenant_id, id)
 );
+
+CREATE TABLE agent.skill_approvals (
+  id uuid PRIMARY KEY,
+  tenant_id uuid NOT NULL,
+  owner_user_id uuid NOT NULL,
+  actor_user_id uuid NOT NULL,
+  action text NOT NULL CHECK (action IN ('install','enable','update','rollback')),
+  release_id uuid NOT NULL,
+  content_digest char(64) NOT NULL CHECK (content_digest ~ '^[0-9a-f]{64}$'),
+  publisher_id text,
+  capability_digest char(64) NOT NULL,
+  policy_revision text NOT NULL,
+  scan_digest char(64) NOT NULL CHECK (scan_digest ~ '^[0-9a-f]{64}$'),
+  request_id text NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
+  expected_installation_revision integer NOT NULL CHECK (expected_installation_revision >= 0),
+  installation_id uuid,
+  target_release_id uuid,
+  enable_after boolean NOT NULL DEFAULT false,
+  reenable boolean NOT NULL DEFAULT false,
+  binding_digest char(64) NOT NULL CHECK (binding_digest ~ '^[0-9a-f]{64}$'),
+  status text NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('APPROVED','CONSUMED','REVOKED')),
+  consumed_at timestamptz,
+  consumed_by_request_id text,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  UNIQUE (tenant_id, id),
+  FOREIGN KEY (tenant_id, release_id, owner_user_id)
+    REFERENCES agent.skill_releases (tenant_id, id, owner_user_id),
+  CHECK (expires_at > created_at)
+);
+CREATE INDEX skill_approvals_tenant_release_idx ON agent.skill_approvals (tenant_id, release_id, status);
 
 CREATE TABLE agent.skill_audit_events (
   id bigserial PRIMARY KEY,
@@ -116,17 +151,21 @@ DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['skill_releases','skill_installations','skill_installation_history',
-                           'skill_receipts','skill_run_pins','skill_audit_events'] LOOP
+                           'skill_receipts','skill_run_pins','skill_approvals','skill_audit_events'] LOOP
     EXECUTE format('ALTER TABLE agent.%I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE agent.%I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format('CREATE POLICY tenant_isolation ON agent.%I USING (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid) WITH CHECK (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid)', t);
+    EXECUTE format('CREATE POLICY ops_read ON agent.%I FOR SELECT TO aiagent_ops USING (true)', t);
   END LOOP;
 END $$;
 
 GRANT SELECT, INSERT ON agent.skill_releases TO aiagent_api;
 GRANT UPDATE (state, revoked_at) ON agent.skill_releases TO aiagent_api;
 GRANT SELECT, INSERT, UPDATE ON agent.skill_installations TO aiagent_api;
+GRANT SELECT, INSERT ON agent.skill_approvals TO aiagent_api;
+GRANT UPDATE (status, consumed_at, consumed_by_request_id) ON agent.skill_approvals TO aiagent_api;
 GRANT SELECT, INSERT ON agent.skill_receipts, agent.skill_installation_history, agent.skill_run_pins TO aiagent_api;
 GRANT INSERT ON agent.skill_audit_events TO aiagent_api;
-GRANT SELECT ON agent.skill_releases, agent.skill_installations, agent.skill_run_pins TO aiagent_runtime;
+GRANT SELECT ON agent.skill_releases, agent.skill_installations, agent.skill_run_pins TO aiagent_runtime, aiagent_tool_gateway, aiagent_model_gateway, aiagent_ops;
+GRANT INSERT ON agent.skill_run_pins TO aiagent_tool_gateway;
 GRANT USAGE, SELECT ON SEQUENCE agent.skill_audit_events_id_seq TO aiagent_api;

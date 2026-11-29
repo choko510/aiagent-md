@@ -1,6 +1,6 @@
 # Skill lifecycle (MKT-2) — implementation notes
 
-Status: **IMPLEMENTED_PARTIAL / CODE_READY (unit-tested), runtime wiring NOT_IMPLEMENTED, PostgreSQL path CI-verified.**
+Status: **B0 + B1 vertical integration implemented (`AIAGENT_SKILLS_ENABLED` default-off; PostgreSQL/CI integration pending run on latest SHA).**
 
 This document records what the branch actually implements. It does not turn the Draft specs into Locked contracts.
 `docs/06-memory-skills/skill-lifecycle.md` remains the authority for the lifecycle intent; this file describes the
@@ -345,3 +345,23 @@ pin consumption, Gateway-mediated Skill body read, or model-driven Skill test ex
 Local focused run: `uv run pytest packages/skills/tests tests/test_skill_api.py -q` (65 passed). Full local backend
 suite: 277 passed / 396 skipped / 4 environment failures (no local PostgreSQL and Windows `O_DIRECTORY`). PostgreSQL
 concurrency/fault evidence remains CI-only.
+
+
+## 13. B0 authority hardening & B1 one-Skill vertical runtime integration (2026-11-29)
+
+This pass completes the B0 persistence/fencing fixes and adds the B1 one-Skill vertical runtime path behind `AIAGENT_SKILLS_ENABLED=1` (keeping default-off safety and leaving zero tool-surface change when no Skill is enabled):
+
+- **Persisted review approvals (`agent.skill_approvals`) & single-use consumption:** migration `0029` adds `agent.skill_approvals` with RLS and least-privilege grants (`aiagent_api` `SELECT/INSERT` and constrained `UPDATE (status, consumed_at, consumed_by_request_id)`). `POST /v1/extensions/skills/approvals` persists exact-digest approvals with `binding_digest`, and `SkillRegistry._approval` atomically consumes persisted approvals once (`status = 'APPROVED' -> 'CONSUMED'`, checked against `expires_at > now`). Inline approvals are likewise persisted and consumed in the same atomic transaction.
+- **Pin idempotency receipts & composite owner foreign keys:** `agent.skill_receipts` now permits `action IN ('approve', 'pin')`, `POST /v1/extensions/skills/installations/{id}/pin` records/replays idempotent `pin` receipts, and `agent.skill_run_pins` carries `owner_user_id` with composite foreign keys `(tenant_id, installation_id, owner_user_id)` and `(tenant_id, release_id, owner_user_id)`.
+- **Lock-free ingest preparation:** `SkillRegistry.ingest` checks idempotency replay before ZIP unpacking and runs `inspect_zip`, `QuarantineStore.put`, and `build_release` outside the tenant advisory lock and database transaction.
+- **Hardened `run_is_owned`:** verifies active tenant, membership, user, and workspace (`disabled_at IS NULL`), non-terminal/non-paused run state, not cancel/pause requested, active lease expiration, and optional `workspace_id` / `lease_epoch` / `goal_revision` matches while reusing the enclosing transaction connection for `max_size=1` pool safety.
+- **B1 vertical `skill_read` path:**
+  - `aiagent_domain.tools.TOOLS` defines read-only `"skill_read"` without mutating `PROFILE_TOOLS`.
+  - `aiagent_gateways.skill_executor.SkillToolExecutor` + `ToolGateway.list_run_skills` (`tool.list_run_skills` RPC) expose metadata-only enabled Skill catalogs on active Runs, lazily pin on first `skill_read`, read digest-verified slices via `load_pinned_body`, and fail closed on disable/revocation.
+  - `ModelGateway._admit` allows `"skill_read"` only on `stream == "main"` when the database has at least one `ENABLED`, non-revoked installation in the active `(tenant_id, owner_user_id)` scope (subagents, `summarize`, and `verify` never receive `skill_read`).
+  - `DeepAgentsRuntime.run_segment` fetches `tool.list_run_skills` and builds a run-isolated graph with `extra_tools=[STUBS["skill_read"]]` and metadata-only `<enabled_skills>` guidance only when enabled Skills exist.
+
+Still deferred / out of scope for PR #125:
+- Production HTTP egress wiring for remote GitHub/ClawHub catalog fetches (`upload` ZIP ingestion is wired).
+- Web UI Marketplace extension controls.
+- Renumbering migration `0029_skill_lifecycle` to `0030` (or `0031`) if PR #122 merges before PR #125.

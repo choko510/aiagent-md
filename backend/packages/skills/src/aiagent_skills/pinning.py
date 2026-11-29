@@ -60,6 +60,7 @@ def create_run_pin(
         tenant_id=tenant_id,
         run_id=run_id,
         installation_id=installation.id,
+        owner_user_id=installation.owner_user_id,
         release_id=release.id,
         content_digest=release.content_digest,
         activation_generation=installation.activation_generation,

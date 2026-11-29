@@ -335,3 +335,109 @@ def test_enable_retry_after_disable_returns_the_original_receipt(tmp_path: Path)
     )
     assert replay.status_code == 200, replay.text
     assert replay.json()["receipt"] == first.json()["receipt"]
+
+
+def test_two_step_persisted_approval_single_use_and_pin_receipts(tmp_path: Path) -> None:
+    client, registry = build_client(tmp_path)
+    ingested = client.post(
+        "/v1/extensions/skills/ingest",
+        content=make_zip(),
+        headers={"Content-Type": "application/zip", "Idempotency-Key": "two-step-ingest"},
+    )
+    assert ingested.status_code == 201
+    release_id = ingested.json()["receipt"]["releaseId"]
+    release = registry.store.get_release(TENANT, release_id)
+
+    bad_digest = client.post(
+        "/v1/extensions/skills/approvals",
+        json={
+            "action": "install",
+            "releaseId": release_id,
+            "expectedContentDigest": "0" * 64,
+        },
+        headers={"Idempotency-Key": "approve-bad-digest"},
+    )
+    assert bad_digest.status_code == 409
+
+    approved_install = client.post(
+        "/v1/extensions/skills/approvals",
+        json={
+            "action": "install",
+            "releaseId": release_id,
+            "expectedContentDigest": release.content_digest,
+        },
+        headers={"Idempotency-Key": "approve-install-1"},
+    )
+    assert approved_install.status_code == 201, approved_install.text
+    install_approval_id = approved_install.json()["receipt"]["result"]["approvalId"]
+
+    installed = client.post(
+        f"/v1/extensions/skills/releases/{release_id}/install",
+        json={
+            "expectedContentDigest": release.content_digest,
+            "approvalId": install_approval_id,
+        },
+        headers={"Idempotency-Key": "two-step-install"},
+    )
+    assert installed.status_code == 201, installed.text
+    installation_id = installed.json()["receipt"]["installationId"]
+    installation = registry.store.get_installation(TENANT, installation_id)
+
+    reused_approval = client.post(
+        f"/v1/extensions/skills/releases/{release_id}/install",
+        json={
+            "expectedContentDigest": release.content_digest,
+            "approvalId": install_approval_id,
+        },
+        headers={"Idempotency-Key": "two-step-install-retry-diff-key"},
+    )
+    assert reused_approval.status_code == 403
+
+    approved_enable = client.post(
+        "/v1/extensions/skills/approvals",
+        json={
+            "action": "enable",
+            "releaseId": release_id,
+            "expectedContentDigest": release.content_digest,
+            "expectedRevision": installation.record_version,
+            "installationId": installation_id,
+        },
+        headers={"Idempotency-Key": "approve-enable-1"},
+    )
+    assert approved_enable.status_code == 201, approved_enable.text
+    enable_approval_id = approved_enable.json()["receipt"]["result"]["approvalId"]
+
+    enabled = client.post(
+        f"/v1/extensions/skills/installations/{installation_id}/enable",
+        json={
+            "expectedRevision": installation.record_version,
+            "expectedContentDigest": release.content_digest,
+            "approvalId": enable_approval_id,
+        },
+        headers={"Idempotency-Key": "two-step-enable"},
+    )
+    assert enabled.status_code == 200, enabled.text
+
+    run_id = "018f0000-0000-7000-8000-0000000000aa"
+    first_pin = client.post(
+        f"/v1/extensions/skills/installations/{installation_id}/pin",
+        json={"runId": run_id},
+        headers={"Idempotency-Key": "pin-idem-1"},
+    )
+    assert first_pin.status_code == 201, first_pin.text
+    assert first_pin.json()["receipt"]["action"] == "pin"
+
+    replay_pin = client.post(
+        f"/v1/extensions/skills/installations/{installation_id}/pin",
+        json={"runId": run_id},
+        headers={"Idempotency-Key": "pin-idem-1"},
+    )
+    assert replay_pin.status_code == 201
+    assert replay_pin.json()["receipt"] == first_pin.json()["receipt"]
+
+    conflict_pin = client.post(
+        f"/v1/extensions/skills/installations/{installation_id}/pin",
+        json={"runId": "018f0000-0000-7000-8000-0000000000bb"},
+        headers={"Idempotency-Key": "pin-idem-1"},
+    )
+    assert conflict_pin.status_code == 409

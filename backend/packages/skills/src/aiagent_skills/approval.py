@@ -113,6 +113,7 @@ def verify_approval(
     target_release_id: str | None = None,
     enable_after: bool | None = None,
     reenable: bool | None = None,
+    persisted: bool = False,
 ) -> None:
     checks = {
         "tenant": hmac.compare_digest(approval.tenant_id, tenant_id),
@@ -130,7 +131,11 @@ def verify_approval(
             else hmac.compare_digest(approval.publisher_id, release.manifest.publisher_id)
         ),
         "revision": approval.expected_installation_revision == expected_installation_revision,
-        "request": request_id is None or approval.request_id == request_id,
+        "request": (
+            request_id is None
+            or (persisted and approval.request_id == "*")
+            or hmac.compare_digest(approval.request_id, request_id)
+        ),
         "installation": installation_id is None or approval.installation_id == installation_id,
         "target": target_release_id is None or approval.target_release_id == target_release_id,
         "enableAfter": enable_after is None or approval.enable_after is enable_after,

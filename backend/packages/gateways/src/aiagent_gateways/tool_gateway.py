@@ -115,6 +115,20 @@ class ToolGateway:
         self._record_head(claim, tool_call_id, tool, o, stream)
         return o
 
+    def list_run_skills(self, claim: Claim) -> list[dict[str, Any]]:
+        """List enabled Skill metadata for an active Run without disclosing any Skill body text."""
+        try:
+            with self.db.tx(tenant=claim.tenant_id) as c:
+                control.check_current(c, claim)
+        except control.ControlError as e:
+            raise RpcError(e.code) from None
+        executor = self.executors.get("skill")
+        list_fn = getattr(executor, "list_run_skills", None) if executor is not None else None
+        if not callable(list_fn):
+            return []
+        result = list_fn(claim)
+        return list(result) if isinstance(result, list) else []
+
     # ------------------------------------------------------------------ submit
     async def submit(self, claim: Claim, tool_call_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         with self.db.conn() as c:
@@ -298,8 +312,10 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
-                if tool not in PROFILE_TOOLS.get(task["profile_code"], ()) and not (
-                    development_git and tool == "git.commit"
+                if (
+                    tool not in PROFILE_TOOLS.get(task["profile_code"], ())
+                    and not (development_git and tool == "git.commit")
+                    and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
                 ):
                     return self._finish_denied(
                         c,

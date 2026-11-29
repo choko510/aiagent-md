@@ -8,7 +8,7 @@ installation and enablement are always separate operations.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from aiagent_domain.canonical import canonical_json, sha256_hex
@@ -37,6 +37,7 @@ class InstallRequest(_Strict):
     expected_content_digest: str = Field(alias="expectedContentDigest", min_length=64, max_length=64)
     policy_revision: str | None = Field(default=None, alias="policyRevision", max_length=128)
     ttl_seconds: int = Field(default=3600, alias="ttlSeconds", ge=1, le=86400)
+    approval_id: str | None = Field(default=None, alias="approvalId", max_length=64)
 
 
 class EnableRequest(_Strict):
@@ -44,6 +45,7 @@ class EnableRequest(_Strict):
     expected_content_digest: str = Field(alias="expectedContentDigest", min_length=64, max_length=64)
     policy_revision: str | None = Field(default=None, alias="policyRevision", max_length=128)
     ttl_seconds: int = Field(default=3600, alias="ttlSeconds", ge=1, le=86400)
+    approval_id: str | None = Field(default=None, alias="approvalId", max_length=64)
 
 
 class RevisionRequest(_Strict):
@@ -57,6 +59,7 @@ class UpdateRequest(_Strict):
     enable_after: bool = Field(default=False, alias="enableAfter")
     policy_revision: str | None = Field(default=None, alias="policyRevision", max_length=128)
     ttl_seconds: int = Field(default=3600, alias="ttlSeconds", ge=1, le=86400)
+    approval_id: str | None = Field(default=None, alias="approvalId", max_length=64)
 
 
 class RollbackRequest(_Strict):
@@ -66,6 +69,21 @@ class RollbackRequest(_Strict):
     reenable: bool = Field(default=False)
     policy_revision: str | None = Field(default=None, alias="policyRevision", max_length=128)
     ttl_seconds: int = Field(default=3600, alias="ttlSeconds", ge=1, le=86400)
+    approval_id: str | None = Field(default=None, alias="approvalId", max_length=64)
+
+
+class CreateApprovalRequest(_Strict):
+    action: Literal["install", "enable", "update", "rollback"]
+    release_id: str = Field(alias="releaseId", min_length=1, max_length=64)
+    expected_content_digest: str = Field(alias="expectedContentDigest", min_length=64, max_length=64)
+    expected_revision: int = Field(default=0, alias="expectedRevision", ge=0)
+    installation_id: str | None = Field(default=None, alias="installationId", max_length=64)
+    target_release_id: str | None = Field(default=None, alias="targetReleaseId", max_length=64)
+    enable_after: bool = Field(default=False, alias="enableAfter")
+    reenable: bool = Field(default=False)
+    policy_revision: str | None = Field(default=None, alias="policyRevision", max_length=128)
+    ttl_seconds: int = Field(default=3600, alias="ttlSeconds", ge=1, le=86400)
+    operation_request_id: str | None = Field(default=None, alias="operationRequestId", min_length=1, max_length=128)
 
 
 class PinRequest(_Strict):
@@ -169,6 +187,17 @@ def _approval(
         enable_after=enable_after,
         reenable=reenable,
     )
+
+
+def _load_persisted_approval(registry: SkillRegistry, tenant_id: str, approval_id: str) -> SkillApproval:
+    try:
+        normalized = str(UUID(approval_id))
+    except (TypeError, ValueError):
+        raise HTTPException(403, detail={"error": "APPROVAL_INVALID"}) from None
+    stored = registry.store.get_approval(tenant_id, normalized)
+    if stored is None or stored[2] != "APPROVED":
+        raise HTTPException(403, detail={"error": "APPROVAL_INVALID"})
+    return stored[0]
 
 
 def build_skills_router(
@@ -329,6 +358,84 @@ def build_skills_router(
             _raise(exc)
         return {"receipt": receipt.to_wire()}
 
+    @router.post("/v1/extensions/skills/approvals", status_code=201)
+    def create_review_approval(
+        body: CreateApprovalRequest,
+        scope: object = Depends(scope_dep),
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> dict[str, Any]:
+        require_enabled()
+        key = key_or_400(idempotency_key)
+        tenant_id, user_id = _ids(scope)
+        registry = registry_factory()
+        payload = {
+            "action": body.action,
+            "releaseId": body.release_id,
+            "expectedContentDigest": body.expected_content_digest,
+            "expectedRevision": body.expected_revision,
+            "installationId": body.installation_id,
+            "targetReleaseId": body.target_release_id,
+            "enableAfter": body.enable_after,
+            "reenable": body.reenable,
+            "policyRevision": body.policy_revision,
+            "ttlSeconds": body.ttl_seconds,
+            "operationRequestId": body.operation_request_id,
+        }
+        replayed = _replay(
+            registry,
+            tenant_id=tenant_id,
+            actor_user_id=user_id,
+            request_id=key,
+            action="approve",
+            payload=payload,
+        )
+        if replayed is not None:
+            return {"receipt": replayed.to_wire()}
+        policy = policy_or_400(body.policy_revision)
+        release = get_release(scope, body.release_id)
+        if release.content_digest != body.expected_content_digest:
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="approve",
+                payload=payload,
+                error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
+            )
+        inst_id = _uuid_or_404(body.installation_id) if body.installation_id is not None else None
+        target_id = _uuid_or_404(body.target_release_id) if body.target_release_id is not None else None
+        try:
+            receipt = registry.record_approval(
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                actor_user_id=user_id,
+                action=body.action,
+                release_id=release.id,
+                expected_content_digest=body.expected_content_digest,
+                policy_revision=policy,
+                request_id=key,
+                expected_installation_revision=body.expected_revision,
+                ttl_seconds=body.ttl_seconds,
+                installation_id=inst_id,
+                target_release_id=target_id,
+                enable_after=body.enable_after,
+                reenable=body.reenable,
+                operation_request_id=body.operation_request_id,
+                request_policy_revision=body.policy_revision,
+            )
+        except SkillError as exc:
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="approve",
+                payload=payload,
+                error=exc,
+            )
+        return {"receipt": receipt.to_wire()}
+
     @router.post("/v1/extensions/skills/releases/{release_id}/install", status_code=201)
     def install_skill(
         release_id: str,
@@ -340,18 +447,21 @@ def build_skills_router(
         key = key_or_400(idempotency_key)
         tenant_id, user_id = _ids(scope)
         registry = registry_factory()
+        payload: dict[str, Any] = {
+            "releaseId": release_id,
+            "expectedContentDigest": body.expected_content_digest,
+            "policyRevision": body.policy_revision,
+            "ttlSeconds": body.ttl_seconds,
+        }
+        if body.approval_id is not None:
+            payload["approvalId"] = body.approval_id
         replayed = _replay(
             registry,
             tenant_id=tenant_id,
             actor_user_id=user_id,
             request_id=key,
             action="install",
-            payload={
-                "releaseId": release_id,
-                "expectedContentDigest": body.expected_content_digest,
-                "policyRevision": body.policy_revision,
-                "ttlSeconds": body.ttl_seconds,
-            },
+            payload=payload,
         )
         if replayed is not None:
             return {"receipt": replayed.to_wire()}
@@ -364,23 +474,21 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="install",
-                payload={
-                    "releaseId": release_id,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        approval = _approval(
-            scope=scope,
-            action="install",
-            release=release,
-            request_id=key,
-            expected_revision=0,
-            policy_revision=policy,
-            ttl_seconds=body.ttl_seconds,
-        )
+        if body.approval_id is not None:
+            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
+        else:
+            approval = _approval(
+                scope=scope,
+                action="install",
+                release=release,
+                request_id=key,
+                expected_revision=0,
+                policy_revision=policy,
+                ttl_seconds=body.ttl_seconds,
+            )
         try:
             receipt = registry.install(
                 tenant_id=tenant_id,
@@ -393,9 +501,18 @@ def build_skills_router(
                 request_id=key,
                 request_policy_revision=body.policy_revision,
                 request_ttl_seconds=body.ttl_seconds,
+                request_approval_id=body.approval_id,
             )
         except SkillError as exc:
-            _raise(exc)
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
+                request_id=key,
+                action="install",
+                payload=payload,
+                error=exc,
+            )
         return {"receipt": receipt.to_wire()}
 
     @router.post("/v1/extensions/skills/installations/{installation_id}/enable")
@@ -410,19 +527,22 @@ def build_skills_router(
         key = key_or_400(idempotency_key)
         tenant_id, user_id = _ids(scope)
         registry = registry_factory()
+        payload: dict[str, Any] = {
+            "installationId": installation_id,
+            "expectedRevision": body.expected_revision,
+            "expectedContentDigest": body.expected_content_digest,
+            "policyRevision": body.policy_revision,
+            "ttlSeconds": body.ttl_seconds,
+        }
+        if body.approval_id is not None:
+            payload["approvalId"] = body.approval_id
         replayed = _replay(
             registry,
             tenant_id=tenant_id,
             actor_user_id=user_id,
             request_id=key,
             action="enable",
-            payload={
-                "installationId": installation_id,
-                "expectedRevision": body.expected_revision,
-                "expectedContentDigest": body.expected_content_digest,
-                "policyRevision": body.policy_revision,
-                "ttlSeconds": body.ttl_seconds,
-            },
+            payload=payload,
         )
         if replayed is not None:
             return {"receipt": replayed.to_wire()}
@@ -436,13 +556,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="enable",
-                payload={
-                    "installationId": installation_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=exc,
             )
         if installation.owner_user_id != user_id:
@@ -452,13 +566,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="enable",
-                payload={
-                    "installationId": installation_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=HTTPException(404, detail={"error": "SKILL_NOT_FOUND"}),
             )
         release = get_release(scope, installation.release_id)
@@ -469,25 +577,22 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="enable",
-                payload={
-                    "installationId": installation_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        approval = _approval(
-            scope=scope,
-            action="enable",
-            release=release,
-            request_id=key,
-            expected_revision=body.expected_revision,
-            policy_revision=policy,
-            ttl_seconds=body.ttl_seconds,
-            installation_id=installation_id,
-        )
+        if body.approval_id is not None:
+            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
+        else:
+            approval = _approval(
+                scope=scope,
+                action="enable",
+                release=release,
+                request_id=key,
+                expected_revision=body.expected_revision,
+                policy_revision=policy,
+                ttl_seconds=body.ttl_seconds,
+                installation_id=installation_id,
+            )
         try:
             receipt = registry.enable(
                 tenant_id=tenant_id,
@@ -501,6 +606,7 @@ def build_skills_router(
                 request_id=key,
                 request_policy_revision=body.policy_revision,
                 request_ttl_seconds=body.ttl_seconds,
+                request_approval_id=body.approval_id,
             )
         except SkillError as exc:
             return _recover(
@@ -509,13 +615,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="enable",
-                payload={
-                    "installationId": installation_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=exc,
             )
         return {"receipt": receipt.to_wire()}
@@ -567,21 +667,24 @@ def build_skills_router(
         key = key_or_400(idempotency_key)
         tenant_id, user_id = _ids(scope)
         registry = registry_factory()
+        payload: dict[str, Any] = {
+            "installationId": installation_id,
+            "targetReleaseId": body.target_release_id,
+            "expectedRevision": body.expected_revision,
+            "expectedContentDigest": body.expected_content_digest,
+            "enableAfter": body.enable_after,
+            "policyRevision": body.policy_revision,
+            "ttlSeconds": body.ttl_seconds,
+        }
+        if body.approval_id is not None:
+            payload["approvalId"] = body.approval_id
         replayed = _replay(
             registry,
             tenant_id=tenant_id,
             actor_user_id=user_id,
             request_id=key,
             action="update",
-            payload={
-                "installationId": installation_id,
-                "targetReleaseId": body.target_release_id,
-                "expectedRevision": body.expected_revision,
-                "expectedContentDigest": body.expected_content_digest,
-                "enableAfter": body.enable_after,
-                "policyRevision": body.policy_revision,
-                "ttlSeconds": body.ttl_seconds,
-            },
+            payload=payload,
         )
         if replayed is not None:
             return {"receipt": replayed.to_wire()}
@@ -594,29 +697,24 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="update",
-                payload={
-                    "installationId": installation_id,
-                    "targetReleaseId": body.target_release_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "enableAfter": body.enable_after,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        approval = _approval(
-            scope=scope,
-            action="update",
-            release=target,
-            request_id=key,
-            expected_revision=body.expected_revision,
-            policy_revision=policy,
-            ttl_seconds=body.ttl_seconds,
-            installation_id=installation_id,
-            target_release_id=target.id,
-            enable_after=body.enable_after,
-        )
+        if body.approval_id is not None:
+            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
+        else:
+            approval = _approval(
+                scope=scope,
+                action="update",
+                release=target,
+                request_id=key,
+                expected_revision=body.expected_revision,
+                policy_revision=policy,
+                ttl_seconds=body.ttl_seconds,
+                installation_id=installation_id,
+                target_release_id=target.id,
+                enable_after=body.enable_after,
+            )
         try:
             receipt = registry.update(
                 tenant_id=tenant_id,
@@ -632,6 +730,7 @@ def build_skills_router(
                 request_id=key,
                 request_policy_revision=body.policy_revision,
                 request_ttl_seconds=body.ttl_seconds,
+                request_approval_id=body.approval_id,
             )
         except SkillError as exc:
             return _recover(
@@ -640,15 +739,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="update",
-                payload={
-                    "installationId": installation_id,
-                    "targetReleaseId": body.target_release_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "enableAfter": body.enable_after,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=exc,
             )
         return {"receipt": receipt.to_wire()}
@@ -665,21 +756,24 @@ def build_skills_router(
         key = key_or_400(idempotency_key)
         tenant_id, user_id = _ids(scope)
         registry = registry_factory()
+        payload: dict[str, Any] = {
+            "installationId": installation_id,
+            "targetReleaseId": body.target_release_id,
+            "expectedRevision": body.expected_revision,
+            "expectedContentDigest": body.expected_content_digest,
+            "reenable": body.reenable,
+            "policyRevision": body.policy_revision,
+            "ttlSeconds": body.ttl_seconds,
+        }
+        if body.approval_id is not None:
+            payload["approvalId"] = body.approval_id
         replayed = _replay(
             registry,
             tenant_id=tenant_id,
             actor_user_id=user_id,
             request_id=key,
             action="rollback",
-            payload={
-                "installationId": installation_id,
-                "targetReleaseId": body.target_release_id,
-                "expectedRevision": body.expected_revision,
-                "expectedContentDigest": body.expected_content_digest,
-                "reenable": body.reenable,
-                "policyRevision": body.policy_revision,
-                "ttlSeconds": body.ttl_seconds,
-            },
+            payload=payload,
         )
         if replayed is not None:
             return {"receipt": replayed.to_wire()}
@@ -692,29 +786,24 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="rollback",
-                payload={
-                    "installationId": installation_id,
-                    "targetReleaseId": body.target_release_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "reenable": body.reenable,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        approval = _approval(
-            scope=scope,
-            action="rollback",
-            release=target,
-            request_id=key,
-            expected_revision=body.expected_revision,
-            policy_revision=policy,
-            ttl_seconds=body.ttl_seconds,
-            installation_id=installation_id,
-            target_release_id=target.id,
-            reenable=body.reenable,
-        )
+        if body.approval_id is not None:
+            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
+        else:
+            approval = _approval(
+                scope=scope,
+                action="rollback",
+                release=target,
+                request_id=key,
+                expected_revision=body.expected_revision,
+                policy_revision=policy,
+                ttl_seconds=body.ttl_seconds,
+                installation_id=installation_id,
+                target_release_id=target.id,
+                reenable=body.reenable,
+            )
         try:
             receipt = registry.rollback(
                 tenant_id=tenant_id,
@@ -730,6 +819,7 @@ def build_skills_router(
                 request_id=key,
                 request_policy_revision=body.policy_revision,
                 request_ttl_seconds=body.ttl_seconds,
+                request_approval_id=body.approval_id,
             )
         except SkillError as exc:
             return _recover(
@@ -738,15 +828,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 request_id=key,
                 action="rollback",
-                payload={
-                    "installationId": installation_id,
-                    "targetReleaseId": body.target_release_id,
-                    "expectedRevision": body.expected_revision,
-                    "expectedContentDigest": body.expected_content_digest,
-                    "reenable": body.reenable,
-                    "policyRevision": body.policy_revision,
-                    "ttlSeconds": body.ttl_seconds,
-                },
+                payload=payload,
                 error=exc,
             )
         return {"receipt": receipt.to_wire()}
@@ -828,9 +910,20 @@ def build_skills_router(
     ) -> dict[str, Any]:
         require_enabled()
         installation_id = _uuid_or_404(installation_id)
-        key_or_400(idempotency_key)
+        key = key_or_400(idempotency_key)
         tenant_id, user_id = _ids(scope)
         registry = registry_factory()
+        payload = {"installationId": installation_id, "runId": str(body.run_id)}
+        replayed = _replay(
+            registry,
+            tenant_id=tenant_id,
+            actor_user_id=user_id,
+            request_id=key,
+            action="pin",
+            payload=payload,
+        )
+        if replayed is not None:
+            return {"pin": replayed.result["pin"], "receipt": replayed.to_wire()}
         try:
             installation = registry.store.get_installation(tenant_id, installation_id)
         except SkillError as exc:
@@ -840,16 +933,18 @@ def build_skills_router(
         release = get_release(scope, installation.release_id)
         try:
             resolution = registry.resolve_dependencies(tenant_id, user_id, release)
-            pin = registry.pin_for_run(
+            pin, receipt = registry.pin_with_receipt(
                 tenant_id=tenant_id,
+                actor_user_id=user_id,
                 run_id=str(body.run_id),
                 installation_id=installation_id,
                 capability_digest_value=_requested_digest(release),
                 dependency_digest_value=resolution.digest,
+                request_id=key,
             )
         except SkillError as exc:
             _raise(exc)
-        return {"pin": pin.to_wire()}
+        return {"pin": pin.to_wire(), "receipt": receipt.to_wire()}
 
     return router
 

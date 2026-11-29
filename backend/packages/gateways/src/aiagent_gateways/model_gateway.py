@@ -350,6 +350,16 @@ class ModelGateway:
                 ).fetchone()
                 assert task is not None
                 surface = set(PROFILE_TOOLS.get(task["profile_code"], ())) | INTERNAL_TOOLS
+                if req.stream == "main" and "skill_read" in req.tools:
+                    c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (req.claim.tenant_id,))
+                    has_skill = c.execute(
+                        "SELECT 1 FROM agent.skill_installations si"
+                        " JOIN agent.skill_releases sr ON sr.tenant_id=si.tenant_id AND sr.id=si.release_id"
+                        " WHERE si.tenant_id=%s AND si.owner_user_id=%s AND si.effective='ENABLED' AND sr.state<>'REVOKED' LIMIT 1",
+                        (req.claim.tenant_id, req.claim.owner_user_id),
+                    ).fetchone()
+                    if has_skill is not None:
+                        surface.add("skill_read")
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"

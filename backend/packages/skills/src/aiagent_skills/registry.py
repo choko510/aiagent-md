@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -10,7 +11,7 @@ from typing import Any, Protocol
 from aiagent_domain.canonical import canonical_json, sha256_hex
 from aiagent_domain.ids import utc_instant, uuid7
 
-from .approval import create_approval, verify_approval
+from .approval import approval_binding_digest, create_approval, parse_instant, verify_approval
 from .bundle import inspect_zip
 from .contracts import (
     CatalogEntry,
@@ -29,6 +30,7 @@ from .contracts import (
 from .dependency import DependencyResolution, DependencyResolver
 from .digest import capability_digest, dependency_digest, sha256_bytes
 from .errors import (
+    ApprovalInvalid,
     IdempotencyKeyReused,
     InstallationConflict,
     LifecycleConflict,
@@ -98,6 +100,9 @@ class SkillStore(Protocol):
     ) -> None: ...
     def put_pin(self, pin: RunSkillPin) -> None: ...
     def get_pin(self, tenant_id: str, run_id: str, installation_id: str) -> RunSkillPin | None: ...
+    def put_approval(self, approval: SkillApproval, *, binding_digest: str) -> None: ...
+    def get_approval(self, tenant_id: str, approval_id: str) -> tuple[SkillApproval, str, str] | None: ...
+    def consume_approval(self, tenant_id: str, approval_id: str, *, request_id: str, now: str) -> None: ...
 
 
 def _pin_identity(pin: RunSkillPin) -> tuple[object, ...]:
@@ -123,6 +128,7 @@ class InMemorySkillStore:
         self._history: dict[tuple[str, str], list[str]] = {}
         self._receipts: dict[tuple[str, str, str], OperationReceipt] = {}
         self._pins: dict[tuple[str, str, str], RunSkillPin] = {}
+        self._approvals: dict[tuple[str, str], tuple[SkillApproval, str, str]] = {}
         self._audit: list[dict[str, Any]] = []
         self._lock = threading.RLock()
 
@@ -135,12 +141,21 @@ class InMemorySkillStore:
             {key: list(value) for key, value in self._history.items()},
             dict(self._receipts),
             dict(self._pins),
+            dict(self._approvals),
             list(self._audit),
         )
         try:
             yield
         except BaseException:
-            self._releases, self._installations, self._history, self._receipts, self._pins, self._audit = snapshot
+            (
+                self._releases,
+                self._installations,
+                self._history,
+                self._receipts,
+                self._pins,
+                self._approvals,
+                self._audit,
+            ) = snapshot
             raise
 
     def put_release(self, release: SkillRelease) -> None:
@@ -261,6 +276,28 @@ class InMemorySkillStore:
         with self._lock:
             return self._pins.get((tenant_id, run_id, installation_id))
 
+    def put_approval(self, approval: SkillApproval, *, binding_digest: str) -> None:
+        with self._lock:
+            key = (approval.tenant_id, approval.id)
+            if key in self._approvals:
+                raise ApprovalInvalid("review approval already exists")
+            self._approvals[key] = (approval, binding_digest, "APPROVED")
+
+    def get_approval(self, tenant_id: str, approval_id: str) -> tuple[SkillApproval, str, str] | None:
+        with self._lock:
+            return self._approvals.get((tenant_id, approval_id))
+
+    def consume_approval(self, tenant_id: str, approval_id: str, *, request_id: str, now: str) -> None:
+        with self._lock:
+            key = (tenant_id, approval_id)
+            stored = self._approvals.get(key)
+            if stored is None:
+                raise ApprovalInvalid("review approval is missing, expired, or already consumed")
+            approval, binding_digest, status = stored
+            if status != "APPROVED" or parse_instant(now) >= parse_instant(approval.expires_at):
+                raise ApprovalInvalid("review approval is missing, expired, or already consumed")
+            self._approvals[key] = (approval, binding_digest, "CONSUMED")
+
 
 class SkillRegistry:
     def __init__(
@@ -329,21 +366,31 @@ class SkillRegistry:
         request_id: str,
         now: str | None = None,
     ) -> OperationReceipt:
+        if not request_id or len(request_id) > 128:
+            raise SkillError("Idempotency-Key is required")
         timestamp = now or utc_instant()
         payload = {"source": source.to_wire(), "archiveSha256": sha256_bytes(archive)}
+        payload_hash = sha256_hex(canonical_json(payload))
+        existing_receipt = self.store.get_receipt(tenant_id, actor_user_id, request_id)
+        if existing_receipt is not None:
+            if existing_receipt.action != "ingest" or existing_receipt.payload_sha256 != payload_hash:
+                raise IdempotencyKeyReused("Idempotency-Key was reused with a different payload")
+            return existing_receipt
+
+        # Prepare ZIP inspection, quarantine storage, and deterministic scan outside the tenant lock/DB transaction.
+        bundle = inspect_zip(archive)
+        if self.quarantine is not None:
+            self.quarantine.put(bundle)
+        release, scan = build_release(
+            release_id=uuid7(),
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            source=source,
+            bundle=bundle,
+            now=timestamp,
+        )
 
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
-            bundle = inspect_zip(archive)
-            if self.quarantine is not None:
-                self.quarantine.put(bundle)
-            release, scan = build_release(
-                release_id=uuid7(),
-                tenant_id=tenant_id,
-                owner_user_id=owner_user_id,
-                source=source,
-                bundle=bundle,
-                now=timestamp,
-            )
             for existing in self.store.list_releases(tenant_id):
                 if (
                     existing.owner_user_id == owner_user_id
@@ -371,6 +418,99 @@ class SkillRegistry:
             operation=operation,
         )
 
+    def record_approval(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        actor_user_id: str,
+        action: str,
+        release_id: str,
+        expected_content_digest: str,
+        policy_revision: str,
+        request_id: str,
+        expected_installation_revision: int = 0,
+        ttl_seconds: int = 3600,
+        installation_id: str | None = None,
+        target_release_id: str | None = None,
+        enable_after: bool = False,
+        reenable: bool = False,
+        operation_request_id: str | None = None,
+        request_policy_revision: str | None = None,
+        now: str | None = None,
+    ) -> OperationReceipt:
+        if action not in ("install", "enable", "update", "rollback"):
+            raise ApprovalInvalid("unsupported review approval action")
+
+        def operation() -> tuple[str | None, str | None, dict[str, Any]]:
+            timestamp = now or utc_instant()
+            release = self.store.get_release(tenant_id, release_id)
+            if release.owner_user_id not in (None, owner_user_id):
+                raise SkillScopeViolation("release belongs to another owner")
+            if release.state is ReleaseState.REVOKED:
+                raise ReleaseRevoked("release is revoked")
+            assert_release_installable(release, release.scan)
+            if release.content_digest != expected_content_digest:
+                raise LifecycleConflict("expected content digest does not match release")
+            if installation_id is not None:
+                installation = self.store.get_installation(tenant_id, installation_id)
+                assert_owner(installation, owner_user_id)
+            requested = validate_requested(release.manifest.requested_capabilities)
+            approval = create_approval(
+                approval_id=uuid7(),
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                actor_user_id=actor_user_id,
+                action=action,
+                release=release,
+                capability_digest=capability_digest(requested),
+                policy_revision=policy_revision,
+                request_id=operation_request_id or "*",
+                expected_installation_revision=expected_installation_revision,
+                now=timestamp,
+                ttl_seconds=ttl_seconds,
+                installation_id=installation_id,
+                target_release_id=target_release_id,
+                enable_after=enable_after,
+                reenable=reenable,
+            )
+            binding_digest = approval_binding_digest(approval)
+            self.store.put_approval(approval, binding_digest=binding_digest)
+            return (
+                installation_id,
+                release.id,
+                {
+                    "approvalId": approval.id,
+                    "action": approval.action,
+                    "releaseId": approval.release_id,
+                    "contentDigest": approval.content_digest,
+                    "bindingDigest": binding_digest,
+                    "policyRevision": approval.policy_revision,
+                    "expiresAt": approval.expires_at,
+                },
+            )
+
+        return self._receipt(
+            tenant_id=tenant_id,
+            actor_user_id=actor_user_id,
+            request_id=request_id,
+            action="approve",
+            payload={
+                "action": action,
+                "releaseId": release_id,
+                "expectedContentDigest": expected_content_digest,
+                "expectedRevision": expected_installation_revision,
+                "installationId": installation_id,
+                "targetReleaseId": target_release_id,
+                "enableAfter": enable_after,
+                "reenable": reenable,
+                "policyRevision": request_policy_revision,
+                "ttlSeconds": ttl_seconds,
+                "operationRequestId": operation_request_id,
+            },
+            operation=operation,
+        )
+
     def _approval(
         self,
         *,
@@ -390,6 +530,35 @@ class SkillRegistry:
         enable_after: bool | None = None,
         reenable: bool | None = None,
     ) -> None:
+        stored = self.store.get_approval(tenant_id, approval.id)
+        if stored is not None:
+            stored_approval, stored_digest, status = stored
+            if (
+                status != "APPROVED"
+                or not hmac.compare_digest(stored_digest, approval_binding_digest(stored_approval))
+                or not hmac.compare_digest(stored_digest, approval_binding_digest(approval))
+            ):
+                raise ApprovalInvalid("review approval is missing, altered, or already consumed")
+            verify_approval(
+                stored_approval,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                actor_user_id=actor_user_id,
+                action=action,
+                release=release,
+                capability_digest=capability_digest_value,
+                policy_revision=policy_revision,
+                expected_installation_revision=expected_revision,
+                now=now,
+                request_id=request_id,
+                installation_id=installation_id,
+                target_release_id=target_release_id,
+                enable_after=enable_after,
+                reenable=reenable,
+                persisted=True,
+            )
+            self.store.consume_approval(tenant_id, stored_approval.id, request_id=request_id, now=now)
+            return
         verify_approval(
             approval,
             tenant_id=tenant_id,
@@ -406,7 +575,10 @@ class SkillRegistry:
             target_release_id=target_release_id,
             enable_after=enable_after,
             reenable=reenable,
+            persisted=False,
         )
+        self.store.put_approval(approval, binding_digest=approval_binding_digest(approval))
+        self.store.consume_approval(tenant_id, approval.id, request_id=request_id, now=now)
 
     def install(
         self,
@@ -422,6 +594,7 @@ class SkillRegistry:
         now: str | None = None,
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
+        request_approval_id: str | None = None,
     ) -> OperationReceipt:
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
             timestamp = now or utc_instant()
@@ -463,17 +636,20 @@ class SkillRegistry:
             self.store.add_history(tenant_id, installation.id, release.id)
             return installation.id, release.id, {"installation": installation.to_wire()}
 
+        payload: dict[str, Any] = {
+            "releaseId": release_id,
+            "expectedContentDigest": approval.content_digest,
+            "policyRevision": request_policy_revision,
+            "ttlSeconds": request_ttl_seconds,
+        }
+        if request_approval_id is not None:
+            payload["approvalId"] = request_approval_id
         return self._receipt(
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
             request_id=request_id,
             action="install",
-            payload={
-                "releaseId": release_id,
-                "expectedContentDigest": approval.content_digest,
-                "policyRevision": request_policy_revision,
-                "ttlSeconds": request_ttl_seconds,
-            },
+            payload=payload,
             operation=operation,
         )
 
@@ -492,6 +668,7 @@ class SkillRegistry:
         now: str | None = None,
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
+        request_approval_id: str | None = None,
     ) -> OperationReceipt:
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
             timestamp = now or utc_instant()
@@ -526,18 +703,21 @@ class SkillRegistry:
             self.store.put_installation(updated)
             return updated.id, updated.release_id, {"installation": updated.to_wire()}
 
+        payload: dict[str, Any] = {
+            "installationId": installation_id,
+            "expectedRevision": expected_revision,
+            "expectedContentDigest": approval.content_digest,
+            "policyRevision": request_policy_revision,
+            "ttlSeconds": request_ttl_seconds,
+        }
+        if request_approval_id is not None:
+            payload["approvalId"] = request_approval_id
         return self._receipt(
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
             request_id=request_id,
             action="enable",
-            payload={
-                "installationId": installation_id,
-                "expectedRevision": expected_revision,
-                "expectedContentDigest": approval.content_digest,
-                "policyRevision": request_policy_revision,
-                "ttlSeconds": request_ttl_seconds,
-            },
+            payload=payload,
             operation=operation,
         )
 
@@ -587,6 +767,7 @@ class SkillRegistry:
         now: str | None = None,
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
+        request_approval_id: str | None = None,
     ) -> OperationReceipt:
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
             timestamp = now or utc_instant()
@@ -645,20 +826,23 @@ class SkillRegistry:
             self.store.add_history(tenant_id, finished.id, target.id)
             return finished.id, target.id, {"installation": finished.to_wire()}
 
+        payload: dict[str, Any] = {
+            "installationId": installation_id,
+            "targetReleaseId": target_release_id,
+            "expectedRevision": expected_revision,
+            "expectedContentDigest": approval.content_digest,
+            "enableAfter": enable_after,
+            "policyRevision": request_policy_revision,
+            "ttlSeconds": request_ttl_seconds,
+        }
+        if request_approval_id is not None:
+            payload["approvalId"] = request_approval_id
         return self._receipt(
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
             request_id=request_id,
             action="update",
-            payload={
-                "installationId": installation_id,
-                "targetReleaseId": target_release_id,
-                "expectedRevision": expected_revision,
-                "expectedContentDigest": approval.content_digest,
-                "enableAfter": enable_after,
-                "policyRevision": request_policy_revision,
-                "ttlSeconds": request_ttl_seconds,
-            },
+            payload=payload,
             operation=operation,
         )
 
@@ -679,6 +863,7 @@ class SkillRegistry:
         now: str | None = None,
         request_policy_revision: str | None = None,
         request_ttl_seconds: int | None = None,
+        request_approval_id: str | None = None,
     ) -> OperationReceipt:
         def operation() -> tuple[str | None, str | None, dict[str, Any]]:
             timestamp = now or utc_instant()
@@ -728,20 +913,23 @@ class SkillRegistry:
             self.store.put_installation(finished)
             return finished.id, target.id, {"installation": finished.to_wire()}
 
+        payload: dict[str, Any] = {
+            "installationId": installation_id,
+            "targetReleaseId": target_release_id,
+            "expectedRevision": expected_revision,
+            "expectedContentDigest": approval.content_digest,
+            "reenable": reenable,
+            "policyRevision": request_policy_revision,
+            "ttlSeconds": request_ttl_seconds,
+        }
+        if request_approval_id is not None:
+            payload["approvalId"] = request_approval_id
         return self._receipt(
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
             request_id=request_id,
             action="rollback",
-            payload={
-                "installationId": installation_id,
-                "targetReleaseId": target_release_id,
-                "expectedRevision": expected_revision,
-                "expectedContentDigest": approval.content_digest,
-                "reenable": reenable,
-                "policyRevision": request_policy_revision,
-                "ttlSeconds": request_ttl_seconds,
-            },
+            payload=payload,
             operation=operation,
         )
 
@@ -918,6 +1106,102 @@ class SkillRegistry:
         if installation.policy_revision != pin.policy_revision:
             raise ReleaseRevoked("pinned Skill policy revision changed")
 
+    def _pin_inner(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        installation_id: str,
+        capability_digest_value: str,
+        dependency_digest_value: str,
+        timestamp: str,
+    ) -> RunSkillPin:
+        installation = self.store.get_installation(tenant_id, installation_id)
+        self._authorize_run(tenant_id, run_id, installation)
+        existing = self.store.get_pin(tenant_id, run_id, installation_id)
+        if existing is not None:
+            if (
+                existing.capability_digest != capability_digest_value
+                or existing.dependency_digest != dependency_digest_value
+                or existing.activation_generation != installation.activation_generation
+                or existing.revocation_epoch != installation.revocation_epoch
+                or existing.policy_revision != installation.policy_revision
+                or existing.release_id != installation.release_id
+            ):
+                raise LifecycleConflict("run pin no longer matches the live installation")
+            self._assert_dependencies_current(tenant_id, installation.owner_user_id, existing)
+            return existing
+        release = self.store.get_release(tenant_id, installation.release_id)
+        if installation.effective is not InstallationState.ENABLED:
+            raise ReleaseRevoked("installation is not enabled")
+        if release.state is ReleaseState.REVOKED:
+            raise ReleaseRevoked("release is revoked")
+        assert_release_installable(release, release.scan)
+        catalog = self.catalog(tenant_id, installation.owner_user_id)
+        if installation.skill_name not in {entry.name for entry in catalog.all_entries()}:
+            raise SkillScopeViolation("Skill is not enabled")
+        requested = validate_requested(release.manifest.requested_capabilities)
+        if capability_digest_value != capability_digest(requested):
+            raise SkillScopeViolation("pinned capability digest does not match the release request")
+        resolution = self.resolve_dependencies(tenant_id, installation.owner_user_id, release)
+        if dependency_digest_value != resolution.digest:
+            raise SkillScopeViolation("pinned dependency digest does not match the enabled dependency set")
+        pin = create_run_pin(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            installation=installation,
+            release=release,
+            capability_digest=capability_digest_value,
+            dependency_digest=dependency_digest_value,
+            skill_surface_digest=catalog.surface_digest(),
+            dependencies=resolution.exact,
+            now=timestamp,
+        )
+        self.store.put_pin(pin)
+        return pin
+
+    def pin_with_receipt(
+        self,
+        *,
+        tenant_id: str,
+        actor_user_id: str,
+        run_id: str,
+        installation_id: str,
+        capability_digest_value: str,
+        dependency_digest_value: str,
+        request_id: str,
+        now: str | None = None,
+    ) -> tuple[RunSkillPin, OperationReceipt]:
+        timestamp = now or utc_instant()
+        captured: list[RunSkillPin] = []
+
+        def operation() -> tuple[str | None, str | None, dict[str, Any]]:
+            pin = self._pin_inner(
+                tenant_id=tenant_id,
+                run_id=run_id,
+                installation_id=installation_id,
+                capability_digest_value=capability_digest_value,
+                dependency_digest_value=dependency_digest_value,
+                timestamp=timestamp,
+            )
+            captured.append(pin)
+            return installation_id, pin.release_id, {"pin": pin.to_wire()}
+
+        receipt = self._receipt(
+            tenant_id=tenant_id,
+            actor_user_id=actor_user_id,
+            request_id=request_id,
+            action="pin",
+            payload={"installationId": installation_id, "runId": run_id},
+            operation=operation,
+        )
+        if captured:
+            return captured[0], receipt
+        stored = self.store.get_pin(tenant_id, run_id, installation_id)
+        if stored is None:
+            raise SkillNotFound("pin receipt exists without persisted pin")
+        return stored, receipt
+
     def pin_for_run(
         self,
         *,
@@ -927,52 +1211,33 @@ class SkillRegistry:
         capability_digest_value: str,
         dependency_digest_value: str,
         now: str | None = None,
+        actor_user_id: str | None = None,
+        request_id: str | None = None,
     ) -> RunSkillPin:
+        if request_id is not None:
+            if actor_user_id is None:
+                raise SkillScopeViolation("actor_user_id is required when pin request_id is supplied")
+            pin, _receipt = self.pin_with_receipt(
+                tenant_id=tenant_id,
+                actor_user_id=actor_user_id,
+                run_id=run_id,
+                installation_id=installation_id,
+                capability_digest_value=capability_digest_value,
+                dependency_digest_value=dependency_digest_value,
+                request_id=request_id,
+                now=now,
+            )
+            return pin
         timestamp = now or utc_instant()
         with self.store.atomic(tenant_id):
-            installation = self.store.get_installation(tenant_id, installation_id)
-            self._authorize_run(tenant_id, run_id, installation)
-            existing = self.store.get_pin(tenant_id, run_id, installation_id)
-            if existing is not None:
-                if (
-                    existing.capability_digest != capability_digest_value
-                    or existing.dependency_digest != dependency_digest_value
-                    or existing.activation_generation != installation.activation_generation
-                    or existing.revocation_epoch != installation.revocation_epoch
-                    or existing.policy_revision != installation.policy_revision
-                    or existing.release_id != installation.release_id
-                ):
-                    raise LifecycleConflict("run pin no longer matches the live installation")
-                self._assert_dependencies_current(tenant_id, installation.owner_user_id, existing)
-                return existing
-            release = self.store.get_release(tenant_id, installation.release_id)
-            if installation.effective is not InstallationState.ENABLED:
-                raise ReleaseRevoked("installation is not enabled")
-            if release.state is ReleaseState.REVOKED:
-                raise ReleaseRevoked("release is revoked")
-            assert_release_installable(release, release.scan)
-            catalog = self.catalog(tenant_id, installation.owner_user_id)
-            if installation.skill_name not in {entry.name for entry in catalog.all_entries()}:
-                raise SkillScopeViolation("Skill is not enabled")
-            requested = validate_requested(release.manifest.requested_capabilities)
-            if capability_digest_value != capability_digest(requested):
-                raise SkillScopeViolation("pinned capability digest does not match the release request")
-            resolution = self.resolve_dependencies(tenant_id, installation.owner_user_id, release)
-            if dependency_digest_value != resolution.digest:
-                raise SkillScopeViolation("pinned dependency digest does not match the enabled dependency set")
-            pin = create_run_pin(
+            return self._pin_inner(
                 tenant_id=tenant_id,
                 run_id=run_id,
-                installation=installation,
-                release=release,
-                capability_digest=capability_digest_value,
-                dependency_digest=dependency_digest_value,
-                skill_surface_digest=catalog.surface_digest(),
-                dependencies=resolution.exact,
-                now=timestamp,
+                installation_id=installation_id,
+                capability_digest_value=capability_digest_value,
+                dependency_digest_value=dependency_digest_value,
+                timestamp=timestamp,
             )
-            self.store.put_pin(pin)
-            return pin
 
     def load_pinned_body(
         self,

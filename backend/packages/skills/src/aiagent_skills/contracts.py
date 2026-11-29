@@ -393,6 +393,7 @@ class RunSkillPin:
     dependency_digest: str
     skill_surface_digest: str
     created_at: str
+    owner_user_id: str = ""
     dependencies: tuple[DependencyPin, ...] = ()
     dependency_snapshot_digest: str = ""
     revocation_epoch: int = 0

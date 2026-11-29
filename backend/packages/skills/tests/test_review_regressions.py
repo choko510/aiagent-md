@@ -965,3 +965,63 @@ def test_catalog_hides_skill_whose_required_dependency_was_disabled(tmp_path: Pa
             capability_digest_value=capability_digest(validate_requested(release.manifest.requested_capabilities)),
             dependency_digest_value=dependency_digest({"base-skill": "1.0.0"}),
         )
+
+
+def test_persisted_approval_cannot_be_reused_and_rolls_back_atomically(tmp_path: Path) -> None:
+    from aiagent_skills.approval import approval_binding_digest
+    from aiagent_skills.errors import ApprovalInvalid
+
+    reg, store, _ = registry(tmp_path)
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
+    receipt = reg.record_approval(
+        tenant_id=TENANT,
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        action="install",
+        release_id=release_id,
+        expected_content_digest=store.get_release(TENANT, release_id).content_digest,
+        policy_revision="policy:1",
+        request_id="persist-approve-1",
+    )
+    approval_id = receipt.result["approvalId"]
+    stored = store.get_approval(TENANT, approval_id)
+    assert stored is not None
+    approval, digest, status = stored
+    assert status == "APPROVED"
+    assert digest == approval_binding_digest(approval)
+    assert len(reg.store.list_installations(TENANT, OWNER)) == 0
+
+    reg.install(
+        tenant_id=TENANT,
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        release_id=release_id,
+        approval=approval,
+        capability_digest_value=approval.capability_digest,
+        policy_revision="policy:1",
+        request_id="install-with-persisted",
+    )
+    assert store.get_approval(TENANT, approval_id)[2] == "CONSUMED"  # type: ignore[index]
+    with pytest.raises(ApprovalInvalid):
+        store.consume_approval(
+            TENANT,
+            approval_id,
+            request_id="replay-consume",
+            now="2026-11-29T00:00:00Z",
+        )
+    with pytest.raises(RuntimeError):
+        with store.atomic(TENANT):
+            other_approval = make_approval(
+                tenant_id=TENANT,
+                owner_user_id=OWNER,
+                actor_user_id=OWNER,
+                action="install",
+                release=store.get_release(TENANT, release_id),
+                capability_digest_value=approval.capability_digest,
+                policy_revision="policy:1",
+                request_id="rolled-back",
+                expected_installation_revision=0,
+            )
+            store.put_approval(other_approval, binding_digest=approval_binding_digest(other_approval))
+            raise RuntimeError("abort")
+    assert store.get_approval(TENANT, other_approval.id) is None

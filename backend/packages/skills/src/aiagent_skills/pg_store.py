@@ -20,31 +20,67 @@ from .contracts import (
     ReleaseState,
     RunSkillPin,
     ScanResult,
+    SkillApproval,
     SkillInstallation,
     SkillRelease,
     TrustLevel,
 )
-from .errors import IdempotencyKeyReused, InstallationConflict, LifecycleConflict, SkillNotFound, StaleRevision
+from .errors import (
+    ApprovalInvalid,
+    IdempotencyKeyReused,
+    InstallationConflict,
+    LifecycleConflict,
+    SkillNotFound,
+    StaleRevision,
+)
 from .manifest import manifest_from_wire
 from .scanner import restore_scan
 
 
-def run_is_owned(db: Database, tenant_id: str, run_id: str, owner_user_id: str) -> bool:
-    """A pin may only be created for a run created by the same owner in the active tenant.
-
-    Runtime lease/fencing remains the runtime's authoritative check; this closes the public API hole where any
-    caller could name an arbitrary UUID and attach a Skill surface to another Run.
-    """
+def run_is_owned(
+    db: Database,
+    tenant_id: str,
+    run_id: str,
+    owner_user_id: str,
+    *,
+    workspace_id: str | None = None,
+    lease_epoch: int | None = None,
+    goal_revision: int | None = None,
+) -> bool:
+    """A pin may only be created for an active, owned, fenced Run in an enabled tenant/user/workspace scope."""
+    clauses = [
+        "r.tenant_id=%s",
+        "r.id=%s",
+        "t.owner_user_id=%s",
+        "r.status_code NOT IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED','CANCELLING','EXPIRED','BUDGET_EXHAUSTED','PAUSED')",
+        "NOT r.cancel_requested",
+        "NOT r.pause_requested",
+        "(r.lease_expires_at IS NULL OR r.lease_expires_at > clock_timestamp())",
+    ]
+    params: list[Any] = [tenant_id, run_id, owner_user_id]
+    if workspace_id is not None:
+        clauses.append("t.workspace_id=%s")
+        params.append(workspace_id)
+    if lease_epoch is not None:
+        clauses.append("r.lease_epoch=%s")
+        clauses.append("r.lease_expires_at > clock_timestamp()")
+        params.append(lease_epoch)
+    if goal_revision is not None:
+        clauses.append("t.goal_revision=%s")
+        params.append(goal_revision)
+    sql = (
+        "SELECT 1 FROM agent.runs AS r"
+        " JOIN agent.tasks AS t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
+        " JOIN agent.tenants AS ten ON ten.id = r.tenant_id AND ten.disabled_at IS NULL"
+        " JOIN agent.tenant_memberships AS mem ON mem.tenant_id = r.tenant_id AND mem.user_id = t.owner_user_id AND mem.disabled_at IS NULL"
+        " JOIN agent.users AS usr ON usr.id = mem.user_id AND usr.disabled_at IS NULL"
+        " JOIN agent.workspaces AS ws ON ws.tenant_id = r.tenant_id AND ws.owner_user_id = mem.user_id AND ws.id = t.workspace_id AND ws.disabled_at IS NULL"
+        f" WHERE {' AND '.join(clauses)}"
+    )
     active = _ACTIVE_CONNECTION.get()
     context = _reuse_active(active[1]) if active is not None and active[0] == tenant_id else db.tx(tenant_id)
     with context as conn:
-        row = conn.execute(
-            """SELECT 1 FROM agent.runs AS r
-               JOIN agent.tasks AS t ON t.tenant_id = r.tenant_id AND t.id = r.task_id
-               WHERE r.tenant_id=%s AND r.id=%s AND t.owner_user_id=%s
-                 AND r.status_code NOT IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED','EXPIRED','BUDGET_EXHAUSTED')""",
-            (tenant_id, run_id, owner_user_id),
-        ).fetchone()
+        row = conn.execute(sql, tuple(params)).fetchone()
     return row is not None
 
 
@@ -297,14 +333,15 @@ class PostgresSkillStore:
         with self._tx(pin.tenant_id) as conn:
             cur = conn.execute(
                 """INSERT INTO agent.skill_run_pins
-                   (tenant_id, run_id, installation_id, release_id, content_digest, activation_generation,
+                   (tenant_id, run_id, installation_id, owner_user_id, release_id, content_digest, activation_generation,
                     revocation_epoch, policy_revision, capability_digest, dependency_digest, dependency_snapshot_digest,
                     dependency_snapshot, skill_surface_digest, created_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s) ON CONFLICT DO NOTHING""",
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s) ON CONFLICT DO NOTHING""",
                 (
                     pin.tenant_id,
                     pin.run_id,
                     pin.installation_id,
+                    pin.owner_user_id,
                     pin.release_id,
                     pin.content_digest,
                     pin.activation_generation,
@@ -324,6 +361,7 @@ class PostgresSkillStore:
                     (pin.tenant_id, pin.run_id, pin.installation_id),
                 ).fetchone()
                 if stored is None or (
+                    str(stored["owner_user_id"]),
                     str(stored["release_id"]),
                     str(stored["content_digest"]),
                     int(stored["activation_generation"]),
@@ -334,6 +372,7 @@ class PostgresSkillStore:
                     str(stored["dependency_snapshot_digest"]),
                     str(stored["skill_surface_digest"]),
                 ) != (
+                    pin.owner_user_id,
                     pin.release_id,
                     pin.content_digest,
                     pin.activation_generation,
@@ -358,6 +397,7 @@ class PostgresSkillStore:
             tenant_id=str(row["tenant_id"]),
             run_id=str(row["run_id"]),
             installation_id=str(row["installation_id"]),
+            owner_user_id=str(row["owner_user_id"]),
             release_id=str(row["release_id"]),
             content_digest=str(row["content_digest"]),
             activation_generation=int(row["activation_generation"]),
@@ -380,6 +420,63 @@ class PostgresSkillStore:
             ),
             dependency_snapshot_digest=str(row["dependency_snapshot_digest"]),
         )
+
+    def put_approval(self, approval: SkillApproval, *, binding_digest: str) -> None:
+        try:
+            with self._tx(approval.tenant_id) as conn:
+                conn.execute(
+                    """INSERT INTO agent.skill_approvals
+                       (id, tenant_id, owner_user_id, actor_user_id, action, release_id, content_digest,
+                        publisher_id, capability_digest, policy_revision, scan_digest, request_id,
+                        expected_installation_revision, installation_id, target_release_id, enable_after,
+                        reenable, binding_digest, status, created_at, expires_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'APPROVED',%s,%s)""",
+                    (
+                        approval.id,
+                        approval.tenant_id,
+                        approval.owner_user_id,
+                        approval.actor_user_id,
+                        approval.action,
+                        approval.release_id,
+                        approval.content_digest,
+                        approval.publisher_id,
+                        approval.capability_digest,
+                        approval.policy_revision,
+                        approval.scan_digest,
+                        approval.request_id,
+                        approval.expected_installation_revision,
+                        approval.installation_id,
+                        approval.target_release_id,
+                        approval.enable_after,
+                        approval.reenable,
+                        binding_digest,
+                        approval.created_at,
+                        approval.expires_at,
+                    ),
+                )
+        except psycopg.errors.UniqueViolation as exc:
+            raise ApprovalInvalid("review approval already exists") from exc
+
+    def get_approval(self, tenant_id: str, approval_id: str) -> tuple[SkillApproval, str, str] | None:
+        with self._tx(tenant_id) as conn:
+            row = conn.execute(
+                "SELECT * FROM agent.skill_approvals WHERE tenant_id=%s AND id=%s",
+                (tenant_id, approval_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._approval(row), str(row["binding_digest"]), str(row["status"])
+
+    def consume_approval(self, tenant_id: str, approval_id: str, *, request_id: str, now: str) -> None:
+        with self._tx(tenant_id) as conn:
+            cur = conn.execute(
+                """UPDATE agent.skill_approvals
+                   SET status='CONSUMED', consumed_at=%s, consumed_by_request_id=%s
+                   WHERE tenant_id=%s AND id=%s AND status='APPROVED' AND expires_at > %s""",
+                (now, request_id, tenant_id, approval_id, now),
+            )
+            if cur.rowcount != 1:
+                raise ApprovalInvalid("review approval is missing, expired, or already consumed")
 
     def record_audit(
         self,
@@ -466,4 +563,28 @@ class PostgresSkillStore:
             release_id=str(row["release_id"]) if row["release_id"] else None,
             result=dict(row["result"]),
             created_at=_instant(row["created_at"]) or "",
+        )
+
+    @staticmethod
+    def _approval(row: Row) -> SkillApproval:
+        return SkillApproval(
+            id=str(row["id"]),
+            tenant_id=str(row["tenant_id"]),
+            owner_user_id=str(row["owner_user_id"]),
+            actor_user_id=str(row["actor_user_id"]),
+            action=str(row["action"]),
+            release_id=str(row["release_id"]),
+            content_digest=str(row["content_digest"]),
+            publisher_id=str(row["publisher_id"]) if row["publisher_id"] is not None else None,
+            capability_digest=str(row["capability_digest"]),
+            policy_revision=str(row["policy_revision"]),
+            scan_digest=str(row["scan_digest"]),
+            request_id=str(row["request_id"]),
+            expected_installation_revision=int(row["expected_installation_revision"]),
+            expires_at=_instant(row["expires_at"]) or "",
+            created_at=_instant(row["created_at"]) or "",
+            installation_id=str(row["installation_id"]) if row["installation_id"] else None,
+            target_release_id=str(row["target_release_id"]) if row["target_release_id"] else None,
+            enable_after=bool(row["enable_after"]),
+            reenable=bool(row["reenable"]),
         )
