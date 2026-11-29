@@ -376,6 +376,17 @@ def main_model() -> None:
                     )
         except Exception as exc:
             raise config.ConfigError(f"invalid AIAGENT_MODEL_RATES_JSON: {exc}") from exc
+    mcp_authority = None
+    if os.environ.get("AIAGENT_MCP_ENABLED", "").strip() == "1":
+        from aiagent_mcp_adapter.config import adapter_enabled
+
+        from .mcp_authority import PostgresMcpAuthority
+
+        if not adapter_enabled():
+            raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires MCP_ADAPTER_ENABLED=1")
+        mcp_authority = PostgresMcpAuthority(db, require_core_run=True)
+        if not mcp_authority.schema_ready():
+            raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0029_mcp_authority migration")
     gw = ModelGateway(  # type: ignore[arg-type]
         db,
         providers,
@@ -386,6 +397,7 @@ def main_model() -> None:
         tombstone_log=tombstone_log,
         nli_model=os.environ.get("AIAGENT_NLI_MODEL"),
         route_rates=route_rates,
+        mcp_authority=mcp_authority,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
     srv = build_model_server(
@@ -425,7 +437,7 @@ def main_tool() -> None:
         },
     )
     db = Database(dsn, max_size=8, name="tool_gateway")
-    gw = ToolGateway(db, executors_from_env(db=db), sentinel=sentinel)
+    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel)
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
     asyncio.run(_serve("tool_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
 

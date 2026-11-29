@@ -5,6 +5,7 @@ incarnation. The Trusted Egress proxy verifies the permit again at send time (ap
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -28,6 +29,13 @@ PERMIT_TTL_S = 60
 _PG_PERMIT_HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+_MCP_CONTROL_PURPOSES: dict[str, tuple[str, frozenset[str]]] = {
+    "mcp_initialize": ("POST", frozenset({"initialize"})),
+    "mcp_list": ("POST", frozenset({"tools/list"})),
+    "mcp_ping": ("POST", frozenset({"ping"})),
+    "mcp_stream": ("GET", frozenset()),
+    "mcp_close": ("DELETE", frozenset()),
+}
 
 
 @dataclass(frozen=True)
@@ -665,6 +673,164 @@ class Sentinel:
         if row is None:
             raise EgressDenied("PERMIT_INVALID_AT_SEND")
         return tenant, str(row["id"])
+
+    def authorize_mcp_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        provider_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        purpose: str,
+    ) -> str:
+        """Issue a single-use short-lived permit exclusively for non-effect MCP session control."""
+        if purpose == "mcp_notification":
+            expected_method = "POST"
+        else:
+            spec = _MCP_CONTROL_PURPOSES.get(purpose)
+            if spec is None:
+                raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            expected_method = spec[0]
+        if method != expected_method or not provider_id:
+            raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        dest = self.config.match(scheme, host, port)
+        if dest is None or not dest.needs_permit or method not in dest.methods or "tool_gateway" not in dest.identities:
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        if dest.host == "*":
+            raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+        with self.db.tx() as c:
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
+                (owner_user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise RpcError("SCOPE_REVOKED")
+            revoked = c.execute(
+                "SELECT 1 FROM agent.mcp_provider_state"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s AND revoked",
+                (tenant_id, owner_user_id, provider_id),
+            ).fetchone()
+            if revoked is not None:
+                raise RpcError("MCP_AUTHORITY_DENIED")
+        nonce = secrets.token_hex(12)
+        expires = int(time.time()) + PERMIT_TTL_S
+        prov_b64 = base64.urlsafe_b64encode(provider_id.encode("utf-8")).decode("ascii").rstrip("=")
+        mac = _mac(
+            self.key,
+            "mcp_control",
+            tenant_id,
+            owner_user_id,
+            provider_id,
+            purpose,
+            scheme,
+            host,
+            port,
+            method,
+            expires,
+            nonce,
+        )
+        return f"mc.{tenant_id}.{owner_user_id}.{prov_b64}.{purpose}.{expires}.{nonce}.{mac}"
+
+    def verify_mcp_control(
+        self,
+        token: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        jsonrpc_method: str | None = None,
+    ) -> tuple[str, None]:
+        """Verify MAC, control-only JSON-RPC method, active tenant/provider, and burn single-use nonce."""
+        parts = token.split(".")
+        if len(parts) != 8 or parts[0] != "mc":
+            raise EgressDenied("PERMIT_MALFORMED")
+        _, tenant_id, owner_user_id, prov_b64, purpose, expires_s, nonce, mac = parts
+        if not re.fullmatch(r"[0-9a-f]{24}", nonce):
+            raise EgressDenied("PERMIT_MALFORMED")
+        try:
+            expires = int(expires_s)
+            pad = "=" * (-len(prov_b64) % 4)
+            provider_id = base64.urlsafe_b64decode(prov_b64 + pad).decode("utf-8")
+        except Exception:
+            raise EgressDenied("PERMIT_MALFORMED") from None
+        if not provider_id:
+            raise EgressDenied("PERMIT_MALFORMED")
+        if purpose == "mcp_notification":
+            expected_method = "POST"
+            rpc_ok = (
+                method == "POST"
+                and isinstance(jsonrpc_method, str)
+                and jsonrpc_method.startswith("notifications/")
+                and jsonrpc_method != "tools/call"
+            )
+        else:
+            spec = _MCP_CONTROL_PURPOSES.get(purpose)
+            if spec is None:
+                raise EgressDenied("PERMIT_BINDING")
+            expected_method, allowed_rpc = spec
+            rpc_ok = (method != "POST") or (
+                isinstance(jsonrpc_method, str) and jsonrpc_method in allowed_rpc and jsonrpc_method != "tools/call"
+            )
+        if method != expected_method or not rpc_ok:
+            raise EgressDenied("PERMIT_BINDING")
+        good = _mac(
+            self.key,
+            "mcp_control",
+            tenant_id,
+            owner_user_id,
+            provider_id,
+            purpose,
+            scheme,
+            host,
+            port,
+            method,
+            expires,
+            nonce,
+        )
+        if not hmac.compare_digest(mac, good):
+            raise EgressDenied("PERMIT_BINDING")
+        if time.time() >= expires:
+            raise EgressDenied("PERMIT_EXPIRED")
+        with self.db.tx() as c:
+            c.execute("DELETE FROM agent.mcp_control_nonces WHERE expires_at < now() - interval '60 seconds'")
+            clk = c.execute("SELECT to_timestamp(%s) > clock_timestamp() AS valid", (expires,)).fetchone()
+            if clk is None or not clk["valid"]:
+                raise EgressDenied("PERMIT_EXPIRED")
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
+                (owner_user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+            revoked = c.execute(
+                "SELECT 1 FROM agent.mcp_provider_state"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s AND revoked",
+                (tenant_id, owner_user_id, provider_id),
+            ).fetchone()
+            if revoked is not None:
+                raise EgressDenied("MCP_AUTHORITY_INVALID_AT_SEND")
+            burned = c.execute(
+                "INSERT INTO agent.mcp_control_nonces(nonce, tenant_id, provider_id, purpose, expires_at)"
+                " VALUES (%s,%s,%s,%s,to_timestamp(%s)) ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+                (nonce, tenant_id, provider_id, purpose, expires),
+            ).fetchone()
+            if burned is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+        return tenant_id, None
 
     def receipt(
         self,

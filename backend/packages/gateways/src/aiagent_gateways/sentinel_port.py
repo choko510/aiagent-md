@@ -34,6 +34,34 @@ class RpcSentinel:
         )
         return str(res["permit"])
 
+    def authorize_mcp_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        provider_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        purpose: str,
+    ) -> str:
+        res = asyncio.run(
+            self.client.call(
+                "sentinel.authorize_mcp_control",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "providerId": provider_id,
+                    "scheme": scheme,
+                    "host": host,
+                    "port": port,
+                    "method": method,
+                    "purpose": purpose,
+                },
+            )
+        )
+        return str(res["permit"])
+
     def authorize_reconcile(self, tenant_id: str, intent_id: str, dest: Destination) -> str:
         res = asyncio.run(
             self.client.call(
@@ -89,6 +117,21 @@ class LocalSentinel:
 
     def authorize_reconcile(self, tenant_id: str, intent_id: str, dest: Destination) -> str:
         return str(self.s.authorize_reconcile(tenant_id, intent_id, dest.scheme, dest.host, dest.port))
+
+    def authorize_mcp_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        provider_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        purpose: str,
+    ) -> str:
+        return str(
+            self.s.authorize_mcp_control(tenant_id, owner_user_id, provider_id, scheme, host, port, method, purpose)
+        )
 
     def authorize_human_takeover(
         self,

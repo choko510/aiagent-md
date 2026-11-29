@@ -346,3 +346,77 @@ def test_model_gateway_resolve_mcp_specs_scoped_to_main_stream() -> None:
     assert main_specs[tool_entry.alias].executor == "mcp"
     assert mg._resolve_mcp_specs(claim, "subagent:researcher", [tool_entry.alias]) == {}
     assert mg._resolve_mcp_specs(claim, "verify", [tool_entry.alias]) == {}
+
+
+@pytest.mark.parametrize(
+    "structured",
+    [
+        {"success": False},
+        {"status": "pending"},
+        {"receipt": "arbitrary-unverified-string"},
+    ],
+)
+async def test_unverified_write_structured_content_returns_unknown(structured: dict[str, object]) -> None:
+    store, snap, executor, _, _ = build(
+        risk_class="write_reversible",
+        result={"content": [{"type": "text", "text": "ok"}], "structuredContent": structured},
+    )
+    args = {"text": "hello"}
+    await prepare(executor, snap, args)
+    with pytest.raises(ExecutorUnknown, match="EFFECT_UNCERTAIN:unverified_write_effect"):
+        await executor.execute("eff-1", args, "permit-1")
+
+
+async def test_verified_write_effect_verifier_confirms_only_when_accepted() -> None:
+    store = SnapshotStore(limits())
+    snap = snapshot(entry(risk_class="write_reversible", approval_required=True))
+    fake = FakeSession(result={"content": [{"type": "text", "text": "ok"}], "structuredContent": {"committed": True}})
+    manager = FakeManager(fake)
+    executor = McpToolExecutor(
+        store=store,
+        sessions=manager,  # type: ignore[arg-type]
+        providers={"demo": provider()},
+        limits=limits(),
+        telemetry=InMemoryTelemetry(),
+        write_effect_verifier=lambda _entry, res: bool(res.structured and res.structured.get("committed") is True),
+    )
+    args = {"text": "hello"}
+    await prepare(executor, snap, args)
+    payload = await executor.execute("eff-1", args, "permit-1")
+    assert payload["mcp"]["structured"] == {"committed": True}
+
+
+async def test_write_tool_blocked_when_allow_write_tools_disabled() -> None:
+    store = SnapshotStore(limits())
+    snap = snapshot(entry(risk_class="write_reversible", approval_required=True))
+    fake = FakeSession(result={"content": [{"type": "text", "text": "ok"}], "structuredContent": {"committed": True}})
+    manager = FakeManager(fake)
+    executor = McpToolExecutor(
+        store=store,
+        sessions=manager,  # type: ignore[arg-type]
+        providers={"demo": provider()},
+        limits=limits(),
+        telemetry=InMemoryTelemetry(),
+        allow_write_tools=False,
+    )
+    args = {"text": "hello"}
+    with pytest.raises(ExecutorFailed, match="mcp_write_tools_disabled"):
+        await prepare(executor, snap, args)
+    assert manager.opens == 0
+
+
+def test_executors_from_env_mcp_default_off_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_core.config import ConfigError
+    from aiagent_gateways.executors import from_env as executors_from_env
+
+    monkeypatch.delenv("AIAGENT_MCP_ENABLED", raising=False)
+    monkeypatch.delenv("MCP_ADAPTER_ENABLED", raising=False)
+    assert "mcp" not in executors_from_env()
+
+    monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
+    with pytest.raises(ConfigError, match="MCP_ADAPTER_ENABLED=1"):
+        executors_from_env()
+
+    monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
+    with pytest.raises(ConfigError, match="Postgres database"):
+        executors_from_env(db=None)

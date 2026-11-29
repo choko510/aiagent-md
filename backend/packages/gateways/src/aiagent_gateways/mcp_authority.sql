@@ -185,3 +185,18 @@ DROP POLICY IF EXISTS mcp_pending_intents_ops ON agent.mcp_pending_intents;
 CREATE POLICY mcp_pending_intents_ops ON agent.mcp_pending_intents FOR SELECT TO aiagent_ops, aiagent_sentinel, aiagent_model_gateway USING (true);
 GRANT SELECT ON agent.mcp_pending_intents TO aiagent_api, aiagent_runtime, aiagent_ops, aiagent_sentinel, aiagent_model_gateway;
 GRANT SELECT, INSERT, UPDATE, DELETE ON agent.mcp_pending_intents TO aiagent_tool_gateway;
+
+CREATE TABLE IF NOT EXISTS agent.mcp_control_nonces (
+  nonce text PRIMARY KEY,
+  tenant_id uuid NOT NULL,
+  provider_id text NOT NULL,
+  purpose text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  consumed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS mcp_control_nonces_expires_idx ON agent.mcp_control_nonces (expires_at);
+ALTER TABLE agent.mcp_control_nonces ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS mcp_control_nonces_sentinel_all ON agent.mcp_control_nonces;
+CREATE POLICY mcp_control_nonces_sentinel_all ON agent.mcp_control_nonces
+  FOR ALL TO aiagent_sentinel USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, DELETE ON agent.mcp_control_nonces TO aiagent_sentinel;

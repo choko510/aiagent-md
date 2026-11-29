@@ -307,11 +307,12 @@ class SandboxCellExecutor:
         return None
 
 
-def from_env(db: Any = None) -> dict[str, Executor]:
+def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     from aiagent_core import config
     from aiagent_core.config import secret
 
     from .browser_executor import browser_from_env
+    from .mcp_executor import mcp_from_env
     from .web_fetch import HttpFetchExecutor, SearchRouterExecutor
 
     proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY")
@@ -352,4 +353,7 @@ def from_env(db: Any = None) -> dict[str, Executor]:
         grant = secret("AIAGENT_SANDBOX_GRANT_KEY")
         assert rpc is not None and grant is not None
         out["sandbox_cell"] = SandboxCellExecutor(cell, bytes.fromhex(rpc.reveal()), bytes.fromhex(grant.reveal()))
+    mcp = mcp_from_env(db, sentinel)
+    if mcp is not None:
+        out["mcp"] = mcp
     return out

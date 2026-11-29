@@ -64,8 +64,21 @@ def apply_schema(db: Database) -> None:
 class PostgresMcpAuthority:
     """Durable registry authority with run-wide tombstones and monotonic config epochs."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, require_core_run: bool = True) -> None:
         self.db = db
+        self.require_core_run = require_core_run
+
+    def schema_ready(self) -> bool:
+        try:
+            with self.db.conn() as c:
+                row = c.execute(
+                    "SELECT to_regclass('agent.mcp_run_authority') AS t1,"
+                    " to_regclass('agent.mcp_provider_state') AS t2,"
+                    " to_regclass('agent.mcp_pending_intents') AS t3"
+                ).fetchone()
+            return row is not None and bool(row["t1"] and row["t2"] and row["t3"])
+        except Exception:
+            return False
 
     # ---------------------------------------------------------------- run admission
     def _mark_run_terminal(self, admission: RunAdmission, reason: str) -> None:
@@ -105,26 +118,40 @@ class PostgresMcpAuthority:
             )
 
     def _sync_run_from_core(self, admission: RunAdmission) -> None:
-        """Check authoritative agent.runs/tasks state and auto-tombstone terminal or cancelled runs.
-
-        Must be called outside an open FOR UPDATE lock on mcp_run_authority so terminal updates commit cleanly.
-        """
+        """Check authoritative agent.runs/tasks state and auto-tombstone terminal or cancelled runs (MCP-J02)."""
         with self.db.tx(admission.tenant_id) as c:
             row = c.execute(
-                "SELECT r.status_code, r.cancel_requested, r.pause_requested, r.lease_epoch, t.goal_revision,"
-                " (r.lease_expires_at IS NOT NULL AND r.lease_expires_at <= clock_timestamp()) AS lease_expired"
+                "SELECT r.task_id, r.status_code, r.cancel_requested, r.pause_requested, r.lease_epoch,"
+                " r.restore_incarnation, t.owner_user_id, t.workspace_id, t.goal_revision,"
+                " s.restore_incarnation AS cur_restore,"
+                " (r.lease_expires_at IS NULL) AS lease_null,"
+                " (r.lease_expires_at IS NOT NULL AND r.lease_expires_at <= clock_timestamp()) AS lease_expired,"
+                " agent.scope_active(r.tenant_id, t.owner_user_id, t.workspace_id) AS scope_ok"
                 " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id=r.tenant_id AND t.id=r.task_id"
+                " CROSS JOIN agent.schema_control s"
                 " WHERE r.tenant_id=%s AND r.id=%s",
                 (admission.tenant_id, admission.run_id),
             ).fetchone()
         if row is None:
+            if self.require_core_run:
+                raise McpError(ErrorCode.POLICY_DENIED, "core_run_not_found")
             return
+        if (
+            str(row["owner_user_id"]) != admission.owner_user_id
+            or str(row["workspace_id"]) != admission.workspace_id
+            or str(row["task_id"]) != admission.task_id
+            or not bool(row["scope_ok"])
+        ):
+            raise McpError(ErrorCode.BINDING_MISMATCH, "core_run_scope_mismatch")
+        if int(row["restore_incarnation"]) != int(row["cur_restore"]):
+            raise McpError(ErrorCode.POLICY_DENIED, "restore_incarnation_changed")
         if str(row["status_code"]) in _TERMINAL_RUN_STATES or bool(row["cancel_requested"]):
             self._mark_run_terminal(admission, f"core_run_{str(row['status_code']).lower()}")
             raise McpError(ErrorCode.POLICY_DENIED, "run_terminal_or_cancelled")
         if (
             str(row["status_code"]) == "PAUSED"
             or bool(row["pause_requested"])
+            or bool(row["lease_null"])
             or bool(row["lease_expired"])
             or int(row["lease_epoch"]) != admission.lease_epoch
             or int(row["goal_revision"]) != admission.goal_revision
@@ -534,20 +561,24 @@ class PostgresMcpAuthority:
         expected_revision: int,
         expected_digest: str,
         actor_id: str | None = None,
-        actor_type: str = "human_admin",
-        verify_membership: bool = False,
+        actor_type: str = "owner",
+        verify_membership: bool = True,
     ) -> tuple[int, str]:
-        """Append one server-digested policy record with a compare-and-swap on the provider set."""
+        """Append one server-digested policy record with a compare-and-swap on the provider set (MCP-J04)."""
         payload = {k: v for k, v in record.items() if k != "record_digest"}
-        clean_actor = "system"
-        if actor_id is not None:
-            clean_actor = actor_id.strip()
+        clean_actor = actor_id.strip() if isinstance(actor_id, str) else ""
+        if verify_membership:
             if not clean_actor:
                 raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_required")
             if actor_type not in ("human_admin", "owner", "ops"):
                 raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_type_invalid")
-            payload["installed_by_actor_id"] = clean_actor
-            payload["actor_type"] = actor_type
+        else:
+            if not clean_actor:
+                clean_actor = "system_test"
+            if actor_type not in ("human_admin", "owner", "ops"):
+                raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_type_invalid")
+        payload["installed_by_actor_id"] = clean_actor
+        payload["actor_type"] = actor_type
         record_digest = digest(payload)
         body = {**payload, "record_digest": record_digest}
         tool_name = str(payload.get("tool_name", ""))
@@ -556,14 +587,14 @@ class PostgresMcpAuthority:
         next_revision = expected_revision + 1
         with self.db.tx(key.tenant_id) as c:
             if verify_membership:
-                if actor_id is None:
-                    raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_required")
                 member = c.execute(
                     "SELECT 1 FROM agent.tenant_memberships m JOIN agent.users u ON u.id=m.user_id"
                     " WHERE m.tenant_id=%s AND m.user_id=%s AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
                     (key.tenant_id, clean_actor),
                 ).fetchone()
                 if member is None:
+                    raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_unauthorized")
+                if actor_type == "owner" and clean_actor != key.owner_user_id:
                     raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_unauthorized")
             state = c.execute(
                 "SELECT * FROM agent.mcp_policy_state WHERE tenant_id=%s AND owner_user_id=%s"
@@ -627,20 +658,46 @@ class PostgresMcpAuthority:
         tool_intent_id: str | None = None,
     ) -> None:
         with self.db.tx(admission.tenant_id) as c:
+            existing = c.execute(
+                "SELECT * FROM agent.mcp_pending_intents WHERE tenant_id=%s AND run_id=%s AND tool_call_id=%s FOR UPDATE",
+                (admission.tenant_id, admission.run_id, tool_call_id),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    str(existing["owner_user_id"]) != admission.owner_user_id
+                    or str(existing["workspace_id"]) != admission.workspace_id
+                    or str(existing["task_id"]) != admission.task_id
+                    or str(existing["provider_id"]) != provider_id
+                    or str(existing["alias"]) != alias
+                    or str(existing["endpoint_scheme"]) != endpoint_scheme
+                    or str(existing["endpoint_host"]) != endpoint_host
+                    or int(existing["endpoint_port"]) != int(endpoint_port)
+                    or str(existing["risk_class"]) != risk_class
+                    or bool(existing["approval_required"]) != bool(approval_required)
+                    or str(existing["arguments_digest"]) != arguments_digest
+                ):
+                    raise McpError(ErrorCode.BINDING_MISMATCH, "pending_intent_immutable_conflict")
+                c.execute(
+                    "UPDATE agent.mcp_pending_intents SET"
+                    " tool_intent_id=COALESCE(%s, tool_intent_id),"
+                    " lease_epoch=%s, goal_revision=%s, updated_at=clock_timestamp()"
+                    " WHERE tenant_id=%s AND run_id=%s AND tool_call_id=%s",
+                    (
+                        tool_intent_id,
+                        admission.lease_epoch,
+                        admission.goal_revision,
+                        admission.tenant_id,
+                        admission.run_id,
+                        tool_call_id,
+                    ),
+                )
+                return
             c.execute(
                 "INSERT INTO agent.mcp_pending_intents(tenant_id,run_id,tool_call_id,tool_intent_id,"
                 " owner_user_id,workspace_id,task_id,lease_epoch,goal_revision,provider_id,alias,"
                 " endpoint_scheme,endpoint_host,endpoint_port,risk_class,approval_required,arguments_digest,"
                 " spec_json,tool_ref_json,entry_json,deadline_at)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (tenant_id,run_id,tool_call_id) DO UPDATE SET"
-                " tool_intent_id=COALESCE(EXCLUDED.tool_intent_id, agent.mcp_pending_intents.tool_intent_id),"
-                " lease_epoch=EXCLUDED.lease_epoch, goal_revision=EXCLUDED.goal_revision,"
-                " endpoint_scheme=EXCLUDED.endpoint_scheme, endpoint_host=EXCLUDED.endpoint_host,"
-                " endpoint_port=EXCLUDED.endpoint_port, risk_class=EXCLUDED.risk_class,"
-                " approval_required=EXCLUDED.approval_required, arguments_digest=EXCLUDED.arguments_digest,"
-                " spec_json=EXCLUDED.spec_json, tool_ref_json=EXCLUDED.tool_ref_json, entry_json=EXCLUDED.entry_json,"
-                " deadline_at=EXCLUDED.deadline_at, updated_at=clock_timestamp()",
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     admission.tenant_id,
                     admission.run_id,

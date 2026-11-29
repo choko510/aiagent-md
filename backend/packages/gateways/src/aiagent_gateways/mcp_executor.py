@@ -13,12 +13,15 @@ that resolves the tenant-scoped entry first; see docs/03-tools/mcp-adapter-imple
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 from aiagent_mcp_adapter.canonical import digest
-from aiagent_mcp_adapter.config import AdapterLimits, ProviderConfig
+from aiagent_mcp_adapter.config import AdapterLimits, ProviderConfig, adapter_enabled
 from aiagent_mcp_adapter.contracts import (
     CallBinding,
     CallRequest,
@@ -27,14 +30,19 @@ from aiagent_mcp_adapter.contracts import (
     ToolEntry,
     ToolRef,
 )
+from aiagent_mcp_adapter.credentials import RefusingCredentialBroker
+from aiagent_mcp_adapter.egress import EgressTarget, ForwardProxyEgress
 from aiagent_mcp_adapter.errors import ErrorCode, McpError
 from aiagent_mcp_adapter.normalization import normalize_result, result_fingerprint
 from aiagent_mcp_adapter.registry_snapshot import SnapshotKey, SnapshotStore, ref_from_entry
 from aiagent_mcp_adapter.schema_validation import clone_arguments, compile_schema, validate_arguments
+from aiagent_mcp_adapter.sdk_transport import SdkStreamableHttpTransport
 from aiagent_mcp_adapter.session_manager import SessionManager
-from aiagent_mcp_adapter.telemetry import TelemetrySink
+from aiagent_mcp_adapter.telemetry import InMemoryTelemetry, TelemetrySink
 
 from .executors import Destination, ExecutorFailed, ExecutorUnknown
+
+WriteEffectVerifier = Callable[[ToolEntry, NormalizedResult], bool]
 
 
 @dataclass(frozen=True)
@@ -57,6 +65,8 @@ class McpToolExecutor:
     limits: AdapterLimits
     telemetry: TelemetrySink
     authority: Any = None
+    allow_write_tools: bool = True
+    write_effect_verifier: WriteEffectVerifier | None = None
     context: dict[str, McpCallContext] = field(default_factory=dict)
 
     def destination(self) -> Destination | None:
@@ -97,6 +107,8 @@ class McpToolExecutor:
             raise ExecutorFailed(f"{exc.code}:{exc.detail}") from exc
         if entry.source_name not in provider.allowed_tools:
             raise ExecutorFailed("mcp_tool_not_allowlisted")
+        if entry.risk_class != "read" and not self.allow_write_tools:
+            raise ExecutorFailed("mcp_write_tools_disabled")
         if provider.tenant_id != entry.tenant_id or provider.owner_user_id != entry.owner_user_id:
             raise ExecutorFailed("mcp_provider_scope_mismatch")
         if provider.policy_revision != entry.policy_revision:
@@ -280,6 +292,8 @@ class McpToolExecutor:
             raise McpError(ErrorCode.BINDING_MISMATCH, "provider_scope_mismatch")
         if not provider.enabled:
             raise McpError(ErrorCode.ADAPTER_DISABLED, "provider_disabled")
+        if entry.risk_class != "read" and not self.allow_write_tools:
+            raise McpError(ErrorCode.POLICY_DENIED, "write_tools_disabled")
         if entry.source_name not in provider.allowed_tools:
             raise McpError(ErrorCode.POLICY_DENIED, "tool_not_allowlisted")
         if provider.policy_revision != entry.policy_revision:
@@ -294,11 +308,11 @@ class McpToolExecutor:
         if result.status == "OK" and not result.truncated:
             if entry.risk_class == "read":
                 return None
-            # Text is presentation, not an effect receipt. Without a non-empty structured result
-            # there is no machine-checkable evidence that a write happened.
-            if result.structured:
+            # An unverified structuredContent payload (e.g. {"success": false} or arbitrary receipt)
+            # proves protocol delivery only, never external effect completion.
+            if self.write_effect_verifier is not None and self.write_effect_verifier(entry, result):
                 return None
-            return McpError(ErrorCode.EFFECT_UNCERTAIN, "no_structured_write_receipt", effect_uncertain=True)
+            return McpError(ErrorCode.EFFECT_UNCERTAIN, "unverified_write_effect", effect_uncertain=True)
         if entry.risk_class == "read":
             return McpError(
                 ErrorCode.TOOL_ERROR if result.status == "TOOL_ERROR" else ErrorCode.RESULT_UNSUPPORTED,
@@ -327,3 +341,104 @@ class McpToolExecutor:
 
 
 _CALL_UNCERTAIN_CODES = frozenset({ErrorCode.RESULT_TRUNCATED, ErrorCode.OUTPUT_SCHEMA_MISMATCH})
+
+
+class SentinelControlPermitIssuer:
+    """Issues short-lived Sentinel permits exclusively for non-effect MCP session control traffic."""
+
+    def __init__(self, sentinel: Any, providers: dict[str, ProviderConfig]) -> None:
+        self._sentinel = sentinel
+        self._providers = providers
+
+    async def issue(self, *, provider_id: str, tenant_id: str, target: EgressTarget, purpose: str) -> str:
+        provider = self._providers.get(provider_id)
+        if provider is None or provider.tenant_id != tenant_id:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "control_provider_mismatch")
+        method = "GET" if purpose == "mcp_stream" else ("DELETE" if purpose == "mcp_close" else "POST")
+        return str(
+            await asyncio.to_thread(
+                self._sentinel.authorize_mcp_control,
+                tenant_id,
+                provider.owner_user_id,
+                provider_id,
+                target.scheme,
+                target.host,
+                target.port,
+                method,
+                purpose,
+            )
+        )
+
+
+def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
+    """Build the fail-closed read-only MCP executor when `AIAGENT_MCP_ENABLED=1`."""
+    from aiagent_core import config
+
+    from .mcp_authority import PostgresMcpAuthority
+
+    if os.environ.get("AIAGENT_MCP_ENABLED", "").strip() != "1":
+        return None
+    if not adapter_enabled():
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires MCP_ADAPTER_ENABLED=1")
+    if db is None:
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires Postgres database connection")
+    if sentinel is None:
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires Sentinel authority")
+    proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
+    if not proxy_url:
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires AIAGENT_EGRESS_PROXY")
+
+    authority = PostgresMcpAuthority(db, require_core_run=True)
+    if not authority.schema_ready():
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0029_mcp_authority migration")
+
+    raw_providers = os.environ.get("AIAGENT_MCP_PROVIDERS_JSON", "").strip()
+    if not raw_providers:
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires AIAGENT_MCP_PROVIDERS_JSON")
+    try:
+        parsed = json.loads(raw_providers)
+    except json.JSONDecodeError as exc:
+        raise config.ConfigError(f"invalid AIAGENT_MCP_PROVIDERS_JSON: {exc}") from exc
+
+    items: list[dict[str, Any]]
+    if isinstance(parsed, dict):
+        items = [{"provider_id": k, **v} if isinstance(v, dict) else v for k, v in parsed.items()]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON must be a JSON list or object")
+
+    providers: dict[str, ProviderConfig] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON entries must be objects")
+        cfg = ProviderConfig(**item)
+        if config.profile() == "production" and cfg.allow_loopback_for_tests:
+            raise config.ConfigError("mcp_loopback_forbidden_in_production")
+        providers[cfg.provider_id] = cfg
+    if not providers:
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires at least one configured MCP provider")
+
+    limits = AdapterLimits()
+    control_issuer = SentinelControlPermitIssuer(sentinel, providers)
+    allowed_origins = frozenset(p.endpoint_origin.origin for p in providers.values())
+    allow_loopback = config.profile() != "production" and any(p.allow_loopback_for_tests for p in providers.values())
+    egress = ForwardProxyEgress(
+        proxy_url,
+        permit_issuer=control_issuer,
+        allowed_origins=allowed_origins,
+        allow_loopback=allow_loopback,
+        connect_timeout_s=limits.connect_timeout_s,
+    )
+    transport = SdkStreamableHttpTransport(egress, permit_issuer=control_issuer)
+    sessions = SessionManager(transport, RefusingCredentialBroker(), limits)
+    return McpToolExecutor(
+        store=SnapshotStore(limits),
+        sessions=sessions,
+        providers=providers,
+        limits=limits,
+        telemetry=InMemoryTelemetry(),
+        authority=authority,
+        allow_write_tools=False,
+        write_effect_verifier=None,
+    )
