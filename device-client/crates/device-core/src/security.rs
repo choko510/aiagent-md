@@ -1,9 +1,19 @@
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    KeyInit, XChaCha20Poly1305, XNonce,
+};
+use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
-const ENC_PREFIX: &str = "enc:v1:";
+const LEGACY_PREFIX: &str = "enc:v1:";
+const AEAD_PREFIX: &str = "enc:v2:";
+#[cfg(windows)]
 const KEY_ENTROPY: &[u8] = b"aiagent-device-journal-key-v1";
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -66,8 +76,33 @@ fn restrict_path_owner_only_impl(path: &Path, is_dir: bool) -> Result<(), String
 }
 
 #[cfg(windows)]
+fn restrict_file_owner_only_impl(file: &std::fs::File) -> Result<(), String> {
+    windows_acl::restrict_file_owner_only(file)
+}
+
+#[cfg(windows)]
 pub fn verify_owner_only_acl(path: &Path) -> Result<bool, String> {
     windows_acl::verify_owner_only(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_file_owner_only_acl(file: &std::fs::File) -> Result<bool, String> {
+    windows_acl::verify_file_owner_only(file)
+}
+
+#[cfg(windows)]
+pub(crate) fn current_user_sid() -> Result<String, String> {
+    windows_acl::current_user_sid_string()
+}
+
+#[cfg(windows)]
+pub(crate) fn protect_identity_key(data: &[u8], binding: &[u8]) -> Result<Vec<u8>, String> {
+    windows_dpapi::protect(data, binding)
+}
+
+#[cfg(windows)]
+pub(crate) fn unprotect_identity_key(data: &[u8], binding: &[u8]) -> Result<Vec<u8>, String> {
+    windows_dpapi::unprotect(data, binding)
 }
 
 #[cfg(unix)]
@@ -90,39 +125,132 @@ pub fn key_file_path(db_path: &Path) -> PathBuf {
 pub fn load_or_create_journal_key(db_path: &Path) -> Result<[u8; 32], String> {
     let key_path = key_file_path(db_path);
     if key_path.exists() {
-        restrict_path_owner_only(&key_path, false)?;
-        let raw = fs::read(&key_path).map_err(|e| e.to_string())?;
+        if !db_path.exists() {
+            return Err("journal database missing for existing key".into());
+        }
+        let raw = read_existing_journal_key(&key_path)?;
         return unprotect_key_blob(&raw);
     }
-    let key: [u8; 32] = random_bytes()?;
-    let protected = protect_key_blob(&key)?;
-    match write_new_restricted_file(&key_path, &protected) {
-        Ok(()) => {
-            restrict_path_owner_only(&key_path, false)?;
-            Ok(key)
-        }
-        Err(e) if key_path.exists() => {
-            let _ = e;
-            restrict_path_owner_only(&key_path, false)?;
-            let raw = fs::read(&key_path).map_err(|err| err.to_string())?;
-            unprotect_key_blob(&raw)
-        }
-        Err(e) => Err(e),
+    // Never replace a lost key for an existing journal: doing so can conceal
+    // existing control state and make its encrypted records unrecoverable.
+    if db_path.exists() {
+        return Err("journal key missing for existing database".into());
     }
-}
+    struct PendingTemp(PathBuf);
+    impl Drop for PendingTemp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
-fn write_new_restricted_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let key = Zeroizing::new(random_bytes::<32>()?);
+    let protected = Zeroizing::new(protect_key_blob(&key)?);
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let rand = random_bytes::<16>()?;
+    let tmp = PendingTemp(parent.join(format!(".journal-key-pending-{}", encode_hex(&rand))));
+
     let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.write(true).mode(0o600);
     }
-    let mut file = opts.open(path).map_err(|e| e.to_string())?;
-    file.write_all(data).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const GENERIC_WRITE_WITH_ACL: u32 = 0x4000_0000 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000;
+        opts.write(true)
+            .access_mode(GENERIC_WRITE_WITH_ACL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&tmp.0).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        restrict_file_owner_only_impl(&file)?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !verify_file_owner_only_acl(&file)?
+        {
+            return Err("unsafe journal key ACL".into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if (meta.mode() & 0o077) != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    file.write_all(&protected).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
-    Ok(())
+    drop(file);
+
+    match std::fs::hard_link(&tmp.0, &key_path) {
+        Ok(()) => Ok(*key),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || key_path.exists() => {
+            drop(tmp);
+            let raw = read_existing_journal_key(&key_path)?;
+            unprotect_key_blob(&raw)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_existing_journal_key(path: &Path) -> Result<Vec<u8>, String> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+    use std::io::Read;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or("invalid journal key path")?;
+    let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+        .map_err(|e| e.to_string())?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let links = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| meta.nlink()))
+        .map_err(|_| "key link count unavailable")?;
+    if !meta.is_file() || links != 1 || meta.len() > 4096 {
+        return Err("unsafe journal key file".into());
+    }
+    let mut file = file.into_std();
+    #[cfg(windows)]
+    if !verify_file_owner_only_acl(&file)? {
+        return Err("unsafe journal key ACL".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err("unsafe journal key ACL".into());
+        }
+    }
+    let mut raw = Vec::new();
+    (&mut file)
+        .take(4097)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() > 4096 {
+        return Err("journal key file too large".into());
+    }
+    Ok(raw)
 }
 
 #[cfg(windows)]
@@ -132,7 +260,7 @@ fn protect_key_blob(key: &[u8; 32]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn unprotect_key_blob(blob: &[u8]) -> Result<[u8; 32], String> {
-    let raw = windows_dpapi::unprotect(blob, KEY_ENTROPY)?;
+    let raw = Zeroizing::new(windows_dpapi::unprotect(blob, KEY_ENTROPY)?);
     <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "corrupt journal key length".into())
 }
 
@@ -201,7 +329,8 @@ fn build_aad(scope_hash: &str, label: &str, nonce: &[u8; 16], ciphertext: &[u8])
     msg
 }
 
-pub fn seal_payload(
+#[cfg(test)]
+pub(crate) fn seal_legacy_payload(
     master_key: &[u8; 32],
     scope_hash: &str,
     label: &str,
@@ -214,21 +343,21 @@ pub fn seal_payload(
     let aad = build_aad(scope_hash, label, &nonce, &ciphertext);
     let tag = hmac_sha256(&mac_key, &aad);
     Ok(format!(
-        "{ENC_PREFIX}{}:{}:{}",
+        "{LEGACY_PREFIX}{}:{}:{}",
         encode_hex(&nonce),
         encode_hex(&tag),
         encode_hex(&ciphertext)
     ))
 }
 
-pub fn open_payload(
+fn open_legacy_payload(
     master_key: &[u8; 32],
     scope_hash: &str,
     label: &str,
     encoded: &str,
 ) -> Result<Vec<u8>, String> {
     let rest = encoded
-        .strip_prefix(ENC_PREFIX)
+        .strip_prefix(LEGACY_PREFIX)
         .ok_or_else(|| "unencrypted or unsupported journal payload".to_string())?;
     let mut parts = rest.splitn(3, ':');
     let nonce_hex = parts.next().ok_or("missing journal nonce")?;
@@ -256,6 +385,88 @@ pub fn open_payload(
         return Err("journal integrity check failed".into());
     }
     Ok(ctr_xor(&enc_key, &nonce, &ciphertext))
+}
+
+/// Encrypt new records with a scope-bound key and a random 192-bit XChaCha nonce.
+/// The legacy construction is read only and exists solely for migration.
+pub fn seal_payload(
+    master_key: &[u8; 32],
+    scope_hash: &str,
+    label: &str,
+    plaintext: &[u8],
+) -> Result<String, String> {
+    let aad = aead_context(scope_hash, label)?;
+    let key = Zeroizing::new(aead_key(master_key, &aad)?);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let nonce: [u8; 24] = random_bytes()?;
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "journal encryption failed")?;
+    Ok(format!(
+        "{AEAD_PREFIX}{}:{}",
+        encode_hex(&nonce),
+        encode_hex(&ciphertext)
+    ))
+}
+
+pub fn open_payload(
+    master_key: &[u8; 32],
+    scope_hash: &str,
+    label: &str,
+    encoded: &str,
+) -> Result<Vec<u8>, String> {
+    if encoded.starts_with(LEGACY_PREFIX) {
+        return open_legacy_payload(master_key, scope_hash, label, encoded);
+    }
+    let rest = encoded
+        .strip_prefix(AEAD_PREFIX)
+        .ok_or_else(|| "unencrypted or unsupported journal payload".to_string())?;
+    let (nonce_hex, ciphertext_hex) = rest.split_once(':').ok_or("invalid journal payload")?;
+    let nonce = decode_hex(nonce_hex)?;
+    if nonce.len() != 24 {
+        return Err("invalid journal nonce length".into());
+    }
+    let ciphertext = decode_hex(ciphertext_hex)?;
+    let aad = aead_context(scope_hash, label)?;
+    let key = Zeroizing::new(aead_key(master_key, &aad)?);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    cipher
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "journal integrity check failed".into())
+}
+
+pub(crate) fn is_legacy_payload(encoded: &str) -> bool {
+    encoded.starts_with(LEGACY_PREFIX)
+}
+
+fn aead_context(scope_hash: &str, label: &str) -> Result<Vec<u8>, String> {
+    let mut context = b"aiagent-journal-control-v2".to_vec();
+    for part in [scope_hash, label] {
+        let len = u32::try_from(part.len()).map_err(|_| "journal context too long")?;
+        context.extend_from_slice(&len.to_be_bytes());
+        context.extend_from_slice(part.as_bytes());
+    }
+    Ok(context)
+}
+
+fn aead_key(master_key: &[u8; 32], context: &[u8]) -> Result<[u8; 32], String> {
+    let hk = Hkdf::<Sha256>::new(Some(b"aiagent-journal-aead-v2"), master_key);
+    let mut key = [0; 32];
+    hk.expand(context, &mut key)
+        .map_err(|_| "journal key derivation failed")?;
+    Ok(key)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -294,6 +505,7 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 #[cfg(windows)]
 mod windows_dpapi {
     use core::ffi::c_void;
+    use zeroize::Zeroize;
 
     #[repr(C)]
     struct CryptDataBlob {
@@ -360,6 +572,13 @@ mod windows_dpapi {
                 std::io::Error::last_os_error()
             ));
         }
+        if out_blob.pb_data.is_null() {
+            return if out_blob.cb_data == 0 {
+                Ok(Vec::new())
+            } else {
+                Err("DPAPI returned invalid output".into())
+            };
+        }
         let slice =
             unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
         let result = slice.to_vec();
@@ -399,9 +618,17 @@ mod windows_dpapi {
                 std::io::Error::last_os_error()
             ));
         }
+        if out_blob.pb_data.is_null() {
+            return if out_blob.cb_data == 0 {
+                Ok(Vec::new())
+            } else {
+                Err("DPAPI returned invalid output".into())
+            };
+        }
         let slice =
-            unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+            unsafe { core::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize) };
         let result = slice.to_vec();
+        slice.zeroize();
         unsafe {
             LocalFree(out_blob.pb_data.cast());
         }
@@ -499,8 +726,27 @@ mod windows_acl {
             p_dacl: *mut c_void,
             p_sacl: *mut c_void,
         ) -> u32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
         fn GetNamedSecurityInfoW(
             p_object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
             object_type: u32,
             security_info: u32,
             ppsid_owner: *mut *mut c_void,
@@ -515,6 +761,7 @@ mod windows_acl {
     const TOKEN_USER: u32 = 1;
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const SE_DACL_PROTECTED: u16 = 0x1000;
@@ -590,7 +837,7 @@ mod windows_acl {
         f(user.sid.cast_const())
     }
 
-    fn current_user_sid_string() -> Result<String, String> {
+    pub(super) fn current_user_sid_string() -> Result<String, String> {
         with_current_user_sid(|sid| {
             let mut sid_w: *mut u16 = core::ptr::null_mut();
             if unsafe { ConvertSidToStringSidW(sid, &mut sid_w) } == 0 {
@@ -615,8 +862,9 @@ mod windows_acl {
         })
     }
 
-    pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
+    fn build_owner_only_dacl(is_dir: bool) -> Result<(Vec<u8>, LocalGuard, *mut c_void), String> {
         let sid = current_user_sid_string()?;
+        let owner_sid = current_user_sid_bytes()?;
         let sddl = if is_dir {
             format!("D:P(A;OICI;FA;;;{sid})")
         } else {
@@ -638,7 +886,7 @@ mod windows_acl {
                 std::io::Error::last_os_error()
             ));
         }
-        let _sd_guard = LocalGuard(sd);
+        let sd_guard = LocalGuard(sd);
 
         let mut dacl_present: i32 = 0;
         let mut dacl: *mut c_void = core::ptr::null_mut();
@@ -650,13 +898,20 @@ mod windows_acl {
         {
             return Err("GetSecurityDescriptorDacl failed".into());
         }
+        Ok((owner_sid, sd_guard, dacl))
+    }
+
+    pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
+        let (owner_sid, _sd_guard, dacl) = build_owner_only_dacl(is_dir)?;
         let path_w = wide(path.as_os_str());
         let rc = unsafe {
             SetNamedSecurityInfoW(
                 path_w.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                core::ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_sid.as_ptr() as *mut c_void,
                 core::ptr::null_mut(),
                 dacl,
                 core::ptr::null_mut(),
@@ -668,16 +923,38 @@ mod windows_acl {
         Ok(())
     }
 
+    pub fn restrict_file_owner_only(file: &std::fs::File) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        let (owner_sid, _sd_guard, dacl) = build_owner_only_dacl(false)?;
+        let rc = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_sid.as_ptr() as *mut c_void,
+                core::ptr::null_mut(),
+                dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("SetSecurityInfo failed: error {rc}"));
+        }
+        Ok(())
+    }
+
     pub fn verify_owner_only(path: &Path) -> Result<bool, String> {
-        let user_sid = current_user_sid_bytes()?;
         let path_w = wide(path.as_os_str());
         let mut sd: *mut c_void = core::ptr::null_mut();
+        let mut owner: *mut c_void = core::ptr::null_mut();
         let rc = unsafe {
             GetNamedSecurityInfoW(
                 path_w.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                core::ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -688,6 +965,37 @@ mod windows_acl {
             return Err(format!("GetNamedSecurityInfoW failed: error {rc}"));
         }
         let _sd_guard = LocalGuard(sd);
+        verify_descriptor(sd, owner)
+    }
+
+    pub fn verify_file_owner_only(file: &std::fs::File) -> Result<bool, String> {
+        use std::os::windows::io::AsRawHandle;
+        let mut sd: *mut c_void = core::ptr::null_mut();
+        let mut owner: *mut c_void = core::ptr::null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("GetSecurityInfo failed: error {rc}"));
+        }
+        let _sd_guard = LocalGuard(sd);
+        verify_descriptor(sd, owner)
+    }
+
+    fn verify_descriptor(sd: *mut c_void, owner: *mut c_void) -> Result<bool, String> {
+        let user_sid = current_user_sid_bytes()?;
+        if owner.is_null() || unsafe { EqualSid(owner, user_sid.as_ptr().cast()) } == 0 {
+            return Ok(false);
+        }
 
         let mut control: u16 = 0;
         let mut revision: u32 = 0;
@@ -757,5 +1065,57 @@ mod windows_acl {
         let ace_sid: *const c_void = (&raw const ace.sid_start).cast();
         let same = unsafe { EqualSid(ace_sid, user_sid.as_ptr().cast()) } != 0;
         Ok(same)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let rand = random_bytes::<8>().unwrap();
+            let dir = std::env::temp_dir().join(format!("aiagent-sec-test-{}", encode_hex(&rand)));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_or_create_journal_key_concurrent_race_returns_same_key() {
+        let dir = TestDir::new();
+        let db_path = dir.0.join("journal.db");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = barrier.clone();
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_journal_key(&p)
+            }));
+        }
+        let k1 = handles.pop().unwrap().join().unwrap().unwrap();
+        let k2 = handles.pop().unwrap().join().unwrap().unwrap();
+        assert_eq!(k1, k2);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".journal-key-pending-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }
