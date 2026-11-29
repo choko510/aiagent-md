@@ -6,6 +6,7 @@ import hmac
 from datetime import UTC, datetime, timedelta
 
 from aiagent_domain.canonical import canonical_json, sha256_hex
+from aiagent_domain.ids import utc_instant
 
 from .contracts import SkillApproval, SkillRelease
 from .errors import ApprovalExpired, ApprovalInvalid
@@ -87,8 +88,8 @@ def create_approval(
         scan_digest=release.scan_digest,
         request_id=request_id,
         expected_installation_revision=expected_installation_revision,
-        expires_at=expires.isoformat().replace("+00:00", "Z"),
-        created_at=now,
+        expires_at=utc_instant(expires),
+        created_at=utc_instant(created),
         installation_id=installation_id,
         target_release_id=target_release_id,
         enable_after=enable_after,
