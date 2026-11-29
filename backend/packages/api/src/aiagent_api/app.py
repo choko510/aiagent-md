@@ -444,6 +444,9 @@ def create_app(
     notify_verify_ssl: Any = True,
     notify_allow_private: frozenset[str] = frozenset(),
     notify_direct_send_fn: notifications.DirectSendFn | None = None,
+    dev_github_client: Any = None,
+    dev_debug_probe_fn: Any = None,
+    tool_gateway: Any = None,
     web_dist_dir: Path | None = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
@@ -2347,6 +2350,19 @@ def create_app(
         )
         return {"schemaVersion": "1.0", "notification": updated}
 
+    from .development_routes import register_development_routes
+
+    register_development_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        sentinel=sentinel,
+        egress_proxy=egress_proxy,
+        dev_github_client=dev_github_client,
+        dev_debug_probe_fn=dev_debug_probe_fn,
+        tool_gateway=tool_gateway,
+    )
+
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
     resolved_dist = web_dist_dir or (
         Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
@@ -2372,10 +2388,13 @@ def create_app(
 
 def main() -> None:
     import uvicorn
-    from aiagent_core.logging import setup
+    from aiagent_core.logging import register_secret, setup
 
     setup("api")
     config.require_isolation("api")
+    preview_attest = config.secret("AIAGENT_PREVIEW_ATTESTATION_KEY", required=False)
+    if preview_attest is not None:
+        register_secret(preview_attest.reveal())
     uvicorn.run(
         create_app(),
         host=os.environ.get("AIAGENT_API_HOST", "127.0.0.1"),

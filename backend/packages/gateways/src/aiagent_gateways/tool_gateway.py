@@ -16,6 +16,7 @@ Pipeline for every proposal (an untrusted input):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -326,6 +327,39 @@ class ToolGateway:
                         stream,
                         error=bind_error,
                     )
+                # R3-01: Enforce Development Cycle CODE_READY, Commit SHA, RunFence & RepositoryBinding admission
+                # inside ToolGateway for ALL `dev_github_pr` callers (runtime tool.submit AND api tool.dev_pr_dispatch).
+                if tool == "dev_github_pr":
+                    dev_exec = self.executors.get(spec.executor)
+                    verify_cycle = getattr(dev_exec, "verify_cycle_admission", None)
+                    if not callable(verify_cycle):
+                        return self._finish_denied(
+                            c,
+                            claim,
+                            tool_call_id,
+                            tool,
+                            args,
+                            req_sha,
+                            spec,
+                            "DENIED",
+                            stream,
+                            error="DEV_PR_EXECUTOR_UNAVAILABLE",
+                        )
+                    try:
+                        verify_cycle(claim, args)
+                    except ExecutorFailed as exc:
+                        return self._finish_denied(
+                            c,
+                            claim,
+                            tool_call_id,
+                            tool,
+                            args,
+                            req_sha,
+                            spec,
+                            "DENIED",
+                            stream,
+                            error=str(exc)[:100],
+                        )
                 n = c.execute(
                     "SELECT count(*) AS n FROM agent.tool_intents WHERE tenant_id=%s AND run_id=%s",
                     (claim.tenant_id, claim.run_id),
@@ -538,6 +572,16 @@ class ToolGateway:
                 final = "DENIED"
             elif not (run["goal_revision"] == apr["goal_revision"] == claim.goal_revision == intent["goal_revision"]):
                 final = "STALE_GOAL"
+            elif tool == "dev_github_pr":
+                dev_exec = self.executors.get(TOOLS[tool].executor)
+                verify_cycle = getattr(dev_exec, "verify_cycle_admission", None)
+                if not callable(verify_cycle):
+                    final = "DENIED"
+                else:
+                    try:
+                        verify_cycle(claim, args)
+                    except ExecutorFailed:
+                        final = "DENIED"
             if final is not None:
                 c.execute(
                     "UPDATE agent.tool_intents SET status_code=%s, updated_at=now(), record_version=record_version+1"
@@ -620,9 +664,15 @@ class ToolGateway:
             dest_fn = getattr(executor, "destination_for", None)
             if callable(dest_tool_fn):
                 try:
-                    dest = dest_tool_fn(tool, args, bound_form=bound_form)
+                    dest = dest_tool_fn(tool, args, bound_form=bound_form, claim=claim, intent=intent)
                 except TypeError:
-                    dest = dest_tool_fn(tool, args)
+                    try:
+                        dest = dest_tool_fn(tool, args, bound_form=bound_form, claim=claim)
+                    except TypeError:
+                        try:
+                            dest = dest_tool_fn(tool, args, bound_form=bound_form)
+                        except TypeError:
+                            dest = dest_tool_fn(tool, args)
             else:
                 dest = dest_fn(args) if callable(dest_fn) else executor.destination()
         except ExecutorFailed as e:
@@ -674,6 +724,16 @@ class ToolGateway:
                 except RpcError as e:
                     raise ExecutorFailed(f"sentinel:{e.code}") from e
 
+            async def _issue_reconcile_permit(hop_dest: Destination) -> str:
+                if self.sentinel is None:
+                    raise ExecutorFailed("egress requires Sentinel")
+                try:
+                    return await asyncio.to_thread(
+                        self.sentinel.authorize_reconcile, claim.tenant_id, intent["id"], hop_dest
+                    )
+                except RpcError as e:
+                    raise ExecutorFailed(f"sentinel:{e.code}") from e
+
             executor.context[effect_key] = {
                 "tool": tool,
                 "tenant_id": claim.tenant_id,
@@ -681,11 +741,14 @@ class ToolGateway:
                 "task_id": claim.task_id,
                 "run_id": claim.run_id,
                 "intent_id": intent["id"],
+                "request_sha256": str(intent["request_sha256"]),
                 "attempt_id": str(attempt_id),
                 "goal_revision": claim.goal_revision,
                 "lease_epoch": claim.lease_epoch,
                 "worker_ref": claim.worker_ref,
+                "restore_incarnation": claim.restore_incarnation,
                 "permit_issuer": _issue_hop_permit,
+                "reconcile_permit_issuer": _issue_reconcile_permit,
                 "bound_form": bound_form,
             }
         if tool == "git.commit":
@@ -804,9 +867,11 @@ class ToolGateway:
     ) -> dict[str, Any]:
         with self.db.tx() as c:
             c.execute(
-                "UPDATE agent.tool_intents SET status_code=%s, result_json=%s, updated_at=now(),"
-                " record_version=record_version+1 WHERE tenant_id=%s AND id=%s AND status_code='SENDING'",
-                (status, Jsonb(result), claim.tenant_id, intent["id"]),
+                "UPDATE agent.tool_intents SET status_code=%s,"
+                " result_json=CASE WHEN %s = 'UNKNOWN' THEN coalesce(result_json, '{}'::jsonb) || %s::jsonb ELSE %s::jsonb END,"
+                " updated_at=now(), record_version=record_version+1"
+                " WHERE tenant_id=%s AND id=%s AND status_code='SENDING'",
+                (status, status, Jsonb(result), Jsonb(result), claim.tenant_id, intent["id"]),
             )
             c.execute(
                 "UPDATE agent.tool_attempts SET status_code=%s, ended_at=now() WHERE tenant_id=%s AND id=%s",
@@ -885,32 +950,331 @@ class ToolGateway:
             )
         return {**o, "content": entry_content}
 
-    # ------------------------------------------------------------------ reconciliation (operator)
-    async def reconcile(self, tenant_id: str, intent_id: str) -> dict[str, Any]:
-        initial = self.db.one("SELECT * FROM agent.tool_intents WHERE tenant_id=%s AND id=%s", (tenant_id, intent_id))
+    async def dispatch_approved_dev_pr(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        intent_id: str,
+        expected_args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Dispatch an already-proposed `dev_github_pr` intent through canonical ToolGateway.submit (R2-04/R2-09)."""
+        if not is_uuid7(intent_id):
+            raise RpcError("BAD_REQUEST")
+        with self.db.conn() as c:
+            row = c.execute(
+                "SELECT i.task_id, i.run_id, i.tool_key, i.invocation_key, i.request_sha256, i.safe_arguments_json,"
+                " i.goal_revision AS intent_goal_rev, r.lease_epoch, r.lease_owner_ref, r.restore_incarnation,"
+                " t.owner_user_id, t.workspace_id, t.goal_revision"
+                " FROM agent.tool_intents i"
+                " JOIN agent.runs r ON r.tenant_id=i.tenant_id AND r.id=i.run_id"
+                " JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
+                " WHERE i.tenant_id=%s AND i.id=%s",
+                (tenant_id, intent_id),
+            ).fetchone()
+        if (
+            row is None
+            or str(row["tool_key"]) != "dev_github_pr"
+            or str(row["owner_user_id"]) != owner_user_id
+            or str(row["workspace_id"]) != workspace_id
+            or not row["lease_owner_ref"]
+        ):
+            raise RpcError("DENIED", "dev_github_pr intent out of scope or inactive")
+        expected_sha = sha256_hex({"tool": "dev_github_pr", "args": expected_args})
+        if dict(row["safe_arguments_json"] or {}) != expected_args or str(row["request_sha256"]) != expected_sha:
+            raise RpcError("INTENT_CONFLICT", "dev_github_pr arguments mismatch approved tool_intent")
+        claim = Claim(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            task_id=str(row["task_id"]),
+            run_id=str(row["run_id"]),
+            lease_epoch=int(row["lease_epoch"]),
+            goal_revision=int(row["goal_revision"]),
+            worker_ref=str(row["lease_owner_ref"]),
+            restore_incarnation=int(row["restore_incarnation"]),
+        )
+        return await self.submit(claim, str(row["invocation_key"]), "dev_github_pr", expected_args)
+
+    async def dispatch_dev_pr_read(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        intent_id: str,
+        repository: str,
+        branch: str,
+        path: str,
+    ) -> dict[str, Any]:
+        """Execute read-only PR Guardian GitHub GET inside ToolGateway using binding-scoped credentials (R5-06)."""
+        from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy
+
+        from .dev_github_executor import normalize_api_origin, resolve_binding_github_token
+
+        if not is_uuid7(intent_id) or not path.startswith(f"/repos/{repository}/") or len(path) > 2048:
+            raise RpcError("BAD_REQUEST", "invalid PR read target")
+        path_only = path.split("?", 1)[0]
+        lowered_path = path_only.lower()
+        if (
+            any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in path)
+            or "\\" in path
+            or any(seg in (".", "..") for seg in path_only.split("/"))
+            or any(tok in lowered_path for tok in ("%2e", "%2f", "%5c", "%00"))
+        ):
+            raise RpcError("BAD_REQUEST", "invalid PR read path")
+        if self.sentinel is None:
+            raise RpcError("DENIED", "SENTINEL_REQUIRED_FOR_DEV_PR_READ")
+
+        def _load_and_verify() -> tuple[str, str]:
+            with self.db.tx(tenant=tenant_id) as c:
+                if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                    raise RpcError("DENIED", "scope inactive")
+                proj = c.execute(
+                    "SELECT repository, repository_binding_id, github_api_base"
+                    " FROM agent.dev_projects"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                    (tenant_id, project_id, owner_user_id, workspace_id),
+                ).fetchone()
+                if (
+                    proj is None
+                    or str(proj["repository"]) != repository
+                    or not proj["repository_binding_id"]
+                    or not proj["github_api_base"]
+                ):
+                    raise RpcError("DENIED", "PROJECT_OR_BINDING_MISMATCH")
+                binding = c.execute(
+                    "SELECT * FROM agent.verify_dev_repository_binding(%s,%s,%s,%s,%s,%s)",
+                    (
+                        tenant_id,
+                        owner_user_id,
+                        workspace_id,
+                        str(proj["repository_binding_id"]),
+                        repository,
+                        branch,
+                    ),
+                ).fetchone()
+                if binding is None:
+                    raise RpcError("DENIED", "REPOSITORY_BINDING_UNAUTHORIZED")
+                return str(proj["repository_binding_id"]), str(proj["github_api_base"]).rstrip("/")
+
+        binding_id, github_api_base = await asyncio.to_thread(_load_and_verify)
+        executor = self.executors.get("dev_github_pr")
+        proxy_url = str(getattr(executor, "_proxy", None) or os.environ.get("AIAGENT_EGRESS_PROXY") or "").strip()
+        if not proxy_url:
+            raise RpcError("DENIED", "EGRESS_PROXY_REQUIRED_FOR_DEV_PR_READ")
+
+        try:
+            scheme, host, port, origin = normalize_api_origin(github_api_base)
+            token = resolve_binding_github_token(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                repository_binding_id=binding_id,
+                repository=repository,
+                api_origin=origin,
+            )
+        except ExecutorFailed as exc:
+            raise RpcError("DENIED", str(exc)) from None
+
+        host_hdr = (
+            host if (port == 80 and scheme == "http") or (port == 443 and scheme == "https") else f"{host}:{port}"
+        )
+        permit = await asyncio.to_thread(
+            self.sentinel.authorize_dev_pr_read,
+            tenant_id,
+            owner_user_id,
+            intent_id,
+            Destination(scheme, host, port, "GET", target_path=path),
+        )
+        try:
+            st, _, raw_body = await send_via_forward_proxy(
+                proxy_url,
+                identity="tool_gateway",
+                permit=permit,
+                method="GET",
+                target_url=f"{origin}{path}",
+                host_header=host_hdr,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "aiagent-dev-guardian/1.0",
+                    "Authorization": f"Bearer {token}",
+                },
+                body=None,
+                timeout_s=15.0,
+            )
+        except ForwardProxyError as exc:
+            if exc.post_send:
+                raise RpcError("EFFECT_UNKNOWN", f"GitHub read failed ({exc.code})") from None
+            raise RpcError("DENIED", f"Sentinel proxy denied read ({exc.code})") from None
+
+        if not raw_body.strip():
+            return {"status": st, "body": {}}
+        try:
+            obj = json.loads(raw_body)
+        except ValueError as exc:
+            raise RpcError("EFFECT_UNKNOWN", "malformed JSON response from GitHub") from exc
+        if isinstance(obj, dict):
+            return {"status": st, "body": obj}
+        if isinstance(obj, list):
+            return {"status": st, "body": {"items": obj}}
+        return {"status": st, "body": {}}
+
+    async def dispatch_preview_debug(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        cycle_id: str,
+        lease_id: str,
+        preview_token: str,
+        target_port: int,
+        task_id: str,
+        run_id: str,
+        path: str = "/",
+        revoke_after: bool = True,
+    ) -> dict[str, Any]:
+        """Authorize & dispatch Browser Preview debug via dedicated PreviewCapability to Sandbox Cell (R3-02/R3-03/R3-05)."""
+        from aiagent_development.browser_debugger import run_sandbox_cell_preview_debug_async
+        from aiagent_development.contracts import ScopeDenied
+        from aiagent_development.pg_store import PreviewBroker
+
+        if not path.startswith("/") or ".." in path or "\\" in path or len(path) > 256:
+            raise RpcError("BAD_REQUEST", "invalid preview path")
+        broker = PreviewBroker(self.db)
+        try:
+            lease = await asyncio.to_thread(
+                broker.verify_lease_details,
+                tenant_id,
+                owner_user_id,
+                lease_id,
+                preview_token,
+                target_port,
+                expected_cycle_id=cycle_id,
+            )
+        except ScopeDenied as exc:
+            raise RpcError("DENIED", str(exc)) from None
+        # R4-04: Derive task_id and run_id strictly from the DB-verified lease/cycle (NEVER trust caller-supplied IDs).
+        if (task_id and task_id != lease.task_id) or (run_id and run_id != lease.run_id):
+            raise RpcError("DENIED", "PREVIEW_TASK_OR_RUN_MISMATCH")
+
+        target_url = f"http://127.0.0.1:{target_port}{path}"
+
+        def _lease_alive() -> bool:
+            try:
+                live = broker.verify_lease_details(
+                    tenant_id,
+                    owner_user_id,
+                    lease_id,
+                    preview_token,
+                    target_port,
+                    expected_cycle_id=cycle_id,
+                )
+                return (
+                    live.task_id == lease.task_id
+                    and live.run_id == lease.run_id
+                    and live.goal_revision == lease.goal_revision
+                )
+            except Exception:
+                return False
+
+        try:
+            report = await run_sandbox_cell_preview_debug_async(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                task_id=lease.task_id,
+                run_id=lease.run_id,
+                lease=lease,
+                target_url=target_url,
+                lease_alive_check=_lease_alive,
+            )
+        except ScopeDenied as exc:
+            raise RpcError("DENIED", str(exc)) from None
+        except RuntimeError as exc:
+            raise RpcError("FAILED", str(exc)) from None
+        finally:
+            if revoke_after:
+                await asyncio.to_thread(broker.revoke_lease, tenant_id, owner_user_id, lease_id)
+
+        return {
+            "commitSha": report.commit_sha,
+            "sourceUrlRedacted": report.source_url_redacted,
+            "consoleErrors": list(report.console_errors),
+            "networkErrors": list(report.network_errors),
+            "layoutIssues": list(report.layout_issues),
+            "status": report.status,
+        }
+
+    # ------------------------------------------------------------------ reconciliation (operator / api)
+    async def reconcile(self, tenant_id: str, intent_id: str, *, owner_user_id: str | None = None) -> dict[str, Any]:
+        initial = self.db.one(
+            "SELECT i.*, t.owner_user_id, se.outcome_code AS side_effect_outcome"
+            " FROM agent.tool_intents i"
+            " JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
+            " LEFT JOIN agent.side_effect_records se ON se.tenant_id=i.tenant_id AND se.tool_intent_id=i.id"
+            " WHERE i.tenant_id=%s AND i.id=%s",
+            (tenant_id, intent_id),
+        )
         if initial is None:
+            raise RpcError("NOT_FOUND")
+        if owner_user_id is not None and str(initial["owner_user_id"]) != owner_user_id:
             raise RpcError("NOT_FOUND")
         if initial["status_code"] not in ("UNKNOWN", "SENDING"):
             return {"status": initial["status_code"]}
-        executor = self.executors.get(TOOLS[initial["tool_key"]].executor)
+        spec = TOOLS[initial["tool_key"]]
+        if spec.risk_class != "read" and initial.get("side_effect_outcome") not in ("SENDING", "UNKNOWN"):
+            return {"status": initial["status_code"]}
+        executor = self.executors.get(spec.executor)
         permit = None
-        dest = executor.destination() if executor else None
+        dest_reconcile_fn = getattr(executor, "destination_for_reconcile", None) if executor else None
+        try:
+            dest = (
+                dest_reconcile_fn(tenant_id, initial)
+                if callable(dest_reconcile_fn)
+                else (executor.destination() if executor else None)
+            )
+        except ExecutorFailed:
+            return {"status": "UNKNOWN"}
         if dest is not None and self.sentinel is not None:
             permit = await asyncio.to_thread(self.sentinel.authorize_reconcile, tenant_id, intent_id, dest)
-        answer = await executor.query(f"{tenant_id}:{intent_id}", permit) if executor else None
+        reconcile_key = f"{tenant_id}:{intent_id}"
+        if executor is not None and hasattr(executor, "context") and self.sentinel is not None:
+
+            async def _reconcile_page_permit(hop_dest: Destination) -> str:
+                assert self.sentinel is not None
+                return await asyncio.to_thread(self.sentinel.authorize_reconcile, tenant_id, intent_id, hop_dest)
+
+            executor.context[reconcile_key] = {"reconcile_permit_issuer": _reconcile_page_permit}
+        try:
+            answer = await executor.query(reconcile_key, permit) if executor else None
+        finally:
+            if executor is not None and hasattr(executor, "context"):
+                executor.context.pop(reconcile_key, None)
         # An unproven negative or malformed positive must never clear the
         # Effect Ledger. Only an authenticated, receipt-backed positive is
         # supported; strong negative proofs require a separate verified contract.
         if not isinstance(answer, dict) or answer.get("sent") is not True or not valid_receipt(answer.get("receipt")):
             return {"status": "UNKNOWN"}
         status, effect = "CONFIRMED", "RECONCILED_SENT"
-        result = {"receipt": answer["receipt"]}
+        result: dict[str, Any] = {"receipt": answer["receipt"]}
         # Command reconciliation may restore only the redacted fields derived
         # from its signature-verified canonical receipt. Other executors keep
         # the original receipt-only reconciliation contract.
         from .command_dispatch import AuthorizedCommandExecutor
+        from .dev_github_executor import DevGitHubPrExecutor
 
-        if isinstance(executor, AuthorizedCommandExecutor):
+        if isinstance(executor, DevGitHubPrExecutor):
+            pr_res = answer.get("prResult")
+            if (
+                not isinstance(pr_res, dict)
+                or type(pr_res.get("prNumber")) is not int
+                or pr_res["prNumber"] < 1
+                or not isinstance(pr_res.get("prUrl"), str)
+                or not pr_res["prUrl"]
+            ):
+                return {"status": "UNKNOWN"}
+            result.update(pr_res)
+        elif isinstance(executor, AuthorizedCommandExecutor):
             command = answer.get("commandResult")
             if not isinstance(command, dict) or set(command) != {
                 "toolAttemptId",
