@@ -33,6 +33,7 @@ from aiagent_domain.tools import (
     NIHONGO_AUTHORITY_BOUNDARY,
     PROFILE_TOOLS,
     TOOLS,
+    ToolSpec,
     nihongo_full_for_goal,
     packaged_nihongo_full,
     packaged_nihongo_lite,
@@ -100,7 +101,12 @@ def _estimate_request_chars(req: SealedModelRequest) -> int:
     return msg_chars
 
 
-def _estimate_request_tokens(req: SealedModelRequest, *, tokenizer_models: list[str] | None = None) -> int:
+def _estimate_request_tokens(
+    req: SealedModelRequest,
+    *,
+    tokenizer_models: list[str] | None = None,
+    extra_specs: dict[str, ToolSpec] | None = None,
+) -> int:
     """Conservative pre-send reservation: system, messages, tool schemas, framing and the full output bound.
 
     `tokenizer_models` are the routed provider model IDs. The estimate takes the maximum across routes, so a
@@ -110,6 +116,8 @@ def _estimate_request_tokens(req: SealedModelRequest, *, tokenizer_models: list[
     """
     allowed = {k: TOOLS[k] for k in req.tools if k in TOOLS}
     allowed.update({k: INTERNAL_TOOL_SPECS[k] for k in req.tools if k in INTERNAL_TOOL_SPECS})
+    if extra_specs and req.stream == "main":
+        allowed.update({k: extra_specs[k] for k in req.tools if k in extra_specs})
     text = req.system + "".join(
         m["content"] + (json.dumps(m["tool_calls"], ensure_ascii=False) if m.get("tool_calls") else "")
         for m in req.messages
@@ -273,6 +281,7 @@ class ModelGateway:
         route_rates: dict[str, RouteRates] | None = None,
         breaker: RouteBreaker | None = None,
         nli_model: str | None = None,
+        mcp_authority: Any = None,
     ) -> None:
         self.db, self.providers, self.routes = db, providers, routes
         self.consent = consent or set()
@@ -286,7 +295,29 @@ class ModelGateway:
         self.route_rates = dict(route_rates or {})
         self._breaker = breaker if breaker is not None else RouteBreaker()
         self.nli_model = nli_model
+        self._mcp_authority = mcp_authority
         self._attempt_routes: dict[str, Route] = {}
+
+    def _resolve_mcp_specs(self, claim: Claim, stream: str, tool_names: list[str]) -> dict[str, ToolSpec]:
+        if stream != "main" or self._mcp_authority is None or not any(t.startswith("mcp_") for t in tool_names):
+            return {}
+        try:
+            items = self._mcp_authority.list_active_tools(claim.tenant_id, claim.owner_user_id, run_id=claim.run_id)
+        except Exception:
+            return {}
+        requested = set(tool_names)
+        return {
+            entry.alias: ToolSpec(
+                key=entry.alias,
+                description=entry.description[:1024],
+                parameters=entry.input_schema,
+                risk_class=entry.risk_class,
+                approval_required=bool(entry.approval_required),
+                executor="mcp",
+            )
+            for _, entry in items
+            if entry.alias in requested
+        }
 
     def recover_orphans(self, older_than_s: float) -> int:
         """Attempts left RESERVED/STREAMING by a crashed gateway: the provider may have been called (and billed), so
@@ -336,6 +367,7 @@ class ModelGateway:
         est_tokens: int,
         context: ContextAdmission | None = None,
         nli: NliAdmission | None = None,
+        extra_specs: dict[str, ToolSpec] | None = None,
     ) -> str:
         attempt_id = uuid7()
         reason: str | None = None
@@ -350,6 +382,8 @@ class ModelGateway:
                 ).fetchone()
                 assert task is not None
                 surface = set(PROFILE_TOOLS.get(task["profile_code"], ())) | INTERNAL_TOOLS
+                if extra_specs and req.stream == "main":
+                    surface |= set(extra_specs)
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"
@@ -578,15 +612,16 @@ class ModelGateway:
         self, req: SealedModelRequest, on_delta: Callable[[str], Awaitable[None]] | None = None
     ) -> dict[str, Any]:
         key = req.identity()
+        extra_specs = await asyncio.to_thread(self._resolve_mcp_specs, req.claim, req.stream, req.tools)
         with self.db.conn() as c:
             hit = control.find_assistant(c, req.claim.tenant_id, req.claim.run_id, req.stream, key)
         if hit is not None:
-            await asyncio.to_thread(self._admit, req, cached=True, est_tokens=0)
+            await asyncio.to_thread(self._admit, req, cached=True, est_tokens=0, extra_specs=extra_specs)
             return {"message": hit, "replayed": True}
-        est = _estimate_request_tokens(req, tokenizer_models=self._tokenizer_models(req.model))
-        attempt_id = await asyncio.to_thread(self._admit, req, cached=False, est_tokens=est)
+        est = _estimate_request_tokens(req, tokenizer_models=self._tokenizer_models(req.model), extra_specs=extra_specs)
+        attempt_id = await asyncio.to_thread(self._admit, req, cached=False, est_tokens=est, extra_specs=extra_specs)
         try:
-            gate, provider_attempts = await self._stream_with_retry(req, attempt_id, on_delta)
+            gate, provider_attempts = await self._stream_with_retry(req, attempt_id, on_delta, extra_specs=extra_specs)
         except BaseException as e:
             if isinstance(e, asyncio.CancelledError):
                 await asyncio.shield(
@@ -1186,11 +1221,14 @@ class ModelGateway:
         on_delta: Callable[[str], Awaitable[None]] | None,
         *,
         single_attempt: bool = False,
+        extra_specs: dict[str, ToolSpec] | None = None,
     ) -> tuple[StreamPrivacyGate, int]:
         # Both normal tools and read-only framework-internal tools must be exposed to the provider
         # with trusted schemas; the runtime may request only names, never supply or broaden schemas.
         allowed = {k: TOOLS[k] for k in req.tools if k in TOOLS}
         allowed.update({k: INTERNAL_TOOL_SPECS[k] for k in req.tools if k in INTERNAL_TOOL_SPECS})
+        if extra_specs and req.stream == "main":
+            allowed.update({k: extra_specs[k] for k in req.tools if k in extra_specs})
         tool_schemas = [allowed[k].provider_schema() for k in req.tools if k in allowed]
         if req.stream == "verify":
             admitted = self._attempt_routes.get(attempt_id)

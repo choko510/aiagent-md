@@ -20,9 +20,11 @@ import json
 import logging
 import os
 import re
+import time
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from aiagent_core import config, control
 from aiagent_core.control import Claim
@@ -31,11 +33,17 @@ from aiagent_core.events import append_event, enqueue_run_job
 from aiagent_core.step4_gate import is_reserved_tool
 from aiagent_domain import canonical_json, is_uuid7, sha256_hex, uuid7
 from aiagent_domain.rpcwire import RpcError
-from aiagent_domain.tools import INTERNAL_TOOLS, PROFILE_TOOLS, TOOLS
+from aiagent_domain.tools import INTERNAL_TOOLS, PROFILE_TOOLS, TOOLS, ToolSpec
+from aiagent_mcp_adapter.canonical import digest
+from aiagent_mcp_adapter.contracts import RegistrySnapshot, ToolEntry, ToolRef
+from aiagent_mcp_adapter.errors import McpError
+from aiagent_mcp_adapter.registry_snapshot import ref_from_entry
 from jsonschema import Draft202012Validator
 from psycopg.types.json import Jsonb
 
 from .executors import Destination, Executor, ExecutorFailed, ExecutorUnknown, valid_receipt
+from .mcp_authority import RunAdmission
+from .mcp_executor import McpCallContext
 
 log = logging.getLogger("aiagent.tool_gateway")
 SERVICE = {"type": "service", "id": "tool_gateway"}
@@ -76,12 +84,18 @@ class ToolGateway:
         approval_ttl_s: int = 3600,
         max_tool_calls: int = 32,
         development_git_enabled: bool = False,
+        mcp_authority: Any = None,
     ) -> None:
         if development_git_enabled and config.profile() == "production":
             raise ValueError("Git commit requires verified production isolation")
         self.db, self.executors, self.sentinel = db, executors, sentinel
         self.ttl, self.max_tool_calls = approval_ttl_s, max_tool_calls
         self._development_git_enabled = development_git_enabled
+        self._mcp_authority = mcp_authority
+        # Dynamic specs cannot be recovered from the static TOOLS catalog. Keep the admitted
+        # (spec, context) for an approval continuation in-process; a production implementation
+        # must persist this binding alongside the intent (migration integration is still gated).
+        self._mcp_pending: dict[tuple[str, str, str], tuple[ToolSpec, McpCallContext]] = {}
 
     # ------------------------------------------------------------------ helpers
     def _record_head(self, claim: Claim, tool_call_id: str, tool: str, o: dict[str, Any], stream: str) -> None:
@@ -116,6 +130,138 @@ class ToolGateway:
         self._record_head(claim, tool_call_id, tool, o, stream)
         return o
 
+    # ------------------------------------------------------------------ mcp persistence helpers
+    def _mcp_authority_obj(self) -> Any:
+        return self._mcp_authority or getattr(self.executors.get("mcp"), "authority", None)
+
+    def _mcp_destination_for_entry(self, entry: ToolEntry) -> Destination:
+        executor = self.executors.get("mcp")
+        dest_fn = getattr(executor, "destination_for_entry", None)
+        if callable(dest_fn):
+            try:
+                return cast(Destination, dest_fn(entry))
+            except Exception:
+                pass
+        return Destination("https", "mcp.invalid", 443, "POST")
+
+    def _save_pending_mcp(
+        self,
+        claim: Claim,
+        tool_call_id: str,
+        spec: ToolSpec,
+        context: McpCallContext,
+        *,
+        deadline_at: datetime | None = None,
+    ) -> None:
+        self._mcp_pending[(claim.tenant_id, claim.run_id, tool_call_id)] = (spec, context)
+        authority = self._mcp_authority_obj()
+        if (
+            authority is None
+            or not hasattr(authority, "save_pending_intent")
+            or context.entry is None
+            or context.admission is None
+        ):
+            return
+        dest = self._mcp_destination_for_entry(context.entry)
+        authority.save_pending_intent(
+            admission=context.admission,
+            tool_call_id=tool_call_id,
+            provider_id=context.entry.provider_id,
+            alias=spec.key,
+            endpoint_scheme=dest.scheme,
+            endpoint_host=dest.host,
+            endpoint_port=dest.port,
+            risk_class=spec.risk_class,
+            approval_required=spec.approval_required,
+            arguments_digest=context.arguments_digest,
+            spec_json={
+                "key": spec.key,
+                "description": spec.description,
+                "parameters": spec.parameters,
+                "risk_class": spec.risk_class,
+                "approval_required": spec.approval_required,
+                "executor": spec.executor,
+                "egress": list(spec.egress),
+            },
+            tool_ref_json=context.tool_ref.model_dump(mode="json"),
+            entry_json=context.entry.model_dump(mode="json"),
+            deadline_at=deadline_at,
+        )
+
+    def _load_durable_mcp_pending(self, claim: Claim, tool_call_id: str) -> tuple[ToolSpec, McpCallContext] | None:
+        key = (claim.tenant_id, claim.run_id, tool_call_id)
+        cached = self._mcp_pending.get(key)
+        if cached is not None:
+            return cached
+        authority = self._mcp_authority_obj()
+        if authority is None or not hasattr(authority, "load_pending_intent"):
+            return None
+        row = authority.load_pending_intent(claim.tenant_id, claim.run_id, tool_call_id)
+        if row is None:
+            return None
+        if (
+            str(row["tenant_id"]) != claim.tenant_id
+            or str(row["owner_user_id"]) != claim.owner_user_id
+            or str(row["task_id"]) != claim.task_id
+            or str(row["run_id"]) != claim.run_id
+            or int(row["lease_epoch"]) != claim.lease_epoch
+            or int(row["goal_revision"]) != claim.goal_revision
+        ):
+            return None
+        spec_data = dict(row["spec_json"])
+        spec = ToolSpec(
+            key=str(spec_data["key"]),
+            description=str(spec_data["description"]),
+            parameters=dict(spec_data["parameters"]),
+            risk_class=str(spec_data["risk_class"]),
+            approval_required=bool(spec_data["approval_required"]),
+            executor=str(spec_data["executor"]),
+            egress=tuple(spec_data.get("egress") or ()),
+        )
+        entry = ToolEntry.model_validate(row["entry_json"])
+        tool_ref = ToolRef.model_validate(row["tool_ref_json"])
+        admission = RunAdmission.from_claim(claim, str(row["workspace_id"]))
+        deadline_raw = row.get("deadline_at")
+        deadline_epoch_s = deadline_raw.timestamp() if isinstance(deadline_raw, datetime) else None
+        ctx = McpCallContext(
+            effect_key="",
+            tool_ref=tool_ref,
+            run_id=claim.run_id,
+            intent_id=str(row["tool_intent_id"] or ""),
+            arguments_digest=str(row["arguments_digest"]),
+            entry=entry,
+            admission=admission,
+            deadline_epoch_s=deadline_epoch_s,
+        )
+        self._mcp_pending[key] = (spec, ctx)
+        return spec, ctx
+
+    def _delete_pending_mcp(self, claim: Claim, tool_call_id: str) -> None:
+        self._mcp_pending.pop((claim.tenant_id, claim.run_id, tool_call_id), None)
+        authority = self._mcp_authority_obj()
+        if authority is not None and hasattr(authority, "delete_pending_intent"):
+            authority.delete_pending_intent(claim.tenant_id, claim.run_id, tool_call_id)
+
+    def list_mcp_tools(self, claim: Claim) -> list[dict[str, Any]]:
+        """Return DB-verified active MCP tool specifications for this claim's run."""
+        authority = self._mcp_authority_obj()
+        if authority is None or not hasattr(authority, "list_active_tools"):
+            return []
+        try:
+            items = authority.list_active_tools(claim.tenant_id, claim.owner_user_id, run_id=claim.run_id)
+        except McpError:
+            return []
+        return [
+            {
+                "name": entry.alias,
+                "description": entry.description[:1024],
+                "parameters": entry.input_schema,
+                "riskClass": entry.risk_class,
+                "approvalRequired": bool(entry.approval_required),
+            }
+            for _, entry in items
+        ]
+
     # ------------------------------------------------------------------ submit
     async def submit(self, claim: Claim, tool_call_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         with self.db.conn() as c:
@@ -128,6 +274,7 @@ class ToolGateway:
             import json
 
             data = json.loads(hit["content"])
+            await asyncio.to_thread(self._delete_pending_mcp, claim, tool_call_id)
             return outcome(data.pop("status"), data, replayed=True)
         if tool == "git.commit":
             return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "DEVELOPMENT_ONLY", stream)
@@ -135,12 +282,178 @@ class ToolGateway:
         # before the PostgreSQL, Run/Goal/fence, effect-ledger and Sentinel adapters exist.
         if is_reserved_tool(tool):
             return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "STEP4_NOT_INTEGRATED", stream)
+        pending = await asyncio.to_thread(self._load_durable_mcp_pending, claim, tool_call_id)
+        if pending is not None:
+            pending_spec, pending_context = pending
+            if pending_spec.key != tool:
+                return self._deny(claim, tool_call_id, tool, "mcp_binding_mismatch", stream)
+            if not Draft202012Validator(pending_spec.parameters).is_valid(args):
+                return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "schema", stream)
+            if digest(args) != pending_context.arguments_digest:
+                return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "mcp_binding_mismatch", stream)
+            result = await asyncio.to_thread(
+                self._submit_sync,
+                claim,
+                tool_call_id,
+                tool,
+                args,
+                stream,
+                spec=pending_spec,
+                mcp_context=pending_context,
+            )
+            if result.get("status") != "PENDING_APPROVAL":
+                await asyncio.to_thread(self._delete_pending_mcp, claim, tool_call_id)
+            return result
+        if tool.startswith("mcp_"):
+            authority = self._mcp_authority_obj()
+            if authority is not None and hasattr(authority, "resolve_alias"):
+                try:
+                    resolved = await asyncio.to_thread(
+                        authority.resolve_alias, claim.tenant_id, claim.owner_user_id, tool, run_id=claim.run_id
+                    )
+                except McpError as exc:
+                    return await asyncio.to_thread(
+                        self._deny, claim, tool_call_id, tool, f"{exc.code}:{exc.detail}", stream
+                    )
+                if resolved is not None:
+                    task = self.db.one(
+                        "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+                        (claim.tenant_id, claim.task_id),
+                    )
+                    if task is None:
+                        return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "task_not_found", stream)
+                    snapshot, entry = resolved
+                    admission = RunAdmission.from_claim(claim, str(task["workspace_id"]))
+                    try:
+                        await asyncio.to_thread(authority.admit_run, admission)
+                    except McpError as exc:
+                        return await asyncio.to_thread(
+                            self._deny, claim, tool_call_id, tool, f"{exc.code}:{exc.detail}", stream
+                        )
+                    return await self.submit_mcp(
+                        claim,
+                        tool_call_id,
+                        tool,
+                        args,
+                        admission=admission,
+                        snapshot=snapshot,
+                        entry=entry,
+                    )
         spec = TOOLS.get(tool)
         if spec is None:
             return self._deny(claim, tool_call_id, tool, "unknown tool", stream)
         if not Draft202012Validator(spec.parameters).is_valid(args):
             return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "schema", stream)
         return await asyncio.to_thread(self._submit_sync, claim, tool_call_id, tool, args, stream)
+
+    async def submit_mcp(
+        self,
+        claim: Claim,
+        tool_call_id: str,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        admission: Any,
+        snapshot: RegistrySnapshot,
+        entry: ToolEntry,
+    ) -> dict[str, Any]:
+        """Submit an already-resolved MCP tool through the *same* admission/approval/ledger path.
+
+        The caller supplies a tenant-scoped entry and a Run admission; this method verifies both
+        against the committed Task/Run/Claim and pins before dispatch. Nothing from MCP metadata is
+        trusted here: the alias, schema, risk class and approval flag come from the pinned entry,
+        and the Gateway still owns proposal matching, budget, approval and ledger.
+        """
+        with self.db.conn() as c:
+            prop = control.find_proposal(c, claim.tenant_id, claim.run_id, tool_call_id)
+            hit = control.find_tool(c, claim.tenant_id, claim.run_id, tool_call_id)
+        if prop is None or prop[0].get("name") != tool or prop[0].get("args") != args:
+            raise RpcError("NOT_IN_HEAD", "tool call is not a committed proposal or differs from it")
+        stream = prop[1]
+        if hit is not None:
+            import json
+
+            data = json.loads(hit["content"])
+            await asyncio.to_thread(self._delete_pending_mcp, claim, tool_call_id)
+            return outcome(data.pop("status"), data, replayed=True)
+        if entry.alias != tool or (entry.tenant_id, entry.owner_user_id) != (claim.tenant_id, claim.owner_user_id):
+            return self._deny(claim, tool_call_id, tool, "mcp_binding_mismatch", stream)
+        if (
+            getattr(admission, "tenant_id", None),
+            getattr(admission, "owner_user_id", None),
+            getattr(admission, "task_id", None),
+            getattr(admission, "run_id", None),
+            getattr(admission, "lease_epoch", None),
+            getattr(admission, "goal_revision", None),
+        ) != (
+            claim.tenant_id,
+            claim.owner_user_id,
+            claim.task_id,
+            claim.run_id,
+            claim.lease_epoch,
+            claim.goal_revision,
+        ):
+            return self._deny(claim, tool_call_id, tool, "mcp_admission_mismatch", stream)
+        task = self.db.one(
+            "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+            (claim.tenant_id, claim.task_id),
+        )
+        if task is None or task["workspace_id"] != getattr(admission, "workspace_id", None):
+            return self._deny(claim, tool_call_id, tool, "mcp_workspace_mismatch", stream)
+        if (snapshot.tenant_id, snapshot.owner_user_id, snapshot.provider_id) != (
+            entry.tenant_id,
+            entry.owner_user_id,
+            entry.provider_id,
+        ):
+            return self._deny(claim, tool_call_id, tool, "mcp_snapshot_scope", stream)
+        try:
+            if not Draft202012Validator(entry.input_schema).is_valid(args):
+                return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "schema", stream)
+            arguments_digest = digest(args)
+        except Exception:
+            return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "schema", stream)
+        executor = self.executors.get("mcp")
+        if executor is None:
+            return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "mcp_executor_unavailable", stream)
+        authority = self._mcp_authority or getattr(executor, "authority", None)
+        try:
+            if authority is not None:
+                await asyncio.to_thread(authority.pin_run, admission, snapshot)
+            else:
+                await cast(Any, executor).store.pin_run(snapshot, run_id=claim.run_id)
+        except McpError as exc:
+            return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, f"{exc.code}:{exc.detail}", stream)
+        spec = ToolSpec(
+            key=tool,
+            description=entry.description[:1024],
+            parameters=entry.input_schema,
+            risk_class=entry.risk_class,
+            approval_required=bool(entry.approval_required),
+            executor="mcp",
+        )
+        context = McpCallContext(
+            effect_key="",
+            tool_ref=ref_from_entry(entry),
+            run_id=claim.run_id,
+            intent_id="",
+            arguments_digest=arguments_digest,
+            entry=entry,
+            admission=admission,
+        )
+        await asyncio.to_thread(self._save_pending_mcp, claim, tool_call_id, spec, context)
+        result = await asyncio.to_thread(
+            self._submit_sync,
+            claim,
+            tool_call_id,
+            tool,
+            args,
+            stream,
+            spec=spec,
+            mcp_context=context,
+        )
+        if result.get("status") != "PENDING_APPROVAL":
+            await asyncio.to_thread(self._delete_pending_mcp, claim, tool_call_id)
+        return result
 
     async def submit_development_git(self, claim: Claim, tool_call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Internal Development endpoint; caller authentication is enforced by the RPC server."""
@@ -182,12 +495,16 @@ class ToolGateway:
         stream: str,
         *,
         development_git: bool = False,
+        spec: ToolSpec | None = None,
+        mcp_context: McpCallContext | None = None,
     ) -> dict[str, Any]:
-        spec = TOOLS[tool]
+        spec = spec or TOOLS[tool]
         executor = self.executors.get(spec.executor)
         bind_fn = getattr(executor, "bind_request", None) if executor is not None else None
         bound_form: dict[str, Any] | None = None
         bind_error: str | None = None
+        if mcp_context is not None:
+            bind_fn = None
         if development_git and (tool != "git.commit" or not callable(bind_fn)):
             bind_error = "Git authority unavailable"
         req_sha = sha256_hex({"tool": tool, "args": args})
@@ -230,6 +547,7 @@ class ToolGateway:
                 and (
                     tool in PROFILE_TOOLS.get(pre_task["profile_code"], ())
                     or (development_git and tool == "git.commit")
+                    or mcp_context is not None
                 )
             ):
                 needs_bind = True
@@ -299,8 +617,10 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
-                if tool not in PROFILE_TOOLS.get(task["profile_code"], ()) and not (
-                    development_git and tool == "git.commit"
+                if (
+                    tool not in PROFILE_TOOLS.get(task["profile_code"], ())
+                    and not (development_git and tool == "git.commit")
+                    and mcp_context is None
                 ):
                     return self._finish_denied(
                         c,
@@ -449,9 +769,29 @@ class ToolGateway:
         assert intent is not None
         if intent["status_code"] == "PENDING_APPROVAL":
             return self._final_admission(
-                claim, intent, tool_call_id, tool, args, req_sha, stream, bound_form=bound_form
+                claim,
+                intent,
+                tool_call_id,
+                tool,
+                args,
+                req_sha,
+                stream,
+                bound_form=bound_form,
+                spec=spec,
+                mcp_context=mcp_context,
             )
-        return self._dispatch(claim, intent, tool_call_id, tool, args, stream, fence=1, bound_form=bound_form)
+        return self._dispatch(
+            claim,
+            intent,
+            tool_call_id,
+            tool,
+            args,
+            stream,
+            fence=1,
+            bound_form=bound_form,
+            spec=spec,
+            mcp_context=mcp_context,
+        )
 
     def _finish_denied(
         self,
@@ -520,6 +860,8 @@ class ToolGateway:
         stream: str,
         *,
         bound_form: dict[str, Any] | None = None,
+        spec: ToolSpec | None = None,
+        mcp_context: McpCallContext | None = None,
     ) -> dict[str, Any]:
         with self.db.tx() as c:
             c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (claim.run_id,))
@@ -601,7 +943,18 @@ class ToolGateway:
             if o["status"] != "CANCELLED":
                 self._record_head(claim, tool_call_id, tool, o, stream)
             return o
-        return self._dispatch(claim, intent, tool_call_id, tool, args, stream, fence=1, bound_form=bound_form)
+        return self._dispatch(
+            claim,
+            intent,
+            tool_call_id,
+            tool,
+            args,
+            stream,
+            fence=1,
+            bound_form=bound_form,
+            spec=spec,
+            mcp_context=mcp_context,
+        )
 
     # ------------------------------------------------------------------ dispatch
     def _dispatch(
@@ -615,8 +968,10 @@ class ToolGateway:
         *,
         fence: int,
         bound_form: dict[str, Any] | None = None,
+        spec: ToolSpec | None = None,
+        mcp_context: McpCallContext | None = None,
     ) -> dict[str, Any]:
-        spec = TOOLS[tool]
+        spec = spec or TOOLS[tool]
         effect_key = f"{claim.tenant_id}:{intent['id']}"
         with self.db.tx() as c:
             prev = c.execute(
@@ -660,21 +1015,24 @@ class ToolGateway:
             )
         permit = None
         try:
-            dest_tool_fn = getattr(executor, "destination_for_tool", None)
-            dest_fn = getattr(executor, "destination_for", None)
-            if callable(dest_tool_fn):
-                try:
-                    dest = dest_tool_fn(tool, args, bound_form=bound_form, claim=claim, intent=intent)
-                except TypeError:
+            if mcp_context is not None and mcp_context.entry is not None:
+                dest = cast(Any, executor).destination_for_entry(mcp_context.entry)
+            else:
+                dest_tool_fn = getattr(executor, "destination_for_tool", None)
+                dest_fn = getattr(executor, "destination_for", None)
+                if callable(dest_tool_fn):
                     try:
-                        dest = dest_tool_fn(tool, args, bound_form=bound_form, claim=claim)
+                        dest = dest_tool_fn(tool, args, bound_form=bound_form, claim=claim, intent=intent)
                     except TypeError:
                         try:
-                            dest = dest_tool_fn(tool, args, bound_form=bound_form)
+                            dest = dest_tool_fn(tool, args, bound_form=bound_form, claim=claim)
                         except TypeError:
-                            dest = dest_tool_fn(tool, args)
-            else:
-                dest = dest_fn(args) if callable(dest_fn) else executor.destination()
+                            try:
+                                dest = dest_tool_fn(tool, args, bound_form=bound_form)
+                            except TypeError:
+                                dest = dest_tool_fn(tool, args)
+                else:
+                    dest = dest_fn(args) if callable(dest_fn) else executor.destination()
         except ExecutorFailed as e:
             return self._settle(
                 claim,
@@ -687,6 +1045,21 @@ class ToolGateway:
                 {"error": str(e)[:100]},
                 effect="FAILED",
             )
+        mcp_deadline_s: float | None = None
+        if mcp_context is not None:
+            timeout_s = float(getattr(getattr(executor, "limits", None), "call_timeout_s", 30.0))
+            mcp_deadline_s = (
+                mcp_context.deadline_epoch_s if mcp_context.deadline_epoch_s is not None else (time.time() + timeout_s)
+            )
+            authority = self._mcp_authority_obj()
+            if authority is not None and hasattr(authority, "bind_pending_intent_id"):
+                authority.bind_pending_intent_id(
+                    claim.tenant_id,
+                    claim.run_id,
+                    tool_call_id,
+                    str(intent["id"]),
+                    deadline_at=datetime.fromtimestamp(mcp_deadline_s, tz=UTC),
+                )
         if dest is not None:
             if self.sentinel is None:
                 return self._settle(
@@ -714,7 +1087,18 @@ class ToolGateway:
                     {"error": f"sentinel:{e.code}"},
                     effect="FAILED",
                 )
-        if hasattr(executor, "context"):  # executors that need the admitted identity (sandbox grants, browser fence)
+        if mcp_context is not None:
+            cast(Any, executor).context[effect_key] = McpCallContext(
+                effect_key=effect_key,
+                tool_ref=mcp_context.tool_ref,
+                run_id=mcp_context.run_id,
+                intent_id=str(intent["id"]),
+                arguments_digest=mcp_context.arguments_digest,
+                entry=mcp_context.entry,
+                admission=mcp_context.admission,
+                deadline_epoch_s=mcp_deadline_s,
+            )
+        if mcp_context is None and hasattr(executor, "context"):  # executors that need the admitted identity
 
             async def _issue_hop_permit(hop_dest: Destination) -> str:
                 if self.sentinel is None:
@@ -773,7 +1157,6 @@ class ToolGateway:
             try:
                 with self.db.tx(tenant=claim.tenant_id) as c:
                     workspace_id = str(control.check_current(c, claim)["workspace_id"])
-                import time
 
                 operation_id = admit_git_operation(
                     self.db,

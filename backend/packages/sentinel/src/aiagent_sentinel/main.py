@@ -122,9 +122,27 @@ def build_server(keys: dict[str, bytes], endpoint: str, s: Sentinel) -> RpcServe
             raise RpcError("BAD_REQUEST") from None
         return {"permit": await asyncio.to_thread(s.authorize_notification, *args)}
 
+    async def authorize_mcp_control(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        try:
+            args = (
+                str(body["tenantId"]),
+                str(body["ownerUserId"]),
+                str(body["providerId"]),
+                str(body["scheme"]),
+                str(body["host"]),
+                int(body["port"]),
+                str(body["method"]),
+                str(body["purpose"]),
+            )
+        except Exception:
+            raise RpcError("BAD_REQUEST") from None
+        return {"permit": await asyncio.to_thread(s.authorize_mcp_control, *args)}
+
     srv.register("sentinel.authorize", authorize, {"tool_gateway"})
     srv.register("sentinel.authorize_reconcile", authorize_reconcile, {"tool_gateway"})
     srv.register("sentinel.authorize_dev_pr_read", authorize_dev_pr_read, {"tool_gateway"})
+    srv.register("sentinel.authorize_mcp_control", authorize_mcp_control, {"tool_gateway"})
     srv.register("sentinel.authorize_human_takeover", authorize_human_takeover, {"api"})
     srv.register("sentinel.authorize_notification", authorize_notification, {"api"})
     return srv

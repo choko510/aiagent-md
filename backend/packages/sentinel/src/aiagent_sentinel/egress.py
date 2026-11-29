@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import json
 import logging
 import socket
 import ssl
@@ -161,6 +162,26 @@ class EgressProxy:
                     method,
                     inner,
                     body_sha,
+                )
+            elif dest.needs_permit and identity == "tool_gateway" and token.startswith("mc."):
+                jsonrpc_method: str | None = None
+                if method == "POST":
+                    raw_cl = hmap.get("content-length", "0").strip()
+                    if raw_cl and not raw_cl.isdigit():
+                        raise EgressDenied("BODY_TOO_LARGE")
+                    cl_val = int(raw_cl or "0")
+                    if cl_val < 0 or cl_val > MAX_FORWARD_BODY:
+                        raise EgressDenied("BODY_TOO_LARGE")
+                    pre_read_body = await asyncio.wait_for(r.readexactly(cl_val), timeout=10) if cl_val else b""
+                    try:
+                        envelope = json.loads(pre_read_body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise EgressDenied("PERMIT_BINDING") from exc
+                    if not isinstance(envelope, dict) or not isinstance(envelope.get("method"), str):
+                        raise EgressDenied("PERMIT_BINDING")
+                    jsonrpc_method = envelope["method"]
+                tenant, pid = await asyncio.to_thread(
+                    self.sentinel.verify_mcp_control, token, scheme, host, port, method, jsonrpc_method
                 )
             elif dest.needs_permit:
                 permit_body_sha: str | None = None
