@@ -14,6 +14,7 @@ from aiagent_core.db import Database
 from aiagent_gateways.executors import Destination, ExecutorFailed
 from aiagent_gateways.mcp_authority import PostgresMcpAuthority, RunAdmission, apply_schema
 from aiagent_gateways.mcp_executor import McpToolExecutor
+from aiagent_gateways.sentinel_port import LocalSentinel
 from aiagent_gateways.tool_gateway import ToolGateway
 from aiagent_mcp_adapter.canonical import digest
 from aiagent_mcp_adapter.errors import ErrorCode, McpError
@@ -656,6 +657,7 @@ def test_gateway_mcp_approval_survives_process_restart_and_resolves_alias(dbs, c
         provider_id="provider_restart",
         tenant_id=claimed.tenant_id,
         owner_user_id=claimed.owner_user_id,
+        risk_class="external_irreversible",
         approval_required=True,
     )
     snap = snapshot(
@@ -683,9 +685,8 @@ def test_gateway_mcp_approval_survives_process_restart_and_resolves_alias(dbs, c
 
     with dbs["owner"].tx(claimed.tenant_id) as c:
         c.execute(
-            "UPDATE agent.approval_records SET decision_code='APPROVED', decided_at=now(), decided_by_user_id=%s"
-            " WHERE tenant_id=%s AND id=%s",
-            (claimed.owner_user_id, claimed.tenant_id, approval_id),
+            "UPDATE agent.approval_records SET decision_code='APPROVED', decided_at=now() WHERE tenant_id=%s AND id=%s",
+            (claimed.tenant_id, approval_id),
         )
 
     # Simulate fresh process with empty in-memory _mcp_pending dict
@@ -754,7 +755,7 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: cont
                             "host": "127.0.0.1",
                             "port": up_port,
                             "methods": ["POST"],
-                            "allow_private": ["loopback"],
+                            "allow_private": ["127.0.0.1"],
                             "identities": ["tool_gateway"],
                             "needs_permit": True,
                         }
@@ -764,8 +765,12 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: cont
             production=False,
         )
         sentinel = Sentinel(dbs["sentinel"], cfg, secrets.token_bytes(32))
-        proxy = EgressProxy(sentinel, cfg)
-        proxy_port = await proxy.start()
+
+        async def _resolve(_host: str, _port: int) -> list[str]:
+            return ["127.0.0.1"]
+
+        proxy = EgressProxy(sentinel, cfg, resolver=_resolve)
+        proxy_port = await proxy.start("127.0.0.1", 0)
         try:
             authority = PostgresMcpAuthority(dbs["tool_gateway"])
             prov = provider(provider_id="provider_e2e_sentinel", endpoint=up_url, allow_loopback=True)
@@ -856,19 +861,19 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: cont
             gw = ToolGateway(
                 dbs["tool_gateway"],
                 {"mcp": executor},
-                sentinel=sentinel,
+                sentinel=LocalSentinel(sentinel),
                 mcp_authority=authority,
             )
             _propose_tool(dbs, claimed, "call_mcp_sentinel_real", e.alias, {"text": "via-proxy"})
             out = await gw.submit(claimed, "call_mcp_sentinel_real", e.alias, {"text": "via-proxy"})
-            assert out["status"] == "CONFIRMED", out
+            assert out["status"] == "DONE", out
             assert len(received_bodies) == 1
             perm_row = dbs["owner"].one(
                 "SELECT uses, max_uses FROM agent.egress_permits WHERE tenant_id=%s AND run_id=%s ORDER BY created_at DESC LIMIT 1",
                 (claimed.tenant_id, claimed.run_id),
             )
             assert perm_row is not None and int(perm_row["uses"]) == 1 and int(perm_row["max_uses"]) == 1
-            # Reusing the single-use permit against the proxy must fail closed with EGRESS_DENIED.
+            # Reusing the single-use permit against the proxy must fail closed with EGRESS_PRE_SEND_DENIED.
             from aiagent_mcp_adapter.egress import EgressRequest, parse_target
 
             with pytest.raises(McpError) as replay_err:
@@ -883,7 +888,7 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: cont
                     timeout_s=5.0,
                     max_bytes=65536,
                 )
-            assert replay_err.value.code is ErrorCode.EGRESS_DENIED
+            assert replay_err.value.code is ErrorCode.EGRESS_PRE_SEND_DENIED
         finally:
             await proxy.close()
             upstream.shutdown()
