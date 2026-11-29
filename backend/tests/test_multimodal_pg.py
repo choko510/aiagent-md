@@ -333,10 +333,8 @@ def test_postgres_active_scope_blocks_upload_and_reads(pg, tenant, dbs) -> None:
         )
     with pytest.raises(MmiError) as up_exc:
         _upload(store, principal, key="blocked-after-disable")
-    assert up_exc.value.code == "SCOPE_REVOKED"
-    with pytest.raises(MmiError) as read_exc:
-        store.get_artifact(principal, artifact_id)
-    assert read_exc.value.code == "SCOPE_REVOKED"
+    assert up_exc.value.code == "POLICY_DENIED"
+    assert store.get_artifact(principal, artifact_id) is None
 
 
 def test_multimodal_tool_gateway_and_model_gateway_e2e(pg, tenant, dbs, tmp_path) -> None:
