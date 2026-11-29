@@ -1345,6 +1345,38 @@ def test_phase7_preview_lease_browser_debugger_and_cdp_redaction(
             )
             assert inst_other != inst_g1
 
+            # Attempting to hijack tenant's active AF_UNIX endpoint_ref from another tenant MUST be rejected (PREVIEW_PORT_OCCUPIED).
+            nonce_hijack = f"nonce-hijack-{secrets.token_hex(10)}"
+            rcpt_hijack = sign_preview_launch_receipt(
+                attest_key,
+                tenant_id=other["tenantId"],
+                owner_user_id=other["userId"],
+                project_id="proj-other-port",
+                cycle_id=cyc_o,
+                workspace_id=other["workspaceId"],
+                commit_sha=sha_o,
+                target_port=srv_port,
+                endpoint_ref=preview_ep_ref,
+                runner_kind="sandbox_cell",
+                process_attestation_sha256=proc_sha,
+                generation=2,
+                launch_nonce=nonce_hijack,
+                issued_at_epoch=now_s,
+                expires_at_epoch=now_s + 45,
+            )
+            with pytest.raises(ScopeDenied, match="PREVIEW_PORT_OCCUPIED"):
+                broker.register_instance(
+                    cyc_o_obj,
+                    target_port=srv_port,
+                    endpoint_ref=preview_ep_ref,
+                    process_attestation_sha256=proc_sha,
+                    launch_receipt_hmac=rcpt_hijack,
+                    launch_nonce=nonce_hijack,
+                    issued_at_epoch=now_s,
+                    expires_at_epoch=now_s + 45,
+                    generation=2,
+                )
+
             PostgresDevStore(dbs["api"]).create_project(
                 tenant_id=tenant["tenantId"],
                 owner_user_id=tenant["userId"],
@@ -1375,7 +1407,7 @@ def test_phase7_preview_lease_browser_debugger_and_cdp_redaction(
                 issued_at_epoch=now_s,
                 expires_at_epoch=now_s + 45,
             )
-            with pytest.raises(ScopeDenied, match="PREVIEW_PORT_OCCUPIED"):
+            with pytest.raises(StateConflict, match="NON_MONOTONIC_PREVIEW_GENERATION"):
                 broker.register_instance(
                     cyc_same_obj,
                     target_port=srv_port,
@@ -2299,7 +2331,7 @@ def test_round5_workspace_isolation_body_limit_and_preview_owner_scoping(
     monkeypatch.setenv("AIAGENT_PREVIEW_ATTESTATION_KEY", attest_key.hex())
 
     def _register_test_preview_instance(br: PreviewBroker, cy: Any, *, target_port: int, generation: int = 1) -> str:
-        ep = f"unix:///tmp/prv-r5-{cy.scope.owner_user_id[:8]}-{target_port}-{generation}.sock?ino={target_port + generation}&pid=4242"
+        ep = f"unix:///tmp/prv-r5-{cy.scope.owner_user_id}-{target_port}-{generation}.sock?ino={target_port + generation}&pid=4242"
         proc_sha = sha256_hex({"cycle": cy.cycle_id, "endpoint": ep})
         nonce = f"nonce-r5-{secrets.token_hex(8)}"
         now_s = int(time.time())
