@@ -776,7 +776,13 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(
         proxy_port = await proxy.start("127.0.0.1", 0)
         try:
             authority = PostgresMcpAuthority(dbs["tool_gateway"])
-            prov = provider(provider_id="provider_e2e_sentinel", endpoint=up_url, allow_loopback_for_tests=True)
+            prov = provider(
+                provider_id="provider_e2e_sentinel",
+                tenant_id=claimed.tenant_id,
+                owner_user_id=claimed.owner_user_id,
+                endpoint=up_url,
+                allow_loopback_for_tests=True,
+            )
             e = entry(
                 provider_id="provider_e2e_sentinel",
                 tenant_id=claimed.tenant_id,
