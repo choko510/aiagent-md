@@ -703,7 +703,9 @@ def test_gateway_mcp_approval_survives_process_restart_and_resolves_alias(dbs, c
     assert len(ex2.calls) == 1 and ex2.calls[0][0] == tool_entry.alias
 
 
-def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: control.Claim) -> None:
+def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(
+    dbs, claimed: control.Claim, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import http.server
     import json as _json
     import secrets
@@ -714,6 +716,7 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: cont
     from aiagent_sentinel.authority import EgressConfig, Sentinel
     from aiagent_sentinel.egress import EgressProxy
 
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
     apply_schema(dbs["owner"])
     received_bodies: list[bytes] = []
 
@@ -773,7 +776,7 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: cont
         proxy_port = await proxy.start("127.0.0.1", 0)
         try:
             authority = PostgresMcpAuthority(dbs["tool_gateway"])
-            prov = provider(provider_id="provider_e2e_sentinel", endpoint=up_url, allow_loopback=True)
+            prov = provider(provider_id="provider_e2e_sentinel", endpoint=up_url, allow_loopback_for_tests=True)
             e = entry(
                 provider_id="provider_e2e_sentinel",
                 tenant_id=claimed.tenant_id,
