@@ -311,30 +311,40 @@ class QuarantineBlobStore:
         except MmiError:
             return
         path.unlink(missing_ok=True)
+        if path.exists():
+            raise MmiError("STORAGE_DELETE_FAILED", "failed to remove artifact blob")
 
     def cleanup_upload(self, tenant_id: str, upload_id: str) -> None:
         """Remove staging after the metadata transaction committed."""
         if not re.fullmatch(r"[0-9a-f-]{36}", upload_id):
             return
-        shutil.rmtree(self._stage / tenant_id / upload_id, ignore_errors=True)
+        target = self._stage / tenant_id / upload_id
+        shutil.rmtree(target, ignore_errors=False) if target.exists() else None
 
     def abort_upload(self, tenant_id: str, upload_id: str) -> None:
         self.cleanup_upload(tenant_id, upload_id)
 
-    def gc_stale_staging(self, *, max_age_seconds: int = 3600) -> int:
-        """Remove abandoned staging upload directories older than max_age_seconds."""
-        cutoff = time.time() - max(0, max_age_seconds)
+    def gc_stale_staging(
+        self,
+        *,
+        max_age_seconds: int = 3600,
+        expired_pairs: set[tuple[str, str]] | None = None,
+    ) -> int:
+        """Remove strictly DB-confirmed abandoned staging directories; never wipe active tenant uploads by mtime."""
+        if expired_pairs is None:
+            return 0
         removed = 0
-        for tenant_dir in self._stage.iterdir():
-            if not tenant_dir.is_dir():
+        for tenant_id, upload_id in expired_pairs:
+            if not re.fullmatch(r"[0-9a-f-]{36}", upload_id):
                 continue
-            for upload_dir in tenant_dir.iterdir():
-                if not upload_dir.is_dir():
-                    continue
-                try:
-                    if upload_dir.stat().st_mtime <= cutoff:
-                        shutil.rmtree(upload_dir, ignore_errors=True)
+            upload_dir = self._stage / tenant_id / upload_id
+            if not upload_dir.is_dir():
+                continue
+            try:
+                if upload_dir.stat().st_mtime <= (time.time() - max(0, max_age_seconds)):
+                    shutil.rmtree(upload_dir)
+                    if not upload_dir.exists():
                         removed += 1
-                except OSError:
-                    continue
+            except OSError:
+                continue
         return removed

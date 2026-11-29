@@ -18,8 +18,36 @@ from typing import Any
 from .errors import MmiError
 from .parsers.base import Document, ParseInput
 
-_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+_MAX_STDERR_BYTES = 8 * 1024
 _ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TESSDATA_PREFIX")
+
+
+def _drain_bounded(
+    pipe: Any,
+    *,
+    limit: int,
+    out: bytearray,
+    overflow: threading.Event,
+    on_overflow: Any,
+) -> None:
+    try:
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            if len(out) + len(chunk) > limit:
+                overflow.set()
+                on_overflow()
+                break
+            out.extend(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 class SubprocessJailParserExecutor:
@@ -114,44 +142,91 @@ class SubprocessJailParserExecutor:
             )
             with self._lock:
                 self._active[proc.pid] = proc
-            cancel_watcher: threading.Thread | None = None
-            stop_watch = threading.Event()
-            if cancel_event is not None:
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+            stdout_overflow = threading.Event()
+            stderr_overflow = threading.Event()
 
-                def _watch() -> None:
-                    while not stop_watch.wait(0.05):
-                        if cancel_event.is_set():
-                            self._kill_proc_group(proc)
-                            return
-
-                cancel_watcher = threading.Thread(target=_watch, daemon=True)
-                cancel_watcher.start()
-            try:
-                stdout, stderr = proc.communicate(input=raw_in, timeout=max(0.05, remaining))
-            except subprocess.TimeoutExpired:
+            def _kill_now() -> None:
                 self._kill_proc_group(proc)
-                proc.communicate()
-                raise MmiError(
-                    "PARSE_TIMEOUT", "subprocess parser exceeded wall-clock budget", retryable=True
-                ) from None
+
+            out_reader = threading.Thread(
+                target=_drain_bounded,
+                kwargs={
+                    "pipe": proc.stdout,
+                    "limit": _MAX_OUTPUT_BYTES,
+                    "out": stdout_buf,
+                    "overflow": stdout_overflow,
+                    "on_overflow": _kill_now,
+                },
+                daemon=True,
+            )
+            err_reader = threading.Thread(
+                target=_drain_bounded,
+                kwargs={
+                    "pipe": proc.stderr,
+                    "limit": _MAX_STDERR_BYTES,
+                    "out": stderr_buf,
+                    "overflow": stderr_overflow,
+                    "on_overflow": _kill_now,
+                },
+                daemon=True,
+            )
+            out_reader.start()
+            err_reader.start()
+            try:
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(raw_in)
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._kill_proc_group(proc)
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        raise MmiError("CANCELLED", "parse cancelled during execution")
+                    if time.monotonic() >= deadline_monotonic:
+                        self._kill_proc_group(proc)
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        raise MmiError("PARSE_TIMEOUT", "subprocess parser exceeded wall-clock budget", retryable=True)
+                    time.sleep(0.02)
             finally:
-                stop_watch.set()
-                if cancel_watcher is not None:
-                    cancel_watcher.join(timeout=1.0)
+                if proc.poll() is None:
+                    self._kill_proc_group(proc)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                out_reader.join(timeout=1.0)
+                err_reader.join(timeout=1.0)
                 with self._lock:
                     self._active.pop(proc.pid, None)
 
         if cancel_event is not None and cancel_event.is_set():
             raise MmiError("CANCELLED", "parse cancelled during execution")
+        if stdout_overflow.is_set() or stderr_overflow.is_set():
+            raise MmiError("EXPANSION_LIMIT", "isolated parser output exceeded byte budget")
         if proc.returncode != 0:
             raise MmiError("PARSER_CRASH", f"isolated parser exited with status {proc.returncode}")
-        if len(stdout) > _MAX_OUTPUT_BYTES:
-            raise MmiError("EXPANSION_LIMIT", "isolated parser output exceeded byte budget")
         try:
-            resp = json.loads(stdout.decode("utf-8"))
+            resp = json.loads(bytes(stdout_buf).decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            err_hint = stderr[:160].decode("utf-8", errors="replace").strip()
-            raise MmiError("PARSER_CRASH", f"invalid worker output ({err_hint})") from exc
+            raise MmiError("PARSER_CRASH", "invalid worker output (redacted)") from exc
         if not isinstance(resp, dict) or not resp.get("ok"):
             code = str(resp.get("code") or "PARSER_CRASH") if isinstance(resp, dict) else "PARSER_CRASH"
             msg = (

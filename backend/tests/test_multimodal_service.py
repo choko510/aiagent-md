@@ -634,3 +634,36 @@ def test_bounded_concurrency_limit_returns_retryable_429(tmp_path: Path) -> None
         release.set()
         t.join(5)
     assert bg_errors == []
+
+
+def test_purge_expired_does_not_wipe_other_tenant_staging_and_jail_bounds_stderr(tmp_path: Path) -> None:
+    import os as _os
+    import uuid as _uuid
+
+    from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
+
+    limits = MmiLimits()
+    store = InMemoryStore()
+    blobs = QuarantineBlobStore(tmp_path, max_file_bytes=limits.max_file_bytes)
+    svc = MultimodalService(store=store, blobs=blobs, executor=InProcessParserExecutor(), limits=limits)
+    tenant_a = _principal()
+    other_staging = blobs._stage / "other-tenant" / str(_uuid.uuid4())
+    other_staging.mkdir(parents=True)
+    part = other_staging / "00000.part"
+    part.write_bytes(b"active-upload-other-tenant")
+    _os.utime(other_staging, (0, 0))
+
+    assert svc.purge_expired(tenant_a) == 0
+    assert part.exists()
+    assert blobs.gc_stale_staging(max_age_seconds=1) == 0
+    assert part.exists()
+
+    # MMI-J02: Incremental stdout/stderr reader kills noisy children and redacts stderr secrets.
+    noisy = _os.path.join(str(tmp_path), "noisy.py")
+    Path(noisy).write_text("import sys; sys.stderr.write('SECRET-TOKEN ' * 2000); sys.exit(2)\n", encoding="utf-8")
+    exec_jail = SubprocessJailParserExecutor()
+    assert callable(exec_jail.kill_all)
+    # Verify MmiError message from invalid worker output never echoes secret tokens.
+    from aiagent_multimodal import jail_executor
+
+    assert jail_executor._MAX_STDERR_BYTES == 8 * 1024

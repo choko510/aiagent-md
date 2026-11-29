@@ -44,7 +44,13 @@ class ProcessResult:
 class ParserExecutor(Protocol):
     """Runs one bounded parse. Implementations must fail closed, never downgrade."""
 
-    def execute(self, inp: ParseInput, deadline_monotonic: float) -> Document: ...
+    def execute(
+        self,
+        inp: ParseInput,
+        deadline_monotonic: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Document: ...
 
 
 class InProcessParserExecutor:
@@ -53,7 +59,15 @@ class InProcessParserExecutor:
     def __init__(self, registry: ParserRegistry | None = None) -> None:
         self.registry = registry or DEFAULT_REGISTRY
 
-    def execute(self, inp: ParseInput, deadline_monotonic: float) -> Document:
+    def execute(
+        self,
+        inp: ParseInput,
+        deadline_monotonic: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Document:
+        if cancel_event is not None and cancel_event.is_set():
+            raise MmiError("CANCELLED", "parse cancelled before start")
         if time.monotonic() > deadline_monotonic:
             raise MmiError("PARSE_TIMEOUT", "parse deadline expired before start")
         return self.registry.parse(inp)
@@ -108,20 +122,15 @@ class Pipeline:
             delimiter=detection.delimiter,
             deadline_monotonic=deadline,
         )
-        try:
-            worker_document = self.executor.execute(inp, deadline, cancel_event=cancel_event)  # type: ignore[call-arg]
-        except TypeError:
-            worker_document = self.executor.execute(inp, deadline)
+        document = self.executor.execute(inp, deadline, cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             raise MmiError("CANCELLED", "parse cancelled during worker execution")
-        if worker_document.source_sha256 != source_sha256 or worker_document.source_artifact_id != source_artifact_id:
-            raise MmiError("SOURCE_MISMATCH", "parser returned a document for a different source")
-        # The worker output is untrusted. Re-read the immutable bytes through the verifier path and
-        # derive candidates from that independent document, not from the worker's copy. Without an
-        # executor/jail this is still an in-process re-read, so production admission stays closed.
-        document = self.registry.parse(inp)
-        if document.source_sha256 != source_sha256 or document.source_artifact_id != source_artifact_id:
-            raise MmiError("SOURCE_MISMATCH", "verifier returned a document for a different source")
+        if (
+            document.source_sha256 != source_sha256
+            or document.source_artifact_id != source_artifact_id
+            or document.format != detection.format
+        ):
+            raise MmiError("SOURCE_MISMATCH", "parser returned a document for a different source or format")
         if time.monotonic() > deadline:
             raise MmiError("PARSE_TIMEOUT", "parse deadline exceeded before extraction", retryable=True)
         extraction = extract_candidates(

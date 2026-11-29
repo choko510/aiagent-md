@@ -149,7 +149,15 @@ class Store(Protocol):
 
     def latest_job(self, principal: Principal, artifact_id: str) -> JobRecord | None: ...
 
-    def claim_job(self, principal: Principal, job_id: str, *, lease_owner: str, lease_seconds: int) -> JobRecord: ...
+    def claim_job(
+        self,
+        principal: Principal,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_seconds: int,
+        max_parallel_per_owner: int | None = None,
+    ) -> JobRecord: ...
 
     def finish_job(
         self,
@@ -495,8 +503,23 @@ class InMemoryStore:
             ]
             return max(matches, key=lambda item: item.updated_at) if matches else None
 
-    def claim_job(self, principal: Principal, job_id: str, *, lease_owner: str, lease_seconds: int) -> JobRecord:
+    def claim_job(
+        self,
+        principal: Principal,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_seconds: int,
+        max_parallel_per_owner: int | None = None,
+    ) -> JobRecord:
         with self._lock:
+            if max_parallel_per_owner is not None and self.count_active_jobs(principal) >= max_parallel_per_owner:
+                raise MmiError(
+                    "RATE_LIMITED",
+                    "concurrent parse limit per owner exceeded",
+                    retryable=True,
+                    http_status=429,
+                )
             job = self.get_job(principal, job_id)
             if job is None:
                 raise MmiError("POLICY_DENIED", "job not found")
@@ -628,6 +651,7 @@ class InMemoryStore:
                 if (
                     key[0] == principal.tenant_id
                     and art.principal.owner_user_id == principal.owner_user_id
+                    and art.principal.workspace_id == principal.workspace_id
                     and (art.expires_at <= now or art.quarantine_state == "revoked")
                 ):
                     if art.quarantine_state != "revoked":
@@ -1056,19 +1080,45 @@ class PostgresStore:
         )
         return _job(row) if row else None
 
-    def claim_job(self, principal: Principal, job_id: str, *, lease_owner: str, lease_seconds: int) -> JobRecord:
+    def claim_job(
+        self,
+        principal: Principal,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_seconds: int,
+        max_parallel_per_owner: int | None = None,
+    ) -> JobRecord:
         with self.db.tx(principal.tenant_id) as c:
             _assert_pg_scope(c, principal)
+            if max_parallel_per_owner is not None:
+                c.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"mmi-owner:{principal.tenant_id}:{principal.owner_user_id}",),
+                )
+                cnt = c.execute(
+                    "SELECT count(*) AS n FROM agent.mmi_parse_jobs"
+                    " WHERE tenant_id=%s AND owner_user_id=%s"
+                    " AND status='leased' AND lease_expires_at > clock_timestamp()",
+                    (principal.tenant_id, principal.owner_user_id),
+                ).fetchone()
+                if cnt is not None and int(cnt["n"]) >= max_parallel_per_owner:
+                    raise MmiError(
+                        "RATE_LIMITED",
+                        "concurrent parse limit per owner exceeded",
+                        retryable=True,
+                        http_status=429,
+                    )
             row = c.execute(
                 "UPDATE agent.mmi_parse_jobs SET status='leased', lease_owner=%s,"
-                " lease_epoch=lease_epoch+1, lease_expires_at=now()+(%s || ' seconds')::interval,"
-                " attempts=attempts+1, updated_at=now() WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
-                " AND workspace_id=%s AND expires_at>now() AND attempts<3 AND (status IN ('queued','failed')"
-                " OR (status='leased' AND lease_expires_at<=now()))"
+                " lease_epoch=lease_epoch+1, lease_expires_at=clock_timestamp()+(%s || ' seconds')::interval,"
+                " attempts=attempts+1, updated_at=clock_timestamp() WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+                " AND workspace_id=%s AND expires_at>clock_timestamp() AND attempts<3 AND (status IN ('queued','failed')"
+                " OR (status='leased' AND lease_expires_at<=clock_timestamp()))"
                 " AND EXISTS (SELECT 1 FROM agent.mmi_artifacts a WHERE a.tenant_id=agent.mmi_parse_jobs.tenant_id"
                 " AND a.id=agent.mmi_parse_jobs.artifact_id AND a.owner_user_id=agent.mmi_parse_jobs.owner_user_id"
                 " AND a.workspace_id=agent.mmi_parse_jobs.workspace_id"
-                " AND a.quarantine_state='admitted' AND a.expires_at>now()) RETURNING *",
+                " AND a.quarantine_state='admitted' AND a.expires_at>clock_timestamp()) RETURNING *",
                 (
                     lease_owner,
                     str(lease_seconds),
@@ -1146,9 +1196,9 @@ class PostgresStore:
         row = self._one(
             principal,
             "SELECT count(*) AS n FROM agent.mmi_parse_jobs"
-            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+            " WHERE tenant_id=%s AND owner_user_id=%s"
             " AND status='leased' AND lease_expires_at > clock_timestamp()",
-            (principal.tenant_id, principal.owner_user_id, principal.workspace_id),
+            (principal.tenant_id, principal.owner_user_id),
         )
         return int(row["n"]) if row is not None else 0
 
@@ -1156,19 +1206,19 @@ class PostgresStore:
         with self.db.tx(principal.tenant_id) as c:
             rows = c.execute(
                 "UPDATE agent.mmi_artifacts SET quarantine_state='revoked',"
-                " revoked_at=coalesce(revoked_at, now())"
-                " WHERE tenant_id=%s AND owner_user_id=%s"
+                " revoked_at=coalesce(revoked_at, clock_timestamp())"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
                 " AND (expires_at <= clock_timestamp() OR quarantine_state='revoked')"
                 " RETURNING id, storage_key",
-                (principal.tenant_id, principal.owner_user_id),
+                (principal.tenant_id, principal.owner_user_id, principal.workspace_id),
             ).fetchall()
             expired_ids = [str(r["id"]) for r in rows]
             if expired_ids:
                 c.execute(
                     "UPDATE agent.mmi_parse_jobs SET status='cancelled', outcome_json=NULL,"
-                    " document_json=NULL, error_code=coalesce(error_code, 'EXPIRED'), updated_at=now()"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND artifact_id = ANY(%s) AND status<>'cancelled'",
-                    (principal.tenant_id, principal.owner_user_id, expired_ids),
+                    " document_json=NULL, error_code=coalesce(error_code, 'EXPIRED'), updated_at=clock_timestamp()"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND artifact_id = ANY(%s) AND status<>'cancelled'",
+                    (principal.tenant_id, principal.owner_user_id, principal.workspace_id, expired_ids),
                 )
             return tuple(str(r["storage_key"]) for r in rows)
 

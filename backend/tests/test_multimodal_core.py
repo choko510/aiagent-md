@@ -378,25 +378,34 @@ def test_ocr_candidate_is_never_anchored_by_self_reparse() -> None:
     assert result.anchored == 0
 
 
-def test_pipeline_ignores_worker_candidate_text_and_reparses_source() -> None:
+def test_pipeline_never_reparses_untrusted_bytes_in_parent() -> None:
     from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
-    from aiagent_multimodal.pipeline import Pipeline
+    from aiagent_multimodal.pipeline import InProcessParserExecutor, Pipeline
 
     data = b"amount,currency\n100,JPY\n"
     sha = hashlib.sha256(data).hexdigest()
 
-    class PoisonedExecutor:
-        def execute(self, inp: ParseInput, deadline: float) -> Document:
-            return Document(
-                source_artifact_id=inp.source_artifact_id,
-                source_sha256=inp.source_sha256,
-                format="csv",
-                sections=[],
-                parser_revision="poisoned",
-                build_digest="poisoned",
-            )
+    class _ForbidParentParseRegistry(ParserRegistry):
+        def parse(self, inp: ParseInput) -> Document:
+            raise AssertionError("parent process must never invoke registry.parse directly")
 
-    pipeline = Pipeline(MmiLimits(), PoisonedExecutor())
+    class _SpyExecutor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute(
+            self,
+            inp: ParseInput,
+            deadline: float,
+            *,
+            cancel_event: threading.Event | None = None,
+        ) -> Document:
+            del cancel_event
+            self.calls += 1
+            return InProcessParserExecutor().execute(inp, deadline)
+
+    spy_exec = _SpyExecutor()
+    pipeline = Pipeline(MmiLimits(), spy_exec, registry=_ForbidParentParseRegistry())
     detection = pipeline.detect(data, file_name="amount.csv", declared_mime="text/csv")
     request = MmiRequestV1(
         source_artifact_id="art_worker",
@@ -412,11 +421,37 @@ def test_pipeline_ignores_worker_candidate_text_and_reparses_source() -> None:
         request=request,
         detection=detection,
     )
-    # The poisoned worker document has no sections. A non-empty candidate set can only
-    # come from the pipeline re-reading the immutable source bytes itself.
+    assert spy_exec.calls == 1
     amount = result.outcome["candidates"][0]
     assert amount["rawText"] == "100"
     assert amount["locator"]["kind"] == "csv"
+
+    class _TypeErrorExecutor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute(
+            self,
+            inp: ParseInput,
+            deadline: float,
+            *,
+            cancel_event: threading.Event | None = None,
+        ) -> Document:
+            del inp, deadline, cancel_event
+            self.calls += 1
+            raise TypeError("internal bug must not retry execute")
+
+    err_exec = _TypeErrorExecutor()
+    err_pipeline = Pipeline(MmiLimits(), err_exec, registry=_ForbidParentParseRegistry())
+    with pytest.raises(TypeError, match="internal bug"):
+        err_pipeline.process(
+            source_artifact_id="art_worker",
+            source_sha256=sha,
+            raw=data,
+            request=request,
+            detection=detection,
+        )
+    assert err_exec.calls == 1
 
 
 def test_xlsx_cached_formula_value_is_estimated_and_unverified() -> None:

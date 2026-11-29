@@ -68,9 +68,12 @@ def build_router(
         return Path(tempfile.gettempdir()) / "aiagent-mmi-quarantine"
 
     def get_service() -> MultimodalService:
-        if profile == "production":
+        from aiagent_multimodal.limits import mmi_availability_decision
+
+        allowed, reason = mmi_availability_decision(profile=profile)
+        if not allowed:
             # Production stays closed unless an attested Linux strict jail + encryption keyring is explicitly enabled.
-            raise HTTPException(503, detail={"error": "MMI_PRODUCTION_DISABLED"})
+            raise HTTPException(503, detail={"error": reason})
         with lock:
             if "service" not in holder:
                 import os

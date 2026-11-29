@@ -298,7 +298,14 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
-                multimodal_main = stream == "main" and tool == "ingest_file_readonly" and "multimodal" in self.executors
+                from aiagent_multimodal.limits import mmi_availability_decision
+
+                multimodal_main = (
+                    stream == "main"
+                    and tool == "ingest_file_readonly"
+                    and "multimodal" in self.executors
+                    and mmi_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")

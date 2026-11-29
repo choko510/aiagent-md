@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import threading
 import time
@@ -281,8 +282,14 @@ class MultimodalService:
         purged_keys = self.store.purge_expired(principal)
         for key in purged_keys:
             self.blobs.delete(key)
-        stale_dirs = self.blobs.gc_stale_staging(max_age_seconds=self.config.upload_ttl_seconds)
-        return len(purged_keys) + stale_dirs
+        return len(purged_keys)
+
+    def ops_gc_expired_staging(self, expired_pairs: set[tuple[str, str]]) -> int:
+        """Ops maintenance path: remove only DB-confirmed expired upload staging directories."""
+        return self.blobs.gc_stale_staging(
+            max_age_seconds=self.config.upload_ttl_seconds,
+            expired_pairs=expired_pairs,
+        )
 
     # --------------------------------------------------------------- parse jobs
     def start_parse(
@@ -350,7 +357,13 @@ class MultimodalService:
         key = (principal.tenant_id, job_id)
         try:
             owner = lease_owner or f"inprocess:{uuid7()}"
-            job = self.store.claim_job(principal, job_id, lease_owner=owner, lease_seconds=self.config.lease_seconds)
+            job = self.store.claim_job(
+                principal,
+                job_id,
+                lease_owner=owner,
+                lease_seconds=self.config.lease_seconds,
+                max_parallel_per_owner=self.limits.max_parallel_per_owner,
+            )
             with self._cancel_lock:
                 existing_ev = self._job_cancels.get(key)
                 if existing_ev is not None:
@@ -398,12 +411,18 @@ class MultimodalService:
                 )
                 if _deadline_elapsed(request.deadline_at):
                     raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)
+                outcome_with_prov = dict(result.outcome)
+                outcome_with_prov["provenance"] = {
+                    "profile": os.environ.get("AIAGENT_PROFILE", "development").strip().lower(),
+                    "isolation": self.isolation_note or "unknown",
+                    "sourceSha256": artifact.content_sha256,
+                }
                 ok = self.store.finish_job(
                     principal,
                     job.id,
                     lease_owner=owner,
                     lease_epoch=job.lease_epoch,
-                    outcome=result.outcome,
+                    outcome=outcome_with_prov,
                     document=result.document.to_dict(),
                     error_code=None,
                 )

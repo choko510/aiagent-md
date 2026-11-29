@@ -329,7 +329,9 @@ class ModelGateway:
 
     # -------------------------------------------------------------------- admission
     def _multimodal_tool_allowed(self, c: Any, claim: Claim, workspace_id: str) -> bool:
-        if config.profile() == "production":
+        from aiagent_multimodal.limits import mmi_availability_decision
+
+        if not mmi_availability_decision(profile=config.profile())[0]:
             return False
         c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
         if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):

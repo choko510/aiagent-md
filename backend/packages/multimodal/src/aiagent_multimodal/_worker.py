@@ -39,9 +39,11 @@ def _apply_posix_confinement(limits: MmiLimits, *, workdir: Path, strict_linux: 
     _set_limit(resource.RLIMIT_CORE, 0)
     _set_limit(resource.RLIMIT_CPU, max(1, int(limits.cpu_seconds)))
     _set_limit(resource.RLIMIT_FSIZE, max(1024 * 1024, int(limits.temp_bytes)))
+    if hasattr(resource, "RLIMIT_NOFILE"):
+        _set_limit(resource.RLIMIT_NOFILE, 64)
     if hasattr(resource, "RLIMIT_AS"):
         # Enforce an upper memory bound during parse without prematurely breaking 64-bit shared libs.
-        _set_limit(resource.RLIMIT_AS, max(int(limits.rss_bytes), 512 * 1024 * 1024))
+        _set_limit(resource.RLIMIT_AS, max(int(limits.rss_bytes), 256 * 1024 * 1024))
 
     if sys.platform.startswith("linux"):
         try:

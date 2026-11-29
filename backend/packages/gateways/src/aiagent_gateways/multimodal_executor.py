@@ -5,15 +5,16 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from aiagent_core import control
+from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_multimodal.context import grounded_answer, retrieve
 from aiagent_multimodal.contracts import MmiCandidate
 from aiagent_multimodal.errors import MmiError
+from aiagent_multimodal.limits import mmi_availability_decision
 from aiagent_multimodal.parsers.base import Document
 from aiagent_multimodal.pipeline import citations_from_outcome
-from aiagent_multimodal.store import PostgresStore, Principal
+from aiagent_multimodal.store import PostgresStore, Principal, _now
 
 from .executors import Destination, ExecutorFailed
 
@@ -30,6 +31,8 @@ class MultimodalToolExecutor:
         return None
 
     def list_run_artifacts(self, claim: Claim) -> list[dict[str, Any]]:
+        if not mmi_availability_decision(profile=config.profile())[0]:
+            return []
         try:
             with self.db.tx(tenant=claim.tenant_id) as c:
                 control.check_current(c, claim)
@@ -64,6 +67,9 @@ class MultimodalToolExecutor:
         ]
 
     def _query_sync(self, ctx: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        allowed, reason = mmi_availability_decision(profile=config.profile())
+        if not allowed:
+            raise ExecutorFailed(reason)
         claim = Claim(
             tenant_id=str(ctx["tenant_id"]),
             owner_user_id=str(ctx["owner_user_id"]),
@@ -91,11 +97,21 @@ class MultimodalToolExecutor:
         principal = Principal(claim.tenant_id, claim.owner_user_id, workspace_id)
         artifact_id = str(args["artifactId"])
         artifact = self.store.get_artifact(principal, artifact_id)
-        if artifact is None or artifact.quarantine_state != "admitted":
+        now_iso = _now()
+        if artifact is None or artifact.quarantine_state != "admitted" or artifact.expires_at <= now_iso:
             raise ExecutorFailed("POLICY_DENIED")
         job = self.store.latest_job(principal, artifact_id)
-        if job is None or job.status != "succeeded" or job.document is None or job.outcome is None:
+        if (
+            job is None
+            or job.status != "succeeded"
+            or job.expires_at <= now_iso
+            or job.document is None
+            or job.outcome is None
+        ):
             raise ExecutorFailed("POLICY_DENIED")
+        prov = job.outcome.get("provenance") if isinstance(job.outcome, dict) else None
+        if config.profile() == "production" and (not isinstance(prov, dict) or prov.get("profile") != "production"):
+            raise ExecutorFailed("MMI_PRODUCTION_DISABLED")
         document = Document.from_dict(job.document)
         question = args.get("question")
         query = str(args.get("query") or question or "")
@@ -117,6 +133,24 @@ class MultimodalToolExecutor:
                 artifact_id=artifact.id,
                 sha=artifact.content_sha256,
             )[:limit]
+        # MMI-J06: Re-fence Run, scope, artifact admission, and succeeded job state after building answer.
+        with self.db.tx(tenant=claim.tenant_id) as c:
+            try:
+                control.check_current(c, claim, for_update=True)
+            except control.ControlError as exc:
+                raise ExecutorFailed(exc.code) from exc
+            if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+                raise ExecutorFailed("SCOPE_REVOKED")
+            live = c.execute(
+                "SELECT 1 FROM agent.mmi_artifacts a"
+                " JOIN agent.mmi_parse_jobs j ON j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
+                " WHERE a.tenant_id=%s AND a.id=%s AND a.owner_user_id=%s AND a.workspace_id=%s"
+                " AND a.quarantine_state='admitted' AND a.expires_at > clock_timestamp()"
+                " AND j.id=%s AND j.status='succeeded' AND j.expires_at > clock_timestamp()",
+                (claim.tenant_id, artifact.id, claim.owner_user_id, workspace_id, job.id),
+            ).fetchone()
+            if live is None:
+                raise ExecutorFailed("POLICY_DENIED")
         return out
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:

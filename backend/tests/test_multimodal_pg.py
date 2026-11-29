@@ -471,3 +471,101 @@ def test_multimodal_tool_gateway_and_model_gateway_e2e(pg, tenant, dbs, tmp_path
     assert denied["status"] == "FAILED"
     with pytest.raises(Exception, match="TOOL_SURFACE"):
         asyncio.run(mg.complete(main_req))
+
+
+def test_mmi_j03_j05_j06_production_gate_atomic_owner_quota_and_post_read_fence(
+    pg, dbs, tenant, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import hashlib
+
+    from aiagent_core import commands, control
+    from aiagent_core.commands import Scope
+    from aiagent_gateways.executors import ExecutorFailed
+    from aiagent_gateways.executors import from_env as executors_from_env
+    from aiagent_gateways.multimodal_executor import MultimodalToolExecutor
+    from aiagent_multimodal.blobstore import QuarantineBlobStore
+    from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
+    from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
+    from aiagent_multimodal.pipeline import InProcessParserExecutor
+    from aiagent_multimodal.service import MultimodalService
+
+    # MMI-J03: shared decision closes API & Gateways uniformly in production.
+    assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    assert "multimodal" not in executors_from_env(db=dbs["tool_gateway"])
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+
+    # MMI-J05: Owner parallel quota is enforced atomically in PG across workspaces.
+    store = PostgresStore(dbs["api"])
+    limits = MmiLimits().tightened(max_parallel_per_owner=1)
+    blobs = QuarantineBlobStore(tmp_path / "mmi-j05", max_file_bytes=limits.max_file_bytes)
+    svc = MultimodalService(store=store, blobs=blobs, executor=InProcessParserExecutor(), limits=limits)
+    ws1 = Principal(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
+    with dbs["owner"].tx(tenant["tenantId"]) as c:
+        row = c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, owner_user_id, display_name) VALUES (%s,%s,'ws2') RETURNING id",
+            (tenant["tenantId"], tenant["userId"]),
+        ).fetchone()
+        assert row is not None
+        ws2_id = str(row["id"])
+    ws2 = Principal(tenant["tenantId"], tenant["userId"], ws2_id)
+    csv_bytes = b"item,price\napple,100\n"
+    sha = hashlib.sha256(csv_bytes).hexdigest()
+    art1 = svc.direct_upload(
+        ws1,
+        file_name="a1.csv",
+        declared_media_type="text/csv",
+        data=csv_bytes,
+        sha256=sha,
+        idempotency_key="j05-a1",
+    )["artifactId"]
+    art2 = svc.direct_upload(
+        ws2,
+        file_name="a2.csv",
+        declared_media_type="text/csv",
+        data=csv_bytes,
+        sha256=sha,
+        idempotency_key="j05-a2",
+    )["artifactId"]
+    req1 = MmiRequestV1(
+        source_artifact_id=art1,
+        source=MmiSource(kind="user_upload", acquired_at="2026-01-01T00:00:00Z"),
+        requested_fields=("amount",),
+        idempotency_key="j05-r1",
+        deadline_at="2099-01-01T00:00:00Z",
+    )
+    req2 = MmiRequestV1(
+        source_artifact_id=art2,
+        source=MmiSource(kind="user_upload", acquired_at="2026-01-01T00:00:00Z"),
+        requested_fields=("amount",),
+        idempotency_key="j05-r2",
+        deadline_at="2099-01-01T00:00:00Z",
+    )
+    j1 = svc.start_parse(ws1, art1, request=req1, idempotency_key="j05-j1")
+    j2 = svc.start_parse(ws2, art2, request=req2, idempotency_key="j05-j2")
+    store.claim_job(ws1, j1.id, lease_owner="w1", lease_seconds=60, max_parallel_per_owner=1)
+    with pytest.raises(MmiError) as rate_err:
+        store.claim_job(ws2, j2.id, lease_owner="w2", lease_seconds=60, max_parallel_per_owner=1)
+    assert rate_err.value.code == "RATE_LIMITED"
+
+    # MMI-J03 + J06: Production executor refuses read even if dev-admitted rows exist in PG.
+    mmi_exec = MultimodalToolExecutor(dbs["tool_gateway"])
+    ids = commands.submit_task(
+        dbs["api"], Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"]), "mmi prod check"
+    )
+    claim = control.claim_run(dbs["runtime"], tenant["tenantId"], ids["runId"], "w-prod")
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    assert mmi_exec.list_run_artifacts(claim) == []
+    mmi_exec.context["eff-prod"] = {
+        "tenant_id": claim.tenant_id,
+        "owner_user_id": claim.owner_user_id,
+        "task_id": claim.task_id,
+        "run_id": claim.run_id,
+        "lease_epoch": claim.lease_epoch,
+        "goal_revision": claim.goal_revision,
+        "worker_ref": claim.worker_ref,
+        "restore_incarnation": claim.restore_incarnation,
+    }
+    with pytest.raises(ExecutorFailed, match="MMI_PRODUCTION_DISABLED"):
+        asyncio.run(mmi_exec.execute("eff-prod", {"artifactId": art1, "query": "apple"}, None))

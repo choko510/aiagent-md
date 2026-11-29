@@ -6,10 +6,27 @@ them; code must not raise them automatically after a limit error.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from typing import Any, Final, cast
 
 MiB: Final[int] = 1024 * 1024
+
+
+def mmi_availability_decision(
+    *,
+    profile: str | None = None,
+    tool_enabled: bool | None = None,
+) -> tuple[bool, str]:
+    """Single fail-closed availability policy shared across API, Gateways, and Runtime (MMI-J03)."""
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    if eff_profile == "production":
+        return False, "MMI_PRODUCTION_DISABLED"
+    if tool_enabled is False:
+        return False, "MMI_TOOL_DISABLED"
+    if tool_enabled is None and os.environ.get("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1").strip() != "1":
+        return False, "MMI_TOOL_DISABLED"
+    return True, "OK"
 
 
 @dataclass(frozen=True, slots=True)
