@@ -8,6 +8,7 @@ RPC key. Production start-up fails closed when a safety prerequisite is missing.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from collections.abc import AsyncIterator
@@ -171,6 +172,19 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             revoke_after=bool(body.get("revokeAfter", True)),
         )
 
+    async def dev_pr_read(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.dispatch_dev_pr_read(
+            tenant_id=str(body["tenantId"]),
+            owner_user_id=str(body["ownerUserId"]),
+            workspace_id=str(body["workspaceId"]),
+            project_id=str(body["projectId"]),
+            intent_id=str(body["intentId"]),
+            repository=str(body["repository"]),
+            branch=str(body["branch"]),
+            path=str(body["path"]),
+        )
+
     srv.register("tool.submit", submit, {"runtime"})
     if gw._development_git_enabled:
         key = keys.get("development")
@@ -180,6 +194,7 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.record_internal", record_internal, {"runtime"})
     srv.register("tool.reconcile", reconcile, {"ops", "api"})
     srv.register("tool.dev_pr_dispatch", dev_pr_dispatch, {"api"})
+    srv.register("tool.dev_pr_read", dev_pr_read, {"api"})
     srv.register("tool.preview_debug", preview_debug, {"api"})
     return srv
 
@@ -448,6 +463,20 @@ def main_tool() -> None:
             browser_ring_ok = True
         except config.ConfigError:
             browser_ring_ok = False
+    for sec_name in ("AIAGENT_PREVIEW_ATTESTATION_KEY", "AIAGENT_PREVIEW_CAPABILITY_KEY"):
+        sec_val = config.secret(sec_name, required=False)
+        if sec_val is not None:
+            register_secret(sec_val.reveal())
+    gh_tokens_raw = config.secret("AIAGENT_GITHUB_BINDING_TOKENS_JSON", required=False)
+    if gh_tokens_raw is not None:
+        try:
+            gh_tokens_obj = json.loads(gh_tokens_raw.reveal())
+            if isinstance(gh_tokens_obj, dict):
+                for entry in gh_tokens_obj.values():
+                    if isinstance(entry, dict) and isinstance(entry.get("token"), str) and entry["token"].strip():
+                        register_secret(entry["token"].strip())
+        except ValueError:
+            pass
     config.require_production_safety(
         "tool_gateway",
         {

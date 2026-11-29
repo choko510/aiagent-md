@@ -277,6 +277,9 @@ export type DevDesignDecisionItem = {
   recommendedCandidateId: string | null;
   selectedCandidateId: string | null;
   demoDecision: string;
+  demoRenderArtifactId?: string | null;
+  demoArtifactRef?: string | null;
+  demoArtifactSha256?: string | null;
   demoSnapshotDigest: string | null;
   feedback: string | null;
   decidedAt: string | null;

@@ -16,6 +16,7 @@ Pipeline for every proposal (an untrusted input):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -995,6 +996,130 @@ class ToolGateway:
         )
         return await self.submit(claim, str(row["invocation_key"]), "dev_github_pr", expected_args)
 
+    async def dispatch_dev_pr_read(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        intent_id: str,
+        repository: str,
+        branch: str,
+        path: str,
+    ) -> dict[str, Any]:
+        """Execute read-only PR Guardian GitHub GET inside ToolGateway using binding-scoped credentials (R5-06)."""
+        from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy
+
+        from .dev_github_executor import normalize_api_origin, resolve_binding_github_token
+
+        if not is_uuid7(intent_id) or not path.startswith(f"/repos/{repository}/") or len(path) > 2048:
+            raise RpcError("BAD_REQUEST", "invalid PR read target")
+        path_only = path.split("?", 1)[0]
+        lowered_path = path_only.lower()
+        if (
+            any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in path)
+            or "\\" in path
+            or any(seg in (".", "..") for seg in path_only.split("/"))
+            or any(tok in lowered_path for tok in ("%2e", "%2f", "%5c", "%00"))
+        ):
+            raise RpcError("BAD_REQUEST", "invalid PR read path")
+        if self.sentinel is None:
+            raise RpcError("DENIED", "SENTINEL_REQUIRED_FOR_DEV_PR_READ")
+
+        def _load_and_verify() -> tuple[str, str]:
+            with self.db.tx(tenant=tenant_id) as c:
+                if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                    raise RpcError("DENIED", "scope inactive")
+                proj = c.execute(
+                    "SELECT repository, repository_binding_id, github_api_base"
+                    " FROM agent.dev_projects"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                    (tenant_id, project_id, owner_user_id, workspace_id),
+                ).fetchone()
+                if (
+                    proj is None
+                    or str(proj["repository"]) != repository
+                    or not proj["repository_binding_id"]
+                    or not proj["github_api_base"]
+                ):
+                    raise RpcError("DENIED", "PROJECT_OR_BINDING_MISMATCH")
+                binding = c.execute(
+                    "SELECT * FROM agent.verify_dev_repository_binding(%s,%s,%s,%s,%s,%s)",
+                    (
+                        tenant_id,
+                        owner_user_id,
+                        workspace_id,
+                        str(proj["repository_binding_id"]),
+                        repository,
+                        branch,
+                    ),
+                ).fetchone()
+                if binding is None:
+                    raise RpcError("DENIED", "REPOSITORY_BINDING_UNAUTHORIZED")
+                return str(proj["repository_binding_id"]), str(proj["github_api_base"]).rstrip("/")
+
+        binding_id, github_api_base = await asyncio.to_thread(_load_and_verify)
+        executor = self.executors.get("dev_github_pr")
+        proxy_url = str(getattr(executor, "_proxy", None) or os.environ.get("AIAGENT_EGRESS_PROXY") or "").strip()
+        if not proxy_url:
+            raise RpcError("DENIED", "EGRESS_PROXY_REQUIRED_FOR_DEV_PR_READ")
+
+        try:
+            scheme, host, port, origin = normalize_api_origin(github_api_base)
+            token = resolve_binding_github_token(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                repository_binding_id=binding_id,
+                repository=repository,
+                api_origin=origin,
+            )
+        except ExecutorFailed as exc:
+            raise RpcError("DENIED", str(exc)) from None
+
+        host_hdr = (
+            host if (port == 80 and scheme == "http") or (port == 443 and scheme == "https") else f"{host}:{port}"
+        )
+        permit = await asyncio.to_thread(
+            self.sentinel.authorize_dev_pr_read,
+            tenant_id,
+            owner_user_id,
+            intent_id,
+            Destination(scheme, host, port, "GET", target_path=path),
+        )
+        try:
+            st, _, raw_body = await send_via_forward_proxy(
+                proxy_url,
+                identity="tool_gateway",
+                permit=permit,
+                method="GET",
+                target_url=f"{origin}{path}",
+                host_header=host_hdr,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "aiagent-dev-guardian/1.0",
+                    "Authorization": f"Bearer {token}",
+                },
+                body=None,
+                timeout_s=15.0,
+            )
+        except ForwardProxyError as exc:
+            if exc.post_send:
+                raise RpcError("EFFECT_UNKNOWN", f"GitHub read failed ({exc.code})") from None
+            raise RpcError("DENIED", f"Sentinel proxy denied read ({exc.code})") from None
+
+        if not raw_body.strip():
+            return {"status": st, "body": {}}
+        try:
+            obj = json.loads(raw_body)
+        except ValueError as exc:
+            raise RpcError("EFFECT_UNKNOWN", "malformed JSON response from GitHub") from exc
+        if isinstance(obj, dict):
+            return {"status": st, "body": obj}
+        if isinstance(obj, list):
+            return {"status": st, "body": {"items": obj}}
+        return {"status": st, "body": {}}
+
     async def dispatch_preview_debug(
         self,
         *,
@@ -1142,7 +1267,7 @@ class ToolGateway:
             pr_res = answer.get("prResult")
             if (
                 not isinstance(pr_res, dict)
-                or not isinstance(pr_res.get("prNumber"), int)
+                or type(pr_res.get("prNumber")) is not int
                 or pr_res["prNumber"] < 1
                 or not isinstance(pr_res.get("prUrl"), str)
                 or not pr_res["prUrl"]

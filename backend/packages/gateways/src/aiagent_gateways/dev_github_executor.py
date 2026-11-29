@@ -427,7 +427,7 @@ class DevGitHubPrExecutor:
             if marker in str(item.get("body") or ""):
                 raise ExecutorFailed("DUPLICATE_PR_INTENT_MARKER_EXISTS")
             num = item.get("number")
-            if isinstance(num, int) and num >= 1:
+            if type(num) is int and num >= 1:
                 pre_existing_nums.append(num)
         with self._db.tx() as c:
             c.execute(
@@ -468,7 +468,7 @@ class DevGitHubPrExecutor:
         pr_url = str(data.get("html_url") or "")
         resp_head = data.get("head")
         resp_sha = str(resp_head.get("sha") or "") if isinstance(resp_head, dict) else ""
-        if not isinstance(pr_num, int) or pr_num < 1 or not pr_url or resp_sha != str(args["headSha"]):
+        if type(pr_num) is not int or pr_num < 1 or not pr_url or resp_sha != str(args["headSha"]):
             raise ExecutorUnknown("GITHUB_POST_HEAD_OR_RECEIPT_MISMATCH")
         if pr_num in pre_existing_nums:
             raise ExecutorUnknown("GITHUB_POST_RETURNED_PREEXISTING_PR")

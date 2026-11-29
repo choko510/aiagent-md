@@ -209,24 +209,49 @@ async def _run_with_revocation(
         await asyncio.gather(stopped, output, return_exceptions=True)
 
 
-def _collect_browser_ro_paths() -> tuple[tuple[Path, ...], Path]:
+def _is_forbidden_ro_root(path: Path, workspace_root: Path | None = None) -> bool:
+    forbidden = {
+        Path("/"),
+        Path("/run"),
+        Path("/etc"),
+        Path("/var"),
+        Path("/proc"),
+        Path("/sys"),
+        Path("/dev"),
+        Path("/tmp"),  # noqa: S108
+        Path("/root"),
+        Path("/home"),
+    }
+    if path in forbidden:
+        return True
+    if workspace_root is not None:
+        ws_resolved = workspace_root.resolve()
+        if path == ws_resolved or path in ws_resolved.parents:
+            return True
+    return False
+
+
+def _collect_browser_ro_paths(workspace_root: Path | None = None) -> tuple[tuple[Path, ...], Path]:
     extra_ro: list[Path] = []
+    pkg_dir = Path(__file__).resolve().parent
+    pkg_src_dir = pkg_dir.parent
     for candidate in (
         Path(sys.prefix).resolve(),
         Path(sys.base_prefix).resolve(),
         Path(sys.executable).resolve().parent.parent,
-        Path(__file__).resolve().parents[4],
+        pkg_dir,
+        pkg_src_dir,
     ):
-        if candidate.exists():
+        if candidate.exists() and not _is_forbidden_ro_root(candidate, workspace_root):
             extra_ro.append(candidate)
     pw_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright")
     pw_dir = Path(pw_path).resolve()
-    if pw_dir.exists():
+    if pw_dir.exists() and not _is_forbidden_ro_root(pw_dir, workspace_root):
         extra_ro.append(pw_dir)
     for sys_path_entry in sys.path:
         if sys_path_entry:
             sp = Path(sys_path_entry).resolve()
-            if sp.exists() and sp != Path("/"):
+            if sp.exists() and not _is_forbidden_ro_root(sp, workspace_root):
                 extra_ro.append(sp)
     return tuple(dict.fromkeys(extra_ro)), pw_dir
 
@@ -400,7 +425,18 @@ class Supervisor:
             raise GrantError("REPLAY_JOURNAL_UNAVAILABLE") from exc
 
     def workspace(self, tenant: str, task: str, cwd_rel: str) -> tuple[Path, Path]:
-        ws = (self.root / tenant / task).resolve()
+        if (
+            not tenant
+            or not task
+            or tenant in (".", "..")
+            or task in (".", "..")
+            or any(sep in part for part in (tenant, task) for sep in ("/", "\\", "\x00"))
+        ):
+            raise GrantError("WORKSPACE_ESCAPE")
+        root_resolved = self.root.resolve()
+        ws = (root_resolved / tenant / task).resolve()
+        if not ws.is_relative_to(root_resolved) or ws == root_resolved:
+            raise GrantError("WORKSPACE_ESCAPE")
         ws.mkdir(parents=True, exist_ok=True)
         cwd = (ws / cwd_rel).resolve()
         if cwd != ws and ws not in cwd.parents:
@@ -633,7 +669,7 @@ class Supervisor:
         if self.cell_uid is not None and os.geteuid() == 0:
             os.chown(bridge_sock, self.cell_uid, self.cell_gid if self.cell_gid is not None else self.cell_uid)
 
-        extra_ro_paths, pw_dir = await asyncio.to_thread(_collect_browser_ro_paths)
+        extra_ro_paths, pw_dir = await asyncio.to_thread(_collect_browser_ro_paths, self.root)
 
         clean_env: dict[str, str] = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -688,13 +724,16 @@ class Supervisor:
             os.close(go_r)
             go_r_closed = True
             # R4-02: Attach bootstrap PID to cgroup BEFORE releasing the start barrier (before os.fork()!).
-            if cgroup is not None and not cgroup.attach(proc.pid) and self.require_browser_cgroup:
-                os.close(go_w)
-                go_w_closed = True
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
-                raise GrantError("BROWSER_CGROUP_ATTACH_FAILED")
+            if cgroup is not None and not cgroup.attach(proc.pid):
+                if self.require_browser_cgroup:
+                    os.close(go_w)
+                    go_w_closed = True
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    await proc.wait()
+                    raise GrantError("BROWSER_CGROUP_ATTACH_FAILED")
+                cgroup.cleanup()
+                cgroup = None
             os.write(go_w, b"G")
             os.close(go_w)
             go_w_closed = True
@@ -716,7 +755,7 @@ class Supervisor:
             proc.stdin.write(payload)
             await proc.stdin.drain()
             proc.stdin.close()
-            effective_wall = min(max(cap.wall_ms / 1000.0, 15.0), max(1.0, cap.expires - time.time()))
+            effective_wall = min(max(cap.wall_ms / 1000.0, 1.0), max(1.0, cap.expires - time.time()))
             out, err, timed_out, truncated, was_revoked = await _run_with_revocation(proc, effective_wall, revoked)
             return {
                 "status": "REVOKED" if was_revoked else "EXITED",
@@ -1021,20 +1060,16 @@ async def serve(sup: Supervisor, keys: dict[str, bytes], endpoint: str, *, sourc
                 w.write(encode_frame({"type": "error", "code": "UNAUTHENTICATED"}))
                 return
             key = keys[caller]
-            if (
-                caller not in ("tool_gateway", "api")
-                or (caller == "api" and method != "preview.debug")
-                or method
-                not in (
-                    "exec.run",
-                    "exec.cancel",
-                    "exec.heartbeat",
-                    "preview.debug",
-                    "source.receive",
-                    "source.register",
-                    "source.heartbeat",
-                    "source.cancel",
-                )
+            if caller != "tool_gateway" or method not in (
+                "exec.run",
+                "exec.cancel",
+                "exec.heartbeat",
+                "preview.debug",
+                "preview.cancel",
+                "source.receive",
+                "source.register",
+                "source.heartbeat",
+                "source.cancel",
             ):
                 w.write(encode_frame(sign_response(key, nonce, {"type": "error", "code": "FORBIDDEN_METHOD"})))
                 return

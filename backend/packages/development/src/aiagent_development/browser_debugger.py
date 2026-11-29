@@ -15,8 +15,8 @@ Hardens R2-01, R3-02, R3-04, and R3-05:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
+import logging
 import os
 import time
 import uuid
@@ -185,9 +185,13 @@ async def run_sandbox_cell_preview_debug_async(  # noqa: PLR0912, PLR0915
                     alive = False
                 if not alive:
                     watcher_triggered = True
-                    with contextlib.suppress(RpcError, RpcAuthError, OSError, TimeoutError):
+                    try:
                         await cancel_client.call(
                             "preview.cancel", {"tenantId": tenant_id, "capabilityId": capability_id}
+                        )
+                    except (RpcError, RpcAuthError, OSError, TimeoutError) as exc:
+                        logging.getLogger("aiagent.development.browser_debugger").warning(
+                            "preview.cancel RPC failed (%s)", type(exc).__name__
                         )
                     # Fail closed even if cancel RPC could not immediately terminate the call.
                     await asyncio.sleep(0.5)

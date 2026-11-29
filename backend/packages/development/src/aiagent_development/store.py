@@ -506,23 +506,52 @@ class PostgresDevStore:
         assert row is not None
         return _project_dto(dict(row))
 
-    def list_projects(self, *, tenant_id: str, owner_user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def list_projects(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
         lim = max(1, min(limit, 200))
         with self._db.tx(tenant=tenant_id) as c:
-            rows = c.execute(
-                "SELECT * FROM agent.dev_projects"
-                " WHERE tenant_id=%s AND owner_user_id=%s"
-                " ORDER BY created_at DESC LIMIT %s",
-                (tenant_id, owner_user_id, lim),
-            ).fetchall()
+            if workspace_id is not None:
+                rows = c.execute(
+                    "SELECT * FROM agent.dev_projects"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (tenant_id, owner_user_id, workspace_id, lim),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM agent.dev_projects"
+                    " WHERE tenant_id=%s AND owner_user_id=%s"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (tenant_id, owner_user_id, lim),
+                ).fetchall()
         return [_project_dto(dict(r)) for r in rows]
 
-    def get_project(self, *, tenant_id: str, owner_user_id: str, project_id: str) -> dict[str, Any] | None:
+    def get_project(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        project_id: str,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._db.tx(tenant=tenant_id) as c:
-            row = c.execute(
-                "SELECT * FROM agent.dev_projects WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-                (tenant_id, project_id, owner_user_id),
-            ).fetchone()
+            if workspace_id is not None:
+                row = c.execute(
+                    "SELECT * FROM agent.dev_projects"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                    (tenant_id, project_id, owner_user_id, workspace_id),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT * FROM agent.dev_projects WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                    (tenant_id, project_id, owner_user_id),
+                ).fetchone()
         return _project_dto(dict(row)) if row is not None else None
 
     # ------------------------------------------------------------------ Review Assignments & Evidence Artifacts (R2-07 / R3-06 / R4-06)
@@ -538,6 +567,7 @@ class PostgresDevStore:
         reviewer_role: str,
         target_sha: str,
         expected_artifact_kind: str = "raw",
+        workspace_id: str | None = None,
     ) -> str:
         """Authoritatively assign an independent reviewer Task/Run to a specific Cycle, Role, SHA & Artifact Kind (R4-06)."""
         if not is_uuid7(reviewer_task_id) or not is_uuid7(reviewer_run_id):
@@ -554,8 +584,10 @@ class PostgresDevStore:
                 " WHERE tenant_id=%s AND id=%s AND project_id=%s AND owner_user_id=%s",
                 (tenant_id, cycle_id, project_id, owner_user_id),
             ).fetchone()
-            if cy is None:
+            if cy is None or (workspace_id is not None and str(cy["workspace_id"]) != workspace_id):
                 raise ScopeDenied("cycle not found for owner/project")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             builder_task_id = str(cy["task_id"])
             if builder_task_id == reviewer_task_id:
                 raise ScopeDenied("SELF_REVIEW_ASSIGNMENT_FORBIDDEN")
@@ -592,7 +624,7 @@ class PostgresDevStore:
             )
         return asg_id
 
-    def record_review_artifact(  # noqa: PLR0912
+    def record_review_artifact(  # noqa: PLR0912, PLR0915
         self,
         *,
         tenant_id: str,
@@ -663,6 +695,13 @@ class PostgresDevStore:
         )
         art_id = uuid7()
         with self._db.tx(tenant=tenant_id) as c:
+            cy_row = c.execute(
+                "SELECT workspace_id FROM agent.dev_cycles"
+                " WHERE tenant_id=%s AND id=%s AND project_id=%s AND owner_user_id=%s",
+                (tenant_id, cycle_id, project_id, owner_user_id),
+            ).fetchone()
+            if cy_row is None or not control.scope_active(c, tenant_id, owner_user_id, str(cy_row["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive or cycle not found")
             asg = c.execute(
                 "SELECT id, reviewer_role, target_sha, expected_artifact_kind, purpose, status"
                 " FROM agent.dev_review_assignments"
@@ -730,17 +769,34 @@ class PostgresDevStore:
         tenant_id: str,
         owner_user_id: str,
         project_id: str | None = None,
+        workspace_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         lim = max(1, min(limit, 200))
         with self._db.tx(tenant=tenant_id) as c:
-            if project_id:
+            if project_id and workspace_id is not None:
+                rows = c.execute(
+                    "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                    " created_at, updated_at FROM agent.dev_cycles"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND project_id=%s AND workspace_id=%s"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (tenant_id, owner_user_id, project_id, workspace_id, lim),
+                ).fetchall()
+            elif project_id:
                 rows = c.execute(
                     "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
                     " created_at, updated_at FROM agent.dev_cycles"
                     " WHERE tenant_id=%s AND owner_user_id=%s AND project_id=%s"
                     " ORDER BY created_at DESC LIMIT %s",
                     (tenant_id, owner_user_id, project_id, lim),
+                ).fetchall()
+            elif workspace_id is not None:
+                rows = c.execute(
+                    "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                    " created_at, updated_at FROM agent.dev_cycles"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (tenant_id, owner_user_id, workspace_id, lim),
                 ).fetchall()
             else:
                 rows = c.execute(
@@ -752,14 +808,29 @@ class PostgresDevStore:
                 ).fetchall()
         return [self._cycle_summary(dict(r)) for r in rows]
 
-    def get_cycle(self, *, tenant_id: str, owner_user_id: str, cycle_id: str) -> dict[str, Any] | None:
+    def get_cycle(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        cycle_id: str,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._db.tx(tenant=tenant_id) as c:
-            row = c.execute(
-                "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
-                " created_at, updated_at FROM agent.dev_cycles"
-                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-                (tenant_id, cycle_id, owner_user_id),
-            ).fetchone()
+            if workspace_id is not None:
+                row = c.execute(
+                    "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                    " created_at, updated_at FROM agent.dev_cycles"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                    (tenant_id, cycle_id, owner_user_id, workspace_id),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                    " created_at, updated_at FROM agent.dev_cycles"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                    (tenant_id, cycle_id, owner_user_id),
+                ).fetchone()
         return self._cycle_summary(dict(row)) if row is not None else None
 
     @staticmethod
@@ -809,6 +880,7 @@ class PostgresDevStore:
         design_policy: str | None = None,
         demo_acceptance_policy: str | None = None,
         recommended_candidate_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         normalized, _ = normalize_design_candidates(candidates)
         cand_ids = {c["candidateId"] for c in normalized}
@@ -818,7 +890,7 @@ class PostgresDevStore:
         with self._db.tx(tenant=tenant_id) as c:
             # Lock order: tasks -> dev_cycles -> dev_design_decisions (R2-11 live goal_revision verification)
             cy = c.execute(
-                "SELECT c.project_id, c.task_id, c.run_id, c.cycle_json, p.preferences_json,"
+                "SELECT c.project_id, c.workspace_id, c.task_id, c.run_id, c.cycle_json, p.preferences_json,"
                 " t.goal_revision AS live_goal_revision"
                 " FROM agent.dev_cycles c"
                 " JOIN agent.dev_projects p ON p.tenant_id=c.tenant_id AND p.id=c.project_id"
@@ -826,8 +898,10 @@ class PostgresDevStore:
                 " WHERE c.tenant_id=%s AND c.id=%s AND c.owner_user_id=%s FOR UPDATE OF c FOR SHARE OF t",
                 (tenant_id, cycle_id, owner_user_id),
             ).fetchone()
-            if cy is None:
+            if cy is None or (workspace_id is not None and str(cy["workspace_id"]) != workspace_id):
                 raise ScopeDenied("cycle or project not found for owner")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             prefs = DevelopmentPreferences.from_raw(
                 dict(cy["preferences_json"]) if isinstance(cy["preferences_json"], dict) else {}
             )
@@ -884,14 +958,30 @@ class PostgresDevStore:
         assert row is not None
         return _design_dto(dict(row))
 
-    def list_design_decisions(self, *, tenant_id: str, owner_user_id: str, cycle_id: str) -> list[dict[str, Any]]:
+    def list_design_decisions(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        cycle_id: str,
+        workspace_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._db.tx(tenant=tenant_id) as c:
-            rows = c.execute(
-                "SELECT * FROM agent.dev_design_decisions"
-                " WHERE tenant_id=%s AND cycle_id=%s AND owner_user_id=%s"
-                " ORDER BY design_revision DESC",
-                (tenant_id, cycle_id, owner_user_id),
-            ).fetchall()
+            if workspace_id is not None:
+                rows = c.execute(
+                    "SELECT d.* FROM agent.dev_design_decisions d"
+                    " JOIN agent.dev_cycles cy ON cy.tenant_id=d.tenant_id AND cy.id=d.cycle_id"
+                    " WHERE d.tenant_id=%s AND d.cycle_id=%s AND d.owner_user_id=%s AND cy.workspace_id=%s"
+                    " ORDER BY d.design_revision DESC",
+                    (tenant_id, cycle_id, owner_user_id, workspace_id),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM agent.dev_design_decisions"
+                    " WHERE tenant_id=%s AND cycle_id=%s AND owner_user_id=%s"
+                    " ORDER BY design_revision DESC",
+                    (tenant_id, cycle_id, owner_user_id),
+                ).fetchall()
         return [_design_dto(dict(r)) for r in rows]
 
     # ------------------------------------------------------------------ Demo Render Artifacts (R3-08 / R4-05)
@@ -906,6 +996,7 @@ class PostgresDevStore:
         fixture_ref: str,
         source_artifact_id: str,
         render_bytes: bytes,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Bind a real persisted raw Demo render artifact in `agent.context_artifacts` to (cycle, candidate, commit, viewport, fixture) (R4-05)."""
         if not is_uuid7(source_artifact_id):
@@ -923,12 +1014,14 @@ class PostgresDevStore:
         art_id = uuid7()
         with self._db.tx(tenant=tenant_id) as c:
             cy = c.execute(
-                "SELECT project_id, task_id, run_id, cycle_json FROM agent.dev_cycles"
+                "SELECT project_id, workspace_id, task_id, run_id, cycle_json FROM agent.dev_cycles"
                 " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
                 (tenant_id, cycle_id, owner_user_id),
             ).fetchone()
-            if cy is None:
+            if cy is None or (workspace_id is not None and str(cy["workspace_id"]) != workspace_id):
                 raise ScopeDenied("cycle not found for owner")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             cj = dict(cy["cycle_json"]) if isinstance(cy["cycle_json"], dict) else {}
             raw_commit = cj.get("commit")
             commit_sha = (
@@ -1065,6 +1158,7 @@ class PostgresDevStore:
         demo_render_artifact_id: str | None = None,
         demo_artifact_ref: str | None = None,
         demo_artifact_sha256: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         if demo_render_artifact_id is not None and not is_uuid7(demo_render_artifact_id):
             raise InvalidEvidence("demoRenderArtifactId must be uuid7")
@@ -1072,14 +1166,16 @@ class PostgresDevStore:
             require_digest(demo_artifact_sha256)
         with self._db.tx(tenant=tenant_id) as c:
             cy_row = c.execute(
-                "SELECT c.task_id, c.run_id, c.cycle_json, t.goal_revision AS live_goal_revision"
+                "SELECT c.workspace_id, c.task_id, c.run_id, c.cycle_json, t.goal_revision AS live_goal_revision"
                 " FROM agent.dev_cycles c"
                 " JOIN agent.tasks t ON t.tenant_id=c.tenant_id AND t.id=c.task_id"
                 " WHERE c.tenant_id=%s AND c.id=%s AND c.owner_user_id=%s FOR UPDATE OF c FOR SHARE OF t",
                 (tenant_id, cycle_id, owner_user_id),
             ).fetchone()
-            if cy_row is None:
+            if cy_row is None or (workspace_id is not None and str(cy_row["workspace_id"]) != workspace_id):
                 raise ScopeDenied("cycle not found")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy_row["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             cur_row = c.execute(
                 "SELECT * FROM agent.dev_design_decisions"
                 " WHERE tenant_id=%s AND cycle_id=%s AND owner_user_id=%s"
@@ -1197,6 +1293,7 @@ class PostgresDevStore:
         decision: str,
         demo_snapshot_digest: str,
         feedback: str | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         if decision not in VALID_DEMO_DECISIONS:
             raise InvalidEvidence(f"invalid demo decision: {decision}")
@@ -1204,14 +1301,16 @@ class PostgresDevStore:
 
         with self._db.tx(tenant=tenant_id) as c:
             cy_row = c.execute(
-                "SELECT c.task_id, c.run_id, c.cycle_json, t.goal_revision AS live_goal_revision"
+                "SELECT c.workspace_id, c.task_id, c.run_id, c.cycle_json, t.goal_revision AS live_goal_revision"
                 " FROM agent.dev_cycles c"
                 " JOIN agent.tasks t ON t.tenant_id=c.tenant_id AND t.id=c.task_id"
                 " WHERE c.tenant_id=%s AND c.id=%s AND c.owner_user_id=%s FOR UPDATE OF c FOR SHARE OF t",
                 (tenant_id, cycle_id, owner_user_id),
             ).fetchone()
-            if cy_row is None:
+            if cy_row is None or (workspace_id is not None and str(cy_row["workspace_id"]) != workspace_id):
                 raise ScopeDenied("cycle not found")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy_row["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             cur_row = c.execute(
                 "SELECT * FROM agent.dev_design_decisions"
                 " WHERE tenant_id=%s AND cycle_id=%s AND owner_user_id=%s"
@@ -1338,15 +1437,18 @@ class PostgresDevStore:
         preview_lease_id: str | None,
         report: DebugReport,
         repro: ReproductionProof | None = None,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         with self._db.tx(tenant=tenant_id) as c:
             cy = c.execute(
-                "SELECT project_id, task_id, run_id FROM agent.dev_cycles"
+                "SELECT project_id, workspace_id, task_id, run_id FROM agent.dev_cycles"
                 " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
                 (tenant_id, cycle_id, owner_user_id),
             ).fetchone()
-            if cy is None:
+            if cy is None or (workspace_id is not None and str(cy["workspace_id"]) != workspace_id):
                 raise ScopeDenied("cycle not found for owner")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             fid = uuid7()
             status = "VERIFIED" if (repro is not None and repro.verified) else report.status
             row = c.execute(
@@ -1393,14 +1495,30 @@ class PostgresDevStore:
         assert row is not None
         return _debug_dto(dict(row))
 
-    def list_debug_findings(self, *, tenant_id: str, owner_user_id: str, cycle_id: str) -> list[dict[str, Any]]:
+    def list_debug_findings(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        cycle_id: str,
+        workspace_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._db.tx(tenant=tenant_id) as c:
-            rows = c.execute(
-                "SELECT * FROM agent.dev_debug_findings"
-                " WHERE tenant_id=%s AND cycle_id=%s AND owner_user_id=%s"
-                " ORDER BY created_at DESC",
-                (tenant_id, cycle_id, owner_user_id),
-            ).fetchall()
+            if workspace_id is not None:
+                rows = c.execute(
+                    "SELECT f.* FROM agent.dev_debug_findings f"
+                    " JOIN agent.dev_cycles cy ON cy.tenant_id=f.tenant_id AND cy.id=f.cycle_id"
+                    " WHERE f.tenant_id=%s AND f.cycle_id=%s AND f.owner_user_id=%s AND cy.workspace_id=%s"
+                    " ORDER BY f.created_at DESC",
+                    (tenant_id, cycle_id, owner_user_id, workspace_id),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM agent.dev_debug_findings"
+                    " WHERE tenant_id=%s AND cycle_id=%s AND owner_user_id=%s"
+                    " ORDER BY created_at DESC",
+                    (tenant_id, cycle_id, owner_user_id),
+                ).fetchall()
         return [_debug_dto(dict(r)) for r in rows]
 
     # ------------------------------------------------------------------ PR Records & Guardian (P1-03 / P2-10)
@@ -1419,6 +1537,7 @@ class PostgresDevStore:
         git_push_receipt_ref: str | None = None,
         required_checks: Sequence[str] = (),
         max_repair_attempts: int = 3,
+        workspace_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Concurrency-safe atomic reservation per BOTH idempotency_key AND intent_id via ON CONFLICT DO NOTHING (R2-13)."""
         require_sha(head_sha)
@@ -1426,6 +1545,17 @@ class PostgresDevStore:
             raise InvalidEvidence("idempotency_key and uuid7 intent_id are required")
         rid = uuid7()
         with self._db.tx(tenant=tenant_id) as c:
+            cy_scope = c.execute(
+                "SELECT cy.workspace_id FROM agent.dev_cycles cy"
+                " JOIN agent.dev_projects p ON p.tenant_id=cy.tenant_id AND p.id=cy.project_id"
+                " WHERE cy.tenant_id=%s AND cy.id=%s AND cy.project_id=%s AND cy.owner_user_id=%s"
+                " AND p.owner_user_id=%s AND p.workspace_id=cy.workspace_id",
+                (tenant_id, cycle_id, project_id, owner_user_id, owner_user_id),
+            ).fetchone()
+            if cy_scope is None or (workspace_id is not None and str(cy_scope["workspace_id"]) != workspace_id):
+                raise ScopeDenied("cycle or project not found in workspace")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cy_scope["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             row = c.execute(
                 "INSERT INTO agent.dev_pr_records(tenant_id, id, owner_user_id, project_id, cycle_id,"
                 " repository, branch, head_sha, idempotency_key, intent_id, git_push_receipt_ref,"
@@ -1474,16 +1604,19 @@ class PostgresDevStore:
         ci_state: str | None = None,
         last_error_code: str | None = None,
         event_kind: str = "dev.pr_recorded",
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         with self._db.tx(tenant=tenant_id) as c:
             cur = c.execute(
-                "SELECT r.*, cy.task_id, cy.run_id FROM agent.dev_pr_records r"
+                "SELECT r.*, cy.workspace_id, cy.task_id, cy.run_id FROM agent.dev_pr_records r"
                 " JOIN agent.dev_cycles cy ON cy.tenant_id=r.tenant_id AND cy.id=r.cycle_id"
                 " WHERE r.tenant_id=%s AND r.id=%s AND r.owner_user_id=%s FOR UPDATE OF r",
                 (tenant_id, record_id, owner_user_id),
             ).fetchone()
-            if cur is None:
+            if cur is None or (workspace_id is not None and str(cur["workspace_id"]) != workspace_id):
                 raise ScopeDenied("pr record not found")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(cur["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             row = c.execute(
                 "UPDATE agent.dev_pr_records"
                 " SET effect_status=%s, pr_number=COALESCE(%s, pr_number), pr_url=COALESCE(%s, pr_url),"
@@ -1526,17 +1659,20 @@ class PostgresDevStore:
         owner_user_id: str,
         record_id: str,
         ci_state: str,
+        workspace_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Atomically check repair_attempts < max_repair_attempts and increment in ONE SQL UPDATE (P2-10)."""
         with self._db.tx(tenant=tenant_id) as c:
             meta = c.execute(
-                "SELECT r.cycle_id, cy.task_id, cy.run_id FROM agent.dev_pr_records r"
+                "SELECT r.cycle_id, cy.workspace_id, cy.task_id, cy.run_id FROM agent.dev_pr_records r"
                 " JOIN agent.dev_cycles cy ON cy.tenant_id=r.tenant_id AND cy.id=r.cycle_id"
                 " WHERE r.tenant_id=%s AND r.id=%s AND r.owner_user_id=%s FOR UPDATE OF r",
                 (tenant_id, record_id, owner_user_id),
             ).fetchone()
-            if meta is None:
+            if meta is None or (workspace_id is not None and str(meta["workspace_id"]) != workspace_id):
                 raise ScopeDenied("pr record not found")
+            if not control.scope_active(c, tenant_id, owner_user_id, str(meta["workspace_id"])):
+                raise ScopeDenied("workspace scope inactive")
             claimed = c.execute(
                 "UPDATE agent.dev_pr_records"
                 " SET repair_attempts = repair_attempts + 1, ci_state=%s, updated_at=now()"
@@ -1589,12 +1725,27 @@ class PostgresDevStore:
             )
             return _pr_dto(dict(escalated)), False
 
-    def get_pr_record(self, *, tenant_id: str, owner_user_id: str, record_id: str) -> dict[str, Any] | None:
+    def get_pr_record(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        record_id: str,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._db.tx(tenant=tenant_id) as c:
-            row = c.execute(
-                "SELECT * FROM agent.dev_pr_records WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-                (tenant_id, record_id, owner_user_id),
-            ).fetchone()
+            if workspace_id is not None:
+                row = c.execute(
+                    "SELECT r.* FROM agent.dev_pr_records r"
+                    " JOIN agent.dev_projects p ON p.tenant_id=r.tenant_id AND p.id=r.project_id"
+                    " WHERE r.tenant_id=%s AND r.id=%s AND r.owner_user_id=%s AND p.workspace_id=%s",
+                    (tenant_id, record_id, owner_user_id, workspace_id),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT * FROM agent.dev_pr_records WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                    (tenant_id, record_id, owner_user_id),
+                ).fetchone()
         return _pr_dto(dict(row)) if row is not None else None
 
     def list_pr_records(
@@ -1603,14 +1754,24 @@ class PostgresDevStore:
         tenant_id: str,
         owner_user_id: str,
         project_id: str,
+        workspace_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         lim = max(1, min(limit, 200))
         with self._db.tx(tenant=tenant_id) as c:
-            rows = c.execute(
-                "SELECT * FROM agent.dev_pr_records"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND project_id=%s"
-                " ORDER BY created_at DESC LIMIT %s",
-                (tenant_id, owner_user_id, project_id, lim),
-            ).fetchall()
+            if workspace_id is not None:
+                rows = c.execute(
+                    "SELECT r.* FROM agent.dev_pr_records r"
+                    " JOIN agent.dev_projects p ON p.tenant_id=r.tenant_id AND p.id=r.project_id"
+                    " WHERE r.tenant_id=%s AND r.owner_user_id=%s AND r.project_id=%s AND p.workspace_id=%s"
+                    " ORDER BY r.created_at DESC LIMIT %s",
+                    (tenant_id, owner_user_id, project_id, workspace_id, lim),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM agent.dev_pr_records"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND project_id=%s"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (tenant_id, owner_user_id, project_id, lim),
+                ).fetchall()
         return [_pr_dto(dict(r)) for r in rows]

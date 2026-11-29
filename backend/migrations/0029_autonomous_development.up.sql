@@ -250,7 +250,7 @@ CREATE INDEX dev_preview_instances_active_idx
   WHERE status = 'RUNNING';
 
 CREATE UNIQUE INDEX dev_preview_instances_running_port_uniq
-  ON agent.dev_preview_instances (target_port)
+  ON agent.dev_preview_instances (tenant_id, owner_user_id, workspace_id, target_port)
   WHERE status = 'RUNNING';
 
 CREATE UNIQUE INDEX dev_preview_instances_running_endpoint_uniq

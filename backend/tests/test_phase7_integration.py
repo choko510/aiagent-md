@@ -55,6 +55,8 @@ from aiagent_development.github_egress import canonical_pr_request, pr_request_s
 from aiagent_development.pg_store import PostgresCycleStore, PreviewBroker, sign_preview_launch_receipt
 from aiagent_development.store import PostgresDevStore, PostgresReviewAttestationPort
 from aiagent_domain import canonical_json, sha256_hex, uuid7
+from aiagent_domain.canonical import sha256_bytes
+from aiagent_domain.rpcwire import RpcError
 from aiagent_gateways.dev_github_executor import DevGitHubPrExecutor, canonical_github_pr_payload
 from aiagent_gateways.sentinel_port import RpcSentinel
 from aiagent_gateways.servers import build_tool_server
@@ -1686,7 +1688,7 @@ def test_phase7_production_wired_tool_gateway_sentinel_pr_e2e(
                 await w.drain()
                 return
 
-            if method == "GET" and path.endswith("/status"):
+            if method == "GET" and (path.endswith("/status") or "/status?" in path):
                 if gh_state["status_http_code"] != 200:
                     w.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
                     await w.drain()
@@ -1795,7 +1797,7 @@ def test_phase7_production_wired_tool_gateway_sentinel_pr_e2e(
     binding_id = _seed_repository_binding(dbs, tenant, repository="org/gh-app", approved_branch="feat/p7-demo")
     monkeypatch.setenv("AIAGENT_EGRESS_PROXY", proxy_url)
     monkeypatch.setenv("AIAGENT_SENTINEL_ENDPOINT", sen_endpoint)
-    monkeypatch.setenv("AIAGENT_API_SENTINEL_RPC_KEY", api_sen_key.hex())
+    monkeypatch.delenv("AIAGENT_API_SENTINEL_RPC_KEY", raising=False)
     monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", tg_endpoint)
     monkeypatch.setenv("AIAGENT_API_TOOL_RPC_KEY", api_tg_key.hex())
     # Ensure a decoy unscoped AIAGENT_GITHUB_TOKEN is NEVER used; only binding-scoped credential works!
@@ -2243,3 +2245,268 @@ def test_phase7_web_ui_development_tab_playwright_e2e(dbs: dict[str, Database], 
         uv_srv.should_exit = True
         uv_th.join(timeout=5)
         uv_sock.close()
+
+
+def test_round5_workspace_isolation_body_limit_and_preview_owner_scoping(
+    pg: Any, dbs: dict[str, Database], tenant: dict[str, str], monkeypatch: Any
+) -> None:
+    """R5-03/R5-04/R5-10: Cross-workspace isolation, 64KiB body limit, and owner-scoped PreviewBroker port isolation."""
+    attest_key = b"r" * 32
+    monkeypatch.setenv("AIAGENT_PREVIEW_ATTESTATION_KEY", attest_key.hex())
+
+    def _register_test_preview_instance(br: PreviewBroker, cy: Any, *, target_port: int, generation: int = 1) -> str:
+        ep = f"unix:///tmp/prv-r5-{cy.scope.owner_user_id[:8]}-{target_port}-{generation}.sock?ino={target_port + generation}&pid=4242"
+        proc_sha = sha256_hex({"cycle": cy.cycle_id, "endpoint": ep})
+        nonce = f"nonce-r5-{secrets.token_hex(8)}"
+        now_s = int(time.time())
+        rcpt = sign_preview_launch_receipt(
+            attest_key,
+            tenant_id=cy.scope.tenant_id,
+            owner_user_id=cy.scope.owner_user_id,
+            project_id=cy.scope.project_id,
+            cycle_id=cy.cycle_id,
+            workspace_id=cy.scope.workspace_id,
+            commit_sha=cy.commit.commit_sha,
+            target_port=target_port,
+            endpoint_ref=ep,
+            runner_kind="sandbox_cell",
+            process_attestation_sha256=proc_sha,
+            generation=generation,
+            launch_nonce=nonce,
+            issued_at_epoch=now_s,
+            expires_at_epoch=now_s + 30,
+        )
+        return br.register_instance(
+            cy,
+            target_port=target_port,
+            endpoint_ref=ep,
+            process_attestation_sha256=proc_sha,
+            launch_receipt_hmac=rcpt,
+            launch_nonce=nonce,
+            issued_at_epoch=now_s,
+            expires_at_epoch=now_s + 30,
+            generation=generation,
+        )
+
+    # Provision a second workspace for the SAME user & tenant, plus a second user in the same tenant
+    ws_b = uuid7()
+    tok_b = "aiag_" + secrets.token_urlsafe(32)
+    with dbs["owner"].tx() as c:
+        c.execute(
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s,%s,%s)",
+            (tenant["tenantId"], ws_b, tenant["userId"]),
+        )
+        c.execute(
+            "INSERT INTO agent.api_credentials(token_sha256, tenant_id, user_id, workspace_id) VALUES (%s,%s,%s,%s)",
+            (sha256_bytes(tok_b.encode()), tenant["tenantId"], tenant["userId"], ws_b),
+        )
+    u2_tenant = admin.add_user(pg.owner, tenant["tenantId"])
+    user2 = u2_tenant["userId"]
+    ws_u2 = u2_tenant["workspaceId"]
+    other_tenant = admin.provision_tenant(pg.owner)
+
+    h_a = {"Authorization": f"Bearer {tenant['token']}"}
+    h_b = {"Authorization": f"Bearer {tok_b}"}
+
+    store = PostgresDevStore(dbs["api"])
+    store.create_project(
+        tenant_id=tenant["tenantId"],
+        owner_user_id=tenant["userId"],
+        workspace_id=tenant["workspaceId"],
+        project_id="proj-ws-a",
+        name="Workspace A Project",
+        repository="org/ws-a-app",
+    )
+    cycle_a, _, _, _, cy_a_obj = _seed_code_ready_cycle(dbs, tenant, project_id="proj-ws-a", repository="org/ws-a-app")
+
+    app = create_app(dbs["api"])
+    with TestClient(app) as client:
+        # 1. Cross-workspace token (same tenant, same user, different workspace_id) MUST NOT see or mutate Workspace A resources
+        assert client.get("/v1/development/projects", headers=h_b).json()["items"] == []
+        assert client.get("/v1/development/projects/proj-ws-a", headers=h_b).status_code == 404
+        assert client.get("/v1/development/cycles", headers=h_b).json()["items"] == []
+        assert client.get(f"/v1/development/cycles/{cycle_a}", headers=h_b).status_code == 404
+        assert client.get(f"/v1/development/cycles/{cycle_a}/reviews", headers=h_b).status_code == 404
+        assert client.get(f"/v1/development/cycles/{cycle_a}/debug-evidence", headers=h_b).status_code == 404
+        assert client.get("/v1/development/projects/proj-ws-a/integration-receipts", headers=h_b).status_code == 404
+        assert (
+            client.post(
+                f"/v1/development/cycles/{cycle_a}/previews",
+                headers=h_b,
+                json={"targetPort": 39100},
+            ).status_code
+            == 404
+        )
+
+        # 2. Request body > 64 KiB rejected with 413 BODY_TOO_LARGE
+        oversized_payload = json.dumps({"name": "x" * 70_000, "repository": "org/ws-a-app"}).encode("utf-8")
+        r_413 = client.post(
+            "/v1/development/projects",
+            headers={**h_a, "Content-Type": "application/json"},
+            content=oversized_payload,
+        )
+        assert r_413.status_code == 413 and r_413.json()["detail"]["error"] == "BODY_TOO_LARGE"
+
+        # 3. Inactive workspace fails closed on write (403)
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.workspaces SET disabled_at=now() WHERE tenant_id=%s AND id=%s",
+                (tenant["tenantId"], ws_b),
+            )
+        r_dis = client.post(
+            "/v1/development/projects",
+            headers=h_b,
+            json={"name": "Disabled WS Proj", "repository": "org/ws-b-app"},
+        )
+        assert r_dis.status_code == 403
+        with dbs["owner"].tx() as c:
+            c.execute(
+                "UPDATE agent.workspaces SET disabled_at=NULL WHERE tenant_id=%s AND id=%s",
+                (tenant["tenantId"], ws_b),
+            )
+
+    # 4. PreviewBroker: same target_port by User 2 in same tenant (or another tenant) MUST NOT stop User 1's instance or lease
+    broker = PreviewBroker(dbs["api"])
+    inst_a = _register_test_preview_instance(broker, cy_a_obj, target_port=39123, generation=1)
+    lease_a, tok_a = broker.issue_lease(cy_a_obj, target_port=39123, preview_instance_id=inst_a)
+
+    # Seed user2 project + cycle in same tenant, register SAME target_port=39123
+    store.create_project(
+        tenant_id=tenant["tenantId"],
+        owner_user_id=user2,
+        workspace_id=ws_u2,
+        project_id="proj-u2",
+        name="User 2 App",
+        repository="org/u2-app",
+    )
+    _, _, _, _, cy_u2_obj = _seed_code_ready_cycle(dbs, u2_tenant, project_id="proj-u2", repository="org/u2-app")
+    inst_u2 = _register_test_preview_instance(broker, cy_u2_obj, target_port=39123, generation=1)
+    assert inst_u2 != inst_a
+
+    # User 1's instance and lease MUST STILL be active!
+    det_a = broker.verify_lease_details(
+        tenant["tenantId"], tenant["userId"], lease_a, tok_a, 39123, expected_cycle_id=cycle_a
+    )
+    assert det_a.instance_id == inst_a
+
+    # Cross-tenant same target_port=39123 MUST ALSO succeed (no global cross-tenant uniqueness collision)!
+    store.create_project(
+        tenant_id=other_tenant["tenantId"],
+        owner_user_id=other_tenant["userId"],
+        workspace_id=other_tenant["workspaceId"],
+        project_id="proj-other-port",
+        name="Other Tenant App",
+        repository="org/other-port-app",
+    )
+    _, _, _, _, cy_ot_obj = _seed_code_ready_cycle(
+        dbs, other_tenant, project_id="proj-other-port", repository="org/other-port-app"
+    )
+    inst_ot = _register_test_preview_instance(broker, cy_ot_obj, target_port=39123, generation=1)
+    assert inst_ot != inst_a
+
+    # Cross-workspace lease verification MUST fail closed
+    with pytest.raises(ScopeDenied, match="different workspace"):
+        broker.verify_lease_details(
+            tenant["tenantId"], tenant["userId"], lease_a, tok_a, 39123, expected_workspace_id=ws_b
+        )
+
+
+def test_round5_sentinel_dev_pr_read_path_validation(dbs: dict[str, Database], tenant: dict[str, str]) -> None:
+    """R5-02: Sentinel rejects path traversal, CRLF, %2e%2e, and wildcard None on dev_github_pr GET permits."""
+    cfg = EgressConfig.from_json(
+        json.dumps(
+            {
+                "destinations": {
+                    "github-api": {
+                        "scheme": "http",
+                        "host": "api.github.test",
+                        "port": 18443,
+                        "methods": ["GET", "POST"],
+                        "allow_private": ["127.0.0.1/32"],
+                        "identities": ["tool_gateway"],
+                    }
+                }
+            }
+        ),
+        production=False,
+    )
+    sentinel = Sentinel(dbs["sentinel"], cfg, os.urandom(32))
+    pr_args = canonical_pr_request(
+        project_id="proj-sec-1",
+        cycle_id="cy-sec-1",
+        repository="org/approved-repo",
+        branch="feat/p7-demo",
+        head_sha="a" * 40,
+        base_branch="main",
+        title="Sec PR",
+        body="Body",
+        draft=True,
+    )
+    store_inst = PostgresDevStore(dbs["api"])
+    binding_id = _seed_repository_binding(dbs, tenant, repository="org/approved-repo", approved_branch="feat/p7-demo")
+    store_inst.create_project(
+        tenant_id=tenant["tenantId"],
+        owner_user_id=tenant["userId"],
+        workspace_id=tenant["workspaceId"],
+        project_id="proj-sec-1",
+        name="Sec App",
+        repository="org/approved-repo",
+        repository_binding_id=binding_id,
+        github_api_base="http://api.github.test:18443",
+    )
+    _, _, _, claim, _ = _seed_code_ready_cycle(
+        dbs, tenant, project_id="proj-sec-1", repository="org/approved-repo", profile="development"
+    )
+    # Seed a SENDING dev_github_pr intent directly
+    intent_id = uuid7()
+    req_sha = pr_request_sha256(pr_args)
+    with dbs["owner"].tx() as c:
+        c.execute(
+            "INSERT INTO agent.tool_intents(tenant_id, id, task_id, run_id, stream, invocation_key, tool_key,"
+            " risk_class, status_code, goal_revision, request_sha256, safe_arguments_json)"
+            " VALUES (%s,%s,%s,%s,'main',%s,'dev_github_pr','external_irreversible','SENDING',%s,%s,%s)",
+            (
+                tenant["tenantId"],
+                intent_id,
+                claim.task_id,
+                claim.run_id,
+                f"call-{uuid7()[:8]}",
+                claim.goal_revision,
+                req_sha,
+                json.dumps(pr_args),
+            ),
+        )
+
+    # Traversal, %2e, CRLF, and non-PR endpoint paths MUST be rejected
+    for bad_path in (
+        "/repos/org/approved-repo/../../other/secret/pulls",
+        "/repos/org/approved-repo/%2e%2e/other/pulls",
+        "/repos/org/approved-repo/pulls\r\nX-Inject: 1",
+        "/repos/org/approved-repo/secrets/actions",
+    ):
+        with pytest.raises(RpcError):
+            sentinel.authorize_dev_pr_read(
+                tenant["tenantId"], tenant["userId"], intent_id, "http", "api.github.test", 18443, target_path=bad_path
+            )
+        with pytest.raises(RpcError):
+            sentinel.authorize_reconcile(
+                tenant["tenantId"], intent_id, "http", "api.github.test", 18443, target_path=bad_path
+            )
+
+    # Wildcard target_path=None MUST be rejected for dev_github_pr
+    with pytest.raises(RpcError):
+        sentinel.authorize_reconcile(tenant["tenantId"], intent_id, "http", "api.github.test", 18443, target_path=None)
+    with pytest.raises(RpcError):
+        sentinel.authorize(claim, intent_id, "http", "api.github.test", 18443, "GET", target_path=None)
+
+    # Valid path succeeds
+    ok_permit = sentinel.authorize_dev_pr_read(
+        tenant["tenantId"],
+        tenant["userId"],
+        intent_id,
+        "http",
+        "api.github.test",
+        18443,
+        target_path="/repos/org/approved-repo/pulls/42",
+    )
+    assert ok_permit.startswith(f"{tenant['tenantId']}.")

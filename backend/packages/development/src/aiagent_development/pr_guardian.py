@@ -12,11 +12,25 @@ Hardens P1-09, R2-08, and R3-10:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from .contracts import ProjectScope, ScopeDenied, require_sha
+
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,255}$")
+
+
+def _is_valid_branch_name(branch: str) -> bool:
+    if not _SAFE_BRANCH_RE.fullmatch(branch) or branch.startswith(("/", "-")) or branch.endswith("/"):
+        return False
+    lowered = branch.lower()
+    if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered or "%00" in lowered:
+        return False
+    segs = branch.split("/")
+    return not any(s in ("", ".", "..") for s in segs)
+
 
 _FAIL_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "cancelled", "stale"})
 _KNOWN_CONCLUSIONS = _FAIL_CONCLUSIONS | {"success", "neutral", "skipped"}
@@ -359,7 +373,11 @@ class PrGuardian:
         self, scope: ProjectScope, intent_ref: str, head_sha: str
     ) -> tuple[dict[str, Any] | None, bool]:
         """Fetch and paginate GitHub commit statuses, failing closed if total_count exceeds fetched items (R4-07)."""
-        st_status, status_data = self._read(scope, intent_ref, f"/repos/{scope.repository}/commits/{head_sha}/status")
+        st_status, status_data = self._read(
+            scope,
+            intent_ref,
+            f"/repos/{scope.repository}/commits/{head_sha}/status?per_page={_PER_PAGE}&page=1",
+        )
         if st_status != 200 or not isinstance(status_data, dict):
             return None, False
         raw_statuses = status_data.get("statuses")
@@ -391,6 +409,18 @@ class PrGuardian:
             True,
         )
 
+    def _resolve_base_branch_checks(
+        self, scope: ProjectScope, intent_ref: str, pr_data: dict[str, Any], base_branch: str | None
+    ) -> tuple[tuple[RequiredCheckRule, ...], bool]:
+        resolved_base = base_branch
+        if not resolved_base and isinstance(pr_data.get("base"), dict):
+            raw_ref = pr_data["base"].get("ref")
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                resolved_base = raw_ref.strip()
+        if resolved_base is not None and not _is_valid_branch_name(resolved_base):
+            return (), False
+        return self._fetch_branch_protection_checks(scope, intent_ref, resolved_base)
+
     def inspect_pr(
         self,
         *,
@@ -410,13 +440,7 @@ class PrGuardian:
         if st_pr != 200 or not isinstance(pr_data, dict):
             return GuardianEvaluation("UNKNOWN", (), tuple(required_checks), None, "unknown", False, False)
 
-        resolved_base = base_branch
-        if not resolved_base and isinstance(pr_data.get("base"), dict):
-            raw_ref = pr_data["base"].get("ref")
-            if isinstance(raw_ref, str) and raw_ref.strip():
-                resolved_base = raw_ref.strip()
-
-        bp_rules, bp_ok = self._fetch_branch_protection_checks(scope, intent_ref, resolved_base)
+        bp_rules, bp_ok = self._resolve_base_branch_checks(scope, intent_ref, pr_data, base_branch)
 
         all_runs: list[dict[str, Any]] = []
         total_count: int | None = None

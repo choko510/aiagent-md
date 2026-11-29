@@ -1,10 +1,10 @@
 """DEV-09 FastAPI routes for Autonomous Software Development (Projects, Cycles, Design/Demo, Previews, Debug, PRs).
 
-Hardened against PR #122 Round 1 & Round 2 reviews (R2-01..R2-13):
-- Zero Tool Gateway DB credentials in API: mutating PR dispatches and reconciliations route exclusively through
-  authenticated ToolGateway RPC (`AIAGENT_TOOL_GATEWAY_ENDPOINT` + `AIAGENT_API_TOOL_RPC_KEY`), while PR Guardian
-  reads route exclusively through authenticated Sentinel RPC (`AIAGENT_SENTINEL_ENDPOINT` + `AIAGENT_API_SENTINEL_RPC_KEY`).
-- Browser Debugger routes strictly through PR #110 OS-isolated Sandbox Cell (`preview.debug` RPC + signed Grant).
+Hardened against PR #122 Round 1..5 reviews:
+- Zero Tool Gateway DB credentials or GitHub binding tokens in API: mutating PR dispatches, reconciliations, and
+  PR Guardian GitHub reads route exclusively through authenticated ToolGateway RPC
+  (`AIAGENT_TOOL_GATEWAY_ENDPOINT` + `AIAGENT_API_TOOL_RPC_KEY`).
+- Browser Debugger routes strictly through ToolGateway (`tool.preview_debug` -> signed `PreviewCapability` to Sandbox Cell).
 - Repository Binding is verified in PostgreSQL (`agent.verify_dev_repository_binding`) before project creation or PR dispatch.
 - Preflight intent & approval validation runs BEFORE `begin_pr_record` so invalid/tampered requests never consume an intent.
 - Reconcile refuses `FAILED` records and delegates strictly to ToolGateway's canonical CAS reconciler.
@@ -19,7 +19,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from aiagent_core import config
+from aiagent_core import config, control
 from aiagent_core.commands import Scope
 from aiagent_core.db import Database
 from aiagent_core.events import append_event
@@ -36,7 +36,7 @@ from aiagent_development.contracts import (
     StateConflict,
     require_sha,
 )
-from aiagent_development.github_egress import GitHubReadClient, canonical_pr_request, pr_request_sha256
+from aiagent_development.github_egress import canonical_pr_request, pr_request_sha256
 from aiagent_development.pg_store import PostgresCycleStore, PreviewBroker
 from aiagent_development.pr_guardian import PrGuardian
 from aiagent_development.store import PostgresDevStore
@@ -48,8 +48,13 @@ from fastapi.responses import JSONResponse
 _SYNTHETIC_DEMO_ACTIONS = frozenset({"click_demo", "toggle_theme", "switch_viewport"})
 
 
+_MAX_JSON_BODY_BYTES = 65_536
+
+
 async def _parse_json_obj(request: Request) -> dict[str, Any]:
     raw = await request.body()
+    if len(raw) > _MAX_JSON_BODY_BYTES:
+        raise HTTPException(413, detail={"error": "BODY_TOO_LARGE"})
     try:
         body = json.loads(raw) if raw else {}
     except ValueError:
@@ -90,22 +95,53 @@ def register_development_routes(
     dev_debug_probe_fn: Any = None,
     tool_gateway: Any = None,
 ) -> None:
+    del sentinel, egress_proxy
+
     def _store() -> PostgresDevStore:
         return PostgresDevStore(get_db())
 
     def _previews() -> PreviewBroker:
         return PreviewBroker(get_db())
 
-    def _github_reader(github_api_base: str, *, repository_binding_id: str | None) -> Any:
+    def _read_pr_via_gateway(scope: ProjectScope, intent_ref: str, path: str) -> tuple[int, Any]:
         if dev_github_client is not None:
-            return dev_github_client
-        return GitHubReadClient(
-            db=get_db(),
-            github_api_base=github_api_base,
-            repository_binding_id=repository_binding_id,
-            sentinel=sentinel,
-            egress_proxy=egress_proxy,
-        )
+            return tuple(dev_github_client.read_get(scope, intent_ref, path))  # type: ignore[return-value]
+        try:
+            if tool_gateway is not None:
+                res = asyncio.run(
+                    tool_gateway.dispatch_dev_pr_read(
+                        tenant_id=scope.tenant_id,
+                        owner_user_id=scope.owner_user_id,
+                        workspace_id=scope.workspace_id,
+                        project_id=scope.project_id,
+                        intent_id=intent_ref,
+                        repository=scope.repository,
+                        branch=scope.branch,
+                        path=path,
+                    )
+                )
+            else:
+                cli = _resolve_tool_gateway_rpc()
+                res = asyncio.run(
+                    cli.call(
+                        "tool.dev_pr_read",
+                        {
+                            "tenantId": scope.tenant_id,
+                            "ownerUserId": scope.owner_user_id,
+                            "workspaceId": scope.workspace_id,
+                            "projectId": scope.project_id,
+                            "intentId": intent_ref,
+                            "repository": scope.repository,
+                            "branch": scope.branch,
+                            "path": path,
+                        },
+                    )
+                )
+        except RpcError as exc:
+            if exc.code == "EFFECT_UNKNOWN":
+                raise EffectUnknown(str(exc)) from None
+            raise ScopeDenied(str(exc)) from None
+        return int(res["status"]), res["body"]
 
     async def _dispatch_pr_via_gateway(
         *,
@@ -215,7 +251,11 @@ def register_development_routes(
     @app.get("/v1/development/projects")
     async def list_dev_projects(s: Scope = Depends(scope_dep), limit: int = 50) -> dict[str, Any]:  # noqa: B008
         items = await asyncio.to_thread(
-            _store().list_projects, tenant_id=s.tenant_id, owner_user_id=s.user_id, limit=limit
+            _store().list_projects,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            workspace_id=s.workspace_id,
+            limit=limit,
         )
         return {"schemaVersion": "1.0", "items": items}
 
@@ -245,15 +285,29 @@ def register_development_routes(
     async def get_dev_project(project_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
         st = _store()
         proj = await asyncio.to_thread(
-            st.get_project, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=project_id
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
         )
         if proj is None:
             raise HTTPException(404)
         cycles = await asyncio.to_thread(
-            st.list_cycles, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=project_id, limit=50
+            st.list_cycles,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
+            limit=50,
         )
         prs = await asyncio.to_thread(
-            st.list_pr_records, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=project_id, limit=50
+            st.list_pr_records,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
+            limit=50,
         )
         return {"schemaVersion": "1.0", "project": proj, "cycles": cycles, "prRecords": prs}
 
@@ -269,6 +323,7 @@ def register_development_routes(
             tenant_id=s.tenant_id,
             owner_user_id=s.user_id,
             project_id=projectId,
+            workspace_id=s.workspace_id,
             limit=limit,
         )
         return {"schemaVersion": "1.0", "items": items}
@@ -276,21 +331,39 @@ def register_development_routes(
     @app.get("/v1/development/cycles/{cycle_id}")
     async def get_dev_cycle(cycle_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
         st = _store()
-        cycle = await asyncio.to_thread(st.get_cycle, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id)
+        cycle = await asyncio.to_thread(
+            st.get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
+        )
         if cycle is None:
             raise HTTPException(404)
         designs = await asyncio.to_thread(
-            st.list_design_decisions, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            st.list_design_decisions,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
         findings = await asyncio.to_thread(
-            st.list_debug_findings, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            st.list_debug_findings,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
         return {"schemaVersion": "1.0", "cycle": cycle, "designDecisions": designs, "debugFindings": findings}
 
     @app.get("/v1/development/cycles/{cycle_id}/reviews")
     async def get_dev_cycle_reviews(cycle_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
         cycle = await asyncio.to_thread(
-            _store().get_cycle, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            _store().get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
         if cycle is None:
             raise HTTPException(404)
@@ -335,6 +408,7 @@ def register_development_routes(
                 design_policy=body.get("designPolicy"),
                 demo_acceptance_policy=body.get("demoAcceptancePolicy"),
                 recommended_candidate_id=body.get("recommendedCandidateId"),
+                workspace_id=s.workspace_id,
             )
         except DevelopmentError as exc:
             _raise_dev_http(exc)
@@ -361,6 +435,7 @@ def register_development_routes(
                 demo_render_artifact_id=body.get("demoRenderArtifactId"),
                 demo_artifact_ref=body.get("demoArtifactRef"),
                 demo_artifact_sha256=body.get("demoArtifactSha256"),
+                workspace_id=s.workspace_id,
             )
         except DevelopmentError as exc:
             _raise_dev_http(exc)
@@ -384,6 +459,7 @@ def register_development_routes(
                 decision=decision,
                 demo_snapshot_digest=digest,
                 feedback=body.get("feedback"),
+                workspace_id=s.workspace_id,
             )
         except DevelopmentError as exc:
             _raise_dev_http(exc)
@@ -407,15 +483,19 @@ def register_development_routes(
         if preview_instance_id is not None and not is_uuid7(str(preview_instance_id)):
             raise HTTPException(422, detail={"error": "INVALID_PREVIEW_INSTANCE_ID"})
         cy_dto = await asyncio.to_thread(
-            _store().get_cycle, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            _store().get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
-        if cy_dto is None:
+        if cy_dto is None or cy_dto["workspaceId"] != s.workspace_id:
             raise HTTPException(404)
         proj_scope = ProjectScope(
             tenant_id=s.tenant_id,
             owner_user_id=s.user_id,
             project_id=cy_dto["projectId"],
-            workspace_id=cy_dto["workspaceId"],
+            workspace_id=s.workspace_id,
             repository=cy_dto["repository"],
             branch=cy_dto["branch"],
             base_sha=cy_dto["baseSha"],
@@ -448,7 +528,16 @@ def register_development_routes(
         body = await _parse_json_obj(request)
         action = str(body.get("action") or "").strip()
         if action == "revoke":
-            revoked = await asyncio.to_thread(_previews().revoke_lease, s.tenant_id, s.user_id, lease_id)
+            try:
+                revoked = await asyncio.to_thread(
+                    _previews().revoke_lease,
+                    s.tenant_id,
+                    s.user_id,
+                    lease_id,
+                    workspace_id=s.workspace_id,
+                )
+            except DevelopmentError as exc:
+                _raise_dev_http(exc)
             if not revoked:
                 raise HTTPException(404)
 
@@ -457,8 +546,8 @@ def register_development_routes(
                     meta = c.execute(
                         "SELECT cy.task_id, cy.run_id FROM agent.preview_leases l"
                         " JOIN agent.dev_cycles cy ON cy.tenant_id=l.tenant_id AND cy.id=l.cycle_id"
-                        " WHERE l.tenant_id=%s AND l.id=%s AND l.owner_user_id=%s",
-                        (s.tenant_id, lease_id, s.user_id),
+                        " WHERE l.tenant_id=%s AND l.id=%s AND l.owner_user_id=%s AND l.workspace_id=%s",
+                        (s.tenant_id, lease_id, s.user_id, s.workspace_id),
                     ).fetchone()
                     if meta is not None:
                         append_event(
@@ -491,6 +580,7 @@ def register_development_routes(
                 token,
                 raw_port,
                 expected_cycle_id=expected_cycle_id,
+                expected_workspace_id=s.workspace_id,
             )
         except DevelopmentError as exc:
             _raise_dev_http(exc)
@@ -533,12 +623,26 @@ def register_development_routes(
         if not isinstance(revoke_after, bool):
             raise HTTPException(422, detail={"error": "REVOKE_AFTER_MUST_BE_BOOLEAN"})
         cy_dto = await asyncio.to_thread(
-            _store().get_cycle, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            _store().get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
         if cy_dto is None:
             raise HTTPException(404)
         try:
             if dev_debug_probe_fn is not None:
+                await asyncio.to_thread(
+                    _previews().verify_lease_details,
+                    s.tenant_id,
+                    s.user_id,
+                    lease_id,
+                    token,
+                    raw_port,
+                    expected_cycle_id=cycle_id,
+                    expected_workspace_id=s.workspace_id,
+                )
                 dbg = AutonomousBrowserDebugger(_previews())
                 report = await asyncio.to_thread(
                     dbg.debug_preview,
@@ -565,6 +669,7 @@ def register_development_routes(
                     token,
                     raw_port,
                     expected_cycle_id=cycle_id,
+                    expected_workspace_id=s.workspace_id,
                 )
                 report = await _dispatch_preview_debug_via_gateway(
                     tenant_id=s.tenant_id,
@@ -585,6 +690,7 @@ def register_development_routes(
                 cycle_id=cycle_id,
                 preview_lease_id=lease_id,
                 report=report,
+                workspace_id=s.workspace_id,
             )
         except DevelopmentError as exc:
             _raise_dev_http(exc)
@@ -606,12 +712,20 @@ def register_development_routes(
     @app.get("/v1/development/cycles/{cycle_id}/debug-evidence")
     async def list_dev_debug_evidence(cycle_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
         cycle = await asyncio.to_thread(
-            _store().get_cycle, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            _store().get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
         if cycle is None:
             raise HTTPException(404)
         items = await asyncio.to_thread(
-            _store().list_debug_findings, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id
+            _store().list_debug_findings,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
         )
         return {"schemaVersion": "1.0", "items": items}
 
@@ -624,12 +738,21 @@ def register_development_routes(
     ) -> dict[str, Any]:
         st = _store()
         proj = await asyncio.to_thread(
-            st.get_project, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=project_id
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
         )
         if proj is None:
             raise HTTPException(404)
         items = await asyncio.to_thread(
-            st.list_pr_records, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=project_id, limit=limit
+            st.list_pr_records,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
+            limit=limit,
         )
         return {"schemaVersion": "1.0", "items": items}
 
@@ -664,11 +787,21 @@ def register_development_routes(
 
         st = _store()
         proj = await asyncio.to_thread(
-            st.get_project, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=project_id
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
         )
         if proj is None:
             raise HTTPException(404)
-        cycle = await asyncio.to_thread(st.get_cycle, tenant_id=s.tenant_id, owner_user_id=s.user_id, cycle_id=cycle_id)
+        cycle = await asyncio.to_thread(
+            st.get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
+        )
         if cycle is None or cycle["projectId"] != project_id:
             raise HTTPException(404)
         if cycle["phase"] != "CODE_READY" or cycle["commitSha"] != expected_head_sha:
@@ -691,15 +824,18 @@ def register_development_routes(
         # requests NEVER consume or poison the intent slot!
         def _preflight() -> dict[str, Any] | None:
             with get_db().tx(tenant=s.tenant_id) as c:
+                if not control.scope_active(c, s.tenant_id, s.user_id, s.workspace_id):
+                    raise ScopeDenied("workspace scope inactive")
                 prior = c.execute(
-                    "SELECT * FROM agent.dev_pr_records"
-                    " WHERE tenant_id=%s AND (idempotency_key=%s OR intent_id=%s)"
-                    " ORDER BY created_at ASC LIMIT 1",
+                    "SELECT r.*, p.workspace_id AS proj_workspace_id FROM agent.dev_pr_records r"
+                    " JOIN agent.dev_projects p ON p.tenant_id=r.tenant_id AND p.id=r.project_id"
+                    " WHERE r.tenant_id=%s AND (r.idempotency_key=%s OR r.intent_id=%s)"
+                    " ORDER BY r.created_at ASC LIMIT 1",
                     (s.tenant_id, idem_key, intent_id),
                 ).fetchone()
                 if prior is not None:
-                    if str(prior["owner_user_id"]) != s.user_id:
-                        raise ScopeDenied("pr record belongs to another owner")
+                    if str(prior["owner_user_id"]) != s.user_id or str(prior["proj_workspace_id"]) != s.workspace_id:
+                        raise ScopeDenied("pr record belongs to another owner or workspace")
                     return {"existing": dict(prior)}
                 if not proj.get("repositoryBindingId"):
                     raise ScopeDenied("REPOSITORY_BINDING_REQUIRED")
@@ -761,7 +897,11 @@ def register_development_routes(
 
         if pre is not None:
             prior_rec = await asyncio.to_thread(
-                st.get_pr_record, tenant_id=s.tenant_id, owner_user_id=s.user_id, record_id=str(pre["existing"]["id"])
+                st.get_pr_record,
+                tenant_id=s.tenant_id,
+                owner_user_id=s.user_id,
+                record_id=str(pre["existing"]["id"]),
+                workspace_id=s.workspace_id,
             )
             assert prior_rec is not None
             if prior_rec["effectStatus"] in ("EFFECT_UNKNOWN", "PENDING"):
@@ -801,6 +941,7 @@ def register_development_routes(
                 git_push_receipt_ref=cycle.get("pushReceipt"),
                 required_checks=merged_req_checks,
                 max_repair_attempts=max_repairs,
+                workspace_id=s.workspace_id,
             )
         except DevelopmentError as exc:
             _raise_dev_http(exc)
@@ -904,7 +1045,11 @@ def register_development_routes(
             raise HTTPException(404)
         st = _store()
         rec = await asyncio.to_thread(
-            st.get_pr_record, tenant_id=s.tenant_id, owner_user_id=s.user_id, record_id=pr_record_id
+            st.get_pr_record,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            record_id=pr_record_id,
+            workspace_id=s.workspace_id,
         )
         if rec is None:
             raise HTTPException(404)
@@ -942,17 +1087,21 @@ def register_development_routes(
         if it_row is None or str(it_row["status_code"]) != "CONFIRMED" or not res_json.get("prNumber"):
             return {"schemaVersion": "1.0", "reconciled": False, "prRecord": rec}
 
-        updated = await asyncio.to_thread(
-            st.settle_pr_record,
-            tenant_id=s.tenant_id,
-            owner_user_id=s.user_id,
-            record_id=rec["id"],
-            effect_status="CONFIRMED",
-            pr_number=int(res_json["prNumber"]),
-            pr_url=str(res_json.get("prUrl") or ""),
-            ci_state="PENDING",
-            event_kind="dev.pr_reconciled",
-        )
+        try:
+            updated = await asyncio.to_thread(
+                st.settle_pr_record,
+                tenant_id=s.tenant_id,
+                owner_user_id=s.user_id,
+                record_id=rec["id"],
+                effect_status="CONFIRMED",
+                pr_number=int(res_json["prNumber"]),
+                pr_url=str(res_json.get("prUrl") or ""),
+                ci_state="PENDING",
+                event_kind="dev.pr_reconciled",
+                workspace_id=s.workspace_id,
+            )
+        except DevelopmentError as exc:
+            _raise_dev_http(exc)
         return {"schemaVersion": "1.0", "reconciled": True, "prRecord": updated}
 
     @app.post("/v1/development/prs/{pr_record_id}/guardian-check")
@@ -969,14 +1118,22 @@ def register_development_routes(
             raise HTTPException(422, detail={"error": "CLAIM_REPAIR_MUST_BE_BOOLEAN"})
         st = _store()
         rec = await asyncio.to_thread(
-            st.get_pr_record, tenant_id=s.tenant_id, owner_user_id=s.user_id, record_id=pr_record_id
+            st.get_pr_record,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            record_id=pr_record_id,
+            workspace_id=s.workspace_id,
         )
         if rec is None:
             raise HTTPException(404)
         if not rec["prNumber"] or not rec["intentId"]:
             raise HTTPException(409, detail={"error": "PR_NOT_CONFIRMED_YET"})
         proj = await asyncio.to_thread(
-            st.get_project, tenant_id=s.tenant_id, owner_user_id=s.user_id, project_id=rec["projectId"]
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=rec["projectId"],
+            workspace_id=s.workspace_id,
         )
         if proj is None:
             raise HTTPException(404)
@@ -996,8 +1153,7 @@ def register_development_routes(
             if isinstance(x, str) and x.strip()
         ]
         effective_required_checks = list(dict.fromkeys([*policy_checks, *rec["requiredChecks"]]))
-        gh_reader = _github_reader(proj["githubApiBase"] or "", repository_binding_id=proj.get("repositoryBindingId"))
-        guardian = PrGuardian(gh_reader.read_get)
+        guardian = PrGuardian(_read_pr_via_gateway)
         try:
             ev = await asyncio.to_thread(
                 guardian.inspect_pr,
@@ -1014,24 +1170,29 @@ def register_development_routes(
             _raise_dev_http(exc)
 
         repair_claimed = False
-        if claim_repair and ev.ci_state in ("FAIL", "CONFLICT"):
-            updated, repair_claimed = await asyncio.to_thread(
-                st.claim_guardian_repair_slot,
-                tenant_id=s.tenant_id,
-                owner_user_id=s.user_id,
-                record_id=rec["id"],
-                ci_state=ev.ci_state,
-            )
-        else:
-            updated = await asyncio.to_thread(
-                st.settle_pr_record,
-                tenant_id=s.tenant_id,
-                owner_user_id=s.user_id,
-                record_id=rec["id"],
-                effect_status=rec["effectStatus"],
-                ci_state=ev.ci_state,
-                event_kind="dev.guardian_escalated" if ev.escalated else "dev.pr_reconciled",
-            )
+        try:
+            if claim_repair and ev.ci_state in ("FAIL", "CONFLICT"):
+                updated, repair_claimed = await asyncio.to_thread(
+                    st.claim_guardian_repair_slot,
+                    tenant_id=s.tenant_id,
+                    owner_user_id=s.user_id,
+                    record_id=rec["id"],
+                    ci_state=ev.ci_state,
+                    workspace_id=s.workspace_id,
+                )
+            else:
+                updated = await asyncio.to_thread(
+                    st.settle_pr_record,
+                    tenant_id=s.tenant_id,
+                    owner_user_id=s.user_id,
+                    record_id=rec["id"],
+                    effect_status=rec["effectStatus"],
+                    ci_state=ev.ci_state,
+                    event_kind="dev.guardian_escalated" if ev.escalated else "dev.pr_reconciled",
+                    workspace_id=s.workspace_id,
+                )
+        except DevelopmentError as exc:
+            _raise_dev_http(exc)
         return {
             "schemaVersion": "1.0",
             "prRecord": updated,

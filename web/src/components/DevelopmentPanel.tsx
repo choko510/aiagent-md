@@ -295,7 +295,17 @@ export default function DevelopmentPanel({
                   <div className="action-row">
                     <button
                       type="button"
-                      disabled={busy || !latestDesign.selectedCandidateId || !latestDesign.demoSnapshotDigest}
+                      disabled={
+                        busy ||
+                        !latestDesign.selectedCandidateId ||
+                        !latestDesign.demoSnapshotDigest ||
+                        !latestDesign.demoRenderArtifactId
+                      }
+                      title={
+                        !latestDesign.demoRenderArtifactId
+                          ? "レンダリング済み Demo 証跡 (demoRenderArtifactId) が未紐付けのため承認できません"
+                          : undefined
+                      }
                       onClick={() =>
                         void onDecideDemo(
                           activeCycle.id,
@@ -381,7 +391,7 @@ export default function DevelopmentPanel({
                     {pr.maxRepairAttempts}
                   </div>
                   <div className="action-row">
-                    {pr.effectStatus === "EFFECT_UNKNOWN" && (
+                    {(pr.effectStatus === "EFFECT_UNKNOWN" || pr.effectStatus === "PENDING") && (
                       <button type="button" disabled={busy} onClick={() => void onReconcilePr(pr.id)}>
                         Reconcile (照合)
                       </button>

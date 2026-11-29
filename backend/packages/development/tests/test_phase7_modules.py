@@ -696,7 +696,7 @@ def test_dev11_pr_guardian_evaluation_and_repair_ceiling() -> None:
                     {"name": "ruleset-gate", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
                 ],
             }
-        if path.endswith("/status"):
+        if "/status?" in path or path.endswith("/status"):
             return 200, {"statuses": [{"context": "legacy/ci", "state": "success"}]}
         return 404, {}
 
@@ -714,7 +714,7 @@ def test_dev11_pr_guardian_evaluation_and_repair_ceiling() -> None:
     assert any("page=2" in p for p in seen_paths)
     assert any("protection/required_status_checks" in p for p in seen_paths)
     assert any("/rules/branches/main" in p for p in seen_paths)
-    assert any(p.endswith("/status") for p in seen_paths)
+    assert any("/status?per_page=100&page=1" in p for p in seen_paths)
 
     # R3-10: Protected branch where protection returns 404 and rulesets return [] (permission gap) MUST fail closed as UNKNOWN!
     def _fake_protected_404(scope: ProjectScope, intent_ref: str, path: str) -> tuple[int, object]:
@@ -732,7 +732,7 @@ def test_dev11_pr_guardian_evaluation_and_repair_ceiling() -> None:
                 "total_count": 1,
                 "check_runs": [{"name": "static", "status": "completed", "conclusion": "success"}],
             }
-        if path.endswith("/status"):
+        if "/status?" in path or path.endswith("/status"):
             return 200, {"statuses": []}
         return 404, {}
 
@@ -811,3 +811,73 @@ def test_dev11_pr_guardian_evaluation_and_repair_ceiling() -> None:
             max_repair_attempts=3,
         )
         assert ev_bad_ms.ci_state == "UNKNOWN" and ev_bad_ms.merge_readiness == expected_mr
+
+
+def test_round5_pr_guardian_status_page1_50_items_and_untrusted_base_ref() -> None:
+    """R5-02/R5-07: Page 1 of commit statuses passes per_page=100&page=1 (50 statuses kept), and untrusted base.ref traversal fails closed."""
+    sha = "d" * 40
+    scope = ProjectScope("t1", "u1", "p1", "w1", "org/demo", "feat/x", sha, "1")
+    seen: list[str] = []
+
+    def _read_50_statuses(_scope: ProjectScope, _intent: str, path: str) -> tuple[int, object]:
+        seen.append(path)
+        if path.endswith("/pulls/9"):
+            return 200, {"mergeable": True, "mergeable_state": "clean", "head": {"sha": sha}, "base": {"ref": "main"}}
+        if path == "/repos/org/demo/branches/main":
+            return 200, {"name": "main", "protected": False}
+        if path in (
+            "/repos/org/demo/branches/main/protection/required_status_checks",
+            "/repos/org/demo/rules/branches/main",
+        ):
+            return 404, {}
+        if "/check-runs?" in path:
+            return 200, {
+                "total_count": 1,
+                "check_runs": [{"name": "static", "status": "completed", "conclusion": "success"}],
+            }
+        if "/status?per_page=100&page=1" in path:
+            statuses = [{"context": f"ctx-{i}", "state": "success"} for i in range(49)]
+            statuses.append({"context": "ctx-50", "state": "failure"})
+            return 200, {"state": "failure", "total_count": 50, "statuses": statuses}
+        return 404, {}
+
+    ev = PrGuardian(_read_50_statuses).inspect_pr(
+        scope=scope,
+        intent_ref="int-1",
+        pr_number=9,
+        head_sha=sha,
+        repair_attempts=0,
+        max_repair_attempts=2,
+        required_checks=("static",),
+    )
+    assert any(p.endswith("/status?per_page=100&page=1") for p in seen)
+    assert ev.ci_state == "FAIL" and "ctx-50" in ev.failing_checks
+
+    # Untrusted base.ref traversal MUST NOT be queried and MUST fail closed as UNKNOWN
+    for bad_ref in ("../secret", "main%2e%2e/x", "main\r\nHost: evil"):
+        queried_paths: list[str] = []
+
+        def _read_bad_ref(_scope: ProjectScope, _intent: str, path: str, *, _bad: str = bad_ref) -> tuple[int, object]:
+            queried_paths.append(path)
+            if path.endswith("/pulls/9"):
+                return 200, {"mergeable": True, "mergeable_state": "clean", "head": {"sha": sha}, "base": {"ref": _bad}}
+            if "/check-runs?" in path:
+                return 200, {
+                    "total_count": 1,
+                    "check_runs": [{"name": "static", "status": "completed", "conclusion": "success"}],
+                }
+            if "/status?" in path:
+                return 200, {"state": "pending", "total_count": 0, "statuses": []}
+            return 404, {}
+
+        ev_bad = PrGuardian(_read_bad_ref).inspect_pr(
+            scope=scope,
+            intent_ref="int-1",
+            pr_number=9,
+            head_sha=sha,
+            repair_attempts=0,
+            max_repair_attempts=2,
+            required_checks=("static",),
+        )
+        assert ev_bad.ci_state == "UNKNOWN"
+        assert not any("/branches/" in p or "/rules/" in p for p in queried_paths)

@@ -15,6 +15,7 @@ from typing import Any
 from aiagent_domain import is_uuid7
 
 GRANT_TTL_S = 120
+_SAFE_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class GrantError(Exception):
@@ -197,6 +198,10 @@ def verify_preview_capability(key: bytes, token: Any, *, now: float | None = Non
     if (
         type(cap.cap_version) is not int
         or cap.cap_version != 1
+        or not isinstance(cap.tenant_id, str)
+        or _SAFE_SCOPE_ID_RE.fullmatch(cap.tenant_id) is None
+        or not isinstance(cap.task_id, str)
+        or _SAFE_SCOPE_ID_RE.fullmatch(cap.task_id) is None
         or not isinstance(cap.capability_id, str)
         or re.fullmatch(r"[A-Za-z0-9_-]{16,128}", cap.capability_id) is None
         or not isinstance(cap.attempt_id, str)

@@ -28,7 +28,49 @@ PERMIT_TTL_S = 60
 _PG_PERMIT_HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_PR_READ_ALLOWED_RE = re.compile(
+    r"^(?:"
+    r"pulls(?:/[1-9][0-9]*)?"
+    r"|commits/[0-9a-fA-F]{7,64}/(?:check-runs|status)"
+    r"|branches/[A-Za-z0-9._/-]+"
+    r"|rules/branches/[A-Za-z0-9._/-]+"
+    r"|git/ref/[A-Za-z0-9._/-]+"
+    r")$"
+)
 _EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _validate_target_path(target_path: str) -> None:
+    if (
+        not isinstance(target_path, str)
+        or not target_path.startswith("/")
+        or len(target_path) > 2048
+        or "\\" in target_path
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target_path)
+    ):
+        raise RpcError("BAD_REQUEST")
+    path_only = target_path.split("?", 1)[0]
+    lowered = path_only.lower()
+    if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered or "%00" in lowered:
+        raise RpcError("BAD_REQUEST")
+    if any(seg in (".", "..") for seg in path_only.split("/")):
+        raise RpcError("BAD_REQUEST")
+
+
+def _validate_dev_github_pr_read_path(repo: str, target_path: str | None) -> str:
+    if not target_path:
+        raise RpcError("BAD_REQUEST")
+    _validate_target_path(target_path)
+    if not _REPO_RE.fullmatch(repo) or any(part in (".", "..") for part in repo.split("/")):
+        raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+    prefix = f"/repos/{repo}/"
+    path_only = target_path.split("?", 1)[0]
+    if not path_only.startswith(prefix):
+        raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+    suffix = path_only[len(prefix) :]
+    if not suffix or "" in suffix.split("/") or _PR_READ_ALLOWED_RE.fullmatch(suffix) is None:
+        raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+    return target_path
 
 
 def _derive_dev_github_pr_binding(safe_args: Any, *, intent_id: str, request_sha256: str) -> tuple[str, str]:
@@ -164,8 +206,8 @@ class Sentinel:
         dest = self.config.match(scheme, host, port)
         if dest is None or not dest.needs_permit or method not in dest.methods or "tool_gateway" not in dest.identities:
             raise RpcError("DESTINATION_NOT_ALLOWED")
-        if target_path is not None and (not target_path.startswith("/") or len(target_path) > 2048):
-            raise RpcError("BAD_REQUEST")
+        if target_path is not None:
+            _validate_target_path(target_path)
         if body_sha256 is not None and _SHA256_HEX_RE.fullmatch(body_sha256) is None:
             raise RpcError("BAD_REQUEST")
         with self.db.tx() as c:
@@ -191,17 +233,22 @@ class Sentinel:
                 raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
             bound_path = target_path
             bound_body_sha = body_sha256
-            if it["tool_key"] == "dev_github_pr" and method != "GET":
-                derived_path, derived_body_sha = _derive_dev_github_pr_binding(
-                    it["safe_arguments_json"],
-                    intent_id=str(intent_id),
-                    request_sha256=str(it["request_sha256"]),
-                )
-                if target_path is not None and target_path != derived_path:
-                    raise RpcError("APPROVAL_INVALID")
-                if body_sha256 is not None and body_sha256 != derived_body_sha:
-                    raise RpcError("APPROVAL_INVALID")
-                bound_path, bound_body_sha = derived_path, derived_body_sha
+            if it["tool_key"] == "dev_github_pr":
+                if method == "GET":
+                    safe_args = it["safe_arguments_json"] if isinstance(it["safe_arguments_json"], dict) else {}
+                    repo = str(safe_args.get("repository") or "")
+                    bound_path = _validate_dev_github_pr_read_path(repo, target_path)
+                else:
+                    derived_path, derived_body_sha = _derive_dev_github_pr_binding(
+                        it["safe_arguments_json"],
+                        intent_id=str(intent_id),
+                        request_sha256=str(it["request_sha256"]),
+                    )
+                    if target_path is not None and target_path != derived_path:
+                        raise RpcError("APPROVAL_INVALID")
+                    if body_sha256 is not None and body_sha256 != derived_body_sha:
+                        raise RpcError("APPROVAL_INVALID")
+                    bound_path, bound_body_sha = derived_path, derived_body_sha
             allowed_states = ("SENDING", "UNKNOWN") if method == "GET" else ("SENDING",)
             if it["status_code"] not in allowed_states:
                 raise RpcError("INTENT_NOT_ADMITTED")
@@ -251,15 +298,20 @@ class Sentinel:
         target_path: str | None = None,
     ) -> str:
         """Read-only receipt query for an UNKNOWN effect (operator reconciliation). GET only, never a send."""
-        host = normalize_host(host)
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
         dest = self.config.match(scheme, host, port)
         if dest is None or "GET" not in dest.methods:
             raise RpcError("DESTINATION_NOT_ALLOWED")
-        if target_path is not None and (not target_path.startswith("/") or len(target_path) > 2048):
-            raise RpcError("BAD_REQUEST")
+        if target_path is not None:
+            _validate_target_path(target_path)
         with self.db.tx() as c:
             it = c.execute(
-                "SELECT i.tool_key, i.status_code, i.run_id, t.owner_user_id, t.workspace_id"
+                "SELECT i.tool_key, i.status_code, i.run_id, i.safe_arguments_json, t.owner_user_id, t.workspace_id"
                 " FROM agent.tool_intents i JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
                 " WHERE i.tenant_id=%s AND i.id=%s",
                 (tenant_id, intent_id),
@@ -276,6 +328,11 @@ class Sentinel:
             spec = TOOLS.get(it["tool_key"])
             if spec is None or dest.name not in spec.egress:
                 raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            bound_path = target_path
+            if it["tool_key"] == "dev_github_pr":
+                safe_args = it["safe_arguments_json"] if isinstance(it["safe_arguments_json"], dict) else {}
+                repo = str(safe_args.get("repository") or "")
+                bound_path = _validate_dev_github_pr_read_path(repo, target_path)
             pid = uuid7()
             expires = int(time.time()) + PERMIT_TTL_S
             c.execute(
@@ -290,7 +347,7 @@ class Sentinel:
                     scheme,
                     host,
                     port,
-                    target_path,
+                    bound_path,
                     expires,
                     tenant_id,
                     it["run_id"],
@@ -310,12 +367,18 @@ class Sentinel:
         target_path: str | None = None,
     ) -> str:
         """Read-only GET permit for PR Guardian / ref inspection scoped to owner + approved repository (R2-04)."""
-        host = normalize_host(host)
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
         dest = self.config.match(scheme, host, port)
         if dest is None or "GET" not in dest.methods:
             raise RpcError("DESTINATION_NOT_ALLOWED")
-        if not target_path or not target_path.startswith("/repos/") or len(target_path) > 2048:
+        if not target_path:
             raise RpcError("BAD_REQUEST")
+        _validate_target_path(target_path)
         with self.db.tx() as c:
             it = c.execute(
                 "SELECT i.tool_key, i.status_code, i.run_id, i.safe_arguments_json, t.owner_user_id, t.workspace_id"
@@ -332,8 +395,7 @@ class Sentinel:
                 raise RpcError("INTENT_NOT_RECONCILABLE")
             safe_args = it["safe_arguments_json"] if isinstance(it["safe_arguments_json"], dict) else {}
             repo = str(safe_args.get("repository") or "")
-            if not repo or not target_path.startswith(f"/repos/{repo}/"):
-                raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            bound_path = _validate_dev_github_pr_read_path(repo, target_path)
             if not control.scope_active(c, tenant_id, owner_user_id, str(it["workspace_id"])):
                 raise RpcError("SCOPE_REVOKED")
             spec = TOOLS.get("dev_github_pr")
@@ -353,7 +415,7 @@ class Sentinel:
                     scheme,
                     host,
                     port,
-                    target_path,
+                    bound_path,
                     expires,
                     tenant_id,
                     it["run_id"],

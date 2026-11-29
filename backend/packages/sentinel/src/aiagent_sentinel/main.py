@@ -124,7 +124,7 @@ def build_server(keys: dict[str, bytes], endpoint: str, s: Sentinel) -> RpcServe
 
     srv.register("sentinel.authorize", authorize, {"tool_gateway"})
     srv.register("sentinel.authorize_reconcile", authorize_reconcile, {"tool_gateway"})
-    srv.register("sentinel.authorize_dev_pr_read", authorize_dev_pr_read, {"api", "tool_gateway"})
+    srv.register("sentinel.authorize_dev_pr_read", authorize_dev_pr_read, {"tool_gateway"})
     srv.register("sentinel.authorize_human_takeover", authorize_human_takeover, {"api"})
     srv.register("sentinel.authorize_notification", authorize_notification, {"api"})
     return srv

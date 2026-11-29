@@ -622,7 +622,12 @@ class PreviewBroker:
                     c, cycle.scope.tenant_id, cycle.scope.owner_user_id, cycle.scope.workspace_id
                 ):
                     raise ScopeDenied("scope inactive")
-                c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"preview-port:{target_port}",))
+                c.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (
+                        f"preview-port:{cycle.scope.tenant_id}:{cycle.scope.owner_user_id}:{cycle.scope.workspace_id}:{target_port}",
+                    ),
+                )
                 c.execute(
                     "SELECT pg_advisory_xact_lock(hashtext(%s))",
                     (f"preview-cycle:{cycle.scope.tenant_id}:{cycle.cycle_id}",),
@@ -634,8 +639,8 @@ class PreviewBroker:
                 ).fetchone()
                 prev_port = c.execute(
                     "SELECT COALESCE(MAX(generation), 0) AS max_g FROM agent.dev_preview_instances"
-                    " WHERE tenant_id=%s AND target_port=%s",
-                    (cycle.scope.tenant_id, target_port),
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND target_port=%s",
+                    (cycle.scope.tenant_id, cycle.scope.owner_user_id, cycle.scope.workspace_id, target_port),
                 ).fetchone()
                 min_prev = max(
                     int(prev_cycle["max_g"]) if prev_cycle is not None else 0,
@@ -647,14 +652,15 @@ class PreviewBroker:
                     )
                 prior = c.execute(
                     "UPDATE agent.dev_preview_instances SET status='STOPPED', stopped_at=now()"
-                    " WHERE tenant_id=%s AND target_port=%s AND status='RUNNING' RETURNING id",
-                    (cycle.scope.tenant_id, target_port),
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND target_port=%s AND status='RUNNING'"
+                    " RETURNING id",
+                    (cycle.scope.tenant_id, cycle.scope.owner_user_id, cycle.scope.workspace_id, target_port),
                 ).fetchall()
                 for row in prior:
                     c.execute(
                         "UPDATE agent.preview_leases SET status='REVOKED', revoked_at=now()"
-                        " WHERE tenant_id=%s AND preview_instance_id=%s AND status='ACTIVE'",
-                        (cycle.scope.tenant_id, row["id"]),
+                        " WHERE tenant_id=%s AND preview_instance_id=%s AND owner_user_id=%s AND status='ACTIVE'",
+                        (cycle.scope.tenant_id, row["id"], cycle.scope.owner_user_id),
                     )
                 c.execute(
                     "INSERT INTO agent.dev_preview_instances(tenant_id, id, owner_user_id, project_id, cycle_id,"
@@ -821,6 +827,7 @@ class PreviewBroker:
         port: int,
         *,
         expected_cycle_id: str | None = None,
+        expected_workspace_id: str | None = None,
     ) -> PreviewLeaseDetails:
         """Authoritatively verify lease, instance, workspace scope, cycle, task, run & goal revision from DB (R4-04)."""
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -862,6 +869,8 @@ class PreviewBroker:
             raise ScopeDenied("invalid, expired, or superseded preview lease")
         if expected_cycle_id is not None and str(row["cycle_id"] or "") != expected_cycle_id:
             raise ScopeDenied("preview lease bound to a different cycle")
+        if expected_workspace_id is not None and str(row["workspace_id"]) != expected_workspace_id:
+            raise ScopeDenied("preview lease bound to a different workspace")
         if (
             str(row["cy_owner"]) != owner_user_id
             or str(row["cy_workspace"]) != str(row["workspace_id"])
@@ -907,6 +916,7 @@ class PreviewBroker:
         port: int,
         *,
         expected_cycle_id: str | None = None,
+        expected_workspace_id: str | None = None,
     ) -> str:
         return self.verify_lease_details(
             tenant_id,
@@ -915,13 +925,30 @@ class PreviewBroker:
             token,
             port,
             expected_cycle_id=expected_cycle_id,
+            expected_workspace_id=expected_workspace_id,
         ).commit_sha
 
-    def revoke_lease(self, tenant_id: str, owner_user_id: str, lease_id: str) -> bool:
+    def revoke_lease(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        lease_id: str,
+        *,
+        workspace_id: str | None = None,
+    ) -> bool:
         with self._db.tx(tenant=tenant_id) as c:
-            cur = c.execute(
-                "UPDATE agent.preview_leases SET status='REVOKED', revoked_at=now()"
-                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND status='ACTIVE'",
-                (tenant_id, lease_id, owner_user_id),
-            )
+            if workspace_id is not None:
+                if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                    raise ScopeDenied("scope inactive")
+                cur = c.execute(
+                    "UPDATE agent.preview_leases SET status='REVOKED', revoked_at=now()"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s AND status='ACTIVE'",
+                    (tenant_id, lease_id, owner_user_id, workspace_id),
+                )
+            else:
+                cur = c.execute(
+                    "UPDATE agent.preview_leases SET status='REVOKED', revoked_at=now()"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND status='ACTIVE'",
+                    (tenant_id, lease_id, owner_user_id),
+                )
             return cur.rowcount == 1

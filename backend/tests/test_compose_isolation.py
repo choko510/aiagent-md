@@ -253,6 +253,7 @@ def test_phase7_production_compose_rpc_and_secret_separation() -> None:
     api_info = json.loads(r_api.stdout.strip())
     assert "api_tool_rpc_key" in api_info["secrets"]
     assert "preview_attestation_key" in api_info["secrets"]
+    assert "github_binding_tokens" not in api_info["secrets"]
     assert "sandbox_grant_key" not in api_info["secrets"]
     assert "sandbox_rpc_key" not in api_info["secrets"]
     assert "preview_capability_key" not in api_info["secrets"]

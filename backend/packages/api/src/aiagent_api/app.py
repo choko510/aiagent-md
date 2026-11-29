@@ -2388,10 +2388,13 @@ def create_app(
 
 def main() -> None:
     import uvicorn
-    from aiagent_core.logging import setup
+    from aiagent_core.logging import register_secret, setup
 
     setup("api")
     config.require_isolation("api")
+    preview_attest = config.secret("AIAGENT_PREVIEW_ATTESTATION_KEY", required=False)
+    if preview_attest is not None:
+        register_secret(preview_attest.reveal())
     uvicorn.run(
         create_app(),
         host=os.environ.get("AIAGENT_API_HOST", "127.0.0.1"),

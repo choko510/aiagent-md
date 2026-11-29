@@ -1176,6 +1176,9 @@ export default function ConsoleView() {
             busy={busy}
             onSelectProject={(projectId) => {
               setSelectedDevProjectId(projectId);
+              setSelectedDevCycleId(null);
+              setDevDesigns([]);
+              setDevDebugFindings([]);
               const myAuth = authEpochRef.current;
               const myDev = devEpochRef.current + 1;
               devEpochRef.current = myDev;
