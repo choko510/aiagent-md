@@ -193,11 +193,14 @@ def test_config_epoch_is_monotonic_and_no_aba_revival(owner_db: Database, tenant
     assert err4.value.detail == "stale_config_epoch"
 
 
-def test_restore_incarnation_tombstones_old_runs(pg) -> None:
+def test_restore_incarnation_tombstones_old_runs(memory_pg) -> None:
+    # restore_bump() is database-wide. Use a disposable database so the session DB keeps
+    # incarnation 1 for the other integration tests (and is not left dispatch-paused).
     from aiagent_core import admin
 
-    tenant = admin.provision_tenant(pg.owner)
-    db = Database(pg.owner, max_size=2)
+    tenant = admin.provision_tenant(memory_pg.owner)
+    db = Database(memory_pg.owner, max_size=2)
+    apply_schema(db)
     try:
         authority = PostgresMcpAuthority(db)
         admission = _admission(tenant)
@@ -207,7 +210,7 @@ def test_restore_incarnation_tombstones_old_runs(pg) -> None:
             SnapshotKey(tenant["tenantId"], tenant["userId"], "provider-restore"), snap, expected_generation=0
         )
         authority.pin_run(admission, snap)
-        admin.restore_bump(pg.owner)
+        admin.restore_bump(memory_pg.owner)
 
         with pytest.raises(McpError) as err:
             authority.pin_run(admission, snap)
@@ -223,8 +226,6 @@ def test_restore_incarnation_tombstones_old_runs(pg) -> None:
         authority.pin_run(fresh, snap)
         assert authority.resolve_pinned(fresh, ref_from_entry(snap.entries[0])).alias
     finally:
-        with db.conn() as c:
-            c.execute("UPDATE agent.schema_control SET dispatch_paused=false")
         db.close()
 
 
