@@ -1299,7 +1299,8 @@ def test_phase7_preview_lease_browser_debugger_and_cdp_redaction(
             assert r_l1.status_code == 201
             lease_g1, tok_g1 = r_l1.json()["leaseId"], r_l1.json()["previewToken"]
 
-            # R3-05: Another tenant attempting to register the SAME running port MUST be rejected (PREVIEW_PORT_OCCUPIED)!
+            # R3-05 + R5-10: Another tenant registering the same target_port with its own isolated socket succeeds (no cross-tenant DoS),
+            # whereas a second concurrent running instance on the same port in the SAME (tenant, owner, workspace) MUST fail closed!
             other = admin.provision_tenant(pg.owner)
             PostgresDevStore(dbs["api"]).create_project(
                 tenant_id=other["tenantId"],
@@ -1331,14 +1332,57 @@ def test_phase7_preview_lease_browser_debugger_and_cdp_redaction(
                 issued_at_epoch=now_s,
                 expires_at_epoch=now_s + 45,
             )
+            inst_other = broker.register_instance(
+                cyc_o_obj,
+                target_port=srv_port,
+                endpoint_ref=other_ep_ref,
+                process_attestation_sha256=proc_sha,
+                launch_receipt_hmac=rcpt_other,
+                launch_nonce=nonce_other,
+                issued_at_epoch=now_s,
+                expires_at_epoch=now_s + 45,
+                generation=1,
+            )
+            assert inst_other != inst_g1
+
+            PostgresDevStore(dbs["api"]).create_project(
+                tenant_id=tenant["tenantId"],
+                owner_user_id=tenant["userId"],
+                workspace_id=tenant["workspaceId"],
+                project_id="proj-same-port",
+                name="Same Scope Port",
+                repository="org/same-port",
+            )
+            cyc_same, sha_same, _, _, cyc_same_obj = _seed_code_ready_cycle(
+                dbs, tenant, project_id="proj-same-port", repository="org/same-port"
+            )
+            nonce_same = f"nonce-same-{secrets.token_hex(10)}"
+            same_ep_ref = format_preview_unix_endpoint_ref("/tmp/same-tenant-prv.sock", inode=55556, pid=preview_pid)
+            rcpt_same = sign_preview_launch_receipt(
+                attest_key,
+                tenant_id=tenant["tenantId"],
+                owner_user_id=tenant["userId"],
+                project_id="proj-same-port",
+                cycle_id=cyc_same,
+                workspace_id=tenant["workspaceId"],
+                commit_sha=sha_same,
+                target_port=srv_port,
+                endpoint_ref=same_ep_ref,
+                runner_kind="sandbox_cell",
+                process_attestation_sha256=proc_sha,
+                generation=1,
+                launch_nonce=nonce_same,
+                issued_at_epoch=now_s,
+                expires_at_epoch=now_s + 45,
+            )
             with pytest.raises(ScopeDenied, match="PREVIEW_PORT_OCCUPIED"):
                 broker.register_instance(
-                    cyc_o_obj,
+                    cyc_same_obj,
                     target_port=srv_port,
-                    endpoint_ref=other_ep_ref,
+                    endpoint_ref=same_ep_ref,
                     process_attestation_sha256=proc_sha,
-                    launch_receipt_hmac=rcpt_other,
-                    launch_nonce=nonce_other,
+                    launch_receipt_hmac=rcpt_same,
+                    launch_nonce=nonce_same,
                     issued_at_epoch=now_s,
                     expires_at_epoch=now_s + 45,
                     generation=1,
@@ -2347,7 +2391,7 @@ def test_round5_workspace_isolation_body_limit_and_preview_owner_scoping(
         )
         assert r_413.status_code == 413 and r_413.json()["detail"]["error"] == "BODY_TOO_LARGE"
 
-        # 3. Inactive workspace fails closed on write (403)
+        # 3. Inactive workspace fails closed at API auth (401) and store control.scope_active (ScopeDenied)
         with dbs["owner"].tx() as c:
             c.execute(
                 "UPDATE agent.workspaces SET disabled_at=now() WHERE tenant_id=%s AND id=%s",
@@ -2358,7 +2402,16 @@ def test_round5_workspace_isolation_body_limit_and_preview_owner_scoping(
             headers=h_b,
             json={"name": "Disabled WS Proj", "repository": "org/ws-b-app"},
         )
-        assert r_dis.status_code == 403
+        assert r_dis.status_code == 401
+        with pytest.raises(ScopeDenied, match="workspace scope inactive"):
+            store.create_project(
+                tenant_id=tenant["tenantId"],
+                owner_user_id=tenant["userId"],
+                workspace_id=ws_b,
+                project_id="proj-dis-direct",
+                name="Disabled WS Direct",
+                repository="org/ws-b-direct",
+            )
         with dbs["owner"].tx() as c:
             c.execute(
                 "UPDATE agent.workspaces SET disabled_at=NULL WHERE tenant_id=%s AND id=%s",
