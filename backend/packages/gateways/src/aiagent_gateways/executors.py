@@ -362,4 +362,16 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     mcp = mcp_from_env(db, sentinel)
     if mcp is not None:
         out["mcp"] = mcp
+    if db is not None and os.environ.get("AIAGENT_SKILLS_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        from pathlib import Path
+
+        from aiagent_domain.tools import SKILLS_DIR
+        from aiagent_skills.quarantine import QuarantineStore
+
+        from .skill_executor import SkillToolExecutor
+
+        root = Path(
+            os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
+        ).expanduser()
+        out["skill"] = SkillToolExecutor(db, QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)))
     return out

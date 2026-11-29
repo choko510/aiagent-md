@@ -22,6 +22,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from .agent import (
+    STUBS,
     AwaitingApproval,
     ContextUse,
     GatewayRejected,
@@ -31,7 +32,9 @@ from .agent import (
     build_graph,
     context_eligible,
     fault,
+    format_skill_catalog,
     from_neutral,
+    list_run_skills,
     make_mcp_tools,
     maybe_compact_context,
     submit_tool,
@@ -225,16 +228,6 @@ class DeepAgentsRuntime:
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
         rc = RunCtx(claim, self.gw, self.model, on_delta)
         mcp_specs = await self._load_mcp_tools(rc)
-        graph = (
-            build_graph(
-                profile,
-                self.saver,
-                max_input_tokens=self.max_input_tokens,
-                extra_tools=make_mcp_tools(mcp_specs),
-            )
-            if mcp_specs
-            else self.graph(profile)
-        )
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.
@@ -246,8 +239,25 @@ class DeepAgentsRuntime:
             # An unresolved earlier Context send is never retried automatically;
             # other control/transport failures are ordinary retryable errors.
             return SegmentOutcome("UNKNOWN_EFFECT" if e.code == "CONTEXT_OUTCOME_UNKNOWN" else "ERROR", detail=e.code)
+        try:
+            skills = await list_run_skills(rc)
+        except GatewayRejected as e:
+            return SegmentOutcome(_CODE_TO_STATUS.get(e.code, "ERROR"), detail=e.code)
         if context_head is not None:
             rc = RunCtx(claim, self.gw, self.model, on_delta, ContextUse(context_head))
+        extra_tools = [*make_mcp_tools(mcp_specs), *([STUBS["skill_read"]] if skills else [])]
+        extra_system_prompt = format_skill_catalog(skills) if skills else ""
+        graph = (
+            build_graph(
+                profile,
+                self.saver,
+                max_input_tokens=self.max_input_tokens,
+                extra_tools=extra_tools,
+                extra_system_prompt=extra_system_prompt,
+            )
+            if extra_tools or extra_system_prompt
+            else self.graph(profile)
+        )
         ref = control.framework_ref(self.db, claim.tenant_id, claim.run_id)
         try:
             head = self._head(claim)

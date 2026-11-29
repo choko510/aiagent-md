@@ -138,6 +138,9 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     async def list_mcp_tools(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         return {"tools": await asyncio.to_thread(gw.list_mcp_tools, claim_of(body))}
 
+    async def list_run_skills(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"skills": await asyncio.to_thread(gw.list_run_skills, claim_of(body))}
+
     async def reconcile(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         owner_id = str(body["ownerUserId"]) if caller == "api" else None
         if caller == "api" and not owner_id:
@@ -190,6 +193,7 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
 
     srv.register("tool.submit", submit, {"runtime"})
     srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
+    srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
     if gw._development_git_enabled:
         key = keys.get("development")
         if key is None or len(key) < 32 or any(value == key for name, value in keys.items() if name != "development"):

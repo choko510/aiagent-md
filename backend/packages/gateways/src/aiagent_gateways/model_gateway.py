@@ -384,6 +384,36 @@ class ModelGateway:
                 surface = set(PROFILE_TOOLS.get(task["profile_code"], ())) | INTERNAL_TOOLS
                 if extra_specs and req.stream == "main":
                     surface |= set(extra_specs)
+                if req.stream == "main" and "skill_read" in req.tools:
+                    c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (req.claim.tenant_id,))
+                    surface_row = c.execute(
+                        "SELECT pinned_entries FROM agent.skill_run_surfaces WHERE tenant_id=%s AND run_id=%s",
+                        (req.claim.tenant_id, req.claim.run_id),
+                    ).fetchone()
+                    if surface_row is not None:
+                        has_pin = (
+                            bool(surface_row["pinned_entries"])
+                            and c.execute(
+                                "SELECT 1 FROM agent.skill_run_pins p"
+                                " JOIN agent.skill_installations si ON si.tenant_id=p.tenant_id AND si.id=p.installation_id"
+                                " JOIN agent.skill_releases sr ON sr.tenant_id=p.tenant_id AND sr.id=p.release_id"
+                                " WHERE p.tenant_id=%s AND p.run_id=%s AND p.owner_user_id=%s"
+                                " AND si.effective='ENABLED' AND sr.state<>'REVOKED' AND p.revocation_epoch=si.revocation_epoch LIMIT 1",
+                                (req.claim.tenant_id, req.claim.run_id, req.claim.owner_user_id),
+                            ).fetchone()
+                            is not None
+                        )
+                        if has_pin:
+                            surface.add("skill_read")
+                    else:
+                        has_skill = c.execute(
+                            "SELECT 1 FROM agent.skill_installations si"
+                            " JOIN agent.skill_releases sr ON sr.tenant_id=si.tenant_id AND sr.id=si.release_id"
+                            " WHERE si.tenant_id=%s AND si.owner_user_id=%s AND si.effective='ENABLED' AND sr.state<>'REVOKED' LIMIT 1",
+                            (req.claim.tenant_id, req.claim.owner_user_id),
+                        ).fetchone()
+                        if has_skill is not None:
+                            surface.add("skill_read")
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"
