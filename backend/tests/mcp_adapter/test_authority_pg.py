@@ -854,7 +854,7 @@ def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(
                     return _cm()
 
             executor = McpToolExecutor(
-                store=SnapshotStore(),
+                store=SnapshotStore(AdapterLimits()),
                 sessions=_StubManager(),  # type: ignore[arg-type]
                 providers={"provider_e2e_sentinel": prov},
                 limits=AdapterLimits(),
