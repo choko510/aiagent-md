@@ -183,9 +183,17 @@ impl<C: AuthenticatedChannelPort, A: AdapterPorts> Agent<C, A> {
     }
     pub fn stop(&mut self) -> Result<(), String> {
         self.stopped = true;
-        let mut control = self.journal.load_control(vec![])?;
-        control.stopped = true;
-        self.journal.save_control(&control)
+        let result = (|| {
+            let mut control = self.journal.load_control(vec![])?;
+            control.stopped = true;
+            self.journal.save_control(&control)
+        })();
+        if result.is_err() {
+            // Persistence failure must permanently latch revoked/stopped (fail closed).
+            self.revoked = true;
+            self.phase = ConnectionPhase::Revoked;
+        }
+        result
     }
     pub fn revoke(&mut self) -> Result<(), String> {
         self.revoked = true;
@@ -195,6 +203,12 @@ impl<C: AuthenticatedChannelPort, A: AdapterPorts> Agent<C, A> {
         control.stopped = true;
         control.revoked = true;
         self.journal.save_control(&control)
+    }
+    pub fn simulator_only(&self) -> bool {
+        true
+    }
+    pub fn production_drivers_enabled(&self) -> bool {
+        false
     }
     pub fn phase(&self) -> ConnectionPhase {
         self.phase

@@ -23,6 +23,7 @@ DOMAIN = b"aiagent-device-connect-proof-candidate-v2"
 HEARTBEAT_DOMAIN = b"aiagent-device-heartbeat-candidate-v1"
 CHALLENGE_TTL_MS = 60_000
 SESSION_TTL_MS = 120_000
+MAX_CHALLENGES_PER_CHANNEL = 16
 INT64_MAX = 2**63 - 1
 
 
@@ -49,11 +50,12 @@ class Session:
 class ConnectionChannel:
     """Server-owned per-socket context, never deserialized from a client message."""
 
-    __slots__ = ("_closed", "_digest", "_lock", "_overflow_challenge", "_scope")
+    __slots__ = ("_challenge_count", "_closed", "_digest", "_lock", "_overflow_challenge", "_scope")
 
     def __init__(self) -> None:
         self._digest = hashlib.sha256(b"aiagent-device-channel-v1" + secrets.token_bytes(32)).digest()
         self._closed = False
+        self._challenge_count = 0
         self._scope: tuple[str, str, uuid.UUID] | None = None
         self._overflow_challenge: tuple[Challenge, int, int] | None = None
         self._lock = threading.Lock()
@@ -64,6 +66,13 @@ class ConnectionChannel:
             if self._closed or (self._scope is not None and self._scope != scope):
                 return False
             self._scope = scope
+            return True
+
+    def _consume_challenge_budget(self) -> bool:
+        with self._lock:
+            if self._closed or self._challenge_count >= MAX_CHALLENGES_PER_CHANNEL:
+                return False
+            self._challenge_count += 1
             return True
 
     def _active(self, tenant: str, owner: str, identity: uuid.UUID) -> bool:
@@ -149,6 +158,8 @@ class ConnectionService:
     ) -> Challenge:
         if not channel._bind(tenant_hint, owner_hint, identity_id):
             raise ConnectionRejected()
+        if not channel._consume_challenge_budget():
+            raise ConnectionRejected()
         result = None
         with self._pairing._connect() as conn, conn.transaction():
             self._pairing._scope(conn, tenant_hint, owner_hint)
@@ -156,6 +167,12 @@ class ConnectionService:
                 "SELECT * FROM device_gateway.device_identities WHERE id=%s AND tenant_id=%s AND owner_id=%s FOR UPDATE",
                 (identity_id, tenant_hint, owner_hint),
             ).fetchone()
+            if identity is not None and (identity["revoked"] or identity["authority_incarnation"] != self._restore):
+                conn.execute(
+                    "UPDATE device_gateway.connection_sessions SET valid=false"
+                    " WHERE identity_id=%s AND (restore_incarnation <> %s OR %s)",
+                    (identity_id, self._restore, bool(identity["revoked"])),
+                )
             now = self._pairing._now(conn)
             if (
                 identity is not None

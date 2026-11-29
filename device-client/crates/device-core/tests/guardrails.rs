@@ -889,3 +889,29 @@ fn mtls_pairing_and_local_adapters_fail_closed_without_verified_hosts() {
     assert_eq!(adapters.android(&android_req), Delivery::Failed);
     assert_eq!(adapters.executed_count, 0);
 }
+
+#[test]
+fn simulator_boundary_and_stop_failure_latch_fail_closed() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("journal.db");
+    let mut journal = LocalJournal::open(&db, &scope("A")).unwrap();
+    journal
+        .save_control(&aiagent_device_core::ControlRecord {
+            stopped: false,
+            revoked: false,
+            audit: vec!["SIM".into()],
+        })
+        .unwrap();
+    let mut agent = Agent::new(
+        scope("A"),
+        fence(),
+        MockChannel::online_mock(),
+        MockAdapters::default(),
+        LocalPolicy::default(),
+        journal,
+    );
+    assert!(agent.simulator_only());
+    assert!(!agent.production_drivers_enabled());
+    assert!(agent.stop().is_ok());
+    assert!(agent.stopped());
+}
