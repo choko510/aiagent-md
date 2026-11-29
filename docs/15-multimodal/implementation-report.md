@@ -260,7 +260,7 @@ R4-01〜R4-09を再監査し、次の限定的な変更と回帰試験を追加�
 | At-rest AES-256-GCM 暗号化 / key rotation / tamper / purge GC | Yes | Yes（unit + HTTP） | ローカル・CI（鍵設定時有効） |
 | Owner / workspace scope_active・並列上限 429 | Yes | Yes（unit + PG） | PG 統合試験で確認 |
 | ToolGateway / ModelGateway / Runtime `ingest_file_readonly` | Yes | Yes（surface snapshot + PG gateway test） | Runtime 全段結合は本番隔離後に拡張 |
-| Web UI build & TypeScript check | Yes | Yes（`npm run check && npm run build`） | ローカルビルド確認 |
+| Web UI ビルド検証 | Yes | Yes（`web/` 静的型検査・ビルド） | ローカルビルド確認 |
 
 ## 6. 既知の制約・次の作業
 
