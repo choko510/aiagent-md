@@ -57,12 +57,16 @@ UPLOAD_ERROR_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 
+OPERATIONAL_ERROR_CODES: Final[frozenset[str]] = frozenset({"RATE_LIMITED", "SCOPE_REVOKED"})
+
 _HTTP_STATUS: Final[dict[str, int]] = {
     "MIME_MISMATCH": 415,
     "UNSUPPORTED_FORMAT": 415,
     "QUARANTINED": 422,
     "POLICY_DENIED": 403,
+    "SCOPE_REVOKED": 403,
     "OWNER_REVOKED": 410,
+    "RATE_LIMITED": 429,
     "STALE_LEASE": 409,
     "SOURCE_MISMATCH": 409,
     "CHUNK_CONFLICT": 409,
@@ -88,12 +92,23 @@ class MmiError(Exception):
         retryable: bool = False,
         http_status: int | None = None,
     ) -> None:
-        if code not in PARSER_ERROR_CODES and code not in UPLOAD_ERROR_CODES and code != "INTERNAL":
+        if (
+            code not in PARSER_ERROR_CODES
+            and code not in UPLOAD_ERROR_CODES
+            and code not in OPERATIONAL_ERROR_CODES
+            and code != "INTERNAL"
+        ):
             raise ValueError(f"unknown ingestion error code: {code}")
         super().__init__(code)
         self.code = code
         self.detail = detail[:500]
-        self.retryable = retryable and code in {"PARSE_TIMEOUT", "PARSER_CRASH", "BAD_ARCHIVE", "STALE_LEASE"}
+        self.retryable = retryable and code in {
+            "PARSE_TIMEOUT",
+            "PARSER_CRASH",
+            "BAD_ARCHIVE",
+            "STALE_LEASE",
+            "RATE_LIMITED",
+        }
         self.http_status = http_status if http_status is not None else _HTTP_STATUS.get(code, 422)
 
     def to_dict(self) -> dict[str, object]:

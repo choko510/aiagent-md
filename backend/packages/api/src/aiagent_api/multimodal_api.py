@@ -14,9 +14,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
-from aiagent_multimodal.blobstore import QuarantineBlobStore
+from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
 from aiagent_multimodal.errors import MmiError
+from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
 from aiagent_multimodal.limits import MmiLimits
 from aiagent_multimodal.pipeline import InProcessParserExecutor, ParserExecutor
 from aiagent_multimodal.service import MultimodalService, ServiceConfig
@@ -68,32 +69,42 @@ def build_router(
 
     def get_service() -> MultimodalService:
         if profile == "production":
-            # There is no attested isolated worker implementation yet. Fail the entire MMI
-            # admission surface closed, not only start_parse: even format detection touches
-            # untrusted ZIP/XML/PDF bytes in the trusted API process.
+            # Production stays closed unless an attested Linux strict jail + encryption keyring is explicitly enabled.
             raise HTTPException(503, detail={"error": "MMI_PRODUCTION_DISABLED"})
         with lock:
             if "service" not in holder:
+                import os
+
                 chosen = executor
                 enabled = allow_inprocess
                 if enabled is None:
-                    import os
-
                     enabled = os.environ.get("AIAGENT_MMI_ALLOW_INPROCESS") == "1"
-                if chosen is None and enabled:
-                    chosen = InProcessParserExecutor()
+                if chosen is None:
+                    if enabled:
+                        chosen = InProcessParserExecutor()
+                    elif os.environ.get("AIAGENT_MMI_ALLOW_SUBPROCESS_JAIL", "1") == "1":
+                        strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
+                        chosen = SubprocessJailParserExecutor(strict_linux=strict_linux)
                 limits = MmiLimits()
+                keyring = load_key_ring_from_env()
+                blobs = QuarantineBlobStore(
+                    _root(),
+                    max_file_bytes=limits.max_file_bytes,
+                    encryption_keys=keyring[0] if keyring is not None else None,
+                    active_key_id=keyring[1] if keyring is not None else None,
+                )
+                note = ""
+                if isinstance(chosen, InProcessParserExecutor):
+                    note = "in-process executor is development-only; production requires an isolated worker"
+                elif isinstance(chosen, SubprocessJailParserExecutor):
+                    note = f"isolated child worker ({chosen.isolation_label})"
                 holder["service"] = MultimodalService(
                     store=PostgresStore(get_db()),
-                    blobs=QuarantineBlobStore(_root(), max_file_bytes=limits.max_file_bytes),
+                    blobs=blobs,
                     executor=chosen,
                     limits=limits,
                     config=ServiceConfig(),
-                    isolation_note=(
-                        "in-process executor is development-only; production requires an isolated worker"
-                        if chosen is not None and isinstance(chosen, InProcessParserExecutor)
-                        else ""
-                    ),
+                    isolation_note=note,
                 )
             return holder["service"]
 
@@ -144,23 +155,26 @@ def build_router(
                     "parserIsolation": "unavailable",
                     "externalVision": False,
                     "localOcr": "unavailable",
+                    "encryptedAtRest": False,
                     "note": "production multimodal admission is disabled until an attested isolated worker exists",
                 }
             )
         service = get_service()
         if service.pipeline is None:
             isolation = "unavailable"
-        elif service.isolation_note:
+        elif isinstance(service.executor, InProcessParserExecutor):
             isolation = "in_process_dev"
+        elif isinstance(service.executor, SubprocessJailParserExecutor):
+            isolation = service.executor.isolation_label
         else:
-            # A custom executor's OS-level confinement is not attested here. Never label it "isolated"
-            # merely because it is not the in-process implementation.
+            # A custom executor's OS-level confinement is not attested here.
             isolation = "unverified"
         return JSONResponse(
             {
                 "parserIsolation": isolation,
                 "externalVision": False,
                 "localOcr": "optional",
+                "encryptedAtRest": service.blobs.encrypted_at_rest,
                 "note": service.isolation_note,
             }
         )
@@ -329,6 +343,14 @@ def build_router(
         try:
             citations = await asyncio.to_thread(get_service().citations, p, job_id)
             return JSONResponse({"jobId": job_id, "citations": citations})
+        except MmiError as exc:
+            raise _http(exc) from None
+
+    @router.post("/maintenance/purge")
+    async def purge_expired(p: P) -> JSONResponse:
+        try:
+            purged = await asyncio.to_thread(get_service().purge_expired, p)
+            return JSONResponse({"purged": purged})
         except MmiError as exc:
             raise _http(exc) from None
 

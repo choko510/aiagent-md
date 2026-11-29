@@ -352,4 +352,12 @@ def from_env(db: Any = None) -> dict[str, Executor]:
         grant = secret("AIAGENT_SANDBOX_GRANT_KEY")
         assert rpc is not None and grant is not None
         out["sandbox_cell"] = SandboxCellExecutor(cell, bytes.fromhex(rpc.reveal()), bytes.fromhex(grant.reveal()))
+    if (
+        db is not None
+        and config.profile() != "production"
+        and os.environ.get("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1") == "1"
+    ):
+        from .multimodal_executor import MultimodalToolExecutor
+
+        out["multimodal"] = MultimodalToolExecutor(db)
     return out

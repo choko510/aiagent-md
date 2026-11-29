@@ -137,6 +137,9 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     async def reconcile(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         return await gw.reconcile(str(body["tenantId"]), str(body["intentId"]))
 
+    async def list_run_multimodal_artifacts(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"artifacts": await asyncio.to_thread(gw.list_run_multimodal_artifacts, claim_of(body))}
+
     srv.register("tool.submit", submit, {"runtime"})
     if gw._development_git_enabled:
         key = keys.get("development")
@@ -145,6 +148,7 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
         srv.register("tool.development_git_commit", submit_development_git, {"development"})
     srv.register("tool.record_internal", record_internal, {"runtime"})
     srv.register("tool.reconcile", reconcile, {"ops"})
+    srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     return srv
 
 

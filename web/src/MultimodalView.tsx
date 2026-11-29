@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, createClientRequest, type SessionInfo } from "./api/client";
 
 type Capabilities = {
-  parserIsolation: "unverified" | "in_process_dev" | "unavailable";
+  parserIsolation: "linux_jail" | "subprocess_rlimit" | "unverified" | "in_process_dev" | "unavailable";
   externalVision: boolean;
   localOcr: string;
+  encryptedAtRest?: boolean;
   note: string;
 };
 
@@ -251,6 +252,12 @@ export default function MultimodalView() {
             <dd>{capabilities.externalVision ? "enabled" : "disabled"}</dd>
             <dt>Local OCR</dt>
             <dd>{capabilities.localOcr}</dd>
+            {typeof capabilities.encryptedAtRest === "boolean" && (
+              <>
+                <dt>At-rest encryption</dt>
+                <dd>{capabilities.encryptedAtRest ? "aes-256-gcm" : "disabled"}</dd>
+              </>
+            )}
           </dl>
           {capabilities.parserIsolation === "in_process_dev" && (
             <p className="mmi-warn">

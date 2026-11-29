@@ -320,3 +320,156 @@ def test_postgres_expired_lease_and_revocation_fence(pg, tenant) -> None:
     assert after.status == "cancelled"
     assert after.outcome is None and after.document is None
     assert store.get_artifact(principal, artifact_id).quarantine_state == "revoked"
+
+
+def test_postgres_active_scope_blocks_upload_and_reads(pg, tenant) -> None:
+    store = PostgresStore(pg.db("api", max_size=4))
+    principal = _principal(tenant)
+    artifact_id = _admitted_artifact(store, principal, key="scope-test")
+    with pg.db("owner").tx() as c:
+        c.execute(
+            "UPDATE agent.workspaces SET status_code='disabled' WHERE tenant_id=%s AND id=%s",
+            (principal.tenant_id, principal.workspace_id),
+        )
+    with pytest.raises(MmiError) as up_exc:
+        _upload(store, principal, key="blocked-after-disable")
+    assert up_exc.value.code == "SCOPE_REVOKED"
+    with pytest.raises(MmiError) as read_exc:
+        store.get_artifact(principal, artifact_id)
+    assert read_exc.value.code == "SCOPE_REVOKED"
+
+
+def test_multimodal_tool_gateway_and_model_gateway_e2e(pg, tenant, dbs, tmp_path) -> None:
+    import asyncio
+
+    from aiagent_core import commands, control
+    from aiagent_core.commands import Scope
+    from aiagent_gateways.model_gateway import ModelGateway, Route, SealedModelRequest
+    from aiagent_gateways.multimodal_executor import MultimodalToolExecutor
+    from aiagent_gateways.providers import FakeModelProvider
+    from aiagent_gateways.tool_gateway import ToolGateway
+    from aiagent_multimodal.blobstore import QuarantineBlobStore
+    from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
+    from aiagent_multimodal.limits import MmiLimits
+    from aiagent_multimodal.pipeline import InProcessParserExecutor
+    from aiagent_multimodal.service import MultimodalService
+
+    csv_bytes = "item,price\napple,\u00a5100\n".encode()
+    digest = hashlib.sha256(csv_bytes).hexdigest()
+    limits = MmiLimits()
+    svc = MultimodalService(
+        store=PostgresStore(dbs["api"]),
+        blobs=QuarantineBlobStore(tmp_path, max_file_bytes=limits.max_file_bytes),
+        executor=InProcessParserExecutor(),
+        limits=limits,
+    )
+    principal = _principal(tenant)
+    up = svc.begin_upload(
+        principal,
+        original_filename="price.csv",
+        declared_media_type="text/csv",
+        expected_bytes=len(csv_bytes),
+        content_sha256=digest,
+        idempotency_key="gw-e2e",
+    )
+    svc.put_chunk(principal, up["uploadId"], 0, csv_bytes, digest)
+    art = svc.complete_upload(principal, up["uploadId"])
+    artifact_id = str(art["artifactId"])
+    job = svc.start_parse(
+        principal,
+        artifact_id,
+        request=MmiRequestV1(
+            source_artifact_id=artifact_id,
+            source=MmiSource(kind="user_upload", acquired_at="2026-01-01T00:00:00Z"),
+            requested_fields=("amount",),
+            idempotency_key="gw-parse",
+            deadline_at="2030-01-01T00:00:00Z",
+        ),
+        idempotency_key="gw-parse",
+    )
+    svc.run_job(principal, job.id)
+
+    ids = commands.submit_task(
+        dbs["api"],
+        Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"]),
+        "Read the uploaded CSV price list.",
+    )
+    claim = control.claim_run(dbs["runtime"], tenant["tenantId"], ids["runId"], "w-mmi")
+
+    mmi_exec = MultimodalToolExecutor(dbs["tool_gateway"])
+    listed = mmi_exec.list_run_artifacts(claim)
+    assert any(item["artifactId"] == artifact_id for item in listed)
+
+    mg = ModelGateway(
+        dbs["model_gateway"],
+        {"fake": FakeModelProvider()},
+        {"fake-gateway": [Route("fake", "f")]},
+    )
+    main_req = SealedModelRequest.from_wire(
+        {
+            "claim": claim.to_wire(),
+            "stream": "main",
+            "system": "s",
+            "model": "fake-gateway",
+            "messages": [{"kind": "user", "content": "What is the apple price?"}],
+            "tools": ["search", "send_message", "ingest_file_readonly"],
+        }
+    )
+    res = asyncio.run(mg.complete(main_req))
+    assert res["message"]["kind"] == "assistant"
+
+    sub_req = SealedModelRequest.from_wire(
+        {
+            "claim": claim.to_wire(),
+            "stream": "subagent:researcher",
+            "system": "s",
+            "model": "fake-gateway",
+            "messages": [{"kind": "user", "content": "Delegate read"}],
+            "tools": ["search", "ingest_file_readonly"],
+        }
+    )
+    with pytest.raises(Exception, match="TOOL_SURFACE"):
+        asyncio.run(mg.complete(sub_req))
+
+    tg = ToolGateway(dbs["tool_gateway"], {"multimodal": mmi_exec})
+    call_id = "mmi_call_1"
+    args = {"artifactId": artifact_id, "question": "What is the price of apple?"}
+    with dbs["model_gateway"].tx() as c:
+        control.append_head(
+            c,
+            claim,
+            "assistant",
+            {
+                "kind": "assistant",
+                "content": "",
+                "tool_calls": [{"id": call_id, "name": "ingest_file_readonly", "args": args}],
+            },
+            writer="model_gateway",
+            stream="main",
+        )
+    out = asyncio.run(tg.submit(claim, call_id, "ingest_file_readonly", args))
+    assert out["status"] == "DONE"
+    assert out["result"]["untrustedData"] is True
+    assert out["result"]["artifactId"] == artifact_id
+    assert out["result"]["grounded"]["status"] in ("confirmed", "conditional")
+    assert out["result"]["grounded"]["citations"]
+
+    svc.revoke_artifact(principal, artifact_id)
+    revoked_call_id = "mmi_call_after_revoke"
+    with dbs["model_gateway"].tx() as c:
+        control.append_head(
+            c,
+            claim,
+            "assistant",
+            {
+                "kind": "assistant",
+                "content": "",
+                "tool_calls": [{"id": revoked_call_id, "name": "ingest_file_readonly", "args": args}],
+            },
+            writer="model_gateway",
+            stream="main",
+        )
+    denied = asyncio.run(tg.submit(claim, revoked_call_id, "ingest_file_readonly", args))
+    assert denied["status"] == "FAILED"
+    with pytest.raises(Exception, match="TOOL_SURFACE"):
+        asyncio.run(mg.complete(main_req))

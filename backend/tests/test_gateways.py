@@ -575,6 +575,8 @@ def test_tool_surface_snapshot() -> None:
         "sandbox": ["read_file", "sandbox_exec", "search", "task"],
     }.items():
         assert tool_surface(build_graph(profile, None)) == {"tools": expected}
+    mmi_surface = tool_surface(build_graph("default", None, extra_tools=[STUBS["ingest_file_readonly"]]))
+    assert mmi_surface == {"tools": ["ingest_file_readonly", "read_file", "search", "send_message", "task"]}
     for key, stub in STUBS.items():  # stubs mirror the registry schema exactly
         assert set(stub.args) == set(TOOLS[key].parameters["properties"]), key
 

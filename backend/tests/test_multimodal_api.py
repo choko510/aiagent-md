@@ -145,3 +145,24 @@ def test_production_gate_rejects_before_reading_a_large_body() -> None:
         caps = client.get("/v1/multimodal/capabilities")
         assert caps.status_code == 200
         assert caps.json()["parserIsolation"] == "unavailable"
+
+
+def test_multimodal_http_default_jail_encryption_and_purge(pg, tenant, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("AIAGENT_MMI_ARTIFACT_KEYS", "k1:" + "22" * 32)
+    db = pg.db("api", max_size=4)
+    app = create_app(db=db, multimodal_blob_root=tmp_path)
+    try:
+        with TestClient(app) as client:
+            caps = client.get("/v1/multimodal/capabilities")
+            assert caps.status_code == 200
+            body = caps.json()
+            assert body["parserIsolation"] in ("linux_jail", "subprocess_rlimit")
+            assert body["encryptedAtRest"] is True
+            _exercise(client=client, tenant=tenant, pg=pg)
+
+            purged = client.post("/v1/multimodal/maintenance/purge", headers=_headers(tenant["token"]))
+            assert purged.status_code == 200, purged.text
+            assert "purged" in purged.json()
+    finally:
+        db.close()
+        gc.collect()

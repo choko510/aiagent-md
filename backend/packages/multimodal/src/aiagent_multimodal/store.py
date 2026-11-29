@@ -165,6 +165,10 @@ class Store(Protocol):
 
     def cancel_job(self, principal: Principal, job_id: str) -> JobRecord: ...
 
+    def count_active_jobs(self, principal: Principal) -> int: ...
+
+    def purge_expired(self, principal: Principal) -> tuple[str, ...]: ...
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -604,6 +608,67 @@ class InMemoryStore:
             self._jobs[(principal.tenant_id, job_id)] = cancelled
             return cancelled
 
+    def count_active_jobs(self, principal: Principal) -> int:
+        with self._lock:
+            now = _now()
+            return sum(
+                1
+                for item in self._jobs.values()
+                if item.principal.tenant_id == principal.tenant_id
+                and item.principal.owner_user_id == principal.owner_user_id
+                and item.status == "leased"
+                and (item.lease_expires_at or "") > now
+            )
+
+    def purge_expired(self, principal: Principal) -> tuple[str, ...]:
+        with self._lock:
+            now = _now()
+            purged: list[str] = []
+            for key, art in list(self._artifacts.items()):
+                if (
+                    key[0] == principal.tenant_id
+                    and art.principal.owner_user_id == principal.owner_user_id
+                    and (art.expires_at <= now or art.quarantine_state == "revoked")
+                ):
+                    if art.quarantine_state != "revoked":
+                        self._artifacts[key] = ArtifactRecord(
+                            art.id,
+                            art.principal,
+                            art.original_filename,
+                            art.declared_media_type,
+                            art.detected_format,
+                            art.content_sha256,
+                            art.byte_length,
+                            art.storage_key,
+                            "revoked",
+                            art.created_at,
+                            art.expires_at,
+                            now,
+                        )
+                    purged.append(art.storage_key)
+                    for jkey, job in list(self._jobs.items()):
+                        if jkey[0] == principal.tenant_id and job.artifact_id == art.id and job.status != "cancelled":
+                            self._jobs[jkey] = JobRecord(
+                                job.id,
+                                job.principal,
+                                job.artifact_id,
+                                job.parse_key,
+                                job.request_sha256,
+                                job.request,
+                                "cancelled",
+                                job.lease_owner,
+                                job.lease_epoch,
+                                job.lease_expires_at,
+                                None,
+                                None,
+                                "EXPIRED",
+                                job.attempts,
+                                job.created_at,
+                                now,
+                                job.expires_at,
+                            )
+            return tuple(purged)
+
 
 class _MemoryChunkTxn:
     def __init__(self, store: InMemoryStore, principal: Principal, upload_id: str, index: int) -> None:
@@ -634,13 +699,23 @@ def _advisory_lock(c: Any, key: str) -> None:
         raise
 
 
+def _assert_pg_scope(c: Any, principal: Principal) -> None:
+    row = c.execute(
+        "SELECT agent.scope_active(%s, %s, %s) AS ok",
+        (principal.tenant_id, principal.owner_user_id, principal.workspace_id),
+    ).fetchone()
+    if row is None or not bool(row["ok"]):
+        raise MmiError("POLICY_DENIED", "workspace or owner scope is inactive")
+
+
 def _append_chunk_row(
     c: Any, principal: Principal, upload_id: str, index: int, byte_length: int, chunk_sha256: str
 ) -> UploadSession:
+    _assert_pg_scope(c, principal)
     row = c.execute(
         "SELECT * FROM agent.mmi_upload_sessions WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
-        " AND expires_at > clock_timestamp() FOR UPDATE",
-        (principal.tenant_id, upload_id, principal.owner_user_id),
+        " AND workspace_id=%s AND expires_at > clock_timestamp() FOR UPDATE",
+        (principal.tenant_id, upload_id, principal.owner_user_id, principal.workspace_id),
     ).fetchone()
     if row is None or row["state"] != "open":
         raise MmiError("POLICY_DENIED", "upload is not open")
@@ -722,6 +797,7 @@ class PostgresStore:
         expires_at: str,
     ) -> UploadSession:
         with self.db.tx(principal.tenant_id) as c:
+            _assert_pg_scope(c, principal)
             row = c.execute(
                 "INSERT INTO agent.mmi_upload_sessions(tenant_id,id,owner_user_id,workspace_id,"
                 "original_filename,declared_media_type,expected_bytes,content_sha256,idempotency_key,"
@@ -763,8 +839,9 @@ class PostgresStore:
             principal,
             "SELECT s.*, (SELECT count(*) FROM agent.mmi_upload_chunks c"
             " WHERE c.tenant_id=s.tenant_id AND c.upload_id=s.id) AS chunk_count"
-            " FROM agent.mmi_upload_sessions s WHERE s.tenant_id=%s AND s.id=%s AND s.owner_user_id=%s",
-            (principal.tenant_id, upload_id, principal.owner_user_id),
+            " FROM agent.mmi_upload_sessions s WHERE s.tenant_id=%s AND s.id=%s AND s.owner_user_id=%s"
+            " AND s.workspace_id=%s AND agent.scope_active(s.tenant_id, s.owner_user_id, s.workspace_id)",
+            (principal.tenant_id, upload_id, principal.owner_user_id, principal.workspace_id),
         )
         return _upload(row) if row else None
 
@@ -808,13 +885,15 @@ class PostgresStore:
     ) -> ArtifactRecord:
         key = f"finalize:{principal.tenant_id}:{upload_id}"
         with self.db.tx(principal.tenant_id) as c:
+            _assert_pg_scope(c, principal)
             c.execute("SET LOCAL lock_timeout = '5s'")
             # Cross-process finalize fence. The second finalizer waits, then observes the
             # completed session and returns the first artifact instead of creating a second one.
             _advisory_lock(c, key)
             session = c.execute(
-                "SELECT * FROM agent.mmi_upload_sessions WHERE tenant_id=%s AND id=%s AND owner_user_id=%s FOR UPDATE",
-                (principal.tenant_id, upload_id, principal.owner_user_id),
+                "SELECT * FROM agent.mmi_upload_sessions WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+                " AND workspace_id=%s FOR UPDATE",
+                (principal.tenant_id, upload_id, principal.owner_user_id, principal.workspace_id),
             ).fetchone()
             if session is None:
                 raise MmiError("POLICY_DENIED", "upload not found")
@@ -864,15 +943,17 @@ class PostgresStore:
 
     def admit_artifact(self, principal: Principal, artifact_id: str) -> ArtifactRecord:
         with self.db.tx(principal.tenant_id) as c:
+            _assert_pg_scope(c, principal)
             row = c.execute(
                 "UPDATE agent.mmi_artifacts SET quarantine_state='admitted' WHERE tenant_id=%s AND id=%s"
-                " AND owner_user_id=%s AND quarantine_state='quarantined' RETURNING *",
-                (principal.tenant_id, artifact_id, principal.owner_user_id),
+                " AND owner_user_id=%s AND workspace_id=%s AND quarantine_state='quarantined' RETURNING *",
+                (principal.tenant_id, artifact_id, principal.owner_user_id, principal.workspace_id),
             ).fetchone()
             if row is None:
                 row = c.execute(
-                    "SELECT * FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-                    (principal.tenant_id, artifact_id, principal.owner_user_id),
+                    "SELECT * FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+                    " AND workspace_id=%s",
+                    (principal.tenant_id, artifact_id, principal.owner_user_id, principal.workspace_id),
                 ).fetchone()
                 if row is None:
                     raise MmiError("POLICY_DENIED", "artifact not found")
@@ -883,8 +964,9 @@ class PostgresStore:
     def get_artifact(self, principal: Principal, artifact_id: str) -> ArtifactRecord | None:
         row = self._one(
             principal,
-            "SELECT * FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-            (principal.tenant_id, artifact_id, principal.owner_user_id),
+            "SELECT * FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+            " AND workspace_id=%s AND agent.scope_active(tenant_id, owner_user_id, workspace_id)",
+            (principal.tenant_id, artifact_id, principal.owner_user_id, principal.workspace_id),
         )
         return _artifact(row) if row else None
 
@@ -921,9 +1003,11 @@ class PostgresStore:
         from psycopg.types.json import Jsonb
 
         with self.db.tx(principal.tenant_id) as c:
+            _assert_pg_scope(c, principal)
             artifact = c.execute(
-                "SELECT quarantine_state FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-                (principal.tenant_id, artifact_id, principal.owner_user_id),
+                "SELECT quarantine_state FROM agent.mmi_artifacts WHERE tenant_id=%s AND id=%s"
+                " AND owner_user_id=%s AND workspace_id=%s",
+                (principal.tenant_id, artifact_id, principal.owner_user_id, principal.workspace_id),
             ).fetchone()
             if artifact is None or artifact["quarantine_state"] != "admitted":
                 raise MmiError("QUARANTINED", "artifact is not admitted")
@@ -955,8 +1039,9 @@ class PostgresStore:
     def get_job(self, principal: Principal, job_id: str) -> JobRecord | None:
         row = self._one(
             principal,
-            "SELECT * FROM agent.mmi_parse_jobs WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-            (principal.tenant_id, job_id, principal.owner_user_id),
+            "SELECT * FROM agent.mmi_parse_jobs WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+            " AND workspace_id=%s AND agent.scope_active(tenant_id, owner_user_id, workspace_id)",
+            (principal.tenant_id, job_id, principal.owner_user_id, principal.workspace_id),
         )
         return _job(row) if row else None
 
@@ -964,23 +1049,34 @@ class PostgresStore:
         row = self._one(
             principal,
             "SELECT * FROM agent.mmi_parse_jobs WHERE tenant_id=%s AND owner_user_id=%s"
-            " AND artifact_id=%s ORDER BY updated_at DESC LIMIT 1",
-            (principal.tenant_id, principal.owner_user_id, artifact_id),
+            " AND workspace_id=%s AND artifact_id=%s"
+            " AND agent.scope_active(tenant_id, owner_user_id, workspace_id)"
+            " ORDER BY updated_at DESC LIMIT 1",
+            (principal.tenant_id, principal.owner_user_id, principal.workspace_id, artifact_id),
         )
         return _job(row) if row else None
 
     def claim_job(self, principal: Principal, job_id: str, *, lease_owner: str, lease_seconds: int) -> JobRecord:
         with self.db.tx(principal.tenant_id) as c:
+            _assert_pg_scope(c, principal)
             row = c.execute(
                 "UPDATE agent.mmi_parse_jobs SET status='leased', lease_owner=%s,"
                 " lease_epoch=lease_epoch+1, lease_expires_at=now()+(%s || ' seconds')::interval,"
                 " attempts=attempts+1, updated_at=now() WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
-                " AND expires_at>now() AND attempts<3 AND (status IN ('queued','failed')"
+                " AND workspace_id=%s AND expires_at>now() AND attempts<3 AND (status IN ('queued','failed')"
                 " OR (status='leased' AND lease_expires_at<=now()))"
                 " AND EXISTS (SELECT 1 FROM agent.mmi_artifacts a WHERE a.tenant_id=agent.mmi_parse_jobs.tenant_id"
                 " AND a.id=agent.mmi_parse_jobs.artifact_id AND a.owner_user_id=agent.mmi_parse_jobs.owner_user_id"
+                " AND a.workspace_id=agent.mmi_parse_jobs.workspace_id"
                 " AND a.quarantine_state='admitted' AND a.expires_at>now()) RETURNING *",
-                (lease_owner, str(lease_seconds), principal.tenant_id, job_id, principal.owner_user_id),
+                (
+                    lease_owner,
+                    str(lease_seconds),
+                    principal.tenant_id,
+                    job_id,
+                    principal.owner_user_id,
+                    principal.workspace_id,
+                ),
             ).fetchone()
             if row is None:
                 current = c.execute(
@@ -1008,11 +1104,12 @@ class PostgresStore:
         with self.db.tx(principal.tenant_id) as c:
             row = c.execute(
                 "UPDATE agent.mmi_parse_jobs AS j SET status=%s, outcome_json=%s, document_json=%s, error_code=%s,"
-                " updated_at=now() WHERE j.tenant_id=%s AND j.id=%s AND j.owner_user_id=%s AND j.status='leased'"
-                " AND j.lease_owner=%s AND j.lease_epoch=%s AND j.lease_expires_at>now() AND j.expires_at>now()"
+                " updated_at=now() WHERE j.tenant_id=%s AND j.id=%s AND j.owner_user_id=%s AND j.workspace_id=%s"
+                " AND j.status='leased' AND j.lease_owner=%s AND j.lease_epoch=%s AND j.lease_expires_at>now()"
+                " AND j.expires_at>now() AND agent.scope_active(j.tenant_id, j.owner_user_id, j.workspace_id)"
                 " AND EXISTS (SELECT 1 FROM agent.mmi_artifacts a WHERE a.tenant_id=j.tenant_id"
-                " AND a.id=j.artifact_id AND a.owner_user_id=j.owner_user_id AND a.quarantine_state='admitted'"
-                " AND a.expires_at>now()) RETURNING j.id",
+                " AND a.id=j.artifact_id AND a.owner_user_id=j.owner_user_id AND a.workspace_id=j.workspace_id"
+                " AND a.quarantine_state='admitted' AND a.expires_at>now()) RETURNING j.id",
                 (
                     "succeeded" if outcome is not None else "failed",
                     Jsonb(outcome) if outcome is not None else None,
@@ -1021,6 +1118,7 @@ class PostgresStore:
                     principal.tenant_id,
                     job_id,
                     principal.owner_user_id,
+                    principal.workspace_id,
                     lease_owner,
                     lease_epoch,
                 ),
@@ -1043,6 +1141,36 @@ class PostgresStore:
                 if row is None:
                     raise MmiError("POLICY_DENIED", "job not found")
             return _job(row)
+
+    def count_active_jobs(self, principal: Principal) -> int:
+        row = self._one(
+            principal,
+            "SELECT count(*) AS n FROM agent.mmi_parse_jobs"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+            " AND status='leased' AND lease_expires_at > clock_timestamp()",
+            (principal.tenant_id, principal.owner_user_id, principal.workspace_id),
+        )
+        return int(row["n"]) if row is not None else 0
+
+    def purge_expired(self, principal: Principal) -> tuple[str, ...]:
+        with self.db.tx(principal.tenant_id) as c:
+            rows = c.execute(
+                "UPDATE agent.mmi_artifacts SET quarantine_state='revoked',"
+                " revoked_at=coalesce(revoked_at, now())"
+                " WHERE tenant_id=%s AND owner_user_id=%s"
+                " AND (expires_at <= clock_timestamp() OR quarantine_state='revoked')"
+                " RETURNING id, storage_key",
+                (principal.tenant_id, principal.owner_user_id),
+            ).fetchall()
+            expired_ids = [str(r["id"]) for r in rows]
+            if expired_ids:
+                c.execute(
+                    "UPDATE agent.mmi_parse_jobs SET status='cancelled', outcome_json=NULL,"
+                    " document_json=NULL, error_code=coalesce(error_code, 'EXPIRED'), updated_at=now()"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND artifact_id = ANY(%s) AND status<>'cancelled'",
+                    (principal.tenant_id, principal.owner_user_id, expired_ids),
+                )
+            return tuple(str(r["storage_key"]) for r in rows)
 
 
 def _upload(row: dict[str, Any]) -> UploadSession:

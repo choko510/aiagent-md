@@ -14,6 +14,7 @@ confinement (15-01 MMI-014).
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -84,9 +85,12 @@ class Pipeline:
         run_ocr: bool = False,
         deadline_monotonic: float | None = None,
         owner_revoked: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> ProcessResult:
         if owner_revoked:
             raise MmiError("OWNER_REVOKED", "owner revoked access before parse")
+        if cancel_event is not None and cancel_event.is_set():
+            raise MmiError("CANCELLED", "parse cancelled before start")
         if hashlib.sha256(raw).hexdigest() != source_sha256:
             raise MmiError("SOURCE_MISMATCH", "artifact bytes do not match the recorded digest")
         deadline = deadline_monotonic if deadline_monotonic is not None else time.monotonic() + 60.0
@@ -104,7 +108,12 @@ class Pipeline:
             delimiter=detection.delimiter,
             deadline_monotonic=deadline,
         )
-        worker_document = self.executor.execute(inp, deadline)
+        try:
+            worker_document = self.executor.execute(inp, deadline, cancel_event=cancel_event)  # type: ignore[call-arg]
+        except TypeError:
+            worker_document = self.executor.execute(inp, deadline)
+        if cancel_event is not None and cancel_event.is_set():
+            raise MmiError("CANCELLED", "parse cancelled during worker execution")
         if worker_document.source_sha256 != source_sha256 or worker_document.source_artifact_id != source_artifact_id:
             raise MmiError("SOURCE_MISMATCH", "parser returned a document for a different source")
         # The worker output is untrusted. Re-read the immutable bytes through the verifier path and

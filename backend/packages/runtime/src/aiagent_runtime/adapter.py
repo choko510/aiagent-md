@@ -22,6 +22,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from .agent import (
+    STUBS,
     AwaitingApproval,
     ContextUse,
     GatewayRejected,
@@ -31,7 +32,9 @@ from .agent import (
     build_graph,
     context_eligible,
     fault,
+    format_multimodal_catalog,
     from_neutral,
+    list_run_multimodal_artifacts,
     maybe_compact_context,
     submit_tool,
     to_neutral,
@@ -214,8 +217,19 @@ class DeepAgentsRuntime:
                         raise GatewayRejected(err.code) from None
 
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
-        graph = self.graph(profile)
         rc = RunCtx(claim, self.gw, self.model, on_delta)
+        artifacts = await list_run_multimodal_artifacts(rc)
+        graph = (
+            build_graph(
+                profile,
+                self.saver,
+                max_input_tokens=self.max_input_tokens,
+                extra_tools=[STUBS["ingest_file_readonly"]],
+                extra_system_prompt=format_multimodal_catalog(artifacts),
+            )
+            if artifacts
+            else self.graph(profile)
+        )
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.

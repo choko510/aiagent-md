@@ -494,3 +494,143 @@ def test_complete_retry_repairs_unadmitted_artifact(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(store, "admit_artifact", original)
     repaired = service.complete_upload(principal, started["uploadId"])
     assert repaired["quarantineState"] == "admitted"
+
+
+def test_subprocess_jail_executor_scrubs_env_parses_and_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
+    from aiagent_multimodal.parser_registry import parser_build_digest
+    from aiagent_multimodal.parsers.base import ParseInput
+
+    monkeypatch.setenv("AIAGENT_MODEL_API_KEY", "sk-secret-do-not-leak")
+    monkeypatch.setenv("MY_CUSTOM_SECRET", "super-secret-value")
+    executor = SubprocessJailParserExecutor()
+    assert executor.isolation_label in ("linux_jail", "subprocess_rlimit")
+    env = executor._scrubbed_env(str(tmp_path))
+    assert "AIAGENT_MODEL_API_KEY" not in env
+    assert "MY_CUSTOM_SECRET" not in env
+
+    inp = ParseInput(
+        source_artifact_id=str(uuid.uuid4()),
+        source_sha256=hashlib.sha256(CSV).hexdigest(),
+        format="csv",
+        data=CSV,
+        parser_revision="v1",
+        build_digest=parser_build_digest(),
+        policy_revision="p1",
+        limits=MmiLimits(),
+    )
+    cancelled = threading.Event()
+    doc = executor.execute(inp, time.monotonic() + 15.0, cancel_event=cancelled)
+    assert any("apple" in (c.text or "") for c in doc.cells()) or any("apple" in b.text for b in doc.blocks())
+
+    cancelled.set()
+    with pytest.raises(MmiError) as cancel_exc:
+        executor.execute(inp, time.monotonic() + 15.0, cancel_event=cancelled)
+    assert cancel_exc.value.code == "CANCELLED"
+
+    with pytest.raises(MmiError) as timeout_exc:
+        executor.execute(inp, time.monotonic() - 1.0)
+    assert timeout_exc.value.code == "PARSE_TIMEOUT"
+
+
+def test_blobstore_encryption_at_rest_tamper_and_purge(tmp_path: Path) -> None:
+    limits = MmiLimits()
+    keys_v1 = {"k1": b"1" * 32}
+    keys_rotated = {"k2": b"2" * 32, "k1": b"1" * 32}
+    wrong_keys = {"k2": b"2" * 32}
+    store = InMemoryStore()
+    blobs = QuarantineBlobStore(tmp_path, max_file_bytes=limits.max_file_bytes, encryption_keys=keys_v1)
+    assert blobs.encrypted_at_rest is True
+    svc = MultimodalService(store=store, blobs=blobs, executor=InProcessParserExecutor(), limits=limits)
+    principal = _principal()
+    artifact_id = _upload(svc, principal)
+    artifact = store.get_artifact(principal, artifact_id)
+    assert artifact is not None
+
+    on_disk = blobs._resolve(artifact.storage_key)
+    raw_disk = on_disk.read_bytes()
+    assert raw_disk.startswith(b"MMIENC1\x00")
+    assert b"apple" not in raw_disk and b"price" not in raw_disk
+
+    assert blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length) == CSV
+    rotated_blobs = QuarantineBlobStore(
+        tmp_path,
+        max_file_bytes=limits.max_file_bytes,
+        encryption_keys=keys_rotated,
+        active_key_id="k2",
+    )
+    assert rotated_blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length) == CSV
+    wrong_blobs = QuarantineBlobStore(tmp_path, max_file_bytes=limits.max_file_bytes, encryption_keys=wrong_keys)
+    with pytest.raises(MmiError) as wrong_exc:
+        wrong_blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length)
+    assert wrong_exc.value.code == "SOURCE_MISMATCH"
+
+    tampered = bytearray(raw_disk)
+    tampered[-1] ^= 0xFF
+    on_disk.write_bytes(bytes(tampered))
+    with pytest.raises(MmiError) as tamper_exc:
+        blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length)
+    assert tamper_exc.value.code == "SOURCE_MISMATCH"
+
+    store._artifacts[(principal.tenant_id, artifact.id)] = dataclasses.replace(
+        artifact, expires_at="2000-01-01T00:00:00Z"
+    )
+    purged = svc.purge_expired(principal)
+    assert purged >= 1
+    assert not on_disk.exists()
+    with pytest.raises(MmiError) as expired_exc:
+        svc.get_artifact(principal, artifact.id)
+    assert expired_exc.value.code == "POLICY_DENIED"
+
+
+def test_bounded_concurrency_limit_returns_retryable_429(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingExecutor(InProcessParserExecutor):
+        def execute(self, item, deadline_monotonic, *, cancel_event=None):  # noqa: ANN001, ANN201
+            del cancel_event
+            entered.set()
+            release.wait(5)
+            return super().execute(item, deadline_monotonic)
+
+    limits = MmiLimits(max_parallel_per_owner=1, max_parallel_host=2)
+    svc = MultimodalService(
+        store=InMemoryStore(),
+        blobs=QuarantineBlobStore(tmp_path, max_file_bytes=limits.max_file_bytes),
+        executor=BlockingExecutor(),
+        limits=limits,
+    )
+    principal = _principal()
+    art_id = _upload(svc, principal)
+    j1 = svc.start_parse(principal, art_id, request=_request(art_id), idempotency_key="conc-1")
+    j2 = svc.start_parse(
+        principal,
+        art_id,
+        request=dataclasses.replace(_request(art_id), idempotency_key="req-2"),
+        idempotency_key="conc-2",
+    )
+
+    bg_errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            svc.run_job(principal, j1.id)
+        except BaseException as exc:  # pragma: no cover
+            bg_errors.append(exc)
+
+    t = threading.Thread(target=run_first)
+    t.start()
+    try:
+        assert entered.wait(2)
+        with pytest.raises(MmiError) as rate_exc:
+            svc.run_job(principal, j2.id)
+        assert rate_exc.value.code == "RATE_LIMITED"
+        assert rate_exc.value.http_status == 429
+        assert rate_exc.value.retryable is True
+    finally:
+        release.set()
+        t.join(5)
+    assert bg_errors == []

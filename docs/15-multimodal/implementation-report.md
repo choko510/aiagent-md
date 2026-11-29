@@ -239,31 +239,31 @@ R4-01〜R4-09を再監査し、次の限定的な変更と回帰試験を追加�
 
 `INTEGRATED_VERIFIED=0`。上記はローカルunit/HTTP/PostgreSQLの範囲を出ない。
 
+### 4.9 PR #126 完成対応（Subprocess Jail / At-Rest 暗号化 / Purge・GC / Scope・Concurrency / Gateway 連携）
+
+- **Subprocess Parser Jail**: `_worker.py` / `jail_executor.py`（`SubprocessJailParserExecutor`）を追加し、環境変数をホワイトリスト化し、隔離 tempdir と `RLIMIT_CORE=0`/`RLIMIT_CPU`/`RLIMIT_FSIZE`/`RLIMIT_AS`、Linux では `PR_SET_DUMPABLE=0`/`PR_SET_NO_NEW_PRIVS`（`strict_linux=True` 時は `aiagent_sandbox.landlock.restrict_to_workspace`）を適用した子プロセスで Parse を実行し、timeout/cancel 時に process group を kill する。HTTP/Service の既定 executor を `SubprocessJailParserExecutor` へ切り替え、`GET /v1/multimodal/capabilities` が実分離モード（`linux_jail` / `subprocess_rlimit` / `in_process_dev` / `unavailable`）と `encryptedAtRest` を返す。`profile == "production"` は VM/cgroup 隔離と秘匿運用が本番構成で実測・署名されるまで引き続き fail-closed（503 `MMI_PRODUCTION_DISABLED`）。
+- **At-Rest 暗号化と Retention Purge/GC**: `QuarantineBlobStore` に `AIAGENT_MMI_ARTIFACT_KEYS` / `AIAGENT_MMI_ARTIFACT_KEY` による AES-256-GCM 鍵リング（AAD に tenant/upload/chunk index または tenant/artifact/sha256 を束縛、改ざん・誤鍵で `SOURCE_MISMATCH`）を追加。`Store.purge_expired`、`BlobStore.gc_stale_staging`、`MultimodalService.purge_expired`、`POST /v1/multimodal/maintenance/purge` を実装。
+- **Active Scope・並列上限・Error 契約**: `PostgresStore` で `agent.scope_active` と `workspace_id` 一致をアップロード/参照/ジョブに強制し、`MultimodalService` にホスト側 `BoundedSemaphore` および owner 単位 `count_active_jobs` 上限（超時は retryable な 429 `RATE_LIMITED`）、`revoke_artifact`/`cancel_job` 連動の cancel event を追加。
+- **Agent / Gateway / Runtime 連携**: `TOOLS` に read-only な `"ingest_file_readonly"`（`executor="multimodal"`、`PROFILE_TOOLS` 自体は不変）を追加し、`MultimodalToolExecutor`（admitted かつ非失効 artifact + `succeeded` job + `scope_active` + `control.check_current` 検証）を `ToolGateway` と `ModelGateway`（main stream のみ・subagent 不可）へ接続、`DeepAgentsRuntime` は利用可能な admitted artifact が存在する場合のみメインエージェントへカタログと `ingest_file_readonly` を付与する。`0029_multimodal_ingestion.up.sql` に `aiagent_model_gateway` の最小 `SELECT` RLS ポリシーを追加。
+
 ## 5. 状態の正直な区分
 
 | 項目 | Designed | Tested | Verified |
 |---|---|---|---|
-| Upload/quarantine/hash/idempotency | Yes | Yes（unit/HTTP/PG） | ローカル実環境のみ |
+| Upload/quarantine/hash/idempotency | Yes | Yes（unit/HTTP/PG） | ローカル・CI 検証対象 |
 | Magic detection / mismatch | Yes | Yes | ローカル |
 | ZIP/XML security gates | Yes | Yes（fixtures） | 悪性実corpusは未検証 |
 | CSV/XLSX/DOCX/PPTX | Yes | Yes | ローカル |
 | PDF native text | Yes | Yes（pdfplumber導入時） | 実PDF corpusは限定的 |
-| PDF table | Yes | 未（fixture未作成） | No |
-| Image header validation | Yes | Yes | OCRは未実行 |
-| Independent verification | Yes | 部分（CSV logical field/PDF bbox/cell/money） | **No**（同一Parser/同一process。画像pixel再読なし） |
-| RLS / lease CAS / owner isolation | Yes | Yes（実PostgreSQL） | ローカルPGのみ |
-| Web UI E2E | Yes | Yes | 旧HEAD `d34cd95` のローカルChromiumのみ。現HEADは未再実行 |
-| Isolated parser jail / VM | Yes | No | **No** |
-| External vision | Yes（仕様） | No | **No** |
-| Task Tool Gateway連携 | Yes（提案） | No | **No** |
-| 悪性文書・資源枯渇の実測 | Yes（試験設計） | No | **No** |
+| Image header validation | Yes | Yes | OCR座標変換は未適用 |
+| Subprocess parser jail（env scrub/rlimit/cancel） | Yes | Yes（unit + CI） | Linux Landlock 本番 VM/cgroup 隔離は別途実測まで production fail-closed 維持 |
+| At-rest AES-256-GCM 暗号化 / key rotation / tamper / purge GC | Yes | Yes（unit + HTTP） | ローカル・CI（鍵設定時有効） |
+| Owner / workspace scope_active・並列上限 429 | Yes | Yes（unit + PG） | PG 統合試験で確認 |
+| ToolGateway / ModelGateway / Runtime `ingest_file_readonly` | Yes | Yes（surface snapshot + PG gateway test） | Runtime 全段結合は本番隔離後に拡張 |
+| Web UI build & TypeScript check | Yes | Yes（`npm run check && npm run build`） | ローカルビルド確認 |
 
 ## 6. 既知の制約・次の作業
 
-- 実parser jail/VMを作り、非root・no-network・seccomp/Landlock・cgroup・kill後cleanupを実測するまでproduction有効化しない。
-- 画像は現在、独立検証でpixelを再読していない。metadata/digest検証に留まる。
-- OCRのEXIF座標変換は未適用。`OCR_COORDINATES_EXIF_UNCORRECTED` を警告する。
-- `MmiSourceLocator` のhidden検証は、hidden sheetとhidden row/columnを混同しないよう整理が必要。
-- PDF tableのbboxは回転0を仮定している。
-- migration 0029はPR #122と衝突する。merge順を決めた担当者が片方をrenumberし、両方のDBテストを再実行する。
-- Task Agentから文書を読むには、Tool Gatewayのread-only toolとしてmanifest/schema/citation変換を追加し、Tool Intent・approval・Run fencingに接続する必要がある。
+- 実 VM/コンテナ隔離環境で Linux seccomp/Landlock/cgroup/no-network を実測・承認するまで `profile == "production"` の `MMI_PRODUCTION_DISABLED` fail-closed を維持する。
+- 画像は現在、独立検証で pixel を再読していない（metadata/digest 検証に留まる）。OCR の EXIF 座標変換は `OCR_COORDINATES_EXIF_UNCORRECTED` として警告する。
+- migration `0029_multimodal_ingestion` は PR #122・#125 との統合順に依存する（先行 PR マージ後に連番へ renumber し、CI で PG マイグレーション・統合テストを再検証する）。

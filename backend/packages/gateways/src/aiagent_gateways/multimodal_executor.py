@@ -1,0 +1,136 @@
+"""Gateway-mediated, owner-scoped read-only Multimodal Artifact retrieval and grounded QA executor."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from aiagent_core import control
+from aiagent_core.control import Claim
+from aiagent_core.db import Database
+from aiagent_multimodal.context import grounded_answer, retrieve
+from aiagent_multimodal.contracts import MmiCandidate
+from aiagent_multimodal.errors import MmiError
+from aiagent_multimodal.parsers.base import Document
+from aiagent_multimodal.pipeline import citations_from_outcome
+from aiagent_multimodal.store import PostgresStore, Principal
+
+from .executors import Destination, ExecutorFailed
+
+
+class MultimodalToolExecutor:
+    """Reads admitted, verified multimodal artifacts through Tool Gateway with live Run fencing."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self.store = PostgresStore(db)
+        self.context: dict[str, dict[str, Any]] = {}
+
+    def destination(self) -> Destination | None:
+        return None
+
+    def list_run_artifacts(self, claim: Claim) -> list[dict[str, Any]]:
+        try:
+            with self.db.tx(tenant=claim.tenant_id) as c:
+                control.check_current(c, claim)
+                task = c.execute(
+                    "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                    (claim.tenant_id, claim.task_id, claim.owner_user_id),
+                ).fetchone()
+                if task is None:
+                    return []
+                workspace_id = str(task["workspace_id"])
+                if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+                    return []
+                rows = c.execute(
+                    "SELECT a.id, a.original_filename, a.detected_format, a.expires_at"
+                    " FROM agent.mmi_artifacts a"
+                    " JOIN agent.mmi_parse_jobs j ON j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
+                    " WHERE a.tenant_id=%s AND a.owner_user_id=%s AND a.workspace_id=%s"
+                    " AND a.quarantine_state='admitted' AND a.expires_at > clock_timestamp()"
+                    " AND j.status='succeeded' AND j.expires_at > clock_timestamp() AND j.outcome_json IS NOT NULL"
+                    " ORDER BY a.created_at DESC LIMIT 20",
+                    (claim.tenant_id, claim.owner_user_id, workspace_id),
+                ).fetchall()
+        except control.ControlError:
+            return []
+        return [
+            {
+                "artifactId": str(r["id"]),
+                "displayName": str(r["original_filename"])[:128],
+                "format": str(r["detected_format"]),
+            }
+            for r in rows
+        ]
+
+    def _query_sync(self, ctx: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        claim = Claim(
+            tenant_id=str(ctx["tenant_id"]),
+            owner_user_id=str(ctx["owner_user_id"]),
+            task_id=str(ctx["task_id"]),
+            run_id=str(ctx["run_id"]),
+            lease_epoch=int(ctx["lease_epoch"]),
+            goal_revision=int(ctx["goal_revision"]),
+            worker_ref=str(ctx["worker_ref"]),
+            restore_incarnation=0,
+        )
+        with self.db.tx(tenant=claim.tenant_id) as c:
+            try:
+                control.check_current(c, claim)
+            except control.ControlError as exc:
+                raise ExecutorFailed(exc.code) from exc
+            task = c.execute(
+                "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                (claim.tenant_id, claim.task_id, claim.owner_user_id),
+            ).fetchone()
+            if task is None:
+                raise ExecutorFailed("SCOPE_REVOKED")
+            workspace_id = str(task["workspace_id"])
+            if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+                raise ExecutorFailed("SCOPE_REVOKED")
+        principal = Principal(claim.tenant_id, claim.owner_user_id, workspace_id)
+        artifact_id = str(args["artifactId"])
+        artifact = self.store.get_artifact(principal, artifact_id)
+        if artifact is None or artifact.quarantine_state != "admitted":
+            raise ExecutorFailed("POLICY_DENIED")
+        job = self.store.latest_job(principal, artifact_id)
+        if job is None or job.status != "succeeded" or job.document is None or job.outcome is None:
+            raise ExecutorFailed("POLICY_DENIED")
+        document = Document.from_dict(job.document)
+        question = args.get("question")
+        query = str(args.get("query") or question or "")
+        limit = int(args.get("limit", 6))
+        out: dict[str, Any] = {
+            "untrustedData": True,
+            "artifactId": artifact.id,
+            "jobId": job.id,
+            "format": artifact.detected_format,
+            "chunks": [chunk.to_dict() for chunk in retrieve(document, query, limit=limit)],
+        }
+        if isinstance(question, str) and question.strip():
+            candidates = [MmiCandidate.from_dict(c) for c in job.outcome.get("candidates", [])]
+            out["grounded"] = grounded_answer(question, candidates, document=document)
+        else:
+            out["citations"] = citations_from_outcome(
+                job.outcome,
+                fmt=artifact.detected_format,
+                artifact_id=artifact.id,
+                sha=artifact.content_sha256,
+            )[:limit]
+        return out
+
+    async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
+        del permit
+        ctx = self.context.pop(effect_key, None)
+        if ctx is None:
+            raise ExecutorFailed("missing multimodal execution context")
+        try:
+            return await asyncio.to_thread(self._query_sync, ctx, args)
+        except ExecutorFailed:
+            raise
+        except MmiError as exc:
+            raise ExecutorFailed(exc.code) from exc
+
+    async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
+        del effect_key, permit
+        return None

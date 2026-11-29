@@ -84,6 +84,9 @@ class MultimodalService:
         self.pipeline = Pipeline(self.limits, executor) if executor is not None else None
         self.isolation_note = isolation_note
         self._complete_lock = threading.Lock()
+        self._parse_slots = threading.BoundedSemaphore(max(1, int(self.limits.max_parallel_host)))
+        self._cancel_lock = threading.Lock()
+        self._job_cancels: dict[tuple[str, str], threading.Event] = {}
 
     # ------------------------------------------------------------------ upload
     def begin_upload(
@@ -256,16 +259,30 @@ class MultimodalService:
 
     def get_artifact(self, principal: Principal, artifact_id: str) -> dict[str, Any]:
         artifact = self.store.get_artifact(principal, artifact_id)
-        if artifact is None or artifact.quarantine_state != "admitted":
+        if artifact is None:
             raise MmiError("POLICY_DENIED", "artifact not found")
         if artifact.expires_at < _now():
+            self.purge_expired(principal)
             raise MmiError("POLICY_DENIED", "artifact expired")
+        if artifact.quarantine_state != "admitted":
+            raise MmiError("POLICY_DENIED", "artifact not found")
         return _artifact_projection(artifact)
 
     def revoke_artifact(self, principal: Principal, artifact_id: str) -> dict[str, Any]:
+        with self._cancel_lock:
+            for (tenant, _job_id), ev in self._job_cancels.items():
+                if tenant == principal.tenant_id:
+                    ev.set()
         artifact = self.store.revoke_artifact(principal, artifact_id)
         self.blobs.delete(artifact.storage_key)
         return _artifact_projection(artifact)
+
+    def purge_expired(self, principal: Principal) -> int:
+        purged_keys = self.store.purge_expired(principal)
+        for key in purged_keys:
+            self.blobs.delete(key)
+        stale_dirs = self.blobs.gc_stale_staging(max_age_seconds=self.config.upload_ttl_seconds)
+        return len(purged_keys) + stale_dirs
 
     # --------------------------------------------------------------- parse jobs
     def start_parse(
@@ -315,83 +332,113 @@ class MultimodalService:
     def run_job(self, principal: Principal, job_id: str, *, lease_owner: str | None = None) -> JobRecord:
         if self.pipeline is None:
             raise MmiError("POLICY_DENIED", "isolated parser executor is unavailable")
-        owner = lease_owner or f"inprocess:{uuid7()}"
-        job = self.store.claim_job(principal, job_id, lease_owner=owner, lease_seconds=self.config.lease_seconds)
-        artifact = self.store.get_artifact(principal, job.artifact_id)
-        if artifact is None or artifact.quarantine_state != "admitted" or artifact.expires_at <= _now():
-            self.store.finish_job(
-                principal,
-                job.id,
-                lease_owner=owner,
-                lease_epoch=job.lease_epoch,
-                outcome=None,
-                document=None,
-                error_code="OWNER_REVOKED",
+        if self.store.count_active_jobs(principal) >= self.limits.max_parallel_per_owner:
+            raise MmiError(
+                "RATE_LIMITED",
+                "concurrent parse limit per owner exceeded",
+                retryable=True,
+                http_status=429,
             )
-            raise MmiError("OWNER_REVOKED", "artifact is no longer available")
+        if not self._parse_slots.acquire(blocking=False):
+            raise MmiError(
+                "RATE_LIMITED",
+                "parser host concurrency limit exceeded",
+                retryable=True,
+                http_status=429,
+            )
+        cancel_ev = threading.Event()
+        key = (principal.tenant_id, job_id)
         try:
-            raw = self.blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length)
-            request = MmiRequestV1.from_dict(job.request)
-            remaining = _deadline_seconds(request.deadline_at)
-            if remaining <= 0.0:
-                raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before parsing", retryable=True)
-            detection = self.pipeline.detect(
-                raw,
-                file_name=artifact.original_filename,
-                declared_mime=artifact.declared_media_type,
-            )
-            if detection.format != artifact.detected_format:
-                raise MmiError("MIME_MISMATCH", "format changed since quarantine admission")
-            budget = min(float(self.limits.wall_clock_seconds), float(self.config.lease_seconds), remaining)
-            deadline = time.monotonic() + max(0.001, budget)
-            result = self.pipeline.process(
-                source_artifact_id=artifact.id,
-                source_sha256=artifact.content_sha256,
-                raw=raw,
-                request=request,
-                detection=detection,
-                run_ocr=request.allow_local_ocr,
-                deadline_monotonic=deadline,
-            )
-            if _deadline_elapsed(request.deadline_at):
-                raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)
-            ok = self.store.finish_job(
-                principal,
-                job.id,
-                lease_owner=owner,
-                lease_epoch=job.lease_epoch,
-                outcome=result.outcome,
-                document=result.document.to_dict(),
-                error_code=None,
-            )
-            if not ok:
-                raise MmiError("STALE_LEASE", "lease was lost before commit")
-            finished = self.store.get_job(principal, job.id)
-            if finished is None:
-                raise MmiError("STALE_LEASE", "job disappeared")
-            return finished
-        except MmiError as exc:
-            self.store.finish_job(
-                principal,
-                job.id,
-                lease_owner=owner,
-                lease_epoch=job.lease_epoch,
-                outcome=None,
-                document=None,
-                error_code=exc.code,
-            )
-            raise
-        except Exception as exc:
-            self.store.finish_job(
-                principal,
-                job.id,
-                lease_owner=owner,
-                lease_epoch=job.lease_epoch,
-                outcome=None,
-                document=None,
-                error_code="PARSER_CRASH",
-            )
-            raise MmiError("PARSER_CRASH", f"parser fault: {type(exc).__name__}") from exc
+            owner = lease_owner or f"inprocess:{uuid7()}"
+            job = self.store.claim_job(principal, job_id, lease_owner=owner, lease_seconds=self.config.lease_seconds)
+            with self._cancel_lock:
+                existing_ev = self._job_cancels.get(key)
+                if existing_ev is not None:
+                    cancel_ev = existing_ev
+                else:
+                    self._job_cancels[key] = cancel_ev
+            artifact = self.store.get_artifact(principal, job.artifact_id)
+            if artifact is None or artifact.quarantine_state != "admitted" or artifact.expires_at <= _now():
+                if artifact is not None and artifact.expires_at <= _now():
+                    self.purge_expired(principal)
+                self.store.finish_job(
+                    principal,
+                    job.id,
+                    lease_owner=owner,
+                    lease_epoch=job.lease_epoch,
+                    outcome=None,
+                    document=None,
+                    error_code="OWNER_REVOKED",
+                )
+                raise MmiError("OWNER_REVOKED", "artifact is no longer available")
+            try:
+                raw = self.blobs.read(artifact.storage_key, artifact.content_sha256, artifact.byte_length)
+                request = MmiRequestV1.from_dict(job.request)
+                remaining = _deadline_seconds(request.deadline_at)
+                if remaining <= 0.0:
+                    raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before parsing", retryable=True)
+                detection = self.pipeline.detect(
+                    raw,
+                    file_name=artifact.original_filename,
+                    declared_mime=artifact.declared_media_type,
+                )
+                if detection.format != artifact.detected_format:
+                    raise MmiError("MIME_MISMATCH", "format changed since quarantine admission")
+                budget = min(float(self.limits.wall_clock_seconds), float(self.config.lease_seconds), remaining)
+                deadline = time.monotonic() + max(0.001, budget)
+                result = self.pipeline.process(
+                    source_artifact_id=artifact.id,
+                    source_sha256=artifact.content_sha256,
+                    raw=raw,
+                    request=request,
+                    detection=detection,
+                    run_ocr=request.allow_local_ocr,
+                    deadline_monotonic=deadline,
+                    cancel_event=cancel_ev,
+                )
+                if _deadline_elapsed(request.deadline_at):
+                    raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)
+                ok = self.store.finish_job(
+                    principal,
+                    job.id,
+                    lease_owner=owner,
+                    lease_epoch=job.lease_epoch,
+                    outcome=result.outcome,
+                    document=result.document.to_dict(),
+                    error_code=None,
+                )
+                if not ok:
+                    raise MmiError("STALE_LEASE", "lease was lost before commit")
+                finished = self.store.get_job(principal, job.id)
+                if finished is None:
+                    raise MmiError("STALE_LEASE", "job disappeared")
+                return finished
+            except MmiError as exc:
+                self.store.finish_job(
+                    principal,
+                    job.id,
+                    lease_owner=owner,
+                    lease_epoch=job.lease_epoch,
+                    outcome=None,
+                    document=None,
+                    error_code=exc.code,
+                )
+                raise
+            except Exception as exc:
+                self.store.finish_job(
+                    principal,
+                    job.id,
+                    lease_owner=owner,
+                    lease_epoch=job.lease_epoch,
+                    outcome=None,
+                    document=None,
+                    error_code="PARSER_CRASH",
+                )
+                raise MmiError("PARSER_CRASH", f"parser fault: {type(exc).__name__}") from exc
+        finally:
+            with self._cancel_lock:
+                self._job_cancels.pop(key, None)
+            self._parse_slots.release()
 
     def get_job(self, principal: Principal, job_id: str) -> dict[str, Any]:
         job = self.store.get_job(principal, job_id)
@@ -402,10 +449,15 @@ class MultimodalService:
         artifact = self.store.get_artifact(principal, job.artifact_id)
         if artifact is None or artifact.quarantine_state == "revoked" or artifact.expires_at <= _now():
             # Do not expose an outcome or citations derived from a revoked/expired source.
+            if artifact is not None and artifact.expires_at <= _now():
+                self.purge_expired(principal)
             raise MmiError("POLICY_DENIED", "job not found")
         return _job_projection(job, artifact)
 
     def cancel_job(self, principal: Principal, job_id: str) -> dict[str, Any]:
+        with self._cancel_lock:
+            ev = self._job_cancels.setdefault((principal.tenant_id, job_id), threading.Event())
+            ev.set()
         job = self.store.cancel_job(principal, job_id)
         artifact = self.store.get_artifact(principal, job.artifact_id)
         return _job_projection(job, artifact)

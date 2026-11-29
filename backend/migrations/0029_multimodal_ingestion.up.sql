@@ -106,7 +106,8 @@ CREATE POLICY mmi_chunk_ops_all ON agent.mmi_upload_chunks TO aiagent_ops USING 
 CREATE POLICY mmi_artifact_ops_all ON agent.mmi_artifacts TO aiagent_ops USING (true) WITH CHECK (true);
 CREATE POLICY mmi_job_ops_all ON agent.mmi_parse_jobs TO aiagent_ops USING (true) WITH CHECK (true);
 GRANT SELECT ON agent.mmi_upload_sessions, agent.mmi_upload_chunks, agent.mmi_artifacts, agent.mmi_parse_jobs TO aiagent_tool_gateway;
-CREATE POLICY mmi_artifact_gateway_read ON agent.mmi_artifacts FOR SELECT TO aiagent_tool_gateway
+GRANT SELECT ON agent.mmi_artifacts, agent.mmi_parse_jobs TO aiagent_model_gateway;
+CREATE POLICY mmi_artifact_gateway_read ON agent.mmi_artifacts FOR SELECT TO aiagent_tool_gateway, aiagent_model_gateway
   USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
-CREATE POLICY mmi_job_gateway_read ON agent.mmi_parse_jobs FOR SELECT TO aiagent_tool_gateway
+CREATE POLICY mmi_job_gateway_read ON agent.mmi_parse_jobs FOR SELECT TO aiagent_tool_gateway, aiagent_model_gateway
   USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
