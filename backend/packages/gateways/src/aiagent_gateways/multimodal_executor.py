@@ -72,7 +72,7 @@ class MultimodalToolExecutor:
             lease_epoch=int(ctx["lease_epoch"]),
             goal_revision=int(ctx["goal_revision"]),
             worker_ref=str(ctx["worker_ref"]),
-            restore_incarnation=0,
+            restore_incarnation=int(ctx["restore_incarnation"]),
         )
         with self.db.tx(tenant=claim.tenant_id) as c:
             try:

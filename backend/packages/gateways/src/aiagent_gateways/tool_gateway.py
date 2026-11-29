@@ -688,6 +688,7 @@ class ToolGateway:
                 "goal_revision": claim.goal_revision,
                 "lease_epoch": claim.lease_epoch,
                 "worker_ref": claim.worker_ref,
+                "restore_incarnation": claim.restore_incarnation,
                 "permit_issuer": _issue_hop_permit,
                 "bound_form": bound_form,
             }

@@ -148,7 +148,9 @@ def test_production_gate_rejects_before_reading_a_large_body() -> None:
 
 
 def test_multimodal_http_default_jail_encryption_and_purge(pg, tenant, tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("AIAGENT_MMI_ARTIFACT_KEYS", "k1:" + "22" * 32)
+    import json
+
+    monkeypatch.setenv("AIAGENT_MMI_ARTIFACT_KEYS", json.dumps({"active": "k1", "keys": {"k1": "22" * 32}}))
     db = pg.db("api", max_size=4)
     app = create_app(db=db, multimodal_blob_root=tmp_path)
     try:

@@ -322,13 +322,13 @@ def test_postgres_expired_lease_and_revocation_fence(pg, tenant) -> None:
     assert store.get_artifact(principal, artifact_id).quarantine_state == "revoked"
 
 
-def test_postgres_active_scope_blocks_upload_and_reads(pg, tenant) -> None:
+def test_postgres_active_scope_blocks_upload_and_reads(pg, tenant, dbs) -> None:
     store = PostgresStore(pg.db("api", max_size=4))
     principal = _principal(tenant)
     artifact_id = _admitted_artifact(store, principal, key="scope-test")
-    with pg.db("owner").tx() as c:
+    with dbs["owner"].tx() as c:
         c.execute(
-            "UPDATE agent.workspaces SET status_code='disabled' WHERE tenant_id=%s AND id=%s",
+            "UPDATE agent.workspaces SET disabled_at=now() WHERE tenant_id=%s AND id=%s",
             (principal.tenant_id, principal.workspace_id),
         )
     with pytest.raises(MmiError) as up_exc:
@@ -448,7 +448,7 @@ def test_multimodal_tool_gateway_and_model_gateway_e2e(pg, tenant, dbs, tmp_path
             stream="main",
         )
     out = asyncio.run(tg.submit(claim, call_id, "ingest_file_readonly", args))
-    assert out["status"] == "DONE"
+    assert out["status"] == "DONE", out
     assert out["result"]["untrustedData"] is True
     assert out["result"]["artifactId"] == artifact_id
     assert out["result"]["grounded"]["status"] in ("confirmed", "conditional")
