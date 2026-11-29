@@ -127,19 +127,79 @@ class Sentinel:
             if it is None:
                 raise RpcError("INTENT_NOT_FOUND")
             spec = TOOLS.get(it["tool_key"])
-            if spec is None or dest.name not in spec.egress:
+            deadline_epoch: int | None = None
+            if spec is not None:
+                if dest.name not in spec.egress:
+                    raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+                approval_required = spec.approval_required
+            elif str(it["tool_key"]).startswith("mcp_"):
+                if method != "POST" or dest.host == "*":
+                    raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+                mcp_row = c.execute(
+                    "SELECT p.alias, p.approval_required, p.endpoint_scheme, p.endpoint_host, p.endpoint_port,"
+                    " ra.state AS run_state, ra.lease_epoch AS ra_lease, ra.goal_revision AS ra_goal,"
+                    " ra.restore_incarnation AS ra_restore, s.restore_incarnation AS cur_restore,"
+                    " pin.revoked AS pin_revoked, (pin.expires_at > now()) AS pin_fresh,"
+                    " ps.revoked AS ps_revoked, ps.config_epoch AS ps_cfg, pin.config_epoch AS pin_cfg,"
+                    " ps.invalidation_epoch AS ps_inv, pin.invalidation_epoch AS pin_inv,"
+                    " ps.surface_digest AS ps_surf, pin.surface_digest AS pin_surf,"
+                    " ps.endpoint_fingerprint AS ps_ep, pin.endpoint_fingerprint AS pin_ep,"
+                    " EXTRACT(EPOCH FROM p.deadline_at)::bigint AS deadline_epoch,"
+                    " (p.deadline_at IS NULL OR p.deadline_at > now()) AS deadline_fresh"
+                    " FROM agent.mcp_pending_intents p"
+                    " JOIN agent.mcp_run_authority ra ON ra.tenant_id=p.tenant_id AND ra.run_id=p.run_id"
+                    " JOIN agent.mcp_run_pins pin ON pin.tenant_id=p.tenant_id AND pin.run_id=p.run_id"
+                    "   AND pin.provider_id=p.provider_id"
+                    " JOIN agent.mcp_provider_state ps ON ps.tenant_id=p.tenant_id AND ps.owner_user_id=p.owner_user_id"
+                    "   AND ps.provider_id=p.provider_id"
+                    " JOIN agent.schema_control s ON s.singleton"
+                    " WHERE p.tenant_id=%s AND p.tool_intent_id=%s AND p.run_id=%s",
+                    (claim.tenant_id, intent_id, claim.run_id),
+                ).fetchone()
+                if (
+                    mcp_row is None
+                    or mcp_row["alias"] != it["tool_key"]
+                    or (mcp_row["endpoint_scheme"], mcp_row["endpoint_host"], int(mcp_row["endpoint_port"]))
+                    != (scheme, host, port)
+                ):
+                    raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+                if (
+                    mcp_row["run_state"] != "ACTIVE"
+                    or int(mcp_row["ra_lease"]) != claim.lease_epoch
+                    or int(mcp_row["ra_goal"]) != claim.goal_revision
+                    or int(mcp_row["ra_restore"]) != int(mcp_row["cur_restore"])
+                    or bool(mcp_row["pin_revoked"])
+                    or not bool(mcp_row["pin_fresh"])
+                    or bool(mcp_row["ps_revoked"])
+                    or int(mcp_row["ps_cfg"]) != int(mcp_row["pin_cfg"])
+                    or int(mcp_row["ps_inv"]) != int(mcp_row["pin_inv"])
+                    or mcp_row["ps_surf"] != mcp_row["pin_surf"]
+                    or mcp_row["ps_ep"] != mcp_row["pin_ep"]
+                ):
+                    raise RpcError("MCP_AUTHORITY_DENIED")
+                if not bool(mcp_row["deadline_fresh"]):
+                    raise RpcError("DEADLINE_EXCEEDED")
+                approval_required = bool(mcp_row["approval_required"])
+                if mcp_row["deadline_epoch"] is not None:
+                    deadline_epoch = int(mcp_row["deadline_epoch"])
+            else:
                 raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
             allowed_states = ("SENDING", "UNKNOWN") if method == "GET" else ("SENDING",)
             if it["status_code"] not in allowed_states:
                 raise RpcError("INTENT_NOT_ADMITTED")
             if (
-                spec.approval_required
+                approval_required
                 and method != "GET"
                 and (it["decision_code"] != "APPROVED" or it["apr_goal"] != claim.goal_revision)
             ):
                 raise RpcError("APPROVAL_INVALID")
             pid = uuid7()
-            expires = int(time.time()) + PERMIT_TTL_S
+            now_s = int(time.time())
+            expires = now_s + PERMIT_TTL_S
+            if deadline_epoch is not None:
+                expires = min(expires, deadline_epoch)
+                if expires <= now_s:
+                    raise RpcError("DEADLINE_EXCEEDED")
             c.execute(
                 "INSERT INTO agent.egress_permits(tenant_id, id, tool_intent_id, run_id, run_lease_epoch, scheme, host,"
                 " port, method, max_uses, expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,1, to_timestamp(%s))",
@@ -569,12 +629,42 @@ class Sentinel:
                 " AND (i.status_code = 'SENDING' OR (p.method = 'GET' AND i.status_code = 'UNKNOWN'))"
                 " AND NOT EXISTS (SELECT 1 FROM agent.approval_records a WHERE a.tenant_id=i.tenant_id"
                 "   AND a.tool_intent_id=i.id AND a.decision_code <> 'APPROVED' AND p.method <> 'GET')"
-                " RETURNING p.id",
+                " RETURNING p.id, i.tool_key, i.id AS intent_id, p.run_lease_epoch, t.goal_revision",
                 (tenant, pid, method, host, port, scheme),
             ).fetchone()
+            if row is not None and str(row["tool_key"]).startswith("mcp_"):
+                mcp_ok = c.execute(
+                    "SELECT 1 FROM agent.mcp_pending_intents mp"
+                    " JOIN agent.mcp_run_authority ra ON ra.tenant_id=mp.tenant_id AND ra.run_id=mp.run_id"
+                    " JOIN agent.mcp_run_pins pin ON pin.tenant_id=mp.tenant_id AND pin.run_id=mp.run_id"
+                    "   AND pin.provider_id=mp.provider_id"
+                    " JOIN agent.mcp_provider_state ps ON ps.tenant_id=mp.tenant_id"
+                    "   AND ps.owner_user_id=mp.owner_user_id AND ps.provider_id=mp.provider_id"
+                    " JOIN agent.schema_control s ON s.singleton"
+                    " WHERE mp.tenant_id=%s AND mp.tool_intent_id=%s AND mp.alias=%s"
+                    " AND mp.endpoint_scheme=%s AND mp.endpoint_host=%s AND mp.endpoint_port=%s"
+                    " AND ra.state='ACTIVE' AND ra.restore_incarnation=s.restore_incarnation"
+                    " AND ra.lease_epoch=%s AND ra.goal_revision=%s"
+                    " AND NOT pin.revoked AND pin.expires_at > now() AND NOT ps.revoked"
+                    " AND ps.config_epoch=pin.config_epoch AND ps.invalidation_epoch=pin.invalidation_epoch"
+                    " AND ps.surface_digest=pin.surface_digest AND ps.endpoint_fingerprint=pin.endpoint_fingerprint"
+                    " AND (mp.deadline_at IS NULL OR mp.deadline_at > now())",
+                    (
+                        tenant,
+                        str(row["intent_id"]),
+                        str(row["tool_key"]),
+                        scheme,
+                        host,
+                        port,
+                        int(row["run_lease_epoch"]),
+                        int(row["goal_revision"]),
+                    ),
+                ).fetchone()
+                if mcp_ok is None:
+                    raise EgressDenied("MCP_AUTHORITY_INVALID_AT_SEND")
         if row is None:
             raise EgressDenied("PERMIT_INVALID_AT_SEND")
-        return tenant, pid
+        return tenant, str(row["id"])
 
     def receipt(
         self,

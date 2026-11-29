@@ -558,3 +558,335 @@ def test_rls_blocks_cross_tenant_reads_and_writes(pg, owner_db: Database, tenant
                 )
     finally:
         db.close()
+
+
+def test_run_terminal_transition_auto_tombstones_mcp_authority(pg, dbs, claimed: control.Claim) -> None:
+    apply_schema(dbs["owner"])
+    workspace_id = str(
+        dbs["owner"].one(
+            "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s", (claimed.tenant_id, claimed.task_id)
+        )["workspace_id"]
+    )
+    admission = RunAdmission(
+        tenant_id=claimed.tenant_id,
+        owner_user_id=claimed.owner_user_id,
+        workspace_id=workspace_id,
+        task_id=claimed.task_id,
+        run_id=claimed.run_id,
+        lease_epoch=claimed.lease_epoch,
+        goal_revision=claimed.goal_revision,
+    )
+    authority = PostgresMcpAuthority(dbs["owner"])
+    authority.admit_run(admission)
+    snap = _snap(
+        {"tenantId": claimed.tenant_id, "userId": claimed.owner_user_id},
+        "provider_term",
+    )
+    authority.publish(
+        SnapshotKey(claimed.tenant_id, claimed.owner_user_id, "provider_term"), snap, expected_generation=0
+    )
+    authority.pin_run(admission, snap)
+
+    with dbs["owner"].tx(claimed.tenant_id) as c:
+        c.execute(
+            "UPDATE agent.runs SET status_code='CANCELLED', cancel_requested=true WHERE tenant_id=%s AND id=%s",
+            (claimed.tenant_id, claimed.run_id),
+        )
+    with pytest.raises(McpError, match="run_terminal_or_cancelled"):
+        authority.pin_run(admission, snap)
+    row = dbs["owner"].one("SELECT state FROM agent.mcp_run_authority WHERE run_id=%s", (claimed.run_id,))
+    assert row is not None and row["state"] == "TERMINAL"
+
+
+def test_install_policy_record_verifies_member_actor_and_records_provenance(
+    owner_db: Database, tenant: dict[str, str]
+) -> None:
+    authority = PostgresMcpAuthority(owner_db)
+    key = SnapshotKey(tenant["tenantId"], tenant["userId"], "provider-policy-actor")
+    record = {
+        "provider_id": "provider-policy-actor",
+        "tenant_id": tenant["tenantId"],
+        "owner_user_id": tenant["userId"],
+        "tool_name": "echo",
+        "descriptor_revision": "rev-1",
+        "input_digest": "in",
+        "output_digest": None,
+        "risk_class": "read",
+        "approval_required": False,
+        "enabled": True,
+        "approved_by": tenant["userId"],
+        "approved_at": "2026-11-29T00:00:00+00:00",
+        "policy_revision": 1,
+    }
+    with pytest.raises(McpError, match="policy_actor_unauthorized"):
+        authority.install_policy_record(
+            key,
+            record,
+            expected_revision=0,
+            expected_digest="",
+            actor_id=str(uuid.uuid4()),
+            actor_type="owner",
+            verify_membership=True,
+        )
+    rev, _ = authority.install_policy_record(
+        key,
+        record,
+        expected_revision=0,
+        expected_digest="",
+        actor_id=tenant["userId"],
+        actor_type="owner",
+        verify_membership=True,
+    )
+    assert rev == 1
+    saved = owner_db.one(
+        "SELECT installed_by_actor_id, actor_type FROM agent.mcp_policy_records"
+        " WHERE tenant_id=%s AND provider_id=%s AND revision=1",
+        (tenant["tenantId"], "provider-policy-actor"),
+    )
+    assert saved is not None
+    assert saved["installed_by_actor_id"] == tenant["userId"]
+    assert saved["actor_type"] == "owner"
+
+
+def test_gateway_mcp_approval_survives_process_restart_and_resolves_alias(dbs, claimed: control.Claim) -> None:
+    apply_schema(dbs["owner"])
+    authority = PostgresMcpAuthority(dbs["tool_gateway"])
+    prov = provider(provider_id="provider_restart")
+    tool_entry = entry(
+        provider_id="provider_restart",
+        tenant_id=claimed.tenant_id,
+        owner_user_id=claimed.owner_user_id,
+        approval_required=True,
+    )
+    snap = snapshot(
+        tool_entry,
+        generation=1,
+        config_epoch=1,
+        endpoint_fingerprint=prov.endpoint_fingerprint,
+    )
+    authority.publish(
+        SnapshotKey(claimed.tenant_id, claimed.owner_user_id, "provider_restart"),
+        snap,
+        expected_generation=0,
+    )
+    gw1 = ToolGateway(
+        dbs["tool_gateway"],
+        {"mcp": _FakeMcpExecutor()},
+        sentinel=_FakeSentinel(),
+        mcp_authority=authority,
+    )
+    assert [t["name"] for t in gw1.list_mcp_tools(claimed)] == [tool_entry.alias]
+    _propose_tool(dbs, claimed, "call_mcp_restart", tool_entry.alias, {"text": "durable"})
+    pending = asyncio.run(gw1.submit(claimed, "call_mcp_restart", tool_entry.alias, {"text": "durable"}))
+    assert pending["status"] == "PENDING_APPROVAL"
+    approval_id = pending["approvalId"]
+
+    with dbs["owner"].tx(claimed.tenant_id) as c:
+        c.execute(
+            "UPDATE agent.approval_records SET decision_code='APPROVED', decided_at=now(), decided_by_user_id=%s"
+            " WHERE tenant_id=%s AND id=%s",
+            (claimed.owner_user_id, claimed.tenant_id, approval_id),
+        )
+
+    # Simulate fresh process with empty in-memory _mcp_pending dict
+    ex2 = _FakeMcpExecutor()
+    gw2 = ToolGateway(
+        dbs["tool_gateway"],
+        {"mcp": ex2},
+        sentinel=_FakeSentinel(),
+        mcp_authority=PostgresMcpAuthority(dbs["tool_gateway"]),
+    )
+    assert gw2._mcp_pending == {}
+    resumed = asyncio.run(gw2.submit(claimed, "call_mcp_restart", tool_entry.alias, {"text": "durable"}))
+    assert resumed["status"] == "CONFIRMED"
+    assert len(ex2.calls) == 1 and ex2.calls[0][0] == tool_entry.alias
+
+
+def test_real_sentinel_and_egress_proxy_single_use_mcp_permit(dbs, claimed: control.Claim) -> None:
+    import http.server
+    import json as _json
+    import secrets
+    import threading
+
+    from aiagent_mcp_adapter.config import AdapterLimits
+    from aiagent_mcp_adapter.egress import ForwardProxyEgress
+    from aiagent_sentinel.authority import EgressConfig, Sentinel
+    from aiagent_sentinel.egress import EgressProxy
+
+    apply_schema(dbs["owner"])
+    received_bodies: list[bytes] = []
+
+    class _McpUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(n)
+            received_bodies.append(body)
+            req_id = _json.loads(body).get("id", 1)
+            payload = _json.dumps(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "sent-ok"}]}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpUpstream)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+    up_port = int(upstream.server_address[1])
+    up_url = f"http://127.0.0.1:{up_port}/mcp"
+
+    class _FakeIssuer:
+        async def issue(self, *, provider_id: str, tenant_id: str, target, purpose: str) -> str:
+            raise AssertionError("call path must use Gateway-supplied Sentinel permit")
+
+    async def _exercise() -> None:
+        cfg = EgressConfig.from_json(
+            _json.dumps(
+                {
+                    "destinations": {
+                        "mcp-loopback": {
+                            "scheme": "http",
+                            "host": "127.0.0.1",
+                            "port": up_port,
+                            "methods": ["POST"],
+                            "allow_private": ["loopback"],
+                            "identities": ["tool_gateway"],
+                            "needs_permit": True,
+                        }
+                    }
+                }
+            ),
+            production=False,
+        )
+        sentinel = Sentinel(dbs["sentinel"], cfg, secrets.token_bytes(32))
+        proxy = EgressProxy(sentinel, cfg)
+        proxy_port = await proxy.start()
+        try:
+            authority = PostgresMcpAuthority(dbs["tool_gateway"])
+            prov = provider(provider_id="provider_e2e_sentinel", endpoint=up_url, allow_loopback=True)
+            e = entry(
+                provider_id="provider_e2e_sentinel",
+                tenant_id=claimed.tenant_id,
+                owner_user_id=claimed.owner_user_id,
+                risk_class="read",
+                approval_required=False,
+            )
+            snap = snapshot(e, generation=1, config_epoch=1, endpoint_fingerprint=prov.endpoint_fingerprint)
+            authority.publish(
+                SnapshotKey(claimed.tenant_id, claimed.owner_user_id, "provider_e2e_sentinel"),
+                snap,
+                expected_generation=0,
+            )
+            egress = ForwardProxyEgress(
+                f"http://127.0.0.1:{proxy_port}",
+                permit_issuer=_FakeIssuer(),
+                allowed_origins=frozenset({f"http://127.0.0.1:{up_port}"}),
+                allow_loopback=True,
+            )
+
+            class _DirectLoopbackSession:
+                protocol_revision = "2025-11-25"
+                server_name = "echo"
+                server_version = "1.0"
+
+                async def call_tool(self, name: str, arguments: dict, *, timeout_s: float):
+                    from aiagent_mcp_adapter.egress import EgressRequest, parse_target
+
+                    body = _json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": name, "arguments": arguments},
+                        }
+                    ).encode("utf-8")
+                    resp = await egress.send(
+                        EgressRequest(
+                            method="POST",
+                            target=parse_target(up_url, allow_loopback=True),
+                            headers=(("Content-Type", "application/json"),),
+                            body=body,
+                        ),
+                        permit=current_permit[0],
+                        timeout_s=timeout_s,
+                        max_bytes=65536,
+                    )
+                    return _json.loads(resp.body)["result"]
+
+            current_permit: list[str] = [""]
+
+            class _StubManager:
+                def is_revoked(self, provider_id: str) -> bool:
+                    return False
+
+                def call_slot(self, provider_id: str, *, deadline_epoch_s: float):
+                    from contextlib import asynccontextmanager
+
+                    @asynccontextmanager
+                    async def _cm():
+                        yield
+
+                    return _cm()
+
+                def session(self, prov_cfg, *, permit: str, before_effect_send, before_open, **kwargs):
+                    from contextlib import asynccontextmanager
+
+                    @asynccontextmanager
+                    async def _cm():
+                        await before_open()
+                        await before_effect_send()
+                        current_permit[0] = permit
+                        yield _DirectLoopbackSession()
+
+                    return _cm()
+
+            executor = McpToolExecutor(
+                store=SnapshotStore(),
+                sessions=_StubManager(),  # type: ignore[arg-type]
+                providers={"provider_e2e_sentinel": prov},
+                limits=AdapterLimits(),
+                telemetry=InMemoryTelemetry(),
+                authority=authority,
+            )
+            gw = ToolGateway(
+                dbs["tool_gateway"],
+                {"mcp": executor},
+                sentinel=sentinel,
+                mcp_authority=authority,
+            )
+            _propose_tool(dbs, claimed, "call_mcp_sentinel_real", e.alias, {"text": "via-proxy"})
+            out = await gw.submit(claimed, "call_mcp_sentinel_real", e.alias, {"text": "via-proxy"})
+            assert out["status"] == "CONFIRMED", out
+            assert len(received_bodies) == 1
+            perm_row = dbs["owner"].one(
+                "SELECT uses, max_uses FROM agent.egress_permits WHERE tenant_id=%s AND run_id=%s ORDER BY created_at DESC LIMIT 1",
+                (claimed.tenant_id, claimed.run_id),
+            )
+            assert perm_row is not None and int(perm_row["uses"]) == 1 and int(perm_row["max_uses"]) == 1
+            # Reusing the single-use permit against the proxy must fail closed with EGRESS_DENIED.
+            from aiagent_mcp_adapter.egress import EgressRequest, parse_target
+
+            with pytest.raises(McpError) as replay_err:
+                await egress.send(
+                    EgressRequest(
+                        method="POST",
+                        target=parse_target(up_url, allow_loopback=True),
+                        headers=(("Content-Type", "application/json"),),
+                        body=b'{"jsonrpc":"2.0","id":2,"method":"tools/call"}',
+                    ),
+                    permit=current_permit[0],
+                    timeout_s=5.0,
+                    max_bytes=65536,
+                )
+            assert replay_err.value.code is ErrorCode.EGRESS_DENIED
+        finally:
+            await proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    asyncio.run(_exercise())

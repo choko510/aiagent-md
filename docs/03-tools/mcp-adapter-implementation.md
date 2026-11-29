@@ -198,25 +198,26 @@ verification or a remote-provider certification.
 
 ## 9. Known limitations / follow-ups
 
-- Model-visible dynamic tool surface and Runtime/Model Gateway registration (blocked as described in §4).
-- Restart-durable approval binding for dynamic MCP intents (currently an in-process map).
-- Production PostgreSQL bootstrap/migration and process ownership (standalone authority and PG tests exist;
-  numbered migration remains blocked on PR #122).
-- Server-authenticated policy actor and real Sentinel permit issuance/consumption are not implemented; the
-  local policy digest is integrity evidence, not cryptographic authority.
+- Production migration numbering remains **BLOCKED_ON_PR_122** (`0029_autonomous_development`); the
+  PostgreSQL authority (`mcp_authority.{py,sql}`) now also includes durable `agent.mcp_pending_intents`,
+  automatic terminal/cancel synchronization from `agent.runs`, server-verified policy actor provenance, and
+  explicit `aiagent_sentinel`/`aiagent_model_gateway` RLS read grants, applied by test/bootstrap DDL until
+  the numbered migration is assigned.
+- Real Sentinel permit issuance (`Sentinel.authorize`) and single-use `EgressProxy` consumption
+  (`Sentinel.verify_and_consume`) are now wired and exercised end-to-end for `mcp_*` tools, enforcing run/pin/provider
+  authority and call-deadline bounds at both permit issue and send time.
+- Restart-durable approval continuation (`agent.mcp_pending_intents`), dynamic Model Gateway schema admission
+  (`ModelGateway._resolve_mcp_specs`, main stream only), and Runtime dynamic stub registration
+  (`tool.list_mcp_tools` + `make_mcp_tools`) are implemented; end-to-end LangGraph + remote provider certification
+  against external production hosts remains follow-up rollout work.
 - Real `tools/list_changed` SSE delivery through a streaming proxy is not yet exercised; the current
   notification path is unit-tested with a callback. `EgressHttpTransport` buffers a complete response, so
   it cannot hold a long-lived GET SSE stream; a streaming egress connector is required for real
   server-initiated notifications.
-- The in-memory `SnapshotStore` remains process-local. The PostgreSQL authority is durable and restart-tested,
-  but is opt-in through `submit_mcp`/`admission`; do not treat the in-memory store as a durable anti-replay
-  boundary in production.
-- The Gateway-to-executor admitted-context/destination port and the tenant-scoped dynamic model surface
-  remain unimplemented; the executor is not registered in the production Gateway path.
-- No real remote MCP/OAuth provider was contacted. The current egress path is absolute-form HTTP; the
-  adapter does not terminate TLS. A reviewed Sentinel/proxy TLS-terminating connector is an unexecuted
-  prerequisite, not a claimed TLS impossibility. OAuth refresh/revocation and provider-specific
-  reconciliation are not verified.
-- No Web UI, Marketplace candidate flow, API router, or provider-health projection is included.
+- The in-memory `SnapshotStore` remains process-local for unit tests without a DB; production relies on
+  `PostgresMcpAuthority`.
+- No real remote MCP/OAuth provider was contacted. The current egress path terminates at Sentinel's forward proxy;
+  a reviewed TLS-terminating HTTPS proxy/connector, OAuth refresh/revocation, Web UI, and Marketplace API routes
+  remain follow-up items outside this adapter foundation PR.
 - No Kubernetes/KVM isolation test, load test, or cost benchmark.
 - MCP resources/prompts/sampling/elicitation are intentionally not exposed.

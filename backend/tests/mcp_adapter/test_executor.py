@@ -272,3 +272,77 @@ async def test_current_provider_revision_change_fails_closed(overrides: dict) ->
     with pytest.raises(ExecutorFailed):
         await executor.execute("eff-1", {"text": "hello"}, "permit-1")
     assert manager.opens == 0
+
+
+async def test_expired_handoff_deadline_fails_closed_before_session_open() -> None:
+    store, snap, executor, manager, _ = build(result={"content": [{"type": "text", "text": "ok"}]})
+    e = snap.entry_by_tool_id(snap.entries[0].tool_id)
+    args = {"text": "hello"}
+    await store.publish(snap, expected_generation=0)
+    await executor.prepare(
+        effect_key="eff-deadline",
+        snapshot=snap,
+        entry=e,
+        run_id="run-1",
+        intent_id="intent-1",
+        arguments_digest=digest(args),
+        deadline_epoch_s=time.time() - 1.0,
+    )
+    with pytest.raises(ExecutorFailed, match="call_deadline_exceeded"):
+        await executor.execute("eff-deadline", args, "permit-1")
+    assert manager.opens == 0
+
+
+def test_runtime_make_mcp_tools_builds_schema_bound_stubs() -> None:
+    from aiagent_runtime.agent import make_mcp_tools
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    specs = [
+        {
+            "name": "mcp_demo_echo",
+            "description": "Echo text",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+                "additionalProperties": False,
+            },
+        },
+        {"name": "send_message", "description": "non-mcp ignored", "parameters": {"type": "object"}},
+        {"name": "mcp_demo_bad", "description": "bad params", "parameters": "not-a-dict"},
+    ]
+    tools = make_mcp_tools(specs)
+    assert [t.name for t in tools] == ["mcp_demo_echo"]
+    wire = convert_to_openai_tool(tools[0])
+    assert wire["function"]["name"] == "mcp_demo_echo"
+    assert wire["function"]["parameters"]["required"] == ["text"]
+
+
+def test_model_gateway_resolve_mcp_specs_scoped_to_main_stream() -> None:
+    from aiagent_core.control import Claim
+    from aiagent_gateways.model_gateway import ModelGateway
+
+    snap = snapshot(entry())
+    tool_entry = snap.entries[0]
+
+    class _StubAuthority:
+        def list_active_tools(self, tenant_id: str, owner_user_id: str, *, run_id: str | None = None):
+            assert tenant_id == "t-1" and owner_user_id == "u-1" and run_id == "r-1"
+            return [(snap, tool_entry)]
+
+    mg = ModelGateway(db=None, providers={}, routes={}, mcp_authority=_StubAuthority())  # type: ignore[arg-type]
+    claim = Claim(
+        tenant_id="t-1",
+        owner_user_id="u-1",
+        task_id="task-1",
+        run_id="r-1",
+        lease_epoch=1,
+        goal_revision=1,
+        worker_ref="w-1",
+        restore_incarnation=0,
+    )
+    main_specs = mg._resolve_mcp_specs(claim, "main", [tool_entry.alias])
+    assert list(main_specs) == [tool_entry.alias]
+    assert main_specs[tool_entry.alias].executor == "mcp"
+    assert mg._resolve_mcp_specs(claim, "subagent:researcher", [tool_entry.alias]) == {}
+    assert mg._resolve_mcp_specs(claim, "verify", [tool_entry.alias]) == {}

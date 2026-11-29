@@ -32,6 +32,7 @@ from .agent import (
     context_eligible,
     fault,
     from_neutral,
+    make_mcp_tools,
     maybe_compact_context,
     submit_tool,
     to_neutral,
@@ -189,7 +190,7 @@ class DeepAgentsRuntime:
             for tc in e.get("tool_calls", []):
                 if tc["id"] in answered:
                     continue
-                if tc["name"] in TOOLS:
+                if tc["name"] in TOOLS or tc["name"].startswith("mcp_"):
                     o = await submit_tool(rc, tc["id"], tc["name"], tc["args"])
                     if o["status"] == "PENDING_APPROVAL":
                         raise AwaitingApproval(str(o.get("approvalId")), tc["id"])
@@ -213,9 +214,27 @@ class DeepAgentsRuntime:
                     except RpcError as err:
                         raise GatewayRejected(err.code) from None
 
+    async def _load_mcp_tools(self, rc: RunCtx) -> list[dict[str, Any]]:
+        try:
+            res = await rc.gw.tool.call("tool.list_mcp_tools", {"claim": rc.claim.to_wire()})
+        except (RpcError, OSError, EOFError, TimeoutError):
+            return []
+        raw = res.get("tools")
+        return [dict(item) for item in raw] if isinstance(raw, list) else []
+
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
-        graph = self.graph(profile)
         rc = RunCtx(claim, self.gw, self.model, on_delta)
+        mcp_specs = await self._load_mcp_tools(rc)
+        graph = (
+            build_graph(
+                profile,
+                self.saver,
+                max_input_tokens=self.max_input_tokens,
+                extra_tools=make_mcp_tools(mcp_specs),
+            )
+            if mcp_specs
+            else self.graph(profile)
+        )
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.

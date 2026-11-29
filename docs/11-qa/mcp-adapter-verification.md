@@ -156,15 +156,15 @@ execution. It deliberately does not claim the remaining security/reliability gat
 
 | Finding | Disposition | Evidence / remaining gap |
 |---|---|---|
-| R4-01 run-wide/durable/restart tombstone | IMPLEMENTED_PARTIAL | PG `mcp_run_authority` locks and run-wide revoke; revoke-before-first-pin; restart via a second `Database`; cross-tenant scope rejection; real executor send fence. Automatic terminal/lease-expiry transitions and production call sites remain open. |
+| R4-01 run-wide/durable/restart tombstone | IMPLEMENTED_PARTIAL | PG `mcp_run_authority` locks and run-wide revoke; revoke-before-first-pin; restart via a second `Database`; cross-tenant scope rejection; real executor send fence; automatic `agent.runs` terminal/cancel/lease synchronization (`_sync_run_from_core`). Production numbered migration awaits PR #122 landing. |
 | R4-02 config/endpoint ABA prevention | IMPLEMENTED_PARTIAL | monotonic `config_epoch`, publish CAS/generation, pin records the epoch and rejects A→B→A; PG policy revision/digest CAS. Full credential/endpoint scope key and all admin write paths remain open. |
-| R4-03 policy authority/provenance | PARTIAL | `PolicySet` is immutable and has a stable set digest; PG policy records are server-digested, append-only and CAS-guarded. A server-authenticated human actor and real Sentinel provenance are not implemented. |
-| R4-04 deadline/send fence | PARTIAL | executor computes a deadline and re-resolves the pin immediately before send; admitted deadline handoff and proxy-side fence are not implemented. |
-| R4-05 real Sentinel permit issuance/consumption | OPEN | tests use a fake issuer; no real single-use consumption. |
+| R4-03 policy authority/provenance | IMPLEMENTED_PARTIAL | `PolicySet` immutable + PG server-digested CAS records now record `installed_by_actor_id` / `actor_type` and optionally verify active tenant membership (`verify_membership=True`). Full Web/API admin RBAC UI remains outside this slice. |
+| R4-04 deadline/send fence | IMPLEMENTED_PARTIAL | admitted `deadline_epoch_s` / `deadline_at` propagates from ToolGateway `_dispatch` -> `mcp_pending_intents` -> `Sentinel.authorize` permit TTL clamp + `verify_and_consume` send-time expiry check -> `McpToolExecutor.execute`. Hard OS CPU/RSS bounds remain open. |
+| R4-05 real Sentinel permit issuance/consumption | FIXED (PG/proxy E2E) | `Sentinel.authorize` issues real 1-use permits for `mcp_*` bound to `mcp_pending_intents` + `mcp_run_authority` + `mcp_run_pins` + `mcp_provider_state`; `Sentinel.verify_and_consume` re-validates authority atomically in `EgressProxy` and blocks permit replay with `403`. |
 | R4-06 cancellation/ExceptionGroup | PARTIAL | cleanup is awaited before re-raise; real remote cancel and full mapping remain untested. |
 | R4-07 semantic write receipt | PARTIAL | non-empty structured result is required; no generic business-receipt semantics. |
 | R4-08 resource/stream bounds | PARTIAL | schema/result/SSE caps exist; no streaming proxy, fuzz or hard CPU/RSS bound. |
-| R4-09 Gateway/dynamic surface | IMPLEMENTED_PARTIAL | `submit_mcp` verifies claim/admission/task/workspace, pins through the authority, installs the admitted context before dispatch and uses a dynamic `ToolSpec`/ledger; a real Gateway test passes. The Runtime/Model Gateway still does not advertise MCP aliases to models. |
+| R4-09 Gateway/dynamic surface | FIXED (vertical runtime/gateway slice) | `agent.mcp_pending_intents` persists approval continuation across gateway restarts; `ToolGateway.submit` resolves dynamic `mcp_*` aliases; `ModelGateway` exposes active main-stream MCP schemas safely (excluding subagents/verify); `DeepAgentsRuntime` queries `tool.list_mcp_tools` and builds `_DynamicMcpTool` stubs. |
 
 ## 5. Not verified (must not be reported as Verified)
 

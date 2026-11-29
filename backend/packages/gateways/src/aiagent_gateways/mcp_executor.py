@@ -46,6 +46,7 @@ class McpCallContext:
     arguments_digest: str
     entry: ToolEntry | None = None
     admission: Any | None = None
+    deadline_epoch_s: float | None = None
 
 
 @dataclass
@@ -79,6 +80,7 @@ class McpToolExecutor:
         intent_id: str,
         arguments_digest: str,
         admission: Any | None = None,
+        deadline_epoch_s: float | None = None,
     ) -> McpCallContext:
         key = (snapshot.tenant_id, snapshot.owner_user_id, snapshot.provider_id)
         if (entry.tenant_id, entry.owner_user_id, entry.provider_id) != key:
@@ -115,6 +117,7 @@ class McpToolExecutor:
             arguments_digest=arguments_digest,
             entry=entry,
             admission=admission,
+            deadline_epoch_s=deadline_epoch_s,
         )
         self.context[effect_key] = ctx
         return ctx
@@ -126,6 +129,13 @@ class McpToolExecutor:
         if not permit:
             raise ExecutorFailed("mcp_permit_missing")
         try:
+            now_s = time.time()
+            local_deadline = now_s + self.limits.call_timeout_s
+            deadline_epoch_s = (
+                min(ctx.deadline_epoch_s, local_deadline) if ctx.deadline_epoch_s is not None else local_deadline
+            )
+            if now_s >= deadline_epoch_s:
+                raise McpError(ErrorCode.BUDGET_EXCEEDED, "call_deadline_exceeded")
             entry = self._resolve_pinned(ctx)
             provider = self._provider(entry.provider_id)
             self._validate_current(provider, entry, ctx)
@@ -138,7 +148,6 @@ class McpToolExecutor:
             if compiled.digest != entry.input_digest:
                 raise McpError(ErrorCode.SCHEMA_INVALID, "pinned_input_digest_mismatch")
             validate_arguments(compiled, copied)
-            deadline_epoch_s = time.time() + self.limits.call_timeout_s
             binding = CallBinding(
                 tool_ref=ctx.tool_ref,
                 run_id=ctx.run_id,

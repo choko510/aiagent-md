@@ -25,6 +25,10 @@ from aiagent_mcp_adapter.errors import ErrorCode, McpError
 from aiagent_mcp_adapter.registry_snapshot import RunPin, SnapshotKey, _entry_for
 from psycopg.types.json import Jsonb
 
+_TERMINAL_RUN_STATES = frozenset(
+    {"COMPLETED", "SUCCEEDED", "FAILED", "CANCELLED", "CANCELLING", "EXPIRED", "BUDGET_EXHAUSTED"}
+)
+
 _DDL = Path(__file__).with_name("mcp_authority.sql").read_text(encoding="utf-8")
 
 
@@ -64,7 +68,71 @@ class PostgresMcpAuthority:
         self.db = db
 
     # ---------------------------------------------------------------- run admission
+    def _mark_run_terminal(self, admission: RunAdmission, reason: str) -> None:
+        """Persist an irreversible TERMINAL tombstone on its own committed transaction."""
+        with self.db.tx(admission.tenant_id) as c:
+            row = c.execute(
+                "SELECT * FROM agent.mcp_run_authority WHERE run_id=%s FOR UPDATE",
+                (admission.run_id,),
+            ).fetchone()
+            if row is None:
+                c.execute(
+                    "INSERT INTO agent.mcp_run_authority(run_id,tenant_id,owner_user_id,workspace_id,task_id,"
+                    "lease_epoch,goal_revision,restore_incarnation,state,revoked_reason)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'TERMINAL',%s)",
+                    (
+                        admission.run_id,
+                        admission.tenant_id,
+                        admission.owner_user_id,
+                        admission.workspace_id,
+                        admission.task_id,
+                        admission.lease_epoch,
+                        admission.goal_revision,
+                        _restore_incarnation(c),
+                        reason[:500],
+                    ),
+                )
+            else:
+                _assert_scope(row, admission)
+                c.execute(
+                    "UPDATE agent.mcp_run_authority SET state='TERMINAL', revoked_reason=COALESCE(revoked_reason, %s),"
+                    " revision=revision+1, updated_at=clock_timestamp() WHERE run_id=%s",
+                    (reason[:500], admission.run_id),
+                )
+            c.execute(
+                "UPDATE agent.mcp_run_pins SET revoked=true WHERE run_id=%s AND revoked=false",
+                (admission.run_id,),
+            )
+
+    def _sync_run_from_core(self, admission: RunAdmission) -> None:
+        """Check authoritative agent.runs/tasks state and auto-tombstone terminal or cancelled runs.
+
+        Must be called outside an open FOR UPDATE lock on mcp_run_authority so terminal updates commit cleanly.
+        """
+        with self.db.tx(admission.tenant_id) as c:
+            row = c.execute(
+                "SELECT r.status_code, r.cancel_requested, r.pause_requested, r.lease_epoch, t.goal_revision,"
+                " (r.lease_expires_at IS NOT NULL AND r.lease_expires_at <= clock_timestamp()) AS lease_expired"
+                " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id=r.tenant_id AND t.id=r.task_id"
+                " WHERE r.tenant_id=%s AND r.id=%s",
+                (admission.tenant_id, admission.run_id),
+            ).fetchone()
+        if row is None:
+            return
+        if str(row["status_code"]) in _TERMINAL_RUN_STATES or bool(row["cancel_requested"]):
+            self._mark_run_terminal(admission, f"core_run_{str(row['status_code']).lower()}")
+            raise McpError(ErrorCode.POLICY_DENIED, "run_terminal_or_cancelled")
+        if (
+            str(row["status_code"]) == "PAUSED"
+            or bool(row["pause_requested"])
+            or bool(row["lease_expired"])
+            or int(row["lease_epoch"]) != admission.lease_epoch
+            or int(row["goal_revision"]) != admission.goal_revision
+        ):
+            raise McpError(ErrorCode.POLICY_DENIED, "run_lease_or_goal_stale")
+
     def admit_run(self, admission: RunAdmission) -> None:
+        self._sync_run_from_core(admission)
         with self.db.tx(admission.tenant_id) as c:
             row = c.execute(
                 "SELECT * FROM agent.mcp_run_authority WHERE run_id=%s FOR UPDATE",
@@ -271,6 +339,7 @@ class PostgresMcpAuthority:
         ttl_s: float = 600.0,
         now: datetime | None = None,
     ) -> RunPin:
+        self._sync_run_from_core(admission)
         moment = now or utc_now()
         key = SnapshotKey(snapshot.tenant_id, snapshot.owner_user_id, snapshot.provider_id)
         with self.db.tx(admission.tenant_id) as c:
@@ -348,6 +417,7 @@ class PostgresMcpAuthority:
         *,
         now: datetime | None = None,
     ) -> ToolEntry:
+        self._sync_run_from_core(admission)
         moment = now or utc_now()
         key = SnapshotKey(ref.tenant_id, ref.owner_user_id, ref.provider_id)
         with self.db.tx(admission.tenant_id) as c:
@@ -463,9 +533,21 @@ class PostgresMcpAuthority:
         *,
         expected_revision: int,
         expected_digest: str,
+        actor_id: str | None = None,
+        actor_type: str = "human_admin",
+        verify_membership: bool = False,
     ) -> tuple[int, str]:
         """Append one server-digested policy record with a compare-and-swap on the provider set."""
         payload = {k: v for k, v in record.items() if k != "record_digest"}
+        clean_actor = "system"
+        if actor_id is not None:
+            clean_actor = actor_id.strip()
+            if not clean_actor:
+                raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_required")
+            if actor_type not in ("human_admin", "owner", "ops"):
+                raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_type_invalid")
+            payload["installed_by_actor_id"] = clean_actor
+            payload["actor_type"] = actor_type
         record_digest = digest(payload)
         body = {**payload, "record_digest": record_digest}
         tool_name = str(payload.get("tool_name", ""))
@@ -473,6 +555,16 @@ class PostgresMcpAuthority:
             raise McpError(ErrorCode.POLICY_DENIED, "policy_tool_name_required")
         next_revision = expected_revision + 1
         with self.db.tx(key.tenant_id) as c:
+            if verify_membership:
+                if actor_id is None:
+                    raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_required")
+                member = c.execute(
+                    "SELECT 1 FROM agent.tenant_memberships m JOIN agent.users u ON u.id=m.user_id"
+                    " WHERE m.tenant_id=%s AND m.user_id=%s AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
+                    (key.tenant_id, clean_actor),
+                ).fetchone()
+                if member is None:
+                    raise McpError(ErrorCode.POLICY_DENIED, "policy_actor_unauthorized")
             state = c.execute(
                 "SELECT * FROM agent.mcp_policy_state WHERE tenant_id=%s AND owner_user_id=%s"
                 " AND provider_id=%s FOR UPDATE",
@@ -486,7 +578,7 @@ class PostgresMcpAuthority:
                 raise McpError(ErrorCode.POLICY_DENIED, "policy_revision_mismatch")
             c.execute(
                 "INSERT INTO agent.mcp_policy_records(tenant_id,owner_user_id,provider_id,tool_name,"
-                " revision,digest,record) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                " revision,digest,record,installed_by_actor_id,actor_type) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     key.tenant_id,
                     key.owner_user_id,
@@ -495,6 +587,8 @@ class PostgresMcpAuthority:
                     next_revision,
                     record_digest,
                     Jsonb(body),
+                    clean_actor,
+                    actor_type,
                 ),
             )
             rows = c.execute(
@@ -511,6 +605,174 @@ class PostgresMcpAuthority:
                 (key.tenant_id, key.owner_user_id, key.provider_id, next_revision, state_digest),
             )
             return next_revision, state_digest
+
+    # ---------------------------------------------------------------- durable pending intents & dynamic surface
+    def save_pending_intent(
+        self,
+        *,
+        admission: RunAdmission,
+        tool_call_id: str,
+        provider_id: str,
+        alias: str,
+        endpoint_scheme: str,
+        endpoint_host: str,
+        endpoint_port: int,
+        risk_class: str,
+        approval_required: bool,
+        arguments_digest: str,
+        spec_json: Mapping[str, Any],
+        tool_ref_json: Mapping[str, Any],
+        entry_json: Mapping[str, Any],
+        deadline_at: datetime | None = None,
+        tool_intent_id: str | None = None,
+    ) -> None:
+        with self.db.tx(admission.tenant_id) as c:
+            c.execute(
+                "INSERT INTO agent.mcp_pending_intents(tenant_id,run_id,tool_call_id,tool_intent_id,"
+                " owner_user_id,workspace_id,task_id,lease_epoch,goal_revision,provider_id,alias,"
+                " endpoint_scheme,endpoint_host,endpoint_port,risk_class,approval_required,arguments_digest,"
+                " spec_json,tool_ref_json,entry_json,deadline_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (tenant_id,run_id,tool_call_id) DO UPDATE SET"
+                " tool_intent_id=COALESCE(EXCLUDED.tool_intent_id, agent.mcp_pending_intents.tool_intent_id),"
+                " lease_epoch=EXCLUDED.lease_epoch, goal_revision=EXCLUDED.goal_revision,"
+                " endpoint_scheme=EXCLUDED.endpoint_scheme, endpoint_host=EXCLUDED.endpoint_host,"
+                " endpoint_port=EXCLUDED.endpoint_port, risk_class=EXCLUDED.risk_class,"
+                " approval_required=EXCLUDED.approval_required, arguments_digest=EXCLUDED.arguments_digest,"
+                " spec_json=EXCLUDED.spec_json, tool_ref_json=EXCLUDED.tool_ref_json, entry_json=EXCLUDED.entry_json,"
+                " deadline_at=EXCLUDED.deadline_at, updated_at=clock_timestamp()",
+                (
+                    admission.tenant_id,
+                    admission.run_id,
+                    tool_call_id,
+                    tool_intent_id,
+                    admission.owner_user_id,
+                    admission.workspace_id,
+                    admission.task_id,
+                    admission.lease_epoch,
+                    admission.goal_revision,
+                    provider_id,
+                    alias,
+                    endpoint_scheme,
+                    endpoint_host,
+                    int(endpoint_port),
+                    risk_class,
+                    bool(approval_required),
+                    arguments_digest,
+                    Jsonb(dict(spec_json)),
+                    Jsonb(dict(tool_ref_json)),
+                    Jsonb(dict(entry_json)),
+                    deadline_at,
+                ),
+            )
+
+    def bind_pending_intent_id(
+        self,
+        tenant_id: str,
+        run_id: str,
+        tool_call_id: str,
+        tool_intent_id: str,
+        *,
+        deadline_at: datetime | None = None,
+    ) -> None:
+        with self.db.tx(tenant_id) as c:
+            c.execute(
+                "UPDATE agent.mcp_pending_intents SET tool_intent_id=%s,"
+                " deadline_at=COALESCE(%s, deadline_at), updated_at=clock_timestamp()"
+                " WHERE tenant_id=%s AND run_id=%s AND tool_call_id=%s",
+                (tool_intent_id, deadline_at, tenant_id, run_id, tool_call_id),
+            )
+
+    def load_pending_intent(self, tenant_id: str, run_id: str, tool_call_id: str) -> dict[str, Any] | None:
+        with self.db.tx(tenant_id) as c:
+            row = c.execute(
+                "SELECT * FROM agent.mcp_pending_intents WHERE tenant_id=%s AND run_id=%s AND tool_call_id=%s",
+                (tenant_id, run_id, tool_call_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def delete_pending_intent(self, tenant_id: str, run_id: str, tool_call_id: str) -> None:
+        with self.db.tx(tenant_id) as c:
+            c.execute(
+                "DELETE FROM agent.mcp_pending_intents WHERE tenant_id=%s AND run_id=%s AND tool_call_id=%s",
+                (tenant_id, run_id, tool_call_id),
+            )
+
+    def list_active_tools(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        *,
+        run_id: str | None = None,
+        now: datetime | None = None,
+    ) -> list[tuple[RegistrySnapshot, ToolEntry]]:
+        moment = now or utc_now()
+        out: list[tuple[RegistrySnapshot, ToolEntry]] = []
+        with self.db.tx(tenant_id) as c:
+            pins_by_provider: dict[str, dict[str, Any]] = {}
+            if run_id is not None:
+                auth = c.execute(
+                    "SELECT state FROM agent.mcp_run_authority WHERE run_id=%s AND tenant_id=%s",
+                    (run_id, tenant_id),
+                ).fetchone()
+                if auth is not None and str(auth["state"]) != "ACTIVE":
+                    return []
+                for p in c.execute(
+                    "SELECT * FROM agent.mcp_run_pins WHERE run_id=%s AND tenant_id=%s AND owner_user_id=%s",
+                    (run_id, tenant_id, owner_user_id),
+                ).fetchall():
+                    pins_by_provider[str(p["provider_id"])] = dict(p)
+            providers = c.execute(
+                "SELECT * FROM agent.mcp_provider_state WHERE tenant_id=%s AND owner_user_id=%s AND revoked=false",
+                (tenant_id, owner_user_id),
+            ).fetchall()
+            for prov in providers:
+                pid = str(prov["provider_id"])
+                pin = pins_by_provider.get(pid)
+                if pin is not None:
+                    if (
+                        bool(pin["revoked"])
+                        or moment >= pin["expires_at"]
+                        or int(prov["config_epoch"]) != int(pin["config_epoch"])
+                        or int(prov["invalidation_epoch"]) != int(pin["invalidation_epoch"])
+                        or prov["surface_digest"] != pin["surface_digest"]
+                        or prov["endpoint_fingerprint"] != pin["endpoint_fingerprint"]
+                    ):
+                        continue
+                    hist = c.execute(
+                        "SELECT snapshot FROM agent.mcp_snapshot_history WHERE tenant_id=%s"
+                        " AND owner_user_id=%s AND provider_id=%s AND generation=%s",
+                        (tenant_id, owner_user_id, pid, pin["generation"]),
+                    ).fetchone()
+                    if hist is None:
+                        continue
+                    snap = _snapshot(hist["snapshot"])
+                else:
+                    snap = _snapshot(prov["snapshot"])
+                    if snap.is_expired(moment):
+                        continue
+                for entry in snap.entries:
+                    out.append((snap, entry))
+        out.sort(key=lambda pair: (pair[1].alias, pair[1].provider_id, pair[1].tool_id))
+        return out
+
+    def resolve_alias(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        alias: str,
+        *,
+        run_id: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[RegistrySnapshot, ToolEntry] | None:
+        matches = [
+            pair
+            for pair in self.list_active_tools(tenant_id, owner_user_id, run_id=run_id, now=now)
+            if pair[1].alias == alias
+        ]
+        if len(matches) > 1:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "duplicate_mcp_alias")
+        return matches[0] if matches else None
 
 
 def _policy_set_digest(provider_id: str, revision: int, record_digests: list[str]) -> str:
