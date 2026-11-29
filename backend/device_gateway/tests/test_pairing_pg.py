@@ -196,20 +196,81 @@ def test_unpatched_ed25519_backend_cannot_start(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_rust_and_python_share_connection_proof_vector() -> None:
-    vector = json.loads(
-        (Path(__file__).resolve().parents[3] / "device-client/fixtures/connection-proof-v2.json").read_text()
-    )
-    public = bytes.fromhex(vector["publicKeyHex"])
-    payload = connection_proof_bytes(
-        bytes.fromhex(vector["bindingDigestHex"]),
-        public,
-        bytes.fromhex(vector["nonceHex"]),
-        bytes.fromhex(vector["channelDigestHex"]),
-        int(vector["generation"]),
-        int(vector["issuedMs"]),
-        int(vector["expiresMs"]),
-    )
-    Ed25519PublicKey.from_public_bytes(public).verify(bytes.fromhex(vector["signatureHex"]), payload)
+    fixtures_dir = Path(__file__).resolve().parents[3] / "device-client/fixtures"
+    for name in ("connection-proof-v2.json", "connection-proof-v2-binding-v2.json"):
+        vector = json.loads((fixtures_dir / name).read_text(encoding="utf-8"))
+        public = bytes.fromhex(vector["publicKeyHex"])
+        payload = connection_proof_bytes(
+            bytes.fromhex(vector["bindingDigestHex"]),
+            public,
+            bytes.fromhex(vector["nonceHex"]),
+            bytes.fromhex(vector["channelDigestHex"]),
+            int(vector["generation"]),
+            int(vector["issuedMs"]),
+            int(vector["expiresMs"]),
+        )
+        Ed25519PublicKey.from_public_bytes(public).verify(bytes.fromhex(vector["signatureHex"]), payload)
+
+
+def test_packaged_schemas_match_device_client_contracts() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    for name in ("device-connection-v1.schema.json", "device-pairing-v3.schema.json"):
+        packaged = (repo_root / "backend/device_gateway/schemas" / name).read_bytes()
+        contract = (repo_root / "device-client/contracts" / name).read_bytes()
+        assert packaged == contract, f"packaged schema drifted from contracts/{name}"
+
+
+def test_wss_unauthenticated_hello_does_not_call_disconnect() -> None:
+    class _FakeTransport:
+        def get_extra_info(self, name: str) -> object | None:
+            return object() if name == "ssl_object" else None
+
+    class _FakeRequest:
+        path = "/v1/device/connect"
+
+    class _FakeSocket:
+        def __init__(self, frame: dict[str, object]) -> None:
+            self.transport = _FakeTransport()
+            self.subprotocol = "aiagent-device.v1"
+            self.request = _FakeRequest()
+            self._frame = json.dumps(frame)
+            self.closed_codes: list[int] = []
+
+        async def recv(self) -> str:
+            return self._frame
+
+        async def send(self, _: str) -> None:
+            raise AssertionError("send should not be called when challenge rejects")
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed_codes.append(code)
+
+    hello = {
+        "version": "1.2",
+        "kind": "HELLO",
+        "tenantId": "tenant-1",
+        "ownerId": "owner-1",
+        "identityId": str(uuid.uuid4()),
+    }
+
+    class _FakeService:
+        def __init__(self, exc: BaseException, disconnect_calls: list[object]) -> None:
+            self._exc = exc
+            self._disconnect_calls = disconnect_calls
+
+        def challenge(self, *args: object) -> object:
+            raise self._exc
+
+        def disconnect(self, *args: object) -> None:
+            self._disconnect_calls.append(args)
+
+    for exc in (ConnectionRejected(), psycopg.OperationalError("db down")):
+        disconnect_calls: list[object] = []
+        sock = _FakeSocket(hello)
+        wss = DeviceWss(_FakeService(exc, disconnect_calls))  # type: ignore[arg-type]
+        asyncio.run(wss._handle(sock))  # type: ignore[arg-type]
+        assert sock.closed_codes == [1008]
+        assert disconnect_calls == []
 
 
 def test_legacy_connection_vector_remains_verifiable_but_is_not_v2() -> None:

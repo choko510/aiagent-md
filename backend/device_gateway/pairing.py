@@ -26,6 +26,7 @@ TTL_MS = 120_000
 MAX_FAILURES = 5
 EXPIRED_RETENTION_MS = 24 * 60 * 60 * 1000
 DOMAIN = b"aiagent-device-pairing-proof-candidate-v1"
+_SAFE_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 
 
 class AuthenticatedScope(Protocol):
@@ -238,7 +239,7 @@ class PairingService:
 
     @staticmethod
     def _scope(conn: psycopg.Connection, tenant: str, owner: str) -> None:
-        if not tenant or len(tenant) > 256 or not owner or len(owner) > 256:
+        if not _SAFE_SCOPE_ID_RE.fullmatch(tenant) or not _SAFE_SCOPE_ID_RE.fullmatch(owner):
             raise PairingRejected()
         conn.execute("SELECT set_config('lock_timeout', '2s', true)")
         conn.execute("SELECT set_config('statement_timeout', '5s', true)")
@@ -255,7 +256,7 @@ class PairingService:
         return hmac.digest(self._code_key, b"device-pair-code-v1" + request_id.bytes + code.encode("ascii"), "sha256")
 
     def begin(self, scope: AuthenticatedScope) -> Bootstrap:
-        if not scope.tenant_id or not scope.user_id or len(scope.tenant_id) > 256 or len(scope.user_id) > 256:
+        if not _SAFE_SCOPE_ID_RE.fullmatch(scope.tenant_id) or not _SAFE_SCOPE_ID_RE.fullmatch(scope.user_id):
             raise PairingRejected()
         request_id, identity_id, device_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         token, nonce = secrets.token_bytes(32), secrets.token_bytes(32)

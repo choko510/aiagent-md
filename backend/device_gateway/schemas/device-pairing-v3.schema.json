@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/choko510/aiagent-md/device-client/contracts/device-pairing-v2.schema.json",
-  "title": "Device pairing wire candidate v2",
+  "$id": "https://github.com/choko510/aiagent-md/device-client/contracts/device-pairing-v3.schema.json",
+  "title": "Device pairing wire candidate v3",
   "description": "Development-only draft; no authorization of device actions.",
   "oneOf": [
     {
@@ -9,7 +9,7 @@
       "additionalProperties": false,
       "properties": {
         "version": {
-          "const": "2.0"
+          "const": "3.0"
         },
         "kind": {
           "const": "ATTACH"
@@ -41,6 +41,10 @@
         "signature": {
           "type": "string",
           "pattern": "^[0-9a-f]{128}$"
+        },
+        "localCommitment": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       },
       "required": [
@@ -52,7 +56,8 @@
         "token",
         "publicKey",
         "bindingDigest",
-        "signature"
+        "signature",
+        "localCommitment"
       ]
     },
     {
@@ -60,7 +65,7 @@
       "additionalProperties": false,
       "properties": {
         "version": {
-          "const": "2.0"
+          "const": "3.0"
         },
         "kind": {
           "const": "CODE"
@@ -91,7 +96,7 @@
       "additionalProperties": false,
       "properties": {
         "version": {
-          "const": "2.0"
+          "const": "3.0"
         },
         "kind": {
           "const": "CONSUME"
@@ -107,7 +112,7 @@
       "additionalProperties": false,
       "properties": {
         "version": {
-          "const": "2.0"
+          "const": "3.0"
         },
         "kind": {
           "const": "PAIRED"

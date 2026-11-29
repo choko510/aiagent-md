@@ -100,6 +100,10 @@ class ConnectionChannel:
         with self._lock:
             return None if self._closed else self._overflow_challenge
 
+    def _clear_overflow(self) -> None:
+        with self._lock:
+            self._overflow_challenge = None
+
 
 def connection_proof_bytes(
     binding_digest: bytes,
@@ -322,6 +326,7 @@ class ConnectionService:
                     result = Session(token, challenge["generation"], now + SESSION_TTL_MS)
         if result is None:
             raise ConnectionRejected()
+        channel._clear_overflow()
         return result
 
     def _heartbeat_unchecked_for_tests(

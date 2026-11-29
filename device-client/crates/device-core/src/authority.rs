@@ -1,6 +1,9 @@
 //! Draft signed authority verification only. This module does not dispatch,
 //! authorize a start, consume a permit, or replace Gateway/Sentinel policy.
-use crate::{protocol::Epoch, session::FlatFrame};
+use crate::{
+    protocol::{valid_scope_id, Epoch},
+    session::FlatFrame,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Map, Value};
 use std::{
@@ -10,6 +13,7 @@ use std::{
 
 const SCHEMA: &str = include_str!("../../../contracts/device-authority-v1.schema.json");
 const DOMAIN: &[u8] = b"aiagent-device-authority-v1\0";
+const MAX_CLOCK_SKEW_MS: u64 = 5_000;
 const BINDING: &[&str] = &[
     "serverOrigin",
     "tenantId",
@@ -134,11 +138,20 @@ fn parse(
         "taskId",
         "runId",
         "toolIntentId",
-        "operation",
     ] {
         let value = frame
             .0
             .get(name)
+            .and_then(Value::as_str)
+            .ok_or(AuthorityError::Invalid)?;
+        if !valid_scope_id(value) {
+            return Err(AuthorityError::Invalid);
+        }
+    }
+    {
+        let value = frame
+            .0
+            .get("operation")
             .and_then(Value::as_str)
             .ok_or(AuthorityError::Invalid)?;
         if value.is_empty()
@@ -173,7 +186,11 @@ fn parse(
     };
     let issued = get_epoch("issuedAtMs")?;
     let expires = get_epoch("expiresAtMs")?;
-    if issued > now || expires <= now || expires <= issued || expires - issued > ttl {
+    if issued > now.saturating_add(MAX_CLOCK_SKEW_MS)
+        || expires <= now
+        || expires <= issued
+        || expires - issued > ttl
+    {
         return Err(AuthorityError::Expired);
     }
     if ["grantNonce", "permitNonce"].iter().any(|name| {
@@ -319,8 +336,18 @@ mod tests {
             VerifiedGrant::verify_at(&raw, signature, public, &trusted, 61_000),
             Err(AuthorityError::Expired)
         ));
+        // Within +5s clock skew (issuedAtMs=10000, now=7000) succeeds; >5s skew (now=4999) is Expired.
+        let mut skewed = grant();
+        skewed["issuedAtMs"] = json!("10000");
+        skewed["expiresAtMs"] = json!("65000");
+        let (raw_skewed, sig_skewed) = signed(&key, &skewed);
+        let trusted_skewed = expected(&skewed);
+        assert!(
+            VerifiedGrant::verify_at(&raw_skewed, sig_skewed, public, &trusted_skewed, 7_000)
+                .is_ok()
+        );
         assert!(matches!(
-            VerifiedGrant::verify_at(&raw, signature, public, &trusted, 999),
+            VerifiedGrant::verify_at(&raw_skewed, sig_skewed, public, &trusted_skewed, 4_999),
             Err(AuthorityError::Expired)
         ));
         let mut permit = value.clone();

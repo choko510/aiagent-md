@@ -460,15 +460,38 @@ impl LocalJournal {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        let exists: bool = tx
+        let existing: Option<(i64, i64, String)> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_control WHERE scope_hash=?1)",
+                "SELECT stopped, revoked, audit_json FROM local_control WHERE scope_hash=?1",
                 params![self.scope_hash],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
+            .optional()
             .map_err(|e| e.to_string())?;
-        if initialized && !exists {
+        if initialized && existing.is_none() {
             return Err("MISSING_LOCAL_CONTROL".into());
+        }
+        if let Some((old_stopped, old_revoked, old_audit)) = existing {
+            if is_legacy_payload(&old_audit) {
+                return Err("legacy control record must be migrated before save".into());
+            }
+            let raw_old = open_payload(
+                &self.master_key,
+                &self.scope_hash,
+                "local_control",
+                &old_audit,
+            )?;
+            let old_env: SealedControlPayload = serde_json::from_slice(&raw_old)
+                .map_err(|_| "invalid control envelope".to_string())?;
+            if old_env.v != 2
+                || old_stopped != i64::from(old_env.stopped)
+                || old_revoked != i64::from(old_env.revoked)
+            {
+                return Err("tampered local_control flags or unsupported version".into());
+            }
+            if (old_env.stopped && !record.stopped) || (old_env.revoked && !record.revoked) {
+                return Err("control stop or revoke cannot be cleared by save".into());
+            }
         }
         let changed = tx
             .execute(
@@ -1365,5 +1388,71 @@ mod tests {
                 audit: vec![]
             })
             .is_err());
+    }
+
+    #[test]
+    fn save_control_rejects_tampered_plaintext_flags_and_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let scope = Scope {
+            os_user: "u".into(),
+            tenant_id: "t".into(),
+            owner_user_id: "o".into(),
+            device_identity_id: "i".into(),
+            device_id: "d".into(),
+        };
+        let mut journal = LocalJournal::open(&path, &scope).unwrap();
+        journal
+            .save_control(&ControlRecord {
+                stopped: true,
+                revoked: false,
+                audit: vec!["LOCAL_STOP".into()],
+            })
+            .unwrap();
+        // Tamper plaintext columns to 0 while AEAD envelope still seals stopped=true
+        journal
+            .conn
+            .execute("UPDATE local_control SET stopped=0, revoked=0", [])
+            .unwrap();
+        assert!(journal
+            .save_control(&ControlRecord {
+                stopped: false,
+                revoked: false,
+                audit: vec![]
+            })
+            .is_err());
+        assert!(journal.load_control(vec![]).is_err());
+
+        // Legacy v1 row must fail closed on save_control before migration
+        let legacy_path = dir.path().join("legacy.db");
+        let (scope_hash, legacy_sealed) = {
+            let j = LocalJournal::open(&legacy_path, &scope).unwrap();
+            let legacy_json = serde_json::to_string(&vec!["OLD_STOP".to_string()]).unwrap();
+            let sealed = crate::security::seal_legacy_payload(
+                &j.master_key,
+                &j.scope_hash,
+                "local_control",
+                legacy_json.as_bytes(),
+            )
+            .unwrap();
+            (j.scope_hash.clone(), sealed)
+        };
+        let mut legacy_journal = LocalJournal::open(&legacy_path, &scope).unwrap();
+        legacy_journal
+            .conn
+            .execute(
+                "INSERT INTO local_control(scope_hash, stopped, revoked, audit_json) VALUES(?1, 0, 0, ?2)",
+                params![scope_hash, legacy_sealed],
+            )
+            .unwrap();
+        assert!(legacy_journal
+            .save_control(&ControlRecord {
+                stopped: false,
+                revoked: false,
+                audit: vec![]
+            })
+            .is_err());
+        let migrated = legacy_journal.load_control(vec![]).unwrap();
+        assert!(migrated.stopped);
     }
 }

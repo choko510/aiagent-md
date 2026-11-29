@@ -1,6 +1,10 @@
 //! Candidate enrollment over an already server-verified socket. No Tool authority.
 //! Bootstrap values must be obtained from an authenticated owner session by the caller.
-use crate::{identity::DeviceIdentity, protocol::hex_digest, session::FlatFrame};
+use crate::{
+    identity::DeviceIdentity,
+    protocol::{hex_digest, valid_scope_id},
+    session::FlatFrame,
+};
 use aiagent_device_transport::ServerVerifiedSocket;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -11,6 +15,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const SCHEMA: &str = include_str!("../../../contracts/device-pairing-v3.schema.json");
+const MAX_CLOCK_SKEW_MS: u64 = 5_000;
 static VALIDATOR: OnceLock<Result<jsonschema::Validator, ()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +121,12 @@ impl PairingSession {
         identity: DeviceIdentity,
         bootstrap: PairingBootstrap,
     ) -> Result<Self, PairingError> {
+        let pre_now = now_ms()?;
+        if bootstrap.issued_ms > pre_now.saturating_add(MAX_CLOCK_SKEW_MS)
+            || pre_now >= bootstrap.expires_ms
+        {
+            return Err(PairingError::Invalid);
+        }
         let signature = identity
             .sign_pairing_challenge(
                 &socket,
@@ -126,13 +137,7 @@ impl PairingSession {
             )
             .map_err(|_| PairingError::SigningDenied)?;
         let (tenant, owner, _, _) = identity.pairing_scope();
-        if [tenant, owner].iter().any(|value| {
-            value.is_empty()
-                || value.len() > 256
-                || !value
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-        }) {
+        if !valid_scope_id(tenant) || !valid_scope_id(owner) {
             return Err(PairingError::Invalid);
         }
         let token = Zeroizing::new(hex_digest(bootstrap.token.as_ref()));
@@ -145,7 +150,7 @@ impl PairingSession {
             socket
                 .receive_text()
                 .await
-                .map_err(|_| PairingError::Offline)?,
+                .map_err(|_| PairingError::OutcomeUnknown)?,
         );
         let mut frame = decode(&response, "CODE")?;
         if frame.get("publicKeySha256").and_then(Value::as_str)
@@ -159,11 +164,15 @@ impl PairingSession {
             return Err(PairingError::Invalid);
         };
         let now = now_ms()?;
-        if now < bootstrap.issued_ms || now >= bootstrap.expires_ms {
+        if bootstrap.issued_ms > now.saturating_add(MAX_CLOCK_SKEW_MS)
+            || now >= bootstrap.expires_ms
+        {
             return Err(PairingError::Invalid);
         }
         let deadline = Instant::now()
-            .checked_add(Duration::from_millis(bootstrap.expires_ms - now))
+            .checked_add(Duration::from_millis(
+                bootstrap.expires_ms.saturating_sub(now),
+            ))
             .ok_or(PairingError::Invalid)?;
         Ok(Self {
             socket,
@@ -302,6 +311,87 @@ mod tests {
         assert!(matches!(
             session.finish().await,
             Err(PairingError::OutcomeUnknown)
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_clock_skew_tolerance_and_lost_code_reply_are_handled() {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = cert.der().clone();
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.clone()],
+                    PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+                )
+                .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let identity =
+            crate::identity::test_identity_for_origin(&format!("https://localhost:{port}"));
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let tls = TlsAcceptor::from(Arc::new(config.clone()))
+                    .accept(stream)
+                    .await
+                    .unwrap();
+                #[allow(clippy::result_large_err)]
+                fn protocol(
+                    _: &Request,
+                    mut response: Response,
+                ) -> Result<
+                    Response,
+                    tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
+                > {
+                    response.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        "aiagent-device.v1".parse().unwrap(),
+                    );
+                    Ok(response)
+                }
+                let mut socket = accept_hdr_async(tls, protocol).await.unwrap();
+                // Read ATTACH then drop socket without sending CODE to test OutcomeUnknown
+                let _ = socket.next().await;
+            }
+        });
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+
+        // +3s server skew is accepted before send and yields OutcomeUnknown if CODE reply drops
+        let sock1 = ServerVerifiedSocket::connect_with_test_ca(
+            &format!("wss://localhost:{port}/v1/device/pair"),
+            roots.clone(),
+        )
+        .await
+        .unwrap();
+        let now = now_ms().unwrap();
+        let skew_3s =
+            PairingBootstrap::new([1; 16], [2; 32], now + 3_000, now + 30_000, [3; 32]).unwrap();
+        assert!(matches!(
+            PairingSession::attach(sock1, identity, skew_3s).await,
+            Err(PairingError::OutcomeUnknown)
+        ));
+
+        // +10s server skew is rejected before send with Invalid
+        let sock2 = ServerVerifiedSocket::connect_with_test_ca(
+            &format!("wss://localhost:{port}/v1/device/pair"),
+            roots,
+        )
+        .await
+        .unwrap();
+        let identity2 =
+            crate::identity::test_identity_for_origin(&format!("https://localhost:{port}"));
+        let skew_10s =
+            PairingBootstrap::new([1; 16], [2; 32], now + 10_000, now + 30_000, [3; 32]).unwrap();
+        assert!(matches!(
+            PairingSession::attach(sock2, identity2, skew_10s).await,
+            Err(PairingError::Invalid)
         ));
         server.await.unwrap();
     }

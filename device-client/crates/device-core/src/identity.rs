@@ -1,7 +1,7 @@
 //! Local identity primitives. Enrollment and authenticated account binding are
 //! not implemented; these APIs are not exposed to the Tauri WebView or Agent.
 #[cfg(any(windows, test))]
-use crate::protocol::valid_field;
+use crate::protocol::{valid_field, valid_scope_id};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -67,9 +67,10 @@ impl IdentityBinding {
         server_origin: &str,
         revocation_generation: u64,
     ) -> Result<Self, &'static str> {
-        if ![sid, tenant_id, owner_user_id, device_identity_id, device_id]
-            .iter()
-            .all(|part| valid_field(part, 256))
+        if !valid_field(sid, 256)
+            || ![tenant_id, owner_user_id, device_identity_id, device_id]
+                .iter()
+                .all(|part| valid_scope_id(part))
             || revocation_generation > i64::MAX as u64
         {
             return Err("INVALID_IDENTITY_BINDING");

@@ -58,13 +58,18 @@ fn simulator_scope() -> Scope {
     }
 }
 
-fn default_journal_path() -> PathBuf {
+fn default_journal_path() -> Result<PathBuf, &'static str> {
+    if let Some(explicit) = std::env::var_os("AIAGENT_DEVICE_JOURNAL_PATH") {
+        if !explicit.is_empty() {
+            return Ok(PathBuf::from(explicit));
+        }
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("aiagent-device-mock").join("journal.db")
+        .ok_or("JOURNAL_DIR_UNAVAILABLE")?;
+    Ok(base.join("aiagent-device-mock").join("journal.db"))
 }
 
 fn phase_label(phase: ConnectionPhase) -> &'static str {
@@ -79,7 +84,23 @@ fn phase_label(phase: ConnectionPhase) -> &'static str {
 
 impl UiState {
     fn open_default() -> Self {
-        Self::open_in(&default_journal_path())
+        match default_journal_path() {
+            Ok(path) => Self::open_in(&path),
+            Err(err) => Self {
+                scope: simulator_scope(),
+                journal_path: PathBuf::new(),
+                phase: ConnectionPhase::Unpaired,
+                policy: LocalPolicy::default(),
+                journal: None,
+                agent: None,
+                pending_admitted: None,
+                stopped: true,
+                revoked: false,
+                audit: vec![format!("JOURNAL_UNAVAILABLE: fail-closed ({err})")],
+                init_error: Some(err.into()),
+                control_persisted: false,
+            },
+        }
     }
 
     fn open_in(path: &Path) -> Self {
@@ -157,7 +178,8 @@ impl UiState {
             journal,
         ));
         self.phase = ConnectionPhase::OnlineMock;
-        self.audit.push("CLOUD_PAIR: mTLS確認済み接続確立".into());
+        self.audit
+            .push("CLOUD_PAIR: 開発用シミュレータ接続確立（実デバイス操作無効）".into());
         let _ = self.persist_control();
         Ok(())
     }

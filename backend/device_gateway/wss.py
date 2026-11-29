@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.resources
 import json
 import logging
 import ssl
 import uuid
-from pathlib import Path
 from typing import Any
 
+import psycopg
 from jsonschema import Draft202012Validator
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -18,18 +19,12 @@ from .connections import ConnectionChannel, ConnectionRejected, ConnectionServic
 from .pairing import PairingRejected, PairingService
 
 MAX_BYTES = 8192
-SCHEMA = json.loads(
-    (Path(__file__).resolve().parents[2] / "device-client/contracts/device-connection-v1.schema.json").read_text(
-        encoding="utf-8"
-    )
-)
+_SCHEMA_PACKAGE = f"{__package__}.schemas" if __package__ else "device_gateway.schemas"
+_SCHEMA_FILES = importlib.resources.files(_SCHEMA_PACKAGE)
+SCHEMA = json.loads((_SCHEMA_FILES / "device-connection-v1.schema.json").read_text(encoding="utf-8"))
 Draft202012Validator.check_schema(SCHEMA)
 VALIDATOR = Draft202012Validator(SCHEMA)
-PAIRING_SCHEMA = json.loads(
-    (Path(__file__).resolve().parents[2] / "device-client/contracts/device-pairing-v3.schema.json").read_text(
-        encoding="utf-8"
-    )
-)
+PAIRING_SCHEMA = json.loads((_SCHEMA_FILES / "device-pairing-v3.schema.json").read_text(encoding="utf-8"))
 Draft202012Validator.check_schema(PAIRING_SCHEMA)
 PAIRING_VALIDATOR = Draft202012Validator(PAIRING_SCHEMA)
 _LOGGER = logging.getLogger("aiagent.device-wss")
@@ -146,6 +141,7 @@ class DeviceWss:
         channel = ConnectionChannel()
         tenant = owner = None
         identity = None
+        db_bound = False
         try:
             if (
                 socket.transport.get_extra_info("ssl_object") is None
@@ -161,6 +157,7 @@ class DeviceWss:
             hello = await _read(socket, "HELLO")
             tenant, owner, identity = hello["tenantId"], hello["ownerId"], uuid.UUID(hello["identityId"])
             challenge = await asyncio.to_thread(self._service.challenge, tenant, owner, identity, channel)
+            db_bound = True
             await _send(
                 socket,
                 {
@@ -213,14 +210,22 @@ class DeviceWss:
                         "sequence": str(sequence),
                     },
                 )
-        except (InvalidFrame, PairingRejected, ConnectionRejected, ConnectionClosed, TimeoutError, ValueError):
+        except (
+            InvalidFrame,
+            PairingRejected,
+            ConnectionRejected,
+            ConnectionClosed,
+            TimeoutError,
+            ValueError,
+            psycopg.Error,
+        ):
             await socket.close(code=1008)
         finally:
-            if tenant is not None and owner is not None and identity is not None:
+            if db_bound and tenant is not None and owner is not None and identity is not None:
                 try:
                     await asyncio.to_thread(self._service.disconnect, tenant, owner, identity, channel)
-                except (PairingRejected, ConnectionRejected):
-                    pass
+                except (PairingRejected, ConnectionRejected, psycopg.Error):
+                    _LOGGER.warning("device gateway disconnect cleanup failed")
 
     def listen(self, host: str, port: int, tls: ssl.SSLContext, *, development_only: bool = False) -> Any:
         """Direct TLS on loopback only until production gateway gates are met."""

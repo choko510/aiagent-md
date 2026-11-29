@@ -76,6 +76,11 @@ fn restrict_path_owner_only_impl(path: &Path, is_dir: bool) -> Result<(), String
 }
 
 #[cfg(windows)]
+fn restrict_file_owner_only_impl(file: &std::fs::File) -> Result<(), String> {
+    windows_acl::restrict_file_owner_only(file)
+}
+
+#[cfg(windows)]
 pub fn verify_owner_only_acl(path: &Path) -> Result<bool, String> {
     windows_acl::verify_owner_only(path)
 }
@@ -131,19 +136,72 @@ pub fn load_or_create_journal_key(db_path: &Path) -> Result<[u8; 32], String> {
     if db_path.exists() {
         return Err("journal key missing for existing database".into());
     }
-    let key: [u8; 32] = random_bytes()?;
-    let protected = protect_key_blob(&key)?;
-    match write_new_restricted_file(&key_path, &protected) {
-        Ok(()) => {
-            restrict_path_owner_only(&key_path, false)?;
-            Ok(key)
+    struct PendingTemp(PathBuf);
+    impl Drop for PendingTemp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
-        Err(e) if key_path.exists() => {
-            let _ = e;
+    }
+
+    let key = Zeroizing::new(random_bytes::<32>()?);
+    let protected = Zeroizing::new(protect_key_blob(&key)?);
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let rand = random_bytes::<16>()?;
+    let tmp = PendingTemp(parent.join(format!(".journal-key-pending-{}", encode_hex(&rand))));
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.write(true).mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const GENERIC_WRITE_WITH_ACL: u32 = 0x4000_0000 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000;
+        opts.write(true)
+            .access_mode(GENERIC_WRITE_WITH_ACL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&tmp.0).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        restrict_file_owner_only_impl(&file)?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !verify_file_owner_only_acl(&file)?
+        {
+            return Err("unsafe journal key ACL".into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if (meta.mode() & 0o077) != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    file.write_all(&protected).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+
+    match std::fs::hard_link(&tmp.0, &key_path) {
+        Ok(()) => Ok(*key),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || key_path.exists() => {
+            drop(tmp);
             let raw = read_existing_journal_key(&key_path)?;
             unprotect_key_blob(&raw)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -195,20 +253,6 @@ fn read_existing_journal_key(path: &Path) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-fn write_new_restricted_file(path: &Path, data: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(|e| e.to_string())?;
-    file.write_all(data).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 #[cfg(windows)]
 fn protect_key_blob(key: &[u8; 32]) -> Result<Vec<u8>, String> {
     windows_dpapi::protect(key, KEY_ENTROPY)
@@ -216,7 +260,7 @@ fn protect_key_blob(key: &[u8; 32]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn unprotect_key_blob(blob: &[u8]) -> Result<[u8; 32], String> {
-    let raw = windows_dpapi::unprotect(blob, KEY_ENTROPY)?;
+    let raw = Zeroizing::new(windows_dpapi::unprotect(blob, KEY_ENTROPY)?);
     <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "corrupt journal key length".into())
 }
 
@@ -682,6 +726,15 @@ mod windows_acl {
             p_dacl: *mut c_void,
             p_sacl: *mut c_void,
         ) -> u32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
         fn GetNamedSecurityInfoW(
             p_object_name: *const u16,
             object_type: u32,
@@ -809,7 +862,7 @@ mod windows_acl {
         })
     }
 
-    pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
+    fn build_owner_only_dacl(is_dir: bool) -> Result<(Vec<u8>, LocalGuard, *mut c_void), String> {
         let sid = current_user_sid_string()?;
         let owner_sid = current_user_sid_bytes()?;
         let sddl = if is_dir {
@@ -833,7 +886,7 @@ mod windows_acl {
                 std::io::Error::last_os_error()
             ));
         }
-        let _sd_guard = LocalGuard(sd);
+        let sd_guard = LocalGuard(sd);
 
         let mut dacl_present: i32 = 0;
         let mut dacl: *mut c_void = core::ptr::null_mut();
@@ -845,6 +898,11 @@ mod windows_acl {
         {
             return Err("GetSecurityDescriptorDacl failed".into());
         }
+        Ok((owner_sid, sd_guard, dacl))
+    }
+
+    pub fn restrict_owner_only(path: &Path, is_dir: bool) -> Result<(), String> {
+        let (owner_sid, _sd_guard, dacl) = build_owner_only_dacl(is_dir)?;
         let path_w = wide(path.as_os_str());
         let rc = unsafe {
             SetNamedSecurityInfoW(
@@ -861,6 +919,28 @@ mod windows_acl {
         };
         if rc != 0 {
             return Err(format!("SetNamedSecurityInfoW failed: error {rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn restrict_file_owner_only(file: &std::fs::File) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        let (owner_sid, _sd_guard, dacl) = build_owner_only_dacl(false)?;
+        let rc = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_sid.as_ptr() as *mut c_void,
+                core::ptr::null_mut(),
+                dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("SetSecurityInfo failed: error {rc}"));
         }
         Ok(())
     }
@@ -985,5 +1065,57 @@ mod windows_acl {
         let ace_sid: *const c_void = (&raw const ace.sid_start).cast();
         let same = unsafe { EqualSid(ace_sid, user_sid.as_ptr().cast()) } != 0;
         Ok(same)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let rand = random_bytes::<8>().unwrap();
+            let dir = std::env::temp_dir().join(format!("aiagent-sec-test-{}", encode_hex(&rand)));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_or_create_journal_key_concurrent_race_returns_same_key() {
+        let dir = TestDir::new();
+        let db_path = dir.0.join("journal.db");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = barrier.clone();
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_journal_key(&p)
+            }));
+        }
+        let k1 = handles.pop().unwrap().join().unwrap().unwrap();
+        let k2 = handles.pop().unwrap().join().unwrap().unwrap();
+        assert_eq!(k1, k2);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".journal-key-pending-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }
