@@ -9,7 +9,7 @@ import pytest
 from aiagent_skills.contracts import DependencyPin, InstallationState, SkillDependency
 from aiagent_skills.dependency import DependencyError, DependencyResolver, VersionRange
 from aiagent_skills.digest import capability_digest, dependency_digest
-from aiagent_skills.errors import SkillError
+from aiagent_skills.errors import ApprovalInvalid, SkillError
 from aiagent_skills.identity import assert_same_lineage
 from aiagent_skills.pinning import dependency_snapshot_digest, disclose_text, verify_run_pin
 from aiagent_skills.policy import validate_requested
@@ -372,7 +372,12 @@ def test_pin_rejects_a_canonical_order_violation_even_with_a_matching_digest(tmp
 
 def test_pin_requires_run_authorization(tmp_path: Path) -> None:
     store = InMemorySkillStore()
-    reg = SkillRegistry(store, quarantine=QuarantineStore(tmp_path / "q"), run_authorizer=lambda _t, _r, _o: False)
+    reg = SkillRegistry(
+        store,
+        quarantine=QuarantineStore(tmp_path / "q"),
+        run_authorizer=lambda _t, _r, _o: False,
+        require_persisted_approval=False,
+    )
     release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
     installation_id = install_and_enable(reg, store, release_id)
     release = store.get_release(TENANT, release_id)
@@ -431,6 +436,7 @@ def test_pinned_load_reauthorizes_the_run_and_current_installation(tmp_path: Pat
         store,
         quarantine=QuarantineStore(tmp_path / "q"),
         run_authorizer=lambda _t, _r, _o: allowed["value"],
+        require_persisted_approval=False,
     )
     release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
     installation_id = install_and_enable(reg, store, release_id)
@@ -721,7 +727,12 @@ def test_approval_expiry_is_checked_after_the_tenant_lock(tmp_path: Path, monkey
                 yield
 
     store = LockClockStore()
-    reg = SkillRegistry(store, quarantine=QuarantineStore(tmp_path / "quarantine"), run_authorizer=lambda *_: True)
+    reg = SkillRegistry(
+        store,
+        quarantine=QuarantineStore(tmp_path / "quarantine"),
+        run_authorizer=lambda *_: True,
+        require_persisted_approval=False,
+    )
     release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
     release = store.get_release(TENANT, release_id)
     capability = capability_digest(validate_requested(release.manifest.requested_capabilities))
@@ -1025,3 +1036,34 @@ def test_persisted_approval_cannot_be_reused_and_rolls_back_atomically(tmp_path:
             store.put_approval(other_approval, binding_digest=approval_binding_digest(other_approval))
             raise RuntimeError("abort")
     assert store.get_approval(TENANT, other_approval.id) is None
+
+
+def test_registry_rejects_unpersisted_approval_by_default(tmp_path: Path) -> None:
+    store = InMemorySkillStore()
+    reg = SkillRegistry(store, quarantine=QuarantineStore(tmp_path / "q"))
+    assert reg.require_persisted_approval is True
+    release_id = ingest(reg, make_zip({"SKILL.md": skill_md()}))
+    release = store.get_release(TENANT, release_id)
+    capability = capability_digest(validate_requested(release.manifest.requested_capabilities))
+    inline_approval = make_approval(
+        tenant_id=TENANT,
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        action="install",
+        release=release,
+        capability_digest_value=capability,
+        policy_revision="policy:1",
+        request_id="inline-forbid",
+        expected_installation_revision=0,
+    )
+    with pytest.raises(ApprovalInvalid, match="persisted review approval is required"):
+        reg.install(
+            tenant_id=TENANT,
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            release_id=release_id,
+            approval=inline_approval,
+            capability_digest_value=capability,
+            policy_revision="policy:1",
+            request_id="inline-forbid",
+        )

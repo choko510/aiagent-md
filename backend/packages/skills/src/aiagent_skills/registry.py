@@ -103,6 +103,18 @@ class SkillStore(Protocol):
     def put_approval(self, approval: SkillApproval, *, binding_digest: str) -> None: ...
     def get_approval(self, tenant_id: str, approval_id: str) -> tuple[SkillApproval, str, str] | None: ...
     def consume_approval(self, tenant_id: str, approval_id: str, *, request_id: str, now: str) -> None: ...
+    def get_run_surface(self, tenant_id: str, run_id: str) -> dict[str, Any] | None: ...
+    def save_run_surface(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        profile_code: str,
+        surface_digest: str,
+        pinned_entries: list[dict[str, Any]],
+    ) -> dict[str, Any]: ...
 
 
 def _pin_identity(pin: RunSkillPin) -> tuple[object, ...]:
@@ -129,6 +141,7 @@ class InMemorySkillStore:
         self._receipts: dict[tuple[str, str, str], OperationReceipt] = {}
         self._pins: dict[tuple[str, str, str], RunSkillPin] = {}
         self._approvals: dict[tuple[str, str], tuple[SkillApproval, str, str]] = {}
+        self._surfaces: dict[tuple[str, str], dict[str, Any]] = {}
         self._audit: list[dict[str, Any]] = []
         self._lock = threading.RLock()
 
@@ -142,6 +155,7 @@ class InMemorySkillStore:
             dict(self._receipts),
             dict(self._pins),
             dict(self._approvals),
+            dict(self._surfaces),
             list(self._audit),
         )
         try:
@@ -154,6 +168,7 @@ class InMemorySkillStore:
                 self._receipts,
                 self._pins,
                 self._approvals,
+                self._surfaces,
                 self._audit,
             ) = snapshot
             raise
@@ -298,6 +313,35 @@ class InMemorySkillStore:
                 raise ApprovalInvalid("review approval is missing, expired, or already consumed")
             self._approvals[key] = (approval, binding_digest, "CONSUMED")
 
+    def get_run_surface(self, tenant_id: str, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._surfaces.get((tenant_id, run_id))
+
+    def save_run_surface(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        profile_code: str,
+        surface_digest: str,
+        pinned_entries: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        with self._lock:
+            key = (tenant_id, run_id)
+            if key not in self._surfaces:
+                self._surfaces[key] = {
+                    "tenantId": tenant_id,
+                    "runId": run_id,
+                    "ownerUserId": owner_user_id,
+                    "workspaceId": workspace_id,
+                    "profileCode": profile_code,
+                    "surfaceDigest": surface_digest,
+                    "pinnedEntries": list(pinned_entries),
+                }
+            return self._surfaces[key]
+
 
 class SkillRegistry:
     def __init__(
@@ -306,10 +350,12 @@ class SkillRegistry:
         *,
         quarantine: QuarantineStore | None = None,
         run_authorizer: RunAuthorizer | None = None,
+        require_persisted_approval: bool = True,
     ) -> None:
         self.store = store
         self.quarantine = quarantine
         self.run_authorizer = run_authorizer
+        self.require_persisted_approval = require_persisted_approval
         self._lock = threading.RLock()
 
     def _receipt(
@@ -559,6 +605,8 @@ class SkillRegistry:
             )
             self.store.consume_approval(tenant_id, stored_approval.id, request_id=request_id, now=now)
             return
+        if self.require_persisted_approval:
+            raise ApprovalInvalid("persisted review approval is required")
         verify_approval(
             approval,
             tenant_id=tenant_id,

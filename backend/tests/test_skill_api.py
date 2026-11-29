@@ -45,6 +45,36 @@ def build_client(tmp_path: Path, *, policy: str = "policy:1") -> tuple[TestClien
     return TestClient(app), registry
 
 
+def _approve(
+    client: TestClient,
+    *,
+    action: str,
+    release_id: str,
+    content_digest: str,
+    key: str,
+    expected_revision: int = 0,
+    installation_id: str | None = None,
+    target_release_id: str | None = None,
+    enable_after: bool = False,
+    reenable: bool = False,
+) -> str:
+    payload: dict[str, object] = {
+        "action": action,
+        "releaseId": release_id,
+        "expectedContentDigest": content_digest,
+        "expectedRevision": expected_revision,
+        "enableAfter": enable_after,
+        "reenable": reenable,
+    }
+    if installation_id is not None:
+        payload["installationId"] = installation_id
+    if target_release_id is not None:
+        payload["targetReleaseId"] = target_release_id
+    resp = client.post("/v1/extensions/skills/approvals", json=payload, headers={"Idempotency-Key": f"apr-{key}"})
+    assert resp.status_code == 201, resp.text
+    return str(resp.json()["receipt"]["result"]["approvalId"])
+
+
 def test_api_ingest_install_enable_and_preview(tmp_path: Path) -> None:
     client, registry = build_client(tmp_path)
     response = client.post(
@@ -59,20 +89,44 @@ def test_api_ingest_install_enable_and_preview(tmp_path: Path) -> None:
     release = registry.store.get_release(TENANT, release_id)
     assert release.scan is not None
 
-    installed = client.post(
+    no_apr = client.post(
         f"/v1/extensions/skills/releases/{release_id}/install",
         json={"expectedContentDigest": release.content_digest},
+        headers={"Idempotency-Key": "api-install-no-apr"},
+    )
+    assert no_apr.status_code == 403
+
+    install_apr = _approve(
+        client,
+        action="install",
+        release_id=release_id,
+        content_digest=release.content_digest,
+        key="api-install",
+    )
+    installed = client.post(
+        f"/v1/extensions/skills/releases/{release_id}/install",
+        json={"expectedContentDigest": release.content_digest, "approvalId": install_apr},
         headers={"Idempotency-Key": "api-install"},
     )
     assert installed.status_code == 201, installed.text
     installation = registry.store.get_installation(TENANT, installed.json()["receipt"]["installationId"])
     assert installation.effective is InstallationState.INSTALLED_DISABLED
 
+    enable_apr = _approve(
+        client,
+        action="enable",
+        release_id=release_id,
+        content_digest=release.content_digest,
+        expected_revision=installation.record_version,
+        installation_id=installation.id,
+        key="api-enable",
+    )
     enabled = client.post(
         f"/v1/extensions/skills/installations/{installation.id}/enable",
         json={
             "expectedRevision": installation.record_version,
             "expectedContentDigest": release.content_digest,
+            "approvalId": enable_apr,
         },
         headers={"Idempotency-Key": "api-enable"},
     )
@@ -85,7 +139,15 @@ def test_api_ingest_install_enable_and_preview(tmp_path: Path) -> None:
     preview = client.get(f"/v1/extensions/skills/releases/{release_id}/files/SKILL.md")
     assert preview.status_code == 200
     assert preview.headers["x-content-type-options"] == "nosniff"
+    assert preview.headers["x-skill-content-digest"] == release.content_digest
+    assert preview.headers["x-skill-file-sha256"] == release.manifest.files[0].sha256
     assert "body" in preview.text
+
+    # Corrupting a quarantined file must fail preview closed (SKL-J05).
+    q_dir = registry.quarantine._object(str(release.manifest.provenance["bundleDigest"]))  # type: ignore[union-attr]
+    (q_dir / "SKILL.md").write_bytes(b"tampered")
+    tampered = client.get(f"/v1/extensions/skills/releases/{release_id}/files/SKILL.md")
+    assert tampered.status_code >= 400
 
     files = client.get(f"/v1/extensions/skills/releases/{release_id}/files")
     assert files.status_code == 200
@@ -143,17 +205,31 @@ def test_api_update_rollback_pin_disable_remove(tmp_path: Path) -> None:
     client, registry = build_client(tmp_path)
     v1 = ingest_version(client, "1.0.0", "v1")
     release1 = registry.store.get_release(TENANT, v1)
+    apr_inst = _approve(client, action="install", release_id=v1, content_digest=release1.content_digest, key="iv1")
     installed = client.post(
         f"/v1/extensions/skills/releases/{v1}/install",
-        json={"expectedContentDigest": release1.content_digest},
+        json={"expectedContentDigest": release1.content_digest, "approvalId": apr_inst},
         headers={"Idempotency-Key": "install-v1"},
     )
     assert installed.status_code == 201, installed.text
     installation_id = installed.json()["receipt"]["installationId"]
     installation = registry.store.get_installation(TENANT, installation_id)
+    apr_en = _approve(
+        client,
+        action="enable",
+        release_id=v1,
+        content_digest=release1.content_digest,
+        expected_revision=installation.record_version,
+        installation_id=installation_id,
+        key="ev1",
+    )
     enabled = client.post(
         f"/v1/extensions/skills/installations/{installation_id}/enable",
-        json={"expectedRevision": installation.record_version, "expectedContentDigest": release1.content_digest},
+        json={
+            "expectedRevision": installation.record_version,
+            "expectedContentDigest": release1.content_digest,
+            "approvalId": apr_en,
+        },
         headers={"Idempotency-Key": "enable-v1"},
     )
     assert enabled.status_code == 200, enabled.text
@@ -170,6 +246,17 @@ def test_api_update_rollback_pin_disable_remove(tmp_path: Path) -> None:
 
     v2 = ingest_version(client, "1.1.0", "v2")
     release2 = registry.store.get_release(TENANT, v2)
+    apr_upd = _approve(
+        client,
+        action="update",
+        release_id=v2,
+        content_digest=release2.content_digest,
+        expected_revision=installation.record_version,
+        installation_id=installation_id,
+        target_release_id=v2,
+        enable_after=True,
+        key="uv2",
+    )
     updated = client.post(
         f"/v1/extensions/skills/installations/{installation_id}/update",
         json={
@@ -177,6 +264,7 @@ def test_api_update_rollback_pin_disable_remove(tmp_path: Path) -> None:
             "expectedRevision": installation.record_version,
             "expectedContentDigest": release2.content_digest,
             "enableAfter": True,
+            "approvalId": apr_upd,
         },
         headers={"Idempotency-Key": "update-v2"},
     )
@@ -184,6 +272,17 @@ def test_api_update_rollback_pin_disable_remove(tmp_path: Path) -> None:
     installation = registry.store.get_installation(TENANT, installation_id)
     assert installation.release_id == v2
 
+    apr_rb = _approve(
+        client,
+        action="rollback",
+        release_id=v1,
+        content_digest=release1.content_digest,
+        expected_revision=installation.record_version,
+        installation_id=installation_id,
+        target_release_id=v1,
+        reenable=True,
+        key="rbv1",
+    )
     rolled = client.post(
         f"/v1/extensions/skills/installations/{installation_id}/rollback",
         json={
@@ -191,6 +290,7 @@ def test_api_update_rollback_pin_disable_remove(tmp_path: Path) -> None:
             "expectedRevision": installation.record_version,
             "expectedContentDigest": release1.content_digest,
             "reenable": True,
+            "approvalId": apr_rb,
         },
         headers={"Idempotency-Key": "rollback-v1"},
     )
@@ -247,7 +347,10 @@ def test_install_replay_survives_a_policy_revision_change(tmp_path: Path) -> Non
     )
     release_id = ingested.json()["receipt"]["releaseId"]
     release = registry.store.get_release(TENANT, release_id)
-    body = {"expectedContentDigest": release.content_digest, "ttlSeconds": 120}
+    apr_id = _approve(
+        first_client, action="install", release_id=release_id, content_digest=release.content_digest, key="pr"
+    )
+    body = {"expectedContentDigest": release.content_digest, "ttlSeconds": 120, "approvalId": apr_id}
     first = first_client.post(
         f"/v1/extensions/skills/releases/{release_id}/install",
         json=body,
@@ -304,16 +407,29 @@ def test_enable_retry_after_disable_returns_the_original_receipt(tmp_path: Path)
     )
     release_id = ingested.json()["receipt"]["releaseId"]
     release = registry.store.get_release(TENANT, release_id)
+    apr_inst = _approve(
+        client, action="install", release_id=release_id, content_digest=release.content_digest, key="rpl-i"
+    )
     installed = client.post(
         f"/v1/extensions/skills/releases/{release_id}/install",
-        json={"expectedContentDigest": release.content_digest},
+        json={"expectedContentDigest": release.content_digest, "approvalId": apr_inst},
         headers={"Idempotency-Key": "replay-install"},
     )
     installation_id = installed.json()["receipt"]["installationId"]
     installation = registry.store.get_installation(TENANT, installation_id)
+    apr_en = _approve(
+        client,
+        action="enable",
+        release_id=release_id,
+        content_digest=release.content_digest,
+        expected_revision=installation.record_version,
+        installation_id=installation_id,
+        key="rpl-e",
+    )
     enable_body = {
         "expectedRevision": installation.record_version,
         "expectedContentDigest": release.content_digest,
+        "approvalId": apr_en,
     }
     first = client.post(
         f"/v1/extensions/skills/installations/{installation_id}/enable",

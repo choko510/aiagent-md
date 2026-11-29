@@ -7,6 +7,7 @@ installation and enablement are always separate operations.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -14,9 +15,9 @@ from uuid import UUID
 from aiagent_domain.canonical import canonical_json, sha256_hex
 from aiagent_skills.contracts import ReleaseState, SkillApproval, SkillRelease
 from aiagent_skills.digest import capability_digest
-from aiagent_skills.errors import SkillError
+from aiagent_skills.errors import ApprovalInvalid, SkillError
 from aiagent_skills.policy import validate_requested
-from aiagent_skills.registry import SkillRegistry, make_approval
+from aiagent_skills.registry import SkillRegistry
 from aiagent_skills.sources import upload_source
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -156,46 +157,15 @@ def _requested_digest(release: SkillRelease) -> str:
     return capability_digest(validate_requested(release.manifest.requested_capabilities))
 
 
-def _approval(
-    *,
-    scope: Any,
-    action: str,
-    release: SkillRelease,
-    request_id: str,
-    expected_revision: int,
-    policy_revision: str,
-    ttl_seconds: int,
-    installation_id: str | None = None,
-    target_release_id: str | None = None,
-    enable_after: bool = False,
-    reenable: bool = False,
+def _load_persisted_approval(
+    registry: SkillRegistry, tenant_id: str, owner_user_id: str, approval_id: str
 ) -> SkillApproval:
-    tenant_id, user_id = _ids(scope)
-    return make_approval(
-        tenant_id=tenant_id,
-        owner_user_id=user_id,
-        actor_user_id=user_id,
-        action=action,
-        release=release,
-        capability_digest_value=_requested_digest(release),
-        policy_revision=policy_revision,
-        request_id=request_id,
-        expected_installation_revision=expected_revision,
-        ttl_seconds=ttl_seconds,
-        installation_id=installation_id,
-        target_release_id=target_release_id,
-        enable_after=enable_after,
-        reenable=reenable,
-    )
-
-
-def _load_persisted_approval(registry: SkillRegistry, tenant_id: str, approval_id: str) -> SkillApproval:
     try:
         normalized = str(UUID(approval_id))
     except (TypeError, ValueError):
         raise HTTPException(403, detail={"error": "APPROVAL_INVALID"}) from None
     stored = registry.store.get_approval(tenant_id, normalized)
-    if stored is None or stored[2] != "APPROVED":
+    if stored is None or stored[2] != "APPROVED" or stored[0].owner_user_id != owner_user_id:
         raise HTTPException(403, detail={"error": "APPROVAL_INVALID"})
     return stored[0]
 
@@ -308,6 +278,14 @@ def build_skills_router(
         payload = files.get(file_path)
         if payload is None:
             raise HTTPException(404, detail={"error": "SKILL_FILE_NOT_FOUND"})
+        for manifest_file in release.manifest.files:
+            raw_bytes = files.get(manifest_file.relative_path)
+            if (
+                raw_bytes is None
+                or len(raw_bytes) != manifest_file.byte_size
+                or hashlib.sha256(raw_bytes).hexdigest() != manifest_file.sha256
+            ):
+                raise HTTPException(409, detail={"error": "SKILL_MANIFEST_TAMPERED"})
         if len(payload) > MAX_PREVIEW_BYTES:
             raise HTTPException(413, detail={"error": "SKILL_FILE_TOO_LARGE"})
         try:
@@ -321,6 +299,12 @@ def build_skills_router(
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "sandbox",
                 "Cache-Control": "no-store",
+                "X-Skill-Preview-State": release.state.value,
+                "X-Skill-Content-Digest": release.content_digest,
+                "X-Skill-File-Sha256": entry.sha256,
+                "X-Skill-File-Bytes": str(entry.byte_size),
+                "X-Skill-Scan-Digest": release.scan_digest,
+                "X-Skill-Scan-Blocking": "true" if (release.scan is not None and release.scan.blocking) else "false",
             },
         )
 
@@ -477,18 +461,17 @@ def build_skills_router(
                 payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        if body.approval_id is not None:
-            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
-        else:
-            approval = _approval(
-                scope=scope,
-                action="install",
-                release=release,
+        if body.approval_id is None:
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
                 request_id=key,
-                expected_revision=0,
-                policy_revision=policy,
-                ttl_seconds=body.ttl_seconds,
+                action="install",
+                payload=payload,
+                error=ApprovalInvalid("explicit review approvalId is required"),
             )
+        approval = _load_persisted_approval(registry, tenant_id, user_id, body.approval_id)
         try:
             receipt = registry.install(
                 tenant_id=tenant_id,
@@ -580,19 +563,17 @@ def build_skills_router(
                 payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        if body.approval_id is not None:
-            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
-        else:
-            approval = _approval(
-                scope=scope,
-                action="enable",
-                release=release,
+        if body.approval_id is None:
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
                 request_id=key,
-                expected_revision=body.expected_revision,
-                policy_revision=policy,
-                ttl_seconds=body.ttl_seconds,
-                installation_id=installation_id,
+                action="enable",
+                payload=payload,
+                error=ApprovalInvalid("explicit review approvalId is required"),
             )
+        approval = _load_persisted_approval(registry, tenant_id, user_id, body.approval_id)
         try:
             receipt = registry.enable(
                 tenant_id=tenant_id,
@@ -700,21 +681,17 @@ def build_skills_router(
                 payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        if body.approval_id is not None:
-            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
-        else:
-            approval = _approval(
-                scope=scope,
-                action="update",
-                release=target,
+        if body.approval_id is None:
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
                 request_id=key,
-                expected_revision=body.expected_revision,
-                policy_revision=policy,
-                ttl_seconds=body.ttl_seconds,
-                installation_id=installation_id,
-                target_release_id=target.id,
-                enable_after=body.enable_after,
+                action="update",
+                payload=payload,
+                error=ApprovalInvalid("explicit review approvalId is required"),
             )
+        approval = _load_persisted_approval(registry, tenant_id, user_id, body.approval_id)
         try:
             receipt = registry.update(
                 tenant_id=tenant_id,
@@ -789,21 +766,17 @@ def build_skills_router(
                 payload=payload,
                 error=HTTPException(409, detail={"error": "STALE_CONTENT_DIGEST"}),
             )
-        if body.approval_id is not None:
-            approval = _load_persisted_approval(registry, tenant_id, body.approval_id)
-        else:
-            approval = _approval(
-                scope=scope,
-                action="rollback",
-                release=target,
+        if body.approval_id is None:
+            return _recover(
+                registry,
+                tenant_id=tenant_id,
+                actor_user_id=user_id,
                 request_id=key,
-                expected_revision=body.expected_revision,
-                policy_revision=policy,
-                ttl_seconds=body.ttl_seconds,
-                installation_id=installation_id,
-                target_release_id=target.id,
-                reenable=body.reenable,
+                action="rollback",
+                payload=payload,
+                error=ApprovalInvalid("explicit review approvalId is required"),
             )
+        approval = _load_persisted_approval(registry, tenant_id, user_id, body.approval_id)
         try:
             receipt = registry.rollback(
                 tenant_id=tenant_id,

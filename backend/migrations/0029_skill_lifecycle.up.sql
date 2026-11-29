@@ -147,11 +147,34 @@ CREATE TABLE agent.skill_audit_events (
 );
 CREATE INDEX skill_audit_tenant_created_idx ON agent.skill_audit_events (tenant_id, created_at DESC);
 
+CREATE TABLE agent.skill_run_surfaces (
+  tenant_id uuid NOT NULL,
+  run_id uuid NOT NULL,
+  owner_user_id uuid NOT NULL,
+  workspace_id uuid NOT NULL,
+  profile_code text NOT NULL,
+  surface_digest char(64) NOT NULL CHECK (surface_digest ~ '^[0-9a-f]{64}$'),
+  pinned_entries jsonb NOT NULL CHECK (jsonb_typeof(pinned_entries) = 'array'),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, run_id),
+  FOREIGN KEY (tenant_id, owner_user_id, workspace_id)
+    REFERENCES agent.workspaces (tenant_id, owner_user_id, id),
+  FOREIGN KEY (tenant_id, run_id) REFERENCES agent.runs (tenant_id, id)
+);
+
 DO $$
 DECLARE t text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['skill_releases','skill_installations','skill_installation_history',
-                           'skill_receipts','skill_run_pins','skill_approvals','skill_audit_events'] LOOP
+  FOREACH t IN ARRAY ARRAY['skill_releases','skill_installations','skill_run_pins','skill_approvals','skill_run_surfaces'] LOOP
+    EXECUTE format('ALTER TABLE agent.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE agent.%I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format(
+      'CREATE POLICY tenant_isolation ON agent.%I USING (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid AND (nullif(current_setting(''aiagent.owner_user_id'', true), '''') IS NULL OR owner_user_id = nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid)) WITH CHECK (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid AND (nullif(current_setting(''aiagent.owner_user_id'', true), '''') IS NULL OR owner_user_id = nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid))',
+      t
+    );
+    EXECUTE format('CREATE POLICY ops_read ON agent.%I FOR SELECT TO aiagent_ops USING (true)', t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['skill_installation_history','skill_receipts','skill_audit_events'] LOOP
     EXECUTE format('ALTER TABLE agent.%I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE agent.%I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format('CREATE POLICY tenant_isolation ON agent.%I USING (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid) WITH CHECK (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid)', t);
@@ -164,8 +187,8 @@ GRANT UPDATE (state, revoked_at) ON agent.skill_releases TO aiagent_api;
 GRANT SELECT, INSERT, UPDATE ON agent.skill_installations TO aiagent_api;
 GRANT SELECT, INSERT ON agent.skill_approvals TO aiagent_api;
 GRANT UPDATE (status, consumed_at, consumed_by_request_id) ON agent.skill_approvals TO aiagent_api;
-GRANT SELECT, INSERT ON agent.skill_receipts, agent.skill_installation_history, agent.skill_run_pins TO aiagent_api;
-GRANT INSERT ON agent.skill_audit_events TO aiagent_api;
-GRANT SELECT ON agent.skill_releases, agent.skill_installations, agent.skill_run_pins TO aiagent_runtime, aiagent_tool_gateway, aiagent_model_gateway, aiagent_ops;
-GRANT INSERT ON agent.skill_run_pins TO aiagent_tool_gateway;
-GRANT USAGE, SELECT ON SEQUENCE agent.skill_audit_events_id_seq TO aiagent_api;
+GRANT SELECT, INSERT ON agent.skill_receipts, agent.skill_installation_history, agent.skill_run_pins, agent.skill_run_surfaces TO aiagent_api;
+GRANT INSERT ON agent.skill_audit_events TO aiagent_api, aiagent_tool_gateway;
+GRANT SELECT ON agent.skill_releases, agent.skill_installations, agent.skill_run_pins, agent.skill_run_surfaces TO aiagent_runtime, aiagent_tool_gateway, aiagent_model_gateway, aiagent_ops;
+GRANT INSERT ON agent.skill_run_pins, agent.skill_run_surfaces TO aiagent_tool_gateway;
+GRANT USAGE, SELECT ON SEQUENCE agent.skill_audit_events_id_seq TO aiagent_api, aiagent_tool_gateway;

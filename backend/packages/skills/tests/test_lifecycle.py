@@ -47,7 +47,12 @@ def registry(tmp_path: Path) -> tuple[SkillRegistry, InMemorySkillStore, Quarant
     store = InMemorySkillStore()
     quarantine = QuarantineStore(tmp_path / "quarantine")
     return (
-        SkillRegistry(store, quarantine=quarantine, run_authorizer=lambda _tenant, _run, _owner: True),
+        SkillRegistry(
+            store,
+            quarantine=quarantine,
+            run_authorizer=lambda _tenant, _run, _owner: True,
+            require_persisted_approval=False,
+        ),
         store,
         quarantine,
     )

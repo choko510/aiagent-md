@@ -44,10 +44,14 @@ def run_is_owned(
     owner_user_id: str,
     *,
     workspace_id: str | None = None,
+    task_id: str | None = None,
+    worker_ref: str | None = None,
     lease_epoch: int | None = None,
     goal_revision: int | None = None,
+    restore_incarnation: int | None = None,
+    for_update: bool = False,
 ) -> bool:
-    """A pin may only be created for an active, owned, fenced Run in an enabled tenant/user/workspace scope."""
+    """A pin may only be created or read for an active, owned, fenced Run in an enabled tenant/user/workspace scope."""
     clauses = [
         "r.tenant_id=%s",
         "r.id=%s",
@@ -61,6 +65,12 @@ def run_is_owned(
     if workspace_id is not None:
         clauses.append("t.workspace_id=%s")
         params.append(workspace_id)
+    if task_id is not None:
+        clauses.append("r.task_id=%s")
+        params.append(task_id)
+    if worker_ref is not None:
+        clauses.append("r.claimed_by=%s")
+        params.append(worker_ref)
     if lease_epoch is not None:
         clauses.append("r.lease_epoch=%s")
         clauses.append("r.lease_expires_at > clock_timestamp()")
@@ -68,6 +78,13 @@ def run_is_owned(
     if goal_revision is not None:
         clauses.append("t.goal_revision=%s")
         params.append(goal_revision)
+    if restore_incarnation is not None:
+        clauses.append("r.restore_incarnation=%s")
+        clauses.append(
+            "r.restore_incarnation=(SELECT sc.restore_incarnation FROM agent.schema_control sc WHERE sc.singleton)"
+        )
+        params.append(restore_incarnation)
+    lock_sql = " FOR UPDATE OF r" if for_update else ""
     sql = (
         "SELECT 1 FROM agent.runs AS r"
         " JOIN agent.tasks AS t ON t.tenant_id = r.tenant_id AND t.id = r.task_id"
@@ -75,7 +92,7 @@ def run_is_owned(
         " JOIN agent.tenant_memberships AS mem ON mem.tenant_id = r.tenant_id AND mem.user_id = t.owner_user_id AND mem.disabled_at IS NULL"
         " JOIN agent.users AS usr ON usr.id = mem.user_id AND usr.disabled_at IS NULL"
         " JOIN agent.workspaces AS ws ON ws.tenant_id = r.tenant_id AND ws.owner_user_id = mem.user_id AND ws.id = t.workspace_id AND ws.disabled_at IS NULL"
-        f" WHERE {' AND '.join(clauses)}"
+        f" WHERE {' AND '.join(clauses)}{lock_sql}"
     )
     active = _ACTIVE_CONNECTION.get()
     context = _reuse_active(active[1]) if active is not None and active[0] == tenant_id else db.tx(tenant_id)
@@ -468,15 +485,65 @@ class PostgresSkillStore:
         return self._approval(row), str(row["binding_digest"]), str(row["status"])
 
     def consume_approval(self, tenant_id: str, approval_id: str, *, request_id: str, now: str) -> None:
+        del now
         with self._tx(tenant_id) as conn:
             cur = conn.execute(
                 """UPDATE agent.skill_approvals
-                   SET status='CONSUMED', consumed_at=%s, consumed_by_request_id=%s
-                   WHERE tenant_id=%s AND id=%s AND status='APPROVED' AND expires_at > %s""",
-                (now, request_id, tenant_id, approval_id, now),
+                   SET status='CONSUMED', consumed_at=clock_timestamp(), consumed_by_request_id=%s
+                   WHERE tenant_id=%s AND id=%s AND status='APPROVED' AND expires_at > clock_timestamp()""",
+                (request_id, tenant_id, approval_id),
             )
             if cur.rowcount != 1:
                 raise ApprovalInvalid("review approval is missing, expired, or already consumed")
+
+    def get_run_surface(self, tenant_id: str, run_id: str) -> dict[str, Any] | None:
+        with self._tx(tenant_id) as conn:
+            row = conn.execute(
+                "SELECT * FROM agent.skill_run_surfaces WHERE tenant_id=%s AND run_id=%s",
+                (tenant_id, run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "tenantId": str(row["tenant_id"]),
+            "runId": str(row["run_id"]),
+            "ownerUserId": str(row["owner_user_id"]),
+            "workspaceId": str(row["workspace_id"]),
+            "profileCode": str(row["profile_code"]),
+            "surfaceDigest": str(row["surface_digest"]),
+            "pinnedEntries": list(row["pinned_entries"]),
+        }
+
+    def save_run_surface(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        profile_code: str,
+        surface_digest: str,
+        pinned_entries: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        with self._tx(tenant_id) as conn:
+            conn.execute(
+                """INSERT INTO agent.skill_run_surfaces
+                   (tenant_id, run_id, owner_user_id, workspace_id, profile_code, surface_digest, pinned_entries)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)
+                   ON CONFLICT (tenant_id, run_id) DO NOTHING""",
+                (
+                    tenant_id,
+                    run_id,
+                    owner_user_id,
+                    workspace_id,
+                    profile_code,
+                    surface_digest,
+                    json.dumps(pinned_entries),
+                ),
+            )
+        saved = self.get_run_surface(tenant_id, run_id)
+        assert saved is not None
+        return saved
 
     def record_audit(
         self,
