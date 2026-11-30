@@ -871,8 +871,8 @@ def test_skl_j04_deep_agents_adapter_skill_read_and_pause_resume_e2e(
 
         m_key = secrets.token_bytes(32)
         t_key = secrets.token_bytes(32)
-        m_ep = f"tcp://127.0.0.1:{free_port()}"
-        t_ep = f"tcp://127.0.0.1:{free_port()}"
+        m_ep = f"tcp:127.0.0.1:{free_port()}"
+        t_ep = f"tcp:127.0.0.1:{free_port()}"
         model_gw = ModelGateway(
             memory_dbs["model_gateway"],
             {"fake": _ScriptedSkillProvider()},  # type: ignore[dict-item]
