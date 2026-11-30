@@ -482,6 +482,39 @@ async def ingest_file_readonly(
     return await gateway_tool(run_ctx(config), tool_call_id, "ingest_file_readonly", args)
 
 
+@tool
+async def dev_github_pr(
+    projectId: str,
+    cycleId: str,
+    repository: str,
+    branch: str,
+    headSha: str,
+    baseBranch: str,
+    title: str,
+    body: str,
+    draft: bool,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+) -> str:
+    """Create or inspect a Pull Request via Sentinel-enforced GitHub API egress. Irreversible write requires owner approval; never merges."""
+    return await gateway_tool(
+        run_ctx(config),
+        tool_call_id,
+        "dev_github_pr",
+        {
+            "projectId": projectId,
+            "cycleId": cycleId,
+            "repository": repository,
+            "branch": branch,
+            "headSha": headSha,
+            "baseBranch": baseBranch,
+            "title": title,
+            "body": body,
+            "draft": draft,
+        },
+    )
+
+
 STUBS = {
     "search": search,
     "http_fetch": http_fetch,
@@ -490,6 +523,7 @@ STUBS = {
     "browser_navigate": browser_navigate,
     "browser_click": browser_click,
     "browser_submit": browser_submit,
+    "dev_github_pr": dev_github_pr,
     "skill_read": skill_read,
     "ingest_file_readonly": ingest_file_readonly,
 }

@@ -1,0 +1,206 @@
+"""Combined integration tests (INT-J01..J04): unified migrations, flag-off baseline, and additive tool surface."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+from aiagent_core import migrate
+from aiagent_domain import tools as domain_tools
+from aiagent_runtime import adapter as runtime_adapter
+from aiagent_runtime.agent import (
+    STUBS,
+    build_graph,
+    format_multimodal_catalog,
+    format_skill_catalog,
+    make_mcp_tools,
+    tool_surface,
+)
+
+
+def test_migrations_sequential_0001_to_0032() -> None:
+    mig_dir = migrate.default_dir()
+    files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
+    ups: dict[int, str] = {}
+    downs: dict[int, str] = {}
+    for name in files:
+        match = re.fullmatch(r"(\d{4})_(.+)\.(up|down)\.sql", name)
+        assert match is not None, f"unexpected migration file name: {name}"
+        ver = int(match.group(1))
+        slug = match.group(2)
+        kind = match.group(3)
+        bucket = ups if kind == "up" else downs
+        assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
+        bucket[ver] = slug
+    assert migrate.APP_SCHEMA_VERSION == 32
+    expected = list(range(1, 33))
+    assert sorted(ups) == expected
+    assert sorted(downs) == expected
+    assert ups == downs
+    assert ups[29] == "autonomous_development"
+    assert ups[30] == "mcp_authority"
+    assert ups[31] == "skill_lifecycle"
+    assert ups[32] == "multimodal_ingestion"
+
+
+def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_api.skills import skill_lifecycle_enabled
+    from aiagent_gateways.executors import from_env as executors_from_env
+    from aiagent_gateways.mcp_executor import mcp_from_env
+    from aiagent_multimodal.limits import mmi_availability_decision
+
+    for var in (
+        "AIAGENT_MCP_ENABLED",
+        "MCP_ADAPTER_ENABLED",
+        "AIAGENT_SKILLS_ENABLED",
+        "AIAGENT_MMI_ENABLED",
+        "AIAGENT_PROFILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert skill_lifecycle_enabled() is False
+    assert mcp_from_env(None, None) is None
+    assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    execs_off = executors_from_env(db=None, sentinel=None)
+    assert "mcp" not in execs_off
+    assert "skill" not in execs_off
+    assert "multimodal" not in execs_off
+
+    # Default / development baseline graph tool surfaces are preserved intact.
+    assert tool_surface(build_graph("default", None)) == {"tools": ["read_file", "search", "send_message", "task"]}
+    assert tool_surface(build_graph("development", None)) == {
+        "tools": ["dev_github_pr", "read_file", "sandbox_exec", "search", "task"]
+    }
+    assert {"dev_github_pr", "skill_read", "ingest_file_readonly"}.issubset(domain_tools.TOOLS)
+
+
+def test_combined_surface_composes_mcp_skill_and_multimodal_additively(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp_specs = [
+        {
+            "name": "mcp_demo_echo",
+            "description": "Echo tool from MCP provider.",
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        }
+    ]
+    skills = [
+        {
+            "installationId": "01940000-0000-7000-8000-000000000001",
+            "name": "repo-guide",
+            "version": "1.0.0",
+            "description": "Style guide",
+        }
+    ]
+    artifacts = [
+        {
+            "artifactId": "01940000-0000-7000-8000-000000000002",
+            "format": "pdf",
+            "displayName": "spec.pdf",
+        }
+    ]
+
+    extra_tools = [
+        *make_mcp_tools(mcp_specs),
+        STUBS["skill_read"],
+        STUBS["ingest_file_readonly"],
+    ]
+    prompt = "\n\n".join([format_skill_catalog(skills), format_multimodal_catalog(artifacts)])
+    graph = build_graph("default", None, extra_tools=extra_tools, extra_system_prompt=prompt)
+    assert tool_surface(graph) == {
+        "tools": ["ingest_file_readonly", "mcp_demo_echo", "read_file", "search", "send_message", "skill_read", "task"]
+    }
+
+    # Verify adapter.run_segment composes MCP + Skills + Multimodal into a single build_graph invocation.
+    captured: dict[str, Any] = {}
+
+    class _FakeGraph:
+        async def ainvoke(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    def _capture_build_graph(
+        profile: str,
+        checkpointer: Any,
+        *,
+        max_input_tokens: int = 200_000,
+        extra_tools: Any = None,
+        extra_system_prompt: str = "",
+    ) -> _FakeGraph:
+        captured["profile"] = profile
+        captured["extra_tools"] = [t.name for t in (extra_tools or ())]
+        captured["extra_system_prompt"] = extra_system_prompt
+        return _FakeGraph()
+
+    class _FakeToolRpc:
+        async def call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+            del payload
+            if method == "tool.list_mcp_tools":
+                return {"tools": mcp_specs}
+            if method == "tool.list_run_skills":
+                return {"skills": skills}
+            if method == "tool.list_run_multimodal_artifacts":
+                return {"artifacts": artifacts}
+            raise AssertionError(f"unexpected rpc method: {method}")
+
+    class _FakeGw:
+        tool = _FakeToolRpc()
+
+    class _FakeDb:
+        @contextmanager
+        def conn(self) -> Any:
+            yield None
+
+    class _StopAfterGraphBuild(RuntimeError):
+        pass
+
+    async def _fake_context_eligible(_rc: Any) -> Any:
+        return None
+
+    async def _fake_maybe_compact(_rc: Any, *, auto_if_needed: bool = True) -> Any:
+        del auto_if_needed
+        return None
+
+    monkeypatch.setattr(runtime_adapter, "build_graph", _capture_build_graph)
+    monkeypatch.setattr(runtime_adapter, "context_eligible", _fake_context_eligible)
+    monkeypatch.setattr(runtime_adapter, "maybe_compact_context", _fake_maybe_compact)
+    monkeypatch.setattr(runtime_adapter.control, "framework_ref", lambda *_args: None)
+    monkeypatch.setattr(runtime_adapter.control, "discard_framework_ref", lambda *_args: None)
+    monkeypatch.setattr(
+        runtime_adapter.control, "transcript", lambda *_args: (_ for _ in ()).throw(_StopAfterGraphBuild())
+    )
+
+    class _Claim:
+        tenant_id = "t1"
+        owner_user_id = "u1"
+        task_id = "task1"
+        run_id = "run1"
+        lease_epoch = 1
+        goal_revision = 1
+        worker_ref = "w1"
+        restore_incarnation = 1
+
+        def to_wire(self) -> dict[str, Any]:
+            return {
+                "tenantId": self.tenant_id,
+                "ownerUserId": self.owner_user_id,
+                "taskId": self.task_id,
+                "runId": self.run_id,
+                "leaseEpoch": self.lease_epoch,
+                "goalRevision": self.goal_revision,
+                "workerRef": self.worker_ref,
+                "restoreIncarnation": self.restore_incarnation,
+            }
+
+    rt = runtime_adapter.DeepAgentsRuntime(_FakeDb(), "postgresql://unused", _FakeGw())  # type: ignore[arg-type]
+    outcome = asyncio.run(rt.run_segment(_Claim(), "default"))  # type: ignore[arg-type]
+    assert outcome.status == "REBUILD"
+
+    assert captured["profile"] == "default"
+    assert sorted(captured["extra_tools"]) == ["ingest_file_readonly", "mcp_demo_echo", "skill_read"]
+    assert "<enabled_skills>" in captured["extra_system_prompt"]
+    assert "repo-guide@1.0.0" in captured["extra_system_prompt"]
+    assert "spec.pdf" in captured["extra_system_prompt"]
+    assert "ingest_file_readonly" in captured["extra_system_prompt"]
