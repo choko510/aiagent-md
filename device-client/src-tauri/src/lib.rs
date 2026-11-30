@@ -1,12 +1,54 @@
-//! The Tauri window is a read-only mock UI backed by `aiagent-device-core`'s persisted
-//! `LocalJournal`. It exposes no shell, browser, USB, or Cloud-auth commands.
+//! Tauri desktop UI backed by `aiagent-device-core`'s persisted `LocalJournal`
+//! and `aiagent-device-drivers` metadata projections.
+//! Enforces single-claim per-window UI IPC authentication, immediate local Pause/Stop/Revoke
+//! (working even while disconnected), fail-closed persistence checks, and explicit user
+//! confirmation for UNKNOWN operations (never auto-retried).
+
+use aiagent_device_core::journal::EffectState;
+use aiagent_device_core::protocol::hex_digest;
+use aiagent_device_core::security::random_bytes;
 use aiagent_device_core::{
     ActionRequest, Agent, CloudGrant, CloudPairingConfig, ConnectionPhase, ControlRecord, Decision,
     Fence, LocalAdapters, LocalJournal, LocalPolicy, Scope, StartPermit, TlsAuthenticatedChannel,
 };
+use aiagent_device_drivers::RealDriverConfig;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct UiPermissions {
+    desktop_enumerate: bool,
+    desktop_capture_roi: bool,
+    desktop_ocr: bool,
+    desktop_save: bool,
+    desktop_cloud_send: bool,
+    cua_action: bool,
+    chrome_action: bool,
+    build_recipe: bool,
+    android_adb: bool,
+    allowed_desktop_apps: Vec<String>,
+    allowed_browser_origins: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UiTargetWindow {
+    window_identity: String,
+    window_generation: String,
+    process_name: String,
+    title: String,
+    expires_at_ms: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UiJournalEntry {
+    intent_id: String,
+    state: &'static str,
+    requires_reconfirmation: bool,
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -14,8 +56,19 @@ struct UiSnapshot {
     mode: &'static str,
     connection: &'static str,
     phase: &'static str,
+    server_endpoint: String,
+    device_id: String,
+    device_identity_id: String,
+    tenant_id: String,
+    owner_user_id: String,
     capabilities: Vec<&'static str>,
+    active_permissions: UiPermissions,
+    target_windows: Vec<UiTargetWindow>,
+    grant_expires_at_ms: Option<String>,
+    journal_history: Vec<UiJournalEntry>,
+    unknown_count: usize,
     pending_action: &'static str,
+    paused: bool,
     revoked: bool,
     stopped: bool,
     persisted: bool,
@@ -24,23 +77,67 @@ struct UiSnapshot {
     real_device_io_enabled: bool,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UiSessionBootstrap {
+    ipc_token: String,
+    snapshot: UiSnapshot,
+}
+
 struct UiState {
     scope: Scope,
+    server_endpoint: String,
     journal_path: PathBuf,
     phase: ConnectionPhase,
     policy: LocalPolicy,
+    driver_config: RealDriverConfig,
+    target_windows: Vec<UiTargetWindow>,
+    grant_expires_at_ms: Option<String>,
+    journal_history: Vec<UiJournalEntry>,
     journal: Option<LocalJournal>,
     agent: Option<Agent<TlsAuthenticatedChannel, LocalAdapters>>,
     pending_admitted: Option<(ActionRequest, CloudGrant, StartPermit, u64)>,
+    paused: bool,
     stopped: bool,
     revoked: bool,
     audit: Vec<String>,
     init_error: Option<String>,
     control_persisted: bool,
+    ipc_token: String,
+    ipc_session_claimed: bool,
 }
 
 fn default_audit() -> Vec<String> {
     vec!["SIMULATOR: 実デバイス未登録 / 外部操作は無効".into()]
+}
+
+fn generate_ipc_token() -> String {
+    match random_bytes::<32>() {
+        Ok(bytes) => hex_digest(&bytes),
+        Err(_) => format!("fallback-locked-{:016x}", std::process::id()),
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn effect_label(state: EffectState) -> &'static str {
+    match state {
+        EffectState::Started => "STARTED",
+        EffectState::CompletedLocal => "COMPLETED_LOCAL",
+        EffectState::Failed => "FAILED",
+        EffectState::Unknown => "UNKNOWN",
+    }
 }
 
 fn simulator_scope() -> Scope {
@@ -88,17 +185,25 @@ impl UiState {
             Ok(path) => Self::open_in(&path),
             Err(err) => Self {
                 scope: simulator_scope(),
+                server_endpoint: "未接続".into(),
                 journal_path: PathBuf::new(),
                 phase: ConnectionPhase::Unpaired,
                 policy: LocalPolicy::default(),
+                driver_config: RealDriverConfig::disabled(),
+                target_windows: Vec::new(),
+                grant_expires_at_ms: None,
+                journal_history: Vec::new(),
                 journal: None,
                 agent: None,
                 pending_admitted: None,
+                paused: true,
                 stopped: true,
                 revoked: false,
                 audit: vec![format!("JOURNAL_UNAVAILABLE: fail-closed ({err})")],
                 init_error: Some(err.into()),
                 control_persisted: false,
+                ipc_token: generate_ipc_token(),
+                ipc_session_claimed: false,
             },
         }
     }
@@ -106,45 +211,224 @@ impl UiState {
     fn open_in(path: &Path) -> Self {
         let scope = simulator_scope();
         let policy = LocalPolicy::default();
-        match LocalJournal::open(path, &scope)
-            .and_then(|j| j.load_control(default_audit()).map(|rec| (j, rec)))
-        {
-            Ok((journal, rec)) => Self {
-                scope,
-                journal_path: path.to_path_buf(),
-                phase: if rec.revoked {
-                    ConnectionPhase::Revoked
-                } else {
-                    ConnectionPhase::Unpaired
-                },
-                policy,
-                journal: Some(journal),
-                agent: None,
-                pending_admitted: None,
-                stopped: rec.stopped || rec.revoked,
-                revoked: rec.revoked,
-                audit: rec.audit,
-                init_error: None,
-                control_persisted: false,
-            },
+        let ipc_token = generate_ipc_token();
+        match LocalJournal::open(path, &scope).and_then(|j| {
+            let rec = j.load_control(default_audit())?;
+            let effects = j.list_effects()?;
+            Ok((j, rec, effects))
+        }) {
+            Ok((journal, rec, effects)) => {
+                let journal_history: Vec<UiJournalEntry> = effects
+                    .into_iter()
+                    .map(|(intent_id, state)| UiJournalEntry {
+                        intent_id,
+                        state: effect_label(state),
+                        requires_reconfirmation: matches!(
+                            state,
+                            EffectState::Unknown | EffectState::Started
+                        ),
+                    })
+                    .collect();
+                let has_unknown = journal_history.iter().any(|e| e.requires_reconfirmation);
+                Self {
+                    scope,
+                    server_endpoint: "未接続".into(),
+                    journal_path: path.to_path_buf(),
+                    phase: if rec.revoked {
+                        ConnectionPhase::Revoked
+                    } else {
+                        ConnectionPhase::Unpaired
+                    },
+                    policy,
+                    driver_config: RealDriverConfig::disabled(),
+                    target_windows: Vec::new(),
+                    grant_expires_at_ms: None,
+                    journal_history,
+                    journal: Some(journal),
+                    agent: None,
+                    pending_admitted: None,
+                    paused: rec.stopped || rec.revoked || has_unknown,
+                    stopped: rec.stopped || rec.revoked,
+                    revoked: rec.revoked,
+                    audit: rec.audit,
+                    init_error: None,
+                    control_persisted: false,
+                    ipc_token,
+                    ipc_session_claimed: false,
+                }
+            }
             Err(err) => {
                 // Fail closed if persisted journal cannot be opened: lock down local UI controls.
                 Self {
                     scope,
+                    server_endpoint: "未接続".into(),
                     journal_path: path.to_path_buf(),
                     phase: ConnectionPhase::Unpaired,
                     policy,
+                    driver_config: RealDriverConfig::disabled(),
+                    target_windows: Vec::new(),
+                    grant_expires_at_ms: None,
+                    journal_history: Vec::new(),
                     journal: None,
                     agent: None,
                     pending_admitted: None,
+                    paused: true,
                     stopped: true,
                     revoked: false,
                     audit: vec![format!("JOURNAL_UNAVAILABLE: fail-closed ({err})")],
                     init_error: Some(err),
                     control_persisted: false,
+                    ipc_token,
+                    ipc_session_claimed: false,
                 }
             }
         }
+    }
+
+    fn claim_ipc_session(&mut self, window_label: &str) -> Result<UiSessionBootstrap, String> {
+        if window_label != "main" {
+            return Err("IPC_INVALID_WINDOW".into());
+        }
+        if self.ipc_session_claimed {
+            return Err("IPC_SESSION_ALREADY_CLAIMED".into());
+        }
+        self.ipc_session_claimed = true;
+        Ok(UiSessionBootstrap {
+            ipc_token: self.ipc_token.clone(),
+            snapshot: self.snapshot(),
+        })
+    }
+
+    fn authorize_ipc(&self, window_label: &str, token: &str) -> Result<(), String> {
+        if window_label != "main" {
+            return Err("IPC_INVALID_WINDOW".into());
+        }
+        if !self.ipc_session_claimed || !constant_time_eq(&self.ipc_token, token) {
+            return Err("IPC_UNAUTHORIZED".into());
+        }
+        Ok(())
+    }
+
+    fn refresh_journal_history(&mut self) {
+        if let Some(journal) = self.journal.as_ref() {
+            if let Ok(effects) = journal.list_effects() {
+                self.journal_history = effects
+                    .into_iter()
+                    .map(|(intent_id, state)| UiJournalEntry {
+                        intent_id,
+                        state: effect_label(state),
+                        requires_reconfirmation: matches!(
+                            state,
+                            EffectState::Unknown | EffectState::Started
+                        ),
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    fn has_unresolved_unknown(&self) -> bool {
+        self.journal_history
+            .iter()
+            .any(|entry| entry.requires_reconfirmation)
+    }
+
+    fn pause_local(&mut self) -> Result<(), String> {
+        self.paused = true;
+        self.audit
+            .push("LOCAL_PAUSE: 新規ローカル操作を一時停止".into());
+        if let Err(err) = self.persist_control() {
+            self.stopped = true;
+            self.revoked = true;
+            self.phase = ConnectionPhase::Revoked;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn resume_local(&mut self) -> Result<(), String> {
+        if self.stopped || self.revoked || self.init_error.is_some() {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        if !self.control_persisted {
+            return Err("CONTROL_NOT_PERSISTED".into());
+        }
+        self.refresh_journal_history();
+        if self.has_unresolved_unknown() {
+            return Err("UNKNOWN_OPERATIONS_REQUIRE_CONFIRMATION".into());
+        }
+        self.paused = false;
+        self.audit.push("LOCAL_RESUME: 一時停止を解除".into());
+        self.persist_control()
+    }
+
+    fn stop_local_emergency(&mut self) -> Result<(), String> {
+        if !self.stopped {
+            self.control_persisted = false;
+            self.paused = true;
+            self.stopped = true;
+            if let Some(agent) = self.agent.as_mut() {
+                if let Err(err) = agent.stop() {
+                    self.revoked = true;
+                    self.phase = ConnectionPhase::Revoked;
+                    return Err(err);
+                }
+            }
+            self.audit
+                .push("LOCAL_STOP: 緊急停止により新規操作を遮断".into());
+        }
+        if let Err(err) = self.persist_control() {
+            self.revoked = true;
+            self.phase = ConnectionPhase::Revoked;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn revoke_local_device(&mut self) -> Result<(), String> {
+        if !self.revoked {
+            self.control_persisted = false;
+            self.paused = true;
+            self.stopped = true;
+            self.revoked = true;
+            self.phase = ConnectionPhase::Revoked;
+            if let Some(agent) = self.agent.as_mut() {
+                agent.revoke()?;
+            }
+            self.audit
+                .push("LOCAL_REVOKE: 端末ペアリング・ローカル操作を恒久無効化".into());
+        }
+        self.persist_control()
+    }
+
+    fn confirm_unknown_intent(
+        &mut self,
+        intent_id: &str,
+        confirmed_applied: bool,
+    ) -> Result<(), String> {
+        if self.init_error.is_some() {
+            return Err("JOURNAL_UNAVAILABLE".into());
+        }
+        let target_state = if confirmed_applied {
+            EffectState::CompletedLocal
+        } else {
+            EffectState::Failed
+        };
+        let Some(journal) = self.journal.as_mut() else {
+            return Err("JOURNAL_UNAVAILABLE".into());
+        };
+        journal.confirm_unknown_effect(intent_id, target_state)?;
+        self.refresh_journal_history();
+        self.audit.push(format!(
+            "UNKNOWN_CONFIRMED: intent={} resolution={}",
+            intent_id,
+            if confirmed_applied {
+                "APPLIED"
+            } else {
+                "NOT_APPLIED"
+            }
+        ));
+        self.persist_control()
     }
 
     fn pair_cloud(
@@ -153,9 +437,10 @@ impl UiState {
         fence: Fence,
         adapters: LocalAdapters,
     ) -> Result<(), &'static str> {
-        if self.stopped || self.revoked || self.init_error.is_some() {
+        if self.stopped || self.revoked || self.paused || self.init_error.is_some() {
             return Err("LOCAL_STOP_OR_REVOKED");
         }
+        self.server_endpoint = config.endpoint.clone();
         let mut channel = TlsAuthenticatedChannel::unpaired();
         channel.pair(config)?;
         let journal = LocalJournal::open(&self.journal_path, &self.scope)
@@ -191,8 +476,11 @@ impl UiState {
         permit: Option<StartPermit>,
         now_ms: u64,
     ) -> Decision {
-        if self.stopped || self.revoked {
+        if self.stopped || self.revoked || self.paused {
             return Decision::Denied("LOCAL_STOP_OR_REVOKED");
+        }
+        if self.has_unresolved_unknown() {
+            return Decision::Denied("UNKNOWN_EFFECT_REQUIRES_CONFIRMATION");
         }
         let Some(agent) = self.agent.as_mut() else {
             return Decision::Denied("UNPAIRED");
@@ -222,7 +510,7 @@ impl UiState {
     }
 
     fn capabilities(&self) -> Vec<&'static str> {
-        let mut caps = vec!["Mock Journal", "Mock Policy", "Local Stop"];
+        let mut caps = vec!["Mock Journal", "Mock Policy", "Local Stop", "Local Pause"];
         if self.policy.allow_mock_build {
             caps.push("Mock Build");
         }
@@ -232,11 +520,36 @@ impl UiState {
         caps
     }
 
+    fn active_permissions(&self) -> UiPermissions {
+        let mut desktop_apps: Vec<String> = self.policy.desktop_apps.iter().cloned().collect();
+        desktop_apps.sort();
+        let mut origins: Vec<String> = self.policy.browser_origins.iter().cloned().collect();
+        origins.sort();
+        UiPermissions {
+            desktop_enumerate: false,
+            desktop_capture_roi: false,
+            desktop_ocr: false,
+            desktop_save: false,
+            desktop_cloud_send: false,
+            cua_action: false,
+            chrome_action: false,
+            build_recipe: self.policy.allow_mock_build && self.driver_config.is_active(),
+            android_adb: self.policy.allow_mock_android && self.driver_config.is_active(),
+            allowed_desktop_apps: desktop_apps,
+            allowed_browser_origins: origins,
+        }
+    }
+
     fn snapshot(&self) -> UiSnapshot {
         let paired = self
             .agent
             .as_ref()
             .is_some_and(|a| !a.stopped() && !a.revoked());
+        let unknown_count = self
+            .journal_history
+            .iter()
+            .filter(|e| e.requires_reconfirmation)
+            .count();
         UiSnapshot {
             mode: "LOCAL_MOCK_ONLY",
             connection: if self.revoked {
@@ -249,56 +562,116 @@ impl UiState {
                 "UNPAIRED_OFFLINE"
             },
             phase: phase_label(self.phase),
+            server_endpoint: self.server_endpoint.clone(),
+            device_id: self.scope.device_id.clone(),
+            device_identity_id: self.scope.device_identity_id.clone(),
+            tenant_id: self.scope.tenant_id.clone(),
+            owner_user_id: self.scope.owner_user_id.clone(),
             capabilities: self.capabilities(),
-            pending_action: "なし",
+            active_permissions: self.active_permissions(),
+            target_windows: self.target_windows.clone(),
+            grant_expires_at_ms: self.grant_expires_at_ms.clone(),
+            journal_history: self.journal_history.clone(),
+            unknown_count,
+            pending_action: if unknown_count > 0 {
+                "UNKNOWN 操作の確認待ち（自動再試行は停止）"
+            } else {
+                "なし"
+            },
+            paused: self.paused,
             revoked: self.revoked,
             stopped: self.stopped,
             persisted: self.control_persisted,
             audit: self.audit.clone(),
             cloud_authorized: false,
-            real_device_io_enabled: false,
+            real_device_io_enabled: self.driver_config.is_active(),
         }
     }
 }
 
 #[tauri::command]
-fn snapshot(state: tauri::State<'_, Mutex<UiState>>) -> Result<UiSnapshot, String> {
-    Ok(state.lock().map_err(|_| "STATE_LOCKED")?.snapshot())
+fn init_ui_session(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+) -> Result<UiSessionBootstrap, String> {
+    state
+        .lock()
+        .map_err(|_| "STATE_LOCKED".to_string())?
+        .claim_ipc_session(window.label())
 }
 
 #[tauri::command]
-fn stop_local(state: tauri::State<'_, Mutex<UiState>>) -> Result<UiSnapshot, String> {
-    let mut state = state.lock().map_err(|_| "STATE_LOCKED")?;
-    if !state.stopped {
-        state.control_persisted = false;
-        state.stopped = true;
-        if let Some(agent) = state.agent.as_mut() {
-            agent.stop()?;
-        }
-        state.audit.push("LOCAL_STOP: 新規操作を停止".into());
-    }
-    // A previous persistence attempt may have failed after setting the in-memory flag.
-    state.persist_control()?;
-    Ok(state.snapshot())
+fn snapshot(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.refresh_journal_history();
+    Ok(guard.snapshot())
 }
 
 #[tauri::command]
-fn revoke_local(state: tauri::State<'_, Mutex<UiState>>) -> Result<UiSnapshot, String> {
-    let mut state = state.lock().map_err(|_| "STATE_LOCKED")?;
-    if !state.revoked {
-        state.control_persisted = false;
-        state.stopped = true;
-        state.revoked = true;
-        state.phase = ConnectionPhase::Revoked;
-        if let Some(agent) = state.agent.as_mut() {
-            agent.revoke()?;
-        }
-        state
-            .audit
-            .push("LOCAL_REVOKE: 端末ペアリング・ローカル操作を無効化".into());
-    }
-    state.persist_control()?;
-    Ok(state.snapshot())
+fn pause_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.pause_local()?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn resume_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.resume_local()?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn stop_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.stop_local_emergency()?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn revoke_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.revoke_local_device()?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn confirm_unknown_intent(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+    intent_id: String,
+    confirmed_applied: bool,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.confirm_unknown_intent(&intent_id, confirmed_applied)?;
+    Ok(guard.snapshot())
 }
 
 #[cfg(test)]
@@ -325,20 +698,27 @@ impl UiState {
 
 #[tauri::command]
 fn recover_legacy_stop(
-    _state: tauri::State<'_, Mutex<UiState>>,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
     _confirmation: String,
 ) -> Result<UiSnapshot, String> {
+    let guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     Err("OWNER_AUTHENTICATED_RECOVERY_UNAVAILABLE".into())
 }
 
 #[tauri::command]
 fn pair_cloud(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
     endpoint: String,
     ca_pin_sha256: String,
     client_cert_present: bool,
 ) -> Result<UiSnapshot, String> {
-    let mut state = state.lock().map_err(|_| "STATE_LOCKED")?;
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
     let cfg = CloudPairingConfig {
         endpoint,
         ca_pin_sha256,
@@ -353,46 +733,58 @@ fn pair_cloud(
         goal_revision: aiagent_device_core::Epoch(1),
         policy_revision: aiagent_device_core::Epoch(1),
     };
-    state
+    guard
         .pair_cloud(cfg, fence, LocalAdapters::default())
         .map_err(|e| e.to_string())?;
-    Ok(state.snapshot())
+    Ok(guard.snapshot())
 }
 
 #[tauri::command]
-fn perform_local_action(state: tauri::State<'_, Mutex<UiState>>) -> Result<UiSnapshot, String> {
-    let mut state = state.lock().map_err(|_| "STATE_LOCKED")?;
-    if state.stopped || state.revoked {
+fn perform_local_action(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    if guard.stopped || guard.revoked || guard.paused {
         return Err("LOCAL_STOP_OR_REVOKED".into());
     }
-    let Some((req, grant, permit, now_ms)) = state.pending_admitted.take() else {
-        return Err(if state.agent.is_none() {
+    if guard.has_unresolved_unknown() {
+        return Err("UNKNOWN_OPERATIONS_REQUIRE_CONFIRMATION".into());
+    }
+    let Some((req, grant, permit, now_ms)) = guard.pending_admitted.take() else {
+        return Err(if guard.agent.is_none() {
             "UNPAIRED"
         } else {
             "NO_ADMITTED_CLOUD_GRANT"
         }
         .into());
     };
-    let dec = state.execute_admitted_action(&req, &grant, Some(permit), now_ms);
+    let dec = guard.execute_admitted_action(&req, &grant, Some(permit), now_ms);
     if let Decision::Denied(reason) = dec {
         return Err(reason.into());
     }
-    Ok(state.snapshot())
+    Ok(guard.snapshot())
 }
 
 pub fn run() {
     tauri::Builder::default()
         .manage(Mutex::new(UiState::open_default()))
         .invoke_handler(tauri::generate_handler![
+            init_ui_session,
             snapshot,
+            pause_local,
+            resume_local,
             stop_local,
             revoke_local,
+            confirm_unknown_intent,
             recover_legacy_stop,
             pair_cloud,
             perform_local_action
         ])
         .run(tauri::generate_context!())
-        .expect("failed to start mock desktop UI");
+        .expect("failed to start desktop UI");
 }
 
 #[cfg(test)]
@@ -431,6 +823,33 @@ mod tests {
         assert_eq!(s.connection, "UNPAIRED_OFFLINE");
         assert_eq!(s.phase, "UNPAIRED");
         assert!(!s.persisted);
+        assert_eq!(s.server_endpoint, "未接続");
+        assert_eq!(s.device_id, "unpaired-device");
+    }
+
+    #[test]
+    fn ipc_session_requires_main_window_single_claim_and_valid_token() {
+        let dir = TempDir::new();
+        let mut state = UiState::open_in(&dir.path().join("journal.db"));
+        assert_eq!(
+            state.claim_ipc_session("secondary").err().as_deref(),
+            Some("IPC_INVALID_WINDOW")
+        );
+        let boot = state.claim_ipc_session("main").unwrap();
+        assert_eq!(boot.ipc_token.len(), 64);
+        assert_eq!(
+            state.claim_ipc_session("main").err().as_deref(),
+            Some("IPC_SESSION_ALREADY_CLAIMED")
+        );
+        assert!(state.authorize_ipc("main", &boot.ipc_token).is_ok());
+        assert_eq!(
+            state.authorize_ipc("main", &"0".repeat(64)).unwrap_err(),
+            "IPC_UNAUTHORIZED"
+        );
+        assert_eq!(
+            state.authorize_ipc("popup", &boot.ipc_token).unwrap_err(),
+            "IPC_INVALID_WINDOW"
+        );
     }
 
     #[test]
@@ -444,6 +863,10 @@ mod tests {
         let snapshot = state.snapshot();
         assert!(!snapshot.persisted);
         assert!(!snapshot.cloud_authorized && !snapshot.real_device_io_enabled);
+
+        // Emergency stop fails closed and latches revoked if persistence fails while disconnected.
+        assert!(state.stop_local_emergency().is_err());
+        assert!(state.stopped && state.revoked);
     }
 
     #[test]
@@ -467,11 +890,45 @@ mod tests {
     }
 
     #[test]
+    fn pause_works_when_disconnected_and_unknown_blocks_resume_until_confirmed() {
+        let dir = TempDir::new();
+        let path = dir.path().join("journal.db");
+        {
+            let mut state = UiState::open_in(&path);
+            state.persist_control().unwrap();
+            let j = state.journal.as_mut().unwrap();
+            j.begin("intent-in-flight", "fp-1", "1", "g-1", "p-1")
+                .unwrap();
+        }
+        // Reopening detects STARTED row from previous process as UNKNOWN requiring confirmation.
+        let mut reopened = UiState::open_in(&path);
+        reopened.persist_control().unwrap();
+        let snap = reopened.snapshot();
+        assert_eq!(snap.unknown_count, 1);
+        assert!(snap.paused);
+        assert_eq!(
+            reopened.resume_local().unwrap_err(),
+            "UNKNOWN_OPERATIONS_REQUIRE_CONFIRMATION"
+        );
+        // Pause works offline.
+        reopened.pause_local().unwrap();
+        assert!(reopened.snapshot().paused);
+        // Explicit user confirmation clears UNKNOWN without retrying.
+        reopened
+            .confirm_unknown_intent("intent-in-flight", false)
+            .unwrap();
+        assert_eq!(reopened.snapshot().unknown_count, 0);
+        reopened.resume_local().unwrap();
+        assert!(!reopened.snapshot().paused);
+    }
+
+    #[test]
     fn corrupted_journal_path_fails_closed() {
         let dir = TempDir::new();
         let state = UiState::open_in(dir.path());
         let snap = state.snapshot();
         assert!(snap.stopped);
+        assert!(snap.paused);
         assert!(!snap.persisted);
         assert!(!snap.cloud_authorized);
         assert!(!snap.real_device_io_enabled);

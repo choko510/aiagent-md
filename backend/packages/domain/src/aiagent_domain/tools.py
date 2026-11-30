@@ -253,6 +253,97 @@ TOOLS: dict[str, ToolSpec] = {
         False,
         "multimodal",
     ),
+    "device_inspect_readonly": ToolSpec(
+        "device_inspect_readonly",
+        "Read-only scoped inspection of a paired, owner-consented local device (permitted windows/ROI/tab/project metadata).",
+        _obj(
+            {
+                "deviceId": {"type": "string", "format": "uuid"},
+                "operation": {
+                    "type": "string",
+                    "enum": [
+                        "desktop_enumerate_windows",
+                        "desktop_capture_roi",
+                        "cua_get_window_state",
+                        "chrome_tab_inspect",
+                        "project_discover",
+                        "android_list_devices",
+                        "android_logcat_readonly",
+                    ],
+                },
+                "windowIdentity": {"type": "string", "minLength": 1, "maxLength": 256},
+                "windowGeneration": {"type": "string", "minLength": 1, "maxLength": 256},
+                "workspaceId": {"type": "string", "minLength": 1, "maxLength": 256},
+                "roi": _obj(
+                    {
+                        "x": {"type": "integer", "minimum": 0, "maximum": 32768},
+                        "y": {"type": "integer", "minimum": 0, "maximum": 32768},
+                        "width": {"type": "integer", "minimum": 1, "maximum": 4096},
+                        "height": {"type": "integer", "minimum": 1, "maximum": 4096},
+                    },
+                    ["x", "y", "width", "height"],
+                ),
+                "serial": {"type": "string", "minLength": 1, "maxLength": 128},
+                "packageId": {"type": "string", "minLength": 1, "maxLength": 256},
+                "origin": {"type": "string", "minLength": 1, "maxLength": 256},
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "documentGeneration": {"type": "string", "minLength": 1, "maxLength": 256},
+            },
+            ["deviceId", "operation"],
+        ),
+        "read",
+        False,
+        "device",
+    ),
+    "device_action": ToolSpec(
+        "device_action",
+        "Perform an owner-approved, permit-fenced action on a paired local device (Cua/Chrome/Build recipe/ADB install). Irreversible; requires explicit approval.",
+        _obj(
+            {
+                "deviceId": {"type": "string", "format": "uuid"},
+                "operation": {
+                    "type": "string",
+                    "enum": [
+                        "desktop_input",
+                        "cua_action",
+                        "chrome_action",
+                        "build_recipe",
+                        "android_install",
+                        "android_launch",
+                    ],
+                },
+                "windowIdentity": {"type": "string", "minLength": 1, "maxLength": 256},
+                "windowGeneration": {"type": "string", "minLength": 1, "maxLength": 256},
+                "workspaceId": {"type": "string", "minLength": 1, "maxLength": 256},
+                "serial": {"type": "string", "minLength": 1, "maxLength": 128},
+                "packageId": {"type": "string", "minLength": 1, "maxLength": 256},
+                "apkSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "origin": {"type": "string", "minLength": 1, "maxLength": 256},
+                "tabId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "documentGeneration": {"type": "string", "minLength": 1, "maxLength": 256},
+                "recipe": {
+                    "type": "string",
+                    "enum": [
+                        "cargo_check",
+                        "cargo_test",
+                        "gradle_assemble_debug",
+                        "gradle_test_debug",
+                        "git_status_readonly",
+                    ],
+                },
+                "actionPayload": {
+                    "type": "object",
+                    "maxProperties": 16,
+                    "additionalProperties": {"type": ["string", "integer", "boolean"]},
+                },
+                "expiresAtMs": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"},
+            },
+            ["deviceId", "operation"],
+        ),
+        "external_irreversible",
+        True,
+        "device",
+    ),
 }
 
 # Profile -> tools the model may see. Framework built-ins are NOT here and are removed by the runtime.

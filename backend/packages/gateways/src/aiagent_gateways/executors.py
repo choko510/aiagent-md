@@ -381,4 +381,9 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
+    from .device_executor import DeviceExecutor, device_real_drivers_enabled
+
+    dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+    if db is not None and dev_ok:
+        out["device"] = DeviceExecutor(db)
     return out

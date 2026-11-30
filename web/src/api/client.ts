@@ -324,6 +324,60 @@ export type DevPrRecordItem = {
   updatedAt: string;
 };
 
+export type DeviceCapabilitiesItem = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  realDriversDefaultOff: boolean;
+  productionReady: boolean;
+};
+
+export type DeviceItem = {
+  deviceId: string;
+  identityId: string;
+  displayName: string;
+  origin: string;
+  deviceClaimEpoch: number;
+  connectionGeneration: number;
+  revocationGeneration: number;
+  online: boolean;
+  paused: boolean;
+  emergencyStopped: boolean;
+  revoked: boolean;
+  lastSeenAt: string | null;
+  updatedAt: string | null;
+};
+
+export type DeviceConsentItem = {
+  capabilityKind: string;
+  granted: boolean;
+  targetScope: Record<string, unknown>;
+  consentVersion: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  updatedAt: string | null;
+};
+
+export type DeviceDispatchItem = {
+  dispatchId: string;
+  toolIntentId: string;
+  operation: string;
+  status: string;
+  windowIdentity: string | null;
+  windowGeneration: string | null;
+  receiptRef: string | null;
+  expiresAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+};
+
+export type DeviceDetailResponse = {
+  device: DeviceItem;
+  consents: DeviceConsentItem[];
+  dispatches: DeviceDispatchItem[];
+  unknownCount: number;
+};
+
 export class ApiClientError extends Error {
   status: number;
   code: string;
