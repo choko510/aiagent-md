@@ -69,7 +69,7 @@ def run_is_owned(
         clauses.append("r.task_id=%s")
         params.append(task_id)
     if worker_ref is not None:
-        clauses.append("r.claimed_by=%s")
+        clauses.append("r.lease_owner_ref=%s")
         params.append(worker_ref)
     if lease_epoch is not None:
         clauses.append("r.lease_epoch=%s")

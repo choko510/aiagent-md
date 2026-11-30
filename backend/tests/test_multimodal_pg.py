@@ -504,8 +504,8 @@ def test_mmi_j03_j05_j06_production_gate_atomic_owner_quota_and_post_read_fence(
     ws1 = Principal(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
     with dbs["owner"].tx(tenant["tenantId"]) as c:
         row = c.execute(
-            "INSERT INTO agent.workspaces(tenant_id, owner_user_id, display_name) VALUES (%s,%s,'ws2') RETURNING id",
-            (tenant["tenantId"], tenant["userId"]),
+            "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s,%s,%s) RETURNING id",
+            (tenant["tenantId"], str(uuid.uuid4()), tenant["userId"]),
         ).fetchone()
         assert row is not None
         ws2_id = str(row["id"])

@@ -167,11 +167,17 @@ class ConnectionService:
                 "SELECT * FROM device_gateway.device_identities WHERE id=%s AND tenant_id=%s AND owner_id=%s FOR UPDATE",
                 (identity_id, tenant_hint, owner_hint),
             ).fetchone()
-            if identity is not None and (identity["revoked"] or identity["authority_incarnation"] != self._restore):
+            if identity is not None and identity["revoked"]:
+                conn.execute(
+                    "UPDATE device_gateway.connection_sessions SET valid=false WHERE identity_id=%s AND valid=true",
+                    (identity_id,),
+                )
+            elif identity is not None:
                 conn.execute(
                     "UPDATE device_gateway.connection_sessions SET valid=false"
-                    " WHERE identity_id=%s AND (restore_incarnation <> %s OR %s)",
-                    (identity_id, self._restore, bool(identity["revoked"])),
+                    " WHERE identity_id=%s AND valid=true"
+                    " AND (restore_incarnation <> %s OR revocation_generation <> %s)",
+                    (identity_id, identity["authority_incarnation"], identity["revocation_generation"]),
                 )
             now = self._pairing._now(conn)
             if (
@@ -390,6 +396,15 @@ class ConnectionService:
                     (now, identity_id),
                 )
                 accepted = True
+            elif row is not None and (
+                row["revoked"]
+                or row["restore_incarnation"] != row["authority_incarnation"]
+                or row["revocation_generation"] != row["current_revocation"]
+            ):
+                conn.execute(
+                    "UPDATE device_gateway.connection_sessions SET valid=false WHERE identity_id=%s AND valid=true",
+                    (identity_id,),
+                )
         if not accepted:
             raise ConnectionRejected()
 
@@ -457,6 +472,15 @@ class ConnectionService:
                         (now, sequence, identity_id),
                     )
                     accepted = True
+            elif row is not None and (
+                row["revoked"]
+                or row["restore_incarnation"] != row["authority_incarnation"]
+                or row["revocation_generation"] != row["current_revocation"]
+            ):
+                conn.execute(
+                    "UPDATE device_gateway.connection_sessions SET valid=false WHERE identity_id=%s AND valid=true",
+                    (identity_id,),
+                )
         if not accepted:
             raise ConnectionRejected()
 
