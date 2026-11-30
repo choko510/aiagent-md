@@ -164,3 +164,10 @@ h1 { font-size:clamp(25px,3.3vw,39px);font-weight:700;letter-spacing:-1.6px;marg
 .mmi-answer p { margin:0 0 8px; }
 .mmi-answer ul { margin:8px 0 0;padding-left:20px;font-size:12px;color:#5b7591; }
 @media(max-width:480px) { .mmi-card { padding:16px 14px; } .mmi-facts { grid-template-columns:1fr;gap:3px; } .mmi-facts dt { margin-top:8px; } }
+
+/* Browser Live Observation (read-only) */
+.live-observe-card { display:flex; flex-direction:column; gap:10px; }
+.live-observe-expanded { position:fixed; inset:16px; z-index:75; background:#fff; border:1px solid #cfd9e8; border-radius:14px; padding:18px; box-shadow:0 24px 64px #14223a42; display:flex; flex-direction:column; gap:10px; overflow:auto; }
+.live-observe-viewport { border:1px solid #d9e1ed; border-radius:10px; background:#0f172a; min-height:180px; display:grid; place-items:center; overflow:hidden; }
+.live-observe-img { display:block; max-width:100%; max-height:70vh; object-fit:contain; }
+.live-observe-blank { padding:24px 16px; text-align:center; color:#cbd5e1; font-size:12px; line-height:1.6; }

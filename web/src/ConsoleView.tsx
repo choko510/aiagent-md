@@ -575,6 +575,47 @@ export default function ConsoleView() {
     tabRefs.current[nextTab]?.focus();
   }
 
+  const selectBrowserSession = useCallback(
+    async (sid: string): Promise<boolean> => {
+      const myAuthEpoch = authEpochRef.current;
+      const myBrowserEpoch = browserEpochRef.current + 1;
+      browserEpochRef.current = myBrowserEpoch;
+      browserAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      browserAbortRef.current = ctrl;
+      const isBrowserStale = () =>
+        authEpochRef.current !== myAuthEpoch ||
+        browserEpochRef.current !== myBrowserEpoch ||
+        ctrl.signal.aborted;
+
+      setSelectedSessionId(sid);
+      setObservation(null);
+      setTakeoverResult(null);
+      setBusy(true);
+      setErrorMsg(null);
+      setStatusMsg(null);
+      try {
+        const obs = await apiFetch<BrowserObservation>(`/v1/browser/sessions/${sid}/observation`, {
+          signal: ctrl.signal,
+        });
+        if (isBrowserStale()) return false;
+        setObservation(obs);
+        setStatusMsg("Browser 観測を取得しました。");
+        return true;
+      } catch (err) {
+        if (isBrowserStale()) return false;
+        if (err instanceof DOMException && err.name === "AbortError") return false;
+        setErrorMsg(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
+        return false;
+      } finally {
+        if (browserEpochRef.current === myBrowserEpoch) {
+          setBusy(false);
+        }
+      }
+    },
+    [apiFetch],
+  );
+
   const detailMatchesSelected = Boolean(selectedTaskId && taskDetail && taskDetail.id === selectedTaskId);
 
   return (
@@ -632,6 +673,12 @@ export default function ConsoleView() {
             taskDetail={taskDetail}
             detailMatchesSelected={detailMatchesSelected}
             eventsText={eventsText}
+            browserSessions={sessions}
+            apiFetch={apiFetch}
+            onOpenTakeover={(sid) => {
+              setSubTab("browser");
+              void selectBrowserSession(sid);
+            }}
             onCreateTask={(goal, profile) =>
               runAction("タスクを投入しました。", async () => {
                 const res = await apiFetch<{ taskId: string }>("/v1/tasks", {
@@ -790,43 +837,7 @@ export default function ConsoleView() {
             selectedSessionId={selectedSessionId}
             observation={observation}
             takeoverResult={takeoverResult}
-            onSelectSession={async (sid) => {
-              const myAuthEpoch = authEpochRef.current;
-              const myBrowserEpoch = browserEpochRef.current + 1;
-              browserEpochRef.current = myBrowserEpoch;
-              browserAbortRef.current?.abort();
-              const ctrl = new AbortController();
-              browserAbortRef.current = ctrl;
-              const isBrowserStale = () =>
-                authEpochRef.current !== myAuthEpoch ||
-                browserEpochRef.current !== myBrowserEpoch ||
-                ctrl.signal.aborted;
-
-              setSelectedSessionId(sid);
-              setObservation(null);
-              setTakeoverResult(null);
-              setBusy(true);
-              setErrorMsg(null);
-              setStatusMsg(null);
-              try {
-                const obs = await apiFetch<BrowserObservation>(`/v1/browser/sessions/${sid}/observation`, {
-                  signal: ctrl.signal,
-                });
-                if (isBrowserStale()) return false;
-                setObservation(obs);
-                setStatusMsg("Browser 観測を取得しました。");
-                return true;
-              } catch (err) {
-                if (isBrowserStale()) return false;
-                if (err instanceof DOMException && err.name === "AbortError") return false;
-                setErrorMsg(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
-                return false;
-              } finally {
-                if (browserEpochRef.current === myBrowserEpoch) {
-                  setBusy(false);
-                }
-              }
-            }}
+            onSelectSession={selectBrowserSession}
             onStartTakeover={(sid, reason) => {
               const myAuthEpoch = authEpochRef.current;
               const myBrowserEpoch = browserEpochRef.current;
