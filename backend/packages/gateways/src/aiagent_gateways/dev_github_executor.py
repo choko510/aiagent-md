@@ -90,11 +90,20 @@ def validate_pr_receipt(
         or not isinstance(bs, dict)
     ):
         return None
-    pu = urlsplit(pr_url)
+    try:
+        pu = urlsplit(pr_url)
+        web_port = pu.port
+    except ValueError:
+        return None
     web_host = (pu.hostname or "").lower()
     if (
-        pu.scheme.lower() not in ("http", "https")
+        pu.scheme.lower() != "https"
         or not web_host
+        or pu.username
+        or pu.password
+        or web_port is not None
+        or pu.query
+        or pu.fragment
         or web_host not in _allowed_pr_web_hosts(api_host)
         or pu.path != f"/{expected_repo}/pull/{num}"
     ):

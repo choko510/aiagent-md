@@ -801,3 +801,56 @@ def test_pdf_verification_is_limited_to_the_candidate_bbox() -> None:
     result = verify_candidates(document, [outside], data)
     assert result.candidates[0].verification == "unverified"
     assert "bounding box" in result.candidates[0].provenance["verificationReason"]
+
+
+def test_jail_executor_aborts_when_worker_ignores_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import sys
+    import time
+    from typing import Any
+
+    from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
+    from aiagent_multimodal.parsers.base import ParseInput
+
+    real_popen = subprocess.Popen
+
+    def _stalling_popen(_cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        # Ignore stdin completely and sleep so a pipe-saturating payload would deadlock a blocking write.
+        return real_popen([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+
+    monkeypatch.setattr("aiagent_multimodal.jail_executor.subprocess.Popen", _stalling_popen)
+    large_csv = ("a,b\n" + ("1234567890,abcdefghij\n" * 35_000)).encode("utf-8")
+    inp = ParseInput(
+        source_artifact_id="art-stdin-hang",
+        source_sha256=hashlib.sha256(large_csv).hexdigest(),
+        format="csv",
+        data=large_csv,
+        parser_revision="1",
+        build_digest="d1",
+        policy_revision="mmi/1",
+        limits=MmiLimits(),
+        options={},
+    )
+    executor = SubprocessJailParserExecutor()
+    t0 = time.monotonic()
+    with pytest.raises(MmiError) as err:
+        executor.execute(inp, time.monotonic() + 0.35)
+    elapsed = time.monotonic() - t0
+    assert err.value.code == "PARSE_TIMEOUT"
+    assert elapsed < 3.0
+
+
+def test_non_independent_formats_stay_unverified_while_contradictions_rejected() -> None:
+    data = xlsx_bytes([["item", "price"], ["apple", "100円"]])
+    doc = XlsxParser().parse(make_input("xlsx", data))
+    extraction = extract_candidates(doc, ["amount"], locale="ja-JP")
+    assert extraction.candidates
+    res = verify_candidates(doc, extraction.candidates, data, locale="ja-JP")
+    assert all(c.verification == "unverified" for c in res.candidates)
+    assert res.anchored == 0
+
+    wrong_doc = dataclasses.replace(
+        extraction.candidates[0], normalized={"schema": "mmi.money/1", "amount": "999", "currency": "JPY"}
+    )
+    contradicted = verify_candidates(doc, [wrong_doc], data, locale="ja-JP")
+    assert contradicted.candidates[0].verification == "contradicted"

@@ -34,16 +34,17 @@ class SkillToolExecutor:
 
     @staticmethod
     def _effective_decision(release: Any, profile_code: str) -> CapabilityDecision:
+        """Compute declarative profile-narrowed Skill capability metadata (advisory only; never grants authority)."""
         profile_caps = frozenset(f"tool:{t}" for t in PROFILE_TOOLS.get(profile_code, ()))
         gateway_caps = frozenset(f"tool:{t}" for t in TOOLS)
         requested = validate_requested(release.manifest.requested_capabilities)
         return effective_capabilities(
             tuple(requested),
-            actor_grants=requested,
+            actor_grants=gateway_caps,
             tenant_policy=gateway_caps,
             run_policy=profile_caps,
             gateway_policy=gateway_caps,
-            approved_allowlist=requested,
+            approved_allowlist=gateway_caps,
         )
 
     def _registry(
@@ -230,6 +231,7 @@ class SkillToolExecutor:
             "path": text.path,
             "contentDigest": text.content_digest,
             "effectiveCapabilities": sorted(decision.effective),
+            "capabilitiesAdvisoryOnly": True,
             "text": text.text,
             "nextOffset": text.next_offset,
             "truncated": text.truncated,

@@ -74,9 +74,11 @@ class PostgresMcpAuthority:
                 row = c.execute(
                     "SELECT to_regclass('agent.mcp_run_authority') AS t1,"
                     " to_regclass('agent.mcp_provider_state') AS t2,"
-                    " to_regclass('agent.mcp_pending_intents') AS t3"
+                    " to_regclass('agent.mcp_pending_intents') AS t3,"
+                    " to_regclass('agent.mcp_policy_records') AS t4,"
+                    " to_regclass('agent.mcp_control_nonces') AS t5"
                 ).fetchone()
-            return row is not None and bool(row["t1"] and row["t2"] and row["t3"])
+            return row is not None and bool(row["t1"] and row["t2"] and row["t3"] and row["t4"] and row["t5"])
         except Exception:
             return False
 

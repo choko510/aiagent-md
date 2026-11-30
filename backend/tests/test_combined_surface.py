@@ -204,3 +204,83 @@ def test_combined_surface_composes_mcp_skill_and_multimodal_additively(monkeypat
     assert "repo-guide@1.0.0" in captured["extra_system_prompt"]
     assert "spec.pdf" in captured["extra_system_prompt"]
     assert "ingest_file_readonly" in captured["extra_system_prompt"]
+
+
+def test_mcp_from_env_rejects_duplicate_and_mismatched_provider_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as _json
+
+    from aiagent_core.config import ConfigError
+    from aiagent_gateways.mcp_executor import mcp_from_env
+
+    class _ReadyAuthority:
+        def __init__(self, _db: Any, *, require_core_run: bool = True) -> None:
+            self.require_core_run = require_core_run
+
+        def schema_ready(self) -> bool:
+            return True
+
+    monkeypatch.setattr("aiagent_gateways.mcp_authority.PostgresMcpAuthority", _ReadyAuthority)
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
+    monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_EGRESS_PROXY", "http://127.0.0.1:3128")
+
+    prov = {
+        "provider_id": "dup_p",
+        "tenant_id": "01940000-0000-7000-8000-000000000001",
+        "owner_user_id": "01940000-0000-7000-8000-000000000002",
+        "display_name": "Dup MCP",
+        "endpoint": "http://127.0.0.1:18080/mcp",
+        "allow_loopback_for_tests": True,
+    }
+    monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", _json.dumps([prov, prov]))
+    with pytest.raises(ConfigError, match="duplicate MCP provider_id"):
+        mcp_from_env(object(), object())
+
+    monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", _json.dumps({"other_key": prov}))
+    with pytest.raises(ConfigError, match="mismatches provider_id"):
+        mcp_from_env(object(), object())
+
+
+def test_skill_executor_capability_is_advisory_and_dev_pr_receipt_url_strict() -> None:
+    from types import SimpleNamespace
+
+    from aiagent_gateways.dev_github_executor import validate_pr_receipt
+    from aiagent_gateways.skill_executor import SkillToolExecutor
+
+    release = SimpleNamespace(
+        manifest=SimpleNamespace(requested_capabilities=["tool:search", "tool:dev_github_pr", "tool:nonexistent"])
+    )
+    decision = SkillToolExecutor._effective_decision(release, "default")
+    # Default profile exposes search & send_message; dev_github_pr and nonexistent must not survive.
+    assert sorted(decision.effective) == ["tool:search"]
+
+    common_kwargs = {
+        "expected_repo": "org/repo",
+        "expected_branch": "feat/x",
+        "expected_sha": "a" * 40,
+        "expected_base": "main",
+        "expected_draft": True,
+        "expected_title": "PR",
+        "expected_body": "Body",
+        "api_host": "api.github.com",
+    }
+    base_item = {
+        "number": 12,
+        "html_url": "https://github.com/org/repo/pull/12",
+        "head": {"sha": "a" * 40, "ref": "feat/x", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        "draft": True,
+        "title": "PR",
+        "body": "Body",
+    }
+    assert validate_pr_receipt(base_item, **common_kwargs) == (12, "https://github.com/org/repo/pull/12")
+    for bad_url in (
+        "http://github.com/org/repo/pull/12",
+        "https://user@github.com/org/repo/pull/12",
+        "https://github.com:8443/org/repo/pull/12",
+        "https://github.com/org/repo/pull/12?x=1",
+        "https://github.com/org/repo/pull/12#frag",
+        "https://github.com:[invalid/org/repo/pull/12",
+    ):
+        assert validate_pr_receipt({**base_item, "html_url": bad_url}, **common_kwargs) is None

@@ -402,7 +402,13 @@ def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
 
     items: list[dict[str, Any]]
     if isinstance(parsed, dict):
-        items = [{"provider_id": k, **v} if isinstance(v, dict) else v for k, v in parsed.items()]
+        items = []
+        for k, v in parsed.items():
+            if not isinstance(v, dict):
+                raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON entries must be objects")
+            if "provider_id" in v and str(v["provider_id"]) != str(k):
+                raise config.ConfigError(f"AIAGENT_MCP_PROVIDERS_JSON key {k!r} mismatches provider_id")
+            items.append({"provider_id": str(k), **v})
     elif isinstance(parsed, list):
         items = parsed
     else:
@@ -413,6 +419,8 @@ def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
         if not isinstance(item, dict):
             raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON entries must be objects")
         cfg = ProviderConfig(**item)
+        if cfg.provider_id in providers:
+            raise config.ConfigError(f"duplicate MCP provider_id: {cfg.provider_id}")
         if config.profile() == "production" and cfg.allow_loopback_for_tests:
             raise config.ConfigError("mcp_loopback_forbidden_in_production")
         providers[cfg.provider_id] = cfg

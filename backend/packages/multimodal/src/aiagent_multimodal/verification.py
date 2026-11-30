@@ -68,6 +68,16 @@ def verify_candidates(
     return VerificationResult(tuple(out), counts["anchored"], counts["unverified"], counts["contradicted"], warnings)
 
 
+def _downgrade_unindependent(state: str, reason: str, kind: str) -> tuple[str, str]:
+    """Only CSV re-reads independent raw bytes; worker-Document checks may reject contradictions but stay unverified."""
+    if state == "anchored":
+        return (
+            "unverified",
+            f"{kind} has no independent raw-source verifier outside worker Document; keeping unverified",
+        )
+    return state, reason
+
+
 def _verify_one(document: Document, candidate: MmiCandidate, raw_bytes: bytes, locale: str | None) -> tuple[str, str]:
     locator = candidate.locator
     if locator is None:
@@ -83,13 +93,13 @@ def _verify_one(document: Document, candidate: MmiCandidate, raw_bytes: bytes, l
     if locator.kind == "csv":
         return _verify_csv(document, candidate, raw_bytes, locale)
     if locator.kind == "sheet":
-        return _verify_sheet(document, candidate, locale)
+        return _downgrade_unindependent(*_verify_sheet(document, candidate, locale), kind="sheet")
     if locator.kind == "office":
-        return _verify_office(document, candidate, locale)
+        return _downgrade_unindependent(*_verify_office(document, candidate, locale), kind="office")
     if locator.kind == "pdf":
-        return _verify_pdf(document, candidate, locale)
+        return _downgrade_unindependent(*_verify_pdf(document, candidate, locale), kind="pdf")
     if locator.kind == "image":
-        return _verify_image(document, candidate)
+        return _downgrade_unindependent(*_verify_image(document, candidate), kind="image")
     return "unverified", "unsupported locator kind"
 
 

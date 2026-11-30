@@ -172,20 +172,25 @@ class SubprocessJailParserExecutor:
                 },
                 daemon=True,
             )
-            out_reader.start()
-            err_reader.start()
-            try:
+
+            def _write_stdin() -> None:
                 assert proc.stdin is not None
                 try:
                     proc.stdin.write(raw_in)
                     proc.stdin.flush()
-                except OSError:
+                except (OSError, ValueError):
                     pass
                 finally:
                     try:
                         proc.stdin.close()
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
+
+            stdin_writer = threading.Thread(target=_write_stdin, daemon=True)
+            out_reader.start()
+            err_reader.start()
+            stdin_writer.start()
+            try:
                 while True:
                     rc = proc.poll()
                     if rc is not None:
@@ -212,6 +217,7 @@ class SubprocessJailParserExecutor:
                         proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
                         pass
+                stdin_writer.join(timeout=1.0)
                 out_reader.join(timeout=1.0)
                 err_reader.join(timeout=1.0)
                 with self._lock:
