@@ -118,6 +118,71 @@ export type ContextPolicyItem = {
   updatedAt: string;
 };
 
+export type GeneratedArtifactFormat = "docx" | "xlsx" | "pptx" | "pdf" | "png" | "svg" | "html";
+
+export type GeneratedArtifactRef = {
+  artifactId: string;
+  versionGroupId: string;
+  version: number;
+  parentArtifactId: string | null;
+  format: GeneratedArtifactFormat;
+  mimeType: string;
+  fileName: string;
+  byteSize: number;
+  sha256: string;
+  renderer: string;
+  rendererVersion: string;
+  fontStatus: string;
+  status: string;
+  warnings: string[];
+  formulasEvaluated: boolean;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  downloadUrl: string;
+  inspectUrl: string;
+};
+
+export type GeneratedArtifactCapabilities = {
+  enabled: boolean;
+  reason: string;
+  formats: GeneratedArtifactFormat[];
+  deckBackends: { active: string; deckcraftMcp: string };
+  encryptedAtRest: boolean;
+  isolation: string;
+};
+
+export type GeneratedArtifactPreviewResponse = {
+  artifact: GeneratedArtifactRef;
+  inspection: {
+    passed: boolean;
+    format: GeneratedArtifactFormat;
+    verifier: string;
+    slideCount: number | null;
+    sheetCount: number | null;
+    paragraphCount: number | null;
+    pageCount: number | null;
+    formulaCells: Array<{ sheet: string; cell: string; formula: string }>;
+    formulasEvaluated: boolean;
+    fontStatus: string;
+    warnings: string[];
+    previewKind: string;
+    previewAvailable: boolean;
+    previewReason: string | null;
+    visualPreviewAvailable: boolean;
+    visualPreviewReason: string | null;
+    structuredPreview?: Record<string, unknown> | null;
+  };
+  preview: {
+    available: boolean;
+    kind: string;
+    reason: string | null;
+    html?: string;
+    downloadUrl?: string;
+    structured?: Record<string, unknown>;
+  };
+};
+
 export type CampaignItem = {
   id: string;
   state: string;

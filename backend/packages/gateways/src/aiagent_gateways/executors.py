@@ -381,4 +381,11 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
+    from aiagent_artifact_generation.contracts import artgen_availability_decision
+
+    artgen_ok, _ = artgen_availability_decision(profile=config.profile())
+    if db is not None and artgen_ok:
+        from .artifact_gen_executor import ArtifactGenToolExecutor
+
+        out["artifact_gen"] = ArtifactGenToolExecutor(db)
     return out

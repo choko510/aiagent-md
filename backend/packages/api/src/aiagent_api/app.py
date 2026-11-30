@@ -54,6 +54,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
+from aiagent_api.artifact_gen_routes import build_artifact_gen_router
 from aiagent_api.multimodal_api import build_router, production_gate
 
 from .skills import skill_lifecycle_enabled
@@ -511,6 +512,13 @@ def create_app(
             scope,
             blob_root=multimodal_blob_root,
             executor=multimodal_executor,
+            profile=config.profile(),
+        )
+    )
+    app.include_router(
+        build_artifact_gen_router(
+            get_db,
+            scope,
             profile=config.profile(),
         )
     )

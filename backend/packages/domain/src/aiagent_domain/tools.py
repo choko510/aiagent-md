@@ -253,6 +253,23 @@ TOOLS: dict[str, ToolSpec] = {
         False,
         "multimodal",
     ),
+    "generate_artifact": ToolSpec(
+        "generate_artifact",
+        "Generate a verified, owner-scoped document/chart/deck artifact (docx, xlsx, pptx, pdf, png, svg, html) inside an isolated worker.",
+        _obj(
+            {
+                "format": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"]},
+                "fileName": {"type": "string", "minLength": 1, "maxLength": 160},
+                "plan": {"type": "object"},
+                "parentArtifactId": {"type": "string", "format": "uuid"},
+                "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 256},
+            },
+            ["format", "fileName", "plan"],
+        ),
+        "write_reversible",
+        False,
+        "artifact_gen",
+    ),
 }
 
 # Profile -> tools the model may see. Framework built-ins are NOT here and are removed by the runtime.

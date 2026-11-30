@@ -1,0 +1,229 @@
+"""HTTP routes for AI-02 Artifact Generation (generate, list, inspect/preview, download, revise, revoke)."""
+
+import asyncio
+import json
+import os
+import tempfile
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import quote
+
+from aiagent_artifact_generation.contracts import (
+    ArtifactGenError,
+    GenerationLimits,
+    GenerationRequestV1,
+    RevisionRequestV1,
+    artgen_availability_decision,
+)
+from aiagent_artifact_generation.service import ArtifactGenerationService
+from aiagent_artifact_generation.store import (
+    AdmittedImageResolver,
+    ArtifactGenBlobStore,
+    ArtifactGenStore,
+    CompositeAdmittedImageResolver,
+    PostgresArtifactGenStore,
+    Principal,
+    load_artgen_key_ring_from_env,
+)
+from aiagent_artifact_generation.worker import ArtifactWorker, SubprocessArtifactWorker
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+_MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+def build_artifact_gen_router(
+    get_db: Callable[[], Any],
+    auth_scope: Callable[..., Any],
+    *,
+    blob_root: Path | None = None,
+    store: ArtifactGenStore | None = None,
+    worker: ArtifactWorker | None = None,
+    image_resolver: AdmittedImageResolver | None = None,
+    profile: str = "test",
+) -> APIRouter:
+    router = APIRouter(prefix="/v1/artifacts/generated", tags=["artifact-generation"])
+    lock = threading.Lock()
+    holder: dict[str, ArtifactGenerationService] = {}
+
+    def _root() -> Path:
+        if blob_root is not None:
+            return blob_root
+        configured = os.environ.get("AIAGENT_ARTIFACT_GEN_BLOB_ROOT", "").strip()
+        if configured:
+            return Path(configured)
+        if profile == "production":
+            raise HTTPException(503, detail={"error": "ARTGEN_STORAGE_UNAVAILABLE"})
+        return Path(tempfile.gettempdir()) / "aiagent-artifact-gen"
+
+    def get_service() -> ArtifactGenerationService:
+        allowed, reason = artgen_availability_decision(profile=profile)
+        if not allowed:
+            raise HTTPException(503, detail={"error": reason})
+        with lock:
+            if "service" not in holder:
+                limits = GenerationLimits()
+                keyring = load_artgen_key_ring_from_env()
+                blobs = ArtifactGenBlobStore(
+                    _root(),
+                    max_file_bytes=limits.max_output_bytes,
+                    encryption_keys=keyring[0] if keyring is not None else None,
+                    active_key_id=keyring[1] if keyring is not None else None,
+                    require_encryption=(profile == "production"),
+                )
+                eff_store: ArtifactGenStore = store if store is not None else PostgresArtifactGenStore(get_db())
+                mmi_raw = os.environ.get("AIAGENT_MMI_BLOB_ROOT", "").strip()
+                mmi_root = Path(mmi_raw) if mmi_raw else None
+                eff_resolver = image_resolver or CompositeAdmittedImageResolver(
+                    artgen_store=eff_store,
+                    artgen_blobs=blobs,
+                    db=None if store is not None else get_db(),
+                    mmi_blob_root=mmi_root,
+                )
+                eff_worker = worker or SubprocessArtifactWorker()
+                holder["service"] = ArtifactGenerationService(
+                    store=eff_store,
+                    blobs=blobs,
+                    worker=eff_worker,
+                    image_resolver=eff_resolver,
+                    limits=limits,
+                    isolation_note="isolated subprocess worker (python -I)",
+                )
+            return holder["service"]
+
+    async def principal(s: Annotated[Any, Depends(auth_scope)]) -> Principal:
+        return Principal(str(s.tenant_id), str(s.user_id), str(s.workspace_id))
+
+    P = Annotated[Principal, Depends(principal)]
+
+    def _http(exc: ArtifactGenError) -> HTTPException:
+        detail: dict[str, Any] = {"error": exc.code, "message": exc.message}
+        if exc.retryable:
+            detail["retryable"] = True
+        return HTTPException(exc.http_status, detail=detail)
+
+    async def _json_body(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        if len(raw) > _MAX_BODY_BYTES:
+            raise HTTPException(413, detail={"error": "MAX_INPUT"})
+        try:
+            parsed = json.loads(raw or b"{}")
+        except ValueError:
+            raise HTTPException(422, detail={"error": "INVALID_JSON"}) from None
+        if not isinstance(parsed, dict):
+            raise HTTPException(422, detail={"error": "INVALID_REQUEST"})
+        return parsed
+
+    @router.get("/capabilities")
+    async def capabilities() -> JSONResponse:
+        allowed, reason = artgen_availability_decision(profile=profile)
+        if not allowed:
+            return JSONResponse(
+                {
+                    "enabled": False,
+                    "reason": reason,
+                    "formats": [],
+                    "deckBackends": {"active": "python-pptx", "deckcraftMcp": "unconfigured"},
+                    "encryptedAtRest": False,
+                    "isolation": "unavailable",
+                }
+            )
+        svc = get_service()
+        return JSONResponse(
+            {
+                "enabled": True,
+                "reason": "OK",
+                "formats": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"],
+                "deckBackends": {"active": "python-pptx", "deckcraftMcp": "unconfigured"},
+                "encryptedAtRest": svc.blobs.encrypted_at_rest,
+                "isolation": svc.isolation_note,
+            }
+        )
+
+    @router.post("", status_code=201)
+    async def generate_artifact(request: Request, p: P) -> JSONResponse:
+        svc = get_service()
+        body = await _json_body(request)
+        try:
+            req = GenerationRequestV1.model_validate(body)
+            result = await asyncio.to_thread(svc.generate, p, req)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        except ValidationError as exc:
+            raise HTTPException(
+                422, detail={"error": "INVALID_REQUEST", "fields": [str(e["loc"]) for e in exc.errors()]}
+            ) from None
+        return JSONResponse(result, status_code=201)
+
+    @router.get("")
+    async def list_artifacts(p: P, limit: int = Query(default=50, ge=1, le=100)) -> JSONResponse:
+        svc = get_service()
+        items = await asyncio.to_thread(svc.list_artifacts, p, limit=limit)
+        return JSONResponse({"artifacts": items})
+
+    @router.get("/{artifact_id}")
+    async def get_artifact(artifact_id: str, p: P) -> JSONResponse:
+        svc = get_service()
+        try:
+            res = await asyncio.to_thread(svc.get_artifact, p, artifact_id)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        return JSONResponse(res)
+
+    @router.get("/{artifact_id}/preview")
+    async def preview_artifact(
+        artifact_id: str,
+        p: P,
+        mode: str = Query(default="auto", pattern="^(auto|visual)$"),
+    ) -> JSONResponse:
+        svc = get_service()
+        try:
+            res = await asyncio.to_thread(svc.inspect_artifact, p, artifact_id, preview_mode=mode)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        return JSONResponse(res)
+
+    @router.get("/{artifact_id}/download")
+    async def download_artifact(artifact_id: str, p: P) -> Response:
+        svc = get_service()
+        try:
+            rec, content = await asyncio.to_thread(svc.download_artifact, p, artifact_id)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        encoded_name = quote(rec.file_name, safe="")
+        headers = {
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        }
+        return Response(content=content, media_type=rec.mime_type, headers=headers)
+
+    @router.post("/{artifact_id}/revise", status_code=201)
+    async def revise_artifact(artifact_id: str, request: Request, p: P) -> JSONResponse:
+        svc = get_service()
+        body = await _json_body(request)
+        try:
+            rev = RevisionRequestV1.model_validate(body)
+            res = await asyncio.to_thread(svc.revise, p, artifact_id, rev)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        except ValidationError as exc:
+            raise HTTPException(
+                422, detail={"error": "INVALID_REQUEST", "fields": [str(e["loc"]) for e in exc.errors()]}
+            ) from None
+        return JSONResponse(res, status_code=201)
+
+    @router.delete("/{artifact_id}")
+    async def revoke_artifact(artifact_id: str, p: P) -> JSONResponse:
+        svc = get_service()
+        try:
+            res = await asyncio.to_thread(svc.revoke_artifact, p, artifact_id)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        return JSONResponse(res)
+
+    return router
