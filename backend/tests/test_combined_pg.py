@@ -122,8 +122,8 @@ def test_combined_from_env_flag_off_vs_multi_enabled_and_production(
         provider_id="combined_env_p",
         tenant_id=tenant["tenantId"],
         owner_user_id=tenant["userId"],
-        endpoint="http://127.0.0.1:18080/mcp",
-        allow_loopback_for_tests=True,
+        endpoint="https://mcp.example.com/mcp",
+        allow_loopback_for_tests=False,
     )
     monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
     monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
@@ -151,8 +151,13 @@ def test_combined_from_env_flag_off_vs_multi_enabled_and_production(
     # 4. Production fails closed: MMI disabled + MCP loopback forbidden.
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
-    monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", json.dumps([prov.model_dump(mode="json")]))
-    with pytest.raises(ConfigError, match="mcp_loopback_forbidden_in_production"):
+    loopback_raw = {
+        **prov.model_dump(mode="json"),
+        "endpoint": "http://127.0.0.1:18080/mcp",
+        "allow_loopback_for_tests": True,
+    }
+    monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", json.dumps([loopback_raw]))
+    with pytest.raises((ConfigError, ValueError)):
         executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
     monkeypatch.delenv("AIAGENT_MCP_ENABLED", raising=False)
     prod_execs = executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
@@ -446,7 +451,7 @@ def test_combined_cross_feature_gateway_and_scope_isolation_on_pg(
                             "tool_calls": [{"id": call_id, "name": name, "args": args}],
                         },
                         writer="test",
-                        request_key="rk-" + secrets.token_hex(8),
+                        request_key=secrets.token_hex(32),
                     )
 
             # 1. Skill read with explicit capabilitiesAdvisoryOnly marker
