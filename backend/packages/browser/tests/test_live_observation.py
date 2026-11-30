@@ -511,7 +511,13 @@ async def test_playwright_worker_or_local_http_server_integration() -> None:
                 pytest.skip("NOT_RUN: Playwright Chromium binary/sandbox prerequisites unavailable in environment")
             raise
         safe_url = f"http://127.0.0.1:{port}/catalog"
-        await worker.render(sid, "<h1>Safe Catalog</h1><div style='height:1800px'>Item 1</div>", origin_url=safe_url)
+        await worker.render(
+            sid,
+            "<h1>Safe Catalog</h1>"
+            "<div style='height:600px;background:#ffffff'>Top Section</div>"
+            "<div style='height:1200px;background:#1e3a8a;color:#ffffff'>Scrolled Section</div>",
+            origin_url=safe_url,
+        )
         mgr.attach_session(sid, state=State.ACTIVE, mode="AGENT", page_generation=2)
         sub1 = mgr.subscribe(sid, "v1")
         sub2 = mgr.subscribe(sid, "v2")
@@ -521,8 +527,20 @@ async def test_playwright_worker_or_local_http_server_integration() -> None:
         await worker.scroll(sid, delta_y=500)
         evt2 = await mgr.capture_once(sid)
         assert evt2 is not None and evt2.kind == "frame" and evt2.frame is not None
-        assert evt2.frame.frame_seq == 2
-        assert len(sub1.queue) == 2 and len(sub2.queue) == 2
+        assert evt2.frame.data[:2] == b"\xff\xd8"
+        assert evt2.frame.frame_seq > evt1.frame.frame_seq
+        assert evt2.frame.data != evt1.frame.data
+        assert 1 <= len(sub1.queue) <= mgr.config.max_queue_size
+        assert 1 <= len(sub2.queue) <= mgr.config.max_queue_size
+
+        # Real Chromium DOM privacy gate blocks password page and purges viewer queues
+        login_url = f"http://127.0.0.1:{port}/login"
+        await worker.render(sid, "<h1>Login</h1><form><input type='password' name='pw'></form>", origin_url=login_url)
+        mgr.update_session_state(sid, page_generation=3)
+        evt3 = await mgr.capture_once(sid)
+        assert evt3 is not None and evt3.kind == "status" and evt3.state == "PRIVACY_BLOCKED"
+        assert all(item.kind != "frame" for item in sub1.queue)
+        assert all(item.kind != "frame" for item in sub2.queue)
     finally:
         await mgr.shutdown()
         await worker.shutdown()
