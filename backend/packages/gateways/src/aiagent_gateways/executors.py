@@ -381,3 +381,4 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
+    return out

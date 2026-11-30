@@ -54,8 +54,9 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
-from .skills import skill_lifecycle_enabled
 from aiagent_api.multimodal_api import build_router, production_gate
+
+from .skills import skill_lifecycle_enabled
 
 
 def _parse_keyring_secret(raw_json: str) -> tuple[str, bytes]:
