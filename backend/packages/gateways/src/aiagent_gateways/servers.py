@@ -8,6 +8,7 @@ RPC key. Production start-up fails closed when a safety prerequisite is missing.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from collections.abc import AsyncIterator
@@ -134,17 +135,79 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             gw.record_internal, claim_of(body), str(body["toolCallId"]), str(body["tool"]), str(body["content"])
         )
 
+    async def list_mcp_tools(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"tools": await asyncio.to_thread(gw.list_mcp_tools, claim_of(body))}
+
+    async def list_run_skills(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"skills": await asyncio.to_thread(gw.list_run_skills, claim_of(body))}
+
     async def reconcile(caller: str, body: dict[str, Any]) -> dict[str, Any]:
-        return await gw.reconcile(str(body["tenantId"]), str(body["intentId"]))
+        owner_id = str(body["ownerUserId"]) if caller == "api" else None
+        if caller == "api" and not owner_id:
+            raise RpcError("BAD_REQUEST")
+        return await gw.reconcile(str(body["tenantId"]), str(body["intentId"]), owner_user_id=owner_id)
+
+    async def dev_pr_dispatch(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        args = body.get("args")
+        if not isinstance(args, dict):
+            raise RpcError("BAD_REQUEST")
+        return await gw.dispatch_approved_dev_pr(
+            tenant_id=str(body["tenantId"]),
+            owner_user_id=str(body["ownerUserId"]),
+            workspace_id=str(body["workspaceId"]),
+            intent_id=str(body["intentId"]),
+            expected_args=args,
+        )
+
+    async def preview_debug(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        raw_port = body.get("targetPort")
+        if type(raw_port) is not int:
+            raise RpcError("BAD_REQUEST")
+        return await gw.dispatch_preview_debug(
+            tenant_id=str(body["tenantId"]),
+            owner_user_id=str(body["ownerUserId"]),
+            cycle_id=str(body["cycleId"]),
+            lease_id=str(body["leaseId"]),
+            preview_token=str(body["previewToken"]),
+            target_port=raw_port,
+            task_id=str(body.get("taskId") or ""),
+            run_id=str(body.get("runId") or ""),
+            path=str(body.get("path") or "/"),
+            revoke_after=bool(body.get("revokeAfter", True)),
+        )
+
+    async def dev_pr_read(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.dispatch_dev_pr_read(
+            tenant_id=str(body["tenantId"]),
+            owner_user_id=str(body["ownerUserId"]),
+            workspace_id=str(body["workspaceId"]),
+            project_id=str(body["projectId"]),
+            intent_id=str(body["intentId"]),
+            repository=str(body["repository"]),
+            branch=str(body["branch"]),
+            path=str(body["path"]),
+        )
+
+    async def list_run_multimodal_artifacts(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"artifacts": await asyncio.to_thread(gw.list_run_multimodal_artifacts, claim_of(body))}
 
     srv.register("tool.submit", submit, {"runtime"})
+    srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
+    srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
     if gw._development_git_enabled:
         key = keys.get("development")
         if key is None or len(key) < 32 or any(value == key for name, value in keys.items() if name != "development"):
             raise ValueError("development Git RPC requires a separate caller key")
         srv.register("tool.development_git_commit", submit_development_git, {"development"})
     srv.register("tool.record_internal", record_internal, {"runtime"})
-    srv.register("tool.reconcile", reconcile, {"ops"})
+    srv.register("tool.reconcile", reconcile, {"ops", "api"})
+    srv.register("tool.dev_pr_dispatch", dev_pr_dispatch, {"api"})
+    srv.register("tool.dev_pr_read", dev_pr_read, {"api"})
+    srv.register("tool.preview_debug", preview_debug, {"api"})
+    srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     return srv
 
 
@@ -372,6 +435,17 @@ def main_model() -> None:
                     )
         except Exception as exc:
             raise config.ConfigError(f"invalid AIAGENT_MODEL_RATES_JSON: {exc}") from exc
+    mcp_authority = None
+    if os.environ.get("AIAGENT_MCP_ENABLED", "").strip() == "1":
+        from aiagent_mcp_adapter.config import adapter_enabled
+
+        from .mcp_authority import PostgresMcpAuthority
+
+        if not adapter_enabled():
+            raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires MCP_ADAPTER_ENABLED=1")
+        mcp_authority = PostgresMcpAuthority(db, require_core_run=True)
+        if not mcp_authority.schema_ready():
+            raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0030_mcp_authority migration")
     gw = ModelGateway(  # type: ignore[arg-type]
         db,
         providers,
@@ -382,6 +456,7 @@ def main_model() -> None:
         tombstone_log=tombstone_log,
         nli_model=os.environ.get("AIAGENT_NLI_MODEL"),
         route_rates=route_rates,
+        mcp_authority=mcp_authority,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
     srv = build_model_server(
@@ -412,6 +487,20 @@ def main_tool() -> None:
             browser_ring_ok = True
         except config.ConfigError:
             browser_ring_ok = False
+    for sec_name in ("AIAGENT_PREVIEW_ATTESTATION_KEY", "AIAGENT_PREVIEW_CAPABILITY_KEY"):
+        sec_val = config.secret(sec_name, required=False)
+        if sec_val is not None:
+            register_secret(sec_val.reveal())
+    gh_tokens_raw = config.secret("AIAGENT_GITHUB_BINDING_TOKENS_JSON", required=False)
+    if gh_tokens_raw is not None:
+        try:
+            gh_tokens_obj = json.loads(gh_tokens_raw.reveal())
+            if isinstance(gh_tokens_obj, dict):
+                for entry in gh_tokens_obj.values():
+                    if isinstance(entry, dict) and isinstance(entry.get("token"), str) and entry["token"].strip():
+                        register_secret(entry["token"].strip())
+        except ValueError:
+            pass
     config.require_production_safety(
         "tool_gateway",
         {
@@ -421,7 +510,7 @@ def main_tool() -> None:
         },
     )
     db = Database(dsn, max_size=8, name="tool_gateway")
-    gw = ToolGateway(db, executors_from_env(db=db), sentinel=sentinel)
+    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel)
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
     asyncio.run(_serve("tool_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
 

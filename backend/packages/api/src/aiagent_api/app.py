@@ -49,9 +49,14 @@ from aiagent_domain.generated import (
     TaskSubmitCommandV1,
 )
 from aiagent_domain.rpcwire import RpcError
+from aiagent_multimodal.pipeline import ParserExecutor
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
+
+from aiagent_api.multimodal_api import build_router, production_gate
+
+from .skills import skill_lifecycle_enabled
 
 
 def _parse_keyring_secret(raw_json: str) -> tuple[str, bytes]:
@@ -444,7 +449,12 @@ def create_app(
     notify_verify_ssl: Any = True,
     notify_allow_private: frozenset[str] = frozenset(),
     notify_direct_send_fn: notifications.DirectSendFn | None = None,
+    dev_github_client: Any = None,
+    dev_debug_probe_fn: Any = None,
+    tool_gateway: Any = None,
     web_dist_dir: Path | None = None,
+    multimodal_blob_root: Path | None = None,
+    multimodal_executor: ParserExecutor | None = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -461,6 +471,8 @@ def create_app(
             state["db"].close()
 
     app = FastAPI(title="aiagent-md API", version="0.3.0", lifespan=lifespan)
+    if config.profile() == "production":
+        app.middleware("http")(production_gate)
 
     def get_db() -> Database:
         return state["db"]
@@ -493,6 +505,16 @@ def create_app(
 
     S = Annotated[Scope, Depends(scope)]
 
+    app.include_router(
+        build_router(
+            get_db,
+            scope,
+            blob_root=multimodal_blob_root,
+            executor=multimodal_executor,
+            profile=config.profile(),
+        )
+    )
+
     @app.exception_handler(CommandError)
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:
         return JSONResponse({"error": e.code}, status_code=e.http)
@@ -505,6 +527,33 @@ def create_app(
     async def _val(_: Request, e: ValidationError) -> JSONResponse:
         return JSONResponse(
             {"error": "INVALID_REQUEST", "fields": [".".join(map(str, x["loc"])) for x in e.errors()]}, status_code=422
+        )
+
+    if skill_lifecycle_enabled():
+        from aiagent_domain.tools import SKILLS_DIR
+        from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
+        from aiagent_skills.quarantine import QuarantineStore
+        from aiagent_skills.registry import SkillRegistry
+
+        from .skills import build_skills_router
+
+        def _skill_registry() -> SkillRegistry:
+            root = Path(
+                os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
+            ).expanduser()
+            return SkillRegistry(
+                PostgresSkillStore(get_db()),
+                quarantine=QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)),
+                run_authorizer=lambda tenant, run, owner: run_is_owned(get_db(), tenant, run, owner),
+            )
+
+        app.include_router(
+            build_skills_router(
+                registry_factory=_skill_registry,
+                scope_dep=scope,
+                policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
+                enabled=skill_lifecycle_enabled,
+            )
         )
 
     async def body_of(request: Request, model: Any) -> Any:
@@ -2347,6 +2396,19 @@ def create_app(
         )
         return {"schemaVersion": "1.0", "notification": updated}
 
+    from .development_routes import register_development_routes
+
+    register_development_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        sentinel=sentinel,
+        egress_proxy=egress_proxy,
+        dev_github_client=dev_github_client,
+        dev_debug_probe_fn=dev_debug_probe_fn,
+        tool_gateway=tool_gateway,
+    )
+
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
     resolved_dist = web_dist_dir or (
         Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
@@ -2372,10 +2434,13 @@ def create_app(
 
 def main() -> None:
     import uvicorn
-    from aiagent_core.logging import setup
+    from aiagent_core.logging import register_secret, setup
 
     setup("api")
     config.require_isolation("api")
+    preview_attest = config.secret("AIAGENT_PREVIEW_ATTESTATION_KEY", required=False)
+    if preview_attest is not None:
+        register_secret(preview_attest.reveal())
     uvicorn.run(
         create_app(),
         host=os.environ.get("AIAGENT_API_HOST", "127.0.0.1"),

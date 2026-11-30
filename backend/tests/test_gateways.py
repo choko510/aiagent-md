@@ -575,8 +575,17 @@ def test_tool_surface_snapshot() -> None:
         "sandbox": ["read_file", "sandbox_exec", "search", "task"],
     }.items():
         assert tool_surface(build_graph(profile, None)) == {"tools": expected}
+    mmi_surface = tool_surface(build_graph("default", None, extra_tools=[STUBS["ingest_file_readonly"]]))
+    assert mmi_surface == {"tools": ["ingest_file_readonly", "read_file", "search", "send_message", "task"]}
     for key, stub in STUBS.items():  # stubs mirror the registry schema exactly
         assert set(stub.args) == set(TOOLS[key].parameters["properties"]), key
+    skill_graph = build_graph(
+        "default",
+        None,
+        extra_tools=[STUBS["skill_read"]],
+        extra_system_prompt="<enabled_skills>\n- demo@1.0.0\n</enabled_skills>",
+    )
+    assert tool_surface(skill_graph) == {"tools": ["read_file", "search", "send_message", "skill_read", "task"]}
 
 
 def test_runtime_imports_no_provider_sdk_or_shell() -> None:

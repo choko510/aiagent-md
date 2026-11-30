@@ -5,6 +5,7 @@ incarnation. The Trusted Egress proxy verifies the permit again at send time (ap
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -18,7 +19,7 @@ from typing import Any
 from aiagent_core import control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
-from aiagent_domain import uuid7
+from aiagent_domain import canonical_json, uuid7
 from aiagent_domain.rpcwire import RpcError
 from aiagent_domain.tools import TOOLS
 
@@ -27,7 +28,96 @@ from .netpolicy import EgressDenied, normalize_host
 PERMIT_TTL_S = 60
 _PG_PERMIT_HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_PR_READ_ALLOWED_RE = re.compile(
+    r"^(?:"
+    r"pulls(?:/[1-9][0-9]*)?"
+    r"|commits/[0-9a-fA-F]{7,64}/(?:check-runs|status)"
+    r"|branches/[A-Za-z0-9._/-]+"
+    r"|rules/branches/[A-Za-z0-9._/-]+"
+    r"|git/ref/[A-Za-z0-9._/-]+"
+    r")$"
+)
 _EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+_MCP_CONTROL_PURPOSES: dict[str, tuple[str, frozenset[str]]] = {
+    "mcp_initialize": ("POST", frozenset({"initialize"})),
+    "mcp_list": ("POST", frozenset({"tools/list"})),
+    "mcp_ping": ("POST", frozenset({"ping"})),
+    "mcp_stream": ("GET", frozenset()),
+    "mcp_close": ("DELETE", frozenset()),
+}
+
+
+def _validate_target_path(target_path: str) -> None:
+    if (
+        not isinstance(target_path, str)
+        or not target_path.startswith("/")
+        or len(target_path) > 2048
+        or "\\" in target_path
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target_path)
+    ):
+        raise RpcError("BAD_REQUEST")
+    path_only = target_path.split("?", 1)[0]
+    lowered = path_only.lower()
+    if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered or "%00" in lowered:
+        raise RpcError("BAD_REQUEST")
+    if any(seg in (".", "..") for seg in path_only.split("/")):
+        raise RpcError("BAD_REQUEST")
+
+
+def _validate_dev_github_pr_read_path(repo: str, target_path: str | None) -> str:
+    if not target_path:
+        raise RpcError("BAD_REQUEST")
+    _validate_target_path(target_path)
+    if not _REPO_RE.fullmatch(repo) or any(part in (".", "..") for part in repo.split("/")):
+        raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+    prefix = f"/repos/{repo}/"
+    path_only = target_path.split("?", 1)[0]
+    if not path_only.startswith(prefix):
+        raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+    suffix = path_only[len(prefix) :]
+    if not suffix or "" in suffix.split("/") or _PR_READ_ALLOWED_RE.fullmatch(suffix) is None:
+        raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+    return target_path
+
+
+def _derive_dev_github_pr_binding(safe_args: Any, *, intent_id: str, request_sha256: str) -> tuple[str, str]:
+    """Independently derive canonical GitHub PR path and POST body SHA-256 (with intent correlation marker) (R2-10/R3-07)."""
+    if not isinstance(safe_args, dict):
+        raise RpcError("APPROVAL_INVALID")
+    repo = str(safe_args.get("repository") or "")
+    branch = str(safe_args.get("branch") or "")
+    base_branch = str(safe_args.get("baseBranch") or "")
+    title = safe_args.get("title")
+    body = safe_args.get("body")
+    draft = safe_args.get("draft")
+    if (
+        not _REPO_RE.fullmatch(repo)
+        or any(part in (".", "..") for part in repo.split("/"))
+        or not branch
+        or not base_branch
+        or not isinstance(title, str)
+        or not title
+        or not isinstance(body, str)
+        or type(draft) is not bool
+        or not intent_id
+        or _SHA256_HEX_RE.fullmatch(request_sha256) is None
+    ):
+        raise RpcError("APPROVAL_INVALID")
+    expected_path = f"/repos/{repo}/pulls"
+    marker = f"<!-- aiagent-pr-intent:{intent_id}:{request_sha256[:16]} -->"
+    base_body = body[:1900]
+    rendered_body = f"{base_body}\n\n{marker}" if base_body else marker
+    payload = canonical_json(
+        {
+            "title": title[:200],
+            "body": rendered_body,
+            "head": branch,
+            "base": base_branch,
+            "draft": draft,
+        }
+    ).encode("utf-8")
+    return expected_path, hashlib.sha256(payload).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -103,7 +193,18 @@ class Sentinel:
             raise ValueError("sentinel key must be >= 32 bytes")
         self.db, self.config, self.key = db, config, key
 
-    def authorize(self, claim: Claim, intent_id: str, scheme: str, host: str, port: int, method: str) -> str:
+    def authorize(
+        self,
+        claim: Claim,
+        intent_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        *,
+        target_path: str | None = None,
+        body_sha256: str | None = None,
+    ) -> str:
         try:
             host = normalize_host(host)
         except EgressDenied as e:
@@ -113,67 +214,280 @@ class Sentinel:
         dest = self.config.match(scheme, host, port)
         if dest is None or not dest.needs_permit or method not in dest.methods or "tool_gateway" not in dest.identities:
             raise RpcError("DESTINATION_NOT_ALLOWED")
+        if target_path is not None:
+            _validate_target_path(target_path)
+        if body_sha256 is not None and _SHA256_HEX_RE.fullmatch(body_sha256) is None:
+            raise RpcError("BAD_REQUEST")
         with self.db.tx() as c:
             try:
                 control.check_current(c, claim)
             except control.ControlError as e:
                 raise RpcError(e.code) from None
             it = c.execute(
-                "SELECT i.tool_key, i.status_code, i.goal_revision, a.decision_code, a.goal_revision AS apr_goal"
-                " FROM agent.tool_intents i LEFT JOIN agent.approval_records a ON a.tenant_id=i.tenant_id"
-                " AND a.tool_intent_id=i.id WHERE i.tenant_id=%s AND i.id=%s AND i.run_id=%s",
+                "SELECT i.tool_key, i.status_code, i.goal_revision, i.request_sha256, i.safe_arguments_json,"
+                " t.owner_user_id, a.decision_code, a.goal_revision AS apr_goal,"
+                " a.owner_user_id AS apr_owner, a.request_sha256 AS apr_sha,"
+                " (a.expires_at > now()) AS apr_alive"
+                " FROM agent.tool_intents i"
+                " JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
+                " LEFT JOIN agent.approval_records a ON a.tenant_id=i.tenant_id AND a.tool_intent_id=i.id"
+                " WHERE i.tenant_id=%s AND i.id=%s AND i.run_id=%s",
                 (claim.tenant_id, intent_id, claim.run_id),
             ).fetchone()
             if it is None:
                 raise RpcError("INTENT_NOT_FOUND")
             spec = TOOLS.get(it["tool_key"])
-            if spec is None or dest.name not in spec.egress:
+            deadline_epoch: int | None = None
+            if spec is not None:
+                if dest.name not in spec.egress:
+                    raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+                approval_required = spec.approval_required
+            elif str(it["tool_key"]).startswith("mcp_"):
+                if method != "POST" or dest.host == "*":
+                    raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+                mcp_row = c.execute(
+                    "SELECT p.alias, p.approval_required, p.endpoint_scheme, p.endpoint_host, p.endpoint_port,"
+                    " ra.state AS run_state, ra.lease_epoch AS ra_lease, ra.goal_revision AS ra_goal,"
+                    " ra.restore_incarnation AS ra_restore, s.restore_incarnation AS cur_restore,"
+                    " pin.revoked AS pin_revoked, (pin.expires_at > now()) AS pin_fresh,"
+                    " ps.revoked AS ps_revoked, ps.config_epoch AS ps_cfg, pin.config_epoch AS pin_cfg,"
+                    " ps.invalidation_epoch AS ps_inv, pin.invalidation_epoch AS pin_inv,"
+                    " ps.surface_digest AS ps_surf, pin.surface_digest AS pin_surf,"
+                    " ps.endpoint_fingerprint AS ps_ep, pin.endpoint_fingerprint AS pin_ep,"
+                    " EXTRACT(EPOCH FROM p.deadline_at)::bigint AS deadline_epoch,"
+                    " (p.deadline_at IS NULL OR p.deadline_at > now()) AS deadline_fresh"
+                    " FROM agent.mcp_pending_intents p"
+                    " JOIN agent.mcp_run_authority ra ON ra.tenant_id=p.tenant_id AND ra.run_id=p.run_id"
+                    " JOIN agent.mcp_run_pins pin ON pin.tenant_id=p.tenant_id AND pin.run_id=p.run_id"
+                    "   AND pin.provider_id=p.provider_id"
+                    " JOIN agent.mcp_provider_state ps ON ps.tenant_id=p.tenant_id AND ps.owner_user_id=p.owner_user_id"
+                    "   AND ps.provider_id=p.provider_id"
+                    " JOIN agent.schema_control s ON s.singleton"
+                    " WHERE p.tenant_id=%s AND p.tool_intent_id=%s AND p.run_id=%s",
+                    (claim.tenant_id, intent_id, claim.run_id),
+                ).fetchone()
+                if (
+                    mcp_row is None
+                    or mcp_row["alias"] != it["tool_key"]
+                    or (mcp_row["endpoint_scheme"], mcp_row["endpoint_host"], int(mcp_row["endpoint_port"]))
+                    != (scheme, host, port)
+                ):
+                    raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+                if (
+                    mcp_row["run_state"] != "ACTIVE"
+                    or int(mcp_row["ra_lease"]) != claim.lease_epoch
+                    or int(mcp_row["ra_goal"]) != claim.goal_revision
+                    or int(mcp_row["ra_restore"]) != int(mcp_row["cur_restore"])
+                    or bool(mcp_row["pin_revoked"])
+                    or not bool(mcp_row["pin_fresh"])
+                    or bool(mcp_row["ps_revoked"])
+                    or int(mcp_row["ps_cfg"]) != int(mcp_row["pin_cfg"])
+                    or int(mcp_row["ps_inv"]) != int(mcp_row["pin_inv"])
+                    or mcp_row["ps_surf"] != mcp_row["pin_surf"]
+                    or mcp_row["ps_ep"] != mcp_row["pin_ep"]
+                ):
+                    raise RpcError("MCP_AUTHORITY_DENIED")
+                if not bool(mcp_row["deadline_fresh"]):
+                    raise RpcError("DEADLINE_EXCEEDED")
+                approval_required = bool(mcp_row["approval_required"])
+                if mcp_row["deadline_epoch"] is not None:
+                    deadline_epoch = int(mcp_row["deadline_epoch"])
+            else:
                 raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            bound_path = target_path
+            bound_body_sha = body_sha256
+            if it["tool_key"] == "dev_github_pr":
+                if method == "GET":
+                    safe_args = it["safe_arguments_json"] if isinstance(it["safe_arguments_json"], dict) else {}
+                    repo = str(safe_args.get("repository") or "")
+                    bound_path = _validate_dev_github_pr_read_path(repo, target_path)
+                else:
+                    derived_path, derived_body_sha = _derive_dev_github_pr_binding(
+                        it["safe_arguments_json"],
+                        intent_id=str(intent_id),
+                        request_sha256=str(it["request_sha256"]),
+                    )
+                    if target_path is not None and target_path != derived_path:
+                        raise RpcError("APPROVAL_INVALID")
+                    if body_sha256 is not None and body_sha256 != derived_body_sha:
+                        raise RpcError("APPROVAL_INVALID")
+                    bound_path, bound_body_sha = derived_path, derived_body_sha
             allowed_states = ("SENDING", "UNKNOWN") if method == "GET" else ("SENDING",)
             if it["status_code"] not in allowed_states:
                 raise RpcError("INTENT_NOT_ADMITTED")
             if (
-                spec.approval_required
+                approval_required
                 and method != "GET"
-                and (it["decision_code"] != "APPROVED" or it["apr_goal"] != claim.goal_revision)
+                and (
+                    it["decision_code"] != "APPROVED"
+                    or not it["apr_alive"]
+                    or it["apr_goal"] != claim.goal_revision
+                    or str(it["apr_owner"]) != str(it["owner_user_id"])
+                    or str(it["apr_sha"]) != str(it["request_sha256"])
+                )
             ):
                 raise RpcError("APPROVAL_INVALID")
             pid = uuid7()
-            expires = int(time.time()) + PERMIT_TTL_S
+            now_s = int(time.time())
+            expires = now_s + PERMIT_TTL_S
+            if deadline_epoch is not None:
+                expires = min(expires, deadline_epoch)
+                if expires <= now_s:
+                    raise RpcError("DEADLINE_EXCEEDED")
             c.execute(
                 "INSERT INTO agent.egress_permits(tenant_id, id, tool_intent_id, run_id, run_lease_epoch, scheme, host,"
-                " port, method, max_uses, expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,1, to_timestamp(%s))",
-                (claim.tenant_id, pid, intent_id, claim.run_id, claim.lease_epoch, scheme, host, port, method, expires),
+                " port, method, target_path, body_sha256, max_uses, expires_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1, to_timestamp(%s))",
+                (
+                    claim.tenant_id,
+                    pid,
+                    intent_id,
+                    claim.run_id,
+                    claim.lease_epoch,
+                    scheme,
+                    host,
+                    port,
+                    method,
+                    bound_path,
+                    bound_body_sha,
+                    expires,
+                ),
             )
         return f"{claim.tenant_id}.{pid}.{expires}.{_mac(self.key, claim.tenant_id, pid, scheme, host, port, method, expires)}"
 
-    def authorize_reconcile(self, tenant_id: str, intent_id: str, scheme: str, host: str, port: int) -> str:
+    def authorize_reconcile(
+        self,
+        tenant_id: str,
+        intent_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        *,
+        target_path: str | None = None,
+    ) -> str:
         """Read-only receipt query for an UNKNOWN effect (operator reconciliation). GET only, never a send."""
-        host = normalize_host(host)
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
         dest = self.config.match(scheme, host, port)
         if dest is None or "GET" not in dest.methods:
             raise RpcError("DESTINATION_NOT_ALLOWED")
+        if target_path is not None:
+            _validate_target_path(target_path)
         with self.db.tx() as c:
             it = c.execute(
-                "SELECT i.tool_key, i.status_code, i.run_id, t.owner_user_id, t.workspace_id"
+                "SELECT i.tool_key, i.status_code, i.run_id, i.safe_arguments_json, t.owner_user_id, t.workspace_id"
                 " FROM agent.tool_intents i JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
                 " WHERE i.tenant_id=%s AND i.id=%s",
                 (tenant_id, intent_id),
             ).fetchone()
-            if it is None or it["status_code"] not in ("UNKNOWN", "SENDING"):
+            allowed_statuses = (
+                ("UNKNOWN", "SENDING", "CONFIRMED")
+                if it and it["tool_key"] == "dev_github_pr"
+                else ("UNKNOWN", "SENDING")
+            )
+            if it is None or it["status_code"] not in allowed_statuses:
                 raise RpcError("INTENT_NOT_RECONCILABLE")
             if not control.scope_active(c, tenant_id, str(it["owner_user_id"]), str(it["workspace_id"])):
                 raise RpcError("SCOPE_REVOKED")
             spec = TOOLS.get(it["tool_key"])
             if spec is None or dest.name not in spec.egress:
                 raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            bound_path = target_path
+            if it["tool_key"] == "dev_github_pr":
+                safe_args = it["safe_arguments_json"] if isinstance(it["safe_arguments_json"], dict) else {}
+                repo = str(safe_args.get("repository") or "")
+                bound_path = _validate_dev_github_pr_read_path(repo, target_path)
             pid = uuid7()
             expires = int(time.time()) + PERMIT_TTL_S
             c.execute(
                 "INSERT INTO agent.egress_permits(tenant_id, id, tool_intent_id, run_id, run_lease_epoch, scheme, host,"
-                " port, method, max_uses, expires_at) SELECT %s,%s,%s,%s, greatest(1, r.lease_epoch), %s,%s,%s,'GET',1,"
-                " to_timestamp(%s) FROM agent.runs r WHERE r.tenant_id=%s AND r.id=%s",
-                (tenant_id, pid, intent_id, it["run_id"], scheme, host, port, expires, tenant_id, it["run_id"]),
+                " port, method, target_path, max_uses, expires_at) SELECT %s,%s,%s,%s, greatest(1, r.lease_epoch),"
+                " %s,%s,%s,'GET',%s,1, to_timestamp(%s) FROM agent.runs r WHERE r.tenant_id=%s AND r.id=%s",
+                (
+                    tenant_id,
+                    pid,
+                    intent_id,
+                    it["run_id"],
+                    scheme,
+                    host,
+                    port,
+                    bound_path,
+                    expires,
+                    tenant_id,
+                    it["run_id"],
+                ),
+            )
+        return f"{tenant_id}.{pid}.{expires}.{_mac(self.key, tenant_id, pid, scheme, host, port, 'GET', expires)}"
+
+    def authorize_dev_pr_read(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        intent_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        *,
+        target_path: str | None = None,
+    ) -> str:
+        """Read-only GET permit for PR Guardian / ref inspection scoped to owner + approved repository (R2-04)."""
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        dest = self.config.match(scheme, host, port)
+        if dest is None or "GET" not in dest.methods:
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        if not target_path:
+            raise RpcError("BAD_REQUEST")
+        _validate_target_path(target_path)
+        with self.db.tx() as c:
+            it = c.execute(
+                "SELECT i.tool_key, i.status_code, i.run_id, i.safe_arguments_json, t.owner_user_id, t.workspace_id"
+                " FROM agent.tool_intents i JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
+                " WHERE i.tenant_id=%s AND i.id=%s",
+                (tenant_id, intent_id),
+            ).fetchone()
+            if (
+                it is None
+                or it["tool_key"] != "dev_github_pr"
+                or str(it["owner_user_id"]) != owner_user_id
+                or it["status_code"] not in ("SENDING", "UNKNOWN", "CONFIRMED")
+            ):
+                raise RpcError("INTENT_NOT_RECONCILABLE")
+            safe_args = it["safe_arguments_json"] if isinstance(it["safe_arguments_json"], dict) else {}
+            repo = str(safe_args.get("repository") or "")
+            bound_path = _validate_dev_github_pr_read_path(repo, target_path)
+            if not control.scope_active(c, tenant_id, owner_user_id, str(it["workspace_id"])):
+                raise RpcError("SCOPE_REVOKED")
+            spec = TOOLS.get("dev_github_pr")
+            if spec is None or dest.name not in spec.egress:
+                raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            pid = uuid7()
+            expires = int(time.time()) + PERMIT_TTL_S
+            c.execute(
+                "INSERT INTO agent.egress_permits(tenant_id, id, tool_intent_id, run_id, run_lease_epoch, scheme, host,"
+                " port, method, target_path, max_uses, expires_at) SELECT %s,%s,%s,%s, greatest(1, r.lease_epoch),"
+                " %s,%s,%s,'GET',%s,1, to_timestamp(%s) FROM agent.runs r WHERE r.tenant_id=%s AND r.id=%s",
+                (
+                    tenant_id,
+                    pid,
+                    intent_id,
+                    it["run_id"],
+                    scheme,
+                    host,
+                    port,
+                    bound_path,
+                    expires,
+                    tenant_id,
+                    it["run_id"],
+                ),
             )
         return f"{tenant_id}.{pid}.{expires}.{_mac(self.key, tenant_id, pid, scheme, host, port, 'GET', expires)}"
 
@@ -535,7 +849,17 @@ class Sentinel:
             raise EgressDenied("PERMIT_INVALID_AT_SEND")
         return tenant, None
 
-    def verify_and_consume(self, token: str, scheme: str, host: str, port: int, method: str) -> tuple[str, str]:
+    def verify_and_consume(
+        self,
+        token: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        *,
+        target_path: str | None = None,
+        body_sha256: str | None = None,
+    ) -> tuple[str, str]:
         """Called by the egress proxy at send time. Returns (tenant_id, permit_id) or raises EgressDenied."""
         try:
             tenant, pid, expires_s, mac = token.split(".")
@@ -562,19 +886,218 @@ class Sentinel:
                 " AND w.owner_user_id=t.owner_user_id WHERE tn.id=t.tenant_id AND tn.disabled_at IS NULL"
                 " AND m.disabled_at IS NULL AND u.disabled_at IS NULL AND w.disabled_at IS NULL)"
                 " AND p.method = %s AND p.host = %s AND p.port = %s AND p.scheme = %s"
+                " AND (p.target_path IS NULL OR p.target_path = %s)"
+                " AND (p.body_sha256 IS NULL OR p.body_sha256 = %s)"
                 " AND NOT r.pause_requested AND r.status_code <> 'PAUSED'"
-                " AND (p.method = 'GET' AND i.status_code = 'UNKNOWN' OR (NOT r.cancel_requested"
-                " AND r.status_code NOT IN ('CANCELLED','CANCELLING')"
-                " AND t.goal_revision=i.goal_revision AND r.lease_epoch = p.run_lease_epoch))"
-                " AND (i.status_code = 'SENDING' OR (p.method = 'GET' AND i.status_code = 'UNKNOWN'))"
+                " AND ((p.method = 'GET' AND (i.status_code = 'UNKNOWN'"
+                "   OR (i.tool_key = 'dev_github_pr' AND i.status_code = 'CONFIRMED')))"
+                "   OR (NOT r.cancel_requested"
+                "   AND r.status_code NOT IN ('CANCELLED','CANCELLING')"
+                "   AND t.goal_revision=i.goal_revision AND r.lease_epoch = p.run_lease_epoch))"
+                " AND (i.status_code = 'SENDING' OR (p.method = 'GET' AND i.status_code = 'UNKNOWN')"
+                "   OR (p.method = 'GET' AND i.tool_key = 'dev_github_pr' AND i.status_code = 'CONFIRMED'))"
+                " AND (p.method = 'GET' OR i.risk_class <> 'external_irreversible'"
+                "   OR EXISTS (SELECT 1 FROM agent.approval_records a WHERE a.tenant_id=i.tenant_id"
+                "     AND a.tool_intent_id=i.id AND a.decision_code = 'APPROVED' AND a.expires_at > now()"
+                "     AND a.owner_user_id = t.owner_user_id AND a.goal_revision = t.goal_revision"
+                "     AND a.request_sha256 = i.request_sha256))"
                 " AND NOT EXISTS (SELECT 1 FROM agent.approval_records a WHERE a.tenant_id=i.tenant_id"
-                "   AND a.tool_intent_id=i.id AND a.decision_code <> 'APPROVED' AND p.method <> 'GET')"
-                " RETURNING p.id",
-                (tenant, pid, method, host, port, scheme),
+                "   AND a.tool_intent_id=i.id AND (a.decision_code <> 'APPROVED' OR a.expires_at <= now())"
+                "   AND p.method <> 'GET')"
+                " RETURNING p.id, i.tool_key, i.id AS intent_id, p.run_lease_epoch, t.goal_revision",
+                (tenant, pid, method, host, port, scheme, target_path, body_sha256),
             ).fetchone()
+            if row is not None and str(row["tool_key"]).startswith("mcp_"):
+                mcp_ok = c.execute(
+                    "SELECT 1 FROM agent.mcp_pending_intents mp"
+                    " JOIN agent.mcp_run_authority ra ON ra.tenant_id=mp.tenant_id AND ra.run_id=mp.run_id"
+                    " JOIN agent.mcp_run_pins pin ON pin.tenant_id=mp.tenant_id AND pin.run_id=mp.run_id"
+                    "   AND pin.provider_id=mp.provider_id"
+                    " JOIN agent.mcp_provider_state ps ON ps.tenant_id=mp.tenant_id"
+                    "   AND ps.owner_user_id=mp.owner_user_id AND ps.provider_id=mp.provider_id"
+                    " JOIN agent.schema_control s ON s.singleton"
+                    " WHERE mp.tenant_id=%s AND mp.tool_intent_id=%s AND mp.alias=%s"
+                    " AND mp.endpoint_scheme=%s AND mp.endpoint_host=%s AND mp.endpoint_port=%s"
+                    " AND ra.state='ACTIVE' AND ra.restore_incarnation=s.restore_incarnation"
+                    " AND ra.lease_epoch=%s AND ra.goal_revision=%s"
+                    " AND NOT pin.revoked AND pin.expires_at > now() AND NOT ps.revoked"
+                    " AND ps.config_epoch=pin.config_epoch AND ps.invalidation_epoch=pin.invalidation_epoch"
+                    " AND ps.surface_digest=pin.surface_digest AND ps.endpoint_fingerprint=pin.endpoint_fingerprint"
+                    " AND (mp.deadline_at IS NULL OR mp.deadline_at > now())",
+                    (
+                        tenant,
+                        str(row["intent_id"]),
+                        str(row["tool_key"]),
+                        scheme,
+                        host,
+                        port,
+                        int(row["run_lease_epoch"]),
+                        int(row["goal_revision"]),
+                    ),
+                ).fetchone()
+                if mcp_ok is None:
+                    raise EgressDenied("MCP_AUTHORITY_INVALID_AT_SEND")
         if row is None:
             raise EgressDenied("PERMIT_INVALID_AT_SEND")
-        return tenant, pid
+        return tenant, str(row["id"])
+
+    def authorize_mcp_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        provider_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        purpose: str,
+    ) -> str:
+        """Issue a single-use short-lived permit exclusively for non-effect MCP session control."""
+        if purpose == "mcp_notification":
+            expected_method = "POST"
+        else:
+            spec = _MCP_CONTROL_PURPOSES.get(purpose)
+            if spec is None:
+                raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+            expected_method = spec[0]
+        if method != expected_method or not provider_id:
+            raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        dest = self.config.match(scheme, host, port)
+        if dest is None or not dest.needs_permit or method not in dest.methods or "tool_gateway" not in dest.identities:
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        if dest.host == "*":
+            raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+        with self.db.tx() as c:
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
+                (owner_user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise RpcError("SCOPE_REVOKED")
+            revoked = c.execute(
+                "SELECT 1 FROM agent.mcp_provider_state"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s AND revoked",
+                (tenant_id, owner_user_id, provider_id),
+            ).fetchone()
+            if revoked is not None:
+                raise RpcError("MCP_AUTHORITY_DENIED")
+        nonce = secrets.token_hex(12)
+        expires = int(time.time()) + PERMIT_TTL_S
+        prov_b64 = base64.urlsafe_b64encode(provider_id.encode("utf-8")).decode("ascii").rstrip("=")
+        mac = _mac(
+            self.key,
+            "mcp_control",
+            tenant_id,
+            owner_user_id,
+            provider_id,
+            purpose,
+            scheme,
+            host,
+            port,
+            method,
+            expires,
+            nonce,
+        )
+        return f"mc.{tenant_id}.{owner_user_id}.{prov_b64}.{purpose}.{expires}.{nonce}.{mac}"
+
+    def verify_mcp_control(
+        self,
+        token: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        jsonrpc_method: str | None = None,
+    ) -> tuple[str, None]:
+        """Verify MAC, control-only JSON-RPC method, active tenant/provider, and burn single-use nonce."""
+        parts = token.split(".")
+        if len(parts) != 8 or parts[0] != "mc":
+            raise EgressDenied("PERMIT_MALFORMED")
+        _, tenant_id, owner_user_id, prov_b64, purpose, expires_s, nonce, mac = parts
+        if not re.fullmatch(r"[0-9a-f]{24}", nonce):
+            raise EgressDenied("PERMIT_MALFORMED")
+        try:
+            expires = int(expires_s)
+            pad = "=" * (-len(prov_b64) % 4)
+            provider_id = base64.urlsafe_b64decode(prov_b64 + pad).decode("utf-8")
+        except Exception:
+            raise EgressDenied("PERMIT_MALFORMED") from None
+        if not provider_id:
+            raise EgressDenied("PERMIT_MALFORMED")
+        if purpose == "mcp_notification":
+            expected_method = "POST"
+            rpc_ok = (
+                method == "POST"
+                and isinstance(jsonrpc_method, str)
+                and jsonrpc_method.startswith("notifications/")
+                and jsonrpc_method != "tools/call"
+            )
+        else:
+            spec = _MCP_CONTROL_PURPOSES.get(purpose)
+            if spec is None:
+                raise EgressDenied("PERMIT_BINDING")
+            expected_method, allowed_rpc = spec
+            rpc_ok = (method != "POST") or (
+                isinstance(jsonrpc_method, str) and jsonrpc_method in allowed_rpc and jsonrpc_method != "tools/call"
+            )
+        if method != expected_method or not rpc_ok:
+            raise EgressDenied("PERMIT_BINDING")
+        good = _mac(
+            self.key,
+            "mcp_control",
+            tenant_id,
+            owner_user_id,
+            provider_id,
+            purpose,
+            scheme,
+            host,
+            port,
+            method,
+            expires,
+            nonce,
+        )
+        if not hmac.compare_digest(mac, good):
+            raise EgressDenied("PERMIT_BINDING")
+        if time.time() >= expires:
+            raise EgressDenied("PERMIT_EXPIRED")
+        with self.db.tx() as c:
+            c.execute("DELETE FROM agent.mcp_control_nonces WHERE expires_at < now() - interval '60 seconds'")
+            clk = c.execute("SELECT to_timestamp(%s) > clock_timestamp() AS valid", (expires,)).fetchone()
+            if clk is None or not clk["valid"]:
+                raise EgressDenied("PERMIT_EXPIRED")
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
+                (owner_user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+            revoked = c.execute(
+                "SELECT 1 FROM agent.mcp_provider_state"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s AND revoked",
+                (tenant_id, owner_user_id, provider_id),
+            ).fetchone()
+            if revoked is not None:
+                raise EgressDenied("MCP_AUTHORITY_INVALID_AT_SEND")
+            burned = c.execute(
+                "INSERT INTO agent.mcp_control_nonces(nonce, tenant_id, provider_id, purpose, expires_at)"
+                " VALUES (%s,%s,%s,%s,to_timestamp(%s)) ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+                (nonce, tenant_id, provider_id, purpose, expires),
+            ).fetchone()
+            if burned is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+        return tenant_id, None
 
     def receipt(
         self,

@@ -59,6 +59,8 @@ class Destination:
     host: str
     port: int
     method: str
+    target_path: str | None = None
+    body_sha256: str | None = None
 
 
 class Executor(Protocol):
@@ -307,11 +309,12 @@ class SandboxCellExecutor:
         return None
 
 
-def from_env(db: Any = None) -> dict[str, Executor]:
+def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     from aiagent_core import config
     from aiagent_core.config import secret
 
     from .browser_executor import browser_from_env
+    from .mcp_executor import mcp_from_env
     from .web_fetch import HttpFetchExecutor, SearchRouterExecutor
 
     proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY")
@@ -352,4 +355,30 @@ def from_env(db: Any = None) -> dict[str, Executor]:
         grant = secret("AIAGENT_SANDBOX_GRANT_KEY")
         assert rpc is not None and grant is not None
         out["sandbox_cell"] = SandboxCellExecutor(cell, bytes.fromhex(rpc.reveal()), bytes.fromhex(grant.reveal()))
+    if db is not None:
+        from .dev_github_executor import DevGitHubPrExecutor
+
+        out["dev_github_pr"] = DevGitHubPrExecutor(db, proxy=proxy_url)
+    mcp = mcp_from_env(db, sentinel)
+    if mcp is not None:
+        out["mcp"] = mcp
+    if db is not None and os.environ.get("AIAGENT_SKILLS_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        from pathlib import Path
+
+        from aiagent_domain.tools import SKILLS_DIR
+        from aiagent_skills.quarantine import QuarantineStore
+
+        from .skill_executor import SkillToolExecutor
+
+        root = Path(
+            os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
+        ).expanduser()
+        out["skill"] = SkillToolExecutor(db, QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)))
+    from aiagent_multimodal.limits import mmi_availability_decision
+
+    mmi_ok, _ = mmi_availability_decision(profile=config.profile())
+    if db is not None and mmi_ok:
+        from .multimodal_executor import MultimodalToolExecutor
+
+        out["multimodal"] = MultimodalToolExecutor(db)
     return out
