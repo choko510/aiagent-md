@@ -631,6 +631,7 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
+                from aiagent_intelligence import intelligence_availability_decision
                 from aiagent_multimodal.limits import mmi_availability_decision
 
                 multimodal_main = (
@@ -639,12 +640,19 @@ class ToolGateway:
                     and "multimodal" in self.executors
                     and mmi_availability_decision(profile=config.profile())[0]
                 )
+                intelligence_main = (
+                    stream == "main"
+                    and tool == "intelligence_analyze"
+                    and "intelligence" in self.executors
+                    and intelligence_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
                     and mcp_context is None
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
                     and not multimodal_main
+                    and not intelligence_main
                 ):
                     return self._finish_denied(
                         c,

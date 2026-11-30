@@ -381,4 +381,11 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
+    from aiagent_intelligence import intelligence_availability_decision
+
+    intel_ok, _ = intelligence_availability_decision(profile=config.profile())
+    if intel_ok and db is not None:
+        from .intelligence_executor import IntelligenceToolExecutor
+
+        out["intelligence"] = IntelligenceToolExecutor(db)
     return out
