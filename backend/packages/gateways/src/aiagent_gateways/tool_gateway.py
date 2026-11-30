@@ -130,7 +130,6 @@ class ToolGateway:
         self._record_head(claim, tool_call_id, tool, o, stream)
         return o
 
-<<<<<<< HEAD
     # ------------------------------------------------------------------ mcp persistence helpers
     def _mcp_authority_obj(self) -> Any:
         return self._mcp_authority or getattr(self.executors.get("mcp"), "authority", None)
@@ -632,11 +631,20 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
+                from aiagent_multimodal.limits import mmi_availability_decision
+
+                multimodal_main = (
+                    stream == "main"
+                    and tool == "ingest_file_readonly"
+                    and "multimodal" in self.executors
+                    and mmi_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
                     and mcp_context is None
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
+                    and not multimodal_main
                 ):
                     return self._finish_denied(
                         c,
@@ -1301,6 +1309,15 @@ class ToolGateway:
             except control.ControlError:
                 pass  # ledger is authoritative; a newer worker will read the stored outcome
         return o
+
+    def list_run_multimodal_artifacts(self, claim: Claim) -> list[dict[str, Any]]:
+        """List admitted, non-expired multimodal artifacts scoped to this Claim's owner and workspace."""
+        executor = self.executors.get("multimodal")
+        list_fn = getattr(executor, "list_run_artifacts", None)
+        if not callable(list_fn) or config.profile() == "production":
+            return []
+        result = list_fn(claim)
+        return result if isinstance(result, list) else []
 
     # ------------------------------------------------------------------ child result admission
     def record_internal(self, claim: Claim, tool_call_id: str, tool: str, content: str) -> dict[str, Any]:

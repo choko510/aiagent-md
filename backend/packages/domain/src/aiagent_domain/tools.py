@@ -237,6 +237,22 @@ TOOLS: dict[str, ToolSpec] = {
         False,
         "skill",
     ),
+    "ingest_file_readonly": ToolSpec(
+        "ingest_file_readonly",
+        "Query or answer questions against an owner-uploaded, quarantine-admitted, verified document artifact (untrusted data only).",
+        _obj(
+            {
+                "artifactId": {"type": "string", "format": "uuid"},
+                "question": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 16},
+            },
+            ["artifactId"],
+        ),
+        "read",
+        False,
+        "multimodal",
+    ),
 }
 
 # Profile -> tools the model may see. Framework built-ins are NOT here and are removed by the runtime.

@@ -374,4 +374,10 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
             os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
         ).expanduser()
         out["skill"] = SkillToolExecutor(db, QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)))
-    return out
+    from aiagent_multimodal.limits import mmi_availability_decision
+
+    mmi_ok, _ = mmi_availability_decision(profile=config.profile())
+    if db is not None and mmi_ok:
+        from .multimodal_executor import MultimodalToolExecutor
+
+        out["multimodal"] = MultimodalToolExecutor(db)

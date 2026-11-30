@@ -32,8 +32,10 @@ from .agent import (
     build_graph,
     context_eligible,
     fault,
+    format_multimodal_catalog,
     format_skill_catalog,
     from_neutral,
+    list_run_multimodal_artifacts,
     list_run_skills,
     make_mcp_tools,
     maybe_compact_context,
@@ -228,6 +230,7 @@ class DeepAgentsRuntime:
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
         rc = RunCtx(claim, self.gw, self.model, on_delta)
         mcp_specs = await self._load_mcp_tools(rc)
+        artifacts = await list_run_multimodal_artifacts(rc)
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.
@@ -245,8 +248,20 @@ class DeepAgentsRuntime:
             return SegmentOutcome(_CODE_TO_STATUS.get(e.code, "ERROR"), detail=e.code)
         if context_head is not None:
             rc = RunCtx(claim, self.gw, self.model, on_delta, ContextUse(context_head))
-        extra_tools = [*make_mcp_tools(mcp_specs), *([STUBS["skill_read"]] if skills else [])]
-        extra_system_prompt = format_skill_catalog(skills) if skills else ""
+        extra_tools = [
+            *make_mcp_tools(mcp_specs),
+            *([STUBS["skill_read"]] if skills else []),
+            *([STUBS["ingest_file_readonly"]] if artifacts else []),
+        ]
+        prompt_parts = [
+            p
+            for p in (
+                format_skill_catalog(skills) if skills else "",
+                format_multimodal_catalog(artifacts) if artifacts else "",
+            )
+            if p
+        ]
+        extra_system_prompt = "\n\n".join(prompt_parts)
         graph = (
             build_graph(
                 profile,

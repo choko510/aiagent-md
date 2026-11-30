@@ -390,7 +390,7 @@ def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
 
     authority = PostgresMcpAuthority(db, require_core_run=True)
     if not authority.schema_ready():
-        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0029_mcp_authority migration")
+        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0030_mcp_authority migration")
 
     raw_providers = os.environ.get("AIAGENT_MCP_PROVIDERS_JSON", "").strip()
     if not raw_providers:

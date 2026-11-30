@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from aiagent_context.tokenizer import ModelBoundTokenEstimator, tokenizer_for_model
-from aiagent_core import control
+from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.memory_tombstones import TombstoneLog
@@ -359,6 +359,25 @@ class ModelGateway:
         return True
 
     # -------------------------------------------------------------------- admission
+    def _multimodal_tool_allowed(self, c: Any, claim: Claim, workspace_id: str) -> bool:
+        from aiagent_multimodal.limits import mmi_availability_decision
+
+        if not mmi_availability_decision(profile=config.profile())[0]:
+            return False
+        c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
+        if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+            return False
+        row = c.execute(
+            "SELECT 1 FROM agent.mmi_artifacts a"
+            " JOIN agent.mmi_parse_jobs j ON j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
+            " WHERE a.tenant_id=%s AND a.owner_user_id=%s AND a.workspace_id=%s"
+            " AND a.quarantine_state='admitted' AND a.expires_at > clock_timestamp()"
+            " AND j.status='succeeded' AND j.expires_at > clock_timestamp() AND j.outcome_json IS NOT NULL"
+            " LIMIT 1",
+            (claim.tenant_id, claim.owner_user_id, workspace_id),
+        ).fetchone()
+        return row is not None
+
     def _admit(
         self,
         req: SealedModelRequest,
@@ -377,7 +396,7 @@ class ModelGateway:
             try:
                 run = control.check_current(c, req.claim, for_update=True)
                 task = c.execute(
-                    "SELECT profile_code FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+                    "SELECT profile_code, workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s",
                     (req.claim.tenant_id, req.claim.task_id),
                 ).fetchone()
                 assert task is not None
@@ -414,6 +433,12 @@ class ModelGateway:
                         ).fetchone()
                         if has_skill is not None:
                             surface.add("skill_read")
+                if (
+                    req.stream == "main"
+                    and "ingest_file_readonly" in req.tools
+                    and self._multimodal_tool_allowed(c, req.claim, str(task["workspace_id"]))
+                ):
+                    surface.add("ingest_file_readonly")
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"

@@ -1,4 +1,4 @@
--- 0029_mcp_authority: Durable MCP authority, policy records, and pending intents (MCP-J01 / MCP-J04).
+-- 0030_mcp_authority: Durable MCP authority, policy records, and pending intents (MCP-J01 / MCP-J04).
 
 CREATE TABLE agent.mcp_run_authority (
   run_id uuid PRIMARY KEY,

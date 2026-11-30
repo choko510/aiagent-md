@@ -1,4 +1,4 @@
--- Revert 0029_mcp_authority
+-- Revert 0030_mcp_authority
 DROP TABLE IF EXISTS
   agent.mcp_control_nonces,
   agent.mcp_pending_intents,

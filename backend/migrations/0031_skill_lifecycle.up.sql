@@ -1,4 +1,4 @@
--- 0029_skill_lifecycle: immutable Skill releases, installations, receipts and run pins.
+-- 0031_skill_lifecycle: immutable Skill releases, installations, receipts and run pins.
 -- Tenant RLS is FORCED on every table. Release rows are immutable except state/revocation fields guarded by the API.
 CREATE TABLE agent.skill_releases (
   id uuid PRIMARY KEY,
