@@ -825,9 +825,11 @@ def test_skl_j04_deep_agents_adapter_skill_read_and_pause_resume_e2e(
     )
 
     class _ScriptedSkillProvider:
-        capability = Capability(
-            tools=True, streaming=True, max_context_chars=100_000, provider="fake", external_recipient=False
-        )
+        def capability(self, model: str) -> Capability:
+            del model
+            return Capability(
+                tools=True, streaming=True, max_context_chars=100_000, provider="fake", external_recipient=False
+            )
 
         async def stream(
             self,
