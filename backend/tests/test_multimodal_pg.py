@@ -512,22 +512,26 @@ def test_mmi_j03_j05_j06_production_gate_atomic_owner_quota_and_post_read_fence(
     ws2 = Principal(tenant["tenantId"], tenant["userId"], ws2_id)
     csv_bytes = b"item,price\napple,100\n"
     sha = hashlib.sha256(csv_bytes).hexdigest()
-    art1 = svc.direct_upload(
+    up1 = svc.begin_upload(
         ws1,
-        file_name="a1.csv",
+        original_filename="a1.csv",
         declared_media_type="text/csv",
-        data=csv_bytes,
-        sha256=sha,
+        expected_bytes=len(csv_bytes),
+        content_sha256=sha,
         idempotency_key="j05-a1",
-    )["artifactId"]
-    art2 = svc.direct_upload(
+    )
+    svc.put_chunk(ws1, up1["uploadId"], 0, csv_bytes, sha)
+    art1 = svc.complete_upload(ws1, up1["uploadId"])["artifactId"]
+    up2 = svc.begin_upload(
         ws2,
-        file_name="a2.csv",
+        original_filename="a2.csv",
         declared_media_type="text/csv",
-        data=csv_bytes,
-        sha256=sha,
+        expected_bytes=len(csv_bytes),
+        content_sha256=sha,
         idempotency_key="j05-a2",
-    )["artifactId"]
+    )
+    svc.put_chunk(ws2, up2["uploadId"], 0, csv_bytes, sha)
+    art2 = svc.complete_upload(ws2, up2["uploadId"])["artifactId"]
     req1 = MmiRequestV1(
         source_artifact_id=art1,
         source=MmiSource(kind="user_upload", acquired_at="2026-01-01T00:00:00Z"),

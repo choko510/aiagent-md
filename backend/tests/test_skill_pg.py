@@ -831,13 +831,14 @@ def test_skl_j04_deep_agents_adapter_skill_read_and_pause_resume_e2e(
 
         async def stream(
             self,
-            model_name: str,
+            model: str,
             system: str,
             messages: list[dict[str, Any]],
-            tool_defs: list[dict[str, Any]],
-            max_tokens: int,
+            tools: list[dict[str, Any]],
+            *,
+            stream: str = "main",
         ):
-            del model_name, system, tool_defs, max_tokens
+            del model, system, tools, stream
             seen_skill = False
             seen_search = False
             for m in messages:
@@ -854,17 +855,20 @@ def test_skl_j04_deep_agents_adapter_skill_read_and_pause_resume_e2e(
                 yield ProviderEvent("tool_start", tool_id=tid, tool_name="skill_read")
                 yield ProviderEvent("tool_args", tool_id=tid, text=_json.dumps({"installationId": inst_id}))
                 yield ProviderEvent("tool_end", tool_id=tid)
-                yield ProviderEvent("stop", usage={"input_tokens": 10, "output_tokens": 10})
+                yield ProviderEvent("usage", usage={"input_tokens": 10, "output_tokens": 10})
+                yield ProviderEvent("stop")
                 return
             if not seen_search:
                 tid = "call-" + _uuid.uuid4().hex[:12]
                 yield ProviderEvent("tool_start", tool_id=tid, tool_name="search")
                 yield ProviderEvent("tool_args", tool_id=tid, text=_json.dumps({"query": "widget"}))
                 yield ProviderEvent("tool_end", tool_id=tid)
-                yield ProviderEvent("stop", usage={"input_tokens": 10, "output_tokens": 10})
+                yield ProviderEvent("usage", usage={"input_tokens": 10, "output_tokens": 10})
+                yield ProviderEvent("stop")
                 return
             yield ProviderEvent("text", text="E2E_FINAL: MARKER-E2E-7741 verified via search=42")
-            yield ProviderEvent("stop", usage={"input_tokens": 10, "output_tokens": 10})
+            yield ProviderEvent("usage", usage={"input_tokens": 10, "output_tokens": 10})
+            yield ProviderEvent("stop")
 
     async def _run_e2e() -> None:
         from stack import free_port
@@ -888,7 +892,7 @@ def test_skl_j04_deep_agents_adapter_skill_read_and_pause_resume_e2e(
         tool_srv = build_tool_server(parse_keys(f"runtime={t_key.hex()}"), t_ep, tool_gw)
         runtime = DeepAgentsRuntime(
             memory_dbs["runtime"],
-            memory_pg.dsn["runtime"],
+            memory_pg.dsn["checkpointer"],
             Gateways(RpcClient(m_ep, "runtime", m_key), RpcClient(t_ep, "runtime", t_key)),
             model="fake-gateway",
         )
@@ -899,7 +903,7 @@ def test_skl_j04_deep_agents_adapter_skill_read_and_pause_resume_e2e(
             task = submit_task(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), "Use E2E skill and search")
             claim = control.claim_run(memory_dbs["runtime"], tenant_id, task["runId"], "w-e2e")
             outcome = await runtime.run_segment(claim, "default")
-            assert outcome.status == "FINAL"
+            assert outcome.status == "FINAL", outcome.detail
             assert "MARKER-E2E-7741" in outcome.text
             intents = memory_dbs["owner"].all(
                 "SELECT tool_key, status_code FROM agent.tool_intents WHERE tenant_id=%s AND run_id=%s ORDER BY created_at",
