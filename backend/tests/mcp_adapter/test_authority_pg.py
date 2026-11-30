@@ -55,6 +55,16 @@ def _admission(tenant: dict[str, str], run_id: str | None = None, *, lease: int 
     )
 
 
+def _real_admission(api_db: Database, runtime_db: Database, tenant: dict[str, str]) -> RunAdmission:
+    ids = commands.submit_task(
+        api_db,
+        Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"]),
+        "MCP authority test run",
+    )
+    claim = control.claim_run(runtime_db, tenant["tenantId"], ids["runId"], "w-mcp")
+    return RunAdmission.from_claim(claim, tenant["workspaceId"])
+
+
 def _snap(
     tenant: dict[str, str], provider_id: str, *, generation: int = 1, config_epoch: int = 1, endpoint: str = "sha256:a"
 ):
@@ -71,9 +81,9 @@ def _snap(
     )
 
 
-def test_run_revoke_is_run_wide_durable_and_cross_scope_safe(owner_db: Database, tenant: dict[str, str]) -> None:
+def test_run_revoke_is_run_wide_durable_and_cross_scope_safe(dbs, owner_db: Database, tenant: dict[str, str]) -> None:
     authority = PostgresMcpAuthority(owner_db, require_core_run=False)
-    admission = _admission(tenant)
+    admission = _real_admission(dbs["api"], dbs["runtime"], tenant)
     authority.admit_run(admission)
     first = _snap(tenant, "provider-a")
     second = _snap(tenant, "provider-b")
@@ -112,9 +122,11 @@ def test_run_revoke_is_run_wide_durable_and_cross_scope_safe(owner_db: Database,
     assert err3.value.detail == "run_scope_mismatch"
 
 
-def test_concurrent_pin_and_revoke_never_leaves_a_resolvable_pin(owner_db: Database, tenant: dict[str, str]) -> None:
+def test_concurrent_pin_and_revoke_never_leaves_a_resolvable_pin(
+    dbs, owner_db: Database, tenant: dict[str, str]
+) -> None:
     authority = PostgresMcpAuthority(owner_db, require_core_run=False)
-    admission = _admission(tenant)
+    admission = _real_admission(dbs["api"], dbs["runtime"], tenant)
     authority.admit_run(admission)
     snap = _snap(tenant, "provider-race")
     authority.publish(SnapshotKey(tenant["tenantId"], tenant["userId"], "provider-race"), snap, expected_generation=0)
@@ -142,9 +154,9 @@ def test_concurrent_pin_and_revoke_never_leaves_a_resolvable_pin(owner_db: Datab
     assert err.value.detail == "run_revoked"
 
 
-def test_revoke_before_first_pin_is_permanent(owner_db: Database, tenant: dict[str, str]) -> None:
+def test_revoke_before_first_pin_is_permanent(dbs, owner_db: Database, tenant: dict[str, str]) -> None:
     authority = PostgresMcpAuthority(owner_db, require_core_run=False)
-    admission = _admission(tenant)
+    admission = _real_admission(dbs["api"], dbs["runtime"], tenant)
     authority.admit_run(admission)
     authority.revoke_run(admission, "stop before pin")
     snap = _snap(tenant, "provider-c")
@@ -155,9 +167,9 @@ def test_revoke_before_first_pin_is_permanent(owner_db: Database, tenant: dict[s
     assert err.value.detail == "run_revoked"
 
 
-def test_config_epoch_is_monotonic_and_no_aba_revival(owner_db: Database, tenant: dict[str, str]) -> None:
+def test_config_epoch_is_monotonic_and_no_aba_revival(dbs, owner_db: Database, tenant: dict[str, str]) -> None:
     authority = PostgresMcpAuthority(owner_db, require_core_run=False)
-    admission = _admission(tenant)
+    admission = _real_admission(dbs["api"], dbs["runtime"], tenant)
     authority.admit_run(admission)
     key = SnapshotKey(tenant["tenantId"], tenant["userId"], "provider-aba")
     first = _snap(tenant, "provider-aba", config_epoch=1, endpoint="sha256:a")
@@ -201,10 +213,12 @@ def test_restore_incarnation_tombstones_old_runs(memory_pg) -> None:
 
     tenant = admin.provision_tenant(memory_pg.owner)
     db = Database(memory_pg.owner, max_size=2)
+    api_db = memory_pg.db("api", max_size=2)
+    rt_db = memory_pg.db("runtime", max_size=2)
     apply_schema(db)
     try:
         authority = PostgresMcpAuthority(db, require_core_run=False)
-        admission = _admission(tenant)
+        admission = _real_admission(api_db, rt_db, tenant)
         authority.admit_run(admission)
         snap = _snap(tenant, "provider-restore")
         authority.publish(
@@ -222,17 +236,21 @@ def test_restore_incarnation_tombstones_old_runs(memory_pg) -> None:
             authority.admit_run(admission)
         assert err2.value.detail == "restore_incarnation_changed"
 
-        fresh = _admission(tenant)
+        with db.tx() as c:
+            c.execute("UPDATE agent.schema_control SET dispatch_paused = false")
+        fresh = _real_admission(api_db, rt_db, tenant)
         authority.admit_run(fresh)
         authority.pin_run(fresh, snap)
         assert authority.resolve_pinned(fresh, ref_from_entry(snap.entries[0])).alias
     finally:
+        rt_db.close()
+        api_db.close()
         db.close()
 
 
-def test_pinned_executor_uses_durable_authority(owner_db: Database, tenant: dict[str, str]) -> None:
+def test_pinned_executor_uses_durable_authority(dbs, owner_db: Database, tenant: dict[str, str]) -> None:
     authority = PostgresMcpAuthority(owner_db, require_core_run=False)
-    admission = _admission(tenant)
+    admission = _real_admission(dbs["api"], dbs["runtime"], tenant)
     authority.admit_run(admission)
     provider_cfg = provider(
         provider_id="provider_pg",
@@ -572,12 +590,12 @@ def test_policy_records_are_append_only_and_cas_checked(owner_db: Database, tena
     assert future.value.code is ErrorCode.POLICY_DENIED
 
 
-def test_rls_blocks_cross_tenant_reads_and_writes(pg, owner_db: Database, tenant: dict[str, str]) -> None:
+def test_rls_blocks_cross_tenant_reads_and_writes(pg, dbs, owner_db: Database, tenant: dict[str, str]) -> None:
     first = tenant
     second = admin.provision_tenant(pg.owner)
     owner = PostgresMcpAuthority(owner_db, require_core_run=False)
-    one = _admission(first)
-    two = _admission(second)
+    one = _real_admission(dbs["api"], dbs["runtime"], first)
+    two = _real_admission(dbs["api"], dbs["runtime"], second)
     owner.admit_run(one)
     owner.admit_run(two)
 
@@ -957,16 +975,7 @@ def test_core_run_required_by_default_and_pending_intent_immutable(
             "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s", (claimed.tenant_id, claimed.task_id)
         )["workspace_id"]
     )
-    admission = RunAdmission(
-        tenant_id=claimed.tenant_id,
-        owner_user_id=claimed.owner_user_id,
-        workspace_id=workspace_id,
-        task_id=claimed.task_id,
-        run_id=claimed.run_id,
-        lease_epoch=claimed.lease_epoch,
-        goal_revision=claimed.goal_revision,
-        restore_incarnation=claimed.restore_incarnation,
-    )
+    admission = RunAdmission.from_claim(claimed, workspace_id)
     authority.admit_run(admission)
     prov = provider(
         provider_id="provider_imm",
@@ -986,29 +995,39 @@ def test_core_run_required_by_default_and_pending_intent_immutable(
     )
     authority.pin_run(admission, snap)
     authority.save_pending_intent(
-        admission,
+        admission=admission,
         tool_call_id="call-imm-1",
         tool_intent_id=None,
-        entry=e,
+        provider_id=e.provider_id,
+        alias=e.alias,
         endpoint_scheme="https",
         endpoint_host="mcp.example.com",
         endpoint_port=443,
+        risk_class=e.risk_class,
+        approval_required=bool(e.approval_required),
         arguments_digest="d1",
         spec_json={"name": e.alias},
-        deadline_epoch_s=None,
+        tool_ref_json=ref_from_entry(e).model_dump(mode="json"),
+        entry_json=e.model_dump(mode="json"),
+        deadline_at=None,
     )
     with pytest.raises(McpError) as conflict:
         authority.save_pending_intent(
-            admission,
+            admission=admission,
             tool_call_id="call-imm-1",
             tool_intent_id=None,
-            entry=e,
+            provider_id=e.provider_id,
+            alias=e.alias,
             endpoint_scheme="https",
             endpoint_host="mcp.example.com",
             endpoint_port=443,
+            risk_class=e.risk_class,
+            approval_required=bool(e.approval_required),
             arguments_digest="d2-mutated",
             spec_json={"name": e.alias},
-            deadline_epoch_s=None,
+            tool_ref_json=ref_from_entry(e).model_dump(mode="json"),
+            entry_json=e.model_dump(mode="json"),
+            deadline_at=None,
         )
     assert conflict.value.detail == "pending_intent_immutable_conflict"
 
