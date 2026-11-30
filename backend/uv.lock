@@ -13,6 +13,7 @@ members = [
     "aiagent-development",
     "aiagent-domain",
     "aiagent-gateways",
+    "aiagent-intelligence",
     "aiagent-mcp-adapter",
     "aiagent-memory",
     "aiagent-multimodal",
@@ -30,6 +31,7 @@ dependencies = [
     { name = "aiagent-automation" },
     { name = "aiagent-core" },
     { name = "aiagent-development" },
+    { name = "aiagent-intelligence" },
     { name = "aiagent-multimodal" },
     { name = "aiagent-skills" },
     { name = "fastapi" },
@@ -41,6 +43,7 @@ requires-dist = [
     { name = "aiagent-automation", editable = "packages/automation" },
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },
+    { name = "aiagent-intelligence", editable = "packages/intelligence" },
     { name = "aiagent-multimodal", editable = "packages/multimodal" },
     { name = "aiagent-skills", editable = "packages/skills" },
     { name = "fastapi", specifier = ">=0.120" },
@@ -65,6 +68,7 @@ dependencies = [
     { name = "aiagent-development" },
     { name = "aiagent-domain" },
     { name = "aiagent-gateways" },
+    { name = "aiagent-intelligence" },
     { name = "aiagent-mcp-adapter" },
     { name = "aiagent-memory" },
     { name = "aiagent-multimodal" },
@@ -95,6 +99,7 @@ requires-dist = [
     { name = "aiagent-development", editable = "packages/development" },
     { name = "aiagent-domain", editable = "packages/domain" },
     { name = "aiagent-gateways", editable = "packages/gateways" },
+    { name = "aiagent-intelligence", editable = "packages/intelligence" },
     { name = "aiagent-mcp-adapter", editable = "packages/mcp_adapter" },
     { name = "aiagent-memory", editable = "packages/memory" },
     { name = "aiagent-multimodal", editable = "packages/multimodal" },
@@ -204,6 +209,7 @@ dependencies = [
     { name = "aiagent-context" },
     { name = "aiagent-core" },
     { name = "aiagent-development" },
+    { name = "aiagent-intelligence" },
     { name = "aiagent-mcp-adapter" },
     { name = "aiagent-memory" },
     { name = "aiagent-multimodal" },
@@ -220,6 +226,7 @@ requires-dist = [
     { name = "aiagent-context", editable = "packages/context" },
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },
+    { name = "aiagent-intelligence", editable = "packages/intelligence" },
     { name = "aiagent-mcp-adapter", editable = "packages/mcp_adapter" },
     { name = "aiagent-memory", editable = "packages/memory" },
     { name = "aiagent-multimodal", editable = "packages/multimodal" },
@@ -228,6 +235,23 @@ requires-dist = [
     { name = "cryptography", specifier = "==50.0.2" },
     { name = "httpx", specifier = "==0.28.1" },
     { name = "jsonschema", specifier = ">=4.25.0" },
+]
+
+[[package]]
+name = "aiagent-intelligence"
+version = "0.1.0"
+source = { editable = "packages/intelligence" }
+dependencies = [
+    { name = "aiagent-core" },
+    { name = "aiagent-domain" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiagent-core", editable = "packages/core" },
+    { name = "aiagent-domain", editable = "packages/domain" },
+    { name = "pydantic", specifier = "==2.14.3" },
 ]
 
 [[package]]
