@@ -29,8 +29,8 @@ from aiagent_gateways.multimodal_executor import MultimodalToolExecutor
 from aiagent_gateways.providers import FakeModelProvider
 from aiagent_gateways.sentinel_port import LocalSentinel
 from aiagent_gateways.tool_gateway import ToolGateway
-from aiagent_mcp_adapter.egress import EgressRequest, ForwardProxyEgress
-from aiagent_mcp_adapter.errors import McpError
+from aiagent_mcp_adapter.egress import EgressRequest, ForwardProxyEgress, parse_target
+from aiagent_mcp_adapter.errors import ErrorCode, McpError
 from aiagent_multimodal.blobstore import QuarantineBlobStore
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
 from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
@@ -73,8 +73,12 @@ def test_combined_upgrade_from_v28_to_v32_and_role_grants(pg: PgEnv) -> None:
             ]
         # Verify least-privilege role connections succeed against migrated 0029..0032 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
-            with env.db(role, max_size=2).conn() as rc:
-                assert rc.execute("SELECT 1").fetchone() is not None
+            role_db = env.db(role, max_size=2)
+            try:
+                with role_db.conn() as rc:
+                    assert rc.execute("SELECT 1").fetchone() is not None
+            finally:
+                role_db.close()
     finally:
         os.environ.pop("AIAGENT_ALLOW_DOWN", None)
         drop_database(env.name)
@@ -502,16 +506,19 @@ def test_combined_cross_feature_gateway_and_scope_isolation_on_pg(
                 allowed_origins=frozenset({f"http://127.0.0.1:{up_port}"}),
                 allow_loopback=True,
             )
-            with pytest.raises(McpError):
+            with pytest.raises(McpError) as smuggle_err:
                 await raw_egress.send(
                     EgressRequest(
-                        url=up_url,
                         method="POST",
-                        headers={"Accept": "application/json", "Content-Type": "application/json"},
+                        target=parse_target(up_url, allow_loopback=True),
+                        headers=(("Accept", "application/json"), ("Content-Type", "application/json")),
                         body=json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call"}).encode(),
-                        permit=ctrl_tok,
-                    )
+                    ),
+                    permit=ctrl_tok,
+                    timeout_s=5.0,
+                    max_bytes=65536,
                 )
+            assert smuggle_err.value.code is ErrorCode.EGRESS_PRE_SEND_DENIED
         finally:
             await proxy.close()
             upstream.shutdown()
