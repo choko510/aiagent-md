@@ -324,6 +324,101 @@ export type DevPrRecordItem = {
   updatedAt: string;
 };
 
+export type WebExtractionCapabilities = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  isolation: string;
+  parserName: string;
+  parserVersion: string;
+  maxInputBytes: number;
+  maxClaims: number;
+  note: string;
+};
+
+export type WebExtractionArtifact = {
+  artifactId: string;
+  sourceDigest: string;
+  baseUrl: string;
+  statusCode: number;
+  contentType: string;
+  byteLength: number;
+  fetchedAt: string;
+  sourceKind: string;
+  createdAt: string;
+};
+
+export type WebExtractionLocator = {
+  kind: string;
+  selector: string;
+  byteSpan: [number, number] | null;
+  charSpan: [number, number] | null;
+  excerpt: string;
+  sourceDigest: string;
+};
+
+export type WebExtractionField = {
+  fieldKey: string;
+  role: string;
+  valueState: "observed" | "estimated" | "unknown";
+  normalizedValue: string | number | boolean | null;
+  currency: string | null;
+  unit: string | null;
+  condition: string | null;
+  sourceLayer: string;
+  rawExcerpt: string;
+  locator: WebExtractionLocator | null;
+  sourceDigest: string;
+  verified: boolean;
+  unknownReason: string | null;
+};
+
+export type WebExtractionContradiction = {
+  fieldKey: string;
+  role: string;
+  entries: WebExtractionField[];
+  reason: string;
+};
+
+export type WebExtractionTable = {
+  tableIndex: number;
+  caption: string | null;
+  headers: string[];
+  rows: string[][];
+  warnings: string[];
+  truncated: boolean;
+  hasColspanOrRowspan: boolean;
+};
+
+export type WebExtractionResult = {
+  artifactId: string;
+  untrustedData: true;
+  parserName: string;
+  parserVersion: string;
+  sourceDigest: string;
+  baseUrl: string;
+  statusCode: number;
+  encodingUsed: string;
+  fetchedAt: string;
+  extractedAt: string;
+  status: string;
+  title: string | null;
+  mainText: string;
+  promptInjectionSignals: string[];
+  fields: WebExtractionField[];
+  contradictions: WebExtractionContradiction[];
+  tables: WebExtractionTable[];
+  warnings: string[];
+  budget: {
+    charBudget: number;
+    charsUsed: number;
+    tokenBudget: number;
+    tokensEstimated: number;
+    truncated: boolean;
+    coverage: Record<string, unknown>;
+  };
+};
+
 export class ApiClientError extends Error {
   status: number;
   code: string;

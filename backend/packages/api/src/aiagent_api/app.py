@@ -54,6 +54,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
+from aiagent_api.extraction_routes import build_extraction_router
 from aiagent_api.multimodal_api import build_router, production_gate
 
 from .skills import skill_lifecycle_enabled
@@ -455,6 +456,7 @@ def create_app(
     web_dist_dir: Path | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
+    web_extraction_service: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -511,6 +513,13 @@ def create_app(
             scope,
             blob_root=multimodal_blob_root,
             executor=multimodal_executor,
+            profile=config.profile(),
+        )
+    )
+    app.include_router(
+        build_extraction_router(
+            scope,
+            service=web_extraction_service,
             profile=config.profile(),
         )
     )

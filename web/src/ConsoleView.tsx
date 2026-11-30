@@ -30,16 +30,18 @@ import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
 import CapabilitiesBanner from "./components/CapabilitiesBanner";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
 import DevelopmentPanel from "./components/DevelopmentPanel";
+import ExtractionPreviewPanel from "./components/ExtractionPreviewPanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab = "tasks" | "memory" | "browser" | "automation" | "development";
+type SubTab = "tasks" | "memory" | "browser" | "automation" | "extraction" | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
   ["tasks", "Tasks・承認"],
   ["memory", "Memory・Policy"],
   ["browser", "Browser Takeover"],
   ["automation", "Automation・通知"],
+  ["extraction", "Web抽出"],
   ["development", "Development・自律開発"],
 ];
 
@@ -175,6 +177,7 @@ export default function ConsoleView() {
     memory: null,
     browser: null,
     automation: null,
+    extraction: null,
     development: null,
   });
 
@@ -885,6 +888,10 @@ export default function ConsoleView() {
               )
             }
           />
+        )}
+
+        {subTab === "extraction" && (
+          <ExtractionPreviewPanel authenticated={Boolean(session?.authenticated)} apiFetch={apiFetch} />
         )}
 
         {subTab === "automation" && (
