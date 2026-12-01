@@ -52,6 +52,11 @@ def _test_crypto() -> CredentialVaultCrypto:
     return CredentialVaultCrypto({"k1": b"K" * 32}, "k1")
 
 
+@pytest.fixture(autouse=True)
+def _test_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+
+
 class _FailIfCalledTransport:
     def __init__(self) -> None:
         self.calls = 0

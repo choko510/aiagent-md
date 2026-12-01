@@ -41,6 +41,11 @@ SCOPE = ConnectorScope(
 _EMPTY_SHA256 = sha256(b"").hexdigest()
 
 
+@pytest.fixture(autouse=True)
+def _test_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+
+
 class _InMemorySentinelAuthority:
     """In-memory single-use Sentinel authority implementing the exact EgressProxy & LocalSentinel contract."""
 
