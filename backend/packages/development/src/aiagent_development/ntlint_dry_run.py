@@ -40,7 +40,7 @@ def parse_ntlint_dry_run(
         or timed_out is not False
         or truncated is not False
         or type(expected_files) is not int
-        or not 1 <= expected_files <= 120
+        or not 1 <= expected_files <= 119
         or not isinstance(output, str)
         or len(output) > 1024
     ):

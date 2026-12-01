@@ -1,0 +1,5 @@
+# Disposable integration fixture; requires the separately built local SCIP fixture.
+FROM codex-ntlint-offline-fixture AS ntlint
+FROM codex-dev13-scip-cell-fixture:latest
+COPY --from=ntlint /usr/local/bin/node /usr/local/bin/node
+COPY --from=ntlint /usr/local/lib/aiagent-ntlint /usr/local/lib/aiagent-ntlint

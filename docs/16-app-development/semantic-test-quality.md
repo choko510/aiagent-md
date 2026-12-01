@@ -10,6 +10,8 @@
 
 `ntlint_dry_run.py` は 0.1.1 の dry-run 表示を型付き概算として読み、異常終了・timeout・欠落・切り詰め・対象ファイル数の不一致を拒否し、0 tests を `NO_TESTS` とする。実 CLI の出力で確認済み。出力そのものの認証は行わず、丸められた価格と概算 token 数は支出上限の強制には使えない。recipe の引数制限は既存 command authority の 128 引数・32 KiB と合わせている。
 
+同日後続の WSL Docker fixture では、合成 Git snapshot を Source Broker で投影し、既存 Supervisor の network namespace・read-only source と固定 recipe で実 dry-run が正常終了した。署名済み command receipt の stdout digest は合成入力について別途得た CLI 出力と一致した（`tests/test_command_supervisor_fixture.py`、1 passed）。既存 command receipt は stdout を返さず digest のみ保存し、テストは合成 grant と仮の image digest を使用するため、canonical DB admission、見積もりの製品への受渡し、実 Provider、分離 VM や本番 attestation の検証ではない。以前の Docker unavailable 記録は Windows 側の観測であり、WSL 側では実行できた。recipe は Cell の Landlock 下で Node を起動するため `--openssl-config=/dev/null` を固定する。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 

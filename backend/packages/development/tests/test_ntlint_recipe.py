@@ -26,7 +26,8 @@ def manifest() -> ProjectionManifest:
 
 def test_recipe_is_offline_and_commits_to_scope(manifest: ProjectionManifest) -> None:
     recipe = ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="bare")
-    assert recipe.argv[2:] == ("check", "tests/test_example.py", "--dry-run", "--arm", "bare", "--cache", "none")
+    assert recipe.argv[1] == "--openssl-config=/dev/null"
+    assert recipe.argv[3:] == ("check", "tests/test_example.py", "--dry-run", "--arm", "bare", "--cache", "none")
     assert recipe.recipe_sha256 != ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="file").recipe_sha256
     other = replace(manifest, identity=replace(manifest.identity, commit="e" * 40))
     assert recipe.recipe_sha256 != ntlint_dry_run_recipe(other, ("tests/test_example.py",), arm="bare").recipe_sha256
@@ -54,10 +55,10 @@ def test_rejects_wrong_arm_and_invalid_projection(manifest: ProjectionManifest) 
 def test_recipe_respects_command_authority_argv_limits(manifest: ProjectionManifest) -> None:
     files = tuple(replace(manifest.files[0], path=f"tests/test_{index:03}.py", size=0) for index in range(121))
     projected = replace(manifest, files=files, total_bytes=0)
-    recipe = ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:120]), arm="bare")
+    recipe = ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:119]), arm="bare")
     assert len(recipe.argv) == 128
     with pytest.raises(InvalidEvidence):
-        ntlint_dry_run_recipe(projected, tuple(item.path for item in files), arm="bare")
+        ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:120]), arm="bare")
 
     long_files = tuple(
         replace(item, path=f"tests/{index:03}" + "x" * 1000 + ".py") for index, item in enumerate(files[:40])

@@ -21,3 +21,35 @@ test bodies on a real scan; `file` also discloses implementation text. Do not
 provide credentials to this fixture. The lockfile is not an image digest or
 runtime attestation; production needs an independently verified, immutable Cell
 image and a fixed approved recipe. No `npx` is needed at execution time.
+
+## Linux Supervisor fixture
+
+The following opt-in integration test uses synthetic source, the existing Source
+Broker, Supervisor and signed command receipt. It checks the signed stdout
+digest against a separately obtained dry-run estimate. The existing command
+receipt stores a hash only, so it does not deliver an estimate to the product.
+The fixture uses a `static-check` command descriptor solely to exercise the
+existing test/development command path; it is not a required-gate result.
+
+Build the SCIP fixture first as described in `../scip_cell_fixture/README.md`,
+then, from the repository root on Linux/WSL with Docker:
+
+```sh
+fixture=backend/packages/development/scripts/ntlint_cell_fixture
+docker build -t codex-ntlint-offline-fixture "$fixture"
+docker build -f "$fixture/Dockerfile.supervisor" -t codex-ntlint-supervisor-fixture "$fixture"
+docker run --rm --read-only --network none --cap-add SYS_ADMIN \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --memory 2g --pids-limit 256 --tmpfs /tmp:exec,mode=1777,size=256m \
+  -e AIAGENT_SCIP_FIXTURE=1 -e AIAGENT_NTLINT_FIXTURE=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e PYTHONPATH=/w/packages/domain/src:/w/packages/core/src:/w/packages/gateways/src:/w/packages/sandbox/src:/w/packages/development/src \
+  --mount "type=bind,src=$PWD/backend,dst=/w,readonly" --workdir /w \
+  codex-ntlint-supervisor-fixture python -m pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/test_command_supervisor_fixture.py
+```
+
+The offline image has a digest-pinned Node base and npm integrity lock. The
+Supervisor image also inherits a locally built SCIP fixture and is not a
+reproducible production image. Docker shares the host kernel; privileged test
+settings, synthetic grants and measured Node binary do not establish canonical
+DB admission, full toolchain/image attestation, a separate VM, or production
+provider egress. Keep this fixture offline and do not mount private source.

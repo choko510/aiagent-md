@@ -22,8 +22,8 @@ _NODE = "/usr/local/bin/node"
 _CLI = "/usr/local/lib/aiagent-ntlint/node_modules/noul-testlint/dist/main.mjs"
 _EXTENSIONS = frozenset({".py", ".rs", ".go", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"})
 # The existing command authority admits at most 128 argv entries, including
-# the Node executable, CLI, subcommand and five fixed options.
-_MAX_FILES = 120
+# the Node executable, OpenSSL configuration, CLI, subcommand and five options.
+_MAX_FILES = 119
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
@@ -70,7 +70,7 @@ def ntlint_dry_run_recipe(
     ):
         raise InvalidEvidence("ntlint dry-run path outside projection or limit")
     # Arguments are separate argv entries. No shell and no runtime package fetch.
-    argv = (_NODE, _CLI, "check", *selected, "--dry-run", "--arm", arm, "--cache", "none")
+    argv = (_NODE, "--openssl-config=/dev/null", _CLI, "check", *selected, "--dry-run", "--arm", arm, "--cache", "none")
     try:
         if (
             any(len(item.encode("utf-8")) > 4096 for item in argv)

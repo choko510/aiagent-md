@@ -21,6 +21,8 @@ from aiagent_development.code_intelligence.indexer_recipe import approved_recipe
 from aiagent_development.code_intelligence.models import AuthorizedSnapshot, Identity
 from aiagent_development.code_intelligence.projection import prepare_projection, projection_manifest_digest
 from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
+from aiagent_development.ntlint_dry_run import parse_ntlint_dry_run
+from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
 from aiagent_domain import sha256_hex, uuid7
 from aiagent_gateways.source_transfer import register_source, send_source_for_capture
 from aiagent_sandbox.command_authority import command_template_digest, issue_command_grant
@@ -61,6 +63,8 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
         " except PermissionError: pass\n"
         " else: raise SystemExit(9)\n"
         "print('sensitive-output')\n"
+        "def test_sample():\n"
+        " assert 1 + 1 == 2\n"
     )
     git_run("add", ".")
     git_run("commit", "-m", "fixture")
@@ -74,6 +78,18 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
     assert encoder.receipt is not None
     binary = "/usr/local/bin/python3.13"
     toolchain = measure_command_toolchain(binary)
+    ntlint_enabled = os.environ.get("AIAGENT_NTLINT_FIXTURE") == "1"
+    ntlint_binary = "/usr/local/bin/node"
+    ntlint_toolchain = measure_command_toolchain(ntlint_binary) if ntlint_enabled else ""
+    ntlint_stdout_sha = ""
+    if ntlint_enabled:
+        recipe = ntlint_dry_run_recipe(manifest, ("app.py",), arm="bare")
+        expected_stdout = subprocess.check_output(recipe.argv, cwd=repo, timeout=30)
+        estimate = parse_ntlint_dry_run(
+            expected_stdout.decode("utf-8"), exit_code=0, timed_out=False, truncated=False, expected_files=1
+        )
+        assert estimate.status == "ESTIMATED" and estimate.tests == 1
+        ntlint_stdout_sha = hashlib.sha256(expected_stdout).hexdigest()
 
     with tempfile.TemporaryDirectory(prefix="codex-command-cell-", dir="/tmp") as directory:
         root = Path(directory)
@@ -95,7 +111,9 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
             sessions = SourceSessions(
                 source,
                 ticket_key=b"t" * 32,
-                registration_factory=command_registration_factory(supervisor, source, output, b"c" * 32, (binary,)),
+                registration_factory=command_registration_factory(
+                    supervisor, source, output, b"c" * 32, (binary, ntlint_binary) if ntlint_enabled else (binary,)
+                ),
             )
             endpoint = f"unix:{root / 'supervisor.sock'}"
             server = asyncio.create_task(
@@ -106,19 +124,28 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                     if (root / "supervisor.sock").exists():
                         break
                     await asyncio.sleep(0.01)
-                for kind, mode, test_id in (
+                modes = [
                     ("build", "success", None),
                     ("static-check", "readonly", None),
                     ("test", "success", "unit"),
                     ("test", "fail", "failure"),
                     ("test", "timeout", "timeout"),
                     ("test", "overflow", "overflow"),
-                ):
+                ]
+                if ntlint_enabled:
+                    modes.append(("static-check", "ntlint-dry-run", None))
+                for kind, mode, test_id in modes:
                     execution, attempt, session_id, snapshot_id, recipe_id = (uuid7() for _ in range(5))
+                    argv = (
+                        list(ntlint_dry_run_recipe(manifest, ("app.py",), arm="bare").argv)
+                        if mode == "ntlint-dry-run"
+                        else [binary, "-B", "app.py", mode]
+                    )
+                    measured = ntlint_toolchain if mode == "ntlint-dry-run" else toolchain
                     descriptor = {
                         "kind": kind,
                         "test_id": test_id,
-                        "argv": [binary, "-B", "app.py", mode],
+                        "argv": argv,
                         "cwdRelative": ".",
                     }
                     request_sha = sha256_hex(
@@ -130,7 +157,7 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                         plan_sha256="a" * 64,
                         request_sha256=request_sha,
                         template_sha256=command_template_digest(descriptor),
-                        toolchain_sha256=toolchain,
+                        toolchain_sha256=measured,
                         image_digest="sha256:" + "b" * 64,
                     )
                     binding = {
@@ -155,7 +182,7 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                         "test_id": test_id,
                         "plan_sha256": "a" * 64,
                         "request_sha256": request_sha,
-                        "toolchain_sha256": toolchain,
+                        "toolchain_sha256": measured,
                         "image_digest": "sha256:" + "b" * 64,
                         "recipe_sha256": recipe_sha,
                     }
@@ -240,8 +267,10 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                             assert result["truncated"] is (mode == "overflow")
                             if mode == "fail":
                                 assert result["exit_code"] == 7
-                            elif mode in ("success", "readonly"):
+                            elif mode in ("success", "readonly", "ntlint-dry-run"):
                                 assert result["exit_code"] == 0
+                            if mode == "ntlint-dry-run":
+                                assert result["stdout_sha256"] == ntlint_stdout_sha
                     finally:
                         heartbeat.cancel()
                         await asyncio.gather(heartbeat, return_exceptions=True)
