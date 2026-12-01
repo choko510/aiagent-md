@@ -12,11 +12,15 @@ from typing import Any
 
 from aiagent_development.code_intelligence.indexer_recipe import measure_command_toolchain
 from aiagent_development.code_intelligence.projection_stage import cell_source_traversal
+from aiagent_development.ntlint_dry_run import parse_ntlint_dry_run
+from aiagent_development.ntlint_recipe import NtlintDryRunRecipe, validate_ntlint_dry_run_recipe
+from aiagent_development.ntlint_toolchain import measure_ntlint_toolchain
 
 from .capture_signing import validate_capture_binding
 from .command_authority import verify_command_binding
 from .command_receipt import sign_command_receipt
 from .grant import GrantError, verify
+from .ntlint_dry_run_receipt import pack_ntlint_dry_run_receipt
 from .projected_output import projected_output
 from .source_rpc import CapturedArtifact, SourceAuthority
 from .supervisor import Supervisor
@@ -30,10 +34,13 @@ def command_registration_factory(
     allowed_executables: tuple[str, ...],
     *,
     heartbeat_seconds: float = 3.0,
+    ntlint_dry_run: NtlintDryRunRecipe | None = None,
 ) -> Any:
     """Prepare a bounded test/development-only factory with a fixed binary allowlist."""
     if os.environ.get("AIAGENT_PROFILE", "production") not in ("test", "development"):
         raise RuntimeError("command execution requires production toolchain attestation")
+    if ntlint_dry_run is not None:
+        validate_ntlint_dry_run_recipe(ntlint_dry_run)
     if (
         not supervisor.require_netns
         or supervisor.cell_uid in (None, 0)
@@ -43,7 +50,13 @@ def command_registration_factory(
         or len(set(allowed_executables)) != len(allowed_executables)
     ):
         raise ValueError("command execution isolation unavailable")
-    measured = {path: measure_command_toolchain(path) for path in allowed_executables}
+    measured = (
+        {ntlint_dry_run.argv[0]: measure_ntlint_toolchain()}
+        if ntlint_dry_run is not None
+        else {path: measure_command_toolchain(path) for path in allowed_executables}
+    )
+    if ntlint_dry_run is not None and allowed_executables != (ntlint_dry_run.argv[0],):
+        raise ValueError("ntlint executable allowlist mismatch")
 
     def factory(ticket: dict[str, Any]) -> Any:
         binding, token, descriptor = (
@@ -55,6 +68,10 @@ def command_registration_factory(
             raise GrantError("COMMAND_AUTHORITY_REQUIRED")
         verify_command_binding(ticket, binding, descriptor)
         argv = descriptor["argv"]
+        if ntlint_dry_run is not None and (
+            argv != list(ntlint_dry_run.argv) or binding.get("manifest_sha256") != ntlint_dry_run.manifest_sha256
+        ):
+            raise GrantError("NTLINT_RECIPE_MISMATCH")
         if argv[0] not in measured or binding.get("toolchain_sha256") != measured[argv[0]]:
             raise GrantError("COMMAND_TOOLCHAIN_MISMATCH")
         grant = verify(supervisor.grant_key, token, argv, ".")
@@ -93,6 +110,17 @@ def command_registration_factory(
                     if not authority() or authority.revoked.is_set():
                         raise GrantError("COMMAND_AUTHORITY_REVOKED")
                     body, proof = sign_command_receipt(receipt_key, grant, binding, descriptor, result)
+                    if ntlint_dry_run is not None:
+                        # Only the exact fixed offline recipe may return its strictly
+                        # parsed numeric estimate. Arbitrary command output stays private.
+                        parse_ntlint_dry_run(
+                            result["stdout"],
+                            exit_code=result["exitCode"],
+                            timed_out=result["timedOut"],
+                            truncated=result["truncated"],
+                            expected_files=len(ntlint_dry_run.argv) - 9,
+                        )
+                        body = pack_ntlint_dry_run_receipt(body, result["stdout"])
                     if not authority():
                         raise GrantError("COMMAND_AUTHORITY_REVOKED")
                     return CapturedArtifact(body, proof)

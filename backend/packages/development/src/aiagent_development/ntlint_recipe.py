@@ -37,6 +37,51 @@ class NtlintDryRunRecipe:
     recipe_sha256: str
 
 
+def validate_ntlint_dry_run_recipe(recipe: NtlintDryRunRecipe) -> None:
+    """Reject forged recipes before a trusted consumer selects the CLI."""
+    if not isinstance(recipe, NtlintDryRunRecipe) or not isinstance(recipe.argv, tuple):
+        raise InvalidEvidence("invalid ntlint dry-run recipe")
+    argv = recipe.argv
+    if (
+        not 10 <= len(argv) <= 128
+        or argv[:4] != (_NODE, "--openssl-config=/dev/null", _CLI, "check")
+        or argv[-5] != "--dry-run"
+        or argv[-4] != "--arm"
+        or argv[-3] not in ("bare", "file")
+        or argv[-2:] != ("--cache", "none")
+        or not isinstance(recipe.manifest_sha256, str)
+        or len(recipe.manifest_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in recipe.manifest_sha256)
+    ):
+        raise InvalidEvidence("invalid ntlint dry-run recipe")
+    paths = argv[4:-5]
+    try:
+        if (
+            any(
+                safe_relative_path(path) != path
+                or path.startswith("-")
+                or PurePosixPath(path).suffix not in _EXTENSIONS
+                for path in paths
+            )
+            or len(set(paths)) != len(paths)
+            or any(len(item.encode("utf-8")) > 4096 for item in argv)
+            or sum(len(item.encode("utf-8")) for item in argv) > 32768
+        ):
+            raise InvalidEvidence("invalid ntlint dry-run recipe")
+    except (InvalidPath, UnicodeError, TypeError) as exc:
+        raise InvalidEvidence("invalid ntlint dry-run recipe") from exc
+    expected = sha256_hex(
+        {
+            "version": "ntlint-dry-run-v1",
+            "tool_version": NTLINT_VERSION,
+            "argv": argv,
+            "manifest": recipe.manifest_sha256,
+        }
+    )
+    if recipe.recipe_sha256 != expected:
+        raise InvalidEvidence("invalid ntlint dry-run recipe")
+
+
 def ntlint_dry_run_recipe(
     manifest: ProjectionManifest, paths: tuple[str, ...], *, arm: Literal["bare", "file"]
 ) -> NtlintDryRunRecipe:

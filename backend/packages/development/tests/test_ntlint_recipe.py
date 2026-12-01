@@ -9,7 +9,7 @@ import pytest
 from aiagent_development.code_intelligence.models import Coverage, Identity
 from aiagent_development.code_intelligence.projection import ProjectionFile, ProjectionManifest
 from aiagent_development.contracts import InvalidEvidence
-from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe, validate_ntlint_dry_run_recipe
 
 
 @pytest.fixture
@@ -26,11 +26,19 @@ def manifest() -> ProjectionManifest:
 
 def test_recipe_is_offline_and_commits_to_scope(manifest: ProjectionManifest) -> None:
     recipe = ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="bare")
+    validate_ntlint_dry_run_recipe(recipe)
     assert recipe.argv[1] == "--openssl-config=/dev/null"
     assert recipe.argv[3:] == ("check", "tests/test_example.py", "--dry-run", "--arm", "bare", "--cache", "none")
     assert recipe.recipe_sha256 != ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="file").recipe_sha256
     other = replace(manifest, identity=replace(manifest.identity, commit="e" * 40))
     assert recipe.recipe_sha256 != ntlint_dry_run_recipe(other, ("tests/test_example.py",), arm="bare").recipe_sha256
+    for forged in (
+        replace(recipe, argv=tuple(item for item in recipe.argv if item != "--dry-run")),
+        replace(recipe, manifest_sha256="0" * 64),
+        replace(recipe, recipe_sha256="0" * 64),
+    ):
+        with pytest.raises(InvalidEvidence):
+            validate_ntlint_dry_run_recipe(forged)
 
 
 @pytest.mark.parametrize(

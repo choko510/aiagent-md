@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -23,12 +24,14 @@ from aiagent_development.code_intelligence.projection import prepare_projection,
 from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
 from aiagent_development.ntlint_dry_run import parse_ntlint_dry_run
 from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+from aiagent_development.ntlint_toolchain import measure_ntlint_toolchain
 from aiagent_domain import sha256_hex, uuid7
 from aiagent_gateways.source_transfer import register_source, send_source_for_capture
 from aiagent_sandbox.command_authority import command_template_digest, issue_command_grant
 from aiagent_sandbox.command_execution import command_registration_factory
 from aiagent_sandbox.command_receipt import verify_command_receipt
 from aiagent_sandbox.grant import sign, verify
+from aiagent_sandbox.ntlint_dry_run_receipt import verify_ntlint_dry_run_receipt
 from aiagent_sandbox.source_rpc import SourceSessions
 from aiagent_sandbox.source_ticket import sign_source_ticket
 from aiagent_sandbox.supervisor import Limits, Supervisor, serve
@@ -80,7 +83,7 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
     toolchain = measure_command_toolchain(binary)
     ntlint_enabled = os.environ.get("AIAGENT_NTLINT_FIXTURE") == "1"
     ntlint_binary = "/usr/local/bin/node"
-    ntlint_toolchain = measure_command_toolchain(ntlint_binary) if ntlint_enabled else ""
+    ntlint_toolchain = measure_ntlint_toolchain() if ntlint_enabled else ""
     ntlint_stdout_sha = ""
     if ntlint_enabled:
         recipe = ntlint_dry_run_recipe(manifest, ("app.py",), arm="bare")
@@ -108,12 +111,24 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
         )
 
         async def exercise() -> None:
+            command_factory = command_registration_factory(supervisor, source, output, b"c" * 32, (binary,))
+            ntlint_factory = (
+                command_registration_factory(
+                    supervisor, source, output, b"c" * 32, (ntlint_binary,), ntlint_dry_run=recipe
+                )
+                if ntlint_enabled
+                else None
+            )
+
+            def selected_factory(ticket):
+                if ntlint_factory is not None and ticket["_command_descriptor"]["argv"] == list(recipe.argv):
+                    return ntlint_factory(ticket)
+                return command_factory(ticket)
+
             sessions = SourceSessions(
                 source,
                 ticket_key=b"t" * 32,
-                registration_factory=command_registration_factory(
-                    supervisor, source, output, b"c" * 32, (binary, ntlint_binary) if ntlint_enabled else (binary,)
-                ),
+                registration_factory=selected_factory,
             )
             endpoint = f"unix:{root / 'supervisor.sock'}"
             server = asyncio.create_task(
@@ -259,8 +274,44 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                             deadline=deadline,
                             active=lambda: True,
                         ) as (fd, receipt):
-                            body = os.read(fd, 16385)
+                            body = os.read(fd, 20001)
                             assert b"sensitive-output" not in body
+                            if mode == "ntlint-dry-run":
+                                envelope = body
+                                body, estimate = verify_ntlint_dry_run_receipt(
+                                    b"c" * 32, envelope, receipt, binding, descriptor, recipe
+                                )
+                                assert estimate.status == "ESTIMATED" and estimate.tests == 1
+                                changed = json.loads(envelope)
+                                changed["stdout"] = changed["stdout"].replace("1 test(s)", "2 test(s)")
+                                from aiagent_domain import canonical_json
+
+                                with pytest.raises(ValueError):
+                                    verify_ntlint_dry_run_receipt(
+                                        b"c" * 32,
+                                        canonical_json(changed).encode(),
+                                        receipt,
+                                        binding,
+                                        descriptor,
+                                        recipe,
+                                    )
+                                with pytest.raises(ValueError):
+                                    verify_ntlint_dry_run_receipt(
+                                        b"c" * 32, envelope, receipt, {**binding, "owner": "other"}, descriptor, recipe
+                                    )
+                                with pytest.raises(ValueError):
+                                    verify_ntlint_dry_run_receipt(
+                                        b"c" * 32,
+                                        envelope,
+                                        receipt,
+                                        {**binding, "commit": "0" * 40},
+                                        descriptor,
+                                        recipe,
+                                    )
+                                with pytest.raises(ValueError):
+                                    verify_ntlint_dry_run_receipt(
+                                        b"c" * 32, envelope, receipt, binding, {**descriptor, "argv": []}, recipe
+                                    )
                             result = verify_command_receipt(b"c" * 32, body, receipt, binding, descriptor)
                             assert result["kind"] == kind and result["test_id"] == test_id
                             assert result["timed_out"] is (mode == "timeout")

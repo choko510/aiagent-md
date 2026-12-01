@@ -25,9 +25,11 @@ image and a fixed approved recipe. No `npx` is needed at execution time.
 ## Linux Supervisor fixture
 
 The following opt-in integration test uses synthetic source, the existing Source
-Broker, Supervisor and signed command receipt. It checks the signed stdout
-digest against a separately obtained dry-run estimate. The existing command
-receipt stores a hash only, so it does not deliver an estimate to the product.
+Broker, Supervisor and signed command receipt. The opt-in dry-run transport
+returns only a strictly parsed estimate and the original receipt. It checks the
+receipt signature, recipe and stdout digest, including negative tamper tests.
+The normal receipt stores a hash only; no product endpoint or canonical DB
+integration for the estimate has been added.
 The fixture uses a `static-check` command descriptor solely to exercise the
 existing test/development command path; it is not a required-gate result.
 
@@ -50,6 +52,6 @@ docker run --rm --read-only --network none --cap-add SYS_ADMIN \
 The offline image has a digest-pinned Node base and npm integrity lock. The
 Supervisor image also inherits a locally built SCIP fixture and is not a
 reproducible production image. Docker shares the host kernel; privileged test
-settings, synthetic grants and measured Node binary do not establish canonical
+settings, synthetic grants and the locally measured Node and package files do not establish canonical
 DB admission, full toolchain/image attestation, a separate VM, or production
 provider egress. Keep this fixture offline and do not mount private source.
