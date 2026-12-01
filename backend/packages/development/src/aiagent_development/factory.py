@@ -22,8 +22,10 @@ from .contracts import (
     Phase,
     ProjectScope,
     ReviewVerdict,
+    RunFence,
     TaskPlan,
 )
+from .ntlint_report import NtlintReport
 from .ports import SandboxExecutionPort
 from .workflow import DevelopmentWorkflow
 
@@ -194,21 +196,47 @@ class ReviewerCheckSpec:
     role: str  # functional | security | ui-e2e
     reviewer_task_id: str
     evaluator: Callable[[Cycle], ReviewVerdict]
+    evaluator_with_ntlint: Callable[[Cycle, NtlintReport], ReviewVerdict] | None = None
 
 
 class MultiReviewerRunner:
     """Runs independent 3-role reviews against exact commit SHA and coordinates P0/P1 repair rounds."""
 
-    def __init__(self, workflow: DevelopmentWorkflow, specs: tuple[ReviewerCheckSpec, ...]) -> None:
+    def __init__(
+        self,
+        workflow: DevelopmentWorkflow,
+        specs: tuple[ReviewerCheckSpec, ...],
+        *,
+        ntlint_loader: Callable[[ProjectScope, RunFence, str], NtlintReport | None] | None = None,
+    ) -> None:
         if {s.role for s in specs} != {"functional", "security", "ui-e2e"} or len(specs) != 3:
             raise InvalidEvidence("exactly functional, security, ui-e2e reviewer specs required")
         self._workflow = workflow
         self._specs = specs
+        # A configured loader must rehydrate an authenticated Artifact scoped
+        # to the supplied owner, Run fence and exact SHA. There is no default.
+        self._ntlint_loader = ntlint_loader
 
     def run_review_round(self, scope: ProjectScope, cycle_id: str) -> Cycle:
         c = self._workflow._load(scope, cycle_id)
+        report: NtlintReport | None = None
+        if c.commit is not None and self._ntlint_loader is not None:
+            self._workflow._ensure_review_head(c)
+            try:
+                candidate = self._ntlint_loader(c.scope, c.run, c.commit.commit_sha)
+                if candidate is not None and candidate.complete and candidate.source_sha == c.commit.commit_sha:
+                    report = candidate
+            except Exception:  # noqa: BLE001 - optional diagnostic cannot block required review
+                report = None
         for spec in self._specs:
-            c = self._workflow.review(scope, cycle_id, spec.evaluator(c))
+            # Report fields are untrusted evidence, not commands or ReviewFinding
+            # objects. Each independent reviewer remains responsible for its verdict.
+            verdict = (
+                spec.evaluator_with_ntlint(c, report)
+                if report is not None and spec.evaluator_with_ntlint is not None
+                else spec.evaluator(c)
+            )
+            c = self._workflow.review(scope, cycle_id, verdict)
         return c
 
     def run_bounded_factory(

@@ -63,3 +63,18 @@ and synthetic grants. Set `AIAGENT_NTLINT_PG_E2E=1` and `AIAGENT_TEST_PG_URL`
 to a disposable PostgreSQL superuser URL, then run that test inside the
 privileged fixture with the backend test dependencies available. Its zero-test
 snapshot must return `NO_TESTS`; it is not a test or review gate.
+
+## Offline CLI/JSONL compatibility
+
+After building `codex-ntlint-offline-fixture`, run from `backend` on Linux/WSL:
+
+```sh
+AIAGENT_NTLINT_MOCK_E2E=1 uv run --locked pytest -q tests/test_ntlint_cli_fixture.py
+```
+
+This runs the real pinned CLI against an in-container loopback mock using only
+the committed synthetic sample, with Docker `--network none`. It checks real
+JSONL against the existing parser and verifies an artificial 401 is incomplete.
+It does not exercise the real Typesafe API, authorized egress, production Cell,
+or an authenticated execution Artifact. The canned responses are not quality
+measurements or verified findings.

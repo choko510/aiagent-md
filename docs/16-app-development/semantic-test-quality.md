@@ -18,6 +18,8 @@
 
 Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/TypeScript、Rust、Go の明示ファイルのみを選び、選択ポリシーと正確な集合を manifest digest に束縛し、既存の完全な Git tree proof と照合する。既存 SCIP の Python 全投影と digest は維持し、新投影を通常 command や SCIP receipt に流用させない。実 CLI の隔離 dry-run fixture は4言語の4テストを検出し、選択外ファイルを投影しない。選択 policy の canonical DB + Broker + Supervisor E2E も実施したが、すべて合成 source・test/development であり、秘密が含まれない保証や外部送信の承認ではない。
 
+固定 CLI をネットワーク遮断コンテナ内の合成 Provider に接続し、実 JSONL の5候補を既存 parser で読めることと、合成 401 を不完全とすることを確認した（2 passed）。実 Typesafe API の検証ではない。`MultiReviewerRunner` には同一 commit の完全な `NtlintReport` を任意に受け取る reviewer 接続点を追加し、未提供・不完全・stale・取得失敗時は従来の独立レビューに戻す。通常の test receipt と三者レビューの gate は変更しない。この loader は認証済み Artifact を検証・取得する信頼済み実装を必要とし、現時点では実サービスに接続されていない。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 
