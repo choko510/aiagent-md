@@ -637,6 +637,7 @@ class ToolGateway:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
                 from aiagent_multimodal.limits import mmi_availability_decision
+                from aiagent_web_extraction.service import web_extraction_availability_decision
 
                 from .device_executor import device_real_drivers_enabled
 
@@ -652,6 +653,12 @@ class ToolGateway:
                     and "device" in self.executors
                     and device_real_drivers_enabled(profile=config.profile())[0]
                 )
+                web_extract_main = (
+                    stream == "main"
+                    and tool == "web_extract_artifact"
+                    and "web_extraction" in self.executors
+                    and web_extraction_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
@@ -659,6 +666,7 @@ class ToolGateway:
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
                     and not multimodal_main
                     and not device_main
+                    and not web_extract_main
                 ):
                     return self._finish_denied(
                         c,

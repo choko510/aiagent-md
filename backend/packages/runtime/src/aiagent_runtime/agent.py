@@ -483,6 +483,35 @@ async def ingest_file_readonly(
 
 
 @tool
+async def web_extract_artifact(
+    artifactId: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    expectedFields: list[dict[str, Any]] | None = None,
+    selectors: list[dict[str, Any]] | None = None,
+    localeHint: str | None = None,
+    timezoneHint: str | None = None,
+    charBudget: int | None = None,
+    maxClaims: int | None = None,
+) -> str:
+    """Deterministically extract structured fields, tables, links, and grounded Evidence from an owner-scoped fetched web artifact inside an offline worker (untrusted data only; never fetches URLs)."""
+    args: dict[str, Any] = {"artifactId": artifactId}
+    if expectedFields is not None:
+        args["expectedFields"] = expectedFields
+    if selectors is not None:
+        args["selectors"] = selectors
+    if localeHint is not None:
+        args["localeHint"] = localeHint
+    if timezoneHint is not None:
+        args["timezoneHint"] = timezoneHint
+    if charBudget is not None:
+        args["charBudget"] = charBudget
+    if maxClaims is not None:
+        args["maxClaims"] = maxClaims
+    return await gateway_tool(run_ctx(config), tool_call_id, "web_extract_artifact", args)
+
+
+@tool
 async def dev_github_pr(
     projectId: str,
     cycleId: str,
@@ -526,6 +555,7 @@ STUBS = {
     "dev_github_pr": dev_github_pr,
     "skill_read": skill_read,
     "ingest_file_readonly": ingest_file_readonly,
+    "web_extract_artifact": web_extract_artifact,
 }
 
 

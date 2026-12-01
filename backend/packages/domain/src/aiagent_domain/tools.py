@@ -344,6 +344,65 @@ TOOLS: dict[str, ToolSpec] = {
         True,
         "device",
     ),
+    "web_extract_artifact": ToolSpec(
+        "web_extract_artifact",
+        "Deterministically extract structured fields, tables, links, and grounded Evidence from an owner-scoped fetched web artifact inside an offline worker (untrusted data only; never fetches URLs).",
+        _obj(
+            {
+                "artifactId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "expectedFields": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": _obj(
+                        {
+                            "key": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "money",
+                                    "date",
+                                    "text",
+                                    "number",
+                                    "boolean",
+                                    "stock",
+                                    "sku",
+                                    "model",
+                                    "condition",
+                                ],
+                            },
+                            "role": {"type": "string", "minLength": 1, "maxLength": 32},
+                            "selectorKind": {"type": "string", "enum": ["css", "xpath", "json_ld", "meta"]},
+                            "selector": {"type": "string", "minLength": 1, "maxLength": 500},
+                            "attribute": {"type": "string", "minLength": 1, "maxLength": 64},
+                        },
+                        ["key"],
+                    ),
+                },
+                "selectors": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": _obj(
+                        {
+                            "kind": {"type": "string", "enum": ["css", "xpath"]},
+                            "selector": {"type": "string", "minLength": 1, "maxLength": 500},
+                            "fieldKey": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "role": {"type": "string", "minLength": 1, "maxLength": 32},
+                            "attribute": {"type": "string", "minLength": 1, "maxLength": 64},
+                        },
+                        ["kind", "selector"],
+                    ),
+                },
+                "localeHint": {"type": "string", "minLength": 1, "maxLength": 32},
+                "timezoneHint": {"type": "string", "minLength": 1, "maxLength": 64},
+                "charBudget": {"type": "integer", "minimum": 128, "maximum": 262144},
+                "maxClaims": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            ["artifactId"],
+        ),
+        "read",
+        False,
+        "web_extraction",
+    ),
 }
 
 # Profile -> tools the model may see. Framework built-ins are NOT here and are removed by the runtime.

@@ -386,4 +386,16 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
     if db is not None and dev_ok:
         out["device"] = DeviceExecutor(db)
+
+    from aiagent_web_extraction.service import web_extraction_availability_decision
+
+    webext_ok, _ = web_extraction_availability_decision(profile=config.profile())
+    if webext_ok:
+        from .extraction_executor import WebExtractionToolExecutor
+
+        web_exec = WebExtractionToolExecutor(db)
+        out["web_extraction"] = web_exec
+        http_fetch = out.get("http_fetch")
+        if isinstance(http_fetch, HttpFetchExecutor):
+            http_fetch.artifact_sink = web_exec.record_fetch_response
     return out

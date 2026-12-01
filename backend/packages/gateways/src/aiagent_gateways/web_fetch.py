@@ -531,6 +531,7 @@ class HttpFetchExecutor:
         timeout_s: float = 15.0,
         verify: bool | ssl.SSLContext = True,
         require_proxy: bool = False,
+        artifact_sink: Callable[[dict[str, Any], FetchedHttpResponse], str | None] | None = None,
     ) -> None:
         self.proxy = proxy
         self.resolver = resolver
@@ -538,6 +539,7 @@ class HttpFetchExecutor:
         self.timeout_s = timeout_s
         self.verify = verify
         self.require_proxy = require_proxy
+        self.artifact_sink = artifact_sink
         self.context: dict[str, dict[str, Any]] = {}
 
     def destination(self) -> Destination | None:
@@ -564,7 +566,7 @@ class HttpFetchExecutor:
             require_proxy=self.require_proxy,
         )
         extracted = redact_secrets(extract_readable_text(resp.body, resp.content_type))
-        return {
+        out: dict[str, Any] = {
             "trustBoundary": "UNTRUSTED_WEB_CONTENT",
             "finalUrl": resp.final_url,
             "status": resp.status,
@@ -573,6 +575,11 @@ class HttpFetchExecutor:
             "truncated": resp.truncated,
             "text": extracted[:32768],
         }
+        if self.artifact_sink is not None:
+            artifact_id = self.artifact_sink(ctx, resp)
+            if artifact_id:
+                out["artifactId"] = artifact_id
+        return out
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
         del effect_key, permit
