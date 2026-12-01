@@ -14,6 +14,7 @@ from aiagent_core.db import Database
 from aiagent_development.code_intelligence.git_proof import GitTreeProof
 from aiagent_development.code_intelligence.projection import ProjectionManifest
 from aiagent_development.code_intelligence.projection_stream import ProjectionStreamReceipt
+from aiagent_development.ntlint_recipe import NtlintDryRunRecipe, validate_ntlint_dry_run_recipe
 from aiagent_development.workspace_authority import PreparedExecution, prepare_execution
 from aiagent_domain import is_uuid7
 from aiagent_sandbox.command_authority import issue_command_grant
@@ -175,6 +176,7 @@ async def dispatch_command(
     private_parent: Path,
     *,
     deadline: float,
+    ntlint_dry_run: NtlintDryRunRecipe | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Execute once and persist only an authenticated, output-redacted receipt."""
     ticket: dict[str, Any] | None = None
@@ -189,6 +191,15 @@ async def dispatch_command(
             ),
         )
         binding, descriptor = await _complete_db_call(lifecycle.running_command_binding, prepared, deadline=deadline)
+        if ntlint_dry_run is not None:
+            validate_ntlint_dry_run_recipe(ntlint_dry_run)
+            if (
+                descriptor.get("kind") != "static-check"
+                or descriptor.get("test_id") is not None
+                or descriptor.get("argv") != list(ntlint_dry_run.argv)
+                or binding.get("manifest_sha256") != ntlint_dry_run.manifest_sha256
+            ):
+                raise ValueError("ntlint dry-run authority mismatch")
         grant = issue_command_grant(ticket_key, grant_key, ticket, binding, descriptor)
         session_id, transfer_key, source_binding = await register_issued_source(
             lifecycle,
@@ -249,9 +260,20 @@ async def dispatch_command(
             await pulse
             if revoked.is_set():
                 raise RuntimeError("command authority revoked")
-            result = await _complete_db_call(
-                lifecycle.finish_command, prepared, fd, signature, receipt_key, deadline=deadline
-            )
+            if ntlint_dry_run is None:
+                result = await _complete_db_call(
+                    lifecycle.finish_command, prepared, fd, signature, receipt_key, deadline=deadline
+                )
+            else:
+                result = await _complete_db_call(
+                    lifecycle.finish_command,
+                    prepared,
+                    fd,
+                    signature,
+                    receipt_key,
+                    deadline=deadline,
+                    ntlint_dry_run=ntlint_dry_run,
+                )
         succeeded = True
         return cast(tuple[str, dict[str, object], str], result)
     except (Exception, asyncio.CancelledError) as exc:

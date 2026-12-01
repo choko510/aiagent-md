@@ -12,7 +12,9 @@
 
 同日後続の WSL Docker fixture では、合成 Git snapshot を Source Broker で投影し、既存 Supervisor の network namespace・read-only source と固定 recipe で実 dry-run が正常終了した。署名済み command receipt の stdout digest は合成入力について別途得た CLI 出力と一致した（`tests/test_command_supervisor_fixture.py`、1 passed）。既存 command receipt は stdout を返さず digest のみ保存し、テストは合成 grant と仮の image digest を使用するため、canonical DB admission、見積もりの製品への受渡し、実 Provider、分離 VM や本番 attestation の検証ではない。以前の Docker unavailable 記録は Windows 側の観測であり、WSL 側では実行できた。recipe は Cell の Landlock 下で Node を起動するため `--openssl-config=/dev/null` を固定する。
 
-後続 fixture は、既存 command receipt の署名と stdout digest を検証した上で、厳格な dry-run 見積もりを受信する opt-in transport を試験する。テストでは改ざん、別 owner、別 commit、別 argv を拒否する。Node と ntlint package 全体を読み取り専用 filesystem 上で測定し、指定 digest と比較するが、kernel、shared library、VM image の attestation ではない。この経路は test/development 専用で、canonical DB の finish・再取得や Development API/UI には未接続。診断を既存 required gate として数えてはいけない。
+後続 fixture は、既存 command receipt の署名と stdout digest を検証した上で、厳格な dry-run 見積もりを受信する opt-in transport を試験する。テストでは改ざん、別 owner、別 commit、別 argv を拒否する。Node と ntlint package 全体を読み取り専用 filesystem 上で測定し、指定 digest と比較するが、kernel、shared library、VM image の attestation ではない。この経路は test/development 専用で、Development API/UI には未接続。診断を既存 required gate として数えてはいけない。
+
+さらに `dispatch_command` / `ExecutionLifecycle` の明示的な dry-run 選択肢を追加し、署名済み envelope の検証後に既存の scoped command receipt transaction で保存・再取得する。通常 receipt reader はこの envelope を拒否するため test/gate receipt として扱えない。実 CLI・合成 Source Broker・Supervisor・一時 PostgreSQL を結ぶ opt-in E2E は 1 passed、ゼロテストを `NO_TESTS` として再取得した。DB単体の合成結果テストも 2 passed。試験は仮 grant と Docker の共有 kernel を用い、本番 VM、Provider、実スキャン、API/UI、Adaptive Testing への統合を証明しない。通常の運用設定では ntlint 経路は有効化されない。
 
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。

@@ -25,7 +25,10 @@ def pack_ntlint_dry_run_receipt(body: bytes, output: str) -> bytes:
     if not isinstance(body, bytes) or not 1 <= len(body) <= 16384 or not isinstance(output, str) or len(output) > 1024:
         raise ValueError("invalid ntlint dry-run receipt")
     try:
-        return canonical_json({"version": 1, "receipt": body.decode("utf-8"), "stdout": output}).encode("utf-8")
+        envelope = canonical_json({"version": 1, "receipt": body.decode("utf-8"), "stdout": output}).encode("utf-8")
+        if len(envelope) > 16384:
+            raise ValueError("invalid ntlint dry-run receipt")
+        return envelope
     except UnicodeError as exc:
         raise ValueError("invalid ntlint dry-run receipt") from exc
 
@@ -37,6 +40,8 @@ def verify_ntlint_dry_run_receipt(
     binding: dict[str, Any],
     descriptor: dict[str, Any],
     recipe: NtlintDryRunRecipe,
+    *,
+    max_age_seconds: int | None = 120,
 ) -> tuple[bytes, NtlintDryRunEstimate]:
     """Verify the existing receipt and exact recipe before exposing its estimate.
 
@@ -45,7 +50,7 @@ def verify_ntlint_dry_run_receipt(
     """
     try:
         validate_ntlint_dry_run_recipe(recipe)
-        if not isinstance(envelope, bytes) or not 1 <= len(envelope) <= 20000:
+        if not isinstance(envelope, bytes) or not 1 <= len(envelope) <= 16384:
             raise ValueError("invalid envelope")
         packed = json.loads(envelope)
         if (
@@ -56,12 +61,14 @@ def verify_ntlint_dry_run_receipt(
             or type(packed["receipt"]) is not str
             or type(packed["stdout"]) is not str
             or canonical_json(packed).encode("utf-8") != envelope
+            or descriptor.get("kind") != "static-check"
+            or descriptor.get("test_id") is not None
             or descriptor.get("argv") != list(recipe.argv)
             or binding.get("manifest_sha256") != recipe.manifest_sha256
         ):
             raise ValueError("invalid envelope")
         body, output = packed["receipt"].encode("utf-8"), packed["stdout"]
-        result = verify_command_receipt(key, body, proof, binding, descriptor)
+        result = verify_command_receipt(key, body, proof, binding, descriptor, max_age_seconds=max_age_seconds)
         if not hmac.compare_digest(hashlib.sha256(output.encode("utf-8")).hexdigest(), result["stdout_sha256"]):
             raise ValueError("output digest mismatch")
         estimate = parse_ntlint_dry_run(

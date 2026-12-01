@@ -807,7 +807,16 @@ def test_binding_change_during_verification_is_rejected(dbs, verified_setup, mon
     assert not list(parent.iterdir())
 
 
-def prepared_execution_fixture(dbs, verified_setup, *, on_prepared=None, expected_state=None, command_recipe=False):
+def prepared_execution_fixture(
+    dbs,
+    verified_setup,
+    *,
+    on_prepared=None,
+    expected_state=None,
+    command_recipe=False,
+    ntlint_recipe=False,
+    toolchain_digest="b" * 64,
+):
     import asyncio
     from dataclasses import asdict
 
@@ -846,25 +855,32 @@ def prepared_execution_fixture(dbs, verified_setup, *, on_prepared=None, expecte
     plan = TaskPlan("plan", "change", ("unit",), claim.goal_revision)
     cycle = Cycle("fixture-cycle", scope, fence, Phase.PLANNED, "change", plan=plan)
     PostgresCycleStore(dbs["tool_gateway"]).create(cycle)
-    args = {"argv": ["/usr/bin/true" if command_recipe else "approved-test"], "cwdRelative": "."}
+    kind, chosen_test = ("static-check", None) if ntlint_recipe else ("test", "unit")
+    if ntlint_recipe:
+        from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+
+        argv = list(ntlint_dry_run_recipe(manifest, ("a.py",), arm="bare").argv)
+    else:
+        argv = ["/usr/bin/true" if command_recipe else "approved-test"]
+    args = {"argv": argv, "cwdRelative": "."}
     request_sha = sha256_hex({"tool": "sandbox_exec", "args": args})
-    if command_recipe:
+    if command_recipe or ntlint_recipe:
         from aiagent_sandbox.command_authority import command_template_digest
 
-        template_sha = command_template_digest({"kind": "test", "test_id": "unit", **args})
+        template_sha = command_template_digest({"kind": kind, "test_id": chosen_test, **args})
     else:
         template_sha = "d" * 64
     recipe_id, changed_recipe, wrong_test, bad_digest = uuid7(), uuid7(), uuid7(), uuid7()
     for rid, req_sha, test_id in (
-        (recipe_id, request_sha, "unit"),
-        (changed_recipe, "f" * 64, "unit"),
-        (wrong_test, request_sha, "not-in-plan"),
-        (bad_digest, request_sha, "unit"),
+        (recipe_id, request_sha, chosen_test),
+        (changed_recipe, "f" * 64, chosen_test),
+        (wrong_test, request_sha, None if ntlint_recipe else "not-in-plan"),
+        (bad_digest, request_sha, chosen_test),
     ):
         dbs["owner"].one(
             "INSERT INTO agent.execution_recipe_approvals(tenant_id,id,cycle_id,goal_revision,plan_sha256,plan_json,kind,test_id,"
             "request_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,approval_ref)"
-            " VALUES (%s,%s,%s,%s,%s,%s,'test',%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
             (
                 claim.tenant_id,
                 rid,
@@ -872,21 +888,22 @@ def prepared_execution_fixture(dbs, verified_setup, *, on_prepared=None, expecte
                 claim.goal_revision,
                 sha256_hex(asdict(plan)),
                 Jsonb(asdict(plan)),
+                kind,
                 test_id,
                 req_sha,
                 template_sha,
                 "e" * 64
                 if rid == bad_digest
                 else approved_recipe_digest(
-                    kind="test",
+                    kind=kind,
                     test_id=test_id,
                     plan_sha256=sha256_hex(asdict(plan)),
                     request_sha256=req_sha,
                     template_sha256=template_sha,
-                    toolchain_sha256="b" * 64,
+                    toolchain_sha256=toolchain_digest,
                     image_digest="sha256:" + "c" * 64,
                 ),
-                "b" * 64,
+                toolchain_digest,
                 "sha256:" + "c" * 64,
                 "operator-fixture",
             ),
@@ -922,8 +939,9 @@ def prepared_execution_fixture(dbs, verified_setup, *, on_prepared=None, expecte
                 prepare_execution(dbs["tool_gateway"], claim, attempt, uuid7(), recipe_id, deadline=deadline)
             with pytest.raises(ScopeDenied):
                 prepare_execution(dbs["tool_gateway"], claim, attempt, snapshot.id, changed_recipe, deadline=deadline)
-            with pytest.raises(ScopeDenied):
-                prepare_execution(dbs["tool_gateway"], claim, attempt, snapshot.id, wrong_test, deadline=deadline)
+            if not ntlint_recipe:
+                with pytest.raises(ScopeDenied):
+                    prepare_execution(dbs["tool_gateway"], claim, attempt, snapshot.id, wrong_test, deadline=deadline)
             with pytest.raises(InvalidEvidence, match="recipe digest"):
                 prepare_execution(dbs["tool_gateway"], claim, attempt, snapshot.id, bad_digest, deadline=deadline)
             dbs["owner"].one(
@@ -964,7 +982,7 @@ def prepared_execution_fixture(dbs, verified_setup, *, on_prepared=None, expecte
     result = asyncio.run(gateway.submit(claim, "prepare-call", "sandbox_exec", args))
     assert result["status"] == "CONFIRMED" and len(observed) == 1
     prepared = observed[0]
-    assert prepared.id != prepared.attempt_id and prepared.test_id == "unit"
+    assert prepared.id != prepared.attempt_id and prepared.test_id == chosen_test
     assert len(prepared.binding_sha256) == 64 and prepared.source_sha256 == receipt.sha256
     assert prepared.commit == snapshot.commit and prepared.tree == snapshot.tree
     row = dbs["owner"].one(
@@ -1146,6 +1164,77 @@ def test_command_receipt_persists_and_rehydrates_canonical_scope(dbs, verified_s
         assert b"secret" not in body
 
     prepared_execution_fixture(dbs, verified_setup, on_prepared=finish, expected_state="FINISHED", command_recipe=True)
+
+
+def test_ntlint_dry_run_receipt_persists_with_scope_and_cannot_be_a_gate(dbs, verified_setup, tmp_path):
+    """Exercise canonical DB fencing with a synthetic Cell result, not a real scan."""
+    import tempfile
+
+    from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+    from aiagent_gateways.execution_artifacts import ExecutionArtifactError
+    from aiagent_gateways.execution_capture_proof import HmacCaptureVerifier
+    from aiagent_gateways.execution_lifecycle import ExecutionLifecycle
+    from aiagent_sandbox.command_authority import issue_command_grant
+    from aiagent_sandbox.command_receipt import sign_command_receipt
+    from aiagent_sandbox.grant import verify
+    from aiagent_sandbox.ntlint_dry_run_receipt import pack_ntlint_dry_run_receipt
+
+    _, _, manifest, _, receipt, _, _ = verified_setup
+    recipe = ntlint_dry_run_recipe(manifest, ("a.py",), arm="bare")
+
+    def finish(claim, prepared, _snapshot, _parent):
+        lifecycle = ExecutionLifecycle(dbs["tool_gateway"], claim, HmacCaptureVerifier(dbs["tool_gateway"], b"c" * 32))
+        ticket = lifecycle.issue_source_session(prepared, manifest, receipt, b"t" * 32, deadline=time.monotonic() + 10)
+        binding, descriptor = lifecycle.running_command_binding(prepared, deadline=time.monotonic() + 10)
+        token = issue_command_grant(b"t" * 32, b"g" * 32, ticket, binding, descriptor)
+        grant = verify(b"g" * 32, token, descriptor["argv"], ".")
+        output = "0 test(s) in 1 file(s); 0 question(s)\nabout 0 input tokens, $0.0000 at $0.042/Mtok\nno request was made (--dry-run)\n"
+        result = {
+            "status": "EXITED",
+            "executionId": prepared.id,
+            "attemptId": prepared.attempt_id,
+            "exitCode": 0,
+            "timedOut": False,
+            "truncated": False,
+            "stdout": output,
+            "stderr": "",
+        }
+        signed, proof = sign_command_receipt(b"c" * 32, grant, binding, descriptor, result)
+        envelope = pack_ntlint_dry_run_receipt(signed, output)
+        with tempfile.TemporaryFile(dir=tmp_path) as f:
+            f.write(envelope)
+            f.flush()
+            fd = os.open(f"/proc/self/fd/{f.fileno()}", os.O_RDONLY)
+            try:
+                with pytest.raises(ExecutionArtifactError, match="COMMAND_RECEIPT_INVALID"):
+                    lifecycle.finish_command(prepared, fd, proof, b"c" * 32, deadline=time.monotonic() + 10)
+                with pytest.raises(ExecutionArtifactError, match="COMMAND_RECEIPT_INVALID"):
+                    lifecycle.finish_command(
+                        prepared, fd, b"0" * 64, b"c" * 32, deadline=time.monotonic() + 10, ntlint_dry_run=recipe
+                    )
+                receipt_id, payload, digest = lifecycle.finish_command(
+                    prepared, fd, proof, b"c" * 32, deadline=time.monotonic() + 10, ntlint_dry_run=recipe
+                )
+            finally:
+                os.close(fd)
+        assert payload["ntlint_dry_run"]["status"] == "NO_TESTS"
+        with pytest.raises(ExecutionArtifactError, match="COMMAND_RECEIPT_INVALID"):
+            lifecycle.fetch_command_receipt(prepared.id, receipt_id, b"c" * 32, deadline=time.monotonic() + 10)
+        loaded, loaded_digest = lifecycle.fetch_command_receipt(
+            prepared.id, receipt_id, b"c" * 32, deadline=time.monotonic() + 10, ntlint_dry_run=recipe
+        )
+        assert loaded == payload and loaded_digest == digest
+        stale = ExecutionLifecycle(
+            dbs["tool_gateway"],
+            replace(claim, lease_epoch=claim.lease_epoch + 1),
+            HmacCaptureVerifier(dbs["tool_gateway"], b"c" * 32),
+        )
+        with pytest.raises(control.FencedOut):
+            stale.fetch_command_receipt(
+                prepared.id, receipt_id, b"c" * 32, deadline=time.monotonic() + 10, ntlint_dry_run=recipe
+            )
+
+    prepared_execution_fixture(dbs, verified_setup, on_prepared=finish, expected_state="FINISHED", ntlint_recipe=True)
 
 
 def test_concurrent_source_session_issuance_allows_one(dbs, verified_setup):

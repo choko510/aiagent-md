@@ -28,8 +28,9 @@ The following opt-in integration test uses synthetic source, the existing Source
 Broker, Supervisor and signed command receipt. The opt-in dry-run transport
 returns only a strictly parsed estimate and the original receipt. It checks the
 receipt signature, recipe and stdout digest, including negative tamper tests.
-The normal receipt stores a hash only; no product endpoint or canonical DB
-integration for the estimate has been added.
+The opt-in Gateway lifecycle can persist and re-fetch the envelope using the
+existing scoped command receipt transaction. The normal receipt reader rejects
+the envelope and no product endpoint has been added.
 The fixture uses a `static-check` command descriptor solely to exercise the
 existing test/development command path; it is not a required-gate result.
 
@@ -53,5 +54,12 @@ The offline image has a digest-pinned Node base and npm integrity lock. The
 Supervisor image also inherits a locally built SCIP fixture and is not a
 reproducible production image. Docker shares the host kernel; privileged test
 settings, synthetic grants and the locally measured Node and package files do not establish canonical
-DB admission, full toolchain/image attestation, a separate VM, or production
-provider egress. Keep this fixture offline and do not mount private source.
+production DB admission, full toolchain/image attestation, a separate VM, or
+production provider egress. Keep this fixture offline and do not mount private source.
+
+`backend/tests/test_ntlint_dry_run_e2e.py` additionally exercises canonical DB
+admission, transfer, receipt persistence and re-fetch with disposable PostgreSQL
+and synthetic grants. Set `AIAGENT_NTLINT_PG_E2E=1` and `AIAGENT_TEST_PG_URL`
+to a disposable PostgreSQL superuser URL, then run that test inside the
+privileged fixture with the backend test dependencies available. Its zero-test
+snapshot must return `NO_TESTS`; it is not a test or review gate.
