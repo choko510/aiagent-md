@@ -17,7 +17,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run_fixture(*, fail: bool) -> subprocess.CompletedProcess[str]:
+def _run_fixture(
+    *, fail: bool, source: Path | None = None, target: str = "test_sample.py"
+) -> subprocess.CompletedProcess[str]:
     root = Path(__file__).resolve().parents[1] / "packages/development/scripts/ntlint_cell_fixture"
     return subprocess.run(
         [
@@ -39,8 +41,10 @@ def _run_fixture(*, fail: bool) -> subprocess.CompletedProcess[str]:
             "/usr/local/bin/node",
             "-e",
             f"NTLINT_FIXTURE_FAIL={int(fail)}",
+            "-e",
+            f"NTLINT_FIXTURE_TARGET={target}",
             "--mount",
-            f"type=bind,src={root / 'sample'},dst=/synthetic,readonly",
+            f"type=bind,src={source or root / 'sample'},dst=/synthetic,readonly",
             "--mount",
             f"type=bind,src={root / 'mock_provider.mjs'},dst=/fixture.mjs,readonly",
             "codex-ntlint-offline-fixture",

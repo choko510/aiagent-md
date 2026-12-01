@@ -58,7 +58,12 @@ def verified_setup(tmp_path: Path, dbs, tenant):
     run("init")
     run("config", "user.name", "Fixture")
     run("config", "user.email", "fixture@example.invalid")
-    (root / "a.py").write_bytes(b"value = 42\n")
+    fixture_content = (
+        b"def test_synthetic():\n    assert 1 + 1 == 2\n"
+        if os.environ.get("AIAGENT_NTLINT_ARTIFACT_E2E") == "1"
+        else b"value = 42\n"
+    )
+    (root / "a.py").write_bytes(fixture_content)
     run("add", "a.py")
     run("commit", "-m", "fixture")
     commit = run("rev-parse", "HEAD").decode().strip()
@@ -815,6 +820,7 @@ def prepared_execution_fixture(
     expected_state=None,
     command_recipe=False,
     ntlint_recipe=False,
+    ntlint_scan=False,
     toolchain_digest="b" * 64,
 ):
     import asyncio
@@ -855,8 +861,12 @@ def prepared_execution_fixture(
     plan = TaskPlan("plan", "change", ("unit",), claim.goal_revision)
     cycle = Cycle("fixture-cycle", scope, fence, Phase.PLANNED, "change", plan=plan)
     PostgresCycleStore(dbs["tool_gateway"]).create(cycle)
-    kind, chosen_test = ("static-check", None) if ntlint_recipe else ("test", "unit")
-    if ntlint_recipe:
+    kind, chosen_test = ("static-check", None) if ntlint_recipe or ntlint_scan else ("test", "unit")
+    if ntlint_scan:
+        from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
+
+        argv = list(ntlint_scan_recipe(manifest, ("a.py",), arm="bare").argv)
+    elif ntlint_recipe:
         from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
 
         argv = list(ntlint_dry_run_recipe(manifest, ("a.py",), arm="bare").argv)
@@ -864,7 +874,7 @@ def prepared_execution_fixture(
         argv = ["/usr/bin/true" if command_recipe else "approved-test"]
     args = {"argv": argv, "cwdRelative": "."}
     request_sha = sha256_hex({"tool": "sandbox_exec", "args": args})
-    if command_recipe or ntlint_recipe:
+    if command_recipe or ntlint_recipe or ntlint_scan:
         from aiagent_sandbox.command_authority import command_template_digest
 
         template_sha = command_template_digest({"kind": kind, "test_id": chosen_test, **args})
@@ -874,7 +884,7 @@ def prepared_execution_fixture(
     for rid, req_sha, test_id in (
         (recipe_id, request_sha, chosen_test),
         (changed_recipe, "f" * 64, chosen_test),
-        (wrong_test, request_sha, None if ntlint_recipe else "not-in-plan"),
+        (wrong_test, request_sha, None if ntlint_recipe or ntlint_scan else "not-in-plan"),
         (bad_digest, request_sha, chosen_test),
     ):
         dbs["owner"].one(
@@ -939,7 +949,7 @@ def prepared_execution_fixture(
                 prepare_execution(dbs["tool_gateway"], claim, attempt, uuid7(), recipe_id, deadline=deadline)
             with pytest.raises(ScopeDenied):
                 prepare_execution(dbs["tool_gateway"], claim, attempt, snapshot.id, changed_recipe, deadline=deadline)
-            if not ntlint_recipe:
+            if not ntlint_recipe and not ntlint_scan:
                 with pytest.raises(ScopeDenied):
                     prepare_execution(dbs["tool_gateway"], claim, attempt, snapshot.id, wrong_test, deadline=deadline)
             with pytest.raises(InvalidEvidence, match="recipe digest"):

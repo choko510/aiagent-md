@@ -36,9 +36,10 @@ const server = createServer((req, res) => {
 server.listen(0, "127.0.0.1", () => {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("fixture server unavailable");
+  const target = process.env.NTLINT_FIXTURE_TARGET === "a.py" ? "a.py" : "test_sample.py";
   const child = spawn(process.execPath, [
     "--openssl-config=/dev/null", "/usr/local/lib/aiagent-ntlint/node_modules/noul-testlint/dist/main.mjs",
-    "check", "test_sample.py", "--arm", "bare", "--cache", "none",
+    "check", target, "--arm", "bare", "--cache", "none",
   ], {
     cwd: "/synthetic",
     env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", TYPESAFE_API_KEY: "fixture-key", TYPESAFE_BASE_URL: `http://127.0.0.1:${address.port}` },

@@ -367,6 +367,42 @@ class ExecutionLifecycle:
         except psycopg.Error as exc:
             raise ExecutionArtifactError("EXECUTION_AUTHORITY_DENIED") from exc
 
+    def published_command_binding(
+        self, execution_id: str, *, deadline: float
+    ) -> tuple[PreparedExecution, dict[str, object], dict[str, object]]:
+        """Rehydrate a published Artifact's command binding under the current fence."""
+        _deadline(deadline)
+        require_uuid7(execution_id, "execution id")
+        workspace = self._workspace(deadline)
+        try:
+            with self._db.tx(tenant=self._claim.tenant_id) as c:
+                _db_deadline(c, deadline)
+                artifact = c.execute(
+                    "SELECT id FROM agent.execution_artifact_fetch(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    self._scope(workspace, execution_id),
+                ).fetchone()
+                execution = c.execute(
+                    "SELECT * FROM agent.execution_instances WHERE tenant_id=%s AND id=%s",
+                    (self._claim.tenant_id, execution_id),
+                ).fetchone()
+                if artifact is None or execution is None or execution["state"] != "PUBLISHED":
+                    raise ExecutionArtifactError("COMMAND_BINDING_DENIED")
+                snapshot = c.execute(
+                    "SELECT * FROM agent.workspace_snapshot_attestations WHERE tenant_id=%s AND id=%s",
+                    (self._claim.tenant_id, execution["snapshot_id"]),
+                ).fetchone()
+                recipe = c.execute(
+                    "SELECT * FROM agent.execution_recipe_approvals WHERE tenant_id=%s AND id=%s",
+                    (self._claim.tenant_id, execution["recipe_id"]),
+                ).fetchone()
+                if snapshot is None or recipe is None:
+                    raise ExecutionArtifactError("COMMAND_BINDING_DENIED")
+                prepared = _prepared(execution, snapshot, recipe)
+                binding, descriptor = self._command_rows(c, prepared)
+                return prepared, binding, descriptor
+        except psycopg.Error as exc:
+            raise ExecutionArtifactError("EXECUTION_AUTHORITY_DENIED") from exc
+
     def finish_command(
         self,
         prepared: PreparedExecution,

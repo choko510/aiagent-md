@@ -18,10 +18,10 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import psycopg
-from aiagent_core import control
+from aiagent_core import config, control
 from aiagent_core.db import Database
 from aiagent_domain import require_uuid7, uuid7
 from cryptography.exceptions import InvalidTag
@@ -76,10 +76,11 @@ def _aad(
     size: int,
     coverage: str,
     key_id: str,
+    artifact_kind: Literal["scip", "ntlint"] = "scip",
 ) -> bytes:
     return json.dumps(
         [
-            "execution-scip-v1",
+            f"execution-{artifact_kind}-v1",
             claim.tenant_id,
             claim.owner_user_id,
             workspace_id,
@@ -154,11 +155,15 @@ class PostgresExecutionArtifactStore:
         capture: CaptureVerifier,
         index: ScipVerifier,
         ttl: timedelta = timedelta(days=1),
+        artifact_kind: Literal["scip", "ntlint"] = "scip",
     ) -> None:
-        if not timedelta(0) < ttl <= timedelta(days=30):
+        if not timedelta(0) < ttl <= timedelta(days=30) or artifact_kind not in ("scip", "ntlint"):
             raise ValueError("invalid Artifact retention")
+        if artifact_kind == "ntlint" and config.profile() == "production":
+            raise ExecutionArtifactError("NTLINT_VALIDATION_UNAVAILABLE")
         self._db, self._claim, self._keys = db, claim, keys
         self._capture, self._index, self._ttl = capture, index, ttl
+        self._artifact_kind = artifact_kind
 
     def _workspace(self, deadline: float) -> str:
         with self._db.tx(tenant=self._claim.tenant_id) as c:
@@ -202,7 +207,17 @@ class PostgresExecutionArtifactStore:
             data = self._keys.cipher(key_id).decrypt(
                 nonce,
                 ciphertext,
-                _aad(self._claim, workspace, execution_id, artifact_id, digest, size, coverage, key_id),
+                _aad(
+                    self._claim,
+                    workspace,
+                    execution_id,
+                    artifact_id,
+                    digest,
+                    size,
+                    coverage,
+                    key_id,
+                    self._artifact_kind,
+                ),
             )
         except (InvalidTag, KeyError, ValueError) as exc:
             raise ExecutionArtifactError("ARTIFACT_INTEGRITY") from exc
@@ -247,13 +262,25 @@ class PostgresExecutionArtifactStore:
         _deadline(deadline)
         coverage = self._index.verify(self._claim, execution_id, data)
         if coverage not in ("VALIDATED", "PARTIAL"):
-            raise ExecutionArtifactError("INVALID_SCIP")
+            raise ExecutionArtifactError("INVALID_SCIP" if self._artifact_kind == "scip" else "INVALID_NTLINT")
         _deadline(deadline)
         artifact_id = uuid7()
         key_id = self._keys.active
         nonce = os.urandom(12)
         ciphertext = self._keys.cipher(key_id).encrypt(
-            nonce, data, _aad(self._claim, workspace, execution_id, artifact_id, digest, len(data), coverage, key_id)
+            nonce,
+            data,
+            _aad(
+                self._claim,
+                workspace,
+                execution_id,
+                artifact_id,
+                digest,
+                len(data),
+                coverage,
+                key_id,
+                self._artifact_kind,
+            ),
         )
         try:
             with self._db.tx(tenant=self._claim.tenant_id) as c:

@@ -11,6 +11,7 @@ from aiagent_development.code_intelligence.models import Coverage, Identity
 from aiagent_development.code_intelligence.projection import ProjectionFile, ProjectionManifest
 from aiagent_development.contracts import InvalidEvidence
 from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe, validate_ntlint_dry_run_recipe
+from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
 
 
 @pytest.fixture
@@ -76,3 +77,12 @@ def test_recipe_respects_command_authority_argv_limits(manifest: ProjectionManif
     oversized = replace(manifest, files=long_files, total_bytes=0)
     with pytest.raises(InvalidEvidence, match="argv limit"):
         ntlint_dry_run_recipe(oversized, tuple(item.path for item in long_files), arm="bare")
+
+
+def test_scan_recipe_requires_exact_selected_projection(manifest: ProjectionManifest) -> None:
+    with pytest.raises(InvalidEvidence, match="exact selected"):
+        ntlint_scan_recipe(manifest, ("tests/test_example.py",), arm="bare")
+    selected = replace(manifest, policy="ntlint-selected-v1")
+    recipe = ntlint_scan_recipe(selected, ("tests/test_example.py",), arm="bare")
+    assert "--dry-run" not in recipe.argv and recipe.provider == "typesafe-systemone"
+    assert recipe.recipe_sha256 != ntlint_dry_run_recipe(selected, ("tests/test_example.py",), arm="bare").recipe_sha256

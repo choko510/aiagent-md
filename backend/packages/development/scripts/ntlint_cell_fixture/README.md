@@ -78,3 +78,17 @@ JSONL against the existing parser and verifies an artificial 401 is incomplete.
 It does not exercise the real Typesafe API, authorized egress, production Cell,
 or an authenticated execution Artifact. The canned responses are not quality
 measurements or verified findings.
+
+With a separately created disposable PostgreSQL cluster, this opt-in test also
+passes the real CLI's synthetic output through a **synthetic signed receipt**,
+the encrypted Execution Artifact Store, parser and mock reviewers:
+
+```sh
+AIAGENT_NTLINT_ARTIFACT_E2E=1 AIAGENT_TEST_PG_URL="$DISPOSABLE_PG_URL" \
+  uv run --locked pytest -q tests/test_ntlint_artifacts_pg.py
+```
+
+It verifies scoping, restart rehydration, expiry, revocation, separate Artifact
+encryption domains and that missing mandatory tests keep the gate closed. It
+does not prove the signed receipt came from a real Cell: the test signs a
+synthetic execution record, and the Provider is the local mock.

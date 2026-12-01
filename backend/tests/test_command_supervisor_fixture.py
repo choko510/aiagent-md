@@ -24,8 +24,10 @@ from aiagent_development.code_intelligence.projection import prepare_projection,
 from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
 from aiagent_development.ntlint_dry_run import parse_ntlint_dry_run
 from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
 from aiagent_development.ntlint_toolchain import measure_ntlint_toolchain
 from aiagent_domain import sha256_hex, uuid7
+from aiagent_domain.rpcwire import RpcError
 from aiagent_gateways.source_transfer import register_source, send_source_for_capture
 from aiagent_sandbox.command_authority import command_template_digest, issue_command_grant
 from aiagent_sandbox.command_execution import command_registration_factory
@@ -169,11 +171,14 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                     ("test", "overflow", "overflow"),
                 ]
                 if ntlint_enabled:
-                    modes = [("static-check", "ntlint-dry-run", None)]
+                    modes = [("static-check", "ntlint-scan-denied", None), ("static-check", "ntlint-dry-run", None)]
                 for kind, mode, test_id in modes:
                     execution, attempt, session_id, snapshot_id, recipe_id = (uuid7() for _ in range(5))
-                    argv = list(recipe.argv) if mode == "ntlint-dry-run" else [binary, "-B", "app.py", mode]
-                    measured = ntlint_toolchain if mode == "ntlint-dry-run" else toolchain
+                    if mode == "ntlint-scan-denied":
+                        argv = list(ntlint_scan_recipe(manifest, tuple(recipe.argv[4:-5]), arm="bare").argv)
+                    else:
+                        argv = list(recipe.argv) if mode == "ntlint-dry-run" else [binary, "-B", "app.py", mode]
+                    measured = ntlint_toolchain if mode.startswith("ntlint-") else toolchain
                     descriptor = {
                         "kind": kind,
                         "test_id": test_id,
@@ -247,6 +252,22 @@ def test_real_approved_commands_produce_scoped_signed_outcomes(tmp_path: Path, m
                     if mode == "timeout":
                         token = sign(b"g" * 32, replace(verify(b"g" * 32, token, descriptor["argv"], "."), wall_ms=200))
                     deadline = time.monotonic() + 30
+                    if mode == "ntlint-scan-denied":
+                        with pytest.raises(RpcError):
+                            await register_source(
+                                endpoint,
+                                b"r" * 32,
+                                b"t" * 32,
+                                ticket,
+                                manifest,
+                                git_proof,
+                                deadline=deadline,
+                                execution_binding=binding,
+                                grant=token,
+                                command_descriptor=descriptor,
+                            )
+                        assert not list(source.iterdir())
+                        continue
                     sid, transfer_key, transfer_binding = await register_source(
                         endpoint,
                         b"r" * 32,

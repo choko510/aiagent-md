@@ -4,7 +4,7 @@
 
 固定対象 `noul-testlint` 0.1.1 の npm tarball integrity は `sha512-z3UvhwL0sye94h8qJuPnYmSamnm2PC3PLTuD80I5noE62ioNQYxSmpVw55BASJNf/QiJY134TlxFYmgnwkoFXA==`。fixture lockfile は全依存の integrity を含むが、Cell image の digest や実行時の認証ではない。Node 26.13.0 / Windows の合成データで dry-run を実行し、1 test・5 questions を確認。コマンドは `backend/packages/development/scripts/ntlint_cell_fixture/README.md` に記載する。実 Cell は Docker daemon が利用できず未検証。
 
-上流 `client.ts` の正式クライアントは Typesafe の `/v1/systemone` を使い、一般的な OpenAI 互換 API への対応は確認できない。CLI の dry-run は JSONL ではなく概算テキストを出し、出力価格は丸められるため費用上限の強制に使えない。既存 SCIP capture は `index.scip` 固定であり、Supervisor の隔離された network namespace から Typesafe への認可済み transport も未接続。既存機構の保証を流用したと見せかけず、実スキャン・Artifact結合・Adaptive Testing・UIは未実装のままとする。
+上流 `client.ts` の正式クライアントは Typesafe の `/v1/systemone` を使い、一般的な OpenAI 互換 API への対応は確認できない。CLI の dry-run は JSONL ではなく概算テキストを出し、出力価格は丸められるため費用上限の強制に使えない。既存 SCIP capture は `index.scip` 固定であり、Supervisor の隔離された network namespace から Typesafe への認可済み transport も未接続。実スキャン、実 Cell の report capture、Adaptive Testing、UI は未実装。
 
 `ntlint_recipe.py` は投影 manifest 内の明示ファイルだけを選ぶ offline dry-run の argv と digest を構築する。ディレクトリ・未知拡張子・option 注入・重複・範囲外ファイル・入力サイズ超過は拒否し、cache と動的 package 取得を使わない。recipe の構築自体は Cell、manifest、image の認証でも実行権限でもない。
 
@@ -19,6 +19,8 @@
 Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/TypeScript、Rust、Go の明示ファイルのみを選び、選択ポリシーと正確な集合を manifest digest に束縛し、既存の完全な Git tree proof と照合する。既存 SCIP の Python 全投影と digest は維持し、新投影を通常 command や SCIP receipt に流用させない。実 CLI の隔離 dry-run fixture は4言語の4テストを検出し、選択外ファイルを投影しない。選択 policy の canonical DB + Broker + Supervisor E2E も実施したが、すべて合成 source・test/development であり、秘密が含まれない保証や外部送信の承認ではない。
 
 固定 CLI をネットワーク遮断コンテナ内の合成 Provider に接続し、実 JSONL の5候補を既存 parser で読めることと、合成 401 を不完全とすることを確認した（2 passed）。実 Typesafe API の検証ではない。`MultiReviewerRunner` には同一 commit の完全な `NtlintReport` を任意に受け取る reviewer 接続点を追加し、未提供・不完全・stale・取得失敗時は従来の独立レビューに戻す。通常の test receipt と三者レビューの gate は変更しない。この loader は認証済み Artifact を検証・取得する信頼済み実装を必要とし、現時点では実サービスに接続されていない。
+
+既存の暗号化 Execution Artifact Store に ntlint 専用 AAD を追加し、別種 Artifact と暗号学的に分離した。test/development 専用 verifier は canonical execution binding、固定 scan recipe、署名済み command receipt、stdout digest、対象ファイル・SHA・不完全結果・申告 usage の事後上限を検査し、候補のみを返す。scoped DB fetch と現在の snapshot を再確認する loader を reviewer 接続点に渡せる。合成 Provider による実 CLI 出力を使用し、合成署名の Artifact を一時 PostgreSQL に暗号化保存して parser → 3人の mock reviewer まで通す試験は 1 passed、必須テストなしでは gate が閉じたままと確認した。これは real Provider、実 Cell receipt、認可済みの外部送信、送信前の token/費用強制を検証しない。現在 Source Broker は scan recipe を拒否し、本番向け ntlint Artifact は無効である。
 
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。

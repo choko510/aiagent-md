@@ -1,0 +1,284 @@
+"""Synthetic signed report through the real encrypted execution Artifact store."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from aiagent_core.control import FencedOut
+from aiagent_development.code_intelligence.git_reader import GitSnapshot
+from aiagent_development.code_intelligence.models import AuthorizedSnapshot
+from aiagent_development.code_intelligence.projection import prepare_projection
+from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
+from aiagent_development.contracts import CommitEvidence, Cycle, Phase, ProjectScope, ReviewVerdict, RunFence, TaskPlan
+from aiagent_development.factory import MultiReviewerRunner, ReviewerCheckSpec
+from aiagent_development.mock import MemoryCycleStore, MockAuthority, MockGitProvider, MockSandbox
+from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
+from aiagent_development.workflow import DevelopmentWorkflow
+from aiagent_gateways.context_keys import KeyRing
+from aiagent_gateways.execution_artifacts import ExecutionArtifactError, PostgresExecutionArtifactStore
+from aiagent_gateways.execution_capture_proof import HmacCaptureVerifier
+from aiagent_gateways.execution_lifecycle import ExecutionLifecycle
+from aiagent_gateways.ntlint_artifacts import NtlintArtifactLoader, NtlintArtifactVerifier
+from aiagent_sandbox.capture_signing import sign_capture
+from aiagent_sandbox.command_authority import issue_command_grant
+from aiagent_sandbox.command_receipt import sign_command_receipt
+from aiagent_sandbox.grant import verify
+from aiagent_sandbox.ntlint_report_artifact import pack_ntlint_report_artifact
+from test_verified_workspace_pg import prepared_execution_fixture
+from test_verified_workspace_pg import verified_setup as _verified_setup  # noqa: F401
+
+pytestmark = [pytest.mark.pg, pytest.mark.skipif(os.name != "posix", reason="requires POSIX private descriptors")]
+
+
+def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
+    setup = request.getfixturevalue("_verified_setup")
+    claim, binding_id, old_manifest, git_proof, _, _, parent = setup
+    git = shutil.which("git")
+    assert git
+    reader = GitSnapshot(AuthorizedSnapshot(old_manifest.identity, tmp_path / "repo"), Path(git))
+    manifest = prepare_projection(
+        reader, old_manifest.identity, reader.tree, policy="ntlint-selected-v1", paths=("a.py",)
+    )
+    encoder = ProjectionEncoder(reader, manifest)
+    wire = b"".join(encoder.chunks())
+    assert encoder.receipt is not None
+    source_receipt = encoder.receipt
+    setup = (claim, binding_id, manifest, git_proof, source_receipt, wire, parent)
+    recipe = ntlint_scan_recipe(manifest, ("a.py",), arm="bare")
+
+    def publish(claim, prepared, snapshot, _parent):
+        capture = HmacCaptureVerifier(dbs["tool_gateway"], b"c" * 32)
+        lifecycle = ExecutionLifecycle(dbs["tool_gateway"], claim, capture)
+        ticket = lifecycle.issue_source_session(
+            prepared, manifest, source_receipt, b"t" * 32, deadline=time.monotonic() + 10
+        )
+        binding, descriptor = lifecycle.running_command_binding(prepared, deadline=time.monotonic() + 10)
+        token = issue_command_grant(b"t" * 32, b"g" * 32, ticket, binding, descriptor)
+        grant = verify(b"g" * 32, token, descriptor["argv"], ".")
+        finding = {
+            "type": "finding",
+            "ruleId": "test-name-verifies-claim",
+            "docs": None,
+            "severity": "warning",
+            "messageId": "candidate",
+            "file": "a.py",
+            "line": 1,
+            "endLine": 1,
+            "subject": "private subject",
+            "subjectSource": "test",
+            "value": 0.9,
+            "at": 0.5,
+            "margin": 1.8,
+            "confidence": None,
+        }
+        summary = {
+            "type": "summary",
+            "verdicts": 1,
+            "reported": 1,
+            "candidates": 1,
+            "unsure": 0,
+            "missing": 0,
+            "requests": 1,
+            "inputTokens": 10,
+            "usd": 0.000001,
+            "cached": 0,
+            "failures": 0,
+            "complete": True,
+        }
+        if os.environ.get("AIAGENT_NTLINT_ARTIFACT_E2E") == "1":
+            from test_ntlint_cli_fixture import _run_fixture
+
+            cli = _run_fixture(fail=False, source=tmp_path / "repo", target="a.py")
+            assert cli.returncode == 0
+            output = cli.stdout
+        else:
+            output = "\n".join(json.dumps(item) for item in (finding, summary))
+        result = {
+            "status": "EXITED",
+            "executionId": prepared.id,
+            "attemptId": prepared.attempt_id,
+            "exitCode": 0,
+            "timedOut": False,
+            "truncated": False,
+            "stdout": output,
+            "stderr": "",
+        }
+        body, proof = sign_command_receipt(b"r" * 32, grant, binding, descriptor, result)
+        artifact = pack_ntlint_report_artifact(body, proof, output)
+        validator = NtlintArtifactVerifier(
+            claim,
+            prepared,
+            manifest,
+            binding,
+            descriptor,
+            recipe,
+            b"r" * 32,
+            max_input_tokens=1000,
+            max_cost_micro_usd=1000,
+        )
+        store = PostgresExecutionArtifactStore(
+            dbs["tool_gateway"],
+            claim,
+            KeyRing.single(b"k" * 32, "fixture"),
+            capture=capture,
+            index=validator,
+            artifact_kind="ntlint",
+        )
+        with tempfile.TemporaryFile(dir=tmp_path) as f:
+            f.write(artifact)
+            f.flush()
+            fd = os.open(f"/proc/self/fd/{f.fileno()}", os.O_RDONLY)
+            try:
+                signature = sign_capture(
+                    b"c" * 32,
+                    grant,
+                    binding,
+                    fd,
+                    expected_sha256=hashlib.sha256(artifact).hexdigest(),
+                    size=len(artifact),
+                    deadline=time.monotonic() + 10,
+                )
+                lifecycle.finish(prepared.id, fd, signature, deadline=time.monotonic() + 10)
+                ref = store.publish(prepared.id, fd, signature, deadline=time.monotonic() + 10)
+            finally:
+                os.close(fd)
+        assert ref.coverage == "PARTIAL" and ref.sha256 == hashlib.sha256(artifact).hexdigest()
+        stored = dbs["owner"].one(
+            "SELECT ciphertext FROM agent.execution_artifacts WHERE tenant_id=%s AND id=%s",
+            (claim.tenant_id, ref.id),
+        )
+        assert b"subject" not in bytes(stored["ciphertext"])
+        scope = ProjectScope(
+            claim.tenant_id,
+            claim.owner_user_id,
+            "project",
+            snapshot.workspace_id,
+            "fixture/repo",
+            "feature",
+            snapshot.commit,
+            str(snapshot.revision),
+        )
+        run = RunFence(
+            claim.task_id,
+            claim.run_id,
+            claim.goal_revision,
+            claim.lease_epoch,
+            claim.restore_incarnation,
+            claim.worker_ref,
+        )
+        loader = NtlintArtifactLoader(claim, prepared, lifecycle, store, validator)
+        report = loader(scope, run, snapshot.commit)
+        assert report.status == "REVIEW_REQUIRED" and report.findings[0].file == "a.py"
+        assert not hasattr(report.findings[0], "subject")
+        evidence = loader.load_evidence(scope, run, snapshot.commit)
+        assert evidence.report == report and evidence.artifact_id == ref.id and evidence.artifact_sha256 == ref.sha256
+        assert (evidence.execution_id, evidence.attempt_id) == (prepared.id, prepared.attempt_id)
+        assert evidence.receipt_sha256 == hashlib.sha256(body).hexdigest()
+        assert evidence.receipt_proof_sha256 == hashlib.sha256(proof).hexdigest()
+        assert evidence.tool_version == "0.1.1" and evidence.selected_paths == ("a.py",)
+        fresh = ExecutionLifecycle(dbs["tool_gateway"], claim, capture)
+        rehydrated, recovered_binding, recovered_descriptor = fresh.published_command_binding(
+            prepared.id, deadline=time.monotonic() + 10
+        )
+        assert rehydrated == prepared and recovered_binding == binding and recovered_descriptor == descriptor
+        recovered_validator = NtlintArtifactVerifier(
+            claim,
+            rehydrated,
+            manifest,
+            recovered_binding,
+            recovered_descriptor,
+            recipe,
+            b"r" * 32,
+            max_input_tokens=1000,
+            max_cost_micro_usd=1000,
+        )
+        assert (
+            NtlintArtifactLoader(claim, rehydrated, fresh, store, recovered_validator)(scope, run, snapshot.commit)
+            == report
+        )
+        # Real encrypted Artifact loader -> reviewer seam, with independent
+        # test-only reviewers. No required test is supplied, so gate stays shut.
+        auth = MockAuthority(scope, run)
+        git_port = MockGitProvider(scope, auth)
+        git_port.heads[(scope.repository, scope.branch, scope.workspace_id)] = snapshot.commit
+        cycle_store = MemoryCycleStore()
+        cycle_store.create(
+            Cycle(
+                "review-cycle",
+                scope,
+                run,
+                Phase.COMMITTED,
+                "change",
+                plan=TaskPlan("plan", "change", ("unit",), 1),
+                commit=CommitEvidence("0" * 40, snapshot.commit, "a" * 64, "artifact", "receipt"),
+            )
+        )
+        workflow = DevelopmentWorkflow(
+            runs=auth,
+            reviewers=auth,
+            workspaces=auth,
+            gateway=auth,
+            sandbox=MockSandbox(),
+            git=git_port,
+            store=cycle_store,
+        )
+        seen = []
+
+        def review(cycle, hint, role):
+            seen.append((role, hint.source_sha, hint.findings[0].file))
+            return ReviewVerdict(f"task-{role}", role, cycle.commit.commit_sha, True, f"review-{role}")
+
+        specs = tuple(
+            ReviewerCheckSpec(
+                role,
+                f"task-{role}",
+                lambda c, r=role: ReviewVerdict(f"task-{r}", r, c.commit.commit_sha, True, "review"),
+                lambda c, h, r=role: review(c, h, r),
+            )
+            for role in ("functional", "security", "ui-e2e")
+        )
+        reviewed = MultiReviewerRunner(workflow, specs, ntlint_loader=loader).run_review_round(scope, "review-cycle")
+        assert len(seen) == 3 and reviewed.phase == Phase.REVIEWING
+        assert all(not item.findings for item in reviewed.reviews)
+        with pytest.raises(ExecutionArtifactError):
+            loader(replace(scope, owner_user_id="other"), run, snapshot.commit)
+        with pytest.raises(ExecutionArtifactError):
+            loader(scope, run, "0" * 40)
+        with pytest.raises(ExecutionArtifactError):
+            loader(scope, replace(run, lease_epoch=run.lease_epoch + 1), snapshot.commit)
+        wrong_domain = PostgresExecutionArtifactStore(
+            dbs["tool_gateway"], claim, KeyRing.single(b"k" * 32, "fixture"), capture=capture, index=validator
+        )
+        with pytest.raises(ExecutionArtifactError, match="ARTIFACT_INTEGRITY"):
+            wrong_domain.fetch(prepared.id, deadline=time.monotonic() + 10)
+        stale = ExecutionLifecycle(dbs["tool_gateway"], replace(claim, lease_epoch=claim.lease_epoch + 1), capture)
+        with pytest.raises(FencedOut):
+            stale.check_snapshot_target(
+                scope.workspace_id, snapshot.revision, snapshot.commit, deadline=time.monotonic() + 10
+            )
+        dbs["owner"].one(
+            "UPDATE agent.execution_artifacts SET created_at=clock_timestamp()-interval '2 minutes', "
+            "expires_at=clock_timestamp()-interval '1 minute' WHERE tenant_id=%s AND id=%s RETURNING id",
+            (claim.tenant_id, ref.id),
+        )
+        with pytest.raises(ExecutionArtifactError):
+            loader(scope, run, snapshot.commit)
+        with pytest.raises(ExecutionArtifactError):
+            fresh.published_command_binding(prepared.id, deadline=time.monotonic() + 10)
+        dbs["owner"].one(
+            "UPDATE agent.execution_artifacts SET expires_at=clock_timestamp()+interval '1 hour', "
+            "revoked_at=clock_timestamp() WHERE tenant_id=%s AND id=%s RETURNING id",
+            (claim.tenant_id, ref.id),
+        )
+        with pytest.raises(ExecutionArtifactError):
+            loader(scope, run, snapshot.commit)
+
+    prepared_execution_fixture(dbs, setup, on_prepared=publish, expected_state="PUBLISHED", ntlint_scan=True)
