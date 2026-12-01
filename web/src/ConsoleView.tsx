@@ -7,6 +7,7 @@ import {
   type BrowserSessionItem,
   type CampaignItem,
   type CapabilityItem,
+  type ConnectorProviderItem,
   type ConsentItem,
   type ContextPolicyItem,
   type DevCycleItem,
@@ -29,17 +30,19 @@ import AutomationAndNotifyPanel from "./components/AutomationAndNotifyPanel";
 import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
 import CapabilitiesBanner from "./components/CapabilitiesBanner";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
+import ConnectorPanel from "./components/ConnectorPanel";
 import DevelopmentPanel from "./components/DevelopmentPanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab = "tasks" | "memory" | "browser" | "automation" | "development";
+type SubTab = "tasks" | "memory" | "browser" | "automation" | "connectors" | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
   ["tasks", "Tasks・承認"],
   ["memory", "Memory・Policy"],
   ["browser", "Browser Takeover"],
   ["automation", "Automation・通知"],
+  ["connectors", "Connectors"],
   ["development", "Development・自律開発"],
 ];
 
@@ -156,6 +159,9 @@ export default function ConsoleView() {
   const [devDesigns, setDevDesigns] = useState<DevDesignDecisionItem[]>([]);
   const [devDebugFindings, setDevDebugFindings] = useState<DevDebugFindingItem[]>([]);
   const [devPrRecords, setDevPrRecords] = useState<DevPrRecordItem[]>([]);
+  const [connectorsEnabled, setConnectorsEnabled] = useState(false);
+  const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
+  const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
 
   const csrfRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -175,6 +181,7 @@ export default function ConsoleView() {
     memory: null,
     browser: null,
     automation: null,
+    connectors: null,
     development: null,
   });
 
@@ -221,6 +228,9 @@ export default function ConsoleView() {
     setDevDesigns([]);
     setDevDebugFindings([]);
     setDevPrRecords([]);
+    setConnectorsEnabled(false);
+    setConnectorsDisabledReason(null);
+    setConnectorProviders([]);
   }, []);
 
   const apiFetch = useMemo(
@@ -265,10 +275,13 @@ export default function ConsoleView() {
       apiFetch<{ capabilities: CapabilityItem[] }>("/v1/step4/capabilities", { signal: ctrl.signal }),
       apiFetch<{ items: DevProjectItem[] }>("/v1/development/projects", { signal: ctrl.signal }),
       apiFetch<{ items: DevCycleItem[] }>("/v1/development/cycles", { signal: ctrl.signal }),
+      apiFetch<{ enabled: boolean; reason?: string; providers: ConnectorProviderItem[] }>("/v1/connectors/providers", {
+        signal: ctrl.signal,
+      }),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes] = settled;
+    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes] = settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
     if (cRes.status === "fulfilled") setCampaigns(cRes.value.items);
@@ -279,6 +292,11 @@ export default function ConsoleView() {
     if (capRes.status === "fulfilled") setCapabilities(capRes.value.capabilities);
     if (devProjRes.status === "fulfilled") setDevProjects(devProjRes.value.items);
     if (devCycRes.status === "fulfilled") setDevCycles(devCycRes.value.items);
+    if (connRes.status === "fulfilled") {
+      setConnectorsEnabled(Boolean(connRes.value.enabled));
+      setConnectorsDisabledReason(connRes.value.reason ?? null);
+      setConnectorProviders(Array.isArray(connRes.value.providers) ? connRes.value.providers : []);
+    }
 
     const partialFailures = settled
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")
@@ -1158,6 +1176,59 @@ export default function ConsoleView() {
             onMarkRead={(notificationId) =>
               runAction("通知を既読 (READ) にしました。", async () => {
                 await apiFetch(`/v1/notifications/${notificationId}/read`, { method: "POST" });
+                await refreshWorkspace();
+              })
+            }
+          />
+        )}
+
+        {subTab === "connectors" && (
+          <ConnectorPanel
+            authenticated={Boolean(session)}
+            busy={busy}
+            enabled={connectorsEnabled}
+            disabledReason={connectorsDisabledReason}
+            providers={connectorProviders}
+            onStageProvider={(providerId) =>
+              runAction(`Connector ${providerId} を Stage しました。`, async () => {
+                await apiFetch("/v1/connectors/manifests/stage", {
+                  method: "POST",
+                  body: JSON.stringify({ providerId }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onEnableProvider={(providerId) =>
+              runAction(`Connector ${providerId} を有効化しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/enable`, {
+                  method: "POST",
+                });
+                await refreshWorkspace();
+              })
+            }
+            onDisableProvider={(providerId) =>
+              runAction(`Connector ${providerId} を無効化しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/disable`, {
+                  method: "POST",
+                });
+                await refreshWorkspace();
+              })
+            }
+            onRevokeProvider={(providerId) =>
+              runAction(`Connector ${providerId} の資格情報を失効 (REVOKED) しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/revoke`, {
+                  method: "POST",
+                  body: JSON.stringify({ revokeManifest: false }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onTestProvider={(providerId) =>
+              runAction(`Connector ${providerId} 接続テストを実行しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/test`, {
+                  method: "POST",
+                  body: JSON.stringify({}),
+                });
                 await refreshWorkspace();
               })
             }

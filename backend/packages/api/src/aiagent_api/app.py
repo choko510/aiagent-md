@@ -455,6 +455,9 @@ def create_app(
     web_dist_dir: Path | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
+    connector_service: Any = None,
+    connector_transport: Any = None,
+    connector_permit_issuer: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -2407,6 +2410,18 @@ def create_app(
         dev_github_client=dev_github_client,
         dev_debug_probe_fn=dev_debug_probe_fn,
         tool_gateway=tool_gateway,
+    )
+
+    from .connector_routes import register_connector_routes
+
+    register_connector_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        egress_proxy=egress_proxy,
+        connector_service=connector_service,
+        connector_transport=connector_transport,
+        connector_permit_issuer=connector_permit_issuer,
     )
 
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)

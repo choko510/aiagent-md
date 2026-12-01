@@ -631,6 +631,7 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
+                from aiagent_connectors.service import connector_availability_decision
                 from aiagent_multimodal.limits import mmi_availability_decision
 
                 multimodal_main = (
@@ -639,12 +640,19 @@ class ToolGateway:
                     and "multimodal" in self.executors
                     and mmi_availability_decision(profile=config.profile())[0]
                 )
+                connector_main = (
+                    stream == "main"
+                    and tool == "connector_invoke_readonly"
+                    and "connector" in self.executors
+                    and connector_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
                     and mcp_context is None
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
                     and not multimodal_main
+                    and not connector_main
                 ):
                     return self._finish_denied(
                         c,
@@ -1315,6 +1323,17 @@ class ToolGateway:
         executor = self.executors.get("multimodal")
         list_fn = getattr(executor, "list_run_artifacts", None)
         if not callable(list_fn) or config.profile() == "production":
+            return []
+        result = list_fn(claim)
+        return result if isinstance(result, list) else []
+
+    def list_run_connectors(self, claim: Claim) -> list[dict[str, Any]]:
+        """List published read-only connector metadata scoped to this Claim's owner and workspace."""
+        from aiagent_connectors.service import connector_availability_decision
+
+        executor = self.executors.get("connector")
+        list_fn = getattr(executor, "list_run_connectors", None)
+        if not callable(list_fn) or not connector_availability_decision(profile=config.profile())[0]:
             return []
         result = list_fn(claim)
         return result if isinstance(result, list) else []

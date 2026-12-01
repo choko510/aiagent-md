@@ -381,4 +381,13 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
+    from aiagent_connectors.credentials import CredentialVaultCrypto
+    from aiagent_connectors.service import connector_availability_decision
+
+    conn_ok, _ = connector_availability_decision(profile=config.profile())
+    if db is not None and conn_ok:
+        from .connector_executor import ConnectorToolExecutor
+
+        crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
+        out["connector"] = ConnectorToolExecutor(db, proxy_url=proxy_url, crypto=crypto)
     return out

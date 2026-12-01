@@ -378,6 +378,29 @@ class ModelGateway:
         ).fetchone()
         return row is not None
 
+    def _connector_tool_allowed(self, c: Any, claim: Claim, workspace_id: str) -> bool:
+        from aiagent_connectors.service import connector_availability_decision
+
+        if not connector_availability_decision(profile=config.profile())[0]:
+            return False
+        c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
+        c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (claim.owner_user_id,))
+        if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+            return False
+        row = c.execute(
+            "SELECT 1 FROM agent.connector_manifests m"
+            " LEFT JOIN agent.connector_connections cc"
+            "   ON cc.tenant_id=m.tenant_id AND cc.owner_user_id=m.owner_user_id"
+            "  AND cc.workspace_id=m.workspace_id AND cc.provider_id=m.provider_id"
+            " WHERE m.tenant_id=%s AND m.owner_user_id=%s AND m.workspace_id=%s"
+            " AND m.stage='published' AND m.tos_approved=true AND m.compliance_expires_at > clock_timestamp()"
+            " AND (cc.enabled IS NULL OR cc.enabled=true)"
+            " AND (cc.status IS NULL OR cc.status <> 'revoked')"
+            " LIMIT 1",
+            (claim.tenant_id, claim.owner_user_id, workspace_id),
+        ).fetchone()
+        return row is not None
+
     def _admit(
         self,
         req: SealedModelRequest,
@@ -439,6 +462,12 @@ class ModelGateway:
                     and self._multimodal_tool_allowed(c, req.claim, str(task["workspace_id"]))
                 ):
                     surface.add("ingest_file_readonly")
+                if (
+                    req.stream == "main"
+                    and "connector_invoke_readonly" in req.tools
+                    and self._connector_tool_allowed(c, req.claim, str(task["workspace_id"]))
+                ):
+                    surface.add("connector_invoke_readonly")
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"

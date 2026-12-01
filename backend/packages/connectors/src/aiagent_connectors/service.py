@@ -1,0 +1,584 @@
+"""Connector Framework Service Facade & Production Availability Gate (AI-05)."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+
+from aiagent_core import config
+from aiagent_domain import uuid7
+from aiagent_domain.canonical import sha256_bytes
+
+from .adapters import BUILTIN_ADAPTERS, BUILTIN_STATIC_MANIFESTS
+from .contracts import (
+    ConnectionRecord,
+    ConnectorError,
+    ConnectorExecutionContext,
+    ConnectorManifest,
+    ConnectorScope,
+    CredentialAccessError,
+    ManifestLifecycleRecord,
+    NormalizedObservation,
+    normalize_origin_parts,
+    redact_connector_text,
+    utc_now_iso,
+)
+from .credentials import (
+    CredentialBrokerPort,
+    CredentialVaultCrypto,
+    OAuthPkceFlowManager,
+    RefusingConnectorCredentialBroker,
+    SecretMaterial,
+    VaultConnectorCredentialBroker,
+)
+from .dispatcher import (
+    ConnectorAdapterPort,
+    ConnectorDispatcher,
+    ConnectorEgressTransport,
+    EgressDestination,
+    ForwardProxyConnectorTransport,
+    PermitIssuer,
+)
+from .registry import ConnectorRegistry
+from .store import ConnectorStore, InMemoryConnectorStore
+
+
+def connector_availability_decision(profile: str | None = None) -> tuple[bool, str]:
+    """Fail-closed gate: default-off unless AIAGENT_CONNECTORS_ENABLED=1 AND production is attested."""
+    raw = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower()
+    if raw not in {"1", "true", "yes", "on"}:
+        return False, "CONNECTORS_DISABLED"
+    prof = profile or config.profile()
+    if prof == "production":
+        att = config.isolation_attestation()
+        if not all(att.get(k) is True for k in config.REQUIRED_ATTESTATION):
+            return False, "CONNECTORS_PRODUCTION_UNATTESTED"
+        proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY", "").strip() or os.environ.get("EGRESS_PROXY_URL", "").strip()
+        if not proxy_url:
+            return False, "CONNECTORS_EGRESS_PROXY_REQUIRED"
+        if CredentialVaultCrypto.from_env(allow_ephemeral_test_key=False) is None:
+            return False, "CONNECTORS_VAULT_KEY_REQUIRED"
+    return True, "OK"
+
+
+class ConnectorService:
+    """Cohesive application service for AI-05 Connector Framework control & data planes."""
+
+    def __init__(
+        self,
+        *,
+        store: ConnectorStore | None = None,
+        crypto: CredentialVaultCrypto | None = None,
+        broker: CredentialBrokerPort | None = None,
+        transport: ConnectorEgressTransport | None = None,
+        registry: ConnectorRegistry | None = None,
+        static_manifests: Sequence[ConnectorManifest] | None = None,
+        adapters: dict[str, ConnectorAdapterPort] | None = None,
+        allow_insecure_for_tests: bool = False,
+    ) -> None:
+        self.store = store or InMemoryConnectorStore()
+        self.crypto = crypto
+        if broker is not None:
+            self.broker: CredentialBrokerPort = broker
+        elif crypto is not None:
+            self.broker = VaultConnectorCredentialBroker(self.store, crypto)
+        else:
+            self.broker = RefusingConnectorCredentialBroker()
+        self.oauth: OAuthPkceFlowManager | None = (
+            OAuthPkceFlowManager(self.store, crypto, self.broker) if crypto is not None else None
+        )
+        self.registry = registry or ConnectorRegistry(
+            self.store,
+            list(static_manifests) if static_manifests is not None else BUILTIN_STATIC_MANIFESTS,
+            allow_insecure_for_tests=allow_insecure_for_tests,
+        )
+        self.transport: ConnectorEgressTransport = transport or ForwardProxyConnectorTransport()
+        self.dispatcher = ConnectorDispatcher(
+            registry=self.registry,
+            store=self.store,
+            broker=self.broker,
+            transport=self.transport,
+            adapters=adapters or dict(BUILTIN_ADAPTERS),
+        )
+
+    def _find_manifest(self, scope: ConnectorScope, provider_id: str) -> ConnectorManifest:
+        pair = self.store.get_manifest_record(scope, provider_id)
+        if pair is not None:
+            return pair[0]
+        static = self.registry.get_static_manifest(provider_id)
+        if static is not None:
+            return static
+        raise ConnectorError("PROVIDER_NOT_FOUND", f"unknown connector provider {provider_id}", http_status=404)
+
+    def list_providers(self, scope: ConnectorScope) -> list[dict[str, Any]]:
+        return self.registry.list_providers(scope)
+
+    def list_published_for_run(self, scope: ConnectorScope) -> list[dict[str, Any]]:
+        """List published, enabled read-only connector operations safe for runtime model context."""
+        providers = self.registry.list_providers(scope)
+        ready_items: list[dict[str, Any]] = []
+        for item in providers:
+            if item.get("stage") != "published":
+                continue
+            elig = str(item.get("eligibility") or "")
+            if elig in ("disabled", "auth_revoked", "tos_unknown"):
+                continue
+            ops = item.get("operations") or []
+            if not ops:
+                continue
+            ready_items.append(
+                {
+                    "providerId": item["providerId"],
+                    "displayName": item["displayName"],
+                    "version": item["version"],
+                    "origin": item["origin"],
+                    "eligibility": elig,
+                    "operations": ops,
+                }
+            )
+        return ready_items
+
+    def stage_manifest(
+        self, scope: ConnectorScope, provider_or_manifest: str | ConnectorManifest | Mapping[str, Any]
+    ) -> ManifestLifecycleRecord:
+        return self.registry.stage(scope, provider_or_manifest)
+
+    def review_manifest(
+        self,
+        scope: ConnectorScope,
+        provider_id: str,
+        version: str,
+        *,
+        approved: bool,
+        reviewer_id: str,
+        expected_digest: str,
+        tos_approved: bool = True,
+    ) -> ManifestLifecycleRecord:
+        return self.registry.review(
+            scope,
+            provider_id,
+            version,
+            approved=approved,
+            reviewer_id=reviewer_id,
+            expected_digest=expected_digest,
+            tos_approved=tos_approved,
+        )
+
+    def activate_manifest(
+        self,
+        scope: ConnectorScope,
+        provider_id: str,
+        version: str,
+        *,
+        expected_digest: str,
+        expected_revision: int,
+    ) -> ManifestLifecycleRecord:
+        return self.registry.activate(
+            scope,
+            provider_id,
+            version,
+            expected_digest=expected_digest,
+            expected_revision=expected_revision,
+        )
+
+    def publish_manifest(
+        self,
+        scope: ConnectorScope,
+        provider_id: str,
+        version: str,
+        *,
+        expected_digest: str,
+        expected_revision: int,
+    ) -> ManifestLifecycleRecord:
+        return self.registry.publish(
+            scope,
+            provider_id,
+            version,
+            expected_digest=expected_digest,
+            expected_revision=expected_revision,
+        )
+
+    def publish_staged_manifest(
+        self,
+        scope: ConnectorScope,
+        provider_or_manifest: str | ConnectorManifest | Mapping[str, Any],
+        *,
+        reviewer_id: str,
+        tos_approved: bool = True,
+    ) -> ManifestLifecycleRecord:
+        """Explicit convenience pipeline executing stage -> review -> activate -> publish sequentially."""
+        staged = self.stage_manifest(scope, provider_or_manifest)
+        if staged.stage == "published":
+            return staged
+        reviewed = self.review_manifest(
+            scope,
+            staged.provider_id,
+            staged.version,
+            approved=True,
+            reviewer_id=reviewer_id,
+            expected_digest=staged.manifest_digest,
+            tos_approved=tos_approved,
+        )
+        activated = self.activate_manifest(
+            scope,
+            reviewed.provider_id,
+            reviewed.version,
+            expected_digest=reviewed.manifest_digest,
+            expected_revision=reviewed.activation_revision,
+        )
+        return self.publish_manifest(
+            scope,
+            activated.provider_id,
+            activated.version,
+            expected_digest=activated.manifest_digest,
+            expected_revision=activated.activation_revision,
+        )
+
+    def bind_credential(
+        self,
+        scope: ConnectorScope,
+        *,
+        provider_id: str,
+        material: SecretMaterial,
+        granted_scopes: Sequence[str],
+        expires_at: str | None = None,
+        enable: bool = True,
+    ) -> ConnectionRecord:
+        manifest = self._find_manifest(scope, provider_id)
+        allowed_scopes = {op.scope for op in manifest.operations}
+        if manifest.oauth_config is not None:
+            allowed_scopes |= set(manifest.oauth_config.allowed_scopes)
+        req_scopes = tuple(str(s) for s in granted_scopes if str(s).strip())
+        if not req_scopes or not set(req_scopes).issubset(allowed_scopes):
+            raise CredentialAccessError(
+                "EXCESSIVE_SCOPE", "granted_scopes must be subset of manifest allowed scopes", http_status=403
+            )
+        meta = self.broker.store_secret(
+            scope,
+            provider_id=manifest.provider_id,
+            bound_origin=manifest.origin,
+            granted_scopes=req_scopes,
+            material=material,
+            expires_at=expires_at,
+        )
+        ts = utc_now_iso()
+        existing = self.store.get_connection(scope, manifest.provider_id)
+        conn = ConnectionRecord(
+            id=existing.id if existing is not None else f"conn_{uuid7()}",
+            tenant_id=scope.tenant_id,
+            owner_user_id=scope.owner_user_id,
+            workspace_id=scope.workspace_id,
+            provider_id=manifest.provider_id,
+            credential_ref=meta.credential_ref,
+            credential_type=material.credential_type,
+            bound_origin=manifest.origin,
+            granted_scopes=meta.granted_scopes,
+            status="active",
+            enabled=enable,
+            last_error_code=None,
+            last_health_at=existing.last_health_at if existing is not None else None,
+            last_observed_at=existing.last_observed_at if existing is not None else None,
+            version=(existing.version + 1) if existing is not None else 1,
+            created_at=existing.created_at if existing is not None else ts,
+            updated_at=ts,
+        )
+        return self.store.upsert_connection(scope, conn)
+
+    def enable_provider(self, scope: ConnectorScope, provider_id: str) -> ConnectionRecord:
+        manifest = self._find_manifest(scope, provider_id)
+        ts = utc_now_iso()
+        existing = self.store.get_connection(scope, provider_id)
+        needs_cred = any(op.credential_type != "none" for op in manifest.operations if op.read_only)
+        if existing is not None:
+            if existing.status == "revoked":
+                raise CredentialAccessError(
+                    "AUTH_REVOKED", "revoked connector requires fresh authorization", http_status=409
+                )
+            next_status = existing.status
+            if needs_cred and not existing.credential_ref:
+                next_status = "auth_required"
+            elif not needs_cred:
+                next_status = "active"
+            conn = existing.model_copy(
+                update={
+                    "enabled": True,
+                    "status": next_status,
+                    "version": existing.version + 1,
+                    "updated_at": ts,
+                }
+            )
+            return self.store.upsert_connection(scope, conn)
+        cred_type = manifest.operations[0].credential_type
+        conn = ConnectionRecord(
+            id=f"conn_{uuid7()}",
+            tenant_id=scope.tenant_id,
+            owner_user_id=scope.owner_user_id,
+            workspace_id=scope.workspace_id,
+            provider_id=manifest.provider_id,
+            credential_ref=None,
+            credential_type=cred_type,
+            bound_origin=manifest.origin,
+            granted_scopes=() if needs_cred else (manifest.operations[0].scope,),
+            status="auth_required" if needs_cred else "active",
+            enabled=True,
+            version=1,
+            created_at=ts,
+            updated_at=ts,
+        )
+        return self.store.upsert_connection(scope, conn)
+
+    def disable_provider(self, scope: ConnectorScope, provider_id: str) -> ConnectionRecord:
+        manifest = self._find_manifest(scope, provider_id)
+        ts = utc_now_iso()
+        existing = self.store.get_connection(scope, provider_id)
+        if existing is None:
+            conn = ConnectionRecord(
+                id=f"conn_{uuid7()}",
+                tenant_id=scope.tenant_id,
+                owner_user_id=scope.owner_user_id,
+                workspace_id=scope.workspace_id,
+                provider_id=manifest.provider_id,
+                credential_ref=None,
+                credential_type=manifest.operations[0].credential_type,
+                bound_origin=manifest.origin,
+                granted_scopes=(),
+                status="disconnected",
+                enabled=False,
+                version=1,
+                created_at=ts,
+                updated_at=ts,
+            )
+            return self.store.upsert_connection(scope, conn)
+        conn = existing.model_copy(update={"enabled": False, "version": existing.version + 1, "updated_at": ts})
+        return self.store.upsert_connection(scope, conn)
+
+    def revoke_provider(
+        self, scope: ConnectorScope, provider_id: str, *, revoke_manifest: bool = False
+    ) -> dict[str, Any]:
+        ts = utc_now_iso()
+        conn = self.store.get_connection(scope, provider_id)
+        revoked_cred = False
+        if conn is not None:
+            if conn.credential_ref:
+                self.broker.revoke(scope, conn.credential_ref)
+                revoked_cred = True
+            updated = conn.model_copy(
+                update={
+                    "status": "revoked",
+                    "enabled": False,
+                    "revoked_at": ts,
+                    "version": conn.version + 1,
+                    "updated_at": ts,
+                }
+            )
+            self.store.upsert_connection(scope, updated)
+        manifest_count = 0
+        if revoke_manifest:
+            manifest_count = self.registry.revoke(scope, provider_id, now_iso=ts)
+        return {
+            "providerId": provider_id,
+            "credentialRevoked": revoked_cred,
+            "manifestsRevoked": manifest_count,
+            "revokedAt": ts,
+        }
+
+    def get_connection_status(self, scope: ConnectorScope, provider_id: str) -> dict[str, Any]:
+        items = [p for p in self.list_providers(scope) if p["providerId"] == provider_id]
+        if not items:
+            raise ConnectorError("PROVIDER_NOT_FOUND", f"unknown provider {provider_id}", http_status=404)
+        return items[0]
+
+    def start_oauth(
+        self,
+        scope: ConnectorScope,
+        *,
+        provider_id: str,
+        redirect_uri: str,
+        requested_scopes: Sequence[str],
+    ) -> dict[str, Any]:
+        if self.oauth is None:
+            raise CredentialAccessError("UNAVAILABLE", "connector vault key unavailable", http_status=503)
+        manifest = self._find_manifest(scope, provider_id)
+        return self.oauth.start_authorization(
+            scope,
+            manifest=manifest,
+            redirect_uri=redirect_uri,
+            requested_scopes=tuple(requested_scopes),
+        )
+
+    async def complete_oauth(
+        self,
+        scope: ConnectorScope,
+        *,
+        provider_id: str,
+        state: str,
+        code: str,
+        redirect_uri: str,
+        permit_issuer: PermitIssuer | None = None,
+        exchange_fn: Callable[[str, str, str, str], Awaitable[dict[str, Any]]] | None = None,
+    ) -> ConnectionRecord:
+        if self.oauth is None:
+            raise CredentialAccessError("UNAVAILABLE", "connector vault key unavailable", http_status=503)
+        manifest = self._find_manifest(scope, provider_id)
+        eff_exchange = exchange_fn
+        if eff_exchange is None and permit_issuer is not None and manifest.oauth_config is not None:
+            oauth_cfg = manifest.oauth_config
+            u = urlsplit(oauth_cfg.token_url)
+            scheme, host, port, token_origin = normalize_origin_parts(
+                f"{u.scheme}://{u.netloc}",
+                allow_insecure_for_tests=manifest.allow_insecure_for_tests or oauth_cfg.allow_insecure_for_tests,
+            )
+            token_path = f"{u.path or '/'}?{u.query}" if u.query else (u.path or "/")
+            host_net = f"[{host}]" if ":" in host else host
+            default_port = 443 if scheme == "https" else 80
+            host_hdr = host_net if port == default_port else f"{host_net}:{port}"
+
+            async def _sentinel_exchange(token_url: str, auth_code: str, redir: str, verifier: str) -> dict[str, Any]:
+                form_bytes = urlencode(
+                    {
+                        "grant_type": "authorization_code",
+                        "code": auth_code,
+                        "redirect_uri": redir,
+                        "code_verifier": verifier,
+                    }
+                ).encode("utf-8")
+                dest = EgressDestination(
+                    scheme=scheme,
+                    host=host,
+                    port=port,
+                    method="POST",
+                    target_path=token_path,
+                    body_sha256=sha256_bytes(form_bytes),
+                )
+                permit = permit_issuer(dest)
+                if inspect.isawaitable(permit):
+                    permit = await permit
+                resp = await self.transport.send(
+                    method="POST",
+                    target_url=token_url,
+                    host_header=host_hdr,
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                    body=form_bytes,
+                    timeout_s=10.0,
+                    max_response_bytes=65_536,
+                    permit=str(permit),
+                    expected_origin=token_origin,
+                    allow_insecure_for_tests=manifest.allow_insecure_for_tests or oauth_cfg.allow_insecure_for_tests,
+                )
+                if resp.status >= 400:
+                    raise CredentialAccessError(
+                        "AUTH_REQUIRED", f"OAuth token exchange HTTP {resp.status}", http_status=401
+                    )
+                return dict(json.loads(resp.body.decode("utf-8", "strict")))
+
+            eff_exchange = _sentinel_exchange
+
+        meta = await self.oauth.complete_callback(
+            scope,
+            manifest=manifest,
+            state=state,
+            code=code,
+            redirect_uri=redirect_uri,
+            exchange_fn=eff_exchange,
+        )
+        ts = utc_now_iso()
+        existing = self.store.get_connection(scope, manifest.provider_id)
+        conn = ConnectionRecord(
+            id=existing.id if existing is not None else f"conn_{uuid7()}",
+            tenant_id=scope.tenant_id,
+            owner_user_id=scope.owner_user_id,
+            workspace_id=scope.workspace_id,
+            provider_id=manifest.provider_id,
+            credential_ref=meta.credential_ref,
+            credential_type="oauth2",
+            bound_origin=manifest.origin,
+            granted_scopes=meta.granted_scopes,
+            status="active",
+            enabled=True,
+            last_error_code=None,
+            last_health_at=existing.last_health_at if existing is not None else None,
+            last_observed_at=existing.last_observed_at if existing is not None else None,
+            version=(existing.version + 1) if existing is not None else 1,
+            created_at=existing.created_at if existing is not None else ts,
+            updated_at=ts,
+        )
+        return self.store.upsert_connection(scope, conn)
+
+    async def test_connection(
+        self,
+        scope: ConnectorScope,
+        ctx: ConnectorExecutionContext,
+        *,
+        provider_id: str,
+        operation_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        initial_permit: str | None = None,
+        permit_issuer: PermitIssuer | None = None,
+    ) -> dict[str, Any]:
+        manifest = self._find_manifest(scope, provider_id)
+        op_id = operation_id or next(
+            op.operation_id for op in manifest.operations if op.read_only and op.enabled_by_default
+        )
+        bounded_ctx = ctx.model_copy(update={"max_pages_override": 1, "max_items_override": 5})
+        try:
+            obs = await self.dispatcher.execute(
+                scope,
+                bounded_ctx,
+                provider_id=provider_id,
+                operation_id=op_id,
+                arguments=arguments or {},
+                initial_permit=initial_permit,
+                permit_issuer=permit_issuer,
+            )
+            now_iso = utc_now_iso()
+            healthy = obs.status in ("ok", "partial")
+            self.store.update_connection_health(
+                scope,
+                provider_id,
+                status="active" if healthy else ("auth_required" if obs.status == "auth_required" else "unhealthy"),
+                last_error_code=obs.error_code,
+                last_health_at=now_iso,
+            )
+            return {
+                "providerId": provider_id,
+                "operationId": op_id,
+                "ok": healthy,
+                "status": obs.status,
+                "errorCode": obs.error_code,
+                "checkedAt": now_iso,
+            }
+        except ConnectorError as exc:
+            now_iso = utc_now_iso()
+            self.store.update_connection_health(
+                scope,
+                provider_id,
+                status="auth_required" if isinstance(exc, CredentialAccessError) else "unhealthy",
+                last_error_code=redact_connector_text(exc.code),
+                last_health_at=now_iso,
+            )
+            raise
+
+    async def invoke_readonly(
+        self,
+        scope: ConnectorScope,
+        ctx: ConnectorExecutionContext,
+        *,
+        provider_id: str,
+        operation_id: str,
+        arguments: dict[str, Any],
+        initial_permit: str | None = None,
+        permit_issuer: PermitIssuer | None = None,
+    ) -> NormalizedObservation:
+        return await self.dispatcher.execute(
+            scope,
+            ctx,
+            provider_id=provider_id,
+            operation_id=operation_id,
+            arguments=arguments,
+            initial_permit=initial_permit,
+            permit_issuer=permit_issuer,
+        )

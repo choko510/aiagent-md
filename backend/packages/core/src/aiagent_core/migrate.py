@@ -24,7 +24,8 @@ from .config import secret
 from .db import Row, connect
 
 # Schema version this code base requires and the newest it understands.
-APP_SCHEMA_VERSION = 32
+# Provisional 0033 (AI-05 connector_framework); renumber if merged behind another branch.
+APP_SCHEMA_VERSION = 33
 APP_MIN_READER = 5
 APP_MIN_WRITER = 5
 LOCK_KEY = 0x61696167656E74  # 'aiagent'
