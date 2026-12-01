@@ -13,6 +13,8 @@ from pathlib import PurePosixPath
 
 from aiagent_domain import sha256_hex
 
+from ..contracts import InvalidPath
+from ..paths import safe_relative_path
 from .git_reader import GitSnapshot
 from .models import Coverage, Identity, ReadError
 from .paths import display_path
@@ -34,28 +36,32 @@ class ProjectionManifest:
     total_bytes: int
     coverage: Coverage
     issues: tuple[str, ...]
+    policy: str = "python-scip-v1"
 
 
 def projection_manifest_digest(manifest: ProjectionManifest) -> str:
     """Digest the canonical source identity and selected files."""
-    return sha256_hex(
-        {
-            "version": "dev13-source-manifest-v1",
-            "identity": {
-                "tenant": manifest.identity.tenant_id,
-                "owner": manifest.identity.owner_id,
-                "binding": manifest.identity.binding_id,
-                "revision": manifest.identity.revision,
-                "commit": manifest.identity.commit,
-            },
-            "tree": manifest.tree,
-            "files": [{"path": f.path, "blob": f.blob_id, "sha256": f.sha256, "size": f.size} for f in manifest.files],
-            "total_bytes": manifest.total_bytes,
-        }
-    )
+    if manifest.policy not in ("python-scip-v1", "ntlint-selected-v1"):
+        raise ReadError("unsupported projection policy")
+    payload: dict[str, object] = {
+        "version": "dev13-source-manifest-v1",
+        "identity": {
+            "tenant": manifest.identity.tenant_id,
+            "owner": manifest.identity.owner_id,
+            "binding": manifest.identity.binding_id,
+            "revision": manifest.identity.revision,
+            "commit": manifest.identity.commit,
+        },
+        "tree": manifest.tree,
+        "files": [{"path": f.path, "blob": f.blob_id, "sha256": f.sha256, "size": f.size} for f in manifest.files],
+        "total_bytes": manifest.total_bytes,
+    }
+    if manifest.policy != "python-scip-v1":
+        payload["selection_policy"] = manifest.policy
+    return sha256_hex(payload)
 
 
-def projection_path_selected(path: str) -> bool:
+def projection_path_selected(path: str, policy: str = "python-scip-v1") -> bool:
     """Fixed B2 source policy; this is not proof that selected content is secret-free."""
     p = PurePosixPath(path)
     parts = tuple(part.lower() for part in p.parts)
@@ -67,10 +73,50 @@ def projection_path_selected(path: str) -> bool:
         or any(word in name for word in ("credential", "secret", "private_key", "token"))
         or any(part in {".ssh", ".aws", ".config", "secrets", "credentials"} for part in parts)
     )
-    return not sensitive and (p.suffix.lower() in {".py", ".pyi"} or name == "pyproject.toml")
+    if policy == "python-scip-v1":
+        return not sensitive and (p.suffix.lower() in {".py", ".pyi"} or name == "pyproject.toml")
+    if policy == "ntlint-selected-v1":
+        return not sensitive and p.suffix in {
+            ".py",
+            ".rs",
+            ".go",
+            ".ts",
+            ".mts",
+            ".cts",
+            ".tsx",
+            ".js",
+            ".mjs",
+            ".cjs",
+            ".jsx",
+        }
+    raise ReadError("unsupported projection policy")
 
 
-def prepare_projection(reader: GitSnapshot, identity: Identity, tree: str) -> ProjectionManifest:
+def _requested_paths(policy: str, paths: tuple[str, ...] | None) -> set[str] | None:
+    if policy == "ntlint-selected-v1":
+        if not isinstance(paths, tuple) or not 1 <= len(paths) <= 119:
+            raise ReadError("invalid ntlint projection scope")
+        try:
+            if any(safe_relative_path(path) != path or path.startswith("-") for path in paths):
+                raise ReadError("invalid ntlint projection scope")
+        except InvalidPath as exc:
+            raise ReadError("invalid ntlint projection scope") from exc
+        if len(set(paths)) != len(paths) or any(not projection_path_selected(path, policy) for path in paths):
+            raise ReadError("invalid ntlint projection scope")
+        return set(paths)
+    elif policy == "python-scip-v1" and paths is None:
+        return None
+    raise ReadError("unsupported projection policy")
+
+
+def prepare_projection(
+    reader: GitSnapshot,
+    identity: Identity,
+    tree: str,
+    *,
+    policy: str = "python-scip-v1",
+    paths: tuple[str, ...] | None = None,
+) -> ProjectionManifest:
     """Verify every tree entry before a future broker may materialize a projection.
 
     This is deliberately all-or-nothing. The manifest is not an authorization
@@ -78,6 +124,7 @@ def prepare_projection(reader: GitSnapshot, identity: Identity, tree: str) -> Pr
     """
     if identity != reader.snapshot.identity or tree != reader.tree:
         raise ReadError("snapshot scope or tree mismatch")
+    requested = _requested_paths(policy, paths)
     entries, tree_issues = reader.entries()
     if tree_issues:
         raise ReadError("incomplete snapshot tree")
@@ -87,7 +134,7 @@ def prepare_projection(reader: GitSnapshot, identity: Identity, tree: str) -> Pr
     for entry in entries:
         if entry.kind != "BLOB" or entry.mode not in ("100644", "100755"):
             raise ReadError("unsupported snapshot entry")
-        if not projection_path_selected(entry.path):
+        if not projection_path_selected(entry.path, policy) or (requested is not None and entry.path not in requested):
             issues.append(f"{display_path(entry.path)}: excluded by source policy")
             continue
         data = reader.read(entry)
@@ -107,4 +154,6 @@ def prepare_projection(reader: GitSnapshot, identity: Identity, tree: str) -> Pr
         if total > reader.limits.total_bytes:
             raise ReadError("projection byte budget exceeded")
         files.append(ProjectionFile(entry.path, entry.oid, hashlib.sha256(data).hexdigest(), len(data)))
-    return ProjectionManifest(identity, tree, tuple(files), total, Coverage.PARTIAL, tuple(issues))
+    if requested is not None and {item.path for item in files} != requested:
+        raise ReadError("ntlint projection scope unavailable")
+    return ProjectionManifest(identity, tree, tuple(files), total, Coverage.PARTIAL, tuple(issues), policy)

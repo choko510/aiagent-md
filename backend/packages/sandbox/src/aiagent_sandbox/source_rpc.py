@@ -225,7 +225,28 @@ class SourceSessions:
         identity = Identity(p["tenant"], p["owner"], p["repository_binding"], p["revision"], p["commit"])
         manifest = ProjectionManifest(identity, p["tree"], tuple(entries), total, Coverage.PARTIAL, ())
         if projection_manifest_digest(manifest) != p["manifest_sha256"]:
-            raise ValueError("source manifest mismatch")
+            manifest = ProjectionManifest(
+                identity, p["tree"], tuple(entries), total, Coverage.PARTIAL, (), "ntlint-selected-v1"
+            )
+            if projection_manifest_digest(manifest) != p["manifest_sha256"]:
+                raise ValueError("source manifest mismatch")
+            # This selected-source policy is restricted to the exact offline
+            # ntlint recipe. It must not weaken the complete SCIP projection.
+            from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+
+            descriptor = p.get("_command_descriptor")
+            if not isinstance(descriptor, dict) or descriptor.get("kind") != "static-check":
+                raise ValueError("selected source recipe unavailable")
+            argv = descriptor.get("argv")
+            if not isinstance(argv, list) or len(argv) < 10 or argv[-3] not in ("bare", "file"):
+                raise ValueError("selected source recipe unavailable")
+            selected = tuple(argv[4:-5])
+            if set(selected) != {entry.path for entry in entries}:
+                raise ValueError("selected source scope mismatch")
+            recipe = ntlint_dry_run_recipe(manifest, selected, arm=argv[-3])
+            if argv != list(recipe.argv):
+                raise ValueError("selected source recipe mismatch")
+        p["_projection_policy"] = manifest.policy
         registration = self._registration_factory(p)
         active, staged = registration[:2]
         require_complete = registration[2] if len(registration) == 3 else False

@@ -90,7 +90,11 @@ class ProjectionEncoder:
             raise ReadError("projection stream already used")
         self._started = True
         reader, manifest = self._reader, self._manifest
-        if prepare_projection(reader, manifest.identity, manifest.tree) != manifest:
+        paths = tuple(item.path for item in manifest.files) if manifest.policy == "ntlint-selected-v1" else None
+        if (
+            prepare_projection(reader, manifest.identity, manifest.tree, policy=manifest.policy, paths=paths)
+            != manifest
+        ):
             raise ReadError("projection manifest mismatch")
         entries, issues = reader.entries()
         if issues:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -11,6 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from aiagent_development.code_intelligence.git_reader import GitSnapshot
+from aiagent_development.code_intelligence.models import AuthorizedSnapshot
+from aiagent_development.code_intelligence.projection import prepare_projection
+from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
 from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
 from aiagent_development.ntlint_toolchain import measure_ntlint_toolchain
 from aiagent_gateways.command_dispatch import dispatch_command
@@ -32,9 +37,20 @@ pytestmark = [
 ]
 
 
-def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request):
+def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path):
     setup = request.getfixturevalue("_verified_setup")
-    _, _, manifest, git_proof, source_receipt, wire, _ = setup
+    claim, binding_id, old_manifest, git_proof, _, _, parent = setup
+    git = shutil.which("git")
+    assert git
+    reader = GitSnapshot(AuthorizedSnapshot(old_manifest.identity, tmp_path / "repo"), Path(git))
+    manifest = prepare_projection(
+        reader, old_manifest.identity, reader.tree, policy="ntlint-selected-v1", paths=("a.py",)
+    )
+    encoder = ProjectionEncoder(reader, manifest)
+    wire = b"".join(encoder.chunks())
+    assert encoder.receipt is not None
+    source_receipt = encoder.receipt
+    setup = (claim, binding_id, manifest, git_proof, source_receipt, wire, parent)
     recipe = ntlint_dry_run_recipe(manifest, ("a.py",), arm="bare")
     toolchain = measure_ntlint_toolchain()
 

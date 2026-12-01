@@ -66,6 +66,9 @@ def command_registration_factory(
         )
         if not isinstance(binding, dict) or not isinstance(token, dict) or not isinstance(descriptor, dict):
             raise GrantError("COMMAND_AUTHORITY_REQUIRED")
+        expected_policy = "ntlint-selected-v1" if ntlint_dry_run is not None else "python-scip-v1"
+        if ticket.get("_projection_policy") != expected_policy:
+            raise GrantError("COMMAND_SOURCE_POLICY_MISMATCH")
         verify_command_binding(ticket, binding, descriptor)
         argv = descriptor["argv"]
         if ntlint_dry_run is not None and (
@@ -125,7 +128,8 @@ def command_registration_factory(
                         raise GrantError("COMMAND_AUTHORITY_REVOKED")
                     return CapturedArtifact(body, proof)
 
-        # Proof-derived completeness is required for command success evidence.
-        return authority, run, True
+        # Test/build receipts require complete source. The optional ntlint
+        # diagnostic deliberately projects only its separately bound files.
+        return authority, run, ntlint_dry_run is None
 
     return factory

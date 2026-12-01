@@ -171,7 +171,13 @@ def _validated_objects(
 
 
 def _walk_proof(
-    objects: dict[str, bytes], root: str, oid_length: int, deadline: float, active: Callable[[], bool]
+    objects: dict[str, bytes],
+    root: str,
+    oid_length: int,
+    deadline: float,
+    active: Callable[[], bool],
+    policy: str,
+    requested: set[str] | None,
 ) -> tuple[dict[str, str], int, set[str], int]:
     pending = [(root, "", 0)]
     visited: set[str] = set()
@@ -200,7 +206,7 @@ def _walk_proof(
             all_paths.add(path)
             if mode == b"40000":
                 pending.append((child, path, depth + 1))
-            elif projection_path_selected(path):
+            elif projection_path_selected(path, policy) and (requested is None or path in requested):
                 selected[path] = child
             else:
                 excluded_files += 1
@@ -220,8 +226,14 @@ def verify_git_tree_proof(
     if not active():
         raise ReadError("Git proof authority revoked")
     objects = _validated_objects(proof, manifest, expected_identity, deadline, active)
+    if manifest.policy == "python-scip-v1":
+        requested = None
+    elif manifest.policy == "ntlint-selected-v1" and 1 <= len(manifest.files) <= 119:
+        requested = {item.path for item in manifest.files}
+    else:
+        raise ReadError("unsupported projection policy")
     selected, count, visited, excluded_files = _walk_proof(
-        objects, manifest.tree, len(expected_identity.commit), deadline, active
+        objects, manifest.tree, len(expected_identity.commit), deadline, active, manifest.policy, requested
     )
     if not active():
         raise ReadError("Git proof authority revoked")

@@ -6,7 +6,7 @@
 
 上流 `client.ts` の正式クライアントは Typesafe の `/v1/systemone` を使い、一般的な OpenAI 互換 API への対応は確認できない。CLI の dry-run は JSONL ではなく概算テキストを出し、出力価格は丸められるため費用上限の強制に使えない。既存 SCIP capture は `index.scip` 固定であり、Supervisor の隔離された network namespace から Typesafe への認可済み transport も未接続。既存機構の保証を流用したと見せかけず、実スキャン・Artifact結合・Adaptive Testing・UIは未実装のままとする。
 
-`ntlint_recipe.py` は投影 manifest 内の明示ファイルだけを選ぶ offline dry-run の argv と digest を構築する。ディレクトリ・未知拡張子・option 注入・重複・範囲外ファイル・入力サイズ超過は拒否し、cache と動的 package 取得を使わない。合成 fixture でその引数を実 CLI に渡すテストを Windows 上で実行した。これは Cell、manifest、image の認証でも実行権限でもなく、既存 Gateway / Source Broker への接続は未実装。現行 Broker の projection は Python に限定され、他言語の投影も未対応。
+`ntlint_recipe.py` は投影 manifest 内の明示ファイルだけを選ぶ offline dry-run の argv と digest を構築する。ディレクトリ・未知拡張子・option 注入・重複・範囲外ファイル・入力サイズ超過は拒否し、cache と動的 package 取得を使わない。recipe の構築自体は Cell、manifest、image の認証でも実行権限でもない。
 
 `ntlint_dry_run.py` は 0.1.1 の dry-run 表示を型付き概算として読み、異常終了・timeout・欠落・切り詰め・対象ファイル数の不一致を拒否し、0 tests を `NO_TESTS` とする。実 CLI の出力で確認済み。出力そのものの認証は行わず、丸められた価格と概算 token 数は支出上限の強制には使えない。recipe の引数制限は既存 command authority の 128 引数・32 KiB と合わせている。
 
@@ -15,6 +15,8 @@
 後続 fixture は、既存 command receipt の署名と stdout digest を検証した上で、厳格な dry-run 見積もりを受信する opt-in transport を試験する。テストでは改ざん、別 owner、別 commit、別 argv を拒否する。Node と ntlint package 全体を読み取り専用 filesystem 上で測定し、指定 digest と比較するが、kernel、shared library、VM image の attestation ではない。この経路は test/development 専用で、Development API/UI には未接続。診断を既存 required gate として数えてはいけない。
 
 さらに `dispatch_command` / `ExecutionLifecycle` の明示的な dry-run 選択肢を追加し、署名済み envelope の検証後に既存の scoped command receipt transaction で保存・再取得する。通常 receipt reader はこの envelope を拒否するため test/gate receipt として扱えない。実 CLI・合成 Source Broker・Supervisor・一時 PostgreSQL を結ぶ opt-in E2E は 1 passed、ゼロテストを `NO_TESTS` として再取得した。DB単体の合成結果テストも 2 passed。試験は仮 grant と Docker の共有 kernel を用い、本番 VM、Provider、実スキャン、API/UI、Adaptive Testing への統合を証明しない。通常の運用設定では ntlint 経路は有効化されない。
+
+Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/TypeScript、Rust、Go の明示ファイルのみを選び、選択ポリシーと正確な集合を manifest digest に束縛し、既存の完全な Git tree proof と照合する。既存 SCIP の Python 全投影と digest は維持し、新投影を通常 command や SCIP receipt に流用させない。実 CLI の隔離 dry-run fixture は4言語の4テストを検出し、選択外ファイルを投影しない。選択 policy の canonical DB + Broker + Supervisor E2E も実施したが、すべて合成 source・test/development であり、秘密が含まれない保証や外部送信の承認ではない。
 
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
