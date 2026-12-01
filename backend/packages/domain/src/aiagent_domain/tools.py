@@ -438,6 +438,46 @@ TOOLS: dict[str, ToolSpec] = {
         "connector",
         ("connector-api", "github-api", "web-fetch"),
     ),
+    "intelligence_analyze": ToolSpec(
+        "intelligence_analyze",
+        "Run read-only Entity Resolution, Source Reliability, Trend Fusion, Decision Risk, or bounded Opportunity Radar over owner-scoped records.",
+        _obj(
+            {
+                "action": {"type": "string", "enum": ["analyze", "compare", "radar", "reliability"]},
+                "entityKind": {
+                    "type": "string",
+                    "enum": [
+                        "product",
+                        "hotel_property",
+                        "hotel_rate",
+                        "organization",
+                        "retailer_storefront",
+                        "public_person",
+                        "service",
+                        "topic",
+                    ],
+                },
+                "records": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {"type": "object"},
+                },
+                "targetCurrency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                "minProfitMinor": {"type": "string", "pattern": "^(?:0|-?[1-9][0-9]*)$"},
+                "query": {"type": "string", "minLength": 1, "maxLength": 512},
+                "regions": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 32},
+                },
+                "maxCandidates": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+            ["action"],
+        ),
+        "read",
+        False,
+        "intelligence",
+    ),
 }
 
 # Profile -> tools the model may see. Framework built-ins are NOT here and are removed by the runtime.

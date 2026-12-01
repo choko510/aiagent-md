@@ -625,6 +625,102 @@ export type ConnectorProviderItem = {
   };
 };
 
+export type IntelligenceStatus = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  productionReady: boolean;
+  autoPurchaseEnabled: boolean;
+  autoNotifyEnabled: boolean;
+  autoWatchEnabled: boolean;
+};
+
+export type IntelligenceComparison = {
+  leftKey: string;
+  rightKey: string;
+  pairKey: string;
+  entityKind: string;
+  decision: "MATCH" | "REVIEW" | "UNRESOLVED" | "REJECT";
+  scoreBps: number;
+  isCalibrated: boolean;
+  calibratedProbabilityBps: number | null;
+  confidenceLabel: string;
+  vetoCodes: string[];
+  reasons: string[];
+};
+
+export type IntelligenceDecisionRisk = {
+  scenarioId: string;
+  entityId: string;
+  status: string;
+  quality: string;
+  currency: string;
+  netPnl: {
+    worstMinor: string | null;
+    baseMinor: string | null;
+    bestMinor: string | null;
+  };
+  meetsMinProfitConfirmed: boolean;
+  unknownFactors: string[];
+  conditionFailures: string[];
+};
+
+export type IntelligenceTrend = {
+  scopeKey: string;
+  status: string;
+  direction: string;
+  coverageRatio: number;
+  independentOriginClusters: number;
+  independence: string;
+  causalityClaim: string;
+};
+
+export type IntelligenceAnalysisResult = {
+  assessmentId: string;
+  status: string;
+  payload: {
+    comparisons: IntelligenceComparison[];
+    decisionRisks: IntelligenceDecisionRisk[];
+    trendAssessments: IntelligenceTrend[];
+  };
+};
+
+export type IntelligenceEntityMapping = {
+  mapping_id: string;
+  canonical_entity_id: string;
+  entity_kind: string;
+  revision: number;
+  status: string;
+  decision: string;
+  member_record_keys: string[];
+};
+
+export type IntelligenceReliabilityProfile = {
+  sourceKey: { provider_id: string; method: string; domain: string };
+  sourceKeyDigest: string;
+  attempts: number;
+  availabilityRate: number | null;
+  corroborationStatus: string;
+  independentOriginClusters: number;
+  admission: string;
+  status: string;
+};
+
+export type IntelligenceRadarResult = {
+  planId: string;
+  status: string;
+  outcome: {
+    status: string;
+    coverageRatio: number;
+    verifiedOpportunities: Array<Record<string, unknown>>;
+    needsReview: Array<Record<string, unknown>>;
+    excludedCandidates: Array<Record<string, unknown>>;
+    autoPurchaseExecuted: boolean;
+    autoNotifyExecuted: boolean;
+    autoWatchRegistered: boolean;
+  };
+};
+
 export class ApiClientError extends Error {
   status: number;
   code: string;

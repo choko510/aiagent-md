@@ -22,6 +22,7 @@ dependencies = [
   "aiagent-web-extraction",
   "aiagent-artifact-generation",
   "aiagent-connectors",
+  "aiagent-intelligence",
 ]
 
 [dependency-groups]
@@ -61,6 +62,7 @@ aiagent-multimodal = { workspace = true }
 aiagent-web-extraction = { workspace = true }
 aiagent-artifact-generation = { workspace = true }
 aiagent-connectors = { workspace = true }
+aiagent-intelligence = { workspace = true }
 
 [tool.ruff]
 line-length = 120
@@ -93,7 +95,7 @@ plugins = ["pydantic.mypy"]
 mypy_path = ["packages/domain/src", "packages/core/src", "packages/runtime/src", "packages/gateways/src",
              "packages/sentinel/src", "packages/api/src", "packages/sandbox/src",
              "packages/browser/src", "packages/context/src", "packages/memory/src",
-             "packages/development/src", "packages/automation/src", "packages/mcp_adapter/src", "packages/skills/src", "packages/multimodal/src", "packages/web_extraction/src", "packages/artifact_generation/src", "packages/connectors/src"]
+             "packages/development/src", "packages/automation/src", "packages/mcp_adapter/src", "packages/skills/src", "packages/multimodal/src", "packages/web_extraction/src", "packages/artifact_generation/src", "packages/connectors/src", "packages/intelligence/src"]
 explicit_package_bases = true
 warn_unused_ignores = false
 

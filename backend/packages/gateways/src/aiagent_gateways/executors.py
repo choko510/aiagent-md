@@ -416,4 +416,12 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
 
         crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
         out["connector"] = ConnectorToolExecutor(db, proxy_url=proxy_url, crypto=crypto)
+
+    from aiagent_intelligence import intelligence_availability_decision
+
+    intel_ok, _ = intelligence_availability_decision(profile=config.profile())
+    if intel_ok and db is not None:
+        from .intelligence_executor import IntelligenceToolExecutor
+
+        out["intelligence"] = IntelligenceToolExecutor(db)
     return out

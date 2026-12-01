@@ -56,6 +56,7 @@ from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
 from aiagent_api.extraction_routes import build_extraction_router
+from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.multimodal_api import build_router, production_gate
 
 from .browser_observe_routes import (
@@ -548,6 +549,13 @@ def create_app(
     )
     app.include_router(
         build_artifact_gen_router(
+            get_db,
+            scope,
+            profile=config.profile(),
+        )
+    )
+    app.include_router(
+        build_intelligence_router(
             get_db,
             scope,
             profile=config.profile(),

@@ -1,0 +1,27 @@
+[project]
+name = "aiagent-intelligence"
+version = "0.1.0"
+description = "Intelligence Foundation: Entity Resolution, Source Reliability, Trend Fusion, Decision Risk, and Opportunity Radar"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "aiagent-core",
+  "aiagent-domain",
+  "pydantic==2.14.3",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aiagent_intelligence"]
+
+[tool.setuptools.package-data]
+aiagent_intelligence = ["py.typed"]
+
+[tool.uv.sources]
+aiagent-core = { workspace = true }
+aiagent-domain = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

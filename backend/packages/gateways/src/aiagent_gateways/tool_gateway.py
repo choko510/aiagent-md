@@ -638,6 +638,7 @@ class ToolGateway:
                 assert run is not None
                 from aiagent_artifact_generation.contracts import artgen_availability_decision
                 from aiagent_connectors.service import connector_availability_decision
+                from aiagent_intelligence import intelligence_availability_decision
                 from aiagent_multimodal.limits import mmi_availability_decision
                 from aiagent_web_extraction.service import web_extraction_availability_decision
 
@@ -673,6 +674,12 @@ class ToolGateway:
                     and "connector" in self.executors
                     and connector_availability_decision(profile=config.profile())[0]
                 )
+                intelligence_main = (
+                    stream == "main"
+                    and tool == "intelligence_analyze"
+                    and "intelligence" in self.executors
+                    and intelligence_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
@@ -683,6 +690,7 @@ class ToolGateway:
                     and not web_extract_main
                     and not artgen_main
                     and not connector_main
+                    and not intelligence_main
                 ):
                     return self._finish_denied(
                         c,

@@ -22,6 +22,11 @@ import {
   type DeviceItem,
   type DryRunPreview,
   type FullTaskView,
+  type IntelligenceAnalysisResult,
+  type IntelligenceEntityMapping,
+  type IntelligenceRadarResult,
+  type IntelligenceReliabilityProfile,
+  type IntelligenceStatus,
   type MemoryItem,
   type MemoryRevisionItem,
   type NotificationBinding,
@@ -40,6 +45,7 @@ import ConnectorPanel from "./components/ConnectorPanel";
 import DevelopmentPanel from "./components/DevelopmentPanel";
 import DeviceControlPanel from "./components/DeviceControlPanel";
 import ExtractionPreviewPanel from "./components/ExtractionPreviewPanel";
+import IntelligencePanel from "./components/IntelligencePanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
@@ -52,6 +58,7 @@ type SubTab =
   | "extraction"
   | "artifacts"
   | "connectors"
+  | "intelligence"
   | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
@@ -63,6 +70,7 @@ const SUB_TABS: Array<[SubTab, string]> = [
   ["extraction", "Web抽出"],
   ["artifacts", "生成ドキュメント・資料"],
   ["connectors", "Connectors"],
+  ["intelligence", "Intelligence・分析"],
   ["development", "Development・自律開発"],
 ];
 
@@ -189,6 +197,11 @@ export default function ConsoleView() {
   const [connectorsEnabled, setConnectorsEnabled] = useState(false);
   const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
   const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
+  const [intelStatus, setIntelStatus] = useState<IntelligenceStatus | null>(null);
+  const [intelAnalysis, setIntelAnalysis] = useState<IntelligenceAnalysisResult | null>(null);
+  const [intelMappings, setIntelMappings] = useState<IntelligenceEntityMapping[]>([]);
+  const [intelProfiles, setIntelProfiles] = useState<IntelligenceReliabilityProfile[]>([]);
+  const [intelRadar, setIntelRadar] = useState<IntelligenceRadarResult | null>(null);
 
   const csrfRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -213,6 +226,7 @@ export default function ConsoleView() {
     development: null,
     device: null,
     artifacts: null,
+    intelligence: null,
   });
 
   const clearAllState = useCallback(() => {
@@ -268,6 +282,11 @@ export default function ConsoleView() {
     setConnectorsEnabled(false);
     setConnectorsDisabledReason(null);
     setConnectorProviders([]);
+    setIntelStatus(null);
+    setIntelAnalysis(null);
+    setIntelMappings([]);
+    setIntelProfiles([]);
+    setIntelRadar(null);
   }, []);
 
   const apiFetch = useMemo(
@@ -1536,6 +1555,64 @@ export default function ConsoleView() {
         )}
         {subTab === "artifacts" && (
           <ArtifactGeneratorPanel authenticated={Boolean(session?.authenticated)} apiFetch={apiFetch} />
+        )}
+        {subTab === "intelligence" && (
+          <IntelligencePanel
+            status={intelStatus}
+            analysis={intelAnalysis}
+            mappings={intelMappings}
+            reliabilityProfiles={intelProfiles}
+            radarResult={intelRadar}
+            busy={busy}
+            onRefresh={() =>
+              runAction("Intelligence 状態を取得しました。", async () => {
+                const st = await apiFetch<IntelligenceStatus>("/v1/intelligence/status");
+                setIntelStatus(st);
+                if (st.enabled) {
+                  const [mRes, rRes] = await Promise.all([
+                    apiFetch<{ mappings: IntelligenceEntityMapping[] }>("/v1/intelligence/mappings"),
+                    apiFetch<{ profiles: IntelligenceReliabilityProfile[] }>("/v1/intelligence/reliability"),
+                  ]);
+                  setIntelMappings(mRes.mappings);
+                  setIntelProfiles(rRes.profiles);
+                }
+              })
+            }
+            onAnalyze={(payload) =>
+              runAction("Intelligence 分析を完了しました。", async () => {
+                const res = await apiFetch<IntelligenceAnalysisResult>("/v1/intelligence/analyze", {
+                  method: "POST",
+                  body: JSON.stringify(payload),
+                });
+                setIntelAnalysis(res);
+                const [mRes, rRes] = await Promise.all([
+                  apiFetch<{ mappings: IntelligenceEntityMapping[] }>("/v1/intelligence/mappings"),
+                  apiFetch<{ profiles: IntelligenceReliabilityProfile[] }>("/v1/intelligence/reliability"),
+                ]);
+                setIntelMappings(mRes.mappings);
+                setIntelProfiles(rRes.profiles);
+              })
+            }
+            onOverrideMapping={(mappingId, expectedRevision, action, reason, secondConfirmation) =>
+              runAction(`Mapping を ${action} に更新しました。`, async () => {
+                await apiFetch(`/v1/intelligence/mappings/${encodeURIComponent(mappingId)}/override`, {
+                  method: "POST",
+                  body: JSON.stringify({ expectedRevision, action, reason, secondConfirmation }),
+                });
+                const mRes = await apiFetch<{ mappings: IntelligenceEntityMapping[] }>("/v1/intelligence/mappings");
+                setIntelMappings(mRes.mappings);
+              })
+            }
+            onRunRadar={(payload) =>
+              runAction("Opportunity Radar を実行しました。", async () => {
+                const res = await apiFetch<IntelligenceRadarResult>("/v1/intelligence/radar/plan", {
+                  method: "POST",
+                  body: JSON.stringify(payload),
+                });
+                setIntelRadar(res);
+              })
+            }
+          />
         )}
         </div>
 
