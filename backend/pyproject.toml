@@ -20,6 +20,7 @@ dependencies = [
   "aiagent-skills",
   "aiagent-multimodal",
   "aiagent-web-extraction",
+  "aiagent-artifact-generation",
 ]
 
 [dependency-groups]
@@ -57,6 +58,7 @@ aiagent-mcp-adapter = { workspace = true }
 aiagent-skills = { workspace = true }
 aiagent-multimodal = { workspace = true }
 aiagent-web-extraction = { workspace = true }
+aiagent-artifact-generation = { workspace = true }
 
 [tool.ruff]
 line-length = 120
@@ -89,12 +91,17 @@ plugins = ["pydantic.mypy"]
 mypy_path = ["packages/domain/src", "packages/core/src", "packages/runtime/src", "packages/gateways/src",
              "packages/sentinel/src", "packages/api/src", "packages/sandbox/src",
              "packages/browser/src", "packages/context/src", "packages/memory/src",
-             "packages/development/src", "packages/automation/src", "packages/mcp_adapter/src", "packages/skills/src", "packages/multimodal/src", "packages/web_extraction/src"]
+             "packages/development/src", "packages/automation/src", "packages/mcp_adapter/src", "packages/skills/src", "packages/multimodal/src", "packages/web_extraction/src", "packages/artifact_generation/src"]
 explicit_package_bases = true
 warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
 module = ["deepagents.*", "langgraph.*", "langchain.*", "langchain_core.*", "apscheduler.*", "psycopg_pool.*", "ormsgpack.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["xlsxwriter.*", "openpyxl.*", "reportlab.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

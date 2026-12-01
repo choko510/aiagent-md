@@ -45,10 +45,12 @@ def test_migrations_sequential_0001_to_0033() -> None:
     assert ups[31] == "skill_lifecycle"
     assert ups[32] == "multimodal_ingestion"
     assert ups[33] == "device_gateway_authority"
+    assert ups[34] == "artifact_generation"
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     from aiagent_api.skills import skill_lifecycle_enabled
+    from aiagent_artifact_generation.contracts import artgen_availability_decision
     from aiagent_gateways.device_executor import device_real_drivers_enabled
     from aiagent_gateways.executors import from_env as executors_from_env
     from aiagent_gateways.mcp_executor import mcp_from_env
@@ -61,6 +63,8 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "AIAGENT_MMI_ENABLED",
         "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
         "AIAGENT_DEVICE_GATEWAY_ATTESTED",
+        "AIAGENT_ARTIFACT_GEN_ENABLED",
+        "AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -69,6 +73,8 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_REAL_DRIVERS_DISABLED")
+    assert artgen_availability_decision(profile="development") == (False, "ARTGEN_DISABLED")
+    assert artgen_availability_decision(profile="production", enabled_env="1") == (False, "ARTGEN_PRODUCTION_DISABLED")
 
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
     execs_off = executors_from_env(db=None, sentinel=None)
@@ -76,15 +82,22 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert "skill" not in execs_off
     assert "multimodal" not in execs_off
     assert "device" not in execs_off
+    assert "artifact_gen" not in execs_off
 
     # Default / development baseline graph tool surfaces are preserved intact.
     assert tool_surface(build_graph("default", None)) == {"tools": ["read_file", "search", "send_message", "task"]}
     assert tool_surface(build_graph("development", None)) == {
         "tools": ["dev_github_pr", "read_file", "sandbox_exec", "search", "task"]
     }
-    assert {"dev_github_pr", "skill_read", "ingest_file_readonly", "device_inspect_readonly", "device_action"}.issubset(
-        domain_tools.TOOLS
-    )
+    assert {
+        "dev_github_pr",
+        "skill_read",
+        "ingest_file_readonly",
+        "device_inspect_readonly",
+        "device_action",
+        "web_extract_artifact",
+        "generate_artifact",
+    }.issubset(domain_tools.TOOLS)
 
 
 def test_combined_surface_composes_mcp_skill_and_multimodal_additively(monkeypatch: pytest.MonkeyPatch) -> None:

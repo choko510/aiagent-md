@@ -71,6 +71,7 @@ def test_combined_upgrade_from_v28_to_v32_and_role_grants(pg: PgEnv) -> None:
                 (31, "skill_lifecycle"),
                 (32, "multimodal_ingestion"),
                 (33, "device_gateway_authority"),
+                (34, "artifact_generation"),
             ]
         # Verify least-privilege role connections succeed against migrated 0029..0033 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):

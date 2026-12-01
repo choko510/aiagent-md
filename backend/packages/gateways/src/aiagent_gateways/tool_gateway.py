@@ -636,6 +636,8 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
+                from aiagent_artifact_generation.contracts import artgen_availability_decision
+                from aiagent_artifact_generation.contracts import artgen_availability_decision
                 from aiagent_multimodal.limits import mmi_availability_decision
                 from aiagent_web_extraction.service import web_extraction_availability_decision
 
@@ -659,6 +661,12 @@ class ToolGateway:
                     and "web_extraction" in self.executors
                     and web_extraction_availability_decision(profile=config.profile())[0]
                 )
+                artgen_main = (
+                    stream == "main"
+                    and tool == "generate_artifact"
+                    and "artifact_gen" in self.executors
+                    and artgen_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
@@ -667,6 +675,7 @@ class ToolGateway:
                     and not multimodal_main
                     and not device_main
                     and not web_extract_main
+                    and not artgen_main
                 ):
                     return self._finish_denied(
                         c,

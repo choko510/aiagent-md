@@ -29,6 +29,7 @@ import {
   type TaskSummary,
   type WatchItem,
 } from "./api/client";
+import ArtifactGeneratorPanel from "./components/ArtifactGeneratorPanel";
 import AuthSessionBar from "./components/AuthSessionBar";
 import AutomationAndNotifyPanel from "./components/AutomationAndNotifyPanel";
 import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
@@ -40,7 +41,7 @@ import ExtractionPreviewPanel from "./components/ExtractionPreviewPanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab = "tasks" | "memory" | "browser" | "automation" | "device" | "extraction" | "development";
+type SubTab = "tasks" | "memory" | "browser" | "automation" | "device" | "extraction" | "artifacts" | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
   ["tasks", "Tasks・承認"],
@@ -49,6 +50,7 @@ const SUB_TABS: Array<[SubTab, string]> = [
   ["automation", "Automation・通知"],
   ["device", "Device・実機制御"],
   ["extraction", "Web抽出"],
+  ["artifacts", "生成ドキュメント・資料"],
   ["development", "Development・自律開発"],
 ];
 
@@ -194,6 +196,7 @@ export default function ConsoleView() {
     extraction: null,
     development: null,
     device: null,
+    artifacts: null,
   });
 
   const clearAllState = useCallback(() => {
@@ -1450,6 +1453,9 @@ export default function ConsoleView() {
               return exec();
             }}
           />
+        )}
+        {subTab === "artifacts" && (
+          <ArtifactGeneratorPanel authenticated={Boolean(session?.authenticated)} apiFetch={apiFetch} />
         )}
         </div>
 
