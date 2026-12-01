@@ -713,7 +713,7 @@ def test_combined_next_wave_end_to_end_pg(
         }
         _propose("c-nw-art", "generate_artifact", art_args)
         art_out = await tool_gw.submit(claim, "c-nw-art", "generate_artifact", art_args)
-        assert art_out["status"] == "DONE"
+        assert art_out["status"] == "CONFIRMED"
         gen_art_id = art_out["result"]["artifact"]["artifactId"]
         with memory_dbs["api"].tx(tenant=tenant_id) as c:
             job_row = c.execute(
