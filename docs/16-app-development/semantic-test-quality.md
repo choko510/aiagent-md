@@ -6,6 +6,8 @@
 
 上流 `client.ts` の正式クライアントは Typesafe の `/v1/systemone` を使い、一般的な OpenAI 互換 API への対応は確認できない。CLI の dry-run は JSONL ではなく概算テキストを出し、出力価格は丸められるため費用上限の強制に使えない。既存 SCIP capture は `index.scip` 固定であり、Supervisor の隔離された network namespace から Typesafe への認可済み transport も未接続。既存機構の保証を流用したと見せかけず、実スキャン・Artifact結合・Adaptive Testing・UIは未実装のままとする。
 
+`ntlint_recipe.py` は投影 manifest 内の明示ファイルだけを選ぶ offline dry-run の argv と digest を構築する。ディレクトリ・未知拡張子・option 注入・重複・範囲外ファイル・入力サイズ超過は拒否し、cache と動的 package 取得を使わない。合成 fixture でその引数を実 CLI に渡すテストを Windows 上で実行した。これは Cell、manifest、image の認証でも実行権限でもなく、既存 Gateway / Source Broker への接続は未実装。現行 Broker の projection は Python に限定され、他言語の投影も未対応。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 

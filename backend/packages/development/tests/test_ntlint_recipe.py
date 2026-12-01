@@ -1,0 +1,51 @@
+"""Offline recipe validation; these checks do not attest a Cell or a grant."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from aiagent_development.code_intelligence.models import Coverage, Identity
+from aiagent_development.code_intelligence.projection import ProjectionFile, ProjectionManifest
+from aiagent_development.contracts import InvalidEvidence
+from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+
+
+@pytest.fixture
+def manifest() -> ProjectionManifest:
+    return ProjectionManifest(
+        Identity("tenant", "owner", "binding", "1", "a" * 40),
+        "b" * 40,
+        (ProjectionFile("tests/test_example.py", "c" * 40, "d" * 64, 42),),
+        42,
+        Coverage.PARTIAL,
+        (),
+    )
+
+
+def test_recipe_is_offline_and_commits_to_scope(manifest: ProjectionManifest) -> None:
+    recipe = ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="bare")
+    assert recipe.argv[2:] == ("check", "tests/test_example.py", "--dry-run", "--arm", "bare", "--cache", "none")
+    assert recipe.recipe_sha256 != ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="file").recipe_sha256
+    other = replace(manifest, identity=replace(manifest.identity, commit="e" * 40))
+    assert recipe.recipe_sha256 != ntlint_dry_run_recipe(other, ("tests/test_example.py",), arm="bare").recipe_sha256
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [(), ("../test.py",), ("--dry-run",), ("missing.py",), ("tests/test_example.py",) * 2, ("test.txt",)],
+)
+def test_rejects_paths_outside_exact_projection(manifest: ProjectionManifest, paths: tuple[str, ...]) -> None:
+    with pytest.raises(InvalidEvidence):
+        ntlint_dry_run_recipe(manifest, paths, arm="bare")
+
+
+def test_rejects_wrong_arm_and_invalid_projection(manifest: ProjectionManifest) -> None:
+    with pytest.raises(InvalidEvidence):
+        ntlint_dry_run_recipe(manifest, ("tests/test_example.py",), arm="other")  # type: ignore[arg-type]
+    with pytest.raises(InvalidEvidence):
+        ntlint_dry_run_recipe(replace(manifest, total_bytes=0), ("tests/test_example.py",), arm="bare")
+    large = replace(manifest.files[0], size=1024 * 1024 + 1)
+    with pytest.raises(InvalidEvidence):
+        ntlint_dry_run_recipe(replace(manifest, files=(large,), total_bytes=large.size), (large.path,), arm="bare")

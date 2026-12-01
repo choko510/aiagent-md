@@ -1,0 +1,76 @@
+"""Fixed offline ntlint dry-run recipe for a brokered source projection.
+
+Construction is not authorization, image attestation, or execution. Only a
+trusted Cell integration may use the recipe after verifying the snapshot,
+recipe and complete toolchain against the existing execution authority.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Literal
+
+from aiagent_domain import sha256_hex
+
+from .code_intelligence.projection import ProjectionManifest, projection_manifest_digest
+from .contracts import InvalidEvidence, InvalidPath
+from .paths import safe_relative_path
+
+NTLINT_VERSION = "0.1.1"
+_NODE = "/usr/local/bin/node"
+_CLI = "/usr/local/lib/aiagent-ntlint/node_modules/noul-testlint/dist/main.mjs"
+_EXTENSIONS = frozenset({".py", ".rs", ".go", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"})
+_MAX_FILES = 128
+_MAX_FILE_BYTES = 1024 * 1024
+_MAX_SOURCE_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class NtlintDryRunRecipe:
+    """An offline argv and manifest commitment, not an execution grant."""
+
+    argv: tuple[str, ...]
+    manifest_sha256: str
+    recipe_sha256: str
+
+
+def ntlint_dry_run_recipe(
+    manifest: ProjectionManifest, paths: tuple[str, ...], *, arm: Literal["bare", "file"]
+) -> NtlintDryRunRecipe:
+    """Construct a bounded fixed CLI recipe over explicit projected files only.
+
+    The source broker must authenticate and stage exactly this manifest. The
+    Cell must use it as read-only cwd, scrub its environment, block network,
+    enforce runtime limits and verify the full image and toolchain. The cost
+    estimate is rounded and must never be used as a hard spending limit.
+    """
+    if arm not in ("bare", "file") or not isinstance(paths, tuple) or not 1 <= len(paths) <= _MAX_FILES:
+        raise InvalidEvidence("invalid ntlint dry-run scope")
+    if len(manifest.files) > 10000 or type(manifest.total_bytes) is not int:
+        raise InvalidEvidence("invalid ntlint projection")
+    files = {item.path: item for item in manifest.files}
+    if (
+        len(files) != len(manifest.files)
+        or any(type(item.size) is not int or item.size < 0 for item in manifest.files)
+        or sum(item.size for item in manifest.files) != manifest.total_bytes
+        or manifest.total_bytes > _MAX_SOURCE_BYTES
+    ):
+        raise InvalidEvidence("invalid ntlint projection")
+    try:
+        selected = tuple(safe_relative_path(path) for path in paths)
+    except InvalidPath as exc:
+        raise InvalidEvidence("invalid ntlint dry-run path") from exc
+    if (
+        len(set(selected)) != len(selected)
+        or any(path.startswith("-") or PurePosixPath(path).suffix not in _EXTENSIONS for path in selected)
+        or any(path not in files or files[path].size > _MAX_FILE_BYTES for path in selected)
+    ):
+        raise InvalidEvidence("ntlint dry-run path outside projection or limit")
+    # Arguments are separate argv entries. No shell and no runtime package fetch.
+    argv = (_NODE, _CLI, "check", *selected, "--dry-run", "--arm", arm, "--cache", "none")
+    manifest_sha = projection_manifest_digest(manifest)
+    recipe_sha = sha256_hex(
+        {"version": "ntlint-dry-run-v1", "tool_version": NTLINT_VERSION, "argv": argv, "manifest": manifest_sha}
+    )
+    return NtlintDryRunRecipe(argv, manifest_sha, recipe_sha)
