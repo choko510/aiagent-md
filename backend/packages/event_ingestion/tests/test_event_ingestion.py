@@ -535,6 +535,69 @@ def test_scheme_separation_replay_dedupe_lease_fencing_and_secret_ring_fail_clos
     assert r_replay.status == "duplicate"
     assert r_replay.receipt.receipt_id == r_first.receipt.receipt_id
 
+    # M2 / R2-03: Persistent GitHub body deduplication still deduplicates after >600s.
+    r_replay_late = svc.ingest_webhook(
+        gh_sub.subscription_ref,
+        raw_body=gh_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "push",
+            "X-GitHub-Delivery": "gh-forged-delivery-id-24h",
+            "X-Hub-Signature-256": sign_github_body(gh_secret, gh_body),
+        },
+        now=T0 + timedelta(hours=24),
+    )
+    assert r_replay_late.status == "duplicate"
+    assert r_replay_late.receipt.receipt_id == r_first.receipt.receipt_id
+
+    # M2 / R2-03: Unsigned X-GitHub-Event tampering must fail closed against payload structure.
+    for forged_evt in ("release", "ping"):
+        with pytest.raises(EventValidationError, match="GITHUB_EVENT_PAYLOAD_MISMATCH"):
+            svc.ingest_webhook(
+                gh_sub.subscription_ref,
+                raw_body=gh_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": forged_evt,
+                    "X-GitHub-Delivery": f"gh-tamper-{forged_evt}",
+                    "X-Hub-Signature-256": sign_github_body(gh_secret, gh_body),
+                },
+                now=T0 + timedelta(seconds=90),
+            )
+
+    # M2 / R2-03: Standard webhook ignores unsigned Webhook-Event / X-Event-Type header spoofing.
+    wh_ts = str(int(T0.timestamp()))
+    wh_signed_evt = json.dumps({"actorId": "svc-strict", "eventType": "invoice.paid", "text": "paid"}).encode("utf-8")
+    r_wh_spoof = svc.ingest_webhook(
+        wh_sub.subscription_ref,
+        raw_body=wh_signed_evt,
+        headers={
+            "Content-Type": "application/json",
+            "Webhook-Id": "wh-spoof-hdr",
+            "Webhook-Timestamp": wh_ts,
+            "Webhook-Event": "forged.admin.event",
+            "X-Event-Type": "forged.admin.event",
+            "Webhook-Signature": sign_standard_webhook(wh_secret, "wh-spoof-hdr", wh_ts, wh_signed_evt),
+        },
+        now=T0,
+    )
+    assert r_wh_spoof.receipt.minimized_payload["event_type"] == "invoice.paid"
+
+    wh_no_payload_evt = json.dumps({"actorId": "svc-strict", "text": "plain"}).encode("utf-8")
+    r_wh_default = svc.ingest_webhook(
+        wh_sub.subscription_ref,
+        raw_body=wh_no_payload_evt,
+        headers={
+            "Content-Type": "application/json",
+            "Webhook-Id": "wh-spoof-default",
+            "Webhook-Timestamp": wh_ts,
+            "Webhook-Event": "forged.push",
+            "Webhook-Signature": sign_standard_webhook(wh_secret, "wh-spoof-default", wh_ts, wh_no_payload_evt),
+        },
+        now=T0,
+    )
+    assert r_wh_default.receipt.minimized_payload["event_type"] == "webhook.event"
+
     # T18: Wrong claim_owner or expired lease cannot settle receipt into Task dispatch.
     claimed = store.claim_next_receipt(worker_id="w-1", lease_seconds=5.0, max_attempts=3, now=T0)
     assert claimed is not None

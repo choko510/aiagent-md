@@ -190,10 +190,12 @@ def build_device_router(
     @router.get("/capabilities")
     def device_capabilities(_: S) -> dict[str, Any]:
         prof = config.profile()
-        enabled, reason = device_real_drivers_enabled(profile=prof)
+        flag_ok, flag_reason = device_real_drivers_enabled(profile=prof)
         return {
-            "enabled": enabled,
-            "reason": reason,
+            "enabled": False,
+            "reason": flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED",
+            "realDriversFlagEnabled": flag_ok,
+            "managementAvailable": prof != "production",
             "profile": prof,
             "realDriversDefaultOff": True,
             "realDriversWired": False,

@@ -51,17 +51,17 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v39_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_v28_39")
+    env = make_database("aiagent_v28_40")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == [39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
+        assert migrate.down(env.owner, 28) == [40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
         upgraded = migrate.up(env.owner)
-        assert upgraded == [29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
-        assert migrate.down(env.owner, 32) == [39, 38, 37, 36, 35, 34, 33]
-        assert migrate.up(env.owner) == [33, 34, 35, 36, 37, 38, 39]
-        assert migrate.APP_SCHEMA_VERSION == 39
+        assert upgraded == [29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        assert migrate.down(env.owner, 32) == [40, 39, 38, 37, 36, 35, 34, 33]
+        assert migrate.up(env.owner) == [33, 34, 35, 36, 37, 38, 39, 40]
+        assert migrate.APP_SCHEMA_VERSION == 40
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -79,8 +79,9 @@ def test_combined_upgrade_from_v28_to_v39_and_role_grants(pg: PgEnv) -> None:
                 (37, "change_intelligence"),
                 (38, "event_ingestion"),
                 (39, "next_wave_hardening"),
+                (40, "next_wave_r2_hardening"),
             ]
-        # Verify least-privilege role connections succeed against migrated 0029..0039 schema.
+        # Verify least-privilege role connections succeed against migrated 0029..0040 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
             role_db = env.db(role, max_size=2)
             try:
@@ -834,31 +835,68 @@ def test_combined_next_wave_end_to_end_pg(
         }
     ).encode("utf-8")
     sig = sign_github_body(secret, gh_body)
-    in1 = evt_svc.ingest_webhook(
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from aiagent_event_ingestion import EventValidationError
+    from aiagent_gateways.artifact_gen_executor import ArtifactGenToolExecutor
+
+    # M2 / R2-03: Concurrent GitHub webhooks with identical body + distinct delivery IDs deduplicate atomically.
+    barrier = threading.Barrier(2)
+
+    def _concurrent_ingest(delivery_id: str) -> Any:
+        barrier.wait(timeout=5)
+        return evt_svc.ingest_webhook(
+            sub.subscription_ref,
+            raw_body=gh_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "push",
+                "X-GitHub-Delivery": delivery_id,
+                "X-Hub-Signature-256": sig,
+            },
+            now=now_utc,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        conc = list(pool.map(_concurrent_ingest, ["deliv-pg-conc-1", "deliv-pg-conc-2"]))
+    assert sorted(r.status for r in conc) == ["accepted", "duplicate"]
+    assert len({r.receipt.receipt_id for r in conc}) == 1
+
+    # Replay after 24h (>600s) stays persistently deduplicated, and tampered event header fails closed.
+    in_late = evt_svc.ingest_webhook(
         sub.subscription_ref,
         raw_body=gh_body,
         headers={
             "Content-Type": "application/json",
             "X-GitHub-Event": "push",
-            "X-GitHub-Delivery": "deliv-pg-1",
+            "X-GitHub-Delivery": "deliv-pg-late",
             "X-Hub-Signature-256": sig,
         },
-        now=now_utc,
+        now=now_utc + timedelta(hours=24),
     )
-    assert in1.status == "accepted"
-    in2 = evt_svc.ingest_webhook(
-        sub.subscription_ref,
-        raw_body=gh_body,
-        headers={
-            "Content-Type": "application/json",
-            "X-GitHub-Event": "push",
-            "X-GitHub-Delivery": "deliv-pg-2",
-            "X-Hub-Signature-256": sig,
-        },
-        now=now_utc,
-    )
-    assert in2.status == "duplicate"
-    assert in2.receipt.receipt_id == in1.receipt.receipt_id
+    assert in_late.status == "duplicate"
+    assert in_late.receipt.receipt_id == conc[0].receipt.receipt_id
+
+    with pytest.raises(EventValidationError, match="GITHUB_EVENT_PAYLOAD_MISMATCH"):
+        evt_svc.ingest_webhook(
+            sub.subscription_ref,
+            raw_body=gh_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "release",
+                "X-GitHub-Delivery": "deliv-pg-tamper",
+                "X-Hub-Signature-256": sig,
+            },
+            now=now_utc,
+        )
+
+    with memory_dbs["api"].tx(tenant=tenant_id) as c:
+        rec_cnt = c.execute(
+            "SELECT count(*) AS n FROM agent.event_ingress_receipts WHERE tenant_id=%s AND subscription_id=%s",
+            (tenant_id, sub.subscription_id),
+        ).fetchone()
+        assert rec_cnt is not None and int(rec_cnt["n"]) == 1
 
     leased = evt_store.claim_next_receipt(
         worker_id="pg-worker-a",
@@ -890,3 +928,54 @@ def test_combined_next_wave_end_to_end_pg(
             (tenant_id, dispatched.task_id),
         ).fetchone()
         assert task_row is not None and str(task_row["owner_user_id"]) == owner_id
+
+    # 5. M3 / R2-04: Single-TX publish fence rejects cancel between blob write and DB commit on PG.
+    task2 = commands.submit_task(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), "M3 artgen fence PG")
+    claim2 = control.claim_run(memory_dbs["runtime"], tenant_id, task2["runId"], "w-art-fence")
+    art_exec = ArtifactGenToolExecutor(memory_dbs["tool_gateway"], blob_root=tmp_path / "artgen-fence")
+    svc_art = art_exec._get_service()
+    orig_put_blob = svc_art.blobs.put_blob
+
+    def _cancel_after_blob(principal: Any, artifact_id: str, data: bytes) -> tuple[str, str, int]:
+        res = orig_put_blob(principal, artifact_id, data)
+        commands.cancel(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), task2["taskId"])
+        return res
+
+    svc_art.blobs.put_blob = _cancel_after_blob  # type: ignore[method-assign]
+    art_exec.context["eff-m3-fence"] = {
+        "tenant_id": claim2.tenant_id,
+        "owner_user_id": claim2.owner_user_id,
+        "task_id": claim2.task_id,
+        "run_id": claim2.run_id,
+        "lease_epoch": claim2.lease_epoch,
+        "goal_revision": claim2.goal_revision,
+        "worker_ref": claim2.worker_ref,
+        "restore_incarnation": claim2.restore_incarnation,
+    }
+    with pytest.raises(ExecutorFailed, match="CANCELLED"):
+        asyncio.run(
+            art_exec.execute(
+                "eff-m3-fence",
+                {
+                    "format": "html",
+                    "fileName": "fenced_pg.html",
+                    "plan": {
+                        "title": "Fenced",
+                        "language": "en",
+                        "sections": [{"heading": "H", "paragraphs": ["P"]}],
+                    },
+                },
+                None,
+            )
+        )
+    with memory_dbs["api"].tx(tenant=tenant_id) as c:
+        pub_cnt = c.execute(
+            "SELECT count(*) AS n FROM agent.generated_artifacts WHERE tenant_id=%s AND run_id=%s",
+            (tenant_id, claim2.run_id),
+        ).fetchone()
+        assert pub_cnt is not None and int(pub_cnt["n"]) == 0
+        fjob = c.execute(
+            "SELECT status, artifact_id FROM agent.generated_artifact_jobs WHERE tenant_id=%s AND run_id=%s",
+            (tenant_id, claim2.run_id),
+        ).fetchone()
+        assert fjob is not None and fjob["status"] == "cancelled" and fjob["artifact_id"] is None

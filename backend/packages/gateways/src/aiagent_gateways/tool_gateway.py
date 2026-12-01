@@ -650,10 +650,12 @@ class ToolGateway:
                     and "multimodal" in self.executors
                     and mmi_availability_decision(profile=config.profile())[0]
                 )
+                device_exec = self.executors.get("device")
                 device_main = (
                     stream == "main"
                     and tool in ("device_inspect_readonly", "device_action")
-                    and "device" in self.executors
+                    and device_exec is not None
+                    and bool(getattr(device_exec, "dispatcher_wired", False))
                     and device_real_drivers_enabled(profile=config.profile())[0]
                 )
                 web_extract_main = (

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -301,6 +302,7 @@ class ArtifactGenStore(Protocol):
         expires_at: str,
         task_id: str | None,
         run_id: str | None,
+        tx_fence: Callable[[Any], None] | None = None,
     ) -> GeneratedArtifactRecord: ...
 
     def get_artifact(self, p: Principal, artifact_id: str) -> GeneratedArtifactRecord | None: ...
@@ -462,9 +464,12 @@ class InMemoryArtifactGenStore:
         expires_at: str,
         task_id: str | None,
         run_id: str | None,
+        tx_fence: Callable[[Any], None] | None = None,
     ) -> GeneratedArtifactRecord:
         now = utc_now_iso()
         with self._lock:
+            if tx_fence is not None:
+                tx_fence(None)
             job = self._owned_job(p, self._jobs.get((p.tenant_id, job_id)))
             if job is None:
                 raise ArtifactGenError("ARTIFACT_NOT_FOUND", "generation job not found", http_status=404)
@@ -804,10 +809,16 @@ class PostgresArtifactGenStore:
         expires_at: str,
         task_id: str | None,
         run_id: str | None,
+        tx_fence: Callable[[Any], None] | None = None,
     ) -> GeneratedArtifactRecord:
+        from aiagent_core import control
         from psycopg.types.json import Jsonb
 
         with self._db.tx(tenant=p.tenant_id) as c:
+            if tx_fence is not None:
+                tx_fence(c)
+            elif not control.scope_active(c, p.tenant_id, p.owner_user_id, p.workspace_id):
+                raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
             job_row = c.execute(
                 "SELECT status FROM agent.generated_artifact_jobs"
                 " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s"

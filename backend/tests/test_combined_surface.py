@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
-from aiagent_core import migrate
+from aiagent_core import config, migrate
 from aiagent_domain import tools as domain_tools
 from aiagent_runtime import adapter as runtime_adapter
 from aiagent_runtime.agent import (
@@ -21,7 +23,7 @@ from aiagent_runtime.agent import (
 )
 
 
-def test_migrations_sequential_0001_to_0039() -> None:
+def test_migrations_sequential_0001_to_0040() -> None:
     mig_dir = migrate.default_dir()
     files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
     ups: dict[int, str] = {}
@@ -35,8 +37,8 @@ def test_migrations_sequential_0001_to_0039() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 39
-    expected = list(range(1, 40))
+    assert migrate.APP_SCHEMA_VERSION == 40
+    expected = list(range(1, 41))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -51,9 +53,10 @@ def test_migrations_sequential_0001_to_0039() -> None:
     assert ups[37] == "change_intelligence"
     assert ups[38] == "event_ingestion"
     assert ups[39] == "next_wave_hardening"
+    assert ups[40] == "next_wave_r2_hardening"
 
 
-def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from aiagent_api.browser_observe_routes import browser_live_observe_enabled
     from aiagent_api.change_routes import change_intelligence_enabled
     from aiagent_api.skills import skill_lifecycle_enabled
@@ -125,9 +128,21 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert "connector" not in execs_off
     assert "intelligence" not in execs_off
 
-    # Production with legacy bare env vars + *_ENABLED=1 MUST STILL FAIL CLOSED (INT-02 / T02).
+    # Device real drivers are NOT wired into the normal runtime factory even when enabled in development (M1 / R2-02).
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    dev_execs = executors_from_env(db=object(), sentinel=None)  # type: ignore[arg-type]
+    assert "device" not in dev_execs
+    assert "dev_github_pr" in dev_execs
+
+    # Production with valid fixture isolation attestation + vault + proxy + ALL *_ENABLED=1 MUST FAIL CLOSED (M1).
+    att_file = tmp_path / "isolation.json"
+    att_file.write_text(json.dumps({k: True for k in config.REQUIRED_ATTESTATION}), encoding="utf-8")
+    key_file = tmp_path / "connector.keys"
+    key_file.write_text(json.dumps({"active": "v1", "keys": {"v1": "00" * 32}}), encoding="utf-8")
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
-    monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", "/nonexistent/isolation.json")
+    monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
+    monkeypatch.setenv("AIAGENT_CONNECTOR_KEYS_FILE", str(key_file))
+    monkeypatch.setenv("AIAGENT_EGRESS_PROXY", "http://127.0.0.1:9999")
     for k in (
         "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
         "AIAGENT_DEVICE_GATEWAY_ATTESTED",
@@ -144,7 +159,7 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
     ):
         monkeypatch.setenv(k, "1")
-    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_UNATTESTED")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_DISABLED")
     assert artgen_availability_decision(profile="production") == (False, "ARTGEN_PRODUCTION_DISABLED")
     assert web_extraction_availability_decision(profile="production") == (False, "WEB_EXTRACTION_PRODUCTION_DISABLED")
     assert intelligence_availability_decision(profile="production") == (False, "INTELLIGENCE_PRODUCTION_DISABLED")
@@ -155,6 +170,9 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     )
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_DISABLED")
     assert browser_live_observe_enabled() is False
+    prod_execs = executors_from_env(db=object(), sentinel=None)  # type: ignore[arg-type]
+    assert not {"device", "web_extraction", "artifact_gen", "connector", "intelligence"} & set(prod_execs)
+    assert {"mock_search", "http_fetch", "dev_github_pr"}.issubset(prod_execs)
 
     # Default / development baseline graph tool surfaces are preserved intact.
     assert tool_surface(build_graph("default", None)) == {"tools": ["read_file", "search", "send_message", "task"]}

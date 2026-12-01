@@ -424,6 +424,7 @@ def test_tool_registry_and_flags_default_off(monkeypatch: pytest.MonkeyPatch, tm
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ATTESTED", "1")
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_DISABLED")
     assert device_real_drivers_enabled(profile="development") == (True, "ok")
+    assert "device" not in executors_from_env(db=object(), sentinel=None)  # type: ignore[arg-type]
 
 
 def test_ed25519_grant_permit_signing_and_registry() -> None:
@@ -800,3 +801,47 @@ def test_ldc02_registry_binds_exact_dispatch_id_and_rejects_mismatched_receipt()
                 envelope={"toolIntentId": uuid7(), "dispatchId": dispatch_id},
             )
         )
+
+
+def test_r2_02_unwired_device_executor_and_factory_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_core.control import Claim
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    db = _FakeDeviceDb()
+
+    # Normal factory does not register device while real WSS drivers remain unwired.
+    assert "device" not in executors_from_env(db=db, sentinel=None)  # type: ignore[arg-type]
+
+    # Directly constructed DeviceExecutor without an injected dispatcher fails closed.
+    unwired = DeviceExecutor(db)  # type: ignore[arg-type]
+    assert unwired.dispatcher_wired is False
+    claim = Claim(
+        tenant_id=TENANT_A,
+        owner_user_id=OWNER_A,
+        task_id=uuid7(),
+        run_id=uuid7(),
+        lease_epoch=1,
+        goal_revision=1,
+        worker_ref="w-unwired",
+        restore_incarnation=1,
+    )
+    args = {"deviceId": uuid7(), "operation": "desktop_enumerate_windows"}
+    with pytest.raises(ExecutorFailed, match="DEVICE_REAL_DRIVERS_UNWIRED"):
+        unwired.bind_request("device_inspect_readonly", args, claim=claim)
+    with pytest.raises(ExecutorFailed, match="DEVICE_REAL_DRIVERS_UNWIRED"):
+        asyncio.run(unwired.execute(f"{TENANT_A}:{uuid7()}", args, None))
+
+    # Capabilities API exposes honest enabled=False with DEVICE_REAL_DRIVERS_UNWIRED while allowing management.
+    app = FastAPI()
+    app.include_router(build_device_router(lambda: db, lambda: Scope(TENANT_A, OWNER_A, WORKSPACE_A)))
+    client = TestClient(app)
+    cap = client.get("/v1/devices/capabilities")
+    assert cap.status_code == 200
+    body = cap.json()
+    assert body["enabled"] is False
+    assert body["reason"] == "DEVICE_REAL_DRIVERS_UNWIRED"
+    assert body["realDriversFlagEnabled"] is True
+    assert body["realDriversWired"] is False
+    assert body["managementAvailable"] is True
+    assert body["mode"] == "foundation_disabled"

@@ -278,6 +278,8 @@ def register_connector_routes(
     @app.post("/v1/connectors/providers/{provider_id}/oauth/start")
     async def start_connector_oauth(provider_id: str, request: Request, s: ApiScope) -> dict[str, Any]:
         svc = _require_enabled()
+        if connector_permit_issuer is None:
+            raise HTTPException(503, detail={"error": "AUTH_UNAVAILABLE", "reason": "PERMIT_ISSUER_UNWIRED"})
         conn_scope = _scope_from_api(s)
         body = await _read_json_obj(request)
         try:

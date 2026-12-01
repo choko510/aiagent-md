@@ -148,7 +148,7 @@ def build_artifact_gen_router(
         svc = get_service()
         body = await _json_body(request)
         try:
-            req = GenerationRequestV1.model_validate(body)
+            req = GenerationRequestV1.model_validate(body).model_copy(update={"taskId": None, "runId": None})
             result = await asyncio.to_thread(svc.generate, p, req)
         except ArtifactGenError as exc:
             raise _http(exc) from None

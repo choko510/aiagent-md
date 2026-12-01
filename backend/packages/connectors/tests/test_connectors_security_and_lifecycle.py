@@ -505,8 +505,9 @@ def test_production_availability_gate_requires_attestation(tmp_path: Path, monke
 
     monkeypatch.setenv("AIAGENT_CONNECTORS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(tmp_path / "missing.json"))
-    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_UNATTESTED")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_DISABLED")
 
+    # Even with a valid fixture isolation attestation, egress proxy, and vault keys, production stays hard-off (M1 / R2-01).
     att_file = tmp_path / "isolation.json"
     att_file.write_text(
         json.dumps(
@@ -520,12 +521,9 @@ def test_production_availability_gate_requires_attestation(tmp_path: Path, monke
         encoding="utf-8",
     )
     monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
-    monkeypatch.delenv("AIAGENT_EGRESS_PROXY", raising=False)
-    monkeypatch.delenv("EGRESS_PROXY_URL", raising=False)
-    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_EGRESS_PROXY_REQUIRED")
-
     key_file = tmp_path / "conn.keys"
     key_file.write_text(json.dumps({"active": "v1", "keys": {"v1": "00" * 32}}), encoding="utf-8")
     monkeypatch.setenv("AIAGENT_EGRESS_PROXY", "http://127.0.0.1:9999")
     monkeypatch.setenv("AIAGENT_CONNECTOR_KEYS_FILE", str(key_file))
-    assert connector_availability_decision(profile="production") == (True, "OK")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_DISABLED")
+    assert connector_availability_decision(profile="development") == (True, "OK")

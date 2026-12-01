@@ -107,6 +107,7 @@ class ArtifactGenerationService:
         *,
         cancel_event: threading.Event | None = None,
         pre_commit_fence: Callable[[], None] | None = None,
+        commit_tx_fence: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         typed_plan = validate_plan(request.format, request.plan)
         req_digest = sha256_hex(
@@ -244,6 +245,7 @@ class ArtifactGenerationService:
                 expires_at=utc_future_iso(self.retention_days),
                 task_id=request.taskId,
                 run_id=request.runId,
+                tx_fence=commit_tx_fence,
             )
         except Exception as commit_exc:
             checked_job = None
@@ -274,7 +276,12 @@ class ArtifactGenerationService:
                 and checked_job.status == "running"
             ):
                 self.blobs.delete_blob(principal, storage_key)
-                self.store.finish_job_failed(principal, job_id, status="failed", error_code=commit_exc.code)
+                fail_status = (
+                    "cancelled"
+                    if commit_exc.code in {"CANCELLED", "FENCED", "SCOPE_REVOKED", "GOAL_STALE", "PAUSED"}
+                    else "failed"
+                )
+                self.store.finish_job_failed(principal, job_id, status=fail_status, error_code=commit_exc.code)
                 raise
             # Uncertain DB/network commit outcome (or non-ArtifactGenError): preserve blob and never mark job failed.
             raise ArtifactGenError(
@@ -299,6 +306,7 @@ class ArtifactGenerationService:
         revision: RevisionRequestV1,
         *,
         cancel_event: threading.Event | None = None,
+        commit_tx_fence: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         safe_parent_id = assert_safe_artifact_id(parent_artifact_id, field_name="parentArtifactId")
         parent = self.store.get_artifact(principal, safe_parent_id)
@@ -323,7 +331,7 @@ class ArtifactGenerationService:
             runId=parent.run_id,
             timeoutSeconds=revision.timeoutSeconds,
         )
-        out = self.generate(principal, req, cancel_event=cancel_event)
+        out = self.generate(principal, req, cancel_event=cancel_event, commit_tx_fence=commit_tx_fence)
         out["reviseMode"] = "plan_regeneration"
         return out
 

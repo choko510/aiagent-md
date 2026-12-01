@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from aiagent_domain import sha256_hex, uuid7
 
-from .adapters import normalize_external_event
+from .adapters import infer_github_event_type, normalize_external_event
 from .contracts import (
     MAX_WEBHOOK_BODY_BYTES,
     BudgetCap,
@@ -254,19 +254,21 @@ class EventIngestionService:
         if not isinstance(parsed, dict):
             raise EventValidationError("JSON_OBJECT_REQUIRED")
 
+        effective_event_type = verified.event_type
         if sub.provider == "github":
-            if verified.event_type == "push" and not (
-                isinstance(parsed.get("ref"), str) or isinstance(parsed.get("repository"), dict)
-            ):
+            inferred = infer_github_event_type(parsed)
+            if verified.event_type != inferred:
                 raise EventValidationError("GITHUB_EVENT_PAYLOAD_MISMATCH")
-            if verified.event_type == "release" and not isinstance(parsed.get("release"), dict):
-                raise EventValidationError("GITHUB_EVENT_PAYLOAD_MISMATCH")
+            effective_event_type = inferred
+        elif sub.provider == "webhook":
+            # Generic webhooks must not trust unsigned event-type HTTP headers for routing (M2 / R2-03).
+            effective_event_type = "webhook.event"
 
         event = normalize_external_event(
             parsed,
             subscription=sub,
             delivery_id=verified.delivery_id,
-            event_type=verified.event_type,
+            event_type=effective_event_type,
             received_at=eval_now,
             source_timestamp=verified.source_timestamp,
         )

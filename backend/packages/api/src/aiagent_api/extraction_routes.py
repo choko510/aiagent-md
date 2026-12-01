@@ -135,7 +135,10 @@ def build_extraction_router(
                 "parserVersion": PARSER_VERSION,
                 "maxInputBytes": DEFAULT_LIMITS.max_input_bytes,
                 "maxClaims": DEFAULT_LIMITS.max_claims,
-                "note": "Offline worker only; URLs are provenance metadata and are never fetched during extraction.",
+                "developmentOnly": True,
+                "retentionGcWired": False,
+                "productionReady": False,
+                "note": "Offline worker only; persisted raw HTML artifacts are development-only until encrypted retention/GC is wired for production.",
             }
         )
 

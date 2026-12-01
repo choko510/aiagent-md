@@ -611,3 +611,26 @@ def test_art_idempotency_conflict_concurrent_revisions_lost_ack_and_fence(tmp_pa
     assert recovered["status"] == "done"
     _, raw_recovered = svc.download_artifact(owner, recovered["artifact"]["artifactId"])
     assert b"LostAck" in raw_recovered
+    store.commit_artifact = orig_commit  # type: ignore[method-assign]
+
+    # R2-04 / M3: Single-TX publish fence rejecting after put_blob rolls back commit, cleans staged blob, cancels job.
+    blobs_before_tx = set((tmp_path / "blobs" / "artifacts").rglob("*.bin"))
+    with pytest.raises(ArtifactGenError) as exc_tx_fence:
+        svc.generate(
+            owner,
+            GenerationRequestV1(
+                format="html",
+                fileName="tx-fenced.html",
+                plan={"title": "TxFenced", "sections": [{"heading": "H", "paragraphs": ["P"]}]},
+                idempotencyKey="art-tx-fenced-1",
+            ),
+            commit_tx_fence=lambda _c: (_ for _ in ()).throw(
+                ArtifactGenError("FENCED", "run fence lost inside commit TX", http_status=409)
+            ),
+        )
+    assert exc_tx_fence.value.code == "FENCED"
+    assert set((tmp_path / "blobs" / "artifacts").rglob("*.bin")) == blobs_before_tx
+    tx_fenced_job = store.get_job_by_idempotency(owner, "art-tx-fenced-1")
+    assert tx_fenced_job is not None
+    assert tx_fenced_job.status == "cancelled"
+    assert tx_fenced_job.artifact_id is None

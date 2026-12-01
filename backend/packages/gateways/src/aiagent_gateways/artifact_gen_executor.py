@@ -26,7 +26,7 @@ from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 
-from .executors import Destination, ExecutorFailed
+from .executors import Destination, ExecutorFailed, ExecutorUnknown
 
 
 def _default_blob_root(profile: str) -> Path:
@@ -119,14 +119,13 @@ class ArtifactGenToolExecutor:
 
         principal = Principal(claim.tenant_id, claim.owner_user_id, workspace_id)
 
-        def _pre_commit_fence() -> None:
-            with self.db.tx(tenant=claim.tenant_id) as c:
-                try:
-                    control.check_current(c, claim, for_update=True)
-                except control.ControlError as exc:
-                    raise ArtifactGenError(exc.code, "run fence no longer current", http_status=409) from exc
-                if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
-                    raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
+        def _commit_tx_fence(c: Any) -> None:
+            try:
+                control.check_current(c, claim, for_update=True)
+            except control.ControlError as exc:
+                raise ArtifactGenError(exc.code, "run fence no longer current", http_status=409) from exc
+            if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+                raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
 
         try:
             req = GenerationRequestV1(
@@ -139,20 +138,13 @@ class ArtifactGenToolExecutor:
                 runId=claim.run_id,
             )
             svc = self._get_service()
-            result = svc.generate(principal, req, pre_commit_fence=_pre_commit_fence)
+            result = svc.generate(principal, req, commit_tx_fence=_commit_tx_fence)
         except ArtifactGenError as exc:
+            if exc.code == "COMMIT_OUTCOME_UNKNOWN":
+                raise ExecutorUnknown(exc.code) from exc
             raise ExecutorFailed(f"{exc.code}: {exc.message}"[:120]) from exc
         except Exception as exc:
             raise ExecutorFailed(f"ARTGEN_INVALID: {exc}"[:120]) from exc
-
-        # Re-fence Run and scope before reporting success to ToolGateway.
-        with self.db.tx(tenant=claim.tenant_id) as c:
-            try:
-                control.check_current(c, claim, for_update=True)
-            except control.ControlError as exc:
-                raise ExecutorFailed(exc.code) from exc
-            if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
-                raise ExecutorFailed("SCOPE_REVOKED")
 
         return {
             "artifact": result["artifact"],

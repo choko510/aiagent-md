@@ -77,6 +77,7 @@ class DeviceExecutor:
         signer: DeviceAuthoritySigner | None = None,
     ) -> None:
         self.db = db
+        self.dispatcher_wired: bool = dispatcher is not None
         self.dispatcher = dispatcher or ActiveDeviceRegistry()
         self.signer = signer or DeviceAuthoritySigner()
         self.context: dict[str, dict[str, Any]] = {}
@@ -86,6 +87,8 @@ class DeviceExecutor:
 
     def bind_request(self, tool: str, args: dict[str, Any], *, claim: Claim) -> dict[str, Any]:
         """Bind target device, operation, and window/workspace/APK identity into request hash before approval."""
+        if not self.dispatcher_wired:
+            raise ExecutorFailed("DEVICE_REAL_DRIVERS_UNWIRED")
         device_id = str(args.get("deviceId") or "")
         operation = str(args.get("operation") or "")
         if not is_uuid7(device_id) or operation not in _CAPABILITY_BY_OP:
@@ -367,6 +370,8 @@ class DeviceExecutor:
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         del permit
+        if not self.dispatcher_wired:
+            raise ExecutorFailed("DEVICE_REAL_DRIVERS_UNWIRED")
         allowed, reason = device_real_drivers_enabled()
         if not allowed:
             raise ExecutorFailed(reason)

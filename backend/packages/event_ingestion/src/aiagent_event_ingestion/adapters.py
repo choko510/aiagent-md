@@ -173,6 +173,24 @@ class GitHubWebhookAdapter:
         )
 
 
+def infer_github_event_type(payload: dict[str, Any]) -> str:
+    """Derive canonical GitHub webhook event_type exclusively from signed payload structure (M2 / R2-03)."""
+    if not isinstance(payload, dict):
+        raise EventValidationError("INVALID_WEBHOOK_PAYLOAD")
+    if isinstance(payload.get("release"), dict):
+        return "release"
+    if isinstance(payload.get("ref"), str) and (
+        "after" in payload
+        or "commits" in payload
+        or "head_commit" in payload
+        or isinstance(payload.get("repository"), dict)
+    ):
+        return "push"
+    if isinstance(payload.get("zen"), str):
+        return "ping"
+    raise EventValidationError("GITHUB_EVENT_PAYLOAD_MISMATCH")
+
+
 def normalize_generic_webhook(
     payload: dict[str, Any],
     *,
@@ -182,13 +200,17 @@ def normalize_generic_webhook(
     received_at: datetime,
     source_timestamp: datetime | None = None,
 ) -> NormalizedExternalEvent:
+    del event_type  # Generic webhooks use signed payload fields rather than unsigned HTTP headers (M2 / R2-03).
     if not isinstance(payload, dict):
         raise EventValidationError("INVALID_WEBHOOK_PAYLOAD")
     raw_actor = payload.get("actorId") or payload.get("sourceId") or payload.get("actor_id")
     actor_id = (
         _bounded_str(str(raw_actor), max_len=256) if raw_actor is not None else subscription.provider_stable_identity
     )
-    resolved_event_type = _bounded_str(payload.get("eventType") or payload.get("event_type") or event_type, max_len=128)
+    resolved_event_type = (
+        _bounded_str(payload.get("eventType") or payload.get("event_type") or "webhook.event", max_len=128)
+        or "webhook.event"
+    )
     title = _bounded_str(payload.get("title") or resolved_event_type, max_len=512)
     raw_body = payload.get("text") or payload.get("body") or payload.get("message") or payload.get("summary") or ""
     excerpt = sanitize_text_excerpt(str(raw_body), max_bytes=MAX_EXCERPT_BYTES)
@@ -206,7 +228,7 @@ def normalize_generic_webhook(
         provider=subscription.provider,
         transport=subscription.transport,
         native_event_id=_bounded_str(str(payload.get("eventId") or delivery_id), max_len=256) or delivery_id,
-        event_type=resolved_event_type or event_type,
+        event_type=resolved_event_type,
         post_kind="resource_changed",
         actor_stable_id=actor_id,
         source_created_at=source_created_at,

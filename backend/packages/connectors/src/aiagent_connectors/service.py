@@ -48,20 +48,13 @@ from .store import ConnectorStore, InMemoryConnectorStore
 
 
 def connector_availability_decision(profile: str | None = None) -> tuple[bool, str]:
-    """Fail-closed gate: default-off unless AIAGENT_CONNECTORS_ENABLED=1 AND production is attested."""
+    """Fail-closed gate: default-off and production hard-off while foundation/OAuth remain unverified."""
     raw = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower()
     if raw not in {"1", "true", "yes", "on"}:
         return False, "CONNECTORS_DISABLED"
-    prof = profile or config.profile()
+    prof = (profile if profile is not None else config.profile()).strip().lower()
     if prof == "production":
-        att = config.isolation_attestation()
-        if not all(att.get(k) is True for k in config.REQUIRED_ATTESTATION):
-            return False, "CONNECTORS_PRODUCTION_UNATTESTED"
-        proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY", "").strip() or os.environ.get("EGRESS_PROXY_URL", "").strip()
-        if not proxy_url:
-            return False, "CONNECTORS_EGRESS_PROXY_REQUIRED"
-        if CredentialVaultCrypto.from_env(allow_ephemeral_test_key=False) is None:
-            return False, "CONNECTORS_VAULT_KEY_REQUIRED"
+        return False, "CONNECTORS_PRODUCTION_DISABLED"
     return True, "OK"
 
 

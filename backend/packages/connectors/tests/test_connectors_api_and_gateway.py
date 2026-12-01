@@ -380,6 +380,14 @@ def test_con01_unwired_permit_issuer_and_con02_oauth_state_key_fail_closed(
         assert r_prov.json()["oauthEnabled"] is False
         assert r_prov.json()["oauthDisabledReason"] == "PERMIT_ISSUER_UNWIRED"
 
+        r_start = client.post(
+            "/v1/connectors/providers/github/oauth/start",
+            headers=hdr_a,
+            json={"redirectUri": "https://app.local/cb"},
+        )
+        assert r_start.status_code == 503
+        assert r_start.json()["detail"]["reason"] == "PERMIT_ISSUER_UNWIRED"
+
         r_cb = client.post(
             "/v1/connectors/providers/github/oauth/callback",
             headers=hdr_a,

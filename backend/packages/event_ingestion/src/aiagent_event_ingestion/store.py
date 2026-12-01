@@ -501,15 +501,15 @@ class InMemoryEventIngestionStore:
                 )
                 return existing.model_copy(deep=True), "conflict"
 
+            # GitHub webhooks do not include a signed provider delivery ID, so conservatively deduplicate
+            # identical signed payloads per subscription persistently (no expiring 600s replay window).
             if receipt.provider == "github":
-                replay_cutoff = eval_now - timedelta(seconds=600)
                 for r in self._receipts.values():
                     if (
                         r.tenant_id == receipt.tenant_id
                         and r.subscription_id == receipt.subscription_id
                         and r.provider == "github"
                         and r.body_sha256 == receipt.body_sha256
-                        and r.received_at >= replay_cutoff
                     ):
                         return r.model_copy(deep=True), "duplicate"
 
@@ -1306,6 +1306,11 @@ class PostgresEventIngestionStore:
     ) -> tuple[IngressReceipt, Literal["accepted", "duplicate", "conflict"]]:
         del now
         with self._db.tx(tenant=receipt.tenant_id) as c:
+            # Lock subscription row first so concurrent ingress shares atomic quota & body dedupe serialization (M2).
+            c.execute(
+                "SELECT 1 FROM agent.event_subscriptions WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                (receipt.tenant_id, receipt.subscription_id),
+            ).fetchone()
             existing = c.execute(
                 "SELECT * FROM agent.event_ingress_receipts"
                 " WHERE tenant_id=%s AND subscription_id=%s AND provider=%s AND delivery_id=%s",
@@ -1334,12 +1339,12 @@ class PostgresEventIngestionStore:
                 )
                 return ex_rec, "conflict"
 
+            # Persistent body deduplication for GitHub (unsigned delivery IDs) enforced by migration 0040 unique index.
             if receipt.provider == "github":
                 replay = c.execute(
                     "SELECT * FROM agent.event_ingress_receipts"
-                    " WHERE tenant_id=%s AND subscription_id=%s AND body_sha256=%s"
-                    " AND received_at >= now() - interval '600 seconds'"
-                    " ORDER BY received_at DESC LIMIT 1",
+                    " WHERE tenant_id=%s AND subscription_id=%s AND provider='github' AND body_sha256=%s"
+                    " LIMIT 1",
                     (receipt.tenant_id, receipt.subscription_id, receipt.body_sha256),
                 ).fetchone()
                 if replay is not None:
@@ -1362,7 +1367,7 @@ class PostgresEventIngestionStore:
                 " signature_key_version, content_type, payload_bytes, minimized_payload_json, state, max_attempts,"
                 " source_created_at, fetched_at, received_at)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s)"
-                " ON CONFLICT (tenant_id, subscription_id, provider, delivery_id) DO NOTHING RETURNING *",
+                " ON CONFLICT DO NOTHING RETURNING *",
                 (
                     receipt.tenant_id,
                     receipt.receipt_id,
@@ -1385,15 +1390,25 @@ class PostgresEventIngestionStore:
                 ),
             ).fetchone()
             if inserted is None:
-                # Concurrent insert raced between SELECT and INSERT; re-read deterministically.
+                # Concurrent insert raced on either delivery_id or event_ingress_github_body_uniq_idx.
                 raced = c.execute(
                     "SELECT * FROM agent.event_ingress_receipts"
                     " WHERE tenant_id=%s AND subscription_id=%s AND provider=%s AND delivery_id=%s",
                     (receipt.tenant_id, receipt.subscription_id, receipt.provider, receipt.delivery_id),
                 ).fetchone()
-                assert raced is not None
-                ex_rec = _row_to_receipt(raced)
-                return ex_rec, ("duplicate" if ex_rec.body_sha256 == receipt.body_sha256 else "conflict")
+                if raced is not None:
+                    ex_rec = _row_to_receipt(raced)
+                    return ex_rec, ("duplicate" if ex_rec.body_sha256 == receipt.body_sha256 else "conflict")
+                if receipt.provider == "github":
+                    raced_body = c.execute(
+                        "SELECT * FROM agent.event_ingress_receipts"
+                        " WHERE tenant_id=%s AND subscription_id=%s AND provider='github' AND body_sha256=%s"
+                        " LIMIT 1",
+                        (receipt.tenant_id, receipt.subscription_id, receipt.body_sha256),
+                    ).fetchone()
+                    if raced_body is not None:
+                        return _row_to_receipt(raced_body), "duplicate"
+                raise RuntimeError("INGRESS_CONFLICT_UNRESOLVED")
 
             c.execute(
                 "UPDATE agent.event_subscriptions SET last_delivery_at=now(), updated_at=now()"
