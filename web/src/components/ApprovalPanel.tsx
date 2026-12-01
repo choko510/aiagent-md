@@ -34,7 +34,7 @@ export default function ApprovalPanel({ approvals, disabled, onDecide }: Props) 
                 <p>プロジェクト: {String(d.projectId)} / {String(d.repository)}</p>
                 <p>Commit: <code>{String(d.commitSha)}</code></p>
                 <p>Provider: {String(d.provider)}</p>
-                <p>{d.arm === "bare" ? "テスト本文を外部 Provider に送信します。" : "テスト本文と実装ソースを外部 Provider に送信します。"}</p>
+                <p>{d.arm === "bare" ? "テスト本文を外部 Provider に送信します。" : "テスト本文を外部 Provider に送信し、実装ソースも送信される可能性があります。"}</p>
                 <p>対象入力: {String(d.sourceBytes)} bytes。対象ファイル:</p>
                 <ul>{(d.paths as string[]).map((path) => <li key={path}><code>{path}</code></li>)}</ul>
                 <p>上限: {String(d.maxInputTokens)} input tokens / ${(Number(d.maxCostMicroUsd) / 1_000_000).toFixed(6)} / {String(d.wallMs)} ms</p>

@@ -24,6 +24,14 @@ Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/Type
 
 `ntlint.scan` の予約済み Tool Schema と開示要求 builder は project、workspace、snapshot、commit、対象ファイル、Provider、arm、入力量、token/費用/時間上限、recipe/toolchain/image digest を既存 Tool Intent の request hash に束縛する。認証済み owner の承認画面は `bare` でもテスト本文が外部送信される旨と全対象ファイル・上限を表示する。現時点で Tool はどの model profile にも公開せず、入口や egress destination を登録しない。承認 API も `APPROVED` を `NTLINT_UNAVAILABLE` で拒否し、拒否操作のみ可能。これは事前承認の準備であり、budget reservation、資格情報、Sentinel 通信、実スキャンを実装・承認したものではない。
 
+単発送信部品は Typesafe の固定 `/v1/systemone` と既存 Sentinel forward proxy を使い、request body の schema・digest、Credential Broker の owner/version、必須の外部 Authority による承認・予算予約と send fence を要求する。通信後の切断・異常応答・制限超過は UNKNOWN とし、自動再送しない。実際の永続 Authority、Cell bridge と production Credential Broker は未接続で、Tool の egress も未登録。合成 Authority/資格情報/proxy の試験と、実 Sentinel が未認可送信を拒否する DB 試験を実施したが、実 Provider 通信は未実施。公式 [OpenAPI](https://api.typesafe.ai/openapi.json) の `SystemOneRequest`（2026-12-01確認）には入力 token や費用の hard cap 指定項目がなく、`usage` は応答後に返る。概算で事前の強制上限を保証しないため、Provider 契約で保証できる上限と永続 reservation が得られるまで実送信を有効にしない。価格等は [公式料金情報](https://help.typesafe.ai/articles/5187202169-how-much-does-jev-cost) を実行時に再確認する。
+
+CLI の model は `jev-latest` alias で、公式 response の `model` は alias と異なる場合がある。単発送信部品は実際の response model を Authority へ渡し、許容 model と料金上限を照合できない settlement は UNKNOWN にする契約とする。実際の永続 Authority・料金照合・固定 model 保証は未実装。
+
+上流 CLI の `JevClient` は 429 と transient エラーを内部再試行する。単発送信部品が再試行しなくても CLI 側の再試行は残るため、Cell bridge は UNKNOWN 時に worker を停止し、同一効果の再送を永続 fence で拒否しなければならない。現時点でこの bridge と fence は未実装。
+
+上流 0.1.1 の [run.ts](https://github.com/L4Ph/ntlint/blob/b8b80dc4e14d6399a86842760b33befde8fcb0ae/packages/core/src/run.ts) と固定 npm package は、`file` arm の cache key にはファイル全文を使う一方、実 request の `state` を空文字にしている。ネットワーク遮断下の合成 Provider でも `bare` と `file` の両方でこれを観測し、両方がテスト本文を `questions` に含むことを確認した。文書・意図と実装の差異であり、実装全文が送られると断定できず、上流仕様どおりの文脈付き解析も確認できない。将来の修正や test 内の実装内容に備え、`file` 承認は実装ソースを含み得る広い開示範囲を維持する。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 

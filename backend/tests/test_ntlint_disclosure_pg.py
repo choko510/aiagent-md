@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from aiagent_core import admin, commands, control
 from aiagent_core.commands import CommandError, Scope
@@ -12,6 +14,8 @@ from aiagent_development.ntlint_disclosure import disclosure_request, disclosure
 from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
 from aiagent_domain import uuid7
 from aiagent_domain.rpcwire import RpcError
+from aiagent_gateways.ntlint_provider import NtlintProviderDenied, NtlintTypesafeSender
+from aiagent_gateways.sentinel_port import LocalSentinel
 from aiagent_sentinel.authority import DestinationPolicy, EgressConfig, Sentinel
 from psycopg.types.json import Jsonb
 
@@ -119,6 +123,25 @@ def test_owner_can_inspect_but_cannot_approve_unavailable_scan(dbs, pg, tenant, 
             claim, intent_id, "https", "api.typesafe.ai", 443, "POST", target_path="/v1/systemone", body_sha256="a" * 64
         )
     assert denied.value.code == "DESTINATION_NOT_BOUND_TO_TOOL"
+
+    async def sender_cannot_bypass_sentinel():
+        from test_ntlint_provider import FixtureAuthority, credential, setup_request, start_proxy
+
+        _, _, _, synthetic_body = setup_request()
+        authority = FixtureAuthority(claim, digest, intent_id=intent_id)
+        server, proxy, seen = await start_proxy()
+        try:
+            sender = NtlintTypesafeSender(
+                proxy_url=proxy, sentinel=LocalSentinel(sentinel), authority=authority, resolve_credential=credential
+            )
+            with pytest.raises(NtlintProviderDenied):
+                await sender.send(claim, intent_id, args, digest, synthetic_body)
+            assert not seen and authority.events[-1] == ("NOT_SENT", None, None)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(sender_cannot_bypass_sentinel())
     other = admin.add_user(pg.owner, tenant["tenantId"])
     assert (
         api.get(f"/v1/tasks/{claim.task_id}", headers={"Authorization": f"Bearer {other['token']}"}).status_code == 404

@@ -79,6 +79,12 @@ It does not exercise the real Typesafe API, authorized egress, production Cell,
 or an authenticated execution Artifact. The canned responses are not quality
 measurements or verified findings.
 
+`tests/test_ntlint_provider.py` exercises the single-send forward-proxy adapter
+with synthetic authority, Credential Broker and local proxy. It verifies denial,
+unknown-result handling and no automatic retry. `tests/test_ntlint_disclosure_pg.py`
+also checks that the real Sentinel currently refuses this Tool's egress. There
+is no wired durable send authority, Cell bridge or production credential broker.
+
 With a separately created disposable PostgreSQL cluster, this opt-in test also
 passes the real CLI's synthetic output through a **synthetic signed receipt**,
 the encrypted Execution Artifact Store, parser and mock reviewers:
