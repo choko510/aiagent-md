@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..ntlint_limits import MAX_NTLINT_FILES
 from .deadline import require_deadline
 from .git_reader import GitSnapshot
 from .models import Identity, ReadError
@@ -228,7 +229,7 @@ def verify_git_tree_proof(
     objects = _validated_objects(proof, manifest, expected_identity, deadline, active)
     if manifest.policy == "python-scip-v1":
         requested = None
-    elif manifest.policy == "ntlint-selected-v1" and 1 <= len(manifest.files) <= 119:
+    elif manifest.policy == "ntlint-selected-v1" and 1 <= len(manifest.files) <= MAX_NTLINT_FILES:
         requested = {item.path for item in manifest.files}
     else:
         raise ReadError("unsupported projection policy")

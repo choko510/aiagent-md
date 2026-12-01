@@ -15,15 +15,13 @@ from aiagent_domain import sha256_hex
 
 from .code_intelligence.projection import ProjectionManifest, projection_manifest_digest
 from .contracts import InvalidEvidence, InvalidPath
+from .ntlint_limits import MAX_NTLINT_ARGV, MAX_NTLINT_FILES
 from .paths import safe_relative_path
 
 NTLINT_VERSION = "0.1.1"
 _NODE = "/usr/local/bin/node"
 _CLI = "/usr/local/lib/aiagent-ntlint/node_modules/noul-testlint/dist/main.mjs"
 _EXTENSIONS = frozenset({".py", ".rs", ".go", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"})
-# The existing command authority admits at most 128 argv entries, including
-# the Node executable, OpenSSL configuration, CLI, subcommand and five options.
-_MAX_FILES = 119
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
@@ -43,7 +41,7 @@ def validate_ntlint_dry_run_recipe(recipe: NtlintDryRunRecipe) -> None:
         raise InvalidEvidence("invalid ntlint dry-run recipe")
     argv = recipe.argv
     if (
-        not 10 <= len(argv) <= 128
+        not 10 <= len(argv) <= MAX_NTLINT_ARGV
         or argv[:4] != (_NODE, "--openssl-config=/dev/null", _CLI, "check")
         or argv[-5] != "--dry-run"
         or argv[-4] != "--arm"
@@ -92,7 +90,7 @@ def ntlint_dry_run_recipe(
     enforce runtime limits and verify the full image and toolchain. The cost
     estimate is rounded and must never be used as a hard spending limit.
     """
-    if arm not in ("bare", "file") or not isinstance(paths, tuple) or not 1 <= len(paths) <= _MAX_FILES:
+    if arm not in ("bare", "file") or not isinstance(paths, tuple) or not 1 <= len(paths) <= MAX_NTLINT_FILES:
         raise InvalidEvidence("invalid ntlint dry-run scope")
     if len(manifest.files) > 10000 or type(manifest.total_bytes) is not int:
         raise InvalidEvidence("invalid ntlint projection")

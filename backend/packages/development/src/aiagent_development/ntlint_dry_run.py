@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .contracts import InvalidEvidence
+from .ntlint_limits import MAX_NTLINT_FILES
 
 _COUNTS = re.compile(r"([0-9]{1,8}) test\(s\) in ([0-9]{1,8}) file\(s\); ([0-9]{1,8}) question\(s\)")
 _ESTIMATE = re.compile(
@@ -40,7 +41,7 @@ def parse_ntlint_dry_run(
         or timed_out is not False
         or truncated is not False
         or type(expected_files) is not int
-        or not 1 <= expected_files <= 119
+        or not 1 <= expected_files <= MAX_NTLINT_FILES
         or not isinstance(output, str)
         or len(output) > 1024
     ):

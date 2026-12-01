@@ -14,6 +14,7 @@ from pathlib import PurePosixPath
 from aiagent_domain import sha256_hex
 
 from ..contracts import InvalidPath
+from ..ntlint_limits import MAX_NTLINT_FILES
 from ..paths import safe_relative_path
 from .git_reader import GitSnapshot
 from .models import Coverage, Identity, ReadError
@@ -94,7 +95,7 @@ def projection_path_selected(path: str, policy: str = "python-scip-v1") -> bool:
 
 def _requested_paths(policy: str, paths: tuple[str, ...] | None) -> set[str] | None:
     if policy == "ntlint-selected-v1":
-        if not isinstance(paths, tuple) or not 1 <= len(paths) <= 119:
+        if not isinstance(paths, tuple) or not 1 <= len(paths) <= MAX_NTLINT_FILES:
             raise ReadError("invalid ntlint projection scope")
         try:
             if any(safe_relative_path(path) != path or path.startswith("-") for path in paths):

@@ -57,7 +57,9 @@ def encode(*entries: dict[str, object]) -> str:
 
 
 def parse(output: str, *, exit_code: int = 0, sha: str = SHA):
-    return parse_ntlint_jsonl(output, exit_code=exit_code, source_sha=sha, expected_sha=SHA)
+    return parse_ntlint_jsonl(
+        output, exit_code=exit_code, source_sha=sha, expected_sha=SHA, allowed_paths=("tests/test_cart.py",)
+    )
 
 
 def test_candidate_not_promoted_or_forwarded_as_untrusted_subject() -> None:
@@ -172,7 +174,13 @@ def test_non_utf8_encodable_text_is_a_typed_failure() -> None:
 
 def test_sha256_is_accepted_via_shared_development_contract() -> None:
     sha256 = "c" * 64
-    result = parse_ntlint_jsonl(encode(finding(), summary()), exit_code=0, source_sha=sha256, expected_sha=sha256)
+    result = parse_ntlint_jsonl(
+        encode(finding(), summary()),
+        exit_code=0,
+        source_sha=sha256,
+        expected_sha=sha256,
+        allowed_paths=("tests/test_cart.py",),
+    )
     assert result.source_sha == sha256
     assert result.status == "REVIEW_REQUIRED"
 
@@ -184,7 +192,18 @@ def test_mismatched_sha_algorithms_are_rejected() -> None:
             exit_code=0,
             source_sha="a" * 40,
             expected_sha="a" * 64,
+            allowed_paths=("tests/test_cart.py",),
         )
+
+
+def test_findings_cannot_escape_the_approved_scope() -> None:
+    with pytest.raises(InvalidEvidence, match="outside approved scope"):
+        parse(encode(finding(file="tests/other.py"), summary()))
+    for paths in ((), ("../private.py",), ("tests/test_cart.py", "tests/test_cart.py")):
+        with pytest.raises(InvalidEvidence, match="approved scope"):
+            parse_ntlint_jsonl(
+                encode(finding(), summary()), exit_code=0, source_sha=SHA, expected_sha=SHA, allowed_paths=paths
+            )
 
 
 @pytest.mark.parametrize("index", [0, 1])

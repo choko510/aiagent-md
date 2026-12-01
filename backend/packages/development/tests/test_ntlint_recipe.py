@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from aiagent_domain.tools import TOOLS
 
 from aiagent_development.code_intelligence.models import Coverage, Identity
 from aiagent_development.code_intelligence.projection import ProjectionFile, ProjectionManifest
@@ -63,10 +64,11 @@ def test_rejects_wrong_arm_and_invalid_projection(manifest: ProjectionManifest) 
 def test_recipe_respects_command_authority_argv_limits(manifest: ProjectionManifest) -> None:
     files = tuple(replace(manifest.files[0], path=f"tests/test_{index:03}.py", size=0) for index in range(121))
     projected = replace(manifest, files=files, total_bytes=0)
-    recipe = ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:119]), arm="bare")
-    assert len(recipe.argv) == 128
+    recipe = ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:55]), arm="bare")
+    assert len(recipe.argv) == 64
+    assert len(recipe.argv) == TOOLS["sandbox_exec"].parameters["properties"]["argv"]["maxItems"]
     with pytest.raises(InvalidEvidence):
-        ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:120]), arm="bare")
+        ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:56]), arm="bare")
 
     long_files = tuple(
         replace(item, path=f"tests/{index:03}" + "x" * 1000 + ".py") for index, item in enumerate(files[:40])

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Literal, cast
 
 from .contracts import InvalidEvidence, InvalidPath, require_sha
+from .ntlint_limits import MAX_NTLINT_FILES
 from .paths import safe_relative_path
 
 _RULE = re.compile(r"[a-z0-9][a-z0-9-]{0,79}\Z")
@@ -201,16 +202,29 @@ def _decode_lines(output: str) -> tuple[list[NtlintFinding], dict[str, object]]:
     return findings, summary
 
 
-def parse_ntlint_jsonl(output: str, *, exit_code: int, source_sha: str, expected_sha: str) -> NtlintReport:
+def parse_ntlint_jsonl(
+    output: str, *, exit_code: int, source_sha: str, expected_sha: str, allowed_paths: tuple[str, ...]
+) -> NtlintReport:
     """Parse a verified Cell artifact; source_sha and expected_sha must originate from trusted owners.
 
-    Does not validate their authority, send data to Typesafe AI or run ntlint.
+    The trusted caller must obtain allowed_paths from the approved source scope.
+    This function does not authenticate that scope or execute ntlint.
     """
     if require_sha(source_sha) != require_sha(expected_sha):
         raise InvalidEvidence("missing or stale trusted ntlint SHA")
     if type(exit_code) is not int or exit_code not in (0, 1, 2):
         raise InvalidEvidence("invalid ntlint exit code")
+    if not isinstance(allowed_paths, tuple) or not 1 <= len(allowed_paths) <= MAX_NTLINT_FILES:
+        raise InvalidEvidence("invalid ntlint approved scope")
+    try:
+        approved = tuple(safe_relative_path(path) for path in allowed_paths)
+    except InvalidPath as exc:
+        raise InvalidEvidence("invalid ntlint approved scope") from exc
+    if len(set(approved)) != len(approved):
+        raise InvalidEvidence("invalid ntlint approved scope")
     findings, summary = _decode_lines(output)
+    if any(finding.file not in approved for finding in findings):
+        raise InvalidEvidence("ntlint finding outside approved scope")
 
     _require_keys(summary, _SUMMARY_FIELDS)
     verdicts = _count(summary, "verdicts")

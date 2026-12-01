@@ -8,7 +8,7 @@
 
 `ntlint_recipe.py` は投影 manifest 内の明示ファイルだけを選ぶ offline dry-run の argv と digest を構築する。ディレクトリ・未知拡張子・option 注入・重複・範囲外ファイル・入力サイズ超過は拒否し、cache と動的 package 取得を使わない。recipe の構築自体は Cell、manifest、image の認証でも実行権限でもない。
 
-`ntlint_dry_run.py` は 0.1.1 の dry-run 表示を型付き概算として読み、異常終了・timeout・欠落・切り詰め・対象ファイル数の不一致を拒否し、0 tests を `NO_TESTS` とする。実 CLI の出力で確認済み。出力そのものの認証は行わず、丸められた価格と概算 token 数は支出上限の強制には使えない。recipe の引数制限は既存 command authority の 128 引数・32 KiB と合わせている。
+`ntlint_dry_run.py` は 0.1.1 の dry-run 表示を型付き概算として読み、異常終了・timeout・欠落・切り詰め・対象ファイル数の不一致を拒否し、0 tests を `NO_TESTS` とする。実 CLI の出力で確認済み。出力そのものの認証は行わず、丸められた価格と概算 token 数は支出上限の強制には使えない。recipe は command authority の上限に加え、より厳しい `sandbox_exec` Tool Schema の 64 引数（対象ファイルは最大55）にも合わせる。
 
 同日後続の WSL Docker fixture では、合成 Git snapshot を Source Broker で投影し、既存 Supervisor の network namespace・read-only source と固定 recipe で実 dry-run が正常終了した。署名済み command receipt の stdout digest は合成入力について別途得た CLI 出力と一致した（`tests/test_command_supervisor_fixture.py`、1 passed）。既存 command receipt は stdout を返さず digest のみ保存し、テストは合成 grant と仮の image digest を使用するため、canonical DB admission、見積もりの製品への受渡し、実 Provider、分離 VM や本番 attestation の検証ではない。以前の Docker unavailable 記録は Windows 側の観測であり、WSL 側では実行できた。recipe は Cell の Landlock 下で Node を起動するため `--openssl-config=/dev/null` を固定する。
 
@@ -36,6 +36,7 @@ Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/Type
 backend/packages/development/src/aiagent_development/ntlint_report.py:
 - ntlint 0.1.1 JSONLを**純粋なPython関数**で解析。認証済みCell artifactを渡せるようになるまで呼び出しはしない。
 - trusted ownerが与えたsource_shaとexpected_shaの一致を要求。JSONL本文内のSHAやLLMの自己申告を権限にしない。現段階でowner認証/Artifact transportは未実装。
+- 承認済み対象ファイルを `allowed_paths` に必須指定し、範囲外の指摘を拒否する。呼出元はこの集合を認証済み実行・承認から取得する必要がある。
 - サイズ・レコード数・Path・行番号・数値・集計整合・完全性をチェック。欠落はInvalidEvidenceまたはINCOMPLETE。0テストはNO_TESTS。NO_CANDIDATESは合格証明ではない。
 - 返すのはrule / file / line / severity / scoreと実行集計のみ。非信頼のsubject・docs・任意テキストを構造化findingに転記しない。
 - subprocess、Node依存、外部API送信、データベース、Gateway、Runtime Cell、release gate、review receipt、CI設定は変更しない。
