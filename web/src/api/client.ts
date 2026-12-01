@@ -312,6 +312,86 @@ export type DryRunPreview = {
   recipients: DryRunRecipient[];
 };
 
+export type ChangeFieldDiffItem = {
+  fieldPath: string;
+  kind: string;
+  classification: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  deltaMinorUnits?: string | null;
+  relativeBps?: number | null;
+  evidenceRefs: string[];
+};
+
+export type ChangeDecisionItem = {
+  schemaVersion: string;
+  decisionId: string;
+  watchId: string;
+  watchDefinitionRevision: number;
+  seriesDigest: string;
+  observationId: string;
+  previousSnapshotId: string | null;
+  currentSnapshotId: string;
+  outcome: string;
+  shouldNotify: boolean;
+  changedFields: ChangeFieldDiffItem[];
+  noiseFields: string[];
+  reasonCodes: string[];
+  evidenceRefs: string[];
+  baselineUpdated: boolean;
+  newBaselineVersion: number | null;
+  semanticEventKey: string | null;
+  evaluatedAt: string;
+  sourceAt: string | null;
+  retrievedAt: string;
+  observedAt: string | null;
+  freshnessStatus: string;
+  errorCode: string | null;
+  deduplicated?: boolean;
+};
+
+export type ChangeBaselineItem = {
+  watchId: string;
+  seriesDigest: string;
+  seriesKey: Record<string, string>;
+  version: number;
+  snapshotId: string;
+  observationId: string;
+  sourceAt: string | null;
+  observedAt: string;
+  retrievedAt: string;
+  evidenceRef: string | null;
+  fields: Record<string, Record<string, unknown>>;
+  lastNotifiedAt: string | null;
+  policy?: Record<string, unknown>;
+};
+
+export type WatchChangeDetail = {
+  schemaVersion: string;
+  watch: {
+    watchId: string;
+    active: boolean;
+    revision: number;
+    timezoneId: string;
+    localHour: number;
+    localMinute: number;
+    nextRunUtc: string | null;
+  };
+  series: ChangeBaselineItem[];
+  latestDecision: ChangeDecisionItem | null;
+  lastSuccessfulObservation: ChangeDecisionItem | null;
+  lastFailedCheck: ChangeDecisionItem | null;
+  history: ChangeDecisionItem[];
+  notifications: NotificationIntentItem[];
+};
+
+export type WatchChangePreviewResponse = {
+  preview: true;
+  emittedNotifications: number;
+  decision: ChangeDecisionItem;
+  currentBaseline: ChangeBaselineItem | null;
+};
+
 export type CapabilityItem = {
   component: string;
   integrationState: string;

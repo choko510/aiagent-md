@@ -48,9 +48,11 @@ def test_migrations_sequential_0001_to_0033() -> None:
     assert ups[34] == "artifact_generation"
     assert ups[35] == "connector_framework"
     assert ups[36] == "intelligence_foundation"
+    assert ups[37] == "change_intelligence"
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_api.change_routes import change_intelligence_enabled
     from aiagent_api.skills import skill_lifecycle_enabled
     from aiagent_artifact_generation.contracts import artgen_availability_decision
     from aiagent_connectors.service import connector_availability_decision
@@ -69,11 +71,13 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "AIAGENT_ARTIFACT_GEN_ENABLED",
         "AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER",
         "AIAGENT_CONNECTORS_ENABLED",
+        "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
 
     assert skill_lifecycle_enabled() is False
+    assert change_intelligence_enabled() is False
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_REAL_DRIVERS_DISABLED")

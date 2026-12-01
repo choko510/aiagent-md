@@ -2481,6 +2481,10 @@ def create_app(
         connector_permit_issuer=connector_permit_issuer,
     )
 
+    from .change_routes import register_change_routes
+
+    register_change_routes(app, get_db=get_db, scope_dep=scope)
+
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
     resolved_dist = web_dist_dir or (
         Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None

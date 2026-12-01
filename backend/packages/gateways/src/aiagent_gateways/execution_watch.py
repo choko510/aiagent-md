@@ -220,3 +220,86 @@ async def pulse_source_authority(
                 )
             except Exception:
                 pass
+
+
+def check_watch_observation_authority_tx(
+    c: object,
+    *,
+    tenant_id: str,
+    watch_id: str,
+    owner_user_id: str,
+    workspace_id: str,
+    expected_revision: int,
+    claim: control.Claim | None = None,
+    revoked: asyncio.Event | None = None,
+) -> None:
+    """Fail-closed gate verifying Run authority, active owner/workspace scope, and active Watch revision."""
+    if revoked is not None and revoked.is_set():
+        raise control.Cancelled("WATCH_AUTHORITY_REVOKED")
+    if claim is not None:
+        if claim.tenant_id != tenant_id or claim.owner_user_id != owner_user_id:
+            raise control.TenantMismatch("CLAIM_SCOPE_MISMATCH")
+        control.check_current(c, claim)  # type: ignore[arg-type]
+    if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):  # type: ignore[arg-type]
+        raise control.ScopeRevoked("OWNER_SCOPE_REVOKED")
+    row = c.execute(  # type: ignore[attr-defined]
+        "SELECT active, revision, owner_user_id FROM agent.automation_watches"
+        " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s FOR SHARE",
+        (tenant_id, watch_id, owner_user_id),
+    ).fetchone()
+    if row is None:
+        raise control.ScopeRevoked("WATCH_NOT_FOUND")
+    if not bool(row["active"]):
+        raise control.Paused("WATCH_INACTIVE")
+    if int(row["revision"]) != expected_revision:
+        raise control.StaleGoal("WATCH_REVISION_CHANGED")
+
+
+def evaluate_watch_observation_tx(
+    db: Database,
+    *,
+    tenant_id: str,
+    owner_user_id: str,
+    workspace_id: str,
+    watch_id: str,
+    expected_revision: int,
+    snapshot: object,
+    policy: object,
+    now: object,
+    binding_ids: tuple[str, ...] = (),
+    all_consented_bindings: bool = False,
+    expected_version: int | None = None,
+    claim: control.Claim | None = None,
+    revoked: asyncio.Event | None = None,
+) -> dict[str, object]:
+    """Verify Run/Watch authority and evaluate Change Intelligence + Outbox inside a single DB TX."""
+    from aiagent_automation.change_intelligence import ChangePolicy, ChangeSnapshot
+    from aiagent_automation.change_store import PostgresChangeStore
+
+    assert isinstance(snapshot, ChangeSnapshot)
+    assert isinstance(policy, ChangePolicy)
+    store = PostgresChangeStore(db)
+    with db.tx(tenant=tenant_id) as c:
+        check_watch_observation_authority_tx(
+            c,
+            tenant_id=tenant_id,
+            watch_id=watch_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            expected_revision=expected_revision,
+            claim=claim,
+            revoked=revoked,
+        )
+        return store.evaluate_and_record_tx(
+            c,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            watch_id=watch_id,
+            snapshot=snapshot,
+            policy=policy,
+            now=now,  # type: ignore[arg-type]
+            expected_version=expected_version,
+            binding_ids=binding_ids,
+            all_consented_bindings=all_consented_bindings,
+        )
