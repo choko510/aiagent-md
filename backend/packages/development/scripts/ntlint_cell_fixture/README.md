@@ -98,3 +98,28 @@ It verifies scoping, restart rehydration, expiry, revocation, separate Artifact
 encryption domains and that missing mandatory tests keep the gate closed. It
 does not prove the signed receipt came from a real Cell: the test signs a
 synthetic execution record, and the Provider is the local mock.
+
+## Test-only Cell bridge
+
+After the images above are built, the following runs the pinned CLI inside the
+Supervisor's isolated process with a connected socket and synthetic sender. It
+checks successful JSONL and that an UNKNOWN sender result stops the process
+without retrying. `AIAGENT_NTLINT_BRIDGE_FIXTURE` is accepted only in the test
+profile; no production or development RPC exposes this file descriptor.
+
+```sh
+docker run --rm --read-only --network none --cap-add SYS_ADMIN \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --memory 2g --pids-limit 256 --tmpfs /tmp:exec,mode=1777,size=256m \
+  -e AIAGENT_NTLINT_BRIDGE_FIXTURE=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e PYTHONPATH=/w/packages/domain/src:/w/packages/core/src:/w/packages/gateways/src:/w/packages/sandbox/src:/w/packages/development/src \
+  --mount "type=bind,src=$PWD/backend,dst=/w,readonly" --workdir /w \
+  codex-ntlint-supervisor-fixture python -m pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/test_ntlint_bridge_cell.py
+```
+
+For the additional sender/Credential Broker/proxy fixture path, make the locked
+backend test dependencies available as a read-only `/opt/testsite` mount, add
+`/opt/testsite:/w/packages/mcp_adapter/src` to `PYTHONPATH`, and set
+`AIAGENT_NTLINT_BRIDGE_FULL=1`. Its authority, permit issuer, Provider and
+credential are synthetic. This is not an authenticated cross-VM channel or
+canonical approval/budget test, and does not authorize an external scan.

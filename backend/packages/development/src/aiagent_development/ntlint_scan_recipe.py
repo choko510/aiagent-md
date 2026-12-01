@@ -33,7 +33,7 @@ def ntlint_scan_recipe(
     dry = ntlint_dry_run_recipe(manifest, paths, arm=arm)
     if manifest.policy != "ntlint-selected-v1" or set(paths) != {item.path for item in manifest.files}:
         raise InvalidEvidence("ntlint scan requires exact selected source")
-    argv = dry.argv[:-5] + dry.argv[-4:]
+    argv = (*dry.argv[:2], "/usr/local/lib/aiagent-ntlint/scan-runner.mjs", *dry.argv[3:-5], *dry.argv[-4:])
     digest = sha256_hex(
         {
             "version": "ntlint-scan-v1",

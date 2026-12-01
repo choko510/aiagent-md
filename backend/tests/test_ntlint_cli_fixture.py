@@ -126,3 +126,41 @@ def test_real_cli_file_arm_currently_sends_empty_state(tmp_path: Path) -> None:
     assert any("assert 1 + 1 == 2" in q["instructions"]["code"] for q in request["questions"].values())
     assert len(parse_ntlint_wire_request(body, arm="file").question_ids) == 5
     assert len(parse_ntlint_wire_request(body, arm="bare").question_ids) == 5
+
+
+def test_scan_runner_without_supervisor_bridge_is_refused() -> None:
+    root = Path(__file__).resolve().parents[1] / "packages/development/scripts/ntlint_cell_fixture"
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            "/usr/local/bin/node",
+            "--mount",
+            f"type=bind,src={root / 'sample'},dst=/synthetic,readonly",
+            "--workdir",
+            "/synthetic",
+            "codex-ntlint-offline-fixture",
+            "--openssl-config=/dev/null",
+            "/usr/local/lib/aiagent-ntlint/scan-runner.mjs",
+            "check",
+            "test_sample.py",
+            "--arm",
+            "bare",
+            "--cache",
+            "none",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 2 and result.stdout == ""

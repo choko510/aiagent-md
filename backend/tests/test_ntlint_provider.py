@@ -149,9 +149,10 @@ async def start_proxy(*, reset=False, status=200, tokens=10, model="jev-fixture-
         body = await reader.readexactly(int(headers["Content-Length"]))
         seen.append((lines[0], headers, body))
         if not reset:
+            question_ids = json.loads(body)["questions"]
             payload = json.dumps(
                 {
-                    "answers": {"q0000": {"type": "noul", "noul": 0.8}},
+                    "answers": {key: {"type": "noul", "noul": 0.8} for key in question_ids},
                     "usage": {"input_tokens": tokens, "output_tokens": 0},
                     "model": model,
                     "ignored": "do-not-return",

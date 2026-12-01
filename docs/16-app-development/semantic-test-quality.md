@@ -28,7 +28,9 @@ Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/Type
 
 CLI の model は `jev-latest` alias で、公式 response の `model` は alias と異なる場合がある。単発送信部品は実際の response model を Authority へ渡し、許容 model と料金上限を照合できない settlement は UNKNOWN にする契約とする。実際の永続 Authority・料金照合・固定 model 保証は未実装。
 
-上流 CLI の `JevClient` は 429 と transient エラーを内部再試行する。単発送信部品が再試行しなくても CLI 側の再試行は残るため、Cell bridge は UNKNOWN 時に worker を停止し、同一効果の再送を永続 fence で拒否しなければならない。現時点でこの bridge と fence は未実装。
+上流 CLI の `JevClient` は 429 と transient エラーを内部再試行する。単発送信部品が再試行しなくても CLI 側の再試行は残るため、Cell bridge は UNKNOWN 時に worker を停止し、同一効果の再送を永続 fence で拒否しなければならない。本番 bridge と永続 fence は未実装。
+
+test-only fixture では、固定 CLI の `fetch` を接続済み Unix socket の framed bridge に限定する runner を追加した。資格情報は Cell に渡さず、障害時は汎用の非再試行応答と revocation で process group を停止する。実 CLI → Supervisor → socket → 単発送信部品 → 合成 Credential Broker／Sentinel／proxy → JSONL と、通信結果 UNKNOWN 時の停止を network-none Docker で確認した（2 passed）。Supervisor の descriptor 引渡しは test profile 専用で RPC から指定できず、通信相手・VM 間 channel の認証、canonical approval、永続 budget/replay fence、実 Provider は未接続。この試験を production scan と見なさない。
 
 上流 0.1.1 の [run.ts](https://github.com/L4Ph/ntlint/blob/b8b80dc4e14d6399a86842760b33befde8fcb0ae/packages/core/src/run.ts) と固定 npm package は、`file` arm の cache key にはファイル全文を使う一方、実 request の `state` を空文字にしている。ネットワーク遮断下の合成 Provider でも `bare` と `file` の両方でこれを観測し、両方がテスト本文を `questions` に含むことを確認した。文書・意図と実装の差異であり、実装全文が送られると断定できず、上流仕様どおりの文脈付き解析も確認できない。将来の修正や test 内の実装内容に備え、`file` 承認は実装ソースを含み得る広い開示範囲を維持する。
 

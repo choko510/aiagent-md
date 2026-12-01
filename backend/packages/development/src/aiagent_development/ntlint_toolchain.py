@@ -46,7 +46,9 @@ def measure_ntlint_toolchain() -> str:
             if len(files) >= 10000 or total > 256 * 1024 * 1024:
                 raise ValueError("ntlint toolchain measurement limit")
             files.append({"path": path.relative_to(_ROOT).as_posix(), "sha256": digest, "size": size})
-    if not any(item["path"] == "node_modules/noul-testlint/dist/main.mjs" for item in files):
+    if not {"node_modules/noul-testlint/dist/main.mjs", "scan-runner.mjs"}.issubset(
+        {str(item["path"]) for item in files}
+    ):
         raise ValueError("ntlint package missing")
     package_fd = os.open(_ROOT / "node_modules/noul-testlint/package.json", os.O_RDONLY | os.O_NOFOLLOW)
     try:
