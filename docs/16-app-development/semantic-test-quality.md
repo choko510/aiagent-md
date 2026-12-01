@@ -8,6 +8,8 @@
 
 `ntlint_recipe.py` は投影 manifest 内の明示ファイルだけを選ぶ offline dry-run の argv と digest を構築する。ディレクトリ・未知拡張子・option 注入・重複・範囲外ファイル・入力サイズ超過は拒否し、cache と動的 package 取得を使わない。合成 fixture でその引数を実 CLI に渡すテストを Windows 上で実行した。これは Cell、manifest、image の認証でも実行権限でもなく、既存 Gateway / Source Broker への接続は未実装。現行 Broker の projection は Python に限定され、他言語の投影も未対応。
 
+`ntlint_dry_run.py` は 0.1.1 の dry-run 表示を型付き概算として読み、異常終了・timeout・欠落・切り詰め・対象ファイル数の不一致を拒否し、0 tests を `NO_TESTS` とする。実 CLI の出力で確認済み。出力そのものの認証は行わず、丸められた価格と概算 token 数は支出上限の強制には使えない。recipe の引数制限は既存 command authority の 128 引数・32 KiB と合わせている。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 

@@ -21,7 +21,9 @@ NTLINT_VERSION = "0.1.1"
 _NODE = "/usr/local/bin/node"
 _CLI = "/usr/local/lib/aiagent-ntlint/node_modules/noul-testlint/dist/main.mjs"
 _EXTENSIONS = frozenset({".py", ".rs", ".go", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"})
-_MAX_FILES = 128
+# The existing command authority admits at most 128 argv entries, including
+# the Node executable, CLI, subcommand and five fixed options.
+_MAX_FILES = 120
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
@@ -69,6 +71,14 @@ def ntlint_dry_run_recipe(
         raise InvalidEvidence("ntlint dry-run path outside projection or limit")
     # Arguments are separate argv entries. No shell and no runtime package fetch.
     argv = (_NODE, _CLI, "check", *selected, "--dry-run", "--arm", arm, "--cache", "none")
+    try:
+        if (
+            any(len(item.encode("utf-8")) > 4096 for item in argv)
+            or sum(len(item.encode("utf-8")) for item in argv) > 32768
+        ):
+            raise InvalidEvidence("ntlint dry-run argv limit exceeded")
+    except UnicodeEncodeError as exc:
+        raise InvalidEvidence("invalid ntlint dry-run path encoding") from exc
     manifest_sha = projection_manifest_digest(manifest)
     recipe_sha = sha256_hex(
         {"version": "ntlint-dry-run-v1", "tool_version": NTLINT_VERSION, "argv": argv, "manifest": manifest_sha}

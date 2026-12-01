@@ -49,3 +49,19 @@ def test_rejects_wrong_arm_and_invalid_projection(manifest: ProjectionManifest) 
     large = replace(manifest.files[0], size=1024 * 1024 + 1)
     with pytest.raises(InvalidEvidence):
         ntlint_dry_run_recipe(replace(manifest, files=(large,), total_bytes=large.size), (large.path,), arm="bare")
+
+
+def test_recipe_respects_command_authority_argv_limits(manifest: ProjectionManifest) -> None:
+    files = tuple(replace(manifest.files[0], path=f"tests/test_{index:03}.py", size=0) for index in range(121))
+    projected = replace(manifest, files=files, total_bytes=0)
+    recipe = ntlint_dry_run_recipe(projected, tuple(item.path for item in files[:120]), arm="bare")
+    assert len(recipe.argv) == 128
+    with pytest.raises(InvalidEvidence):
+        ntlint_dry_run_recipe(projected, tuple(item.path for item in files), arm="bare")
+
+    long_files = tuple(
+        replace(item, path=f"tests/{index:03}" + "x" * 1000 + ".py") for index, item in enumerate(files[:40])
+    )
+    oversized = replace(manifest, files=long_files, total_bytes=0)
+    with pytest.raises(InvalidEvidence, match="argv limit"):
+        ntlint_dry_run_recipe(oversized, tuple(item.path for item in long_files), arm="bare")
