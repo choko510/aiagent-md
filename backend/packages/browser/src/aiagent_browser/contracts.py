@@ -202,6 +202,133 @@ class WorkerPort(Protocol):
     async def close(self, session_id: str) -> None: ...
 
 
+ObserveTransportMode = Literal["ws_frames"]
+PrivacyState = Literal["ALLOW", "PRIVACY_BLOCKED"]
+ObserveState = Literal[
+    "REQUESTED",
+    "CONNECTING",
+    "LIVE",
+    "STALE",
+    "PRIVACY_BLOCKED",
+    "DISCONNECTED",
+    "REVOKE_PENDING",
+    "ENDED",
+    "BLOCKED_UNSAFE",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class TabSummary:
+    """Safe viewer-facing metadata for one tab inside a single BrowserSession."""
+
+    tab_id: str
+    title: str
+    safe_origin: str | None
+    active: bool
+    page_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class PrivacyInspection:
+    """Result of evaluating page + frame-tree sensitivity inside Browser Worker."""
+
+    allowed: bool
+    reason: str | None
+    tab_id: str
+    page_generation: int
+    frame_count: int
+    dom_signature: str
+    safe_origin: str | None = None
+    url: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RawCaptureResult:
+    """Bounded screenshot bytes captured inside Browser Worker; never logged or persisted."""
+
+    data: bytes = field(repr=False)
+    width: int
+    height: int
+    mime_type: Literal["image/jpeg", "image/webp"]
+    tab_id: str
+    page_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedFrame:
+    """Fenced, volatile frame ready for relay to an authorized read-only viewer."""
+
+    session_id: str
+    tab_id: str
+    frame_seq: int
+    captured_at: str
+    width: int
+    height: int
+    mime_type: Literal["image/jpeg", "image/webp"]
+    session_generation: int
+    page_generation: int
+    privacy_state: Literal["ALLOW"]
+    safe_origin: str | None
+    data: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class FrameProducerConfig:
+    """Resource and safety caps for Browser Live Observation frame production."""
+
+    fps: float = 2.0
+    max_fps: float = 5.0
+    image_format: Literal["jpeg", "webp"] = "jpeg"
+    quality: int = 70
+    max_width: int = 1280
+    max_height: int = 720
+    max_frame_bytes: int = 512 * 1024
+    max_queue_size: int = 2
+    stale_after_seconds: float = 5.0
+    max_viewers_per_session: int = 2
+
+    def __post_init__(self) -> None:
+        if not (0.2 <= self.fps <= self.max_fps <= 10.0):
+            raise ValueError("invalid fps configuration")
+        if self.image_format not in ("jpeg", "webp"):
+            raise ValueError("invalid image_format")
+        if not (1 <= self.quality <= 100):
+            raise ValueError("invalid quality")
+        if not (64 <= self.max_width <= 1920) or not (64 <= self.max_height <= 1080):
+            raise ValueError("invalid max dimensions")
+        if not (1024 <= self.max_frame_bytes <= 2 * 1024 * 1024):
+            raise ValueError("invalid max_frame_bytes")
+        if not (1 <= self.max_queue_size <= 8):
+            raise ValueError("invalid max_queue_size")
+        if not (1.0 <= self.stale_after_seconds <= 60.0):
+            raise ValueError("invalid stale_after_seconds")
+        if not (1 <= self.max_viewers_per_session <= 10):
+            raise ValueError("invalid max_viewers_per_session")
+
+
+class LiveObserveWorkerPort(Protocol):
+    """Optional read-only frame/tab observation methods owned exclusively by Browser Worker."""
+
+    async def list_tabs(self, session_id: str) -> list[TabSummary]: ...
+
+    async def select_tab(self, session_id: str, tab_id: str) -> TabSummary: ...
+
+    async def inspect_privacy(self, session_id: str, tab_id: str | None = None) -> PrivacyInspection: ...
+
+    async def capture_frame(
+        self,
+        session_id: str,
+        *,
+        tab_id: str | None = None,
+        image_format: Literal["jpeg", "webp"] = "jpeg",
+        quality: int = 70,
+        max_width: int = 1280,
+        max_height: int = 720,
+        max_bytes: int = 512 * 1024,
+        skip_if_busy: bool = True,
+    ) -> RawCaptureResult | None: ...
+
+
 def validate_fixture_url(url: str, allowed_hosts: frozenset[str]) -> str:
     """Offline `fixture://` URLs ONLY; never a route to real hosts/private IPs."""
     if (

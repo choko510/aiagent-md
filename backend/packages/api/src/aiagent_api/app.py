@@ -56,6 +56,11 @@ from pydantic import ValidationError
 
 from aiagent_api.multimodal_api import build_router, production_gate
 
+from .browser_observe_routes import (
+    BrowserObserveHub,
+    build_browser_observe_router,
+    build_default_observe_hub,
+)
 from .skills import skill_lifecycle_enabled
 
 
@@ -455,6 +460,7 @@ def create_app(
     web_dist_dir: Path | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
+    browser_observe_hub: BrowserObserveHub | None = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -511,6 +517,15 @@ def create_app(
             scope,
             blob_root=multimodal_blob_root,
             executor=multimodal_executor,
+            profile=config.profile(),
+        )
+    )
+    observe_hub = browser_observe_hub or build_default_observe_hub(tool_gateway, profile=config.profile())
+    app.include_router(
+        build_browser_observe_router(
+            get_db=get_db,
+            scope_dep=scope,
+            hub=observe_hub,
             profile=config.profile(),
         )
     )
@@ -1214,6 +1229,8 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_NOT_ALLOWED"})
+        if observe_hub.manager is not None:
+            observe_hub.manager.revoke_session(session_id, reason="HUMAN_TAKEOVER")
         return data
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/authenticate")
@@ -1607,6 +1624,15 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_COMPLETE_CONFLICT"})
+        if observe_hub.manager is not None:
+            from aiagent_browser import State as BrowserState
+
+            observe_hub.manager.attach_session(
+                session_id,
+                state=BrowserState.ACTIVE,
+                mode="AGENT",
+                session_generation=int(data["generation"]),
+            )
         return data
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/abort")
@@ -1633,6 +1659,8 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT":
             raise HTTPException(409, detail={"error": "SESSION_ALREADY_CLOSED"})
+        if observe_hub.manager is not None:
+            observe_hub.manager.revoke_session(session_id, reason="TAKEOVER_ABORTED")
         return {"schemaVersion": "1.0", "sessionId": session_id, "state": "CLOSED"}
 
     @app.get("/v1/campaigns")

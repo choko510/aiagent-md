@@ -3,33 +3,142 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin, urlsplit
 
-from .contracts import BrowserError, BrowserTarget, FormInput
+from .contracts import BrowserError, BrowserTarget, FormInput, PrivacyInspection, RawCaptureResult, TabSummary
+from .live_observe import safe_origin_of
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Locator, Page, Playwright, Route
 
 
 @dataclass(slots=True)
+class _PrivateTab:
+    tab_id: str
+    page: Page
+    page_generation: int = 1
+    logical_url: str | None = None
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
+@dataclass(slots=True)
 class _PrivatePage:
     context: BrowserContext
     page: Page
+    tabs: dict[str, _PrivateTab] = field(default_factory=dict)
+    active_tab_id: str = "tab-1"
+    next_tab_seq: int = 2
+
+
+_PRIVACY_DOM_INSPECT_JS = """() => {
+  const result = {
+    reason: null,
+    title: String(document.title || '').slice(0, 120),
+    scrollX: Math.round(window.scrollX || 0),
+    scrollY: Math.round(window.scrollY || 0),
+    innerWidth: Math.round(window.innerWidth || 0),
+    innerHeight: Math.round(window.innerHeight || 0),
+    elementCount: 0,
+    textLen: 0,
+  };
+  const sensitiveAttrRe = /\\b(?:otp|2fa|mfa|totp|passcode|password|cvv|cvc|card[-_ ]?number|credit[-_ ]?card|verification[-_ ]?code)\\b/i;
+  const checkNode = (root) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const all = root.querySelectorAll('*');
+    result.elementCount += all.length;
+    for (const el of all) {
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag === 'canvas' || tag === 'video' || tag === 'object' || tag === 'embed') {
+        result.reason = result.reason || 'UNINSPECTABLE_MEDIA';
+        return;
+      }
+      if (el.getAttribute && (el.getAttribute('data-drm') === 'true')) {
+        result.reason = result.reason || 'UNINSPECTABLE_MEDIA';
+        return;
+      }
+      if (el.getAttribute && (el.getAttribute('data-auth-wall') === 'true' || el.getAttribute('data-sensitive') === 'true' || el.getAttribute('data-private') === 'true')) {
+        result.reason = result.reason || 'AUTH_WALL';
+        return;
+      }
+      if (el.getAttribute && el.getAttribute('data-captcha') === 'true') {
+        result.reason = result.reason || 'CAPTCHA';
+        return;
+      }
+      if (el.classList && (el.classList.contains('g-recaptcha') || el.classList.contains('cf-turnstile') || el.classList.contains('h-captcha'))) {
+        result.reason = result.reason || 'CAPTCHA';
+        return;
+      }
+      if (tag === 'iframe') {
+        const src = String(el.getAttribute('src') || '').toLowerCase();
+        if (src.includes('recaptcha') || src.includes('hcaptcha') || src.includes('turnstile')) {
+          result.reason = result.reason || 'CAPTCHA';
+          return;
+        }
+      }
+      if (tag === 'input' || tag === 'textarea') {
+        const typ = String(el.getAttribute('type') || '').toLowerCase();
+        if (typ === 'password') {
+          result.reason = result.reason || 'PASSWORD_FIELD';
+          return;
+        }
+        if (typ === 'file') {
+          result.reason = result.reason || 'FILE_INPUT';
+          return;
+        }
+        const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+        if (ac.includes('password')) {
+          result.reason = result.reason || 'PASSWORD_FIELD';
+          return;
+        }
+        if (ac.includes('one-time-code')) {
+          result.reason = result.reason || 'OTP_FIELD';
+          return;
+        }
+        if (ac.includes('cc-')) {
+          result.reason = result.reason || 'PAYMENT_FIELD';
+          return;
+        }
+        const hint = [
+          el.getAttribute('name') || '',
+          el.getAttribute('id') || '',
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('placeholder') || '',
+        ].join(' ');
+        if (sensitiveAttrRe.test(hint)) {
+          result.reason = result.reason || 'SENSITIVE_FIELD';
+          return;
+        }
+      }
+      if (el.shadowRoot) {
+        checkNode(el.shadowRoot);
+        if (result.reason) return;
+      }
+    }
+  };
+  try {
+    checkNode(document);
+    result.textLen = document.body ? String(document.body.innerText || '').length : 0;
+  } catch (_err) {
+    result.reason = 'INDETERMINATE';
+  }
+  return result;
+}"""
 
 
 class PlaywrightBrowserWorker:
     """Offline fixture renderer, not a production egress transport or privileged CDP broker."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, executable_path: str | None = None) -> None:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._pages: dict[str, _PrivatePage] = {}
         self._lock = asyncio.Lock()
+        self._executable_path = executable_path
 
     async def _browser_or_start(self) -> Browser:
         # Import remains private so callers never obtain Page/CDP handles.
@@ -43,7 +152,10 @@ class PlaywrightBrowserWorker:
         try:
             self._playwright = await async_playwright().start()
             # No --no-sandbox fallback. An unsandboxed browser is NOT an acceptable production profile.
-            self._browser = await self._playwright.chromium.launch(headless=True, chromium_sandbox=True)
+            launch_kwargs: dict[str, Any] = {"headless": True, "chromium_sandbox": True}
+            if self._executable_path:
+                launch_kwargs["executable_path"] = self._executable_path
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
         except Exception as exc:
             await self._shutdown_browser()
             raise BrowserError("BROWSER_START_BLOCKED") from exc
@@ -67,6 +179,7 @@ class PlaywrightBrowserWorker:
                     "service_workers": "block",
                     "accept_downloads": False,
                     "permissions": [],
+                    "viewport": {"width": 1280, "height": 720},
                 }
                 if storage_state is not None:
                     ctx_kwargs["storage_state"] = storage_state
@@ -85,13 +198,29 @@ class PlaywrightBrowserWorker:
                     except Exception:
                         pass
                 raise BrowserError("BROWSER_START_BLOCKED") from exc
-            self._pages[session_id] = _PrivatePage(context=context, page=page)
+            first_tab = _PrivateTab(tab_id="tab-1", page=page)
+            self._pages[session_id] = _PrivatePage(
+                context=context,
+                page=page,
+                tabs={"tab-1": first_tab},
+                active_tab_id="tab-1",
+                next_tab_seq=2,
+            )
+
+    def _tab(self, session_id: str, tab_id: str | None = None) -> _PrivateTab:
+        obj = self._pages.get(session_id)
+        if obj is None or self._browser is None or not self._browser.is_connected():
+            raise BrowserError("BROWSER_CRASHED")
+        target_id = tab_id or obj.active_tab_id
+        tab = obj.tabs.get(target_id)
+        if tab is None:
+            raise BrowserError("TAB_NOT_FOUND")
+        if tab.page.is_closed():
+            raise BrowserError("BROWSER_CRASHED")
+        return tab
 
     def _page(self, session_id: str) -> Page:
-        obj = self._pages.get(session_id)
-        if obj is None or obj.page.is_closed() or self._browser is None or not self._browser.is_connected():
-            raise BrowserError("BROWSER_CRASHED")
-        return obj.page
+        return self._tab(session_id).page
 
     def _classify_error(
         self,
@@ -156,7 +285,8 @@ class PlaywrightBrowserWorker:
     ) -> str:
         async with self._lock:
             try:
-                page = self._page(session_id)
+                tab = self._tab(session_id)
+                page = tab.page
                 if origin_url is not None:
                     obj = self._pages[session_id]
 
@@ -177,12 +307,281 @@ class PlaywrightBrowserWorker:
 
                         await obj.context.unroute("**/*")
                         await obj.context.route("**/*", reject_network)
+                    tab.logical_url = origin_url
                 else:
                     await page.set_content(html, wait_until="domcontentloaded", timeout=10_000)
+                    tab.logical_url = None
+                tab.page_generation += 1
                 if status in (401, 403):
                     return "NEEDS_LOGIN"
                 challenge = await self._detect_challenge(page)
                 return challenge or "OK"
+            except BrowserError:
+                raise
+            except Exception as exc:
+                raise self._classify_error(session_id, exc) from exc
+
+    async def set_tab_url(self, session_id: str, url: str | None, *, tab_id: str | None = None) -> None:
+        async with self._lock:
+            tab = self._tab(session_id, tab_id)
+            tab.logical_url = url
+            tab.page_generation += 1
+
+    async def open_tab(
+        self,
+        session_id: str,
+        *,
+        html: str | None = None,
+        origin_url: str | None = None,
+        max_tabs: int = 6,
+    ) -> TabSummary:
+        async with self._lock:
+            obj = self._pages.get(session_id)
+            if obj is None or self._browser is None or not self._browser.is_connected():
+                raise BrowserError("BROWSER_CRASHED")
+            if len(obj.tabs) >= max_tabs:
+                raise BrowserError("TAB_QUOTA")
+            tab_id = f"tab-{obj.next_tab_seq}"
+            obj.next_tab_seq += 1
+            page = await obj.context.new_page()
+            tab = _PrivateTab(tab_id=tab_id, page=page, logical_url=origin_url)
+            obj.tabs[tab_id] = tab
+            if html is not None:
+                await page.set_content(html, wait_until="domcontentloaded", timeout=10_000)
+            title = ""
+            try:
+                title = str(await page.title())[:120]
+            except Exception:
+                title = ""
+            effective_url = tab.logical_url or (str(page.url) if page.url != "about:blank" else None)
+            return TabSummary(
+                tab_id=tab.tab_id,
+                title=title,
+                safe_origin=safe_origin_of(effective_url),
+                active=(obj.active_tab_id == tab.tab_id),
+                page_generation=tab.page_generation,
+            )
+
+    async def list_tabs(self, session_id: str) -> list[TabSummary]:
+        async with self._lock:
+            obj = self._pages.get(session_id)
+            if obj is None or self._browser is None or not self._browser.is_connected():
+                raise BrowserError("BROWSER_CRASHED")
+            out: list[TabSummary] = []
+            for tid, tab in obj.tabs.items():
+                if tab.page.is_closed():
+                    continue
+                title = ""
+                try:
+                    title = str(await tab.page.title())[:120]
+                except Exception:
+                    title = ""
+                raw_url = str(tab.page.url) if tab.page.url else ""
+                effective_url = tab.logical_url if raw_url in ("", "about:blank") else raw_url
+                out.append(
+                    TabSummary(
+                        tab_id=tid,
+                        title=title,
+                        safe_origin=safe_origin_of(effective_url),
+                        active=(obj.active_tab_id == tid),
+                        page_generation=tab.page_generation,
+                    )
+                )
+            return out
+
+    async def select_tab(self, session_id: str, tab_id: str) -> TabSummary:
+        async with self._lock:
+            obj = self._pages.get(session_id)
+            if obj is None or self._browser is None or not self._browser.is_connected():
+                raise BrowserError("BROWSER_CRASHED")
+            tab = obj.tabs.get(tab_id)
+            if tab is None:
+                raise BrowserError("TAB_NOT_FOUND")
+            if tab.page.is_closed():
+                raise BrowserError("BROWSER_CRASHED")
+            obj.active_tab_id = tab_id
+            obj.page = tab.page
+            tab.page_generation += 1
+            title = ""
+            try:
+                title = str(await tab.page.title())[:120]
+            except Exception:
+                title = ""
+            raw_url = str(tab.page.url) if tab.page.url else ""
+            effective_url = tab.logical_url if raw_url in ("", "about:blank") else raw_url
+            return TabSummary(
+                tab_id=tab_id,
+                title=title,
+                safe_origin=safe_origin_of(effective_url),
+                active=True,
+                page_generation=tab.page_generation,
+            )
+
+    async def close_tab(self, session_id: str, tab_id: str) -> None:
+        async with self._lock:
+            obj = self._pages.get(session_id)
+            if obj is None:
+                raise BrowserError("BROWSER_CRASHED")
+            if len(obj.tabs) <= 1 or tab_id not in obj.tabs:
+                raise BrowserError("TAB_NOT_CLOSABLE")
+            tab = obj.tabs.pop(tab_id)
+            try:
+                await tab.page.close()
+            except Exception:
+                pass
+            if obj.active_tab_id == tab_id:
+                next_id, next_tab = next(iter(obj.tabs.items()))
+                obj.active_tab_id = next_id
+                obj.page = next_tab.page
+
+    async def scroll(self, session_id: str, *, delta_y: int = 400, tab_id: str | None = None) -> None:
+        async with self._lock:
+            try:
+                tab = self._tab(session_id, tab_id)
+                await tab.page.evaluate("(dy) => window.scrollBy(0, dy)", int(delta_y))
+            except BrowserError:
+                raise
+            except Exception as exc:
+                raise self._classify_error(session_id, exc) from exc
+
+    async def inspect_privacy(self, session_id: str, tab_id: str | None = None) -> PrivacyInspection:
+        import hashlib
+        import json
+
+        async with self._lock:
+            tab = self._tab(session_id, tab_id)
+            page = tab.page
+            raw_url = str(page.url) if page.url else ""
+            effective_url = tab.logical_url if raw_url in ("", "about:blank") else raw_url
+            main_origin = safe_origin_of(effective_url)
+            frames = list(page.frames)
+            frame_origins: list[str] = []
+            for frame in frames:
+                if frame is page.main_frame:
+                    continue
+                f_url = str(frame.url or "")
+                if f_url and f_url not in ("about:blank", "about:srcdoc"):
+                    f_origin = safe_origin_of(f_url)
+                    if f_origin is None or main_origin is None or f_origin != main_origin:
+                        return PrivacyInspection(
+                            allowed=False,
+                            reason="CROSS_ORIGIN_IFRAME",
+                            tab_id=tab.tab_id,
+                            page_generation=tab.page_generation,
+                            frame_count=len(frames),
+                            dom_signature="blocked:cross-origin-iframe",
+                            safe_origin=main_origin,
+                            url=effective_url,
+                        )
+                    frame_origins.append(f_origin)
+
+            dom_summaries: list[dict[str, Any]] = []
+            for frame in frames:
+                try:
+                    res = await asyncio.wait_for(frame.evaluate(_PRIVACY_DOM_INSPECT_JS), timeout=1.5)
+                except Exception:
+                    return PrivacyInspection(
+                        allowed=False,
+                        reason="INDETERMINATE",
+                        tab_id=tab.tab_id,
+                        page_generation=tab.page_generation,
+                        frame_count=len(frames),
+                        dom_signature="blocked:indeterminate",
+                        safe_origin=main_origin,
+                        url=effective_url,
+                    )
+                if not isinstance(res, dict):
+                    return PrivacyInspection(
+                        allowed=False,
+                        reason="INDETERMINATE",
+                        tab_id=tab.tab_id,
+                        page_generation=tab.page_generation,
+                        frame_count=len(frames),
+                        dom_signature="blocked:invalid-inspect",
+                        safe_origin=main_origin,
+                        url=effective_url,
+                    )
+                reason = res.get("reason")
+                if isinstance(reason, str) and reason:
+                    return PrivacyInspection(
+                        allowed=False,
+                        reason=reason,
+                        tab_id=tab.tab_id,
+                        page_generation=tab.page_generation,
+                        frame_count=len(frames),
+                        dom_signature=f"blocked:{reason}",
+                        safe_origin=main_origin,
+                        url=effective_url,
+                    )
+                dom_summaries.append(res)
+
+            sig_payload = json.dumps(
+                {
+                    "url": effective_url,
+                    "tab": tab.tab_id,
+                    "gen": tab.page_generation,
+                    "frames": frame_origins,
+                    "dom": dom_summaries,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            return PrivacyInspection(
+                allowed=True,
+                reason=None,
+                tab_id=tab.tab_id,
+                page_generation=tab.page_generation,
+                frame_count=len(frames),
+                dom_signature=hashlib.sha256(sig_payload).hexdigest(),
+                safe_origin=main_origin,
+                url=effective_url,
+            )
+
+    async def capture_frame(
+        self,
+        session_id: str,
+        *,
+        tab_id: str | None = None,
+        image_format: Literal["jpeg", "webp"] = "jpeg",
+        quality: int = 70,
+        max_width: int = 1280,
+        max_height: int = 720,
+        max_bytes: int = 512 * 1024,
+        skip_if_busy: bool = True,
+    ) -> RawCaptureResult | None:
+        if skip_if_busy and self._lock.locked():
+            return None
+        async with self._lock:
+            try:
+                tab = self._tab(session_id, tab_id)
+                page = tab.page
+                vp = page.viewport_size or {"width": max_width, "height": max_height}
+                cur_w = int(vp.get("width") or max_width)
+                cur_h = int(vp.get("height") or max_height)
+                if cur_w > max_width or cur_h > max_height:
+                    cur_w = min(cur_w, max_width)
+                    cur_h = min(cur_h, max_height)
+                    await page.set_viewport_size({"width": cur_w, "height": cur_h})
+                # Playwright screenshot natively supports jpeg/png; capture bounded JPEG frame.
+                del image_format
+                raw_bytes = bytes(
+                    await page.screenshot(
+                        type="jpeg",
+                        quality=quality,
+                        full_page=False,
+                        timeout=3000,
+                    )
+                )
+                if len(raw_bytes) > max_bytes:
+                    raise BrowserError("FRAME_TOO_LARGE")
+                return RawCaptureResult(
+                    data=raw_bytes,
+                    width=cur_w,
+                    height=cur_h,
+                    mime_type="image/jpeg",
+                    tab_id=tab.tab_id,
+                    page_generation=tab.page_generation,
+                )
             except BrowserError:
                 raise
             except Exception as exc:

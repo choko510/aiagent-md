@@ -80,6 +80,54 @@ export type BrowserObservation = {
   observeOnly: true;
 };
 
+export type LiveObserveState =
+  | "UNAVAILABLE"
+  | "CONNECTING"
+  | "LIVE"
+  | "STALE"
+  | "PRIVACY_BLOCKED"
+  | "DISCONNECTED"
+  | "ENDED";
+
+export type LiveObserveTab = {
+  tabId: string;
+  title: string;
+  safeOrigin: string | null;
+  active: boolean;
+  pageGeneration: number;
+};
+
+export type LiveObserveStatusResponse = {
+  schemaVersion: string;
+  sessionId: string;
+  taskId: string;
+  runId: string;
+  observationAvailable: boolean;
+  blockReason: string | null;
+  state: string;
+  mode: string;
+  sessionGeneration: number;
+  tabs: LiveObserveTab[];
+  activeTabId: string;
+  supportedTransports: string[];
+  observeOnly: true;
+};
+
+export type CreateLiveObservationResponse = {
+  schemaVersion: string;
+  subscriptionId: string;
+  sessionId: string;
+  tabId: string;
+  sessionGeneration: number;
+  pageGeneration: number;
+  transport: "ws_frames";
+  subprotocol: string;
+  wsPath: string;
+  ticket: string;
+  expiresAt: string;
+  observeOnly: true;
+};
+
 export type MemoryItem = {
   id: string;
   recipient: string;
