@@ -8,7 +8,7 @@ import json
 import logging
 import ssl
 import uuid
-from typing import Any
+from typing import Any, Protocol
 
 import psycopg
 from jsonschema import Draft202012Validator
@@ -19,6 +19,7 @@ from .connections import ConnectionChannel, ConnectionRejected, ConnectionServic
 from .pairing import PairingRejected, PairingService
 
 MAX_BYTES = 8192
+MAX_DISPATCH_BYTES = 65536
 _SCHEMA_PACKAGE = f"{__package__}.schemas" if __package__ else "device_gateway.schemas"
 _SCHEMA_FILES = importlib.resources.files(_SCHEMA_PACKAGE)
 SCHEMA = json.loads((_SCHEMA_FILES / "device-connection-v1.schema.json").read_text(encoding="utf-8"))
@@ -77,14 +78,131 @@ async def _send(socket: ServerConnection, payload: dict[str, Any]) -> None:
     await asyncio.wait_for(socket.send(json.dumps(payload, separators=(",", ":"))), timeout=15)
 
 
+class DeviceDispatcherPort(Protocol):
+    async def register(self, tenant_id: str, owner_user_id: str, device_id: str, sender: Any) -> None: ...
+    async def unregister(self, tenant_id: str, owner_user_id: str, device_id: str, sender: Any = None) -> None: ...
+    async def record_receipt(self, tenant_id: str, tool_intent_id: str, receipt: dict[str, Any]) -> None: ...
+
+
+def decode_dispatch_frame(raw: str | bytes) -> dict[str, Any]:
+    """Validate an incoming frame when an authenticated dispatch channel is active."""
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_DISPATCH_BYTES:
+        raise InvalidFrame()
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidFrame() from exc
+    if not isinstance(data, dict):
+        raise InvalidFrame()
+    kind = data.get("kind")
+    if kind == "HEARTBEAT":
+        return decode_frame(raw, "HEARTBEAT")
+    if data.get("version") != "1.2" or kind not in ("DISPATCH_RESULT", "RECEIPT_RESULT"):
+        raise InvalidFrame()
+    for val in data.values():
+        if isinstance(val, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            raise InvalidFrame()
+    if kind == "DISPATCH_RESULT":
+        dispatch_id = data.get("dispatchId")
+        status = data.get("status")
+        if not isinstance(dispatch_id, str) or not 1 <= len(dispatch_id) <= 128:
+            raise InvalidFrame()
+        if status not in ("COMPLETED", "REJECTED_PRE_SEND", "UNKNOWN", "FAILED"):
+            raise InvalidFrame()
+    else:
+        intent_id = data.get("toolIntentId")
+        if not isinstance(intent_id, str) or not 1 <= len(intent_id) <= 128:
+            raise InvalidFrame()
+    return data
+
+
+class DeviceWssChannel:
+    """Thread-safe/async bidirectional dispatch bridge over an authenticated `ServerConnection`."""
+
+    def __init__(self, socket: ServerConnection, send_lock: asyncio.Lock) -> None:
+        self._socket = socket
+        self._send_lock = send_lock
+        self._pending_dispatch: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_receipt: dict[str, asyncio.Future[dict[str, Any] | None]] = {}
+        self._closed = False
+
+    async def send_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        dispatch_id = str(payload.get("dispatchId") or "")
+        if self._closed or not dispatch_id:
+            raise ConnectionError("dispatch channel unavailable")
+        frame = {"version": "1.2", "kind": "DISPATCH", **payload}
+        encoded = json.dumps(frame, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > MAX_DISPATCH_BYTES:
+            raise InvalidFrame()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_dispatch[dispatch_id] = fut
+        try:
+            async with self._send_lock:
+                if self._closed:
+                    raise ConnectionError("dispatch channel closed")
+                await asyncio.wait_for(self._socket.send(encoded), timeout=15)
+            return await asyncio.wait_for(fut, timeout=15)
+        finally:
+            self._pending_dispatch.pop(dispatch_id, None)
+
+    async def query_receipt(self, tool_intent_id: str) -> dict[str, Any] | None:
+        if self._closed or not tool_intent_id:
+            return None
+        frame = {"version": "1.2", "kind": "RECEIPT_QUERY", "toolIntentId": tool_intent_id}
+        encoded = json.dumps(frame, separators=(",", ":"))
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any] | None] = loop.create_future()
+        self._pending_receipt[tool_intent_id] = fut
+        try:
+            async with self._send_lock:
+                if self._closed:
+                    return None
+                await asyncio.wait_for(self._socket.send(encoded), timeout=5)
+            return await asyncio.wait_for(fut, timeout=5)
+        finally:
+            self._pending_receipt.pop(tool_intent_id, None)
+
+    def resolve_dispatch(self, frame: dict[str, Any]) -> None:
+        dispatch_id = str(frame.get("dispatchId") or "")
+        fut = self._pending_dispatch.get(dispatch_id)
+        if fut is not None and not fut.done():
+            fut.set_result(frame)
+
+    def resolve_receipt(self, frame: dict[str, Any]) -> None:
+        intent_id = str(frame.get("toolIntentId") or "")
+        fut = self._pending_receipt.get(intent_id)
+        if fut is not None and not fut.done():
+            receipt = frame.get("receipt")
+            if frame.get("sent") is True and isinstance(receipt, str) and receipt.strip():
+                fut.set_result({"sent": True, "receipt": receipt})
+            else:
+                fut.set_result(None)
+
+    def abort_pending(self, exc: Exception) -> None:
+        self._closed = True
+        for fut in self._pending_dispatch.values():
+            if not fut.done():
+                fut.set_exception(exc)
+        for receipt_fut in self._pending_receipt.values():
+            if not receipt_fut.done():
+                receipt_fut.set_result(None)
+
+
 class DeviceWss:
     def __init__(
-        self, service: ConnectionService, pairing: PairingService | None = None, *, max_connections: int = 32
+        self,
+        service: ConnectionService,
+        pairing: PairingService | None = None,
+        *,
+        max_connections: int = 32,
+        dispatcher: DeviceDispatcherPort | None = None,
     ) -> None:
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("invalid connection limit")
         self._service = service
         self._pairing = pairing
+        self._dispatcher = dispatcher
         self._slots = asyncio.Semaphore(max_connections)
 
     async def _pair(self, socket: ServerConnection) -> None:
@@ -141,6 +259,8 @@ class DeviceWss:
         channel = ConnectionChannel()
         tenant = owner = None
         identity = None
+        device_id_str: str | None = None
+        wss_channel: DeviceWssChannel | None = None
         db_bound = False
         try:
             if (
@@ -184,32 +304,88 @@ class DeviceWss:
                 },
             )
             sequence = 0
-            while True:
-                heartbeat = await _read(socket, "HEARTBEAT")
-                next_sequence = int(heartbeat["sequence"])
-                if int(heartbeat["generation"]) != session.generation or next_sequence != sequence + 1:
-                    raise InvalidFrame()
-                await asyncio.to_thread(
-                    self._service.signed_heartbeat,
-                    tenant,
-                    owner,
-                    identity,
-                    channel,
-                    session.generation,
-                    session.token,
-                    next_sequence,
-                    bytes.fromhex(heartbeat["signature"]),
-                )
-                sequence = next_sequence
-                await _send(
-                    socket,
-                    {
-                        "version": "1.2",
-                        "kind": "HEARTBEAT_ACK",
-                        "generation": str(session.generation),
-                        "sequence": str(sequence),
-                    },
-                )
+            if self._dispatcher is None:
+                while True:
+                    heartbeat = await _read(socket, "HEARTBEAT")
+                    next_sequence = int(heartbeat["sequence"])
+                    if int(heartbeat["generation"]) != session.generation or next_sequence != sequence + 1:
+                        raise InvalidFrame()
+                    await asyncio.to_thread(
+                        self._service.signed_heartbeat,
+                        tenant,
+                        owner,
+                        identity,
+                        channel,
+                        session.generation,
+                        session.token,
+                        next_sequence,
+                        bytes.fromhex(heartbeat["signature"]),
+                    )
+                    sequence = next_sequence
+                    await _send(
+                        socket,
+                        {
+                            "version": "1.2",
+                            "kind": "HEARTBEAT_ACK",
+                            "generation": str(session.generation),
+                            "sequence": str(sequence),
+                        },
+                    )
+            else:
+                device_uuid = await asyncio.to_thread(self._service.device_id_for_identity, tenant, owner, identity)
+                if device_uuid is None:
+                    raise ConnectionRejected()
+                device_id_str = str(device_uuid)
+                send_lock = asyncio.Lock()
+                wss_channel = DeviceWssChannel(socket, send_lock)
+                await self._dispatcher.register(tenant, owner, device_id_str, wss_channel)
+                while True:
+                    frame = decode_dispatch_frame(await asyncio.wait_for(socket.recv(), timeout=15))
+                    kind = frame["kind"]
+                    if kind == "HEARTBEAT":
+                        next_sequence = int(frame["sequence"])
+                        if int(frame["generation"]) != session.generation or next_sequence != sequence + 1:
+                            raise InvalidFrame()
+                        await asyncio.to_thread(
+                            self._service.signed_heartbeat,
+                            tenant,
+                            owner,
+                            identity,
+                            channel,
+                            session.generation,
+                            session.token,
+                            next_sequence,
+                            bytes.fromhex(frame["signature"]),
+                        )
+                        sequence = next_sequence
+                        async with send_lock:
+                            await _send(
+                                socket,
+                                {
+                                    "version": "1.2",
+                                    "kind": "HEARTBEAT_ACK",
+                                    "generation": str(session.generation),
+                                    "sequence": str(sequence),
+                                },
+                            )
+                    elif kind == "DISPATCH_RESULT":
+                        wss_channel.resolve_dispatch(frame)
+                        intent_id = frame.get("toolIntentId")
+                        receipt = frame.get("receipt")
+                        if (
+                            frame.get("status") == "COMPLETED"
+                            and isinstance(intent_id, str)
+                            and intent_id
+                            and isinstance(receipt, str)
+                            and receipt.strip()
+                        ):
+                            await self._dispatcher.record_receipt(
+                                tenant,
+                                intent_id,
+                                {"sent": True, "receipt": receipt, "deviceId": device_id_str},
+                            )
+                    else:
+                        wss_channel.resolve_receipt(frame)
         except (
             InvalidFrame,
             PairingRejected,
@@ -221,6 +397,15 @@ class DeviceWss:
         ):
             await socket.close(code=1008)
         finally:
+            if (
+                wss_channel is not None
+                and self._dispatcher is not None
+                and tenant is not None
+                and owner is not None
+                and device_id_str is not None
+            ):
+                wss_channel.abort_pending(ConnectionError("device_disconnected"))
+                await self._dispatcher.unregister(tenant, owner, device_id_str, wss_channel)
             if db_bound and tenant is not None and owner is not None and identity is not None:
                 try:
                     await asyncio.to_thread(self._service.disconnect, tenant, owner, identity, channel)

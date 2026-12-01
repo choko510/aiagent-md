@@ -14,6 +14,11 @@ import {
   type DevDesignDecisionItem,
   type DevPrRecordItem,
   type DevProjectItem,
+  type DeviceCapabilitiesItem,
+  type DeviceConsentItem,
+  type DeviceDetailResponse,
+  type DeviceDispatchItem,
+  type DeviceItem,
   type DryRunPreview,
   type FullTaskView,
   type MemoryItem,
@@ -30,16 +35,18 @@ import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
 import CapabilitiesBanner from "./components/CapabilitiesBanner";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
 import DevelopmentPanel from "./components/DevelopmentPanel";
+import DeviceControlPanel from "./components/DeviceControlPanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab = "tasks" | "memory" | "browser" | "automation" | "development";
+type SubTab = "tasks" | "memory" | "browser" | "automation" | "development" | "device";
 
 const SUB_TABS: Array<[SubTab, string]> = [
   ["tasks", "Tasks・承認"],
   ["memory", "Memory・Policy"],
   ["browser", "Browser Takeover"],
   ["automation", "Automation・通知"],
+  ["device", "Device・実機制御"],
   ["development", "Development・自律開発"],
 ];
 
@@ -156,6 +163,13 @@ export default function ConsoleView() {
   const [devDesigns, setDevDesigns] = useState<DevDesignDecisionItem[]>([]);
   const [devDebugFindings, setDevDebugFindings] = useState<DevDebugFindingItem[]>([]);
   const [devPrRecords, setDevPrRecords] = useState<DevPrRecordItem[]>([]);
+  const [deviceCapabilities, setDeviceCapabilities] = useState<DeviceCapabilitiesItem | null>(null);
+  const [devices, setDevices] = useState<DeviceItem[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedDevice, setSelectedDevice] = useState<DeviceItem | null>(null);
+  const [deviceConsents, setDeviceConsents] = useState<DeviceConsentItem[]>([]);
+  const [deviceDispatches, setDeviceDispatches] = useState<DeviceDispatchItem[]>([]);
+  const [deviceUnknownCount, setDeviceUnknownCount] = useState(0);
 
   const csrfRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -176,6 +190,7 @@ export default function ConsoleView() {
     browser: null,
     automation: null,
     development: null,
+    device: null,
   });
 
   const clearAllState = useCallback(() => {
@@ -221,6 +236,13 @@ export default function ConsoleView() {
     setDevDesigns([]);
     setDevDebugFindings([]);
     setDevPrRecords([]);
+    setDeviceCapabilities(null);
+    setDevices([]);
+    setSelectedDeviceId(null);
+    setSelectedDevice(null);
+    setDeviceConsents([]);
+    setDeviceDispatches([]);
+    setDeviceUnknownCount(0);
   }, []);
 
   const apiFetch = useMemo(
@@ -287,6 +309,32 @@ export default function ConsoleView() {
       setErrorMsg(`一部データ取得に失敗: ${partialFailures.join(", ")}`);
     }
   }, [apiFetch]);
+
+  const loadDeviceDetail = useCallback(
+    async (deviceId: string) => {
+      const detail = await apiFetch<DeviceDetailResponse>(
+        `/v1/devices/${encodeURIComponent(deviceId)}`,
+      );
+      setSelectedDeviceId(detail.device.deviceId);
+      setSelectedDevice(detail.device);
+      setDeviceConsents(detail.consents);
+      setDeviceDispatches(detail.dispatches);
+      setDeviceUnknownCount(detail.unknownCount);
+    },
+    [apiFetch],
+  );
+
+  const refreshDevices = useCallback(async () => {
+    const [capRes, devRes] = await Promise.all([
+      apiFetch<DeviceCapabilitiesItem>("/v1/devices/capabilities"),
+      apiFetch<{ devices: DeviceItem[] }>("/v1/devices"),
+    ]);
+    setDeviceCapabilities(capRes);
+    setDevices(devRes.devices);
+    if (selectedDeviceId) {
+      await loadDeviceDetail(selectedDeviceId);
+    }
+  }, [apiFetch, loadDeviceDetail, selectedDeviceId]);
 
   const loadTaskDetail = useCallback(
     async (taskId: string) => {
@@ -654,7 +702,12 @@ export default function ConsoleView() {
             aria-controls={`tabpanel-${id}`}
             tabIndex={subTab === id ? 0 : -1}
             className={subTab === id ? "subtab subtab-active" : "subtab"}
-            onClick={() => setSubTab(id)}
+            onClick={() => {
+              setSubTab(id);
+              if (id === "device") {
+                void refreshDevices().catch(() => undefined);
+              }
+            }}
             onKeyDown={(e) => handleTabKeyDown(e, idx)}
             data-testid={`tab-${id}`}
           >
@@ -1317,6 +1370,78 @@ export default function ConsoleView() {
                 }
               })
             }
+          />
+        )}
+        {subTab === "device" && (
+          <DeviceControlPanel
+            capabilities={deviceCapabilities}
+            devices={devices}
+            selectedDeviceId={selectedDeviceId}
+            selectedDevice={selectedDevice}
+            consents={deviceConsents}
+            dispatches={deviceDispatches}
+            unknownCount={deviceUnknownCount}
+            busy={busy}
+            onRefresh={() => runAction("端末状態を更新しました。", refreshDevices)}
+            onSelectDevice={async (deviceId) => {
+              await runAction("端末詳細を読み込みました。", () => loadDeviceDetail(deviceId));
+            }}
+            onStartPairing={async (displayName, origin) => {
+              let created: { pairingId: string; deviceId: string; pairingTokenHex: string } | null = null;
+              await runAction("端末ペアリングを開始しました。", async () => {
+                created = await apiFetch<{
+                  pairingId: string;
+                  deviceId: string;
+                  pairingTokenHex: string;
+                }>("/v1/devices/pair/start", {
+                  method: "POST",
+                  body: JSON.stringify({ displayName, origin }),
+                });
+              });
+              return created;
+            }}
+            onApprovePairing={(pairingId, verificationCode) =>
+              runAction("端末ペアリングを承認しました。", async () => {
+                await apiFetch("/v1/devices/pair/approve", {
+                  method: "POST",
+                  body: JSON.stringify({ pairingId, verificationCode }),
+                });
+                await refreshDevices();
+              })
+            }
+            onUpdateConsent={(deviceId, capabilityKind, granted, targetScope, ttlSeconds) =>
+              runAction("端末同意を更新しました。", async () => {
+                await apiFetch(`/v1/devices/${encodeURIComponent(deviceId)}/consents`, {
+                  method: "POST",
+                  body: JSON.stringify({ capabilityKind, granted, targetScope, ttlSeconds }),
+                });
+                await loadDeviceDetail(deviceId);
+              })
+            }
+            onControlDevice={(deviceId, action) => {
+              const exec = () =>
+                runAction(`Device ${action} を実行しました。`, async () => {
+                  await apiFetch(`/v1/devices/${encodeURIComponent(deviceId)}/${action}`, {
+                    method: "POST",
+                  });
+                  await refreshDevices();
+                });
+              if (action === "emergency-stop" || action === "revoke") {
+                return askConfirmation(
+                  {
+                    title: action === "revoke" ? "端末失効 (Revoke)" : "端末緊急停止 (Emergency Stop)",
+                    summary:
+                      action === "revoke"
+                        ? `端末 ${deviceId.slice(0, 8)} のペアリングと同意を永久失効します。`
+                        : `端末 ${deviceId.slice(0, 8)} を即座に緊急停止し、全同意を停止します。`,
+                    confirmLabel: action === "revoke" ? "失効を実行" : "緊急停止を実行",
+                    danger: true,
+                  },
+                  exec,
+                );
+              }
+              return exec();
+            }}
           />
         )}
         </div>

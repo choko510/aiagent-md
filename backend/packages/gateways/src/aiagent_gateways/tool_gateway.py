@@ -562,6 +562,11 @@ class ToolGateway:
                     tool in PROFILE_TOOLS.get(pre_task["profile_code"], ())
                     or (development_git and tool == "git.commit")
                     or mcp_context is not None
+                    or (
+                        stream == "main"
+                        and tool in ("device_inspect_readonly", "device_action")
+                        and "device" in self.executors
+                    )
                 )
             ):
                 needs_bind = True
@@ -633,11 +638,19 @@ class ToolGateway:
                 assert run is not None
                 from aiagent_multimodal.limits import mmi_availability_decision
 
+                from .device_executor import device_real_drivers_enabled
+
                 multimodal_main = (
                     stream == "main"
                     and tool == "ingest_file_readonly"
                     and "multimodal" in self.executors
                     and mmi_availability_decision(profile=config.profile())[0]
+                )
+                device_main = (
+                    stream == "main"
+                    and tool in ("device_inspect_readonly", "device_action")
+                    and "device" in self.executors
+                    and device_real_drivers_enabled(profile=config.profile())[0]
                 )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
@@ -645,6 +658,7 @@ class ToolGateway:
                     and mcp_context is None
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
                     and not multimodal_main
+                    and not device_main
                 ):
                     return self._finish_denied(
                         c,
@@ -749,10 +763,14 @@ class ToolGateway:
                 self._event(c, claim, "tool.intent_recorded", intent_id, {"tool": tool, "risk": spec.risk_class})
                 if spec.approval_required:
                     apr = uuid7()
-                    if bound_form is not None:
+                    if bound_form is not None and "method" in bound_form:
                         summary = (
                             f"{tool} {bound_form['method']} {bound_form['action']}"
                             f" sha={str(bound_form['payloadDigest'])[:12]}"
+                        )[:200]
+                    elif bound_form is not None and tool in ("device_inspect_readonly", "device_action"):
+                        summary = (
+                            f"{tool} device={bound_form.get('deviceId', '')} op={bound_form.get('operation', '')}"
                         )[:200]
                     else:
                         summary = f"{tool} to={args.get('to', '')}"[:200]
