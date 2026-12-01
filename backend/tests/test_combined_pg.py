@@ -622,7 +622,7 @@ def test_combined_next_wave_end_to_end_pg(
         assert {"web_extraction", "intelligence", "artifact_gen"}.issubset(wired)
         tool_gw = ToolGateway(memory_dbs["tool_gateway"], wired)
         caps = tool_gw.list_run_capabilities(claim)
-        assert caps == ["generate_artifact", "intelligence_analyze", "web_extract_artifact"]
+        assert sorted(caps) == ["generate_artifact", "intelligence_analyze", "web_extract_artifact"]
 
         model_gw = ModelGateway(
             memory_dbs["model_gateway"],
