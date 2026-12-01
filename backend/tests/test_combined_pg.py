@@ -1,0 +1,527 @@
+"""Combined PostgreSQL integration suite (INT-J01..04): v28->v32 upgrade, role grants/RLS, multi-feature wiring & E2E."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import http.server
+import io
+import json
+import os
+import secrets
+import threading
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from aiagent_core import admin, commands, control, migrate
+from aiagent_core.commands import Scope
+from aiagent_core.config import ConfigError
+from aiagent_core.db import Database, connect
+from aiagent_domain.rpcwire import RpcError
+from aiagent_gateways.executors import ExecutorFailed
+from aiagent_gateways.executors import from_env as executors_from_env
+from aiagent_gateways.mcp_authority import SnapshotKey
+from aiagent_gateways.mcp_executor import McpToolExecutor
+from aiagent_gateways.model_gateway import ModelGateway, Route, SealedModelRequest
+from aiagent_gateways.multimodal_executor import MultimodalToolExecutor
+from aiagent_gateways.providers import FakeModelProvider
+from aiagent_gateways.sentinel_port import LocalSentinel
+from aiagent_gateways.tool_gateway import ToolGateway
+from aiagent_mcp_adapter.egress import EgressRequest, ForwardProxyEgress, parse_target
+from aiagent_mcp_adapter.errors import ErrorCode, McpError
+from aiagent_multimodal.blobstore import QuarantineBlobStore
+from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
+from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
+from aiagent_multimodal.pipeline import InProcessParserExecutor
+from aiagent_multimodal.service import MultimodalService
+from aiagent_multimodal.store import PostgresStore, Principal
+from aiagent_sentinel.authority import EgressConfig, Sentinel
+from aiagent_sentinel.egress import EgressProxy
+from aiagent_skills.digest import capability_digest
+from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
+from aiagent_skills.policy import validate_requested
+from aiagent_skills.quarantine import QuarantineStore
+from aiagent_skills.registry import SkillRegistry
+from aiagent_skills.sources import upload_source
+from conftest import PgEnv, drop_database, make_database
+from mcp_adapter.helpers import entry, provider, snapshot
+
+pytestmark = pytest.mark.pg
+
+
+def test_combined_upgrade_from_v28_to_v32_and_role_grants(pg: PgEnv) -> None:
+    del pg
+    env = make_database("aiagent_v28_32")
+    try:
+        os.environ["AIAGENT_ALLOW_DOWN"] = "1"
+        assert migrate.down(env.owner, 28) == [32, 31, 30, 29]
+        upgraded = migrate.up(env.owner)
+        assert upgraded == [29, 30, 31, 32]
+        assert migrate.APP_SCHEMA_VERSION == 32
+        with connect(env.owner) as c:
+            migrate.check_compatible(c)
+            rows = c.execute(
+                "SELECT version, name FROM aiagent_meta.schema_migrations WHERE version >= 29 ORDER BY version"
+            ).fetchall()
+            assert [(int(r["version"]), str(r["name"])) for r in rows] == [
+                (29, "autonomous_development"),
+                (30, "mcp_authority"),
+                (31, "skill_lifecycle"),
+                (32, "multimodal_ingestion"),
+            ]
+        # Verify least-privilege role connections succeed against migrated 0029..0032 schema.
+        for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
+            role_db = env.db(role, max_size=2)
+            try:
+                with role_db.conn() as rc:
+                    assert rc.execute("SELECT 1").fetchone() is not None
+            finally:
+                role_db.close()
+    finally:
+        os.environ.pop("AIAGENT_ALLOW_DOWN", None)
+        drop_database(env.name)
+
+
+def test_combined_from_env_flag_off_vs_multi_enabled_and_production(
+    pg: PgEnv,
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del pg
+    cfg = EgressConfig.from_json(
+        json.dumps(
+            {
+                "destinations": {
+                    "mcp-loopback": {
+                        "scheme": "http",
+                        "host": "127.0.0.1",
+                        "port": 18080,
+                        "methods": ["POST", "GET", "DELETE"],
+                        "allow_private": ["127.0.0.1"],
+                        "identities": ["tool_gateway"],
+                        "needs_permit": True,
+                    }
+                }
+            }
+        ),
+        production=False,
+    )
+    sentinel = LocalSentinel(Sentinel(dbs["sentinel"], cfg, secrets.token_bytes(32)))
+
+    # 1. Flags off + development profile keeps dev_github_pr only (MCP/Skills off, MMI test-disabled).
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_TOOL_ENABLED", "0")
+    monkeypatch.delenv("AIAGENT_MCP_ENABLED", raising=False)
+    monkeypatch.delenv("AIAGENT_SKILLS_ENABLED", raising=False)
+    off = executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
+    assert "dev_github_pr" in off
+    assert "mcp" not in off and "skill" not in off and "multimodal" not in off
+
+    # 2. All extensions enabled simultaneously do not overwrite each other.
+    prov = provider(
+        provider_id="combined_env_p",
+        tenant_id=tenant["tenantId"],
+        owner_user_id=tenant["userId"],
+        endpoint="https://mcp.example.com/mcp",
+        allow_loopback_for_tests=False,
+    )
+    monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
+    monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_EGRESS_PROXY", "http://127.0.0.1:3128")
+    monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", json.dumps([prov.model_dump(mode="json")]))
+    monkeypatch.setenv("AIAGENT_SKILLS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_SKILL_QUARANTINE_DIR", str(tmp_path / "skill-q"))
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1")
+
+    multi = executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
+    assert {"dev_github_pr", "mcp", "skill", "multimodal"}.issubset(multi)
+    assert isinstance(multi["mcp"], McpToolExecutor)
+    assert multi["mcp"].allow_write_tools is False
+    assert multi["mcp"].authority is not None
+    assert multi["mcp"].authority.require_core_run is True
+
+    # 3. Duplicate MCP provider_id fails closed at startup.
+    monkeypatch.setenv(
+        "AIAGENT_MCP_PROVIDERS_JSON",
+        json.dumps([prov.model_dump(mode="json"), prov.model_dump(mode="json")]),
+    )
+    with pytest.raises(ConfigError, match="duplicate MCP provider_id"):
+        executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
+
+    # 4. Production fails closed: MMI disabled + MCP loopback forbidden.
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
+    loopback_raw = {
+        **prov.model_dump(mode="json"),
+        "endpoint": "http://127.0.0.1:18080/mcp",
+        "allow_loopback_for_tests": True,
+    }
+    monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", json.dumps([loopback_raw]))
+    with pytest.raises((ConfigError, ValueError)):
+        executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
+    monkeypatch.delenv("AIAGENT_MCP_ENABLED", raising=False)
+    prod_execs = executors_from_env(db=dbs["tool_gateway"], sentinel=sentinel)
+    assert "multimodal" not in prod_execs
+
+
+def test_combined_cross_feature_gateway_and_scope_isolation_on_pg(
+    memory_pg: PgEnv,
+    memory_dbs: dict[str, Database],
+    memory_tenant: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_MULTIMODAL_TOOL_ENABLED", "1")
+
+    tenant_id = memory_tenant["tenantId"]
+    owner_id = memory_tenant["userId"]
+    workspace_id = memory_tenant["workspaceId"]
+
+    # Setup Skill lifecycle (upload -> approve install -> approve enable).
+    skill_store = PostgresSkillStore(memory_dbs["api"])
+    quarantine = QuarantineStore(tmp_path / "skill-q")
+    reg = SkillRegistry(
+        skill_store,
+        quarantine=quarantine,
+        run_authorizer=lambda t, r, o: run_is_owned(memory_dbs["api"], t, r, o),
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "SKILL.md",
+            f"---\nname: comb-skill-{tenant_id[-6:]}\ndescription: Combined PG skill\nversion: 1.0.0\n"
+            "allowed-tools: tool:search\n---\n\n# Combined Skill Body\n\nSECRET-GUIDE-OK\n",
+        )
+    rel_id = reg.ingest(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        actor_user_id=owner_id,
+        source=upload_source(buf.getvalue()).source,
+        archive=buf.getvalue(),
+        request_id="comb-ingest",
+    ).release_id
+    assert rel_id is not None
+    rel = skill_store.get_release(tenant_id, rel_id)
+    cap_dig = capability_digest(validate_requested(rel.manifest.requested_capabilities))
+    app_inst = reg.record_approval(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        actor_user_id=owner_id,
+        action="install",
+        release_id=rel.id,
+        expected_content_digest=rel.content_digest,
+        policy_revision="policy:comb",
+        expected_installation_revision=0,
+        request_id="comb-app-i",
+    )
+    inst_id = reg.install(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        actor_user_id=owner_id,
+        release_id=rel.id,
+        approval=skill_store.get_approval(tenant_id, app_inst.result["approvalId"])[0],  # type: ignore[index]
+        capability_digest_value=cap_dig,
+        policy_revision="policy:comb",
+        request_id="comb-inst",
+    ).installation_id
+    assert inst_id is not None
+    inst = skill_store.get_installation(tenant_id, inst_id)
+    app_en = reg.record_approval(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        actor_user_id=owner_id,
+        action="enable",
+        release_id=rel.id,
+        expected_content_digest=rel.content_digest,
+        policy_revision="policy:comb",
+        expected_installation_revision=inst.record_version,
+        installation_id=inst_id,
+        request_id="comb-app-e",
+    )
+    reg.enable(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        actor_user_id=owner_id,
+        installation_id=inst_id,
+        approval=skill_store.get_approval(tenant_id, app_en.result["approvalId"])[0],  # type: ignore[index]
+        capability_digest_value=cap_dig,
+        policy_revision="policy:comb",
+        expected_revision=inst.record_version,
+        request_id="comb-en",
+    )
+
+    # Setup Multimodal CSV upload & succeeded parse job.
+    mmi_store = PostgresStore(memory_dbs["api"])
+    mmi_svc = MultimodalService(
+        store=mmi_store,
+        blobs=QuarantineBlobStore(tmp_path / "mmi-blobs", max_file_bytes=MmiLimits().max_file_bytes),
+        executor=InProcessParserExecutor(),
+    )
+    principal = Principal(tenant_id, owner_id, workspace_id)
+    csv_data = b"item,price\nwidget,420\n"
+    csv_sha = hashlib.sha256(csv_data).hexdigest()
+    up = mmi_svc.begin_upload(
+        principal,
+        original_filename="prices.csv",
+        declared_media_type="text/csv",
+        expected_bytes=len(csv_data),
+        content_sha256=csv_sha,
+        idempotency_key="comb-mmi-up",
+    )
+    mmi_svc.put_chunk(principal, up["uploadId"], 0, csv_data, csv_sha)
+    art_id = mmi_svc.complete_upload(principal, up["uploadId"])["artifactId"]
+    job = mmi_svc.start_parse(
+        principal,
+        art_id,
+        request=MmiRequestV1(
+            source_artifact_id=art_id,
+            source=MmiSource(kind="user_upload", acquired_at="2026-01-01T00:00:00Z"),
+            requested_fields=("amount",),
+            idempotency_key="comb-mmi-req",
+            deadline_at="2099-01-01T00:00:00Z",
+        ),
+        idempotency_key="comb-mmi-job",
+    )
+    finished = mmi_svc.run_job(principal, job.id, lease_owner="comb-worker")
+    assert finished.status == "succeeded"
+
+    # Setup MCP loopback HTTP upstream + Sentinel + EgressProxy + combined executors_from_env.
+    seen_mcp_methods: list[str] = []
+
+    class _McpServer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            msg = json.loads(body)
+            method = str(msg.get("method", ""))
+            seen_mcp_methods.append(method)
+            req_id = msg.get("id")
+            if method == "initialize":
+                payload = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "comb-mcp", "version": "1.0"},
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "comb-sess-1")
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            elif method == "tools/call":
+                payload = json.dumps(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "comb-mcp-ok"}]}}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+            else:
+                payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpServer)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    up_port = int(upstream.server_address[1])
+    up_url = f"http://127.0.0.1:{up_port}/mcp"
+
+    ids = commands.submit_task(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), "Combined cross-feature PG")
+    claim = control.claim_run(memory_dbs["runtime"], tenant_id, ids["runId"], "w-comb")
+
+    async def _run() -> None:
+        cfg = EgressConfig.from_json(
+            json.dumps(
+                {
+                    "destinations": {
+                        "mcp-loopback": {
+                            "scheme": "http",
+                            "host": "127.0.0.1",
+                            "port": up_port,
+                            "methods": ["POST", "GET", "DELETE"],
+                            "allow_private": ["127.0.0.1"],
+                            "identities": ["tool_gateway"],
+                            "needs_permit": True,
+                        }
+                    }
+                }
+            ),
+            production=False,
+        )
+        sentinel = Sentinel(memory_dbs["sentinel"], cfg, secrets.token_bytes(32))
+        proxy = EgressProxy(sentinel, cfg, resolver=lambda _h, _p: asyncio.sleep(0, result=["127.0.0.1"]))  # type: ignore[arg-type]
+        proxy_port = await proxy.start("127.0.0.1", 0)
+        try:
+            prov = provider(
+                provider_id="comb_mcp",
+                tenant_id=tenant_id,
+                owner_user_id=owner_id,
+                endpoint=up_url,
+                allow_loopback_for_tests=True,
+            )
+            e = entry(
+                provider_id="comb_mcp",
+                tenant_id=tenant_id,
+                owner_user_id=owner_id,
+                risk_class="read",
+                approval_required=False,
+            )
+            monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
+            monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
+            monkeypatch.setenv("AIAGENT_EGRESS_PROXY", f"http://127.0.0.1:{proxy_port}")
+            monkeypatch.setenv("AIAGENT_MCP_PROVIDERS_JSON", json.dumps([prov.model_dump(mode="json")]))
+            monkeypatch.setenv("AIAGENT_SKILLS_ENABLED", "1")
+            monkeypatch.setenv("AIAGENT_SKILL_QUARANTINE_DIR", str(tmp_path / "skill-q"))
+
+            local_sentinel = LocalSentinel(sentinel)
+            wired = executors_from_env(db=memory_dbs["tool_gateway"], sentinel=local_sentinel)
+            mcp_exec = wired["mcp"]
+            assert isinstance(mcp_exec, McpToolExecutor)
+            assert mcp_exec.authority is not None
+            snap = snapshot(e, generation=1, config_epoch=1, endpoint_fingerprint=prov.endpoint_fingerprint)
+            mcp_exec.authority.publish(SnapshotKey(tenant_id, owner_id, "comb_mcp"), snap, expected_generation=0)
+
+            tool_gw = ToolGateway(memory_dbs["tool_gateway"], wired, sentinel=local_sentinel)
+            model_gw = ModelGateway(
+                memory_dbs["model_gateway"],
+                {"fake": FakeModelProvider()},
+                {"fake-gateway": [Route("fake", "f")]},
+                mcp_authority=mcp_exec.authority,
+            )
+
+            assert len(tool_gw.list_run_skills(claim)) == 1
+            assert [a["artifactId"] for a in tool_gw.list_run_multimodal_artifacts(claim)] == [art_id]
+
+            # ModelGateway accepts Skill + Multimodal simultaneously on main stream, rejects on subagent.
+            main_req = SealedModelRequest.from_wire(
+                {
+                    "claim": claim.to_wire(),
+                    "stream": "main",
+                    "system": "sys",
+                    "model": "fake-gateway",
+                    "messages": [{"kind": "user", "content": "hi"}],
+                    "tools": ["search", "send_message", "skill_read", "ingest_file_readonly"],
+                }
+            )
+            assert (await model_gw.complete(main_req))["message"]["kind"] == "assistant"
+            sub_req = SealedModelRequest.from_wire(
+                {
+                    "claim": claim.to_wire(),
+                    "stream": "subagent:researcher",
+                    "system": "sys",
+                    "model": "fake-gateway",
+                    "messages": [{"kind": "user", "content": "hi"}],
+                    "tools": ["search", "skill_read", "ingest_file_readonly"],
+                }
+            )
+            with pytest.raises(RpcError, match="TOOL_SURFACE"):
+                await model_gw.complete(sub_req)
+
+            def _propose(call_id: str, name: str, args: dict[str, Any]) -> None:
+                with memory_dbs["model_gateway"].tx() as c:
+                    control.append_head(
+                        c,
+                        claim,
+                        "assistant",
+                        {
+                            "kind": "assistant",
+                            "content": "",
+                            "tool_calls": [{"id": call_id, "name": name, "args": args}],
+                        },
+                        writer="test",
+                        request_key=secrets.token_hex(32),
+                    )
+
+            # 1. Skill read with explicit capabilitiesAdvisoryOnly marker
+            _propose("c-skill", "skill_read", {"installationId": inst_id})
+            s_out = await tool_gw.submit(claim, "c-skill", "skill_read", {"installationId": inst_id})
+            assert s_out["status"] == "DONE" and s_out["result"]["capabilitiesAdvisoryOnly"] is True
+            assert "SECRET-GUIDE-OK" in s_out["result"]["text"]
+
+            # 2. Multimodal read for same owner OK; other owner refused
+            _propose("c-mmi", "ingest_file_readonly", {"artifactId": art_id, "query": "widget"})
+            m_out = await tool_gw.submit(
+                claim, "c-mmi", "ingest_file_readonly", {"artifactId": art_id, "query": "widget"}
+            )
+            assert m_out["status"] == "DONE" and m_out["result"]["untrustedData"] is True
+
+            other = admin.add_user(memory_pg.owner, tenant_id)
+            other_task = commands.submit_task(
+                memory_dbs["api"], Scope(tenant_id, other["userId"], other["workspaceId"]), "cross owner mmi"
+            )
+            other_claim = control.claim_run(memory_dbs["runtime"], tenant_id, other_task["runId"], "w-other")
+            assert tool_gw.list_run_multimodal_artifacts(other_claim) == []
+            mmi_direct = MultimodalToolExecutor(memory_dbs["tool_gateway"])
+            mmi_direct.context["eff-cross"] = {
+                "tenant_id": other_claim.tenant_id,
+                "owner_user_id": other_claim.owner_user_id,
+                "task_id": other_claim.task_id,
+                "run_id": other_claim.run_id,
+                "lease_epoch": other_claim.lease_epoch,
+                "goal_revision": other_claim.goal_revision,
+                "worker_ref": other_claim.worker_ref,
+                "restore_incarnation": other_claim.restore_incarnation,
+            }
+            with pytest.raises(ExecutorFailed, match="POLICY_DENIED"):
+                await mmi_direct.execute("eff-cross", {"artifactId": art_id, "query": "widget"}, None)
+
+            # 3. MCP single-use Sentinel permit + control permit smuggling block
+            _propose("c-mcp", e.alias, {"text": "comb"})
+            mcp_out = await tool_gw.submit(claim, "c-mcp", e.alias, {"text": "comb"})
+            assert mcp_out["status"] == "DONE" and mcp_out["result"]["mcp"]["text"] == "comb-mcp-ok"
+            assert seen_mcp_methods.count("tools/call") == 1
+
+            ctrl_tok = sentinel.authorize_mcp_control(
+                tenant_id, owner_id, "comb_mcp", "http", "127.0.0.1", up_port, "POST", "mcp_initialize"
+            )
+            raw_egress = ForwardProxyEgress(
+                f"http://127.0.0.1:{proxy_port}",
+                permit_issuer=mcp_exec.sessions.transport._permit_issuer,
+                allowed_origins=frozenset({f"http://127.0.0.1:{up_port}"}),
+                allow_loopback=True,
+            )
+            with pytest.raises(McpError) as smuggle_err:
+                await raw_egress.send(
+                    EgressRequest(
+                        method="POST",
+                        target=parse_target(up_url, allow_loopback=True),
+                        headers=(("Accept", "application/json"), ("Content-Type", "application/json")),
+                        body=json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call"}).encode(),
+                    ),
+                    permit=ctrl_tok,
+                    timeout_s=5.0,
+                    max_bytes=65536,
+                )
+            assert smuggle_err.value.code is ErrorCode.EGRESS_PRE_SEND_DENIED
+        finally:
+            await proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    asyncio.run(_run())

@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import json
 import logging
 import socket
 import ssl
@@ -125,17 +126,19 @@ class EgressProxy:
             if not auth.startswith("Aiagent ") or ":" not in auth:
                 raise EgressDenied("PROXY_AUTH")
             identity, token = auth[8:].split(":", 1)
-            human_takeover = identity == "human_takeover" and dest.needs_permit and method != "CONNECT"
-            if identity not in dest.identities and not human_takeover:
+            scoped_forward = (
+                identity in ("human_takeover", "notification") and dest.needs_permit and method != "CONNECT"
+            )
+            if identity not in dest.identities and not scoped_forward:
                 raise EgressDenied("IDENTITY_NOT_ALLOWED")
             # A TLS tunnel can contain unlimited operations; only the separate model
-            # provider identity can open one, never a Tool or Human Takeover permit.
+            # provider identity can open one, never a Tool, Human Takeover, or Notification permit.
             if method == "CONNECT" and (dest.needs_permit or identity != "model_gateway"):
                 raise EgressDenied("CONNECT_TOOL_FORBIDDEN")
             if hmap.get("transfer-encoding"):
                 raise EgressDenied("CHUNKED_NOT_SUPPORTED")
             pre_read_body: bytes | None = None
-            if identity == "human_takeover":
+            if identity in ("human_takeover", "notification"):
                 assert inner is not None
                 raw_cl = hmap.get("content-length", "0").strip()
                 if raw_cl and not raw_cl.isdigit():
@@ -145,8 +148,13 @@ class EgressProxy:
                     raise EgressDenied("BODY_TOO_LARGE")
                 pre_read_body = await asyncio.wait_for(r.readexactly(cl_val), timeout=10) if cl_val else b""
                 body_sha = hashlib.sha256(pre_read_body).hexdigest()
+                verifier = (
+                    self.sentinel.verify_human_takeover
+                    if identity == "human_takeover"
+                    else self.sentinel.verify_notification
+                )
                 tenant, pid = await asyncio.to_thread(
-                    self.sentinel.verify_human_takeover,
+                    verifier,
                     token,
                     scheme,
                     host,
@@ -155,9 +163,46 @@ class EgressProxy:
                     inner,
                     body_sha,
                 )
-            elif dest.needs_permit:
+            elif dest.needs_permit and identity == "tool_gateway" and token.startswith("mc."):
+                jsonrpc_method: str | None = None
+                if method == "POST":
+                    raw_cl = hmap.get("content-length", "0").strip()
+                    if raw_cl and not raw_cl.isdigit():
+                        raise EgressDenied("BODY_TOO_LARGE")
+                    cl_val = int(raw_cl or "0")
+                    if cl_val < 0 or cl_val > MAX_FORWARD_BODY:
+                        raise EgressDenied("BODY_TOO_LARGE")
+                    pre_read_body = await asyncio.wait_for(r.readexactly(cl_val), timeout=10) if cl_val else b""
+                    try:
+                        envelope = json.loads(pre_read_body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise EgressDenied("PERMIT_BINDING") from exc
+                    if not isinstance(envelope, dict) or not isinstance(envelope.get("method"), str):
+                        raise EgressDenied("PERMIT_BINDING")
+                    jsonrpc_method = envelope["method"]
                 tenant, pid = await asyncio.to_thread(
-                    self.sentinel.verify_and_consume, token, scheme, host, port, method
+                    self.sentinel.verify_mcp_control, token, scheme, host, port, method, jsonrpc_method
+                )
+            elif dest.needs_permit:
+                permit_body_sha: str | None = None
+                if method != "CONNECT":
+                    raw_cl = hmap.get("content-length", "0").strip()
+                    if raw_cl and not raw_cl.isdigit():
+                        raise EgressDenied("BODY_TOO_LARGE")
+                    cl_val = int(raw_cl or "0")
+                    if cl_val < 0 or cl_val > MAX_FORWARD_BODY:
+                        raise EgressDenied("BODY_TOO_LARGE")
+                    pre_read_body = await asyncio.wait_for(r.readexactly(cl_val), timeout=10) if cl_val else b""
+                    permit_body_sha = hashlib.sha256(pre_read_body).hexdigest()
+                tenant, pid = await asyncio.to_thread(
+                    self.sentinel.verify_and_consume,
+                    token,
+                    scheme,
+                    host,
+                    port,
+                    method,
+                    target_path=inner,
+                    body_sha256=permit_body_sha,
                 )
             else:
                 expected = self.config.static_tokens.get(identity, "")

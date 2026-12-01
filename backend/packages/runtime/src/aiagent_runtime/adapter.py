@@ -22,6 +22,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from .agent import (
+    STUBS,
     AwaitingApproval,
     ContextUse,
     GatewayRejected,
@@ -31,7 +32,12 @@ from .agent import (
     build_graph,
     context_eligible,
     fault,
+    format_multimodal_catalog,
+    format_skill_catalog,
     from_neutral,
+    list_run_multimodal_artifacts,
+    list_run_skills,
+    make_mcp_tools,
     maybe_compact_context,
     submit_tool,
     to_neutral,
@@ -189,7 +195,7 @@ class DeepAgentsRuntime:
             for tc in e.get("tool_calls", []):
                 if tc["id"] in answered:
                     continue
-                if tc["name"] in TOOLS:
+                if tc["name"] in TOOLS or tc["name"].startswith("mcp_"):
                     o = await submit_tool(rc, tc["id"], tc["name"], tc["args"])
                     if o["status"] == "PENDING_APPROVAL":
                         raise AwaitingApproval(str(o.get("approvalId")), tc["id"])
@@ -213,9 +219,18 @@ class DeepAgentsRuntime:
                     except RpcError as err:
                         raise GatewayRejected(err.code) from None
 
+    async def _load_mcp_tools(self, rc: RunCtx) -> list[dict[str, Any]]:
+        try:
+            res = await rc.gw.tool.call("tool.list_mcp_tools", {"claim": rc.claim.to_wire()})
+        except (RpcError, OSError, EOFError, TimeoutError):
+            return []
+        raw = res.get("tools")
+        return [dict(item) for item in raw] if isinstance(raw, list) else []
+
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
-        graph = self.graph(profile)
         rc = RunCtx(claim, self.gw, self.model, on_delta)
+        mcp_specs = await self._load_mcp_tools(rc)
+        artifacts = await list_run_multimodal_artifacts(rc)
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.
@@ -227,8 +242,37 @@ class DeepAgentsRuntime:
             # An unresolved earlier Context send is never retried automatically;
             # other control/transport failures are ordinary retryable errors.
             return SegmentOutcome("UNKNOWN_EFFECT" if e.code == "CONTEXT_OUTCOME_UNKNOWN" else "ERROR", detail=e.code)
+        try:
+            skills = await list_run_skills(rc)
+        except GatewayRejected as e:
+            return SegmentOutcome(_CODE_TO_STATUS.get(e.code, "ERROR"), detail=e.code)
         if context_head is not None:
             rc = RunCtx(claim, self.gw, self.model, on_delta, ContextUse(context_head))
+        extra_tools = [
+            *make_mcp_tools(mcp_specs),
+            *([STUBS["skill_read"]] if skills else []),
+            *([STUBS["ingest_file_readonly"]] if artifacts else []),
+        ]
+        prompt_parts = [
+            p
+            for p in (
+                format_skill_catalog(skills) if skills else "",
+                format_multimodal_catalog(artifacts) if artifacts else "",
+            )
+            if p
+        ]
+        extra_system_prompt = "\n\n".join(prompt_parts)
+        graph = (
+            build_graph(
+                profile,
+                self.saver,
+                max_input_tokens=self.max_input_tokens,
+                extra_tools=extra_tools,
+                extra_system_prompt=extra_system_prompt,
+            )
+            if extra_tools or extra_system_prompt
+            else self.graph(profile)
+        )
         ref = control.framework_ref(self.db, claim.tenant_id, claim.run_id)
         try:
             head = self._head(claim)

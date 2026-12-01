@@ -59,6 +59,8 @@ class Destination:
     host: str
     port: int
     method: str
+    target_path: str | None = None
+    body_sha256: str | None = None
 
 
 class Executor(Protocol):
@@ -227,12 +229,20 @@ class SandboxCellExecutor:
         import uuid
 
         from aiagent_core.rpc import RpcClient
-        from aiagent_domain.rpcwire import RpcError
+        from aiagent_domain.rpcwire import RpcAuthError, RpcError
         from aiagent_sandbox.grant import Grant, sign
 
         ctx = self.context.get(effect_key)
         if ctx is None:
             raise ExecutorFailed("no admission context")
+        attempt_id = ctx.get("attempt_id")
+        if (
+            not isinstance(attempt_id, str)
+            or not attempt_id
+            or len(attempt_id) > 128
+            or attempt_id.strip() != attempt_id
+        ):
+            raise ExecutorFailed("missing or invalid tool attempt")
         g = Grant(
             uuid.uuid4().hex,
             ctx["tenant_id"],
@@ -245,36 +255,66 @@ class SandboxCellExecutor:
             self.wall_ms,
             self.memory_bytes,
             int(time.time()) + 120,
+            attempt_id=attempt_id,
+            attempt_binding_version=1,
         )
         client = RpcClient(self.endpoint, "tool_gateway", self.rpc_key, timeout_s=self.wall_ms / 1000 + 30)
         try:
             res = await client.call(
                 "exec.run", {"grant": sign(self.grant_key, g), "argv": args["argv"], "cwdRelative": args["cwdRelative"]}
             )
-        except RpcError as e:
-            raise ExecutorFailed(e.code) from e  # refused before execution (grant/auth)
+        except (RpcError, RpcAuthError) as e:
+            # An RPC failure alone does not establish whether the Cell executed.
+            raise ExecutorUnknown("sandbox RPC outcome unavailable") from e
         except ConnectionRefusedError as e:
             raise ExecutorFailed("cell unavailable") from e
         except (OSError, EOFError, TimeoutError) as e:
             raise ExecutorUnknown(type(e).__name__) from e
         if res.get("status") == "REFUSED":
             raise ExecutorFailed(str(res.get("reason")))
+        if (
+            res.get("status") != "EXITED"
+            or res.get("attemptId") != attempt_id
+            or type(res.get("exitCode")) is not int
+            or type(res.get("timedOut")) is not bool
+            or type(res.get("truncated")) is not bool
+            or not isinstance(res.get("stdout"), str)
+            or not isinstance(res.get("stderr"), str)
+        ):
+            # The command may have run, but its result cannot be trusted.
+            raise ExecutorUnknown("invalid sandbox result")
+        stdout, stderr = res["stdout"], res["stderr"]
+        truncated = res["truncated"] or len(stdout) > 8000 or len(stderr) > 4000
+        if res["timedOut"]:
+            outcome = "TIMED_OUT"
+        elif truncated:
+            outcome = "OUTPUT_LIMIT"
+        elif res["exitCode"] != 0:
+            outcome = "NONZERO_EXIT"
+        else:
+            outcome = "EXITED_ZERO"
+        # DONE/CONFIRMED means the Tool intent settled, not that this command succeeded.
         return {
+            "toolAttemptId": g.attempt_id,
             "exitCode": res["exitCode"],
             "timedOut": res["timedOut"],
-            "stdout": res["stdout"][:8000],
-            "stderr": res["stderr"][:4000],
+            "truncated": truncated,
+            "outcome": outcome,
+            "resourceLimit": "UNKNOWN",
+            "stdout": stdout[:8000],
+            "stderr": stderr[:4000],
         }
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
         return None
 
 
-def from_env(db: Any = None) -> dict[str, Executor]:
+def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     from aiagent_core import config
     from aiagent_core.config import secret
 
     from .browser_executor import browser_from_env
+    from .mcp_executor import mcp_from_env
     from .web_fetch import HttpFetchExecutor, SearchRouterExecutor
 
     proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY")
@@ -315,4 +355,30 @@ def from_env(db: Any = None) -> dict[str, Executor]:
         grant = secret("AIAGENT_SANDBOX_GRANT_KEY")
         assert rpc is not None and grant is not None
         out["sandbox_cell"] = SandboxCellExecutor(cell, bytes.fromhex(rpc.reveal()), bytes.fromhex(grant.reveal()))
+    if db is not None:
+        from .dev_github_executor import DevGitHubPrExecutor
+
+        out["dev_github_pr"] = DevGitHubPrExecutor(db, proxy=proxy_url)
+    mcp = mcp_from_env(db, sentinel)
+    if mcp is not None:
+        out["mcp"] = mcp
+    if db is not None and os.environ.get("AIAGENT_SKILLS_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        from pathlib import Path
+
+        from aiagent_domain.tools import SKILLS_DIR
+        from aiagent_skills.quarantine import QuarantineStore
+
+        from .skill_executor import SkillToolExecutor
+
+        root = Path(
+            os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
+        ).expanduser()
+        out["skill"] = SkillToolExecutor(db, QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)))
+    from aiagent_multimodal.limits import mmi_availability_decision
+
+    mmi_ok, _ = mmi_availability_decision(profile=config.profile())
+    if db is not None and mmi_ok:
+        from .multimodal_executor import MultimodalToolExecutor
+
+        out["multimodal"] = MultimodalToolExecutor(db)
     return out

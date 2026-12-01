@@ -27,13 +27,21 @@ Ubuntu / Docker 上で動作する **セルフホスト型の汎用パーソナ�
 
 Agent Runtime本体のOSSは**STEP 2の実測でDeepAgents Python＋LangGraphを選定**（ADR-038、NOT LOCKED）。Queueは自作PostgreSQL QueuePortを優先候補（ADR-039 PROVISIONAL）とし、適合試験は`conformance/agent_runtime/`。言語変更でTrusted/Untrusted VM、Sentinel、Tool Gateway、Credential Broker、Browser Worker、Trusted Egressの境界は変わりません。配置は [System Architecture §13.2](docs/00-foundation/system-architecture.md)、拘束規則は [Architecture Rules §E](docs/00-foundation/architecture-rules.md)、判断と移行監査台帳は [ADR-036〜040](docs/00-foundation/architecture-decisions.md)。既存仕様中の `ts` コードブロックは言語非依存の論理型記法です（実装はPydantic / 生成TS型）。
 
-### 日本語文章の標準推敲（yomiyasu）
+### 日本語文章の標準適用（nihongo）
 
-Agent Runtimeでは、日本語の説明文・技術文書・PR説明・メールなどの作成や推敲時に、[nanaism/yomiyasu](https://github.com/nanaism/yomiyasu) のSkillを**デフォルトで参照**します。ユーザーの明示的な不使用指定を優先し、コード・JSON・コマンド・引用文・短い通常会話を機械的に変更しません。数値、否定、条件、主体、断定度、根拠は保持します。
+Agent Runtimeは、日本語の返答からメール・お知らせ・ES・企画書・スライド・報告書・README・技術文書・UI文言まで、[AnIT012/nihongo](https://github.com/AnIT012/nihongo)（MIT）を**唯一の日本語Skill**として使います。公式Release [`v3.1.1`](https://github.com/AnIT012/nihongo/releases/tag/v3.1.1) の固定コミット [`eccf517`](https://github.com/AnIT012/nihongo/commit/eccf51724ef2feef9fb8a96cd7a64d298c7715d7) です。
 
-通常のソースチェックアウトには[簡易ガイド](backend/packages/domain/src/aiagent_domain/skills/yomiyasu/SKILL.md)を同梱し、**Dockerビルド時**に [固定コミット](https://github.com/nanaism/yomiyasu/commit/b9a69a3791dd7d3c063ed963bc4a408e515f6288) （v3.0.1）の公式Skill全体をダウンロードし、各ファイルのGit blob SHAを検証して置き換えます（[導入・更新用スクリプト](backend/tools/sync_yomiyasu.py)）。ビルド後のRunはネットワークからSkillを取得せず、読み取り専用で参照します。公式SkillはMITライセンスです。
+- **Lite（`ALWAYS.md`）**はSystem Promptにそのまま埋め込み、通常チャットを含む毎ターンとContext経由の推論に標準適用します。TurnごとのTool読み込みはせず、固定文のためプロバイダのプロンプトキャッシュ対象になり得ます（ヒット率・料金はプロバイダとリクエスト構成に依存し、保証しません）。
+- **Full（`SKILL.md`）**は、人に出す文章や技術文書を作る・直す時に通常推論では `read_file` で最後まで読み、返された `next offset` がある場合だけ続きを読みます。`references/*.md` は必要なものだけ同じ経路で読みます。v3.1.1の主な経路は、README・技術文書・PRは `technical-writing.md` と `register.md`、報告書・提案書・スライドは `slides-and-documents.md` と `register.md`、マーケティング・LP・SNSは `marketing-copy.md`、メールは `business-email.md` と `register.md`、長文は `craft.md` と `orthography.md`、レビューは `review.md` です。全referenceの先読みや、トークン節約だけを理由に必須referenceを落とすことはしません。短い会話、コード、JSON、コマンド、引用文は変更しません。
+- **Context経由の推論**はToolを持たない一回限りの送信です。標準はLiteのみで、信頼済みのTask goalが文書作成・推敲・翻訳と判定した場合だけ、固定・検証済みFullを信頼済みSystem Promptに追加します。判定はgoal textに対する決定論的ルールで、別LLMは呼びません。Context本文は非信頼データのままUser Messageに置きます。この経路では`references/`を読めないため、モデルに参照済み・検査済みと主張させません。
+- 出力を別のLLMで再推敲する強制パスはありません。Context圧縮・Memory・Model Gateway・キャッシュの設計も変更しません。
+- ユーザーの明示的な不使用指定を優先し、数値・否定・条件・主体・識別子・専門用語・引用の意味を保持します。ただしLiteは製品ルールとしてSystem Promptに常時埋め込むため、「nihongoを使わない」で完全に除去されるわけではありません。Context経路のFull追加判定は指定を尊重し、通常推論でもモデルにSkillを読まないよう指示しますが、Liteの埋め込み自体は残るため、この残余は既知の制約です。
 
-**現時点の境界:** 標準適用とは*モデルの推敲指示とSkill参照*を意味します。出力後に独立したLLM検査パスを強制するものではなく、Skill付属のPythonチェックはTrusted Runtime内で自動実行しません（実行したと虚偽表示しません）。将来スクリプト検査を有効化する場合は、既存のTool Gateway承認と隔離Cellを経由する必要があります。
+Skillは[読み取り専用のパッケージデータ](backend/packages/domain/src/aiagent_domain/skills/nihongo)として同梱します。**ビルド時**に [検証スクリプト](backend/tools/sync_nihongo.py) がv3.1.1の25ファイル（`ALWAYS.md`、`SKILL.md`、22個の `references/*.md`、`LICENSE`）すべてのGit blob SHA-1とSHA-256を固定値と照合し、欠落・改ざん・余剰ファイル・symlink・hardlinkがあればイメージのビルドを失敗させます。正規のバンドル指紋は `6b8d5a9fbaf9f2135cc79920bc93a39df65433cee89a35951b33226911037ad8`、合計112,849バイトです。Run時のSkillダウンロードはなく、`--update`（メンテナ向け）だけが固定コミットを取得し、全ファイル検証後に旧バンドルのロールバックと、rename間で停止した場合の次回`--update`実行時リカバリを伴って置き換えます（単一の原子的ディレクトリ差し替えではありません）。stagingとbackupは公開`skills/`の外のprivate work areaに置き、残存したままのビルドは通常検証を失敗させます。通常検証は読み取り専用で、復旧・削除は行いません。旧v2.3.1バンドルは既知の指紋に限り更新時の復旧用として受け入れますが、通常のビルド検証では現行v3.1.1として扱いません。復旧できない場合はバックアップを残して明示的に失敗します。上流の補助Pythonスクリプト（`scripts/`）と `WEB.md` は同梱せず、Trusted Runtimeでも実行しません。
+
+**権限境界:** 標準適用はモデルへの指示とSkill参照であり、権限付与ではありません。通常推論とContext推論のSystem Promptは、nihongoが権限を与えないこと、Personal profileの保存・`.nihongo`の自動探索・auto-learning・HITL inbox・cloud syncを無効にすること、`NIHONGO_HOME`等のホストファイル/環境変数を探索しないこと、`nihongo-check`や上流Pythonスクリプトを実行しないこと、MCPのinstall/register/startを行わないことを明示します。モデル文や `confirmed_by_user` は書込みを承認せず、承認は既存のApproval経路だけが行います。利用できないTool・reference・profile・CLI・MCPを使用したと主張させません。既存Memory経由の適法なユーザー設定は引き続き利用できます。Tool Gateway・Sentinel・承認フローは変わりません。
+
+**v3.1.1で未実装のまま残すもの:** 上流のPersonal profileデータ/機能、CLI、MCP server、installer、hooks、auto-learning、HITL inbox、cloud sync、`WEB.md`、`scripts/`、および yomiyasu は同梱・有効化しません。そのため上流の `nihongo-check` や `trim_commas.py` / `revert_broken.py` を使う検査手順は利用できません。Context経路はToolを持たないためreferenceを読めません。信頼済みgoalではFullをSystem Promptへ直接適用しますが、Tool・reference・Personal profileは利用できません。Liteは明示的な不使用指定でも完全には除去されません。CIのFake Providerは決定的な配管検証であり、実LLMによる日本語品質の評価ではありません。
 
 ## 仕様のまとまり
 

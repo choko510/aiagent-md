@@ -447,49 +447,99 @@ def test_t09_subagent_child_result_admitted(stack: Stack, api, t, pg: PgEnv) -> 
 
 
 @pytest.mark.parametrize(
-    ("goal", "use_skill"),
+    ("goal", "reads", "result"),
     [
-        ("yomiyasu fixture: 日本語の文章を推敲してください。", True),
-        ("yomiyasu fixture: 技術文書を更新してください。", True),
-        ("yomiyasu fixture: yomiyasuを使わないで通常回答してください。", False),
+        ("nihongo fixture: 今日の天気を教えてください。", 0, "通常会話としてLiteのみで回答しました。"),
+        ("nihongo fixture: 日本語の文章を推敲してください。", 1, "推敲済み：日本語の文章を読みやすく整えました。"),
+        (
+            "nihongo fixture: READMEの技術文書を更新してください。",
+            3,
+            "更新済み：技術文書の用語と手順を保って読みやすく整えました。",
+        ),
+        (
+            "nihongo fixture: READMEを更新してください。",
+            3,
+            "更新済み：技術文書の用語と手順を保って読みやすく整えました。",
+        ),
+        (
+            "nihongo fixture: 報告書を作成してください。",
+            3,
+            "作成済み：書き言葉の段で報告書を整えました。",
+        ),
+        (
+            "nihongo fixture: LPの広告文を作成してください。",
+            2,
+            "作成済み：事実と勢いを保って広告文を整えました。",
+        ),
+        (
+            "nihongo fixture: 長文のコラムを推敲してください。",
+            3,
+            "推敲済み：長文の構成と表記を整えました。",
+        ),
+        (
+            "nihongo fixture: お詫びのメールを作成してください。",
+            3,
+            "作成済み：用件が伝わるビジネスメールに整えました。",
+        ),
+        ("nihongo fixture: このコードとJSONは変更しないでください。", 0, "コードとJSONは変更していません。"),
+        ("nihongo fixture: nihongoを使わないで通常回答してください。", 0, "指定に従って通常回答しました。"),
     ],
 )
-def test_t09a_yomiyasu_read_two_pages_through_real_gateways(
-    stack: Stack, api, t, pg: PgEnv, goal: str, use_skill: bool
+def test_t09a_nihongo_lite_and_full_reads_through_real_gateways(
+    stack: Stack, api, t, pg: PgEnv, goal: str, reads: int, result: str
 ) -> None:
-    """Real Gateway path for two writing modes and an explicit opt-out; the provider is a deterministic mock."""
+    """Real Gateway path: chat needs no skill read, deliverables read Full and only the required references,
+    code/JSON stay untouched, and an explicit opt-out wins. The provider is a deterministic mock."""
     task = submit(api, t, goal)
     attempts = stack.drive()
     st = state(api, t, task)
     assert st["state"] == "SUCCEEDED", (st, [p.stderr[-1500:] for p in attempts])
-    result = "推敲済み：日本語の文章を読みやすく整えました。" if use_skill else "指定に従って通常回答しました。"
     assert st["run"]["result"] == result
+    model_rows = [a for a in model_attempts(pg, task) if a["stream"] == "main"]
+    assert len(model_rows) == reads + 1  # one proposal per tool result, plus the final answer
+    assert all(a["status_code"] == "COMPLETED" and a["admitted"] for a in model_rows)
     entries = q(
         pg.owner,
         "SELECT entry_kind, checkpoint_json FROM agent.run_checkpoints WHERE run_id=%s ORDER BY checkpoint_revision",
         (st["run"]["id"],),
     )
-    reads = [
+    pages = [
         r["checkpoint_json"]["content"]
         for r in entries
         if r["entry_kind"] == "tool" and r["checkpoint_json"].get("tool_name") == "read_file"
     ]
-    if not use_skill:
-        assert reads == []
+    assert len(pages) == reads, entries
+    if not reads:
         return
-    assert len(reads) == 2, entries
-    assert all(text.startswith("@@ lines ") for text in reads)
-    assert "name: yomiyasu" in reads[0]
-    assert "next offset 8" in reads[0]
-    assert "next offset" not in reads[1]
-    assert all("not grounded in HEAD" not in text for text in reads)
+    assert all(text.startswith("@@ lines ") for text in pages)
+    assert 'name: "nihongo"' in pages[0]
+    assert "next offset" not in pages[0]  # v3.1.1 SKILL.md fits in one read page
+    assert all("next offset" not in text for text in pages[1:])
+    expected: list[str] = []
+    if "報告書" in goal:
+        expected = ["# スライド・資料・企画書・議事録・手順書・表", "# 書き言葉の段"]
+    elif "README" in goal:
+        expected = ["# 技術文書", "# 書き言葉の段"]
+    elif "広告" in goal:
+        expected = ["# マーケ・広告・LP・告知コピー"]
+    elif "長文" in goal:
+        expected = ["# 文の組み立て・言葉の選び方", "# 表記・数字・句読点"]
+    elif "メール" in goal:
+        expected = ["# ビジネス・大学メール", "# 書き言葉の段"]
+    assert len(expected) == reads - 1
+    for marker, text in zip(expected, pages[1:]):
+        assert marker in text
+    assert all("not grounded in HEAD" not in text for text in pages)
 
 
 def test_t09b_compaction_keeps_raw_head(stack: Stack, api, t, pg: PgEnv) -> None:
+    # The nihongo Lite prompt is part of every request, so the budget must stay just above the long goal plus the
+    # composed system prompt: compaction triggers, the raw single-message goal still fits after summarize-and-retry,
+    # and HEAD keeps that raw goal instead of the summary.
     long_goal = "search widget price. " + " ".join(f"[history {i}] " + "lorem ipsum " * 300 for i in range(5))
     assert len(long_goal) < 20000
     task = submit(api, t, long_goal)
-    rs = stack.drive(AIAGENT_MAX_INPUT_TOKENS="6000")
+    rs = stack.drive(AIAGENT_MAX_INPUT_TOKENS="7300")
     st = state(api, t, task)
     assert st["state"] == "SUCCEEDED", (st["run"], [r.stderr[-1500:] for r in rs])
     rid = st["run"]["id"]

@@ -83,6 +83,14 @@ pub(crate) fn valid_field(value: &str, max_len: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+pub(crate) fn valid_scope_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+}
+
 pub(crate) fn valid_browser_origin(origin: &str) -> bool {
     if !valid_field(origin, 256) {
         return false;

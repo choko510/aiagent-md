@@ -34,6 +34,19 @@ EVENT_KINDS = frozenset(
         "campaign.quota_wait",
         "dev.cycle_committed",
         "dev.preview_leased",
+        "dev.preview_revoked",
+        "dev.design_decided",
+        "dev.demo_decided",
+        "dev.debug_finding_recorded",
+        "dev.repro_verified",
+        "dev.pr_recorded",
+        "dev.pr_reconciled",
+        "dev.guardian_escalated",
+        "notification.queued",
+        "notification.delivered",
+        "notification.unknown",
+        "notification.suppressed",
+        "notification.failed",
     }
 )
 _FORBIDDEN_PAYLOAD_KEYS = frozenset({"arguments", "args", "content", "secret", "token", "cookie", "password", "prompt"})
