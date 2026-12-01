@@ -49,6 +49,7 @@ def test_migrations_sequential_0001_to_0033() -> None:
     assert ups[35] == "connector_framework"
     assert ups[36] == "intelligence_foundation"
     assert ups[37] == "change_intelligence"
+    assert ups[38] == "event_ingestion"
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:

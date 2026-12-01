@@ -468,6 +468,7 @@ def create_app(
     connector_service: Any = None,
     connector_transport: Any = None,
     connector_permit_issuer: Any = None,
+    event_ingestion_service: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -2457,6 +2458,7 @@ def create_app(
         return {"schemaVersion": "1.0", "notification": updated}
 
     from .development_routes import register_development_routes
+    from .event_routes import register_event_routes
 
     register_development_routes(
         app,
@@ -2467,6 +2469,12 @@ def create_app(
         dev_github_client=dev_github_client,
         dev_debug_probe_fn=dev_debug_probe_fn,
         tool_gateway=tool_gateway,
+    )
+    register_event_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        event_ingestion_service=event_ingestion_service,
     )
 
     from .connector_routes import register_connector_routes

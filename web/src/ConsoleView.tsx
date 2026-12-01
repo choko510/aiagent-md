@@ -21,6 +21,9 @@ import {
   type DeviceDispatchItem,
   type DeviceItem,
   type DryRunPreview,
+  type EventDispatchReceiptItem,
+  type EventIngressReceiptItem,
+  type EventSubscriptionItem,
   type FullTaskView,
   type IntelligenceAnalysisResult,
   type IntelligenceEntityMapping,
@@ -47,6 +50,7 @@ import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
 import ConnectorPanel from "./components/ConnectorPanel";
 import DevelopmentPanel from "./components/DevelopmentPanel";
 import DeviceControlPanel from "./components/DeviceControlPanel";
+import EventSubscriptionsPanel from "./components/EventSubscriptionsPanel";
 import ExtractionPreviewPanel from "./components/ExtractionPreviewPanel";
 import IntelligencePanel from "./components/IntelligencePanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
@@ -62,6 +66,7 @@ type SubTab =
   | "artifacts"
   | "connectors"
   | "intelligence"
+  | "events"
   | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
@@ -74,6 +79,7 @@ const SUB_TABS: Array<[SubTab, string]> = [
   ["artifacts", "生成ドキュメント・資料"],
   ["connectors", "Connectors"],
   ["intelligence", "Intelligence・分析"],
+  ["events", "Event・Webhook"],
   ["development", "Development・自律開発"],
 ];
 
@@ -208,6 +214,14 @@ export default function ConsoleView() {
   const [intelMappings, setIntelMappings] = useState<IntelligenceEntityMapping[]>([]);
   const [intelProfiles, setIntelProfiles] = useState<IntelligenceReliabilityProfile[]>([]);
   const [intelRadar, setIntelRadar] = useState<IntelligenceRadarResult | null>(null);
+  const [eventsEnabled, setEventsEnabled] = useState(false);
+  const [eventsDisabledReason, setEventsDisabledReason] = useState<string | null>(null);
+  const [eventSubs, setEventSubs] = useState<EventSubscriptionItem[]>([]);
+  const [selectedEventSubId, setSelectedEventSubId] = useState<string | null>(null);
+  const [eventIngressReceipts, setEventIngressReceipts] = useState<EventIngressReceiptItem[]>([]);
+  const [eventDispatchReceipts, setEventDispatchReceipts] = useState<EventDispatchReceiptItem[]>([]);
+  const [lastIssuedEventSecret, setLastIssuedEventSecret] = useState<string | null>(null);
+  const [lastEventDryRun, setLastEventDryRun] = useState<string | null>(null);
 
   const csrfRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -229,6 +243,7 @@ export default function ConsoleView() {
     automation: null,
     extraction: null,
     connectors: null,
+    events: null,
     development: null,
     device: null,
     artifacts: null,
@@ -293,6 +308,14 @@ export default function ConsoleView() {
     setIntelMappings([]);
     setIntelProfiles([]);
     setIntelRadar(null);
+    setEventsEnabled(false);
+    setEventsDisabledReason(null);
+    setEventSubs([]);
+    setSelectedEventSubId(null);
+    setEventIngressReceipts([]);
+    setEventDispatchReceipts([]);
+    setLastIssuedEventSecret(null);
+    setLastEventDryRun(null);
   }, []);
 
   const apiFetch = useMemo(
@@ -340,10 +363,15 @@ export default function ConsoleView() {
       apiFetch<{ enabled: boolean; reason?: string; providers: ConnectorProviderItem[] }>("/v1/connectors/providers", {
         signal: ctrl.signal,
       }),
+      apiFetch<{ enabled: boolean; reason?: string; subscriptions: EventSubscriptionItem[] }>(
+        "/v1/events/subscriptions",
+        { signal: ctrl.signal },
+      ),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes] = settled;
+    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes] =
+      settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
     if (cRes.status === "fulfilled") setCampaigns(cRes.value.items);
@@ -358,6 +386,11 @@ export default function ConsoleView() {
       setConnectorsEnabled(Boolean(connRes.value.enabled));
       setConnectorsDisabledReason(connRes.value.reason ?? null);
       setConnectorProviders(Array.isArray(connRes.value.providers) ? connRes.value.providers : []);
+    }
+    if (evSubRes.status === "fulfilled") {
+      setEventsEnabled(Boolean(evSubRes.value.enabled));
+      setEventsDisabledReason(evSubRes.value.reason ?? null);
+      setEventSubs(Array.isArray(evSubRes.value.subscriptions) ? evSubRes.value.subscriptions : []);
     }
 
     const partialFailures = settled
@@ -1396,6 +1429,77 @@ export default function ConsoleView() {
                   body: JSON.stringify({}),
                 });
                 await refreshWorkspace();
+              })
+            }
+          />
+        )}
+
+        {subTab === "events" && (
+          <EventSubscriptionsPanel
+            authenticated={Boolean(session)}
+            busy={busy}
+            enabled={eventsEnabled}
+            disabledReason={eventsDisabledReason}
+            subscriptions={eventSubs}
+            selectedSubId={selectedEventSubId}
+            ingressReceipts={eventIngressReceipts}
+            dispatchReceipts={eventDispatchReceipts}
+            lastIssuedSecret={lastIssuedEventSecret}
+            lastDryRunResult={lastEventDryRun}
+            onSelectSub={(subscriptionId) => {
+              setSelectedEventSubId(subscriptionId);
+              setLastEventDryRun(null);
+              void apiFetch<{ ingress: EventIngressReceiptItem[]; dispatches: EventDispatchReceiptItem[] }>(
+                `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/deliveries`,
+              )
+                .then((res) => {
+                  setEventIngressReceipts(res.ingress);
+                  setEventDispatchReceipts(res.dispatches);
+                })
+                .catch(() => {
+                  setEventIngressReceipts([]);
+                  setEventDispatchReceipts([]);
+                });
+            }}
+            onCreateSub={(payload) =>
+              runAction("Event Subscription を作成しました。", async () => {
+                const res = await apiFetch<{ subscription: EventSubscriptionItem; signingSecret: string | null }>(
+                  "/v1/events/subscriptions",
+                  { method: "POST", body: JSON.stringify(payload) },
+                );
+                setLastIssuedEventSecret(res.signingSecret ?? null);
+                setSelectedEventSubId(res.subscription.subscriptionId);
+                await refreshWorkspace();
+              })
+            }
+            onActionSub={(subscriptionId, action) =>
+              runAction(`Subscription を ${action} しました。`, async () => {
+                if (action === "delete") {
+                  await apiFetch(`/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+                    method: "DELETE",
+                  });
+                } else if (action === "rotate") {
+                  const res = await apiFetch<{ signingSecret: string }>(
+                    `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/rotate-secret`,
+                    { method: "POST", body: JSON.stringify({}) },
+                  );
+                  setLastIssuedEventSecret(res.signingSecret);
+                } else {
+                  await apiFetch(`/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/${action}`, {
+                    method: "POST",
+                  });
+                }
+                await refreshWorkspace();
+              })
+            }
+            onDryRunSub={(subscriptionId, eventType, payloadJson) =>
+              runAction("Dry-Run を評価しました。", async () => {
+                const parsedPayload = JSON.parse(payloadJson) as Record<string, unknown>;
+                const res = await apiFetch<Record<string, unknown>>(
+                  `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/dry-run`,
+                  { method: "POST", body: JSON.stringify({ eventType, payload: parsedPayload }) },
+                );
+                setLastEventDryRun(JSON.stringify(res, null, 2));
               })
             }
           />
