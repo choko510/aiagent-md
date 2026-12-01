@@ -51,15 +51,15 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v32_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v38_and_role_grants(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_v28_32")
+    env = make_database("aiagent_v28_38")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == [33, 32, 31, 30, 29]
+        assert migrate.down(env.owner, 28) == [38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
         upgraded = migrate.up(env.owner)
-        assert upgraded == [29, 30, 31, 32, 33]
-        assert migrate.APP_SCHEMA_VERSION == 33
+        assert upgraded == [29, 30, 31, 32, 33, 34, 35, 36, 37, 38]
+        assert migrate.APP_SCHEMA_VERSION == 38
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(

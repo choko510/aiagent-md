@@ -21,7 +21,7 @@ from aiagent_runtime.agent import (
 )
 
 
-def test_migrations_sequential_0001_to_0033() -> None:
+def test_migrations_sequential_0001_to_0038() -> None:
     mig_dir = migrate.default_dir()
     files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
     ups: dict[int, str] = {}
@@ -35,8 +35,8 @@ def test_migrations_sequential_0001_to_0033() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 33
-    expected = list(range(1, 34))
+    assert migrate.APP_SCHEMA_VERSION == 38
+    expected = list(range(1, 39))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -53,14 +53,18 @@ def test_migrations_sequential_0001_to_0033() -> None:
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_api.browser_observe_routes import browser_live_observe_enabled
     from aiagent_api.change_routes import change_intelligence_enabled
     from aiagent_api.skills import skill_lifecycle_enabled
     from aiagent_artifact_generation.contracts import artgen_availability_decision
     from aiagent_connectors.service import connector_availability_decision
+    from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
     from aiagent_gateways.device_executor import device_real_drivers_enabled
     from aiagent_gateways.executors import from_env as executors_from_env
     from aiagent_gateways.mcp_executor import mcp_from_env
+    from aiagent_intelligence import intelligence_availability_decision
     from aiagent_multimodal.limits import mmi_availability_decision
+    from aiagent_web_extraction.service import web_extraction_availability_decision
 
     for var in (
         "AIAGENT_MCP_ENABLED",
@@ -69,15 +73,23 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "AIAGENT_MMI_ENABLED",
         "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
         "AIAGENT_DEVICE_GATEWAY_ATTESTED",
+        "AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED",
         "AIAGENT_ARTIFACT_GEN_ENABLED",
         "AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER",
         "AIAGENT_CONNECTORS_ENABLED",
+        "AIAGENT_WEB_EXTRACTION_ENABLED",
+        "AIAGENT_WEB_EXTRACTION_ISOLATED_ATTESTED",
+        "AIAGENT_INTELLIGENCE_ENABLED",
+        "AIAGENT_INTELLIGENCE_ALLOW_PRODUCTION",
         "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
+        "AIAGENT_EVENT_INGESTION_ENABLED",
+        "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
 
     assert skill_lifecycle_enabled() is False
+    assert browser_live_observe_enabled() is False
     assert change_intelligence_enabled() is False
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
@@ -85,6 +97,21 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert artgen_availability_decision(profile="development") == (False, "ARTGEN_DISABLED")
     assert artgen_availability_decision(profile="production", enabled_env="1") == (False, "ARTGEN_PRODUCTION_DISABLED")
     assert connector_availability_decision(profile="production") == (False, "CONNECTORS_DISABLED")
+    assert web_extraction_availability_decision(profile="development") == (False, "WEB_EXTRACTION_DISABLED")
+    assert web_extraction_availability_decision(profile="production", enabled=True) == (
+        False,
+        "WEB_EXTRACTION_PRODUCTION_DISABLED",
+    )
+    assert intelligence_availability_decision(profile="development") == (False, "INTELLIGENCE_DISABLED")
+    assert intelligence_availability_decision(profile="production", enabled=True) == (
+        False,
+        "INTELLIGENCE_PRODUCTION_DISABLED",
+    )
+    assert event_ingestion_availability_decision(profile="development") == (False, "EVENT_INGESTION_DISABLED")
+    assert event_ingestion_availability_decision(profile="production", enabled=True) == (
+        False,
+        "EVENT_INGESTION_PRODUCTION_DISABLED",
+    )
 
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
     execs_off = executors_from_env(db=None, sentinel=None)
@@ -92,8 +119,10 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert "skill" not in execs_off
     assert "multimodal" not in execs_off
     assert "device" not in execs_off
+    assert "web_extraction" not in execs_off
     assert "artifact_gen" not in execs_off
     assert "connector" not in execs_off
+    assert "intelligence" not in execs_off
 
     # Production with flag set but without VM isolation attestation fails closed.
     monkeypatch.setenv("AIAGENT_CONNECTORS_ENABLED", "1")
@@ -114,6 +143,7 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "web_extract_artifact",
         "generate_artifact",
         "connector_invoke_readonly",
+        "intelligence_analyze",
     }.issubset(domain_tools.TOOLS)
 
 
