@@ -675,7 +675,7 @@ def test_combined_next_wave_end_to_end_pg(
         wex_out = await tool_gw.submit(claim, "c-nw-wex", "web_extract_artifact", wex_args)
         assert wex_out["status"] == "DONE"
         assert wex_out["result"]["provenanceKind"] == "SERVER_FETCH"
-        assert wex_out["result"]["fields"] and wex_out["result"]["fields"][0]["verifiedAcquisition"] is True
+        assert wex_out["result"]["evidence"] and wex_out["result"]["evidence"][0]["verifiedAcquisition"] is True
 
         now_iso = datetime.now(UTC).isoformat()
         intl_args = {
