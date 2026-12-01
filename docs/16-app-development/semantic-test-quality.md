@@ -22,6 +22,8 @@ Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/Type
 
 既存の暗号化 Execution Artifact Store に ntlint 専用 AAD を追加し、別種 Artifact と暗号学的に分離した。test/development 専用 verifier は canonical execution binding、固定 scan recipe、署名済み command receipt、stdout digest、対象ファイル・SHA・不完全結果・申告 usage の事後上限を検査し、候補のみを返す。scoped DB fetch と現在の snapshot を再確認する loader を reviewer 接続点に渡せる。合成 Provider による実 CLI 出力を使用し、合成署名の Artifact を一時 PostgreSQL に暗号化保存して parser → 3人の mock reviewer まで通す試験は 1 passed、必須テストなしでは gate が閉じたままと確認した。これは real Provider、実 Cell receipt、認可済みの外部送信、送信前の token/費用強制を検証しない。現在 Source Broker は scan recipe を拒否し、本番向け ntlint Artifact は無効である。
 
+`ntlint.scan` の予約済み Tool Schema と開示要求 builder は project、workspace、snapshot、commit、対象ファイル、Provider、arm、入力量、token/費用/時間上限、recipe/toolchain/image digest を既存 Tool Intent の request hash に束縛する。認証済み owner の承認画面は `bare` でもテスト本文が外部送信される旨と全対象ファイル・上限を表示する。現時点で Tool はどの model profile にも公開せず、入口や egress destination を登録しない。承認 API も `APPROVED` を `NTLINT_UNAVAILABLE` で拒否し、拒否操作のみ可能。これは事前承認の準備であり、budget reservation、資格情報、Sentinel 通信、実スキャンを実装・承認したものではない。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 

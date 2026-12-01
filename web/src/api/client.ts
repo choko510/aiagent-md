@@ -30,6 +30,8 @@ export type ApprovalRow = {
   requestSha256: string;
   recordVersion: string;
   goalRevision: string;
+  disclosure?: Record<string, unknown> | null;
+  actionAvailable?: boolean;
 };
 
 export type FullTaskView = {
