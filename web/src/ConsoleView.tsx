@@ -15,6 +15,9 @@ import {
   type DevPrRecordItem,
   type DevProjectItem,
   type DryRunPreview,
+  type EventDispatchReceiptItem,
+  type EventIngressReceiptItem,
+  type EventSubscriptionItem,
   type FullTaskView,
   type MemoryItem,
   type MemoryRevisionItem,
@@ -30,16 +33,18 @@ import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
 import CapabilitiesBanner from "./components/CapabilitiesBanner";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
 import DevelopmentPanel from "./components/DevelopmentPanel";
+import EventSubscriptionsPanel from "./components/EventSubscriptionsPanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab = "tasks" | "memory" | "browser" | "automation" | "development";
+type SubTab = "tasks" | "memory" | "browser" | "automation" | "events" | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
   ["tasks", "Tasks・承認"],
   ["memory", "Memory・Policy"],
   ["browser", "Browser Takeover"],
   ["automation", "Automation・通知"],
+  ["events", "Event・Webhook"],
   ["development", "Development・自律開発"],
 ];
 
@@ -156,6 +161,14 @@ export default function ConsoleView() {
   const [devDesigns, setDevDesigns] = useState<DevDesignDecisionItem[]>([]);
   const [devDebugFindings, setDevDebugFindings] = useState<DevDebugFindingItem[]>([]);
   const [devPrRecords, setDevPrRecords] = useState<DevPrRecordItem[]>([]);
+  const [eventsEnabled, setEventsEnabled] = useState(false);
+  const [eventsDisabledReason, setEventsDisabledReason] = useState<string | null>(null);
+  const [eventSubs, setEventSubs] = useState<EventSubscriptionItem[]>([]);
+  const [selectedEventSubId, setSelectedEventSubId] = useState<string | null>(null);
+  const [eventIngressReceipts, setEventIngressReceipts] = useState<EventIngressReceiptItem[]>([]);
+  const [eventDispatchReceipts, setEventDispatchReceipts] = useState<EventDispatchReceiptItem[]>([]);
+  const [lastIssuedEventSecret, setLastIssuedEventSecret] = useState<string | null>(null);
+  const [lastEventDryRun, setLastEventDryRun] = useState<string | null>(null);
 
   const csrfRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -175,6 +188,7 @@ export default function ConsoleView() {
     memory: null,
     browser: null,
     automation: null,
+    events: null,
     development: null,
   });
 
@@ -221,6 +235,14 @@ export default function ConsoleView() {
     setDevDesigns([]);
     setDevDebugFindings([]);
     setDevPrRecords([]);
+    setEventsEnabled(false);
+    setEventsDisabledReason(null);
+    setEventSubs([]);
+    setSelectedEventSubId(null);
+    setEventIngressReceipts([]);
+    setEventDispatchReceipts([]);
+    setLastIssuedEventSecret(null);
+    setLastEventDryRun(null);
   }, []);
 
   const apiFetch = useMemo(
@@ -265,10 +287,14 @@ export default function ConsoleView() {
       apiFetch<{ capabilities: CapabilityItem[] }>("/v1/step4/capabilities", { signal: ctrl.signal }),
       apiFetch<{ items: DevProjectItem[] }>("/v1/development/projects", { signal: ctrl.signal }),
       apiFetch<{ items: DevCycleItem[] }>("/v1/development/cycles", { signal: ctrl.signal }),
+      apiFetch<{ enabled: boolean; reason?: string; subscriptions: EventSubscriptionItem[] }>(
+        "/v1/events/subscriptions",
+        { signal: ctrl.signal },
+      ),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes] = settled;
+    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, evSubRes] = settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
     if (cRes.status === "fulfilled") setCampaigns(cRes.value.items);
@@ -279,6 +305,11 @@ export default function ConsoleView() {
     if (capRes.status === "fulfilled") setCapabilities(capRes.value.capabilities);
     if (devProjRes.status === "fulfilled") setDevProjects(devProjRes.value.items);
     if (devCycRes.status === "fulfilled") setDevCycles(devCycRes.value.items);
+    if (evSubRes.status === "fulfilled") {
+      setEventsEnabled(Boolean(evSubRes.value.enabled));
+      setEventsDisabledReason(evSubRes.value.reason ?? null);
+      setEventSubs(Array.isArray(evSubRes.value.subscriptions) ? evSubRes.value.subscriptions : []);
+    }
 
     const partialFailures = settled
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")
@@ -1159,6 +1190,77 @@ export default function ConsoleView() {
               runAction("通知を既読 (READ) にしました。", async () => {
                 await apiFetch(`/v1/notifications/${notificationId}/read`, { method: "POST" });
                 await refreshWorkspace();
+              })
+            }
+          />
+        )}
+
+        {subTab === "events" && (
+          <EventSubscriptionsPanel
+            authenticated={Boolean(session)}
+            busy={busy}
+            enabled={eventsEnabled}
+            disabledReason={eventsDisabledReason}
+            subscriptions={eventSubs}
+            selectedSubId={selectedEventSubId}
+            ingressReceipts={eventIngressReceipts}
+            dispatchReceipts={eventDispatchReceipts}
+            lastIssuedSecret={lastIssuedEventSecret}
+            lastDryRunResult={lastEventDryRun}
+            onSelectSub={(subscriptionId) => {
+              setSelectedEventSubId(subscriptionId);
+              setLastEventDryRun(null);
+              void apiFetch<{ ingress: EventIngressReceiptItem[]; dispatches: EventDispatchReceiptItem[] }>(
+                `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/deliveries`,
+              )
+                .then((res) => {
+                  setEventIngressReceipts(res.ingress);
+                  setEventDispatchReceipts(res.dispatches);
+                })
+                .catch(() => {
+                  setEventIngressReceipts([]);
+                  setEventDispatchReceipts([]);
+                });
+            }}
+            onCreateSub={(payload) =>
+              runAction("Event Subscription を作成しました。", async () => {
+                const res = await apiFetch<{ subscription: EventSubscriptionItem; signingSecret: string | null }>(
+                  "/v1/events/subscriptions",
+                  { method: "POST", body: JSON.stringify(payload) },
+                );
+                setLastIssuedEventSecret(res.signingSecret ?? null);
+                setSelectedEventSubId(res.subscription.subscriptionId);
+                await refreshWorkspace();
+              })
+            }
+            onActionSub={(subscriptionId, action) =>
+              runAction(`Subscription を ${action} しました。`, async () => {
+                if (action === "delete") {
+                  await apiFetch(`/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+                    method: "DELETE",
+                  });
+                } else if (action === "rotate") {
+                  const res = await apiFetch<{ signingSecret: string }>(
+                    `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/rotate-secret`,
+                    { method: "POST", body: JSON.stringify({}) },
+                  );
+                  setLastIssuedEventSecret(res.signingSecret);
+                } else {
+                  await apiFetch(`/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/${action}`, {
+                    method: "POST",
+                  });
+                }
+                await refreshWorkspace();
+              })
+            }
+            onDryRunSub={(subscriptionId, eventType, payloadJson) =>
+              runAction("Dry-Run を評価しました。", async () => {
+                const parsedPayload = JSON.parse(payloadJson) as Record<string, unknown>;
+                const res = await apiFetch<Record<string, unknown>>(
+                  `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/dry-run`,
+                  { method: "POST", body: JSON.stringify({ eventType, payload: parsedPayload }) },
+                );
+                setLastEventDryRun(JSON.stringify(res, null, 2));
               })
             }
           />

@@ -23,8 +23,8 @@ import psycopg
 from .config import secret
 from .db import Row, connect
 
-# Schema version this code base requires and the newest it understands.
-APP_SCHEMA_VERSION = 32
+# Schema version this code base requires and the newest it understands. (0033 is provisional AI-08)
+APP_SCHEMA_VERSION = 33
 APP_MIN_READER = 5
 APP_MIN_WRITER = 5
 LOCK_KEY = 0x61696167656E74  # 'aiagent'

@@ -12,6 +12,7 @@ members = [
     "aiagent-core",
     "aiagent-development",
     "aiagent-domain",
+    "aiagent-event-ingestion",
     "aiagent-gateways",
     "aiagent-mcp-adapter",
     "aiagent-memory",
@@ -30,6 +31,7 @@ dependencies = [
     { name = "aiagent-automation" },
     { name = "aiagent-core" },
     { name = "aiagent-development" },
+    { name = "aiagent-event-ingestion" },
     { name = "aiagent-multimodal" },
     { name = "aiagent-skills" },
     { name = "fastapi" },
@@ -41,6 +43,7 @@ requires-dist = [
     { name = "aiagent-automation", editable = "packages/automation" },
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },
+    { name = "aiagent-event-ingestion", editable = "packages/event_ingestion" },
     { name = "aiagent-multimodal", editable = "packages/multimodal" },
     { name = "aiagent-skills", editable = "packages/skills" },
     { name = "fastapi", specifier = ">=0.120" },
@@ -64,6 +67,7 @@ dependencies = [
     { name = "aiagent-core" },
     { name = "aiagent-development" },
     { name = "aiagent-domain" },
+    { name = "aiagent-event-ingestion" },
     { name = "aiagent-gateways" },
     { name = "aiagent-mcp-adapter" },
     { name = "aiagent-memory" },
@@ -94,6 +98,7 @@ requires-dist = [
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },
     { name = "aiagent-domain", editable = "packages/domain" },
+    { name = "aiagent-event-ingestion", editable = "packages/event_ingestion" },
     { name = "aiagent-gateways", editable = "packages/gateways" },
     { name = "aiagent-mcp-adapter", editable = "packages/mcp_adapter" },
     { name = "aiagent-memory", editable = "packages/memory" },
@@ -193,6 +198,21 @@ dependencies = [
 requires-dist = [
     { name = "jsonschema", specifier = ">=4.25.0" },
     { name = "pydantic", specifier = "==2.14.3" },
+]
+
+[[package]]
+name = "aiagent-event-ingestion"
+version = "0.1.0"
+source = { editable = "packages/event_ingestion" }
+dependencies = [
+    { name = "aiagent-core" },
+    { name = "aiagent-domain" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiagent-core", editable = "packages/core" },
+    { name = "aiagent-domain", editable = "packages/domain" },
 ]
 
 [[package]]

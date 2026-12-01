@@ -199,6 +199,47 @@ export type DryRunPreview = {
   recipients: DryRunRecipient[];
 };
 
+export type EventSubscriptionItem = {
+  subscriptionId: string;
+  subscriptionRef: string;
+  revision: number;
+  generation: number;
+  provider: "github" | "x" | "gmail" | "webhook";
+  transport: "signed_webhook" | "connector_poll" | "connector_stream";
+  providerStableIdentity: string;
+  displayHint: string | null;
+  eventTypes: string[];
+  goalTemplate: string;
+  profile: string;
+  status: "disabled" | "enabled" | "paused" | "revoked";
+  eligibilityState: string;
+  secretVersion: number;
+  lastDeliveryAt: string | null;
+  lastDispatchAt: string | null;
+  lastErrorCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EventIngressReceiptItem = {
+  receiptId: string;
+  deliveryId: string;
+  state: string;
+  attempts: number;
+  maxAttempts: number;
+  lastErrorCode: string | null;
+  receivedAt: string;
+};
+
+export type EventDispatchReceiptItem = {
+  dispatchId: string;
+  decision: string;
+  reasonCode: string;
+  taskId: string | null;
+  runId: string | null;
+  dispatchedAt: string;
+};
+
 export type CapabilityItem = {
   component: string;
   integrationState: string;

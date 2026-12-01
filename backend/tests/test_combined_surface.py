@@ -21,7 +21,7 @@ from aiagent_runtime.agent import (
 )
 
 
-def test_migrations_sequential_0001_to_0032() -> None:
+def test_migrations_sequential_0001_to_0033() -> None:
     mig_dir = migrate.default_dir()
     files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
     ups: dict[int, str] = {}
@@ -35,8 +35,8 @@ def test_migrations_sequential_0001_to_0032() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 32
-    expected = list(range(1, 33))
+    assert migrate.APP_SCHEMA_VERSION == 33
+    expected = list(range(1, 34))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -44,6 +44,7 @@ def test_migrations_sequential_0001_to_0032() -> None:
     assert ups[30] == "mcp_authority"
     assert ups[31] == "skill_lifecycle"
     assert ups[32] == "multimodal_ingestion"
+    assert ups[33] == "event_ingestion"  # provisional AI-08
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
