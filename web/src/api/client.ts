@@ -80,6 +80,54 @@ export type BrowserObservation = {
   observeOnly: true;
 };
 
+export type LiveObserveState =
+  | "UNAVAILABLE"
+  | "CONNECTING"
+  | "LIVE"
+  | "STALE"
+  | "PRIVACY_BLOCKED"
+  | "DISCONNECTED"
+  | "ENDED";
+
+export type LiveObserveTab = {
+  tabId: string;
+  title: string;
+  safeOrigin: string | null;
+  active: boolean;
+  pageGeneration: number;
+};
+
+export type LiveObserveStatusResponse = {
+  schemaVersion: string;
+  sessionId: string;
+  taskId: string;
+  runId: string;
+  observationAvailable: boolean;
+  blockReason: string | null;
+  state: string;
+  mode: string;
+  sessionGeneration: number;
+  tabs: LiveObserveTab[];
+  activeTabId: string;
+  supportedTransports: string[];
+  observeOnly: true;
+};
+
+export type CreateLiveObservationResponse = {
+  schemaVersion: string;
+  subscriptionId: string;
+  sessionId: string;
+  tabId: string;
+  sessionGeneration: number;
+  pageGeneration: number;
+  transport: "ws_frames";
+  subprotocol: string;
+  wsPath: string;
+  ticket: string;
+  expiresAt: string;
+  observeOnly: true;
+};
+
 export type MemoryItem = {
   id: string;
   recipient: string;
@@ -116,6 +164,71 @@ export type ContextPolicyItem = {
   semanticVerifierMode: "HEURISTIC" | "LLM_GATED";
   recordVersion: number;
   updatedAt: string;
+};
+
+export type GeneratedArtifactFormat = "docx" | "xlsx" | "pptx" | "pdf" | "png" | "svg" | "html";
+
+export type GeneratedArtifactRef = {
+  artifactId: string;
+  versionGroupId: string;
+  version: number;
+  parentArtifactId: string | null;
+  format: GeneratedArtifactFormat;
+  mimeType: string;
+  fileName: string;
+  byteSize: number;
+  sha256: string;
+  renderer: string;
+  rendererVersion: string;
+  fontStatus: string;
+  status: string;
+  warnings: string[];
+  formulasEvaluated: boolean;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  downloadUrl: string;
+  inspectUrl: string;
+};
+
+export type GeneratedArtifactCapabilities = {
+  enabled: boolean;
+  reason: string;
+  formats: GeneratedArtifactFormat[];
+  deckBackends: { active: string; deckcraftMcp: string };
+  encryptedAtRest: boolean;
+  isolation: string;
+};
+
+export type GeneratedArtifactPreviewResponse = {
+  artifact: GeneratedArtifactRef;
+  inspection: {
+    passed: boolean;
+    format: GeneratedArtifactFormat;
+    verifier: string;
+    slideCount: number | null;
+    sheetCount: number | null;
+    paragraphCount: number | null;
+    pageCount: number | null;
+    formulaCells: Array<{ sheet: string; cell: string; formula: string }>;
+    formulasEvaluated: boolean;
+    fontStatus: string;
+    warnings: string[];
+    previewKind: string;
+    previewAvailable: boolean;
+    previewReason: string | null;
+    visualPreviewAvailable: boolean;
+    visualPreviewReason: string | null;
+    structuredPreview?: Record<string, unknown> | null;
+  };
+  preview: {
+    available: boolean;
+    kind: string;
+    reason: string | null;
+    html?: string;
+    downloadUrl?: string;
+    structured?: Record<string, unknown>;
+  };
 };
 
 export type CampaignItem = {
@@ -197,6 +310,127 @@ export type DryRunPreview = {
   recipientCount: number;
   sendableCount: number;
   recipients: DryRunRecipient[];
+};
+
+export type ChangeFieldDiffItem = {
+  fieldPath: string;
+  kind: string;
+  classification: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  deltaMinorUnits?: string | null;
+  relativeBps?: number | null;
+  evidenceRefs: string[];
+};
+
+export type ChangeDecisionItem = {
+  schemaVersion: string;
+  decisionId: string;
+  watchId: string;
+  watchDefinitionRevision: number;
+  seriesDigest: string;
+  observationId: string;
+  previousSnapshotId: string | null;
+  currentSnapshotId: string;
+  outcome: string;
+  shouldNotify: boolean;
+  changedFields: ChangeFieldDiffItem[];
+  noiseFields: string[];
+  reasonCodes: string[];
+  evidenceRefs: string[];
+  baselineUpdated: boolean;
+  newBaselineVersion: number | null;
+  semanticEventKey: string | null;
+  evaluatedAt: string;
+  sourceAt: string | null;
+  retrievedAt: string;
+  observedAt: string | null;
+  freshnessStatus: string;
+  errorCode: string | null;
+  deduplicated?: boolean;
+};
+
+export type ChangeBaselineItem = {
+  watchId: string;
+  seriesDigest: string;
+  seriesKey: Record<string, string>;
+  version: number;
+  snapshotId: string;
+  observationId: string;
+  sourceAt: string | null;
+  observedAt: string;
+  retrievedAt: string;
+  evidenceRef: string | null;
+  fields: Record<string, Record<string, unknown>>;
+  lastNotifiedAt: string | null;
+  policy?: Record<string, unknown>;
+};
+
+export type WatchChangeDetail = {
+  schemaVersion: string;
+  watch: {
+    watchId: string;
+    active: boolean;
+    revision: number;
+    timezoneId: string;
+    localHour: number;
+    localMinute: number;
+    nextRunUtc: string | null;
+  };
+  series: ChangeBaselineItem[];
+  latestDecision: ChangeDecisionItem | null;
+  lastSuccessfulObservation: ChangeDecisionItem | null;
+  lastFailedCheck: ChangeDecisionItem | null;
+  history: ChangeDecisionItem[];
+  notifications: NotificationIntentItem[];
+};
+
+export type WatchChangePreviewResponse = {
+  preview: true;
+  emittedNotifications: number;
+  decision: ChangeDecisionItem;
+  currentBaseline: ChangeBaselineItem | null;
+};
+
+export type EventSubscriptionItem = {
+  subscriptionId: string;
+  subscriptionRef: string;
+  revision: number;
+  generation: number;
+  provider: "github" | "x" | "gmail" | "webhook";
+  transport: "signed_webhook" | "connector_poll" | "connector_stream";
+  providerStableIdentity: string;
+  displayHint: string | null;
+  eventTypes: string[];
+  goalTemplate: string;
+  profile: string;
+  status: "disabled" | "enabled" | "paused" | "revoked";
+  eligibilityState: string;
+  secretVersion: number;
+  lastDeliveryAt: string | null;
+  lastDispatchAt: string | null;
+  lastErrorCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EventIngressReceiptItem = {
+  receiptId: string;
+  deliveryId: string;
+  state: string;
+  attempts: number;
+  maxAttempts: number;
+  lastErrorCode: string | null;
+  receivedAt: string;
+};
+
+export type EventDispatchReceiptItem = {
+  dispatchId: string;
+  decision: string;
+  reasonCode: string;
+  taskId: string | null;
+  runId: string | null;
+  dispatchedAt: string;
 };
 
 export type CapabilityItem = {
@@ -322,6 +556,290 @@ export type DevPrRecordItem = {
   lastErrorCode: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+export type DeviceCapabilitiesItem = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  realDriversDefaultOff: boolean;
+  productionReady: boolean;
+};
+
+export type DeviceItem = {
+  deviceId: string;
+  identityId: string;
+  displayName: string;
+  origin: string;
+  deviceClaimEpoch: number;
+  connectionGeneration: number;
+  revocationGeneration: number;
+  online: boolean;
+  paused: boolean;
+  emergencyStopped: boolean;
+  revoked: boolean;
+  lastSeenAt: string | null;
+  updatedAt: string | null;
+};
+
+export type DeviceConsentItem = {
+  capabilityKind: string;
+  granted: boolean;
+  targetScope: Record<string, unknown>;
+  consentVersion: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  updatedAt: string | null;
+};
+
+export type DeviceDispatchItem = {
+  dispatchId: string;
+  toolIntentId: string;
+  operation: string;
+  status: string;
+  windowIdentity: string | null;
+  windowGeneration: string | null;
+  receiptRef: string | null;
+  expiresAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+};
+
+export type DeviceDetailResponse = {
+  device: DeviceItem;
+  consents: DeviceConsentItem[];
+  dispatches: DeviceDispatchItem[];
+  unknownCount: number;
+};
+
+export type WebExtractionCapabilities = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  isolation: string;
+  parserName: string;
+  parserVersion: string;
+  maxInputBytes: number;
+  maxClaims: number;
+  note: string;
+};
+
+export type WebExtractionArtifact = {
+  artifactId: string;
+  sourceDigest: string;
+  baseUrl: string;
+  statusCode: number;
+  contentType: string;
+  byteLength: number;
+  fetchedAt: string;
+  sourceKind: string;
+  createdAt: string;
+};
+
+export type WebExtractionLocator = {
+  kind: string;
+  selector: string;
+  byteSpan: [number, number] | null;
+  charSpan: [number, number] | null;
+  excerpt: string;
+  sourceDigest: string;
+};
+
+export type WebExtractionField = {
+  fieldKey: string;
+  role: string;
+  valueState: "observed" | "estimated" | "unknown";
+  normalizedValue: string | number | boolean | null;
+  currency: string | null;
+  unit: string | null;
+  condition: string | null;
+  sourceLayer: string;
+  rawExcerpt: string;
+  locator: WebExtractionLocator | null;
+  sourceDigest: string;
+  verified: boolean;
+  unknownReason: string | null;
+};
+
+export type WebExtractionContradiction = {
+  fieldKey: string;
+  role: string;
+  entries: WebExtractionField[];
+  reason: string;
+};
+
+export type WebExtractionTable = {
+  tableIndex: number;
+  caption: string | null;
+  headers: string[];
+  rows: string[][];
+  warnings: string[];
+  truncated: boolean;
+  hasColspanOrRowspan: boolean;
+};
+
+export type WebExtractionResult = {
+  artifactId: string;
+  untrustedData: true;
+  parserName: string;
+  parserVersion: string;
+  sourceDigest: string;
+  baseUrl: string;
+  statusCode: number;
+  encodingUsed: string;
+  fetchedAt: string;
+  extractedAt: string;
+  status: string;
+  title: string | null;
+  mainText: string;
+  promptInjectionSignals: string[];
+  fields: WebExtractionField[];
+  contradictions: WebExtractionContradiction[];
+  tables: WebExtractionTable[];
+  warnings: string[];
+  budget: {
+    charBudget: number;
+    charsUsed: number;
+    tokenBudget: number;
+    tokensEstimated: number;
+    truncated: boolean;
+    coverage: Record<string, unknown>;
+  };
+};
+
+export type ConnectorOperationItem = {
+  operationId: string;
+  method: string;
+  pathPattern: string;
+  scope: string;
+  riskClass: string;
+  readOnly: boolean;
+  enabledByDefault: boolean;
+  credentialType: string;
+};
+
+export type ConnectorProviderItem = {
+  providerId: string;
+  displayName: string;
+  version: string;
+  adapterKind: string;
+  origin: string;
+  manifestDigest: string;
+  stage: string;
+  activationRevision: number;
+  revocationEpoch: number;
+  tosApproved: boolean;
+  complianceBasis: string;
+  complianceExpiresAt: string;
+  eligibility: string;
+  operations: ConnectorOperationItem[];
+  connection: {
+    status: string;
+    enabled: boolean;
+    credentialType: string;
+    credentialRef: string | null;
+    grantedScopes: string[];
+    lastErrorCode: string | null;
+    lastHealthAt: string | null;
+    lastObservedAt: string | null;
+    version: number;
+  };
+};
+
+export type IntelligenceStatus = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  productionReady: boolean;
+  autoPurchaseEnabled: boolean;
+  autoNotifyEnabled: boolean;
+  autoWatchEnabled: boolean;
+};
+
+export type IntelligenceComparison = {
+  leftKey: string;
+  rightKey: string;
+  pairKey: string;
+  entityKind: string;
+  decision: "MATCH" | "REVIEW" | "UNRESOLVED" | "REJECT";
+  scoreBps: number;
+  isCalibrated: boolean;
+  calibratedProbabilityBps: number | null;
+  confidenceLabel: string;
+  vetoCodes: string[];
+  reasons: string[];
+};
+
+export type IntelligenceDecisionRisk = {
+  scenarioId: string;
+  entityId: string;
+  status: string;
+  quality: string;
+  currency: string;
+  netPnl: {
+    worstMinor: string | null;
+    baseMinor: string | null;
+    bestMinor: string | null;
+  };
+  meetsMinProfitConfirmed: boolean;
+  unknownFactors: string[];
+  conditionFailures: string[];
+};
+
+export type IntelligenceTrend = {
+  scopeKey: string;
+  status: string;
+  direction: string;
+  coverageRatio: number;
+  independentOriginClusters: number;
+  independence: string;
+  causalityClaim: string;
+};
+
+export type IntelligenceAnalysisResult = {
+  assessmentId: string;
+  status: string;
+  payload: {
+    comparisons: IntelligenceComparison[];
+    decisionRisks: IntelligenceDecisionRisk[];
+    trendAssessments: IntelligenceTrend[];
+  };
+};
+
+export type IntelligenceEntityMapping = {
+  mapping_id: string;
+  canonical_entity_id: string;
+  entity_kind: string;
+  revision: number;
+  status: string;
+  decision: string;
+  member_record_keys: string[];
+};
+
+export type IntelligenceReliabilityProfile = {
+  sourceKey: { provider_id: string; method: string; domain: string };
+  sourceKeyDigest: string;
+  attempts: number;
+  availabilityRate: number | null;
+  corroborationStatus: string;
+  independentOriginClusters: number;
+  admission: string;
+  status: string;
+};
+
+export type IntelligenceRadarResult = {
+  planId: string;
+  status: string;
+  outcome: {
+    status: string;
+    coverageRatio: number;
+    verifiedOpportunities: Array<Record<string, unknown>>;
+    needsReview: Array<Record<string, unknown>>;
+    excludedCandidates: Array<Record<string, unknown>>;
+    autoPurchaseExecuted: boolean;
+    autoNotifyExecuted: boolean;
+    autoWatchRegistered: boolean;
+  };
 };
 
 export class ApiClientError extends Error {

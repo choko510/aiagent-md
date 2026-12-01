@@ -75,9 +75,27 @@ name = "aiagent-device-desktop"
 version = "0.1.0"
 dependencies = [
  "aiagent-device-core",
+ "aiagent-device-drivers",
  "serde",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "aiagent-device-drivers"
+version = "0.1.0"
+dependencies = [
+ "aiagent-device-core",
+ "cap-fs-ext",
+ "cap-std",
+ "ed25519-dalek",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

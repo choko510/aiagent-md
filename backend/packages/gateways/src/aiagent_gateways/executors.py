@@ -381,4 +381,47 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
+    # Real WSS local-device drivers remain unwired in the normal runtime factory (foundation_disabled / M1 / R2-02);
+    # fixture/driver tests inject DeviceExecutor(db, dispatcher=...) directly.
+    from .device_executor import device_real_drivers_enabled
+
+    _dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+
+    from aiagent_web_extraction.service import web_extraction_availability_decision
+
+    webext_ok, _ = web_extraction_availability_decision(profile=config.profile())
+    if webext_ok:
+        from .extraction_executor import WebExtractionToolExecutor
+
+        web_exec = WebExtractionToolExecutor(db)
+        out["web_extraction"] = web_exec
+        http_fetch = out.get("http_fetch")
+        if isinstance(http_fetch, HttpFetchExecutor):
+            http_fetch.artifact_sink = web_exec.record_fetch_response
+
+    from aiagent_artifact_generation.contracts import artgen_availability_decision
+
+    artgen_ok, _ = artgen_availability_decision(profile=config.profile())
+    if db is not None and artgen_ok:
+        from .artifact_gen_executor import ArtifactGenToolExecutor
+
+        out["artifact_gen"] = ArtifactGenToolExecutor(db)
+
+    from aiagent_connectors.credentials import CredentialVaultCrypto
+    from aiagent_connectors.service import connector_availability_decision
+
+    conn_ok, _ = connector_availability_decision(profile=config.profile())
+    if db is not None and conn_ok:
+        from .connector_executor import ConnectorToolExecutor
+
+        crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
+        out["connector"] = ConnectorToolExecutor(db, proxy_url=proxy_url, crypto=crypto)
+
+    from aiagent_intelligence import intelligence_availability_decision
+
+    intel_ok, _ = intelligence_availability_decision(profile=config.profile())
+    if intel_ok and db is not None:
+        from .intelligence_executor import IntelligenceToolExecutor
+
+        out["intelligence"] = IntelligenceToolExecutor(db)
     return out

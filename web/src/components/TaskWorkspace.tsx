@@ -1,6 +1,7 @@
 import { FormEvent, useState } from "react";
-import type { ApprovalRow, FullTaskView, TaskSummary } from "../api/client";
+import type { ApprovalRow, BrowserSessionItem, FullTaskView, TaskSummary } from "../api/client";
 import ApprovalPanel from "./ApprovalPanel";
+import BrowserLiveObservationPanel from "./BrowserLiveObservationPanel";
 
 type Props = {
   authenticated: boolean;
@@ -10,6 +11,9 @@ type Props = {
   taskDetail: FullTaskView | null;
   detailMatchesSelected: boolean;
   eventsText: string;
+  browserSessions?: BrowserSessionItem[];
+  apiFetch?: <T>(path: string, init?: RequestInit) => Promise<T>;
+  onOpenTakeover?: (sessionId: string) => void;
   onCreateTask: (goal: string, profile: "default" | "browser" | "sandbox" | "anthropic") => Promise<boolean>;
   onSelectTask: (taskId: string) => void;
   onControlTask: (action: "pause" | "resume" | "cancel") => Promise<boolean>;
@@ -25,6 +29,9 @@ export default function TaskWorkspace({
   taskDetail,
   detailMatchesSelected,
   eventsText,
+  browserSessions = [],
+  apiFetch,
+  onOpenTakeover,
   onCreateTask,
   onSelectTask,
   onControlTask,
@@ -170,6 +177,14 @@ export default function TaskWorkspace({
                 </li>
               ))}
             </ul>
+
+            <BrowserLiveObservationPanel
+              authenticated={authenticated}
+              taskId={taskDetail.id}
+              sessions={browserSessions}
+              apiFetch={apiFetch}
+              onOpenTakeover={onOpenTakeover}
+            />
 
             <h3>SSE ドメインイベント</h3>
             <pre className="event-log" data-testid="task-sse-log">

@@ -54,8 +54,16 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
+from aiagent_api.artifact_gen_routes import build_artifact_gen_router
+from aiagent_api.extraction_routes import build_extraction_router
+from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.multimodal_api import build_router, production_gate
 
+from .browser_observe_routes import (
+    BrowserObserveHub,
+    build_browser_observe_router,
+    build_default_observe_hub,
+)
 from .skills import skill_lifecycle_enabled
 
 
@@ -455,6 +463,12 @@ def create_app(
     web_dist_dir: Path | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
+    browser_observe_hub: BrowserObserveHub | None = None,
+    web_extraction_service: Any = None,
+    connector_service: Any = None,
+    connector_transport: Any = None,
+    connector_permit_issuer: Any = None,
+    event_ingestion_service: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -466,9 +480,53 @@ def create_app(
                 {"browser storage key ring configured": _load_api_storage_keyring() is not None},
             )
         state["db"] = db or Database(config.secret("AIAGENT_API_DSN").reveal(), max_size=16, name="api")  # type: ignore[union-attr]
-        yield
-        if db is None:
-            state["db"].close()
+        from .event_routes import event_auto_worker_enabled
+
+        auto_worker_task: asyncio.Task[None] | None = None
+        if event_auto_worker_enabled():
+            from aiagent_event_ingestion import (
+                EventIngestionWorker,
+                PostgresEventIngestionStore,
+                load_secret_ring_from_env,
+            )
+            from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
+
+            async def _event_worker_loop() -> None:
+                worker_ref = event_ingestion_service.worker if event_ingestion_service is not None else None
+                while True:
+                    if event_ingestion_availability_decision(profile=config.profile())[0]:
+                        try:
+                            if worker_ref is not None:
+                                await asyncio.to_thread(worker_ref.run_once, batch=10)
+                            else:
+
+                                def _poll_pg_tenants() -> None:
+                                    ring = load_secret_ring_from_env(profile=config.profile())
+                                    pg_worker = EventIngestionWorker(
+                                        PostgresEventIngestionStore(state["db"], key_ring=ring)
+                                    )
+                                    with state["db"].conn() as c:
+                                        tenants = c.execute(
+                                            "SELECT id FROM agent.tenants WHERE disabled_at IS NULL"
+                                        ).fetchall()
+                                    for trow in tenants:
+                                        pg_worker.run_once(batch=10, tenant_id=str(trow["id"]))
+
+                                await asyncio.to_thread(_poll_pg_tenants)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.25)
+
+            auto_worker_task = asyncio.create_task(_event_worker_loop())
+
+        try:
+            yield
+        finally:
+            if auto_worker_task is not None:
+                auto_worker_task.cancel()
+                await asyncio.gather(auto_worker_task, return_exceptions=True)
+            if db is None:
+                state["db"].close()
 
     app = FastAPI(title="aiagent-md API", version="0.3.0", lifespan=lifespan)
     if config.profile() == "production":
@@ -505,12 +563,47 @@ def create_app(
 
     S = Annotated[Scope, Depends(scope)]
 
+    from .device_routes import build_device_router
+
+    app.include_router(build_device_router(get_db, scope))
+
     app.include_router(
         build_router(
             get_db,
             scope,
             blob_root=multimodal_blob_root,
             executor=multimodal_executor,
+            profile=config.profile(),
+        )
+    )
+    observe_hub = browser_observe_hub or build_default_observe_hub(tool_gateway, profile=config.profile())
+    app.include_router(
+        build_browser_observe_router(
+            get_db=get_db,
+            scope_dep=scope,
+            hub=observe_hub,
+            profile=config.profile(),
+        )
+    )
+    app.include_router(
+        build_extraction_router(
+            scope,
+            get_db=get_db,
+            service=web_extraction_service,
+            profile=config.profile(),
+        )
+    )
+    app.include_router(
+        build_artifact_gen_router(
+            get_db,
+            scope,
+            profile=config.profile(),
+        )
+    )
+    app.include_router(
+        build_intelligence_router(
+            get_db,
+            scope,
             profile=config.profile(),
         )
     )
@@ -1214,6 +1307,8 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_NOT_ALLOWED"})
+        if observe_hub.manager is not None:
+            observe_hub.manager.revoke_session(session_id, reason="HUMAN_TAKEOVER")
         return data
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/authenticate")
@@ -1607,6 +1702,15 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_COMPLETE_CONFLICT"})
+        if observe_hub.manager is not None:
+            from aiagent_browser import State as BrowserState
+
+            observe_hub.manager.attach_session(
+                session_id,
+                state=BrowserState.ACTIVE,
+                mode="AGENT",
+                session_generation=int(data["generation"]),
+            )
         return data
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/abort")
@@ -1633,6 +1737,8 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT":
             raise HTTPException(409, detail={"error": "SESSION_ALREADY_CLOSED"})
+        if observe_hub.manager is not None:
+            observe_hub.manager.revoke_session(session_id, reason="TAKEOVER_ABORTED")
         return {"schemaVersion": "1.0", "sessionId": session_id, "state": "CLOSED"}
 
     @app.get("/v1/campaigns")
@@ -2397,6 +2503,7 @@ def create_app(
         return {"schemaVersion": "1.0", "notification": updated}
 
     from .development_routes import register_development_routes
+    from .event_routes import register_event_routes
 
     register_development_routes(
         app,
@@ -2408,6 +2515,28 @@ def create_app(
         dev_debug_probe_fn=dev_debug_probe_fn,
         tool_gateway=tool_gateway,
     )
+    register_event_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        event_ingestion_service=event_ingestion_service,
+    )
+
+    from .connector_routes import register_connector_routes
+
+    register_connector_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        egress_proxy=egress_proxy,
+        connector_service=connector_service,
+        connector_transport=connector_transport,
+        connector_permit_issuer=connector_permit_issuer,
+    )
+
+    from .change_routes import register_change_routes
+
+    register_change_routes(app, get_db=get_db, scope_dep=scope)
 
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
     resolved_dist = web_dist_dir or (

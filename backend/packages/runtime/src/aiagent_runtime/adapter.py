@@ -8,6 +8,7 @@ still this claim's pointer) and the graph is rebuilt from HEAD after settling da
 
 from __future__ import annotations
 
+import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,9 +33,12 @@ from .agent import (
     build_graph,
     context_eligible,
     fault,
+    format_connector_catalog,
     format_multimodal_catalog,
     format_skill_catalog,
     from_neutral,
+    list_run_capabilities,
+    list_run_connectors,
     list_run_multimodal_artifacts,
     list_run_skills,
     make_mcp_tools,
@@ -231,6 +235,22 @@ class DeepAgentsRuntime:
         rc = RunCtx(claim, self.gw, self.model, on_delta)
         mcp_specs = await self._load_mcp_tools(rc)
         artifacts = await list_run_multimodal_artifacts(rc)
+        connectors_enabled = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        connectors = await list_run_connectors(rc) if connectors_enabled else []
+        any_cap_flag = any(
+            os.environ.get(var, "").strip().lower() in {"1", "true", "yes", "on"}
+            for var in (
+                "AIAGENT_ARTIFACT_GEN_ENABLED",
+                "AIAGENT_WEB_EXTRACTION_ENABLED",
+                "AIAGENT_INTELLIGENCE_ENABLED",
+            )
+        )
+        cap_tools = await list_run_capabilities(rc) if any_cap_flag else []
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.
@@ -252,12 +272,15 @@ class DeepAgentsRuntime:
             *make_mcp_tools(mcp_specs),
             *([STUBS["skill_read"]] if skills else []),
             *([STUBS["ingest_file_readonly"]] if artifacts else []),
+            *([STUBS["connector_invoke_readonly"]] if connectors else []),
+            *(STUBS[name] for name in cap_tools if name in STUBS),
         ]
         prompt_parts = [
             p
             for p in (
                 format_skill_catalog(skills) if skills else "",
                 format_multimodal_catalog(artifacts) if artifacts else "",
+                format_connector_catalog(connectors) if connectors else "",
             )
             if p
         ]

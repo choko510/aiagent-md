@@ -1,0 +1,16 @@
+[project]
+name = "aiagent-web-extraction"
+version = "0.1.0"
+description = "AI-06: Isolated offline deterministic Web Extraction Engine with grounded Evidence locators"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "aiagent-domain",
+  "aiagent-core",
+  "lxml>=6.0.0",
+  "beautifulsoup4>=4.13.0",
+  "cssselect>=1.3.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.13"]
+build-backend = "uv_build"

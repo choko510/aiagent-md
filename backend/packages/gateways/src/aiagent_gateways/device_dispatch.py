@@ -1,0 +1,311 @@
+"""Authenticated device action grant/permit signing and active WSS dispatch bridge.
+
+Signatures use Ed25519 with domain `DRIVER_AUTHORITY_DOMAIN` matching
+`device-client/crates/device-drivers/src/authority_gate.rs`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+DRIVER_AUTHORITY_DOMAIN = b"aiagent-device-driver-authority-v1\0"
+MAX_GRANT_TTL_MS = 120_000
+MAX_PERMIT_TTL_MS = 15_000
+
+
+class DeviceDispatchError(Exception):
+    """Pre-dispatch denial or offline failure (no effect sent to device)."""
+
+
+class DeviceOutcomeUnknown(Exception):
+    """Post-send timeout, disconnect, or malformed receipt (effect may have occurred)."""
+
+
+class DeviceChannelSender(Protocol):
+    async def send_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+    async def query_receipt(self, tool_intent_id: str) -> dict[str, Any] | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceAuthorityPayload:
+    kind: str
+    device_id: str
+    user_id: str
+    tenant_id: str
+    workspace_id: str
+    run_id: str
+    attempt_id: str
+    tool_intent_id: str
+    operation: str
+    window_identity: str
+    window_generation: str
+    args_digest: str
+    device_claim_epoch: int
+    lease_epoch: int
+    goal_revision: int
+    restore_incarnation: int
+    connection_generation: int
+    policy_revision: int
+    revocation_generation: int
+    issued_at_ms: int
+    expires_at_ms: int
+    grant_nonce: str
+    permit_nonce: str | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "deviceId": self.device_id,
+            "userId": self.user_id,
+            "tenantId": self.tenant_id,
+            "workspaceId": self.workspace_id,
+            "runId": self.run_id,
+            "attemptId": self.attempt_id,
+            "toolIntentId": self.tool_intent_id,
+            "operation": self.operation,
+            "windowIdentity": self.window_identity,
+            "windowGeneration": self.window_generation,
+            "argsDigest": self.args_digest,
+            "deviceClaimEpoch": str(self.device_claim_epoch),
+            "leaseEpoch": str(self.lease_epoch),
+            "goalRevision": str(self.goal_revision),
+            "restoreIncarnation": str(self.restore_incarnation),
+            "connectionGeneration": str(self.connection_generation),
+            "policyRevision": str(self.policy_revision),
+            "revocationGeneration": str(self.revocation_generation),
+            "issuedAtMs": str(self.issued_at_ms),
+            "expiresAtMs": str(self.expires_at_ms),
+            "grantNonce": self.grant_nonce,
+            "permitNonce": self.permit_nonce,
+        }
+
+    def canonical_bytes(self) -> bytes:
+        return json.dumps(self.to_wire(), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+class DeviceAuthoritySigner:
+    """Signs `CLOUD_GRANT` and `START_PERMIT` envelopes with Ed25519."""
+
+    def __init__(self, private_key: Ed25519PrivateKey | None = None) -> None:
+        self._private = private_key or Ed25519PrivateKey.generate()
+
+    @classmethod
+    def from_seed_bytes(cls, seed: bytes) -> DeviceAuthoritySigner:
+        if len(seed) != 32:
+            raise ValueError("Ed25519 seed must be 32 bytes")
+        return cls(Ed25519PrivateKey.from_private_bytes(seed))
+
+    def public_key_bytes(self) -> bytes:
+        return self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    def public_key(self) -> Ed25519PublicKey:
+        return self._private.public_key()
+
+    def sign(self, payload: DeviceAuthorityPayload) -> tuple[bytes, bytes]:
+        raw = payload.canonical_bytes()
+        sig = self._private.sign(DRIVER_AUTHORITY_DOMAIN + raw)
+        return raw, sig
+
+
+def canonical_args_sha256(args: dict[str, Any]) -> str:
+    encoded = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_signed_grant_and_permit(
+    signer: DeviceAuthoritySigner,
+    *,
+    device_id: str,
+    user_id: str,
+    tenant_id: str,
+    workspace_id: str,
+    run_id: str,
+    attempt_id: str,
+    tool_intent_id: str,
+    operation: str,
+    window_identity: str,
+    window_generation: str,
+    args_digest: str,
+    device_claim_epoch: int,
+    lease_epoch: int,
+    goal_revision: int,
+    restore_incarnation: int,
+    connection_generation: int,
+    policy_revision: int = 1,
+    revocation_generation: int = 0,
+    now_ms: int | None = None,
+    grant_ttl_ms: int = 30_000,
+    permit_ttl_ms: int = 10_000,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Mint a short-lived signed CLOUD_GRANT and single-use START_PERMIT."""
+    if not 1 <= grant_ttl_ms <= MAX_GRANT_TTL_MS:
+        raise ValueError("grant TTL out of bounds")
+    if not 1 <= permit_ttl_ms <= MAX_PERMIT_TTL_MS or permit_ttl_ms > grant_ttl_ms:
+        raise ValueError("permit TTL out of bounds")
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    grant_nonce = secrets.token_hex(32)
+    permit_nonce = secrets.token_hex(32)
+
+    grant = DeviceAuthorityPayload(
+        kind="CLOUD_GRANT",
+        device_id=device_id,
+        user_id=user_id,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        run_id=run_id,
+        attempt_id=attempt_id,
+        tool_intent_id=tool_intent_id,
+        operation=operation,
+        window_identity=window_identity,
+        window_generation=window_generation,
+        args_digest=args_digest,
+        device_claim_epoch=device_claim_epoch,
+        lease_epoch=lease_epoch,
+        goal_revision=goal_revision,
+        restore_incarnation=restore_incarnation,
+        connection_generation=connection_generation,
+        policy_revision=policy_revision,
+        revocation_generation=revocation_generation,
+        issued_at_ms=now,
+        expires_at_ms=now + grant_ttl_ms,
+        grant_nonce=grant_nonce,
+        permit_nonce=None,
+    )
+    permit = DeviceAuthorityPayload(
+        kind="START_PERMIT",
+        device_id=device_id,
+        user_id=user_id,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        run_id=run_id,
+        attempt_id=attempt_id,
+        tool_intent_id=tool_intent_id,
+        operation=operation,
+        window_identity=window_identity,
+        window_generation=window_generation,
+        args_digest=args_digest,
+        device_claim_epoch=device_claim_epoch,
+        lease_epoch=lease_epoch,
+        goal_revision=goal_revision,
+        restore_incarnation=restore_incarnation,
+        connection_generation=connection_generation,
+        policy_revision=policy_revision,
+        revocation_generation=revocation_generation,
+        issued_at_ms=now,
+        expires_at_ms=now + permit_ttl_ms,
+        grant_nonce=grant_nonce,
+        permit_nonce=permit_nonce,
+    )
+    grant_raw, grant_sig = signer.sign(grant)
+    permit_raw, permit_sig = signer.sign(permit)
+    return (
+        {"payload": grant_raw.decode("utf-8"), "signatureHex": grant_sig.hex()},
+        {"payload": permit_raw.decode("utf-8"), "signatureHex": permit_sig.hex()},
+        permit_nonce,
+    )
+
+
+class ActiveDeviceRegistry:
+    """Async registry mapping `(tenant_id, owner_user_id, device_id)` to active device channels."""
+
+    def __init__(self) -> None:
+        self._channels: dict[tuple[str, str, str], DeviceChannelSender] = {}
+        self._receipts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._lock = asyncio.Lock()
+
+    async def register(self, tenant_id: str, owner_user_id: str, device_id: str, sender: DeviceChannelSender) -> None:
+        async with self._lock:
+            self._channels[(tenant_id, owner_user_id, device_id)] = sender
+
+    async def unregister(
+        self, tenant_id: str, owner_user_id: str, device_id: str, sender: DeviceChannelSender | None = None
+    ) -> None:
+        async with self._lock:
+            key = (tenant_id, owner_user_id, device_id)
+            if sender is None or self._channels.get(key) is sender:
+                self._channels.pop(key, None)
+
+    async def get(self, tenant_id: str, owner_user_id: str, device_id: str) -> DeviceChannelSender | None:
+        async with self._lock:
+            return self._channels.get((tenant_id, owner_user_id, device_id))
+
+    async def record_receipt(self, tenant_id: str, tool_intent_id: str, receipt: dict[str, Any]) -> None:
+        async with self._lock:
+            self._receipts[(tenant_id, tool_intent_id)] = dict(receipt)
+
+    async def lookup_receipt(
+        self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
+    ) -> dict[str, Any] | None:
+        async with self._lock:
+            cached = self._receipts.get((tenant_id, tool_intent_id))
+            if cached is not None:
+                return dict(cached)
+            chan = self._channels.get((tenant_id, owner_user_id, device_id))
+        if chan is None:
+            return None
+        try:
+            return await chan.query_receipt(tool_intent_id)
+        except Exception:
+            return None
+
+    async def dispatch_to_device(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        device_id: str,
+        envelope: dict[str, Any],
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        chan = await self.get(tenant_id, owner_user_id, device_id)
+        if chan is None:
+            raise DeviceDispatchError("DEVICE_OFFLINE")
+        try:
+            res = await asyncio.wait_for(chan.send_dispatch(envelope), timeout=timeout_s)
+        except DeviceDispatchError:
+            raise
+        except TimeoutError as exc:
+            raise DeviceOutcomeUnknown("DEVICE_DISPATCH_TIMEOUT") from exc
+        except Exception as exc:
+            raise DeviceOutcomeUnknown(f"DEVICE_DISPATCH_LOST: {type(exc).__name__}") from exc
+        if not isinstance(res, dict):
+            raise DeviceOutcomeUnknown("INVALID_DEVICE_RECEIPT")
+        status = res.get("status")
+        if status == "REJECTED_PRE_SEND":
+            raise DeviceDispatchError(str(res.get("error") or "DEVICE_REJECTED_PRE_SEND"))
+        if status != "COMPLETED":
+            raise DeviceOutcomeUnknown(str(res.get("error") or "DEVICE_OUTCOME_UNKNOWN"))
+        receipt = res.get("receipt")
+        if not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 120:
+            raise DeviceOutcomeUnknown("MISSING_VALID_DEVICE_RECEIPT")
+        intent_id = str(envelope.get("toolIntentId") or "")
+        expected_dispatch_id = str(envelope.get("dispatchId") or "")
+        if res.get("toolIntentId") is not None and str(res.get("toolIntentId")) != intent_id:
+            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+        if (
+            res.get("dispatchId") is not None
+            and expected_dispatch_id
+            and str(res.get("dispatchId")) != expected_dispatch_id
+        ):
+            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+        if intent_id:
+            await self.record_receipt(
+                tenant_id,
+                intent_id,
+                {
+                    "sent": True,
+                    "receipt": receipt,
+                    "deviceId": device_id,
+                    "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
+                },
+            )
+        return res

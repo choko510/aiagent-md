@@ -12,12 +12,29 @@ import contextlib
 import hashlib
 import hmac
 import re
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 _CHUNK_HEX_RE = re.compile(rb"^[0-9a-fA-F]{1,16}$")
 _MAX_CHUNK_LINE_BYTES = 512
 _MAX_CHUNKS = 4096
 _CHUNK_READ_BLOCK = 8192
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardProxyResponse:
+    """Raw HTTP/1.1 response from Sentinel Forward Proxy (headers preserved for Retry-After / Location)."""
+
+    status: int
+    headers: tuple[tuple[str, str], ...]
+    body: bytes
+
+    def header(self, name: str) -> str | None:
+        lowered = name.lower()
+        for k, v in self.headers:
+            if k.lower() == lowered:
+                return v
+        return None
 
 
 class ForwardProxyError(Exception):
@@ -42,7 +59,7 @@ def is_authenticated_proxy_denial(status_code: int, hmap: dict[str, str], permit
     return hmac.compare_digest(mac_part, expected)
 
 
-async def send_via_forward_proxy(
+async def send_via_forward_proxy_raw(
     proxy_url: str,
     *,
     identity: str,
@@ -54,8 +71,8 @@ async def send_via_forward_proxy(
     body: bytes | None,
     timeout_s: float = 15.0,
     max_response_bytes: int = 524_288,
-) -> tuple[int, list[str], str]:
-    """Send ONE HTTP/1.1 request through Sentinel Forward Proxy (never CONNECT)."""
+) -> ForwardProxyResponse:
+    """Send ONE HTTP/1.1 request through Sentinel Forward Proxy (never CONNECT) and return raw response + headers."""
     pu = urlsplit(proxy_url)
     if pu.scheme != "http" or not pu.hostname:
         raise ForwardProxyError("INVALID_EGRESS_PROXY", http_status=502, post_send=False)
@@ -66,6 +83,8 @@ async def send_via_forward_proxy(
         "Connection: close",
     ]
     for k, v in headers.items():
+        if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+            raise ForwardProxyError("INVALID_HEADER", http_status=400, post_send=False)
         if k.lower() not in ("host", "proxy-authorization", "connection", "content-length"):
             lines.append(f"{k}: {v}")
     if body is not None:
@@ -103,15 +122,14 @@ async def send_via_forward_proxy(
         if len(parts) < 2 or not parts[1].isdigit():
             raise ForwardProxyError("INVALID_PROXY_RESPONSE", http_status=502, post_send=True)
         status_code = int(parts[1])
-        set_cookies: list[str] = []
+        resp_headers: list[tuple[str, str]] = []
         hmap: dict[str, str] = {}
         for ln in head_lines[1:]:
             if ":" in ln:
                 hk, _, hv = ln.partition(":")
                 kc, vc = hk.strip(), hv.strip()
+                resp_headers.append((kc, vc))
                 hmap[kc.lower()] = vc
-                if kc.lower() == "set-cookie":
-                    set_cookies.append(vc)
         if is_authenticated_proxy_denial(status_code, hmap, permit):
             reason = str(hmap.get("x-aiagent-egress-proof") or "").partition(":")[0].strip() or "EGRESS_DENIED"
             # Sentinel denied at the proxy BEFORE dialing or forwarding upstream.
@@ -196,7 +214,7 @@ async def send_via_forward_proxy(
                     raise ForwardProxyError("RESPONSE_TOO_LARGE", http_status=502, post_send=True)
                 chunks.append(blk)
                 total += len(blk)
-        return status_code, set_cookies, b"".join(chunks).decode("utf-8", "replace")
+        return ForwardProxyResponse(status=status_code, headers=tuple(resp_headers), body=b"".join(chunks))
     except ForwardProxyError:
         raise
     except TimeoutError:
@@ -207,3 +225,33 @@ async def send_via_forward_proxy(
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()
+
+
+async def send_via_forward_proxy(
+    proxy_url: str,
+    *,
+    identity: str,
+    permit: str,
+    method: str,
+    target_url: str,
+    host_header: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout_s: float = 15.0,
+    max_response_bytes: int = 524_288,
+) -> tuple[int, list[str], str]:
+    """Send ONE HTTP/1.1 request through Sentinel Forward Proxy (never CONNECT)."""
+    resp = await send_via_forward_proxy_raw(
+        proxy_url,
+        identity=identity,
+        permit=permit,
+        method=method,
+        target_url=target_url,
+        host_header=host_header,
+        headers=headers,
+        body=body,
+        timeout_s=timeout_s,
+        max_response_bytes=max_response_bytes,
+    )
+    set_cookies = [v for k, v in resp.headers if k.lower() == "set-cookie"]
+    return resp.status, set_cookies, resp.body.decode("utf-8", "replace")
