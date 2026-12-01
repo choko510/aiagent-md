@@ -619,7 +619,7 @@ def test_combined_next_wave_end_to_end_pg(
     # 2. INT-01: list_run_capabilities, ModelGateway main allow / subagent deny, ToolGateway dispatch.
     async def _run_gateway() -> None:
         wired = executors_from_env(db=memory_dbs["tool_gateway"])
-        assert {"web_extract_artifact", "intelligence_analyze", "generate_artifact"}.issubset(wired)
+        assert {"web_extraction", "intelligence", "artifact_gen"}.issubset(wired)
         tool_gw = ToolGateway(memory_dbs["tool_gateway"], wired)
         caps = tool_gw.list_run_capabilities(claim)
         assert caps == ["generate_artifact", "intelligence_analyze", "web_extract_artifact"]
@@ -674,12 +674,29 @@ def test_combined_next_wave_end_to_end_pg(
         _propose("c-nw-wex", "web_extract_artifact", wex_args)
         wex_out = await tool_gw.submit(claim, "c-nw-wex", "web_extract_artifact", wex_args)
         assert wex_out["status"] == "DONE"
-        assert wex_out["result"]["verifiedAcquisition"] is True
+        assert wex_out["result"]["provenanceKind"] == "SERVER_FETCH"
+        assert wex_out["result"]["fields"] and wex_out["result"]["fields"][0]["verifiedAcquisition"] is True
 
+        now_iso = datetime.now(UTC).isoformat()
         intl_args = {
             "action": "analyze",
             "entityKind": "product",
-            "records": [{"name": "Widget PG", "sku": "SKU-PG-1", "priceMinor": 1200, "currency": "JPY"}],
+            "records": [
+                {
+                    "source_id": "src-pg-1",
+                    "listing_id": "list-pg-1",
+                    "title": "Widget PG",
+                    "extractor_revision": "v1",
+                    "fetched_at": now_iso,
+                    "currency": "JPY",
+                    "price_minor": 1200,
+                    "evidence_ref": {
+                        "evidence_id": "ev-pg-1",
+                        "source_id": "src-pg-1",
+                        "fetched_at": now_iso,
+                    },
+                }
+            ],
         }
         _propose("c-nw-intl", "intelligence_analyze", intl_args)
         intl_out = await tool_gw.submit(claim, "c-nw-intl", "intelligence_analyze", intl_args)
@@ -701,7 +718,7 @@ def test_combined_next_wave_end_to_end_pg(
         with memory_dbs["api"].tx(tenant=tenant_id) as c:
             job_row = c.execute(
                 "SELECT idempotency_key, request_digest FROM agent.generated_artifact_jobs"
-                " WHERE tenant_id=%s AND result_artifact_id=%s",
+                " WHERE tenant_id=%s AND artifact_id=%s",
                 (tenant_id, gen_art_id),
             ).fetchone()
             assert job_row is not None
