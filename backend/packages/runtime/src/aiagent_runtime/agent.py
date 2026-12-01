@@ -535,6 +535,61 @@ async def connector_invoke_readonly(
 
 
 @tool
+async def generate_artifact(
+    format: str,
+    fileName: str,
+    plan: dict[str, Any],
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    parentArtifactId: str | None = None,
+    idempotencyKey: str | None = None,
+) -> str:
+    """Generate a verified, owner-scoped document/chart/deck artifact (docx, xlsx, pptx, pdf, png, svg, html) inside an isolated worker."""
+    args: dict[str, Any] = {
+        "format": format,
+        "fileName": fileName,
+        "plan": dict(plan) if isinstance(plan, dict) else {},
+    }
+    if parentArtifactId is not None:
+        args["parentArtifactId"] = parentArtifactId
+    if idempotencyKey is not None:
+        args["idempotencyKey"] = idempotencyKey
+    return await gateway_tool(run_ctx(config), tool_call_id, "generate_artifact", args)
+
+
+@tool
+async def intelligence_analyze(
+    action: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    entityKind: str | None = None,
+    records: list[dict[str, Any]] | None = None,
+    targetCurrency: str | None = None,
+    minProfitMinor: str | None = None,
+    query: str | None = None,
+    regions: list[str] | None = None,
+    maxCandidates: int | None = None,
+) -> str:
+    """Run read-only Entity Resolution, Source Reliability, Trend Fusion, Decision Risk, or bounded Opportunity Radar over owner-scoped records."""
+    args: dict[str, Any] = {"action": action}
+    if entityKind is not None:
+        args["entityKind"] = entityKind
+    if records is not None:
+        args["records"] = list(records)
+    if targetCurrency is not None:
+        args["targetCurrency"] = targetCurrency
+    if minProfitMinor is not None:
+        args["minProfitMinor"] = minProfitMinor
+    if query is not None:
+        args["query"] = query
+    if regions is not None:
+        args["regions"] = list(regions)
+    if maxCandidates is not None:
+        args["maxCandidates"] = maxCandidates
+    return await gateway_tool(run_ctx(config), tool_call_id, "intelligence_analyze", args)
+
+
+@tool
 async def dev_github_pr(
     projectId: str,
     cycleId: str,
@@ -580,6 +635,8 @@ STUBS = {
     "ingest_file_readonly": ingest_file_readonly,
     "web_extract_artifact": web_extract_artifact,
     "connector_invoke_readonly": connector_invoke_readonly,
+    "generate_artifact": generate_artifact,
+    "intelligence_analyze": intelligence_analyze,
 }
 
 
@@ -646,6 +703,16 @@ async def list_run_connectors(rc: RunCtx) -> list[dict[str, Any]]:
         return []
     connectors = out.get("connectors")
     return list(connectors) if isinstance(connectors, list) else []
+
+
+async def list_run_capabilities(rc: RunCtx) -> list[str]:
+    """Ask Tool Gateway which main-stream Next-Wave capability tools are enabled and scope-admitted."""
+    try:
+        out = await rc.gw.tool.call("tool.list_run_capabilities", {"claim": rc.claim.to_wire()})
+    except (RpcError, OSError, EOFError, TimeoutError):
+        return []
+    tools = out.get("tools")
+    return [str(t) for t in tools if isinstance(t, str)] if isinstance(tools, list) else []
 
 
 def format_connector_catalog(connectors: list[dict[str, Any]]) -> str:

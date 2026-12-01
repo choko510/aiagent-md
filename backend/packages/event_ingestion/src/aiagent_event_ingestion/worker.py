@@ -52,6 +52,7 @@ class EventIngestionWorker:
             return self.store.settle_receipt_tx(
                 receipt,
                 expected_lease_epoch=receipt.lease_epoch,
+                expected_claim_owner=self.worker_id,
                 now=now,
             )
         except (EventValidationError, ValueError) as exc:
@@ -62,6 +63,7 @@ class EventIngestionWorker:
                 receipt.tenant_id,
                 receipt.receipt_id,
                 lease_epoch=receipt.lease_epoch,
+                expected_claim_owner=self.worker_id,
                 error_code=exc.code if isinstance(exc, EventIngestionError) else type(exc).__name__,
                 retryable=False,
                 backoff_seconds=self.backoff_seconds,
@@ -74,6 +76,7 @@ class EventIngestionWorker:
                 receipt.tenant_id,
                 receipt.receipt_id,
                 lease_epoch=receipt.lease_epoch,
+                expected_claim_owner=self.worker_id,
                 error_code=exc.code if isinstance(exc, EventIngestionError) else type(exc).__name__,
                 retryable=receipt.attempts < min(self.max_attempts, receipt.max_attempts),
                 backoff_seconds=self.backoff_seconds,

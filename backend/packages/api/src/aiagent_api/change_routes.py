@@ -27,19 +27,40 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 _MAX_CHANGE_JSON_BYTES = 256 * 1024
 
 
-def change_intelligence_enabled() -> bool:
-    return os.environ.get("AIAGENT_CHANGE_INTELLIGENCE_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
+def change_intelligence_availability_decision(*, profile: str | None = None) -> tuple[bool, str]:
+    """Default-off everywhere and hard-off in production while scheduler wiring is incomplete."""
+    if os.environ.get("AIAGENT_CHANGE_INTELLIGENCE_ENABLED", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        return False, "CHANGE_INTELLIGENCE_DISABLED"
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    if eff_profile == "production":
+        return False, "CHANGE_INTELLIGENCE_PRODUCTION_DISABLED"
+    return True, "OK"
 
 
-def _require_enabled() -> None:
-    if not change_intelligence_enabled():
-        raise HTTPException(503, detail={"error": "CHANGE_INTELLIGENCE_DISABLED"})
+def change_intelligence_enabled(*, profile: str | None = None) -> bool:
+    return change_intelligence_availability_decision(profile=profile)[0]
+
+
+def _require_enabled(*, profile: str | None = None) -> None:
+    ok, reason = change_intelligence_availability_decision(profile=profile)
+    if not ok:
+        raise HTTPException(503, detail={"error": reason})
 
 
 async def _parse_body(request: Request) -> dict[str, Any]:
-    raw = await request.body()
-    if len(raw) > _MAX_CHANGE_JSON_BYTES:
-        raise HTTPException(413, detail={"error": "BODY_TOO_LARGE"})
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            if int(raw_cl) > _MAX_CHANGE_JSON_BYTES:
+                raise HTTPException(413, detail={"error": "BODY_TOO_LARGE"})
+        except ValueError:
+            raise HTTPException(400, detail={"error": "INVALID_CONTENT_LENGTH"}) from None
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > _MAX_CHANGE_JSON_BYTES:
+            raise HTTPException(413, detail={"error": "BODY_TOO_LARGE"})
+        buf.extend(chunk)
+    raw = bytes(buf)
     try:
         body = json.loads(raw) if raw else {}
     except ValueError:
@@ -130,6 +151,8 @@ def build_change_router(
         out = await asyncio.to_thread(op)
         if out is None:
             raise HTTPException(404, detail={"error": "WATCH_NOT_FOUND"})
+        out["autoWatchDispatchWired"] = False
+        out["mode"] = "preview_and_rebaseline_only"
         return out
 
     @router.post("/{watch_id}/changes/preview")
@@ -149,6 +172,7 @@ def build_change_router(
                     owner_user_id=s.user_id,
                     body=body,
                     default_now=now,
+                    provenance="USER_PROVIDED",
                 )
                 return store_factory().preview(
                     tenant_id=s.tenant_id,
@@ -187,6 +211,7 @@ def build_change_router(
                     owner_user_id=s.user_id,
                     body=body,
                     default_now=now,
+                    provenance="USER_PROVIDED",
                 )
                 return store_factory().evaluate_and_record(
                     tenant_id=s.tenant_id,
@@ -233,6 +258,7 @@ def build_change_router(
                     owner_user_id=s.user_id,
                     body=body,
                     default_now=now,
+                    provenance="USER_PROVIDED",
                 )
                 return store_factory().evaluate_and_record(
                     tenant_id=s.tenant_id,

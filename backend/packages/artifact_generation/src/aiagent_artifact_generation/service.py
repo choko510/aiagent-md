@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from aiagent_domain import uuid7
+from aiagent_domain.canonical import canonical_json, sha256_hex
 
 from .contracts import (
     MIME_TYPES,
@@ -48,6 +50,7 @@ def artifact_ref_dict(rec: GeneratedArtifactRecord) -> dict[str, Any]:
         "rendererVersion": rec.renderer_version,
         "fontStatus": rec.font_status,
         "status": rec.status,
+        "metadataEncrypted": False,
         "warnings": list(rec.manifest.get("warnings") or []),
         "formulasEvaluated": bool(rec.manifest.get("formulasEvaluated", False)),
         "taskId": rec.task_id,
@@ -103,26 +106,19 @@ class ArtifactGenerationService:
         request: GenerationRequestV1,
         *,
         cancel_event: threading.Event | None = None,
+        pre_commit_fence: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        if request.idempotencyKey is not None:
-            existing_job = self.store.get_job_by_idempotency(principal, request.idempotencyKey)
-            if existing_job is not None:
-                if existing_job.status == "done" and existing_job.artifact_id is not None:
-                    existing_art = self._require_live_artifact(principal, existing_job.artifact_id)
-                    return {
-                        "jobId": existing_job.id,
-                        "status": "done",
-                        "artifact": artifact_ref_dict(existing_art),
-                        "manifest": existing_art.manifest,
-                        "inspection": existing_art.inspection,
-                    }
-                raise ArtifactGenError(
-                    existing_job.error_code or "GENERATION_FAILED",
-                    f"idempotent job already settled with status={existing_job.status}",
-                    http_status=409,
-                )
-
         typed_plan = validate_plan(request.format, request.plan)
+        req_digest = sha256_hex(
+            canonical_json(
+                {
+                    "format": request.format,
+                    "fileName": request.fileName,
+                    "parentArtifactId": request.parentArtifactId,
+                    "plan": typed_plan.model_dump(mode="json"),
+                }
+            )
+        )
 
         parent_rec: GeneratedArtifactRecord | None = None
         if request.parentArtifactId is not None:
@@ -146,17 +142,41 @@ class ArtifactGenerationService:
                 )
             images[img_id] = img_bytes
 
-        job_id = str(uuid7())
-        self.store.create_job(
+        new_job_id = str(uuid7())
+        job, created = self.store.create_job(
             principal,
-            job_id=job_id,
+            job_id=new_job_id,
             fmt=request.format,
             parent_artifact_id=request.parentArtifactId,
             idempotency_key=request.idempotencyKey,
             task_id=request.taskId,
             run_id=request.runId,
+            request_digest=req_digest,
         )
+        if not created:
+            if job.status == "done" and job.artifact_id is not None:
+                existing_art = self._require_live_artifact(principal, job.artifact_id)
+                return {
+                    "jobId": job.id,
+                    "status": "done",
+                    "artifact": artifact_ref_dict(existing_art),
+                    "manifest": existing_art.manifest,
+                    "inspection": existing_art.inspection,
+                }
+            if job.status == "running":
+                raise ArtifactGenError(
+                    "JOB_IN_PROGRESS",
+                    "idempotent job is currently running",
+                    http_status=409,
+                    retryable=True,
+                )
+            raise ArtifactGenError(
+                job.error_code or "GENERATION_FAILED",
+                f"idempotent job already settled with status={job.status}",
+                http_status=409,
+            )
 
+        job_id = job.id
         timeout_s = request.timeoutSeconds if request.timeoutSeconds is not None else self.limits.wall_timeout_seconds
         try:
             worker_res = self.worker.execute(
@@ -180,11 +200,25 @@ class ArtifactGenerationService:
             self.store.finish_job_failed(principal, job_id, status="failed", error_code="WORKER_CRASH")
             raise ArtifactGenError("WORKER_CRASH", f"unexpected worker error: {exc}", http_status=500) from exc
 
+        if cancel_event is not None and cancel_event.is_set():
+            self.store.finish_job_failed(principal, job_id, status="cancelled", error_code="CANCELLED")
+            raise ArtifactGenError("CANCELLED", "generation cancelled before commit", http_status=409)
+
+        if pre_commit_fence is not None:
+            try:
+                pre_commit_fence()
+            except ArtifactGenError as exc:
+                self.store.finish_job_failed(principal, job_id, status="cancelled", error_code=exc.code)
+                raise
+            except Exception as exc:
+                self.store.finish_job_failed(principal, job_id, status="cancelled", error_code="FENCE_REJECTED")
+                raise ArtifactGenError("FENCE_REJECTED", f"pre-commit fence rejected: {exc}", http_status=409) from exc
+
         artifact_id = str(uuid7())
         version_group_id = parent_rec.version_group_id if parent_rec is not None else artifact_id
-        version_number = self.store.next_version_number(principal, version_group_id) if parent_rec is not None else 1
+        version_number = None if parent_rec is not None else 1
 
-        storage_key, sha256_hex, byte_len = self.blobs.put_blob(principal, artifact_id, worker_res.content)
+        storage_key, sha256_hex_val, byte_len = self.blobs.put_blob(principal, artifact_id, worker_res.content)
         manifest_dict = worker_res.manifest.to_dict()
         inspection_dict = worker_res.inspection.to_dict()
         try:
@@ -199,7 +233,7 @@ class ArtifactGenerationService:
                 mime_type=MIME_TYPES[request.format],
                 file_name=request.fileName,
                 byte_length=byte_len,
-                content_sha256=sha256_hex,
+                content_sha256=sha256_hex_val,
                 storage_key=storage_key,
                 renderer=worker_res.manifest.renderer,
                 renderer_version=worker_res.manifest.renderer_version,
@@ -211,10 +245,44 @@ class ArtifactGenerationService:
                 task_id=request.taskId,
                 run_id=request.runId,
             )
-        except Exception:
-            self.blobs.delete_blob(principal, storage_key)
-            self.store.finish_job_failed(principal, job_id, status="failed", error_code="STORAGE_COMMIT_FAILED")
-            raise
+        except Exception as commit_exc:
+            checked_job = None
+            query_ok = False
+            try:
+                checked_job = self.store.get_job(principal, job_id)
+                query_ok = True
+            except Exception:
+                checked_job = None
+            if (
+                query_ok
+                and checked_job is not None
+                and checked_job.status == "done"
+                and checked_job.artifact_id is not None
+            ):
+                live_art = self._require_live_artifact(principal, checked_job.artifact_id)
+                return {
+                    "jobId": job_id,
+                    "status": "done",
+                    "artifact": artifact_ref_dict(live_art),
+                    "manifest": live_art.manifest,
+                    "inspection": live_art.inspection,
+                }
+            if (
+                isinstance(commit_exc, ArtifactGenError)
+                and query_ok
+                and checked_job is not None
+                and checked_job.status == "running"
+            ):
+                self.blobs.delete_blob(principal, storage_key)
+                self.store.finish_job_failed(principal, job_id, status="failed", error_code=commit_exc.code)
+                raise
+            # Uncertain DB/network commit outcome (or non-ArtifactGenError): preserve blob and never mark job failed.
+            raise ArtifactGenError(
+                "COMMIT_OUTCOME_UNKNOWN",
+                "artifact commit outcome uncertain; blob preserved",
+                http_status=503,
+                retryable=True,
+            ) from commit_exc
 
         return {
             "jobId": job_id,
@@ -255,7 +323,9 @@ class ArtifactGenerationService:
             runId=parent.run_id,
             timeoutSeconds=revision.timeoutSeconds,
         )
-        return self.generate(principal, req, cancel_event=cancel_event)
+        out = self.generate(principal, req, cancel_event=cancel_event)
+        out["reviseMode"] = "plan_regeneration"
+        return out
 
     def list_artifacts(self, principal: Principal, *, limit: int = 50) -> list[dict[str, Any]]:
         now_iso = utc_now_iso()

@@ -56,6 +56,8 @@ def test_decision_risk_jpy_exact_unknown_fee_and_conditional_coupon() -> None:
             entity_id="ent:product:1",
             entity_mapping_revision=1,
             identity_decision="MATCH",
+            stock_available=True,
+            buyback_condition_verified=True,
             buy_components=(
                 PriceComponent(
                     component_id="buy-1",
@@ -133,6 +135,8 @@ def test_decision_risk_jpy_exact_unknown_fee_and_conditional_coupon() -> None:
             entity_id="ent:product:1",
             entity_mapping_revision=1,
             identity_decision="MATCH",
+            stock_available=True,
+            buyback_condition_verified=True,
             buy_components=(
                 PriceComponent(
                     component_id="buy-1",
@@ -194,6 +198,8 @@ def test_decision_risk_decimal_fx_conversion_and_identity_gate() -> None:
             target_currency="JPY",
             entity_id="ent:1",
             identity_decision="MATCH",
+            stock_available=True,
+            buyback_condition_verified=True,
             buy_components=(
                 PriceComponent(
                     component_id="usd-buy",
@@ -229,6 +235,8 @@ def test_decision_risk_decimal_fx_conversion_and_identity_gate() -> None:
             target_currency="JPY",
             entity_id="ent:1",
             identity_decision="MATCH",
+            stock_available=True,
+            buyback_condition_verified=True,
             buy_components=(
                 PriceComponent(
                     component_id="usd-buy",
@@ -312,6 +320,12 @@ def test_opportunity_radar_bounded_exploration_condition_gating_and_no_auto_acti
             "attributes": {"brand": "Acme", "mpn": "AW-256", "capacity": "256GB"},
         },
         principal=p,
+    ).model_copy(
+        update={
+            "price_role": "purchase_offer",
+            "provenance": "VERIFIED_ACQUISITION",
+            "stock_available": True,
+        }
     )
     # Candidate 2: USED condition -> must be excluded from NEW comparison!
     obs_used = from_observation(
@@ -344,6 +358,9 @@ def test_opportunity_radar_bounded_exploration_condition_gating_and_no_auto_acti
             "currency": "JPY",
             "price_minor": 45000,
             "price_exponent": 0,
+            "price_role": "buyback_quote",
+            "provenance": "VERIFIED_ACQUISITION",
+            "condition_verified": True,
             "condition": "NEW",
             "attributes": {"brand": "Acme", "mpn": "AW-256", "capacity": "256GB"},
         }

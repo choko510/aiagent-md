@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import pytest
@@ -60,6 +61,7 @@ def test_event_routes_flag_off_lifecycle_owner_isolation_and_webhook_e2e(
         # 2. Flag-off: list returns enabled=False cleanly; mutations & ingress fail closed 503.
         r_off = client.get("/v1/events/subscriptions", headers=hdr_a)
         assert r_off.status_code == 200 and r_off.json()["enabled"] is False
+        assert r_off.json()["dispatchMode"] == "manual_dispatch_only"
         assert (
             client.post(
                 "/v1/events/subscriptions",
@@ -158,3 +160,54 @@ def test_event_routes_flag_off_lifecycle_owner_isolation_and_webhook_e2e(
         hist = client.get(f"/v1/events/subscriptions/{sub_id}/deliveries", headers=hdr_a)
         assert hist.status_code == 200
         assert len(hist.json()["ingress"]) == 1 and len(hist.json()["dispatches"]) == 1
+
+        # Streaming oversized ingress body rejected with 413 without allocating arbitrary bytes.
+        too_big = client.post(
+            f"/v1/events/ingress/{sub_ref}",
+            content=b"{" + (b" " * (65 * 1024)) + b"}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert too_big.status_code == 413
+
+
+def test_event_auto_worker_mode_dispatches_in_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_EVENT_INGESTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_EVENT_INGESTION_AUTO_WORKER", "1")
+
+    store = InMemoryEventIngestionStore()
+    svc = EventIngestionService(store)
+    app = create_app(_FakeAuthDb(), event_ingestion_service=svc)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        hdr_a = {"Authorization": "Bearer token-a"}
+        caps = client.get("/v1/events/capabilities", headers=hdr_a)
+        assert caps.status_code == 200 and caps.json()["dispatchMode"] == "auto_worker"
+
+        created = client.post(
+            "/v1/events/subscriptions",
+            headers=hdr_a,
+            json={"provider": "github", "providerStableIdentity": "octo/repo", "goalTemplate": "Auto watch"},
+        )
+        sub_id = created.json()["subscription"]["subscriptionId"]
+        sub_ref = created.json()["subscription"]["subscriptionRef"]
+        secret = created.json()["signingSecret"]
+        client.post(f"/v1/events/subscriptions/{sub_id}/enable", headers=hdr_a)
+
+        body = json.dumps({"ref": "refs/heads/main", "repository": {"full_name": "octo/repo"}}).encode("utf-8")
+        res = client.post(
+            f"/v1/events/ingress/{sub_ref}",
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "push",
+                "X-GitHub-Delivery": "auto-d1",
+                "X-Hub-Signature-256": sign_github_body(secret, body),
+            },
+        )
+        assert res.status_code == 202
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not store.submitted_tasks:
+            time.sleep(0.05)
+        assert len(store.submitted_tasks) == 1

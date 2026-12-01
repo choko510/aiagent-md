@@ -106,13 +106,26 @@ def register_connector_routes(
     async def list_connector_providers(s: ApiScope) -> dict[str, Any]:
         conn_scope = _scope_from_api(s)
         ok, reason = connector_availability_decision(profile=config.profile())
+        oauth_enabled = connector_permit_issuer is not None
+        oauth_reason = None if oauth_enabled else "PERMIT_ISSUER_UNWIRED"
         if not ok:
-            return {"enabled": False, "reason": reason, "providers": []}
+            return {
+                "enabled": False,
+                "reason": reason,
+                "oauthEnabled": oauth_enabled,
+                "oauthDisabledReason": oauth_reason,
+                "providers": [],
+            }
         try:
             items = _service().list_providers(conn_scope)
         except ConnectorError as exc:
             _raise_connector_http(exc)
-        return {"enabled": True, "providers": items}
+        return {
+            "enabled": True,
+            "oauthEnabled": oauth_enabled,
+            "oauthDisabledReason": oauth_reason,
+            "providers": items,
+        }
 
     @app.get("/v1/connectors/providers/{provider_id}")
     async def get_connector_provider(provider_id: str, s: ApiScope) -> dict[str, Any]:
@@ -281,6 +294,8 @@ def register_connector_routes(
     @app.post("/v1/connectors/providers/{provider_id}/oauth/callback")
     async def complete_connector_oauth(provider_id: str, request: Request, s: ApiScope) -> dict[str, Any]:
         svc = _require_enabled()
+        if connector_permit_issuer is None:
+            raise HTTPException(503, detail={"error": "AUTH_UNAVAILABLE", "reason": "PERMIT_ISSUER_UNWIRED"})
         conn_scope = _scope_from_api(s)
         body = await _read_json_obj(request)
         try:
@@ -299,6 +314,8 @@ def register_connector_routes(
     @app.post("/v1/connectors/providers/{provider_id}/test")
     async def test_connector_provider(provider_id: str, request: Request, s: ApiScope) -> dict[str, Any]:
         svc = _require_enabled()
+        if connector_permit_issuer is None:
+            raise HTTPException(503, detail={"error": "AUTH_UNAVAILABLE", "reason": "PERMIT_ISSUER_UNWIRED"})
         conn_scope = _scope_from_api(s)
         body = await _read_json_obj(request)
         op_id = str(body["operationId"]) if body.get("operationId") else None

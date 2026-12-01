@@ -759,7 +759,36 @@ class OAuthPkceFlowManager:
         self.store = store
         self.crypto = crypto
         self.broker = broker
-        self._state_key = state_hmac_key or secrets.token_bytes(32)
+        if state_hmac_key is not None:
+            self._state_key = state_hmac_key
+        else:
+            raw_secret = config.secret("AIAGENT_CONNECTOR_OAUTH_STATE_KEY", required=False)
+            if raw_secret is not None:
+                raw_hex = raw_secret.reveal().strip()
+                try:
+                    kb = bytes.fromhex(raw_hex)
+                except ValueError as exc:
+                    raise CredentialAccessError(
+                        "OAUTH_STATE_KEY_UNAVAILABLE",
+                        "invalid AIAGENT_CONNECTOR_OAUTH_STATE_KEY",
+                        http_status=503,
+                    ) from exc
+                if len(kb) != 32:
+                    raise CredentialAccessError(
+                        "OAUTH_STATE_KEY_UNAVAILABLE",
+                        "AIAGENT_CONNECTOR_OAUTH_STATE_KEY must be 32 bytes",
+                        http_status=503,
+                    )
+                register_secret(raw_hex)
+                self._state_key = kb
+            elif config.profile() == "test":
+                self._state_key = secrets.token_bytes(32)
+            else:
+                raise CredentialAccessError(
+                    "OAUTH_STATE_KEY_UNAVAILABLE",
+                    "AIAGENT_CONNECTOR_OAUTH_STATE_KEY is required outside test profile",
+                    http_status=503,
+                )
 
     def _state_mac(self, scope: ConnectorScope, provider_id: str, nonce: str) -> str:
         msg = f"{scope.tenant_id}|{scope.owner_user_id}|{scope.workspace_id}|{provider_id}|{nonce}".encode()

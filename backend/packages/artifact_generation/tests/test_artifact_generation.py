@@ -530,5 +530,84 @@ def test_availability_flag_default_off_and_production_fail_closed() -> None:
         False,
         "ARTGEN_PRODUCTION_DISABLED",
     )
-    assert artgen_availability_decision(profile="production", enabled_env="1", attested_worker_env="1") == (True, "OK")
+    assert artgen_availability_decision(profile="production", enabled_env="1", attested_worker_env="1") == (
+        False,
+        "ARTGEN_PRODUCTION_DISABLED",
+    )
     assert artgen_availability_decision(profile="development", enabled_env="1") == (True, "OK")
+
+
+def test_art_idempotency_conflict_concurrent_revisions_lost_ack_and_fence(tmp_path: Path) -> None:
+    svc, store, _ = _make_service(tmp_path)
+    owner = _principal("1")
+
+    req1 = GenerationRequestV1(
+        format="html",
+        fileName="idem.html",
+        plan={"title": "Idem v1", "sections": [{"heading": "H", "paragraphs": ["Hello"]}]},
+        idempotencyKey="art-idem-1",
+    )
+    res1 = svc.generate(owner, req1)
+    assert res1["artifact"]["metadataEncrypted"] is False
+
+    # Same idempotencyKey + same payload returns cached done artifact cleanly without re-running worker.
+    res1_dup = svc.generate(owner, req1)
+    assert res1_dup["jobId"] == res1["jobId"]
+    assert res1_dup["artifact"]["artifactId"] == res1["artifact"]["artifactId"]
+
+    # T06: Same idempotencyKey + different payload raises 409 IDEMPOTENCY_KEY_CONFLICT.
+    req1_diff = GenerationRequestV1(
+        format="html",
+        fileName="idem.html",
+        plan={"title": "Different Title", "sections": [{"heading": "H", "paragraphs": ["Hello"]}]},
+        idempotencyKey="art-idem-1",
+    )
+    with pytest.raises(ArtifactGenError) as exc_conflict:
+        svc.generate(owner, req1_diff)
+    assert exc_conflict.value.code == "IDEMPOTENCY_KEY_CONFLICT"
+    assert exc_conflict.value.http_status == 409
+
+    # ART-04 + atomic revision version allocation under store lock.
+    rev = RevisionRequestV1(title="Idem v2")
+    res2 = svc.revise(owner, res1["artifact"]["artifactId"], rev)
+    assert res2["reviseMode"] == "plan_regeneration"
+    assert res2["artifact"]["version"] == 2
+
+    # T08: Pre-commit fence rejection aborts before blob or artifact is committed.
+    blobs_before = set((tmp_path / "blobs" / "artifacts").rglob("*.bin"))
+    with pytest.raises(ArtifactGenError) as exc_fence:
+        svc.generate(
+            owner,
+            GenerationRequestV1(
+                format="html",
+                fileName="fenced.html",
+                plan={"title": "Fenced", "sections": [{"heading": "H", "paragraphs": ["P"]}]},
+                idempotencyKey="art-fenced-1",
+            ),
+            pre_commit_fence=lambda: (_ for _ in ()).throw(RuntimeError("lease lost")),
+        )
+    assert exc_fence.value.code == "FENCE_REJECTED"
+    assert set((tmp_path / "blobs" / "artifacts").rglob("*.bin")) == blobs_before
+    fenced_job = store.get_job_by_idempotency(owner, "art-fenced-1")
+    assert fenced_job is not None and fenced_job.status == "cancelled"
+
+    # T07: Lost ACK after commit_artifact succeeds in DB recovers committed artifact instead of deleting blob/marking failed.
+    orig_commit = store.commit_artifact
+
+    def _lost_ack_commit(*args, **kwargs):  # type: ignore[no-untyped-def]
+        orig_commit(*args, **kwargs)
+        raise TimeoutError("simulated lost DB commit ACK")
+
+    store.commit_artifact = _lost_ack_commit  # type: ignore[method-assign]
+    recovered = svc.generate(
+        owner,
+        GenerationRequestV1(
+            format="html",
+            fileName="lost-ack.html",
+            plan={"title": "LostAck", "sections": [{"heading": "H", "paragraphs": ["OK"]}]},
+            idempotencyKey="art-lost-ack-1",
+        ),
+    )
+    assert recovered["status"] == "done"
+    _, raw_recovered = svc.download_artifact(owner, recovered["artifact"]["artifactId"])
+    assert b"LostAck" in raw_recovered

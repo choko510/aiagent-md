@@ -122,7 +122,7 @@ def load_secret_ring_from_env(*, profile: str | None = None) -> SecretEncryption
     raw = config.secret("AIAGENT_EVENT_INGESTION_SECRET_KEYS", required=False)
     if raw is not None:
         return _parse_keyring_json(raw.reveal())
-    if eff_profile == "production":
+    if eff_profile != "test":
         raise EventUnavailableError("EVENT_SECRET_KEY_UNAVAILABLE")
     notif_raw = config.secret("AIAGENT_NOTIFICATION_SECRET_KEYS", required=False)
     if notif_raw is not None:
@@ -237,37 +237,51 @@ def verify_webhook_request(
 
     eval_now = (now or datetime.now(UTC)).astimezone(UTC)
 
-    delivery_id = hdr.get("x-github-delivery") or hdr.get("webhook-id") or hdr.get("x-delivery-id") or ""
-    if not delivery_id or len(delivery_id) > 256 or any(ord(c) < 32 for c in delivery_id):
-        raise EventSignatureError("MISSING_DELIVERY_ID")
+    sig_hub = hdr.get("x-hub-signature-256", "")
+    sig_std = hdr.get("webhook-signature", "")
+    raw_ts = hdr.get("webhook-timestamp") or hdr.get("x-webhook-timestamp") or ""
 
-    raw_ts = hdr.get("x-webhook-timestamp") or hdr.get("webhook-timestamp") or ""
-    must_have_ts = require_timestamp or (provider == "webhook" and "webhook-signature" in hdr)
-    source_ts: datetime | None = None
-    timestamp_checked = False
-    if raw_ts:
+    if provider == "github":
+        delivery_id = hdr.get("x-github-delivery") or ""
+        if not delivery_id or len(delivery_id) > 256 or any(ord(c) < 32 for c in delivery_id):
+            raise EventSignatureError("MISSING_DELIVERY_ID")
+        source_ts: datetime | None = None
+        timestamp_checked = False
+        if raw_ts:
+            source_ts = _parse_timestamp(raw_ts)
+            delta = abs((eval_now - source_ts).total_seconds())
+            if delta > tolerance_seconds:
+                raise EventSignatureError("TIMESTAMP_EXPIRED")
+            timestamp_checked = True
+        elif require_timestamp:
+            raise EventSignatureError("MISSING_TIMESTAMP")
+        if not sig_hub:
+            raise EventSignatureError("MISSING_SIGNATURE")
+        event_type = hdr.get("x-github-event") or ""
+
+        def _matches(secret_bytes: bytes) -> bool:
+            return _verify_github_signature(secret_bytes, raw_body, sig_hub)
+
+    elif provider == "webhook":
+        delivery_id = hdr.get("webhook-id") or hdr.get("x-delivery-id") or ""
+        if not delivery_id or len(delivery_id) > 256 or any(ord(c) < 32 for c in delivery_id):
+            raise EventSignatureError("MISSING_DELIVERY_ID")
+        if not raw_ts:
+            raise EventSignatureError("MISSING_TIMESTAMP")
         source_ts = _parse_timestamp(raw_ts)
         delta = abs((eval_now - source_ts).total_seconds())
         if delta > tolerance_seconds:
             raise EventSignatureError("TIMESTAMP_EXPIRED")
         timestamp_checked = True
-    elif must_have_ts:
-        raise EventSignatureError("MISSING_TIMESTAMP")
-
-    sig_hub = hdr.get("x-hub-signature-256", "")
-    sig_std = hdr.get("webhook-signature", "")
-    if provider == "github":
-        if not sig_hub:
+        if not sig_std:
             raise EventSignatureError("MISSING_SIGNATURE")
-    elif not sig_hub and not sig_std:
-        raise EventSignatureError("MISSING_SIGNATURE")
+        event_type = hdr.get("webhook-event") or hdr.get("x-event-type") or "webhook.event"
 
-    def _matches(secret_bytes: bytes) -> bool:
-        if sig_hub and _verify_github_signature(secret_bytes, raw_body, sig_hub):
-            return True
-        return bool(
-            sig_std and raw_ts and _verify_standard_signature(secret_bytes, delivery_id, raw_ts, raw_body, sig_std)
-        )
+        def _matches(secret_bytes: bytes) -> bool:
+            return _verify_standard_signature(secret_bytes, delivery_id, raw_ts, raw_body, sig_std)
+
+    else:
+        raise EventSignatureError("UNSUPPORTED_WEBHOOK_PROVIDER")
 
     matched_version: int | None = None
     used_prev = False
@@ -286,12 +300,6 @@ def verify_webhook_request(
     if matched_version is None:
         raise EventSignatureError("INVALID_SIGNATURE")
 
-    event_type = (
-        hdr.get("x-github-event")
-        or hdr.get("x-event-type")
-        or hdr.get("webhook-event")
-        or ("webhook.event" if provider == "webhook" else "")
-    )
     if not event_type or len(event_type) > 128 or any(ord(c) < 32 for c in event_type):
         raise EventValidationError("MISSING_EVENT_TYPE")
 

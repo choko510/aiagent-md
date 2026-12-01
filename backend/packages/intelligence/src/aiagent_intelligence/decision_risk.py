@@ -86,10 +86,10 @@ class ScenarioInput(_StrictModel):
     quantity: int = Field(default=1, ge=1, le=1000)
     entity_id: str = Field(min_length=1, max_length=128)
     entity_mapping_revision: int = Field(default=1, ge=1)
-    identity_decision: ResolutionDecision = "MATCH"
+    identity_decision: ResolutionDecision = "UNRESOLVED"
     mapping_stale: bool = False
-    stock_available: bool | None = True
-    buyback_condition_verified: bool | None = True
+    stock_available: bool | None = None
+    buyback_condition_verified: bool | None = None
     buy_components: tuple[PriceComponent, ...] = Field(min_length=1, max_length=100)
     sell_components: tuple[PriceComponent, ...] = Field(default=(), max_length=100)
     fx_rates: tuple[FxRateEvidence, ...] = Field(default=(), max_length=20)

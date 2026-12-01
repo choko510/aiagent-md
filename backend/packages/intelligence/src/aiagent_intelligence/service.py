@@ -61,32 +61,35 @@ class IntelligenceService:
                 field_name="price" if rec.price_minor is not None else "record",
                 region=(rec.region or "global").lower(),
             )
-            receipt = SourceAttemptReceipt(
-                tenant_id=principal.tenant_id,
-                owner_user_id=principal.owner_user_id,
-                workspace_id=principal.workspace_id,
-                source_key=skey,
-                attempt_id=f"{rec.listing_id}:{rec.extractor_revision}:{rec.fetched_at.isoformat()}",
-                outcome=rec.acquisition_outcome
-                if rec.acquisition_outcome
-                in {
-                    "SUCCESS",
-                    "NO_DATA",
-                    "HTTP_429",
-                    "HTTP_403",
-                    "TIMEOUT",
-                    "PARSER_ERROR",
-                    "REVOKED",
-                    "UNKNOWN",
-                }
-                else "UNKNOWN",  # type: ignore[arg-type]
-                fetched_at=rec.fetched_at,
-                observed_at=rec.observed_at,
-                source_published_at=rec.source_published_at,
-                upstream_cluster_id=rec.upstream_origin_id,
-                evidence_ids=(rec.evidence_ref.evidence_id,),
-            )
-            self.store.save_reliability_receipt(principal, receipt)
+            # INF-02: Only server-verified acquisition records contribute receipts to reliability metrics.
+            # User-provided / unverified JSON inputs must never inflate or poison availability rates.
+            if rec.provenance == "VERIFIED_ACQUISITION":
+                receipt = SourceAttemptReceipt(
+                    tenant_id=principal.tenant_id,
+                    owner_user_id=principal.owner_user_id,
+                    workspace_id=principal.workspace_id,
+                    source_key=skey,
+                    attempt_id=f"{rec.listing_id}:{rec.extractor_revision}:{rec.fetched_at.isoformat()}",
+                    outcome=rec.acquisition_outcome
+                    if rec.acquisition_outcome
+                    in {
+                        "SUCCESS",
+                        "NO_DATA",
+                        "HTTP_429",
+                        "HTTP_403",
+                        "TIMEOUT",
+                        "PARSER_ERROR",
+                        "REVOKED",
+                        "UNKNOWN",
+                    }
+                    else "UNKNOWN",  # type: ignore[arg-type]
+                    fetched_at=rec.fetched_at,
+                    observed_at=rec.observed_at,
+                    source_published_at=rec.source_published_at,
+                    upstream_cluster_id=rec.upstream_origin_id,
+                    evidence_ids=(rec.evidence_ref.evidence_id,),
+                )
+                self.store.save_reliability_receipt(principal, receipt)
             keys[skey.digest()] = skey
         return list(keys.values())
 
@@ -132,43 +135,111 @@ class IntelligenceService:
 
         by_key = {r.record_key(): r for r in records}
         decision_results: list[dict[str, Any]] = []
+        has_explicit_costs = any(
+            c.kind in {"shipping", "payment_fee", "selling_fee", "tax"}
+            for c in (*extra_buy_components, *extra_sell_components)
+        )
         for m in persisted_mappings:
             left_rec = by_key.get(m.member_record_keys[0])
             right_rec = by_key.get(m.member_record_keys[1]) if len(m.member_record_keys) > 1 else None
             if left_rec is None or right_rec is None:
                 continue
-            # Treat lower-priced record as buy side and higher-priced record as sell/buyback reference when both known.
-            buy_rec, sell_rec = left_rec, right_rec
-            if (
-                left_rec.price_minor is not None
-                and right_rec.price_minor is not None
-                and left_rec.currency == right_rec.currency
-                and left_rec.price_minor > right_rec.price_minor
-            ):
-                buy_rec, sell_rec = right_rec, left_rec
 
-            buy_comps = [
-                PriceComponent(
-                    component_id=f"buy:{buy_rec.record_key()}",
-                    kind="purchase",
-                    direction="COST",
-                    amount=buy_rec.money(),
-                    quality="CONFIRMED" if buy_rec.money() is not None else "UNKNOWN",
-                    evidence_ref=buy_rec.evidence_ref,
-                ),
-                *extra_buy_components,
-            ]
-            sell_comps = [
-                PriceComponent(
-                    component_id=f"sell:{sell_rec.record_key()}",
-                    kind="resale",
-                    direction="REVENUE",
-                    amount=sell_rec.money(),
-                    quality="CONFIRMED" if sell_rec.money() is not None else "UNKNOWN",
-                    evidence_ref=sell_rec.evidence_ref,
-                ),
-                *extra_sell_components,
-            ]
+            # INF-01: Two retail reference prices must NEVER be fabricated into confirmed resale profit.
+            # Pair as purchase_offer -> buyback_quote/net_payout ONLY when explicit roles identify buy and sell sides.
+            pair = (left_rec, right_rec)
+            buy_rec: SourceRecord | None = next((r for r in pair if r.price_role == "purchase_offer"), None)
+            sell_rec: SourceRecord | None = next(
+                (r for r in pair if r.price_role in {"buyback_quote", "net_payout"} and r is not buy_rec),
+                None,
+            )
+            explicit_trade_pair = buy_rec is not None and sell_rec is not None
+
+            if not explicit_trade_pair:
+                ref_buy = left_rec
+                ref_sell = right_rec
+                if (
+                    left_rec.price_minor is not None
+                    and right_rec.price_minor is not None
+                    and left_rec.currency == right_rec.currency
+                    and left_rec.price_minor > right_rec.price_minor
+                ):
+                    ref_buy, ref_sell = right_rec, left_rec
+                buy_q: Literal["CONFIRMED", "CONDITIONAL", "ESTIMATE", "UNKNOWN"] = (
+                    "ESTIMATE"
+                    if (ref_buy.money() is not None and ref_buy.provenance == "VERIFIED_ACQUISITION")
+                    else "UNKNOWN"
+                )
+                buy_comps: list[PriceComponent] = [
+                    PriceComponent(
+                        component_id=f"buy:{ref_buy.record_key()}",
+                        kind="purchase",
+                        direction="COST",
+                        amount=ref_buy.money(),
+                        quality=buy_q,
+                        evidence_ref=ref_buy.evidence_ref,
+                        note=f"unverified_or_non_trade_role:{ref_buy.price_role}",
+                    ),
+                    *extra_buy_components,
+                ]
+                sell_comps: list[PriceComponent] = [
+                    PriceComponent(
+                        component_id=f"sell_ref:{ref_sell.record_key()}",
+                        kind="resale",
+                        direction="REVENUE",
+                        amount=None,
+                        quality="UNKNOWN",
+                        evidence_ref=ref_sell.evidence_ref,
+                        note="Retail reference price is not verified resale or buyback revenue",
+                    ),
+                    *extra_sell_components,
+                ]
+                stock_avail = ref_buy.stock_available
+                cond_verif = ref_sell.condition_verified
+            else:
+                assert buy_rec is not None and sell_rec is not None
+                buy_confirmed = buy_rec.money() is not None and buy_rec.provenance == "VERIFIED_ACQUISITION"
+                sell_confirmed = sell_rec.money() is not None and sell_rec.provenance == "VERIFIED_ACQUISITION"
+                buy_comps = [
+                    PriceComponent(
+                        component_id=f"buy:{buy_rec.record_key()}",
+                        kind="purchase",
+                        direction="COST",
+                        amount=buy_rec.money(),
+                        quality="CONFIRMED"
+                        if buy_confirmed
+                        else ("ESTIMATE" if buy_rec.money() is not None else "UNKNOWN"),
+                        evidence_ref=buy_rec.evidence_ref,
+                    ),
+                    *extra_buy_components,
+                ]
+                if not has_explicit_costs:
+                    buy_comps.append(
+                        PriceComponent(
+                            component_id=f"unspecified_costs:{buy_rec.record_key()}",
+                            kind="shipping",
+                            direction="COST",
+                            amount=None,
+                            quality="UNKNOWN",
+                            note="Explicit shipping/fees required before confirming profit",
+                        )
+                    )
+                sell_comps = [
+                    PriceComponent(
+                        component_id=f"sell:{sell_rec.record_key()}",
+                        kind="resale",
+                        direction="REVENUE",
+                        amount=sell_rec.money(),
+                        quality="CONFIRMED"
+                        if sell_confirmed
+                        else ("ESTIMATE" if sell_rec.money() is not None else "UNKNOWN"),
+                        evidence_ref=sell_rec.evidence_ref,
+                    ),
+                    *extra_sell_components,
+                ]
+                stock_avail = buy_rec.stock_available
+                cond_verif = sell_rec.condition_verified
+
             risk = evaluate_decision_risk(
                 ScenarioInput(
                     tenant_id=principal.tenant_id,
@@ -182,6 +253,8 @@ class IntelligenceService:
                     entity_mapping_revision=m.revision,
                     identity_decision=m.decision,
                     mapping_stale=(m.status == "STALE"),
+                    stock_available=stock_avail,
+                    buyback_condition_verified=cond_verif,
                     buy_components=tuple(buy_comps),
                     sell_components=tuple(sell_comps),
                     fx_rates=tuple(fx_rates),
@@ -224,6 +297,7 @@ class IntelligenceService:
                         pass
 
         analysis_id = str(uuid7())
+        unverified_input = any(r.provenance != "VERIFIED_ACQUISITION" for r in records)
         payload = {
             "comparisons": [c.to_dict() for c in comparisons],
             "tooBroad": too_broad,
@@ -231,6 +305,8 @@ class IntelligenceService:
             "reliabilityProfiles": reliability_profiles,
             "trendAssessments": trend_assessments,
             "decisionRisks": decision_results,
+            "verifiedAcquisition": not unverified_input,
+            "unverifiedInput": unverified_input,
             "autoActionsExecuted": False,
         }
         primary_entity = persisted_mappings[0].canonical_entity_id if persisted_mappings else records[0].record_key()
@@ -243,9 +319,22 @@ class IntelligenceService:
             mapping_revision=primary_rev,
             input_digest=input_digest_of(
                 {
-                    "records": [r.record_key() for r in records],
+                    "records": [
+                        {
+                            "key": r.record_key(),
+                            "currency": r.currency,
+                            "priceMinor": r.price_minor,
+                            "priceRole": r.price_role,
+                            "provenance": r.provenance,
+                            "stockAvailable": r.stock_available,
+                            "conditionVerified": r.condition_verified,
+                        }
+                        for r in records
+                    ],
                     "targetCurrency": target_currency,
                     "minProfit": min_profit_minor,
+                    "extraBuy": [c.model_dump(mode="json") for c in extra_buy_components],
+                    "extraSell": [c.model_dump(mode="json") for c in extra_sell_components],
                     "mappings": [(m.mapping_id, m.revision, m.decision) for m in persisted_mappings],
                 }
             ),

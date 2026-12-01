@@ -416,15 +416,14 @@ def test_tool_registry_and_flags_default_off(monkeypatch: pytest.MonkeyPatch, tm
 
     monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_PROFILE", "production")
-    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_ATTESTATION_REQUIRED")
+    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_DISABLED")
 
     att_file = tmp_path / "att.json"
     att_file.write_text(json.dumps({k: True for k in config.REQUIRED_ATTESTATION}), encoding="utf-8")
     monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
-    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_ATTESTATION_REQUIRED")
-
     monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ATTESTED", "1")
-    assert device_real_drivers_enabled(profile="production") == (True, "ok")
+    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_DISABLED")
+    assert device_real_drivers_enabled(profile="development") == (True, "ok")
 
 
 def test_ed25519_grant_permit_signing_and_registry() -> None:
@@ -654,6 +653,8 @@ def test_device_routes_lifecycle_and_cross_owner_denial(monkeypatch: pytest.Monk
     cap = client.get("/v1/devices/capabilities")
     assert cap.status_code == 200
     assert cap.json()["enabled"] is False
+    assert cap.json()["realDriversWired"] is False
+    assert cap.json()["mode"] == "foundation_disabled"
     assert cap.json()["productionReady"] is False
 
     # Pair start -> attach -> bad code rejection -> valid code approval
@@ -743,3 +744,59 @@ def test_device_routes_lifecycle_and_cross_owner_denial(monkeypatch: pytest.Monk
     detail = client.get(f"/v1/devices/{dev_id}").json()
     assert detail["unknownCount"] == 1
     assert detail["consents"][0]["granted"] is False
+
+
+def test_ldc02_registry_binds_exact_dispatch_id_and_rejects_mismatched_receipt() -> None:
+    reg = ActiveDeviceRegistry()
+    dev_id = uuid7()
+    intent_id = uuid7()
+    dispatch_id = uuid7()
+
+    class _StrictChan:
+        def __init__(self, reply: dict[str, Any]) -> None:
+            self.reply = reply
+
+        async def send_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]:
+            del payload
+            return dict(self.reply)
+
+        async def query_receipt(self, tool_intent_id: str) -> dict[str, Any] | None:
+            del tool_intent_id
+            return None
+
+    asyncio.run(
+        reg.register(
+            TENANT_A,
+            OWNER_A,
+            dev_id,
+            _StrictChan({"status": "COMPLETED", "receipt": "rc-exact", "dispatchId": dispatch_id}),
+        )
+    )
+    asyncio.run(
+        reg.dispatch_to_device(
+            tenant_id=TENANT_A,
+            owner_user_id=OWNER_A,
+            device_id=dev_id,
+            envelope={"toolIntentId": intent_id, "dispatchId": dispatch_id},
+        )
+    )
+    stored = asyncio.run(reg.lookup_receipt(TENANT_A, OWNER_A, dev_id, intent_id))
+    assert stored is not None and stored["dispatchId"] == dispatch_id
+
+    asyncio.run(
+        reg.register(
+            TENANT_A,
+            OWNER_A,
+            dev_id,
+            _StrictChan({"status": "COMPLETED", "receipt": "rc-bad", "dispatchId": uuid7()}),
+        )
+    )
+    with pytest.raises(DeviceOutcomeUnknown, match="DEVICE_RECEIPT_MISMATCH"):
+        asyncio.run(
+            reg.dispatch_to_device(
+                tenant_id=TENANT_A,
+                owner_user_id=OWNER_A,
+                device_id=dev_id,
+                envelope={"toolIntentId": uuid7(), "dispatchId": dispatch_id},
+            )
+        )

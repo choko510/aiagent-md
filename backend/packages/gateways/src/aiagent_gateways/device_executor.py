@@ -56,17 +56,13 @@ _WINDOW_BOUND_OPS = frozenset(
 
 
 def device_real_drivers_enabled(*, profile: str | None = None) -> tuple[bool, str]:
-    """Return `(allowed, reason)`. Default-OFF everywhere and fail-closed in production."""
+    """Return `(allowed, reason)`. Default-OFF everywhere and hard-off in production while foundation-only."""
     raw = os.environ.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0").strip().lower()
     if raw not in {"1", "true", "yes", "on"}:
         return False, "DEVICE_REAL_DRIVERS_DISABLED"
     eff_profile = profile if profile is not None else config.profile()
     if eff_profile == "production":
-        att = config.isolation_attestation()
-        iso_ok = all(att.get(k) is True for k in config.REQUIRED_ATTESTATION)
-        gw_attested = os.environ.get("AIAGENT_DEVICE_GATEWAY_ATTESTED", "0").strip() == "1"
-        if not (iso_ok and gw_attested):
-            return False, "DEVICE_PRODUCTION_ATTESTATION_REQUIRED"
+        return False, "DEVICE_PRODUCTION_DISABLED"
     return True, "ok"
 
 

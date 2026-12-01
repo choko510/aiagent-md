@@ -1858,4 +1858,5 @@ def extract_document(request: ExtractRequest) -> ExtractResult:
         budget=budget,
         parser_name=PARSER_NAME,
         parser_version=PARSER_VERSION,
+        provenance_kind=art.provenance_kind,
     )

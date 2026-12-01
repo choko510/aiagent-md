@@ -30,6 +30,18 @@ ConditionClass = Literal["NEW", "USED", "REFURBISHED", "OPEN_BOX", "UNKNOWN"]
 ResolutionDecision = Literal["MATCH", "REVIEW", "UNRESOLVED", "REJECT"]
 MappingStatus = Literal["ACTIVE", "SPLIT", "UNDONE", "STALE"]
 ValueQuality = Literal["CONFIRMED", "CONDITIONAL", "ESTIMATE", "UNKNOWN"]
+PriceRole = Literal[
+    "retail_reference",
+    "purchase_offer",
+    "buyback_quote",
+    "resale_estimate",
+    "fee",
+    "shipping",
+    "tax",
+    "net_payout",
+    "unknown",
+]
+RecordProvenance = Literal["USER_PROVIDED", "VERIFIED_ACQUISITION"]
 
 CURRENCY_EXPONENTS: dict[str, int] = {
     "JPY": 0,
@@ -95,21 +107,16 @@ def intelligence_availability_decision(
     enabled: bool | None = None,
     allow_production: bool | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed availability gate: default-off and production-disabled unless explicitly attested."""
+    """Fail-closed availability gate: default-off and production hard-off."""
+    del allow_production  # bare env self-assertion must never unlock production
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    if eff_profile == "production":
+        return False, "INTELLIGENCE_PRODUCTION_DISABLED"
     if enabled is None:
         raw_enabled = os.environ.get("AIAGENT_INTELLIGENCE_ENABLED", "0").strip().lower()
         is_enabled = raw_enabled in {"1", "true", "yes", "on"}
     else:
         is_enabled = enabled
-    if eff_profile == "production":
-        if allow_production is None:
-            raw_prod = os.environ.get("AIAGENT_INTELLIGENCE_ALLOW_PRODUCTION", "0").strip().lower()
-            prod_allowed = raw_prod in {"1", "true", "yes", "on"}
-        else:
-            prod_allowed = allow_production
-        if not prod_allowed:
-            return False, "INTELLIGENCE_PRODUCTION_DISABLED"
     if not is_enabled:
         return False, "INTELLIGENCE_DISABLED"
     return True, "OK"
@@ -408,6 +415,10 @@ class SourceRecord(_StrictModel):
     currency: str | None = None
     price_minor: int | None = None
     price_exponent: int | None = None
+    price_role: PriceRole = "retail_reference"
+    provenance: RecordProvenance = "USER_PROVIDED"
+    stock_available: bool | None = None
+    condition_verified: bool | None = None
     condition: ConditionClass = "UNKNOWN"
     bundle_count: int | None = Field(default=None, ge=1, le=10_000)
     region: str | None = Field(default=None, max_length=32)

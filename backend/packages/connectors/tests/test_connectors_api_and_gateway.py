@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 from aiagent_api.app import create_app
 from aiagent_connectors.adapters import make_https_json_manifest
-from aiagent_connectors.contracts import ConnectorError, ConnectorScope, RateLimitSpec
-from aiagent_connectors.credentials import CredentialVaultCrypto
+from aiagent_connectors.contracts import ConnectorError, ConnectorScope, CredentialAccessError, RateLimitSpec
+from aiagent_connectors.credentials import CredentialVaultCrypto, OAuthPkceFlowManager
 from aiagent_connectors.dispatcher import HttpTransportResponse
 from aiagent_connectors.service import ConnectorService
 from aiagent_connectors.store import InMemoryConnectorStore
@@ -348,3 +348,46 @@ async def test_connector_tool_executor_timeout_size_limit_and_unknown_outcome(
     # Missing gateway context fails closed.
     with pytest.raises(ExecutorFailed, match="UNATTESTED_EXECUTION"):
         await executor.execute("eff-missing", args, "init-permit-3")
+
+
+def test_con01_unwired_permit_issuer_and_con02_oauth_state_key_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_CONNECTORS_ENABLED", "1")
+    monkeypatch.delenv("AIAGENT_CONNECTOR_OAUTH_STATE_KEY", raising=False)
+
+    crypto = CredentialVaultCrypto({"k1": b"A" * 32}, "k1")
+    store = InMemoryConnectorStore()
+    from aiagent_connectors.credentials import VaultConnectorCredentialBroker
+
+    broker = VaultConnectorCredentialBroker(store, crypto)
+    # CON-02: Development/production fail closed without AIAGENT_CONNECTOR_OAUTH_STATE_KEY.
+    with pytest.raises(CredentialAccessError, match="AIAGENT_CONNECTOR_OAUTH_STATE_KEY"):
+        OAuthPkceFlowManager(store, crypto, broker)
+
+    monkeypatch.setenv("AIAGENT_CONNECTOR_OAUTH_STATE_KEY", "77" * 32)
+    oauth_ok = OAuthPkceFlowManager(store, crypto, broker)
+    assert oauth_ok is not None
+
+    # CON-01: Unwired permit issuer reports oauthEnabled=False and returns 503 on callback/test.
+    svc = ConnectorService(store=store, crypto=crypto)
+    app = create_app(_FakeAuthDb(), connector_service=svc, connector_permit_issuer=None)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        hdr_a = {"Authorization": "Bearer token-owner-a"}
+        r_prov = client.get("/v1/connectors/providers", headers=hdr_a)
+        assert r_prov.status_code == 200
+        assert r_prov.json()["oauthEnabled"] is False
+        assert r_prov.json()["oauthDisabledReason"] == "PERMIT_ISSUER_UNWIRED"
+
+        r_cb = client.post(
+            "/v1/connectors/providers/github/oauth/callback",
+            headers=hdr_a,
+            json={"state": "s", "code": "c", "redirectUri": "https://app.local/cb"},
+        )
+        assert r_cb.status_code == 503
+        assert r_cb.json()["detail"]["reason"] == "PERMIT_ISSUER_UNWIRED"
+
+        r_test = client.post("/v1/connectors/providers/github/test", headers=hdr_a, json={})
+        assert r_test.status_code == 503
+        assert r_test.json()["detail"]["reason"] == "PERMIT_ISSUER_UNWIRED"

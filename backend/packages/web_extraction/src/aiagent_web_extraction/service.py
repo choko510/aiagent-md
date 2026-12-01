@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
-import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from aiagent_domain import uuid7
 
@@ -33,19 +34,15 @@ def web_extraction_availability_decision(
     enabled: bool | None = None,
     isolated_attested: bool | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed availability policy shared across API, Gateways, and Executors."""
+    """Fail-closed availability policy: default-off and production hard-off until VM isolation is attested."""
+    del isolated_attested  # bare env self-assertion must never unlock production
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
     if enabled is None:
         enabled = os.environ.get("AIAGENT_WEB_EXTRACTION_ENABLED", "0").strip().lower() in _TRUTHY
     if not enabled:
         return False, "WEB_EXTRACTION_DISABLED"
     if eff_profile == "production":
-        if isolated_attested is None:
-            isolated_attested = (
-                os.environ.get("AIAGENT_WEB_EXTRACTION_ISOLATED_ATTESTED", "0").strip().lower() in _TRUTHY
-            )
-        if not isolated_attested or not sys.platform.startswith("linux"):
-            return False, "WEB_EXTRACTION_PRODUCTION_DISABLED"
+        return False, "WEB_EXTRACTION_PRODUCTION_DISABLED"
     return True, "OK"
 
 
@@ -79,6 +76,7 @@ class StoredWebArtifact:
             "byteLength": len(self.artifact.content_bytes),
             "fetchedAt": self.artifact.fetched_at,
             "sourceKind": self.artifact.source_kind,
+            "provenanceKind": self.artifact.provenance_kind,
             "createdAt": self.created_at,
         }
 
@@ -107,6 +105,20 @@ class ExtractionJob:
         if self.result is not None and self.status == "SUCCEEDED":
             out["result"] = self.result.to_dict()
         return out
+
+
+class WebArtifactStore(Protocol):
+    def put(
+        self,
+        owner: OwnerPrincipal,
+        artifact: ResponseArtifact,
+        *,
+        artifact_id: str | None = None,
+    ) -> StoredWebArtifact: ...
+
+    def get(self, owner: OwnerPrincipal, artifact_id: str) -> StoredWebArtifact: ...
+
+    def list_for_owner(self, owner: OwnerPrincipal, *, limit: int = 50) -> list[dict[str, Any]]: ...
 
 
 class InMemoryWebArtifactStore:
@@ -139,6 +151,7 @@ class InMemoryWebArtifactStore:
                 truncated=artifact.truncated,
                 artifact_id=aid,
                 source_kind=artifact.source_kind,
+                provenance_kind=artifact.provenance_kind,
             )
         )
         stored = StoredWebArtifact(artifact_id=aid, owner=owner, artifact=bound_art, created_at=utc_now_iso())
@@ -172,17 +185,159 @@ class InMemoryWebArtifactStore:
         return items[: max(1, min(limit, 200))]
 
 
+def _iso(val: Any) -> str:
+    if isinstance(val, datetime):
+        return val.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return str(val)
+
+
+def _is_valid_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _row_to_stored_web_artifact(row: Any) -> StoredWebArtifact:
+    aid = str(row["id"])
+    owner = OwnerPrincipal(
+        tenant_id=str(row["tenant_id"]),
+        owner_user_id=str(row["owner_user_id"]),
+        workspace_id=str(row["workspace_id"]),
+    )
+    art = ResponseArtifact(
+        source_digest=str(row["source_digest"]).strip(),
+        base_url=str(row["base_url"]),
+        status_code=int(row["status_code"]),
+        content_type=str(row["content_type"]),
+        fetched_at=_iso(row["fetched_at"]),
+        content_bytes=bytes(row["content_bytes"]),
+        encoding=str(row["encoding"]) if row.get("encoding") is not None else None,
+        truncated=bool(row.get("truncated", False)),
+        artifact_id=aid,
+        source_kind=row["source_kind"],
+        provenance_kind=row["provenance_kind"],
+    )
+    return StoredWebArtifact(artifact_id=aid, owner=owner, artifact=art, created_at=_iso(row["created_at"]))
+
+
+class PostgresWebArtifactStore:
+    """Durable PostgreSQL RLS + owner/workspace-fenced web artifact store (0039)."""
+
+    def __init__(self, db: Any) -> None:
+        self._db = db
+
+    def put(
+        self,
+        owner: OwnerPrincipal,
+        artifact: ResponseArtifact,
+        *,
+        artifact_id: str | None = None,
+    ) -> StoredWebArtifact:
+        aid = artifact_id or artifact.artifact_id or uuid7()
+        if not _is_valid_uuid(aid):
+            raise WebExtractionError("INVALID_REQUEST", "invalid artifact_id UUID")
+        with self._db.tx(tenant=owner.tenant_id) as c:
+            row = c.execute(
+                "INSERT INTO agent.web_extraction_artifacts"
+                " (tenant_id, id, owner_user_id, workspace_id, provenance_kind, source_kind,"
+                "  base_url, status_code, content_type, encoding, truncated, fetched_at,"
+                "  source_digest, byte_length, content_bytes)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (tenant_id, id) DO NOTHING"
+                " RETURNING *",
+                (
+                    owner.tenant_id,
+                    aid,
+                    owner.owner_user_id,
+                    owner.workspace_id,
+                    artifact.provenance_kind,
+                    artifact.source_kind,
+                    artifact.base_url,
+                    artifact.status_code,
+                    artifact.content_type,
+                    artifact.encoding,
+                    artifact.truncated,
+                    artifact.fetched_at,
+                    artifact.source_digest,
+                    len(artifact.content_bytes),
+                    artifact.content_bytes,
+                ),
+            ).fetchone()
+            if row is not None:
+                return _row_to_stored_web_artifact(row)
+
+            existing = c.execute(
+                "SELECT * FROM agent.web_extraction_artifacts WHERE tenant_id=%s AND id=%s",
+                (owner.tenant_id, aid),
+            ).fetchone()
+            if (
+                existing is None
+                or str(existing["owner_user_id"]) != owner.owner_user_id
+                or str(existing["workspace_id"]) != owner.workspace_id
+            ):
+                raise WebExtractionError("NOT_FOUND", "artifact not found", http_status=404)
+            if str(existing["source_digest"]).strip() != artifact.source_digest:
+                raise WebExtractionError(
+                    "SOURCE_DIGEST_MISMATCH",
+                    "artifact ID already bound to different bytes",
+                    http_status=409,
+                )
+            return _row_to_stored_web_artifact(existing)
+
+    def get(self, owner: OwnerPrincipal, artifact_id: str) -> StoredWebArtifact:
+        if not _is_valid_uuid(artifact_id):
+            raise WebExtractionError("NOT_FOUND", "artifact not found", http_status=404)
+        with self._db.tx(tenant=owner.tenant_id) as c:
+            row = c.execute(
+                "SELECT * FROM agent.web_extraction_artifacts"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                (owner.tenant_id, artifact_id, owner.owner_user_id, owner.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise WebExtractionError("NOT_FOUND", "artifact not found", http_status=404)
+            return _row_to_stored_web_artifact(row)
+
+    def list_for_owner(self, owner: OwnerPrincipal, *, limit: int = 50) -> list[dict[str, Any]]:
+        bounded = max(1, min(limit, 200))
+        with self._db.tx(tenant=owner.tenant_id) as c:
+            rows = c.execute(
+                "SELECT tenant_id, id, source_digest, base_url, status_code, content_type,"
+                " byte_length, fetched_at, source_kind, provenance_kind, created_at"
+                " FROM agent.web_extraction_artifacts"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                " ORDER BY created_at DESC, id DESC LIMIT %s",
+                (owner.tenant_id, owner.owner_user_id, owner.workspace_id, bounded),
+            ).fetchall()
+        return [
+            {
+                "artifactId": str(r["id"]),
+                "sourceDigest": str(r["source_digest"]).strip(),
+                "baseUrl": str(r["base_url"]),
+                "statusCode": int(r["status_code"]),
+                "contentType": str(r["content_type"]),
+                "byteLength": int(r["byte_length"]),
+                "fetchedAt": _iso(r["fetched_at"]),
+                "sourceKind": str(r["source_kind"]),
+                "provenanceKind": str(r["provenance_kind"]),
+                "createdAt": _iso(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+
 class WebExtractionService:
     """Orchestrates owner-scoped artifact lookup and isolated offline extraction jobs."""
 
     def __init__(
         self,
         *,
-        store: InMemoryWebArtifactStore | None = None,
+        store: WebArtifactStore | None = None,
         worker: SubprocessWebExtractionWorker | None = None,
         limits: ExtractionLimits = DEFAULT_LIMITS,
     ) -> None:
-        self.store = store or InMemoryWebArtifactStore()
+        self.store: WebArtifactStore = store or InMemoryWebArtifactStore()
         self.worker = worker or SubprocessWebExtractionWorker()
         self.limits = limits
         self._jobs_lock = threading.Lock()

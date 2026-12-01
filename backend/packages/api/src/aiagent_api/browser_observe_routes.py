@@ -49,10 +49,20 @@ _TERMINAL_RUN_STATES = frozenset(
 )
 
 
-def browser_live_observe_enabled() -> bool:
-    """Default-off feature flag for Browser Live Observation."""
+def browser_live_observe_availability_decision(*, profile: str | None = None) -> tuple[bool, str]:
+    """Default-off feature gate for Browser Live Observation; hard-off in production until worker relay is wired."""
     raw = os.environ.get("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    if raw not in ("1", "true", "yes", "on"):
+        return False, "BROWSER_LIVE_OBSERVE_DISABLED"
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    if eff_profile == "production":
+        return False, "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED"
+    return True, "OK"
+
+
+def browser_live_observe_enabled(*, profile: str | None = None) -> bool:
+    """Default-off feature flag for Browser Live Observation."""
+    return browser_live_observe_availability_decision(profile=profile)[0]
 
 
 def allowed_observe_origins_from_env() -> frozenset[str]:
@@ -459,7 +469,7 @@ def build_browser_observe_router(
     lookup_admission: AdmissionLookupFn = hub.admission_lookup or pg_admission_lookup(get_db)
 
     def _require_enabled() -> None:
-        if not enabled():
+        if profile == "production" or not enabled():
             raise HTTPException(503, detail={"error": "LIVE_OBSERVATION_UNAVAILABLE"})
 
     def _require_manager() -> LiveObservationManager:
@@ -504,7 +514,7 @@ def build_browser_observe_router(
                         active_tab_id = t.tab_id
                         break
         elif block_reason is None:
-            block_reason = "NO_LIVE_PRODUCER"
+            block_reason = "BROWSER_WORKER_OBSERVE_UNWIRED"
         return {
             "schemaVersion": "1.0",
             "sessionId": snap.session_id,
@@ -949,6 +959,8 @@ def build_browser_observe_router(
                     if (
                         evt.frame is None
                         or evt.frame.session_generation != rec.session_generation
+                        or evt.frame.tab_id != rec.tab_id
+                        or evt.frame.page_generation != rec.page_generation
                         or evt.frame.privacy_state != "ALLOW"
                     ):
                         continue

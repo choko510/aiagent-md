@@ -196,6 +196,8 @@ def build_device_router(
             "reason": reason,
             "profile": prof,
             "realDriversDefaultOff": True,
+            "realDriversWired": False,
+            "mode": "foundation_disabled",
             "productionReady": False,
         }
 

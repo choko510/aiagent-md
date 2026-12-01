@@ -51,6 +51,8 @@ FIELD_KINDS: Final[frozenset[str]] = frozenset(
     {"money", "date", "text", "number", "boolean", "stock", "sku", "model", "condition"}
 )
 RESULT_STATUSES: Final[frozenset[str]] = frozenset({"complete", "partial", "unavailable", "failed"})
+ProvenanceKind = Literal["SERVER_FETCH", "SERVER_BROWSER", "USER_PROVIDED"]
+PROVENANCE_KINDS: Final[frozenset[str]] = frozenset({"SERVER_FETCH", "SERVER_BROWSER", "USER_PROVIDED"})
 
 _SENSITIVE_QUERY_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -253,7 +255,8 @@ class ResponseArtifact:
     encoding: str | None = None
     truncated: bool = False
     artifact_id: str | None = None
-    source_kind: Literal["http_fetch", "browser_snapshot", "stored_artifact"] = "http_fetch"
+    source_kind: Literal["http_fetch", "browser_snapshot", "stored_artifact", "user_upload"] = "http_fetch"
+    provenance_kind: ProvenanceKind = "USER_PROVIDED"
 
     def __post_init__(self) -> None:
         validate_sha256(self.source_digest, "sourceDigest")
@@ -283,8 +286,10 @@ class ResponseArtifact:
             not isinstance(self.artifact_id, str) or not self.artifact_id.strip() or len(self.artifact_id) > 128
         ):
             raise WebExtractionError("INVALID_REQUEST", "invalid artifact_id")
-        if self.source_kind not in ("http_fetch", "browser_snapshot", "stored_artifact"):
+        if self.source_kind not in ("http_fetch", "browser_snapshot", "stored_artifact", "user_upload"):
             raise WebExtractionError("INVALID_REQUEST", "invalid source_kind")
+        if self.provenance_kind not in PROVENANCE_KINDS:
+            raise WebExtractionError("INVALID_REQUEST", "invalid provenance_kind")
 
     @classmethod
     def from_bytes(
@@ -298,7 +303,8 @@ class ResponseArtifact:
         encoding: str | None = None,
         truncated: bool = False,
         artifact_id: str | None = None,
-        source_kind: Literal["http_fetch", "browser_snapshot", "stored_artifact"] = "http_fetch",
+        source_kind: Literal["http_fetch", "browser_snapshot", "stored_artifact", "user_upload"] = "http_fetch",
+        provenance_kind: ProvenanceKind = "USER_PROVIDED",
     ) -> ResponseArtifact:
         return cls(
             source_digest=sha256(content_bytes).hexdigest(),
@@ -311,6 +317,7 @@ class ResponseArtifact:
             truncated=truncated,
             artifact_id=artifact_id,
             source_kind=source_kind,
+            provenance_kind=provenance_kind,
         )
 
     def to_wire_dict(self) -> dict[str, Any]:
@@ -325,6 +332,7 @@ class ResponseArtifact:
             "truncated": self.truncated,
             "artifactId": self.artifact_id,
             "sourceKind": self.source_kind,
+            "provenanceKind": self.provenance_kind,
         }
 
     @classmethod
@@ -344,6 +352,7 @@ class ResponseArtifact:
             truncated=bool(data.get("truncated", False)),
             artifact_id=data.get("artifactId"),
             source_kind=cast(Any, data.get("sourceKind") or "http_fetch"),
+            provenance_kind=cast(Any, data.get("provenanceKind") or "USER_PROVIDED"),
         )
 
 
@@ -763,11 +772,13 @@ class ExtractResult:
     parser_version: str = PARSER_VERSION
     schema_version: Literal[1] = 1
     untrusted_data: Literal[True] = True
+    provenance_kind: ProvenanceKind = "USER_PROVIDED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schemaVersion": self.schema_version,
             "untrustedData": self.untrusted_data,
+            "provenanceKind": self.provenance_kind,
             "parserName": self.parser_name,
             "parserVersion": self.parser_version,
             "sourceDigest": self.source_digest,
@@ -795,6 +806,7 @@ class ExtractResult:
         return {
             "schemaVersion": self.schema_version,
             "untrustedData": True,
+            "provenanceKind": self.provenance_kind,
             "parserName": self.parser_name,
             "parserVersion": self.parser_version,
             "sourceDigest": self.source_digest,
@@ -816,9 +828,13 @@ class ExtractResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExtractResult:
+        raw_prov = str(data.get("provenanceKind") or "USER_PROVIDED")
+        if raw_prov not in PROVENANCE_KINDS:
+            raw_prov = "USER_PROVIDED"
         return cls(
             schema_version=1,
             untrusted_data=True,
+            provenance_kind=cast(ProvenanceKind, raw_prov),
             parser_name=str(data.get("parserName") or PARSER_NAME),
             parser_version=str(data.get("parserVersion") or PARSER_VERSION),
             source_digest=str(data["sourceDigest"]),

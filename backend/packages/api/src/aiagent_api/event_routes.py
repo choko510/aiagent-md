@@ -9,6 +9,7 @@ Security invariants:
 
 import asyncio
 import json
+import os
 import threading
 from collections.abc import Callable
 from typing import Annotated, Any, NoReturn
@@ -32,6 +33,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import ValidationError
 
 _MAX_MGMT_JSON_BYTES = 128 * 1024
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def event_auto_worker_enabled() -> bool:
+    return os.environ.get("AIAGENT_EVENT_INGESTION_AUTO_WORKER", "0").strip().lower() in _TRUTHY
+
+
+def _dispatch_mode() -> str:
+    return "auto_worker" if event_auto_worker_enabled() else "manual_dispatch_only"
 
 
 def _scope_ids(s: Scope) -> tuple[str, str, str]:
@@ -40,10 +50,24 @@ def _scope_ids(s: Scope) -> tuple[str, str, str]:
     return s.tenant_id, s.user_id, s.workspace_id
 
 
+async def _read_bounded_stream(request: Request, *, max_bytes: int, err_code: str) -> bytes:
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            if int(raw_cl) > max_bytes:
+                raise HTTPException(413, detail={"error": err_code})
+        except ValueError:
+            raise HTTPException(400, detail={"error": "INVALID_CONTENT_LENGTH"}) from None
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(413, detail={"error": err_code})
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 async def _read_json_obj(request: Request) -> dict[str, Any]:
-    raw = await request.body()
-    if len(raw) > _MAX_MGMT_JSON_BYTES:
-        raise HTTPException(413, detail={"error": "BODY_TOO_LARGE"})
+    raw = await _read_bounded_stream(request, max_bytes=_MAX_MGMT_JSON_BYTES, err_code="BODY_TOO_LARGE")
     try:
         obj = json.loads(raw.decode("utf-8", "strict")) if raw else {}
     except (UnicodeDecodeError, ValueError):
@@ -111,21 +135,26 @@ def register_event_routes(
     async def event_capabilities(s: ApiScope) -> dict[str, Any]:
         _scope_ids(s)
         ok, reason = event_ingestion_availability_decision(profile=config.profile())
-        return {"enabled": ok, "reason": reason}
+        return {"enabled": ok, "reason": reason, "dispatchMode": _dispatch_mode()}
 
     @app.get("/v1/events/subscriptions")
     async def list_event_subscriptions(s: ApiScope) -> dict[str, Any]:
         tenant_id, user_id, _ = _scope_ids(s)
         ok, reason = event_ingestion_availability_decision(profile=config.profile())
         if not ok:
-            return {"enabled": False, "reason": reason, "subscriptions": []}
+            return {"enabled": False, "reason": reason, "dispatchMode": _dispatch_mode(), "subscriptions": []}
         try:
             subs = await asyncio.to_thread(
                 lambda: _service().list_subscriptions(tenant_id=tenant_id, owner_user_id=user_id)
             )
         except EventIngestionError as exc:
             _raise_event_http(exc)
-        return {"enabled": True, "reason": "OK", "subscriptions": [sub.to_public_projection() for sub in subs]}
+        return {
+            "enabled": True,
+            "reason": "OK",
+            "dispatchMode": _dispatch_mode(),
+            "subscriptions": [sub.to_public_projection() for sub in subs],
+        }
 
     @app.post("/v1/events/subscriptions", status_code=201)
     async def create_event_subscription(request: Request, s: ApiScope) -> dict[str, Any]:
@@ -397,17 +426,7 @@ def register_event_routes(
     @app.post("/v1/events/ingress/{subscription_ref}", status_code=202)
     async def receive_webhook_ingress(subscription_ref: str, request: Request) -> dict[str, Any]:
         svc = _require_enabled()
-        raw_cl = request.headers.get("content-length")
-        if raw_cl is not None:
-            try:
-                if int(raw_cl) > MAX_WEBHOOK_BODY_BYTES:
-                    raise HTTPException(413, detail={"error": "PAYLOAD_TOO_LARGE"})
-            except ValueError:
-                raise HTTPException(400, detail={"error": "INVALID_CONTENT_LENGTH"}) from None
-
-        raw_body = await request.body()
-        if len(raw_body) > MAX_WEBHOOK_BODY_BYTES:
-            raise HTTPException(413, detail={"error": "PAYLOAD_TOO_LARGE"})
+        raw_body = await _read_bounded_stream(request, max_bytes=MAX_WEBHOOK_BODY_BYTES, err_code="PAYLOAD_TOO_LARGE")
 
         headers = {k: v for k, v in request.headers.items()}
         try:

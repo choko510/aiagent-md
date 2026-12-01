@@ -30,6 +30,7 @@ from .change_intelligence import (
     FieldDiff,
     FieldObservation,
     MoneyValue,
+    ObservationProvenance,
     StockValue,
     StructuredAttributesValue,
     ValidityPeriodValue,
@@ -271,7 +272,7 @@ class InMemoryChangeStore:
         self._baselines: dict[tuple[str, str, str], ChangeBaseline] = {}
         self._policies: dict[tuple[str, str, str], ChangePolicy] = {}
         self._decisions: list[ChangeDecision] = []
-        self._idem: dict[tuple[str, str, str, int], ChangeDecision] = {}
+        self._idem: dict[tuple[str, str, str, int], tuple[ChangeDecision, str]] = {}
         self._notifications: list[dict[str, Any]] = []
         self._restore_incarnation = 1
         self._outbox_sink = outbox_sink
@@ -399,14 +400,20 @@ class InMemoryChangeStore:
         all_consented_bindings: bool = False,
     ) -> dict[str, Any]:
         del all_consented_bindings
+        if not rebaseline and snapshot.provenance != "SERVER_OBSERVATION":
+            raise ChangeAccessError("UNVERIFIED_OBSERVATION_FORBIDDEN", http_status=403)
+        snap_digest = snapshot.snapshot_digest()
         with self._lock:
             w = self._get_owned_watch(tenant_id, owner_user_id, watch_id)
             if w.workspace_id != workspace_id:
                 raise ChangeAccessError("WATCH_NOT_FOUND", http_status=404)
 
             idem_key = (tenant_id, watch_id, snapshot.observation_id, snapshot.watch_definition_revision)
-            prior = self._idem.get(idem_key)
-            if prior is not None:
+            prior_entry = self._idem.get(idem_key)
+            if prior_entry is not None:
+                prior, prior_digest = prior_entry
+                if prior_digest != snap_digest:
+                    raise ChangeVersionConflict("OBSERVATION_DIGEST_CONFLICT")
                 dup = ChangeDecision(
                     **{
                         **prior.__dict__,
@@ -444,10 +451,10 @@ class InMemoryChangeStore:
                 self._policies[(tenant_id, watch_id, series_digest)] = policy
 
             self._decisions.append(decision)
-            self._idem[idem_key] = decision
+            self._idem[idem_key] = (decision, snap_digest)
 
             emitted: list[dict[str, Any]] = []
-            if decision.should_notify and decision.semantic_event_key:
+            if decision.should_notify and decision.semantic_event_key and not rebaseline:
                 title, summary, urls = format_change_notification(watch_id, decision, snapshot=snapshot)
                 targets = list(binding_ids) if binding_ids else ["default-sink"]
                 for bid in targets:
@@ -687,6 +694,10 @@ class PostgresChangeStore:
         from aiagent_core import control, notifications
         from psycopg.types.json import Jsonb
 
+        if not rebaseline and snapshot.provenance != "SERVER_OBSERVATION":
+            raise ChangeAccessError("UNVERIFIED_OBSERVATION_FORBIDDEN", http_status=403)
+        snap_digest = snapshot.snapshot_digest()
+
         w = self._load_watch_tx(c, tenant_id, owner_user_id, watch_id)
         if str(w["workspace_id"]) != workspace_id:
             raise ChangeAccessError("WATCH_NOT_FOUND", http_status=404)
@@ -696,11 +707,18 @@ class PostgresChangeStore:
 
         # Idempotency check on (tenant_id, watch_id, observation_id, watch_definition_revision)
         existing_dec = c.execute(
-            "SELECT decision_json FROM agent.watch_change_decisions"
+            "SELECT decision_json, snapshot_digest FROM agent.watch_change_decisions"
             " WHERE tenant_id=%s AND watch_id=%s AND observation_id=%s AND watch_definition_revision=%s",
             (tenant_id, watch_id, snapshot.observation_id, snapshot.watch_definition_revision),
         ).fetchone()
         if existing_dec is not None:
+            stored_dig = (
+                str(existing_dec["snapshot_digest"]).strip()
+                if existing_dec.get("snapshot_digest") is not None
+                else None
+            )
+            if stored_dig is not None and stored_dig != snap_digest:
+                raise ChangeVersionConflict("OBSERVATION_DIGEST_CONFLICT")
             dec_obj = decision_from_wire(dict(existing_dec["decision_json"]))
             dup = ChangeDecision(**{**dec_obj.__dict__, "should_notify": False, "deduplicated": True})
             return {"decision": dup.to_wire(), "baseline": None, "notifications": []}
@@ -809,8 +827,8 @@ class PostgresChangeStore:
             " outcome, should_notify, baseline_updated, new_baseline_version, semantic_event_key,"
             " freshness_status, source_at, retrieved_at, observed_at, evaluated_at,"
             " changed_fields_json, noise_fields_json, reason_codes_json, evidence_refs_json,"
-            " decision_json, error_code)"
-            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+            " decision_json, error_code, snapshot_digest)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
             " ON CONFLICT (tenant_id, watch_id, observation_id, watch_definition_revision) DO NOTHING"
             " RETURNING id",
             (
@@ -840,13 +858,14 @@ class PostgresChangeStore:
                 Jsonb(list(decision.evidence_refs)),
                 Jsonb(dec_wire),
                 decision.error_code,
+                snap_digest,
             ),
         ).fetchone()
         if ins is None:
             raise ChangeVersionConflict("DUPLICATE_OBSERVATION_RACE")
 
         emitted: list[dict[str, Any]] = []
-        if decision.should_notify and decision.semantic_event_key:
+        if decision.should_notify and decision.semantic_event_key and not rebaseline:
             target_bindings = list(binding_ids)
             if not target_bindings and all_consented_bindings:
                 brows = c.execute(
@@ -1024,6 +1043,7 @@ def build_snapshot_from_dict(
     owner_user_id: str,
     body: dict[str, Any],
     default_now: datetime,
+    provenance: ObservationProvenance = "USER_PROVIDED",
 ) -> tuple[ChangeSnapshot, ChangePolicy]:
     """Parse API/worker payload into validated ChangeSnapshot and ChangePolicy."""
     from .change_adapters import DefaultEntityMappingAdapter, DefaultExtractionAdapter, redact_source_url
@@ -1105,8 +1125,7 @@ def build_snapshot_from_dict(
             max_freshness_seconds=max_freshness,
             restore_incarnation=restore_inc,
         )
-        if schema_version != "1.0":
-            snap = ChangeSnapshot(**{**snap.__dict__, "schema_version": schema_version})
+        snap = ChangeSnapshot(**{**snap.__dict__, "schema_version": schema_version, "provenance": provenance})
         return snap, policy
 
     raw_fields = body.get("fields") or []
@@ -1134,6 +1153,7 @@ def build_snapshot_from_dict(
         error_code=error_code,
         max_freshness_seconds=max_freshness,
         restore_incarnation=restore_inc,
+        provenance=provenance,
     )
     return snap, policy
 

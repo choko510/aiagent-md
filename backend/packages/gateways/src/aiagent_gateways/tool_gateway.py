@@ -1380,6 +1380,36 @@ class ToolGateway:
         result = list_fn(claim)
         return result if isinstance(result, list) else []
 
+    def list_run_capabilities(self, claim: Claim) -> list[str]:
+        """Return enabled Next-Wave main-stream tool names admitted for this Claim's active scope."""
+        from aiagent_artifact_generation.contracts import artgen_availability_decision
+        from aiagent_intelligence import intelligence_availability_decision
+        from aiagent_web_extraction.service import web_extraction_availability_decision
+
+        eff_profile = config.profile()
+        with self.db.tx() as c:
+            try:
+                control.check_current(c, claim)
+            except control.ControlError:
+                return []
+            task = c.execute(
+                "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                (claim.tenant_id, claim.task_id, claim.owner_user_id),
+            ).fetchone()
+            if task is None or not control.scope_active(
+                c, claim.tenant_id, claim.owner_user_id, str(task["workspace_id"])
+            ):
+                return []
+
+        tools: list[str] = []
+        if "artifact_gen" in self.executors and artgen_availability_decision(profile=eff_profile)[0]:
+            tools.append("generate_artifact")
+        if "web_extraction" in self.executors and web_extraction_availability_decision(profile=eff_profile)[0]:
+            tools.append("web_extract_artifact")
+        if "intelligence" in self.executors and intelligence_availability_decision(profile=eff_profile)[0]:
+            tools.append("intelligence_analyze")
+        return tools
+
     # ------------------------------------------------------------------ child result admission
     def record_internal(self, claim: Claim, tool_call_id: str, tool: str, content: str) -> dict[str, Any]:
         """Framework-internal tool results (subagent `task`) enter HEAD only if grounded: the content must be exactly

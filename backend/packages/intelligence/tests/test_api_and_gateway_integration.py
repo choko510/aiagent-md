@@ -59,7 +59,11 @@ def test_default_off_production_fail_closed_and_profile_tools_preserved(monkeypa
         False,
         "INTELLIGENCE_PRODUCTION_DISABLED",
     )
-    assert intelligence_availability_decision(profile="production", enabled=True, allow_production=True) == (True, "OK")
+    assert intelligence_availability_decision(profile="production", enabled=True, allow_production=True) == (
+        False,
+        "INTELLIGENCE_PRODUCTION_DISABLED",
+    )
+    assert intelligence_availability_decision(profile="development", enabled=True) == (True, "OK")
 
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
     execs = executors_from_env(db=None, sentinel=None)
@@ -106,9 +110,16 @@ def test_api_routes_end_to_end_and_cross_owner_404(monkeypatch: pytest.MonkeyPat
     body = analyze_res.json()
     analysis_id = body["assessmentId"]
     assert body["payload"]["comparisons"][0]["decision"] == "MATCH"
-    assert body["payload"]["decisionRisks"][0]["status"] == "ELIGIBLE"
-    assert body["payload"]["decisionRisks"][0]["netPnl"]["worstMinor"] == "5000"
-    assert body["payload"]["decisionRisks"][0]["meetsMinProfitConfirmed"] is True
+    # INF-01 + INF-02: two retail/user-provided records NEVER produce confirmed profit or pollute reliability receipts.
+    assert body["payload"]["unverifiedInput"] is True
+    assert body["payload"]["verifiedAcquisition"] is False
+    assert body["payload"]["decisionRisks"][0]["status"] == "INSUFFICIENT_DATA"
+    assert body["payload"]["decisionRisks"][0]["netPnl"]["worstMinor"] is None
+    assert body["payload"]["decisionRisks"][0]["meetsMinProfitConfirmed"] is False
+    from aiagent_intelligence import PriceComponent, Principal, SourceRecord, parse_money
+
+    p1 = Principal(tenant_id="t1", owner_user_id="u1", workspace_id="w1")
+    assert store.list_reliability_receipts(p1) == []
 
     # Same owner can fetch analysis; cross-owner gets 404.
     assert client.get(f"/v1/intelligence/analyses/{analysis_id}", headers={"x-user": "u1"}).status_code == 200
@@ -138,6 +149,55 @@ def test_api_routes_end_to_end_and_cross_owner_404(monkeypatch: pytest.MonkeyPat
     assert split_res.status_code == 200
     assert split_res.json()["mapping"]["revision"] == 2
     assert analysis_id in split_res.json()["invalidatedAssessmentIds"]
+
+    # Verified acquisition purchase_offer + buyback_quote + explicit shipping/stock/condition -> CONFIRMED profit + receipt.
+    ver_svc = IntelligenceService(store=InMemoryIntelligenceStore())
+    now_dt = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    verified_buy = SourceRecord.model_validate(
+        {
+            **_sample_records(now_iso)[0],
+            "tenant_id": "t1",
+            "owner_user_id": "u1",
+            "workspace_id": "w1",
+            "listing_id": "ver-buy",
+            "price_role": "purchase_offer",
+            "provenance": "VERIFIED_ACQUISITION",
+            "stock_available": True,
+        }
+    )
+    verified_sell = SourceRecord.model_validate(
+        {
+            **_sample_records(now_iso)[1],
+            "tenant_id": "t1",
+            "owner_user_id": "u1",
+            "workspace_id": "w1",
+            "listing_id": "ver-sell",
+            "price_role": "buyback_quote",
+            "provenance": "VERIFIED_ACQUISITION",
+            "condition_verified": True,
+        }
+    )
+    ver_res = ver_svc.analyze_records(
+        p1,
+        [verified_buy, verified_sell],
+        target_currency="JPY",
+        min_profit_minor=3000,
+        extra_buy_components=(
+            PriceComponent(
+                component_id="ship-v",
+                kind="shipping",
+                direction="COST",
+                amount=parse_money("500", "JPY"),
+                quality="CONFIRMED",
+            ),
+        ),
+        now=now_dt,
+    )
+    assert ver_res["payload"]["verifiedAcquisition"] is True
+    assert ver_res["payload"]["decisionRisks"][0]["status"] == "ELIGIBLE"
+    assert ver_res["payload"]["decisionRisks"][0]["netPnl"]["worstMinor"] == "4500"
+    assert ver_res["payload"]["decisionRisks"][0]["meetsMinProfitConfirmed"] is True
+    assert len(ver_svc.store.list_reliability_receipts(p1)) == 2
 
     # Radar API route
     radar_res = client.post(
@@ -191,9 +251,11 @@ def test_tool_executor_runs_end_to_end_when_enabled(monkeypatch: pytest.MonkeyPa
     )
     assert out["untrustedData"] is True
     assert out["action"] == "analyze"
+    assert out["result"]["payload"]["unverifiedInput"] is True
     risk = out["result"]["payload"]["decisionRisks"][0]
-    assert risk["status"] == "ELIGIBLE"
-    assert risk["netPnl"]["worstMinor"] == "5000"
+    assert risk["status"] == "INSUFFICIENT_DATA"
+    assert risk["meetsMinProfitConfirmed"] is False
+    assert risk["netPnl"]["worstMinor"] is None
 
     # Cross-owner record injected inside tool args must fail closed.
     from aiagent_gateways.executors import ExecutorFailed

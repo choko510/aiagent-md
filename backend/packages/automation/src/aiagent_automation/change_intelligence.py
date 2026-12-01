@@ -65,6 +65,7 @@ DecisionOutcome = Literal[
 ]
 
 FreshnessStatus = Literal["fresh", "stale", "unverified", "not_modified", "failed"]
+ObservationProvenance = Literal["SERVER_OBSERVATION", "USER_PROVIDED"]
 
 _ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _CURRENCY_EXPONENTS: dict[str, int] = {
@@ -562,6 +563,7 @@ class ChangeSnapshot:
     clock_skew_tolerance_seconds: int = 60
     restore_incarnation: int = 1
     schema_version: str = "1.0"
+    provenance: ObservationProvenance = "USER_PROVIDED"
 
     def __post_init__(self) -> None:
         ensure_utc(self.retrieved_at, field_name="retrieved_at")
@@ -575,6 +577,30 @@ class ChangeSnapshot:
             raise ChangeValidationError("INVALID_MAX_FRESHNESS")
         if len(self.fields) > MAX_FIELDS_PER_SNAPSHOT:
             raise ChangeValidationError("TOO_MANY_FIELDS")
+        if self.provenance not in ("SERVER_OBSERVATION", "USER_PROVIDED"):
+            raise ChangeValidationError("INVALID_OBSERVATION_PROVENANCE")
+
+    def snapshot_digest(self) -> str:
+        """Deterministic SHA-256 of canonical snapshot content for idempotency conflict detection."""
+        return _sha256_json(
+            {
+                "schemaVersion": self.schema_version,
+                "watchId": self.watch_id,
+                "watchDefinitionRevision": self.watch_definition_revision,
+                "seriesKey": self.series_key.canonical_dict(),
+                "status": self.status,
+                "retrievedAt": self.retrieved_at.astimezone(UTC).isoformat(),
+                "observedAt": self.observed_at.astimezone(UTC).isoformat() if self.observed_at else None,
+                "sourceAt": self.source_at.astimezone(UTC).isoformat() if self.source_at else None,
+                "evidenceRef": self.evidence_ref,
+                "etagHash": self.etag_hash,
+                "rawHtmlSha256": self.raw_html_sha256,
+                "fields": [f.to_wire() for f in self.fields],
+                "noiseFields": list(self.noise_fields),
+                "errorCode": self.error_code,
+                "provenance": self.provenance,
+            }
+        )
 
 
 @dataclass(frozen=True)

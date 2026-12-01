@@ -67,7 +67,8 @@ def artgen_availability_decision(
     enabled_env: str | None = None,
     attested_worker_env: str | None = None,
 ) -> tuple[bool, str]:
-    """Default-off and production fail-closed availability policy."""
+    """Default-off and production hard-off fail-closed availability policy."""
+    del attested_worker_env  # bare env self-assertion must never unlock production
     enabled = (
         (enabled_env if enabled_env is not None else os.environ.get("AIAGENT_ARTIFACT_GEN_ENABLED", "0"))
         .strip()
@@ -77,17 +78,7 @@ def artgen_availability_decision(
         return False, "ARTGEN_DISABLED"
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
     if eff_profile == "production":
-        attested = (
-            (
-                attested_worker_env
-                if attested_worker_env is not None
-                else os.environ.get("AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER", "0")
-            )
-            .strip()
-            .lower()
-        )
-        if attested not in {"1", "true", "yes", "on"}:
-            return False, "ARTGEN_PRODUCTION_DISABLED"
+        return False, "ARTGEN_PRODUCTION_DISABLED"
     return True, "OK"
 
 

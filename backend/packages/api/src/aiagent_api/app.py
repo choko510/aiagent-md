@@ -480,9 +480,53 @@ def create_app(
                 {"browser storage key ring configured": _load_api_storage_keyring() is not None},
             )
         state["db"] = db or Database(config.secret("AIAGENT_API_DSN").reveal(), max_size=16, name="api")  # type: ignore[union-attr]
-        yield
-        if db is None:
-            state["db"].close()
+        from .event_routes import event_auto_worker_enabled
+
+        auto_worker_task: asyncio.Task[None] | None = None
+        if event_auto_worker_enabled():
+            from aiagent_event_ingestion import (
+                EventIngestionWorker,
+                PostgresEventIngestionStore,
+                load_secret_ring_from_env,
+            )
+            from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
+
+            async def _event_worker_loop() -> None:
+                worker_ref = event_ingestion_service.worker if event_ingestion_service is not None else None
+                while True:
+                    if event_ingestion_availability_decision(profile=config.profile())[0]:
+                        try:
+                            if worker_ref is not None:
+                                await asyncio.to_thread(worker_ref.run_once, batch=10)
+                            else:
+
+                                def _poll_pg_tenants() -> None:
+                                    ring = load_secret_ring_from_env(profile=config.profile())
+                                    pg_worker = EventIngestionWorker(
+                                        PostgresEventIngestionStore(state["db"], key_ring=ring)
+                                    )
+                                    with state["db"].conn() as c:
+                                        tenants = c.execute(
+                                            "SELECT id FROM agent.tenants WHERE disabled_at IS NULL"
+                                        ).fetchall()
+                                    for trow in tenants:
+                                        pg_worker.run_once(batch=10, tenant_id=str(trow["id"]))
+
+                                await asyncio.to_thread(_poll_pg_tenants)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.25)
+
+            auto_worker_task = asyncio.create_task(_event_worker_loop())
+
+        try:
+            yield
+        finally:
+            if auto_worker_task is not None:
+                auto_worker_task.cancel()
+                await asyncio.gather(auto_worker_task, return_exceptions=True)
+            if db is None:
+                state["db"].close()
 
     app = FastAPI(title="aiagent-md API", version="0.3.0", lifespan=lifespan)
     if config.profile() == "production":
@@ -544,6 +588,7 @@ def create_app(
     app.include_router(
         build_extraction_router(
             scope,
+            get_db=get_db,
             service=web_extraction_service,
             profile=config.profile(),
         )

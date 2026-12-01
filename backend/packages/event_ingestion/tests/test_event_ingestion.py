@@ -15,6 +15,8 @@ from aiagent_event_ingestion import (
     EventIngestionWorker,
     EventPayloadTooLargeError,
     EventSignatureError,
+    EventUnavailableError,
+    EventValidationError,
     FilterPredicate,
     FilterRules,
     GmailConnectorPollAdapter,
@@ -22,6 +24,7 @@ from aiagent_event_ingestion import (
     PollCoordinator,
     XConnectorPollAdapter,
     event_ingestion_availability_decision,
+    load_secret_ring_from_env,
     sign_github_body,
     sign_standard_webhook,
 )
@@ -423,3 +426,131 @@ def test_x_numeric_id_enforcement_gmail_fail_closed_and_production_gate(monkeypa
     )
     gm_res = GmailConnectorPollAdapter(authenticated=False).poll(gmail_sub, CursorState(), now=T0)
     assert gm_res.error_code == "AUTH_REQUIRED" and gm_res.events == []
+
+
+def test_scheme_separation_replay_dedupe_lease_fencing_and_secret_ring_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # T19: Non-test profiles (development & production) fail closed without configured secret ring.
+    monkeypatch.delenv("AIAGENT_EVENT_INGESTION_SECRET_KEYS", raising=False)
+    monkeypatch.delenv("AIAGENT_NOTIFICATION_SECRET_KEYS", raising=False)
+    for prof in ("development", "production"):
+        with pytest.raises(EventUnavailableError, match="EVENT_SECRET_KEY_UNAVAILABLE"):
+            load_secret_ring_from_env(profile=prof)
+    assert load_secret_ring_from_env(profile="test") is not None
+
+    store = InMemoryEventIngestionStore()
+    svc = EventIngestionService(store)
+
+    # T17: provider='webhook' MUST reject GitHub signature scheme and MUST require Webhook-Timestamp.
+    wh_sub, wh_secret = svc.create_subscription(
+        tenant_id=TENANT,
+        owner_user_id=USER_A,
+        workspace_id=WS_A,
+        provider="webhook",
+        provider_stable_identity="svc-strict",
+        goal_template="Handle webhook",
+        now=T0,
+    )
+    assert wh_secret is not None
+    svc.transition_status(
+        tenant_id=TENANT, owner_user_id=USER_A, subscription_id=wh_sub.subscription_id, action="enable", now=T0
+    )
+    wh_body = json.dumps({"actorId": "svc-strict", "text": "hello"}).encode("utf-8")
+    with pytest.raises(EventSignatureError, match="MISSING_DELIVERY_ID"):
+        svc.ingest_webhook(
+            wh_sub.subscription_ref,
+            raw_body=wh_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Delivery": "d1",
+                "X-Hub-Signature-256": sign_github_body(wh_secret, wh_body),
+            },
+            now=T0,
+        )
+    with pytest.raises(EventSignatureError, match="MISSING_TIMESTAMP"):
+        svc.ingest_webhook(
+            wh_sub.subscription_ref,
+            raw_body=wh_body,
+            headers={
+                "Content-Type": "application/json",
+                "Webhook-Id": "wh-no-ts",
+                "Webhook-Signature": sign_standard_webhook(wh_secret, "wh-no-ts", "0", wh_body),
+            },
+            now=T0,
+        )
+
+    # T17: provider='github' dedupes identical body replayed under a forged X-GitHub-Delivery inside replay window
+    # and rejects malformed GitHub event payload shapes.
+    gh_sub, gh_secret = svc.create_subscription(
+        tenant_id=TENANT,
+        owner_user_id=USER_A,
+        workspace_id=WS_A,
+        provider="github",
+        provider_stable_identity="octo/repo",
+        goal_template="Watch repo",
+        now=T0,
+    )
+    assert gh_secret is not None
+    svc.transition_status(
+        tenant_id=TENANT, owner_user_id=USER_A, subscription_id=gh_sub.subscription_id, action="enable", now=T0
+    )
+    bad_shape = json.dumps({"zen": "no ref or repo"}).encode("utf-8")
+    with pytest.raises(EventValidationError, match="GITHUB_EVENT_PAYLOAD_MISMATCH"):
+        svc.ingest_webhook(
+            gh_sub.subscription_ref,
+            raw_body=bad_shape,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "push",
+                "X-GitHub-Delivery": "bad-shape-1",
+                "X-Hub-Signature-256": sign_github_body(gh_secret, bad_shape),
+            },
+            now=T0,
+        )
+    gh_body = _github_push_body(message="release v2")
+    r_first = svc.ingest_webhook(
+        gh_sub.subscription_ref,
+        raw_body=gh_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "push",
+            "X-GitHub-Delivery": "gh-orig",
+            "X-Hub-Signature-256": sign_github_body(gh_secret, gh_body),
+        },
+        now=T0,
+    )
+    assert r_first.status == "accepted"
+    r_replay = svc.ingest_webhook(
+        gh_sub.subscription_ref,
+        raw_body=gh_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "push",
+            "X-GitHub-Delivery": "gh-forged-delivery-id",
+            "X-Hub-Signature-256": sign_github_body(gh_secret, gh_body),
+        },
+        now=T0 + timedelta(seconds=60),
+    )
+    assert r_replay.status == "duplicate"
+    assert r_replay.receipt.receipt_id == r_first.receipt.receipt_id
+
+    # T18: Wrong claim_owner or expired lease cannot settle receipt into Task dispatch.
+    claimed = store.claim_next_receipt(worker_id="w-1", lease_seconds=5.0, max_attempts=3, now=T0)
+    assert claimed is not None
+    assert (
+        store.settle_receipt_tx(
+            claimed, expected_lease_epoch=claimed.lease_epoch, expected_claim_owner="w-intruder", now=T0
+        )
+        is None
+    )
+    assert (
+        store.settle_receipt_tx(
+            claimed,
+            expected_lease_epoch=claimed.lease_epoch,
+            expected_claim_owner="w-1",
+            now=T0 + timedelta(seconds=10),
+        )
+        is None
+    )
+    assert len(store.submitted_tasks) == 0

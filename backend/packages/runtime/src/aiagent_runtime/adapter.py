@@ -37,6 +37,7 @@ from .agent import (
     format_multimodal_catalog,
     format_skill_catalog,
     from_neutral,
+    list_run_capabilities,
     list_run_connectors,
     list_run_multimodal_artifacts,
     list_run_skills,
@@ -241,6 +242,15 @@ class DeepAgentsRuntime:
             "on",
         }
         connectors = await list_run_connectors(rc) if connectors_enabled else []
+        any_cap_flag = any(
+            os.environ.get(var, "").strip().lower() in {"1", "true", "yes", "on"}
+            for var in (
+                "AIAGENT_ARTIFACT_GEN_ENABLED",
+                "AIAGENT_WEB_EXTRACTION_ENABLED",
+                "AIAGENT_INTELLIGENCE_ENABLED",
+            )
+        )
+        cap_tools = await list_run_capabilities(rc) if any_cap_flag else []
         # Context is opt-in per task (owner policy + Memory consent in the database).
         # An ineligible run keeps the ordinary path; an unresolved Context send
         # raises here and is never silently downgraded to model.complete.
@@ -263,6 +273,7 @@ class DeepAgentsRuntime:
             *([STUBS["skill_read"]] if skills else []),
             *([STUBS["ingest_file_readonly"]] if artifacts else []),
             *([STUBS["connector_invoke_readonly"]] if connectors else []),
+            *(STUBS[name] for name in cap_tools if name in STUBS),
         ]
         prompt_parts = [
             p

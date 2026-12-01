@@ -401,6 +401,28 @@ class ModelGateway:
         ).fetchone()
         return row is not None
 
+    def _next_wave_tool_allowed(self, c: Any, claim: Claim, workspace_id: str, tool_name: str) -> bool:
+        eff_profile = config.profile()
+        if tool_name == "generate_artifact":
+            from aiagent_artifact_generation.contracts import artgen_availability_decision
+
+            if not artgen_availability_decision(profile=eff_profile)[0]:
+                return False
+        elif tool_name == "web_extract_artifact":
+            from aiagent_web_extraction.service import web_extraction_availability_decision
+
+            if not web_extraction_availability_decision(profile=eff_profile)[0]:
+                return False
+        elif tool_name == "intelligence_analyze":
+            from aiagent_intelligence import intelligence_availability_decision
+
+            if not intelligence_availability_decision(profile=eff_profile)[0]:
+                return False
+        else:
+            return False
+        c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
+        return control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id)
+
     def _admit(
         self,
         req: SealedModelRequest,
@@ -468,6 +490,12 @@ class ModelGateway:
                     and self._connector_tool_allowed(c, req.claim, str(task["workspace_id"]))
                 ):
                     surface.add("connector_invoke_readonly")
+                if req.stream == "main":
+                    for cap_tool in ("generate_artifact", "web_extract_artifact", "intelligence_analyze"):
+                        if cap_tool in req.tools and self._next_wave_tool_allowed(
+                            c, req.claim, str(task["workspace_id"]), cap_tool
+                        ):
+                            surface.add(cap_tool)
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"

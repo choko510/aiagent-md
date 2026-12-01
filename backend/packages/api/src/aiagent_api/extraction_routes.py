@@ -11,7 +11,7 @@ import base64
 import json
 import threading
 from collections.abc import Callable
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any
 
 from aiagent_web_extraction import PARSER_NAME, PARSER_VERSION
 from aiagent_web_extraction.adapters import to_evidence_records, to_observation_records
@@ -24,6 +24,7 @@ from aiagent_web_extraction.contracts import (
 )
 from aiagent_web_extraction.service import (
     OwnerPrincipal,
+    PostgresWebArtifactStore,
     WebExtractionService,
     web_extraction_availability_decision,
 )
@@ -36,6 +37,7 @@ _MAX_JSON_BODY = 5 * 1024 * 1024  # allow up to 4 MiB HTML + JSON envelope overh
 def build_extraction_router(
     auth_scope: Callable[..., Any],
     *,
+    get_db: Callable[[], Any] | None = None,
     service: WebExtractionService | None = None,
     profile: str = "test",
 ) -> APIRouter:
@@ -51,7 +53,10 @@ def build_extraction_router(
             raise HTTPException(503, detail={"error": reason})
         with lock:
             if "service" not in holder:
-                holder["service"] = WebExtractionService()
+                if get_db is not None:
+                    holder["service"] = WebExtractionService(store=PostgresWebArtifactStore(get_db()))
+                else:
+                    holder["service"] = WebExtractionService()
             return holder["service"]
 
     async def _principal(s: Annotated[Any, Depends(auth_scope)]) -> OwnerPrincipal:
@@ -68,9 +73,19 @@ def build_extraction_router(
         return HTTPException(exc.http_status, detail=detail)
 
     async def _read_json(request: Request) -> dict[str, Any]:
-        raw = await request.body()
-        if len(raw) > _MAX_JSON_BODY:
-            raise HTTPException(413, detail={"error": "INPUT_TOO_LARGE"})
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > _MAX_JSON_BODY:
+                    raise HTTPException(413, detail={"error": "INPUT_TOO_LARGE"})
+            except ValueError:
+                raise HTTPException(400, detail={"error": "INVALID_CONTENT_LENGTH"}) from None
+        buf = bytearray()
+        async for chunk in request.stream():
+            if len(buf) + len(chunk) > _MAX_JSON_BODY:
+                raise HTTPException(413, detail={"error": "INPUT_TOO_LARGE"})
+            buf.extend(chunk)
+        raw = bytes(buf)
         try:
             data = json.loads(raw or b"{}")
         except ValueError:
@@ -143,8 +158,9 @@ def build_extraction_router(
         encoding = str(body["encoding"]) if isinstance(body.get("encoding"), str) else None
         fetched_at = str(body["fetchedAt"]) if isinstance(body.get("fetchedAt"), str) else None
         truncated = bool(body.get("truncated", False))
-        source_kind = str(body.get("sourceKind") or "stored_artifact")
-        if source_kind not in ("http_fetch", "browser_snapshot", "stored_artifact"):
+        # WEX-01: API admissions are strictly caller-supplied and cannot forge SERVER_FETCH/SERVER_BROWSER provenance.
+        requested_kind = body.get("sourceKind")
+        if requested_kind is not None and requested_kind not in ("user_upload", "stored_artifact"):
             raise HTTPException(422, detail={"error": "INVALID_SOURCE_KIND"})
 
         if isinstance(body.get("contentB64"), str):
@@ -166,7 +182,8 @@ def build_extraction_router(
                 fetched_at=fetched_at,
                 encoding=encoding,
                 truncated=truncated,
-                source_kind=cast(Literal["http_fetch", "browser_snapshot", "stored_artifact"], source_kind),
+                source_kind="user_upload",
+                provenance_kind="USER_PROVIDED",
             )
             if isinstance(body.get("sourceDigest"), str) and body["sourceDigest"] != artifact.source_digest:
                 raise WebExtractionError("SOURCE_DIGEST_MISMATCH", "declared sourceDigest mismatch", http_status=422)

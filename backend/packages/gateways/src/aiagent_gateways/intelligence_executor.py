@@ -108,6 +108,7 @@ class IntelligenceToolExecutor:
                 "tenant_id": principal.tenant_id,
                 "owner_user_id": principal.owner_user_id,
                 "workspace_id": principal.workspace_id,
+                "provenance": "USER_PROVIDED",
             }
             if "entity_kind" not in scoped and args.get("entityKind"):
                 scoped["entity_kind"] = args["entityKind"]

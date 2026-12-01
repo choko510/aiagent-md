@@ -147,6 +147,7 @@ class EventIngestionStore(Protocol):
         receipt_id: str,
         *,
         lease_epoch: int,
+        expected_claim_owner: str | None = None,
         error_code: str,
         retryable: bool,
         backoff_seconds: float,
@@ -158,6 +159,7 @@ class EventIngestionStore(Protocol):
         receipt: IngressReceipt,
         *,
         expected_lease_epoch: int,
+        expected_claim_owner: str | None = None,
         now: datetime | None = None,
     ) -> DispatchReceipt | None: ...
 
@@ -499,6 +501,18 @@ class InMemoryEventIngestionStore:
                 )
                 return existing.model_copy(deep=True), "conflict"
 
+            if receipt.provider == "github":
+                replay_cutoff = eval_now - timedelta(seconds=600)
+                for r in self._receipts.values():
+                    if (
+                        r.tenant_id == receipt.tenant_id
+                        and r.subscription_id == receipt.subscription_id
+                        and r.provider == "github"
+                        and r.body_sha256 == receipt.body_sha256
+                        and r.received_at >= replay_cutoff
+                    ):
+                        return r.model_copy(deep=True), "duplicate"
+
             day_start = eval_now.replace(hour=0, minute=0, second=0, microsecond=0)
             day_count = sum(
                 1
@@ -622,6 +636,7 @@ class InMemoryEventIngestionStore:
         receipt_id: str,
         *,
         lease_epoch: int,
+        expected_claim_owner: str | None = None,
         error_code: str,
         retryable: bool,
         backoff_seconds: float,
@@ -631,7 +646,14 @@ class InMemoryEventIngestionStore:
         with self._lock:
             key = (tenant_id, receipt_id)
             rec = self._receipts.get(key)
-            if rec is None or rec.state != "leased" or rec.lease_epoch != lease_epoch:
+            if (
+                rec is None
+                or rec.state != "leased"
+                or rec.lease_epoch != lease_epoch
+                or (expected_claim_owner is not None and rec.claim_owner != expected_claim_owner)
+                or rec.lease_expires_at is None
+                or rec.lease_expires_at <= eval_now
+            ):
                 return "STALE"
             if not retryable or rec.attempts >= rec.max_attempts:
                 self._receipts[key] = rec.model_copy(
@@ -660,13 +682,21 @@ class InMemoryEventIngestionStore:
         receipt: IngressReceipt,
         *,
         expected_lease_epoch: int,
+        expected_claim_owner: str | None = None,
         now: datetime | None = None,
     ) -> DispatchReceipt | None:
         eval_now = _utc(now)
         with self._lock:
             rkey = (receipt.tenant_id, receipt.receipt_id)
             cur_rec = self._receipts.get(rkey)
-            if cur_rec is None or cur_rec.state != "leased" or cur_rec.lease_epoch != expected_lease_epoch:
+            if (
+                cur_rec is None
+                or cur_rec.state != "leased"
+                or cur_rec.lease_epoch != expected_lease_epoch
+                or (expected_claim_owner is not None and cur_rec.claim_owner != expected_claim_owner)
+                or cur_rec.lease_expires_at is None
+                or cur_rec.lease_expires_at <= eval_now
+            ):
                 return None
 
             sub = self._subs.get((cur_rec.tenant_id, cur_rec.subscription_id))
@@ -1304,6 +1334,17 @@ class PostgresEventIngestionStore:
                 )
                 return ex_rec, "conflict"
 
+            if receipt.provider == "github":
+                replay = c.execute(
+                    "SELECT * FROM agent.event_ingress_receipts"
+                    " WHERE tenant_id=%s AND subscription_id=%s AND body_sha256=%s"
+                    " AND received_at >= now() - interval '600 seconds'"
+                    " ORDER BY received_at DESC LIMIT 1",
+                    (receipt.tenant_id, receipt.subscription_id, receipt.body_sha256),
+                ).fetchone()
+                if replay is not None:
+                    return _row_to_receipt(replay), "duplicate"
+
             cnt = c.execute(
                 "SELECT count(*) AS n FROM agent.event_ingress_receipts"
                 " WHERE tenant_id=%s AND subscription_id=%s AND committed_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
@@ -1447,17 +1488,21 @@ class PostgresEventIngestionStore:
         receipt_id: str,
         *,
         lease_epoch: int,
+        expected_claim_owner: str | None = None,
         error_code: str,
         retryable: bool,
         backoff_seconds: float,
         now: datetime | None = None,
     ) -> str:
         del now
+        owner_clause = " AND claim_owner=%s" if expected_claim_owner is not None else ""
+        owner_params: tuple[Any, ...] = (expected_claim_owner,) if expected_claim_owner is not None else ()
         with self._db.tx(tenant=tenant_id) as c:
             row = c.execute(
                 "SELECT attempts, max_attempts FROM agent.event_ingress_receipts"
-                " WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s FOR UPDATE",
-                (tenant_id, receipt_id, lease_epoch),
+                f" WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s{owner_clause}"
+                " AND lease_expires_at > clock_timestamp() FOR UPDATE",
+                (tenant_id, receipt_id, lease_epoch, *owner_params),
             ).fetchone()
             if row is None:
                 return "STALE"
@@ -1465,15 +1510,17 @@ class PostgresEventIngestionStore:
                 cur = c.execute(
                     "UPDATE agent.event_ingress_receipts SET state='dead_letter', claim_owner=NULL,"
                     " lease_expires_at=NULL, dead_lettered_at=now(), last_error_code=%s, updated_at=now()"
-                    " WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s",
-                    (error_code, tenant_id, receipt_id, lease_epoch),
+                    f" WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s{owner_clause}"
+                    " AND lease_expires_at > clock_timestamp()",
+                    (error_code, tenant_id, receipt_id, lease_epoch, *owner_params),
                 )
                 return "DEAD_LETTER" if cur.rowcount == 1 else "STALE"
             cur = c.execute(
                 "UPDATE agent.event_ingress_receipts SET state='pending', claim_owner=NULL, lease_expires_at=NULL,"
                 " next_retry_at=now() + make_interval(secs => %s), last_error_code=%s, updated_at=now()"
-                " WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s",
-                (max(0.0, backoff_seconds), error_code, tenant_id, receipt_id, lease_epoch),
+                f" WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s{owner_clause}"
+                " AND lease_expires_at > clock_timestamp()",
+                (max(0.0, backoff_seconds), error_code, tenant_id, receipt_id, lease_epoch, *owner_params),
             )
             return "RETRY" if cur.rowcount == 1 else "STALE"
 
@@ -1482,6 +1529,7 @@ class PostgresEventIngestionStore:
         receipt: IngressReceipt,
         *,
         expected_lease_epoch: int,
+        expected_claim_owner: str | None = None,
         now: datetime | None = None,
     ) -> DispatchReceipt | None:
         eval_now = _utc(now)
@@ -1491,10 +1539,17 @@ class PostgresEventIngestionStore:
                 (receipt.tenant_id, receipt.subscription_id),
             ).fetchone()
             rec_row = c.execute(
-                "SELECT * FROM agent.event_ingress_receipts WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                "SELECT *, (lease_expires_at > clock_timestamp()) AS lease_valid"
+                " FROM agent.event_ingress_receipts WHERE tenant_id=%s AND id=%s FOR UPDATE",
                 (receipt.tenant_id, receipt.receipt_id),
             ).fetchone()
-            if rec_row is None or rec_row["state"] != "leased" or int(rec_row["lease_epoch"]) != expected_lease_epoch:
+            if (
+                rec_row is None
+                or rec_row["state"] != "leased"
+                or int(rec_row["lease_epoch"]) != expected_lease_epoch
+                or (expected_claim_owner is not None and str(rec_row.get("claim_owner") or "") != expected_claim_owner)
+                or not bool(rec_row["lease_valid"])
+            ):
                 return None
 
             cur_rec = _row_to_receipt(rec_row)
@@ -1503,25 +1558,55 @@ class PostgresEventIngestionStore:
 
             if sub_row is None:
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", "SUBSCRIPTION_NOT_FOUND", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    "SUBSCRIPTION_NOT_FOUND",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
 
             sub = _row_to_subscription(sub_row)
             if sub.status != "enabled":
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", f"SUBSCRIPTION_{sub.status.upper()}", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    f"SUBSCRIPTION_{sub.status.upper()}",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
             if sub.generation != cur_rec.subscription_generation:
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", "GENERATION_MISMATCH", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    "GENERATION_MISMATCH",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
             if not control.scope_active(c, sub.tenant_id, sub.owner_user_id, sub.workspace_id):
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", "SCOPE_REVOKED", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    "SCOPE_REVOKED",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
             if cur_rec.restore_incarnation != current_inc:
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", "RESTORE_FENCED", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    "RESTORE_FENCED",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
 
             event = _event_from_receipt(cur_rec)
@@ -1533,7 +1618,13 @@ class PostgresEventIngestionStore:
                     else ("quarantined" if routing.decision == "quarantined" else "filtered_out")
                 )
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, d_kind, routing.reason_code, current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    d_kind,
+                    routing.reason_code,
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
 
             day_cnt = c.execute(
@@ -1544,7 +1635,13 @@ class PostgresEventIngestionStore:
             ).fetchone()
             if day_cnt is not None and int(day_cnt["n"]) >= sub.budget_cap.max_tasks_per_day:
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", "DAILY_TASK_BUDGET_EXCEEDED", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    "DAILY_TASK_BUDGET_EXCEEDED",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
 
             active_cnt = c.execute(
@@ -1555,8 +1652,17 @@ class PostgresEventIngestionStore:
             ).fetchone()
             if active_cnt is not None and int(active_cnt["n"]) >= sub.budget_cap.max_concurrent_tasks:
                 return self._pg_finalize_non_dispatch(
-                    c, cur_rec, expected_lease_epoch, "blocked", "CONCURRENT_TASK_LIMIT_EXCEEDED", current_inc
+                    c,
+                    cur_rec,
+                    expected_lease_epoch,
+                    "blocked",
+                    "CONCURRENT_TASK_LIMIT_EXCEEDED",
+                    current_inc,
+                    expected_claim_owner=expected_claim_owner,
                 )
+
+            owner_clause = " AND claim_owner=%s" if expected_claim_owner is not None else ""
+            owner_params: tuple[Any, ...] = (expected_claim_owner,) if expected_claim_owner is not None else ()
 
             idem_key = compute_dispatch_idempotency_key(
                 tenant_id=sub.tenant_id,
@@ -1572,11 +1678,14 @@ class PostgresEventIngestionStore:
                 (sub.tenant_id, idem_key, sub.subscription_id, sub.generation, cur_rec.provider, cur_rec.delivery_id),
             ).fetchone()
             if existing_disp is not None:
-                c.execute(
+                upd_dup = c.execute(
                     "UPDATE agent.event_ingress_receipts SET state='dispatched', claim_owner=NULL, lease_expires_at=NULL,"
-                    " updated_at=now() WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s",
-                    (sub.tenant_id, cur_rec.receipt_id, expected_lease_epoch),
+                    f" updated_at=now() WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s{owner_clause}"
+                    " AND lease_expires_at > clock_timestamp()",
+                    (sub.tenant_id, cur_rec.receipt_id, expected_lease_epoch, *owner_params),
                 )
+                if upd_dup.rowcount != 1:
+                    raise RuntimeError("INGRESS_LEASE_LOST")
                 return _row_to_dispatch(existing_disp)
 
             goal_text = build_bounded_task_goal(sub, event)
@@ -1618,8 +1727,9 @@ class PostgresEventIngestionStore:
             upd = c.execute(
                 "UPDATE agent.event_ingress_receipts SET state='dispatched', claim_owner=NULL, lease_expires_at=NULL,"
                 " last_error_code=NULL, updated_at=now()"
-                " WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s",
-                (sub.tenant_id, cur_rec.receipt_id, expected_lease_epoch),
+                f" WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s{owner_clause}"
+                " AND lease_expires_at > clock_timestamp()",
+                (sub.tenant_id, cur_rec.receipt_id, expected_lease_epoch, *owner_params),
             )
             if upd.rowcount != 1:
                 raise RuntimeError("INGRESS_LEASE_LOST")
@@ -1639,6 +1749,8 @@ class PostgresEventIngestionStore:
         decision: Literal["filtered_out", "blocked", "quarantined"],
         reason_code: str,
         current_inc: int,
+        *,
+        expected_claim_owner: str | None = None,
     ) -> DispatchReceipt | None:
         idem_key = compute_dispatch_idempotency_key(
             tenant_id=rec.tenant_id,
@@ -1647,6 +1759,17 @@ class PostgresEventIngestionStore:
             provider=rec.provider,
             delivery_id=rec.delivery_id,
         )
+        owner_clause = " AND claim_owner=%s" if expected_claim_owner is not None else ""
+        owner_params: tuple[Any, ...] = (expected_claim_owner,) if expected_claim_owner is not None else ()
+        upd = c.execute(
+            "UPDATE agent.event_ingress_receipts SET state=%s, claim_owner=NULL, lease_expires_at=NULL,"
+            " last_error_code=%s, updated_at=now()"
+            f" WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s{owner_clause}"
+            " AND lease_expires_at > clock_timestamp()",
+            (decision, reason_code, rec.tenant_id, rec.receipt_id, expected_lease_epoch, *owner_params),
+        )
+        if upd.rowcount != 1:
+            raise RuntimeError("INGRESS_LEASE_LOST")
         disp_row = c.execute(
             "INSERT INTO agent.event_dispatch_receipts(tenant_id, id, subscription_id, subscription_generation,"
             " subscription_revision, receipt_id, provider, delivery_id, idempotency_key, decision, reason_code,"
@@ -1668,14 +1791,6 @@ class PostgresEventIngestionStore:
                 current_inc,
             ),
         ).fetchone()
-        upd = c.execute(
-            "UPDATE agent.event_ingress_receipts SET state=%s, claim_owner=NULL, lease_expires_at=NULL,"
-            " last_error_code=%s, updated_at=now()"
-            " WHERE tenant_id=%s AND id=%s AND state='leased' AND lease_epoch=%s",
-            (decision, reason_code, rec.tenant_id, rec.receipt_id, expected_lease_epoch),
-        )
-        if upd.rowcount != 1:
-            return None
         if decision != "filtered_out":
             c.execute(
                 "UPDATE agent.event_subscriptions SET last_error_code=%s, updated_at=now()"

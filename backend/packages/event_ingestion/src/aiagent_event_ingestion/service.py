@@ -254,6 +254,14 @@ class EventIngestionService:
         if not isinstance(parsed, dict):
             raise EventValidationError("JSON_OBJECT_REQUIRED")
 
+        if sub.provider == "github":
+            if verified.event_type == "push" and not (
+                isinstance(parsed.get("ref"), str) or isinstance(parsed.get("repository"), dict)
+            ):
+                raise EventValidationError("GITHUB_EVENT_PAYLOAD_MISMATCH")
+            if verified.event_type == "release" and not isinstance(parsed.get("release"), dict):
+                raise EventValidationError("GITHUB_EVENT_PAYLOAD_MISMATCH")
+
         event = normalize_external_event(
             parsed,
             subscription=sub,

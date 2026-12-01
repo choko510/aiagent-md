@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from aiagent_core import config
 from aiagent_core.logging import redact as redact_secrets
 from aiagent_domain import sha256_hex
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -102,23 +101,13 @@ def event_ingestion_availability_decision(
     enabled: bool | None = None,
     allow_production: bool | None = None,
 ) -> tuple[bool, str]:
-    """Single fail-closed availability policy shared across API and EventIngestionService."""
+    """Single fail-closed availability policy: default-off and production hard-off."""
+    del allow_production  # bare env self-assertion must never unlock production
     is_enabled = event_ingestion_enabled() if enabled is None else enabled
     if not is_enabled:
         return False, "EVENT_INGESTION_DISABLED"
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
-        allow_prod = (
-            os.environ.get("AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION", "0").strip().lower()
-            in {"1", "true", "yes", "on"}
-            if allow_production is None
-            else allow_production
-        )
-        if allow_prod:
-            return True, "OK"
-        att = config.isolation_attestation()
-        if all(att.get(k) is True for k in config.REQUIRED_ATTESTATION):
-            return True, "OK"
         return False, "EVENT_INGESTION_PRODUCTION_DISABLED"
     return True, "OK"
 

@@ -436,20 +436,36 @@ def execute_discovery_plan(
         ref_rec, cmp = best_match
         buy_money = cand_rec.money()
         sell_money = ref_rec.money()
+        buy_confirmed = (
+            buy_money is not None
+            and cand_rec.provenance == "VERIFIED_ACQUISITION"
+            and cand_rec.price_role == "purchase_offer"
+        )
+        sell_confirmed = (
+            sell_money is not None
+            and ref_rec.provenance == "VERIFIED_ACQUISITION"
+            and ref_rec.price_role in {"buyback_quote", "net_payout"}
+        )
         buy_comp = PriceComponent(
             component_id=f"buy:{ckey[:16]}",
             kind="purchase",
             direction="COST",
             amount=buy_money,
-            quality="CONFIRMED" if buy_money is not None else "UNKNOWN",
+            quality="CONFIRMED" if buy_confirmed else ("ESTIMATE" if buy_money is not None else "UNKNOWN"),
             evidence_ref=cand_rec.evidence_ref,
         )
         sell_comp = PriceComponent(
             component_id=f"sell:{ckey[:16]}",
             kind="resale",
             direction="REVENUE",
-            amount=sell_money,
-            quality="CONFIRMED" if sell_money is not None else "UNKNOWN",
+            amount=sell_money if ref_rec.price_role in {"buyback_quote", "net_payout", "resale_estimate"} else None,
+            quality="CONFIRMED"
+            if sell_confirmed
+            else (
+                "ESTIMATE"
+                if (sell_money is not None and ref_rec.price_role in {"buyback_quote", "net_payout", "resale_estimate"})
+                else "UNKNOWN"
+            ),
             evidence_ref=ref_rec.evidence_ref,
         )
         risk_res: DecisionRiskResult = evaluate_decision_risk(
@@ -463,6 +479,8 @@ def execute_discovery_plan(
                 entity_id=f"ent:{cand_rec.entity_kind}:{cmp.pair_key[:16]}",
                 entity_mapping_revision=1,
                 identity_decision="MATCH",
+                stock_available=cand_rec.stock_available,
+                buyback_condition_verified=ref_rec.condition_verified,
                 buy_components=(buy_comp,),
                 sell_components=(sell_comp,),
                 min_profit_minor=plan.min_profit_minor,
@@ -471,7 +489,7 @@ def execute_discovery_plan(
             principal=principal,
             now=eval_now,
         )
-        if risk_res.status in {"ELIGIBLE", "CONDITIONAL"}:
+        if risk_res.status == "ELIGIBLE" and risk_res.quality == "CONFIRMED":
             verified.append(
                 RadarCandidateEntry(
                     candidate_key=ckey,

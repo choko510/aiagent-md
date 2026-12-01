@@ -13,6 +13,7 @@ from .contracts import (
     ExpectedFieldSpec,
     ExtractRequest,
     ExtractResult,
+    ProvenanceKind,
     ResponseArtifact,
     SelectorQuery,
     WebExtractionError,
@@ -25,6 +26,7 @@ def from_http_fetch_response(
     response: Any,
     *,
     artifact_id: str | None = None,
+    provenance_kind: ProvenanceKind = "USER_PROVIDED",
     expected_fields: tuple[ExpectedFieldSpec, ...] = (),
     selectors: tuple[SelectorQuery, ...] = (),
     locale_hint: str | None = None,
@@ -74,6 +76,7 @@ def from_http_fetch_response(
         truncated=truncated,
         artifact_id=artifact_id,
         source_kind="http_fetch",
+        provenance_kind=provenance_kind,
     )
     return ExtractRequest(
         artifact=artifact,
@@ -93,6 +96,7 @@ def from_browser_snapshot(
     base_url: str | None = None,
     html_bytes: bytes | None = None,
     artifact_id: str | None = None,
+    provenance_kind: ProvenanceKind = "USER_PROVIDED",
     expected_fields: tuple[ExpectedFieldSpec, ...] = (),
     selectors: tuple[SelectorQuery, ...] = (),
     char_budget: int = 16_384,
@@ -132,6 +136,7 @@ def from_browser_snapshot(
         truncated=truncated,
         artifact_id=artifact_id,
         source_kind="browser_snapshot",
+        provenance_kind=provenance_kind,
     )
     return ExtractRequest(
         artifact=artifact,
@@ -219,7 +224,10 @@ def to_observation_records(
                 "sourceLayer": f.source_layer,
                 "extractorName": result.parser_name,
                 "extractorVersion": result.parser_version,
-                "verified": f.verified,
+                "provenanceKind": result.provenance_kind,
+                "verifiedLocator": f.verified,
+                "verifiedAcquisition": result.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER"),
+                "verified": bool(f.verified and result.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")),
                 "unknownReason": f.unknown_reason,
                 "locator": web_locator,
                 "untrustedData": True,
@@ -234,8 +242,10 @@ def to_evidence_records(
     artifact_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Project verified/unverified extracted fields into grounded Evidence citation entries."""
+    verified_acq = result.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")
     out: list[dict[str, Any]] = []
     for f in result.fields:
+        eff_verified = bool(f.verified and verified_acq)
         out.append(
             {
                 "artifactId": artifact_id,
@@ -251,8 +261,13 @@ def to_evidence_records(
                 "sourceDigest": f.source_digest,
                 "baseUrl": result.base_url,
                 "fetchedAt": result.fetched_at,
-                "verified": f.verified,
-                "verification": "verified" if f.verified else "unverified",
+                "provenanceKind": result.provenance_kind,
+                "verifiedLocator": f.verified,
+                "verifiedAcquisition": verified_acq,
+                "verified": eff_verified,
+                "verification": (
+                    "verified" if eff_verified else ("locator_only_unverified_source" if f.verified else "unverified")
+                ),
                 "unknownReason": f.unknown_reason,
                 "locator": f.locator.to_dict() if f.locator is not None else None,
                 "untrustedData": True,

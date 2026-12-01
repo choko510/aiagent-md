@@ -118,18 +118,28 @@ class ArtifactGenToolExecutor:
                 raise ExecutorFailed("SCOPE_REVOKED")
 
         principal = Principal(claim.tenant_id, claim.owner_user_id, workspace_id)
+
+        def _pre_commit_fence() -> None:
+            with self.db.tx(tenant=claim.tenant_id) as c:
+                try:
+                    control.check_current(c, claim, for_update=True)
+                except control.ControlError as exc:
+                    raise ArtifactGenError(exc.code, "run fence no longer current", http_status=409) from exc
+                if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+                    raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
+
         try:
             req = GenerationRequestV1(
                 format=args["format"],
                 fileName=args["fileName"],
                 plan=args["plan"],
                 parentArtifactId=args.get("parentArtifactId"),
-                idempotencyKey=args.get("idempotencyKey") or f"tool:{effect_key}",
+                idempotencyKey=f"tool:{effect_key}",
                 taskId=claim.task_id,
                 runId=claim.run_id,
             )
             svc = self._get_service()
-            result = svc.generate(principal, req)
+            result = svc.generate(principal, req, pre_commit_fence=_pre_commit_fence)
         except ArtifactGenError as exc:
             raise ExecutorFailed(f"{exc.code}: {exc.message}"[:120]) from exc
         except Exception as exc:

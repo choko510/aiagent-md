@@ -128,6 +128,7 @@ def _bind_records(raw_list: list[dict[str, Any]], principal: Principal) -> list[
             "tenant_id": principal.tenant_id,
             "owner_user_id": principal.owner_user_id,
             "workspace_id": principal.workspace_id,
+            "provenance": "USER_PROVIDED",
         }
         try:
             out.append(SourceRecord.model_validate(scoped))

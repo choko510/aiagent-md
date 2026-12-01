@@ -111,7 +111,13 @@ def test_http_fixture_fetch_once_then_extract_offline_returns_grounded_evidence(
         assert extracted["artifactId"] == artifact_id
         assert extracted["sourceDigest"] == fetched["contentSha256"]
         assert any(c["role"] == "item_price" for c in extracted["contradictions"])
-        assert any(ev["verified"] is True and ev["role"] == "shipping_fee" for ev in extracted["evidence"])
+        assert any(
+            ev["verified"] is True
+            and ev["verifiedAcquisition"] is True
+            and ev["provenanceKind"] == "SERVER_FETCH"
+            and ev["role"] == "shipping_fee"
+            for ev in extracted["evidence"]
+        )
 
         # Cross-owner access via executor must fail closed
         other_ctx = {**ctx, "owner_user_id": "01940000-0000-7000-8000-000000009999"}
@@ -172,13 +178,41 @@ def test_api_extraction_routes_owner_scoped_and_cancel(monkeypatch: pytest.Monke
             },
         )
         assert admitted.status_code == 201
+        assert admitted.json()["provenanceKind"] == "USER_PROVIDED"
+        assert admitted.json()["sourceKind"] == "user_upload"
         aid = admitted.json()["artifactId"]
+
+        # Spoofing http_fetch provenance over public API is rejected (422).
+        spoofed = client.post(
+            "/v1/web-extraction/artifacts",
+            json={
+                "baseUrl": "https://shop.example.test/item/7",
+                "sourceKind": "http_fetch",
+                "html": "<html><body>100円</body></html>",
+            },
+        )
+        assert spoofed.status_code == 422
+
+        # Streaming body cap rejects > 5 MiB payload with 413.
+        oversized = client.post(
+            "/v1/web-extraction/artifacts",
+            content=b"{" + (b" " * (5 * 1024 * 1024 + 32)) + b"}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert oversized.status_code == 413
 
         extracted = client.post(f"/v1/web-extraction/artifacts/{aid}/extract", json={})
         assert extracted.status_code == 200
         body = extracted.json()
         assert body["untrustedData"] is True
+        assert body["provenanceKind"] == "USER_PROVIDED"
         assert any(f["role"] == "item_price" and f["normalizedValue"] == "1280" for f in body["fields"])
+        price_ev = next(e for e in body["evidence"] if e["role"] == "item_price")
+        assert price_ev["provenanceKind"] == "USER_PROVIDED"
+        assert price_ev["verifiedAcquisition"] is False
+        assert price_ev["verifiedLocator"] is True
+        assert price_ev["verified"] is False
+        assert price_ev["verification"] == "locator_only_unverified_source"
 
         # Job create -> cancel -> run stays CANCELLED
         job_resp = client.post("/v1/web-extraction/jobs", json={"artifactId": aid})

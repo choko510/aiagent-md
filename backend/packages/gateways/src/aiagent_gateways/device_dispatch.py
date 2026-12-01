@@ -11,7 +11,6 @@ import hashlib
 import json
 import secrets
 import time
-import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -289,10 +288,24 @@ class ActiveDeviceRegistry:
         if not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 120:
             raise DeviceOutcomeUnknown("MISSING_VALID_DEVICE_RECEIPT")
         intent_id = str(envelope.get("toolIntentId") or "")
+        expected_dispatch_id = str(envelope.get("dispatchId") or "")
+        if res.get("toolIntentId") is not None and str(res.get("toolIntentId")) != intent_id:
+            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+        if (
+            res.get("dispatchId") is not None
+            and expected_dispatch_id
+            and str(res.get("dispatchId")) != expected_dispatch_id
+        ):
+            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
         if intent_id:
             await self.record_receipt(
                 tenant_id,
                 intent_id,
-                {"sent": True, "receipt": receipt, "deviceId": device_id, "dispatchId": str(uuid.uuid4())},
+                {
+                    "sent": True,
+                    "receipt": receipt,
+                    "deviceId": device_id,
+                    "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
+                },
             )
         return res

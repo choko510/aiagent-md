@@ -83,6 +83,7 @@ class GenerationJobRecord:
     error_code: str | None
     created_at: str
     updated_at: str
+    request_digest: str | None = None
 
 
 def load_artgen_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
@@ -264,7 +265,8 @@ class ArtifactGenStore(Protocol):
         idempotency_key: str | None,
         task_id: str | None,
         run_id: str | None,
-    ) -> GenerationJobRecord: ...
+        request_digest: str | None = None,
+    ) -> tuple[GenerationJobRecord, bool]: ...
 
     def finish_job_failed(
         self,
@@ -282,7 +284,7 @@ class ArtifactGenStore(Protocol):
         job_id: str,
         artifact_id: str,
         version_group_id: str,
-        version_number: int,
+        version_number: int | None,
         parent_artifact_id: str | None,
         fmt: ArtifactFormat,
         mime_type: str,
@@ -351,15 +353,29 @@ class InMemoryArtifactGenStore:
         idempotency_key: str | None,
         task_id: str | None,
         run_id: str | None,
-    ) -> GenerationJobRecord:
+        request_digest: str | None = None,
+    ) -> tuple[GenerationJobRecord, bool]:
         now = utc_now_iso()
         with self._lock:
             if idempotency_key is not None:
                 existing_id = self._idem.get((p.tenant_id, p.owner_user_id, idempotency_key))
                 if existing_id is not None:
-                    existing = self._owned_job(p, self._jobs.get((p.tenant_id, existing_id)))
-                    if existing is not None:
-                        return existing
+                    raw_existing = self._jobs.get((p.tenant_id, existing_id))
+                    if (
+                        raw_existing is None
+                        or raw_existing.workspace_id != p.workspace_id
+                        or (
+                            raw_existing.request_digest is not None
+                            and request_digest is not None
+                            and raw_existing.request_digest != request_digest
+                        )
+                    ):
+                        raise ArtifactGenError(
+                            "IDEMPOTENCY_KEY_CONFLICT",
+                            "idempotency key bound to different workspace or payload",
+                            http_status=409,
+                        )
+                    return raw_existing, False
             job = GenerationJobRecord(
                 id=job_id,
                 tenant_id=p.tenant_id,
@@ -375,11 +391,12 @@ class InMemoryArtifactGenStore:
                 error_code=None,
                 created_at=now,
                 updated_at=now,
+                request_digest=request_digest,
             )
             self._jobs[(p.tenant_id, job_id)] = job
             if idempotency_key is not None:
                 self._idem[(p.tenant_id, p.owner_user_id, idempotency_key)] = job_id
-            return job
+            return job, True
 
     def finish_job_failed(
         self,
@@ -395,6 +412,12 @@ class InMemoryArtifactGenStore:
             existing = self._owned_job(p, self._jobs.get((p.tenant_id, job_id)))
             if existing is None:
                 raise ArtifactGenError("ARTIFACT_NOT_FOUND", "generation job not found", http_status=404)
+            if existing.status != "running":
+                raise ArtifactGenError(
+                    "JOB_STATE_CONFLICT",
+                    f"cannot mark job status={existing.status} as {status}",
+                    http_status=409,
+                )
             updated = GenerationJobRecord(
                 id=existing.id,
                 tenant_id=existing.tenant_id,
@@ -410,6 +433,7 @@ class InMemoryArtifactGenStore:
                 error_code=error_code,
                 created_at=existing.created_at,
                 updated_at=utc_now_iso(),
+                request_digest=existing.request_digest,
             )
             self._jobs[(p.tenant_id, job_id)] = updated
             return updated
@@ -421,7 +445,7 @@ class InMemoryArtifactGenStore:
         job_id: str,
         artifact_id: str,
         version_group_id: str,
-        version_number: int,
+        version_number: int | None,
         parent_artifact_id: str | None,
         fmt: ArtifactFormat,
         mime_type: str,
@@ -444,6 +468,25 @@ class InMemoryArtifactGenStore:
             job = self._owned_job(p, self._jobs.get((p.tenant_id, job_id)))
             if job is None:
                 raise ArtifactGenError("ARTIFACT_NOT_FOUND", "generation job not found", http_status=404)
+            if job.status != "running":
+                raise ArtifactGenError(
+                    "JOB_STATE_CONFLICT",
+                    f"cannot commit artifact for job status={job.status}",
+                    http_status=409,
+                )
+            eff_version = (
+                version_number
+                if version_number is not None
+                else max(
+                    (
+                        r.version_number
+                        for r in self._artifacts.values()
+                        if self._owned_art(p, r) is not None and r.version_group_id == version_group_id
+                    ),
+                    default=0,
+                )
+                + 1
+            )
             rec = GeneratedArtifactRecord(
                 id=artifact_id,
                 tenant_id=p.tenant_id,
@@ -452,7 +495,7 @@ class InMemoryArtifactGenStore:
                 task_id=task_id,
                 run_id=run_id,
                 version_group_id=version_group_id,
-                version_number=version_number,
+                version_number=eff_version,
                 parent_artifact_id=parent_artifact_id,
                 format=fmt,
                 mime_type=mime_type,
@@ -487,6 +530,7 @@ class InMemoryArtifactGenStore:
                 error_code=None,
                 created_at=job.created_at,
                 updated_at=now,
+                request_digest=job.request_digest,
             )
             return rec
 
@@ -603,6 +647,7 @@ def _row_to_artifact(row: dict[str, Any]) -> GeneratedArtifactRecord:
 
 
 def _row_to_job(row: dict[str, Any]) -> GenerationJobRecord:
+    raw_dig = row.get("request_digest")
     return GenerationJobRecord(
         id=str(row["id"]),
         tenant_id=str(row["tenant_id"]),
@@ -618,11 +663,12 @@ def _row_to_job(row: dict[str, Any]) -> GenerationJobRecord:
         error_code=str(row["error_code"]) if row.get("error_code") is not None else None,
         created_at=_iso(row["created_at"]),
         updated_at=_iso(row["updated_at"]),
+        request_digest=str(raw_dig).strip() if raw_dig is not None else None,
     )
 
 
 class PostgresArtifactGenStore:
-    """Owner-fenced PostgreSQL store aligned with migration 0033_artifact_generation."""
+    """Owner-fenced PostgreSQL store aligned with migration 0034_artifact_generation & 0039."""
 
     def __init__(self, db: Any) -> None:
         self._db = db
@@ -637,20 +683,55 @@ class PostgresArtifactGenStore:
         idempotency_key: str | None,
         task_id: str | None,
         run_id: str | None,
-    ) -> GenerationJobRecord:
+        request_digest: str | None = None,
+    ) -> tuple[GenerationJobRecord, bool]:
         with self._db.tx(tenant=p.tenant_id) as c:
             if idempotency_key is not None:
+                row = c.execute(
+                    "INSERT INTO agent.generated_artifact_jobs"
+                    " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, idempotency_key, request_digest, format, parent_artifact_id, status)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'running')"
+                    " ON CONFLICT (tenant_id, owner_user_id, idempotency_key) DO NOTHING"
+                    " RETURNING *",
+                    (
+                        p.tenant_id,
+                        job_id,
+                        p.owner_user_id,
+                        p.workspace_id,
+                        task_id,
+                        run_id,
+                        idempotency_key,
+                        request_digest,
+                        fmt,
+                        parent_artifact_id,
+                    ),
+                ).fetchone()
+                if row is not None:
+                    return _row_to_job(row), True
                 existing = c.execute(
                     "SELECT * FROM agent.generated_artifact_jobs"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND idempotency_key=%s",
-                    (p.tenant_id, p.owner_user_id, p.workspace_id, idempotency_key),
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND idempotency_key=%s",
+                    (p.tenant_id, p.owner_user_id, idempotency_key),
                 ).fetchone()
-                if existing is not None:
-                    return _row_to_job(existing)
+                if existing is None or str(existing["workspace_id"]) != p.workspace_id:
+                    raise ArtifactGenError(
+                        "IDEMPOTENCY_KEY_CONFLICT",
+                        "idempotency key bound to different workspace or payload",
+                        http_status=409,
+                    )
+                ex_dig = str(existing["request_digest"]).strip() if existing.get("request_digest") is not None else None
+                if ex_dig is not None and request_digest is not None and ex_dig != request_digest:
+                    raise ArtifactGenError(
+                        "IDEMPOTENCY_KEY_CONFLICT",
+                        "idempotency key bound to different workspace or payload",
+                        http_status=409,
+                    )
+                return _row_to_job(existing), False
+
             row = c.execute(
                 "INSERT INTO agent.generated_artifact_jobs"
-                " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, idempotency_key, format, parent_artifact_id, status)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'running')"
+                " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, idempotency_key, request_digest, format, parent_artifact_id, status)"
+                " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,'running')"
                 " RETURNING *",
                 (
                     p.tenant_id,
@@ -659,12 +740,12 @@ class PostgresArtifactGenStore:
                     p.workspace_id,
                     task_id,
                     run_id,
-                    idempotency_key,
+                    request_digest,
                     fmt,
                     parent_artifact_id,
                 ),
             ).fetchone()
-            return _row_to_job(row)
+            return _row_to_job(row), True
 
     def finish_job_failed(
         self,
@@ -680,13 +761,24 @@ class PostgresArtifactGenStore:
             row = c.execute(
                 "UPDATE agent.generated_artifact_jobs"
                 " SET status=%s, artifact_id=NULL, error_code=%s, updated_at=now()"
-                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s AND status='running'"
                 " RETURNING *",
                 (status, error_code, p.tenant_id, job_id, p.owner_user_id, p.workspace_id),
             ).fetchone()
-            if row is None:
+            if row is not None:
+                return _row_to_job(row)
+            existing = c.execute(
+                "SELECT status FROM agent.generated_artifact_jobs"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                (p.tenant_id, job_id, p.owner_user_id, p.workspace_id),
+            ).fetchone()
+            if existing is None:
                 raise ArtifactGenError("ARTIFACT_NOT_FOUND", "generation job not found", http_status=404)
-            return _row_to_job(row)
+            raise ArtifactGenError(
+                "JOB_STATE_CONFLICT",
+                f"cannot mark job status={existing['status']} as {status}",
+                http_status=409,
+            )
 
     def commit_artifact(
         self,
@@ -695,7 +787,7 @@ class PostgresArtifactGenStore:
         job_id: str,
         artifact_id: str,
         version_group_id: str,
-        version_number: int,
+        version_number: int | None,
         parent_artifact_id: str | None,
         fmt: ArtifactFormat,
         mime_type: str,
@@ -716,6 +808,34 @@ class PostgresArtifactGenStore:
         from psycopg.types.json import Jsonb
 
         with self._db.tx(tenant=p.tenant_id) as c:
+            job_row = c.execute(
+                "SELECT status FROM agent.generated_artifact_jobs"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s"
+                " FOR UPDATE",
+                (p.tenant_id, job_id, p.owner_user_id, p.workspace_id),
+            ).fetchone()
+            if job_row is None:
+                raise ArtifactGenError("ARTIFACT_NOT_FOUND", "generation job not found", http_status=404)
+            if str(job_row["status"]) != "running":
+                raise ArtifactGenError(
+                    "JOB_STATE_CONFLICT",
+                    f"cannot commit artifact for job status={job_row['status']}",
+                    http_status=409,
+                )
+
+            eff_version = version_number
+            if eff_version is None:
+                c.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"artgen-ver:{p.tenant_id}:{version_group_id}",),
+                )
+                ver_row = c.execute(
+                    "SELECT COALESCE(MAX(version_number), 0) + 1 AS v FROM agent.generated_artifacts"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND version_group_id=%s",
+                    (p.tenant_id, p.owner_user_id, p.workspace_id, version_group_id),
+                ).fetchone()
+                eff_version = int(ver_row["v"])
+
             row = c.execute(
                 "INSERT INTO agent.generated_artifacts"
                 " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, version_group_id, version_number,"
@@ -731,7 +851,7 @@ class PostgresArtifactGenStore:
                     task_id,
                     run_id,
                     version_group_id,
-                    version_number,
+                    eff_version,
                     parent_artifact_id,
                     fmt,
                     mime_type,
@@ -748,12 +868,16 @@ class PostgresArtifactGenStore:
                     expires_at,
                 ),
             ).fetchone()
-            c.execute(
+            upd = c.execute(
                 "UPDATE agent.generated_artifact_jobs"
                 " SET status='done', artifact_id=%s, error_code=NULL, updated_at=now()"
-                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s",
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s AND status='running'",
                 (artifact_id, p.tenant_id, job_id, p.owner_user_id, p.workspace_id),
             )
+            if upd.rowcount != 1:
+                raise ArtifactGenError(
+                    "JOB_STATE_CONFLICT", "job state changed concurrently during commit", http_status=409
+                )
             return _row_to_artifact(row)
 
     def get_artifact(self, p: Principal, artifact_id: str) -> GeneratedArtifactRecord | None:

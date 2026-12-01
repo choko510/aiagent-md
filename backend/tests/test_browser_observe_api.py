@@ -809,3 +809,151 @@ def test_cookie_csrf_enforcement_and_no_secret_leakage(monkeypatch: pytest.Monke
             meta, _ = _decode_binary_frame(ws.receive_bytes())
             assert "opaque_param_value" not in json.dumps(meta)
             assert meta["safeOrigin"] == "fixture://alpha.test"
+
+
+def test_blo02_pre_send_drops_mismatched_tab_or_stale_page_generation_and_blo01_unwired_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from aiagent_api.browser_observe_routes import build_browser_observe_router
+    from aiagent_browser.contracts import CapturedFrame
+    from aiagent_browser.live_observe import ObserveEvent
+    from fastapi import FastAPI
+
+    h = _make_harness(monkeypatch, enabled=True)
+    sid1 = h["sid1"]
+    asyncio.run(h["worker"].start(sid1))
+    h["worker"].tabs[sid1]["tab-1"]["url"] = "fixture://alpha.test/page"
+    h["worker"].tabs[sid1]["tab-1"]["html"] = "<h1>Tab1</h1>"
+    h["worker"].tabs[sid1]["tab-1"]["page_generation"] = 5
+    h["mgr"].attach_session(sid1, tab_id="tab-1", page_generation=5)
+
+    with TestClient(h["app"]) as client:
+        c = client.post(f"/v1/browser/sessions/{sid1}/observations", headers=h["hdr_a"], json={"fps": 5.0})
+        assert c.status_code == 201
+        assert c.json()["pageGeneration"] == 5
+        sub_id = c.json()["subscriptionId"]
+        ticket = c.json()["ticket"]
+
+        with client.websocket_connect(
+            c.json()["wsPath"],
+            subprotocols=["aiagent-observe-v1", f"observe-ticket.{ticket}"],
+        ) as ws:
+            assert ws.receive_json()["state"] == "CONNECTING"
+            viewer = h["mgr"].get_viewer(sub_id)
+            assert viewer is not None
+            viewer.max_queue_size = 10
+            now_iso = datetime.now(UTC).isoformat()
+            wrong_tab_frame = CapturedFrame(
+                session_id=sid1,
+                tab_id="tab-999",
+                frame_seq=901,
+                captured_at=now_iso,
+                width=320,
+                height=240,
+                mime_type="image/jpeg",
+                session_generation=1,
+                page_generation=5,
+                privacy_state="ALLOW",
+                safe_origin="fixture://alpha.test",
+                data=b"\xff\xd8\xff\xe0wrong-tab\xff\xd9",
+            )
+            stale_gen_frame = CapturedFrame(
+                session_id=sid1,
+                tab_id="tab-1",
+                frame_seq=902,
+                captured_at=now_iso,
+                width=320,
+                height=240,
+                mime_type="image/jpeg",
+                session_generation=1,
+                page_generation=4,
+                privacy_state="ALLOW",
+                safe_origin="fixture://alpha.test",
+                data=b"\xff\xd8\xff\xe0stale-gen\xff\xd9",
+            )
+            good_frame = CapturedFrame(
+                session_id=sid1,
+                tab_id="tab-1",
+                frame_seq=903,
+                captured_at=now_iso,
+                width=320,
+                height=240,
+                mime_type="image/jpeg",
+                session_generation=1,
+                page_generation=5,
+                privacy_state="ALLOW",
+                safe_origin="fixture://alpha.test",
+                data=b"\xff\xd8\xff\xe0good-frame\xff\xd9",
+            )
+            viewer.push_frame(
+                ObserveEvent(
+                    kind="frame",
+                    state="LIVE",
+                    tab_id="tab-999",
+                    session_generation=1,
+                    page_generation=5,
+                    timestamp=now_iso,
+                    frame=wrong_tab_frame,
+                )
+            )
+            viewer.push_frame(
+                ObserveEvent(
+                    kind="frame",
+                    state="LIVE",
+                    tab_id="tab-1",
+                    session_generation=1,
+                    page_generation=4,
+                    timestamp=now_iso,
+                    frame=stale_gen_frame,
+                )
+            )
+            viewer.push_frame(
+                ObserveEvent(
+                    kind="frame",
+                    state="LIVE",
+                    tab_id="tab-1",
+                    session_generation=1,
+                    page_generation=5,
+                    timestamp=now_iso,
+                    frame=good_frame,
+                )
+            )
+
+            seen_seqs: list[int] = []
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                msg = ws.receive()
+                if msg.get("bytes"):
+                    meta, _ = _decode_binary_frame(msg["bytes"])
+                    seen_seqs.append(meta["frameSeq"])
+                    if meta["frameSeq"] >= 903:
+                        break
+            assert 901 not in seen_seqs
+            assert 902 not in seen_seqs
+            assert 903 in seen_seqs
+
+    # BLO-01: manager=None explicitly reports BROWSER_WORKER_OBSERVE_UNWIRED.
+    unwired_app = FastAPI()
+    unwired_hub = BrowserObserveHub(manager=None, admission_lookup=h["hub"].admission_lookup)
+    unwired_app.include_router(
+        build_browser_observe_router(
+            get_db=lambda: h["db"],
+            scope_dep=lambda: SimpleNamespace(
+                tenant_id=h["snaps"][sid1].tenant_id,
+                user_id=h["snaps"][sid1].owner_user_id,
+                workspace_id=h["snaps"][sid1].workspace_id,
+            ),
+            hub=unwired_hub,
+            enabled=lambda: True,
+            profile="development",
+        )
+    )
+    with TestClient(unwired_app) as uw_client:
+        st = uw_client.get(f"/v1/browser/sessions/{sid1}/live-observation")
+        assert st.status_code == 200
+        assert st.json()["observationAvailable"] is False
+        assert st.json()["blockReason"] == "BROWSER_WORKER_OBSERVE_UNWIRED"

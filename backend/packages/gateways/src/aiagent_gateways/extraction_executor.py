@@ -20,6 +20,7 @@ from aiagent_web_extraction.contracts import (
 )
 from aiagent_web_extraction.service import (
     OwnerPrincipal,
+    PostgresWebArtifactStore,
     WebExtractionService,
     web_extraction_availability_decision,
 )
@@ -37,7 +38,12 @@ class WebExtractionToolExecutor:
         service: WebExtractionService | None = None,
     ) -> None:
         self.db = db
-        self.service = service or WebExtractionService()
+        if service is not None:
+            self.service = service
+        elif db is not None:
+            self.service = WebExtractionService(store=PostgresWebArtifactStore(db))
+        else:
+            self.service = WebExtractionService()
         self.context: dict[str, dict[str, Any]] = {}
 
     def destination(self) -> Destination | None:
@@ -85,7 +91,7 @@ class WebExtractionToolExecutor:
         if not ctx or not {"tenant_id", "owner_user_id", "task_id"}.issubset(ctx):
             return None
         principal, _ = self._resolve_principal(ctx, for_update=False)
-        req = from_http_fetch_response(response)
+        req = from_http_fetch_response(response, provenance_kind="SERVER_FETCH")
         stored = self.service.register_artifact(principal, req.artifact)
         return stored.artifact_id
 

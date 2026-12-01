@@ -15,6 +15,7 @@ from aiagent_automation.change_adapters import (
 )
 from aiagent_automation.change_intelligence import (
     ArticleValue,
+    ChangeAccessError,
     ChangeBaseline,
     ChangePolicy,
     ChangeSeriesKey,
@@ -23,6 +24,7 @@ from aiagent_automation.change_intelligence import (
     ChangeVersionConflict,
     FieldObservation,
     MoneyValue,
+    ObservationProvenance,
     StockValue,
     StructuredAttributesValue,
     ValidityPeriodValue,
@@ -83,6 +85,7 @@ def _price_snap(
     currency: str = "JPY",
     restore_incarnation: int = 1,
     watch_rev: int = 1,
+    provenance: ObservationProvenance = "SERVER_OBSERVATION",
 ) -> ChangeSnapshot:
     sk = series or _series(currency=currency)
     fields = (
@@ -113,6 +116,7 @@ def _price_snap(
         etag_hash=etag_hash,
         fields=fields,
         restore_incarnation=restore_incarnation,
+        provenance=provenance,
     )
 
 
@@ -237,6 +241,8 @@ def test_html_noise_only_triggers_zero_even_when_raw_html_changes() -> None:
     )
     assert snap1.raw_html_sha256 != snap2.raw_html_sha256
     assert snap1.source_url_redacted == "https://shop.example.jp/item?token=REDACTED&id=1"
+    snap1 = ChangeSnapshot(**{**snap1.__dict__, "provenance": "SERVER_OBSERVATION"})
+    snap2 = ChangeSnapshot(**{**snap2.__dict__, "provenance": "SERVER_OBSERVATION"})
 
     store.evaluate_and_record(
         tenant_id="t1", owner_user_id="u1", workspace_id="ws1", watch_id="w1", snapshot=snap1, policy=policy, now=T0
@@ -554,6 +560,7 @@ def test_stock_validity_attributes_article_identifier_and_thresholds() -> None:
                     StructuredAttributesValue({"shipping": shipping}),
                 ),
             ),
+            provenance="SERVER_OBSERVATION",
         )
 
     policy = ChangePolicy(debounce_count=2, cooldown_seconds=600)
@@ -786,3 +793,46 @@ def test_ai06_and_ai01_adapters_and_url_redaction() -> None:
     )
     # Unknown tax fails closed -> no valid fields -> extraction_failed
     assert snap.status == "extraction_failed"
+
+
+def test_observation_provenance_and_digest_conflict() -> None:
+    store, sent = _make_store()
+    policy = ChangePolicy()
+
+    # CHG-01: USER_PROVIDED observation cannot mutate baseline/Outbox via evaluate_and_record.
+    user_snap = _price_snap("obs-user-1", 10_000, at=T0, provenance="USER_PROVIDED")
+    with pytest.raises(ChangeAccessError) as exc_prov:
+        store.evaluate_and_record(
+            tenant_id="t1",
+            owner_user_id="u1",
+            workspace_id="ws1",
+            watch_id="w1",
+            snapshot=user_snap,
+            policy=policy,
+            now=T0,
+        )
+    assert exc_prov.value.code == "UNVERIFIED_OBSERVATION_FORBIDDEN"
+    assert len(sent) == 0
+
+    # Same observation_id with altered payload raises OBSERVATION_DIGEST_CONFLICT (412).
+    srv_snap1 = _price_snap("obs-srv-1", 10_000, at=T0, provenance="SERVER_OBSERVATION")
+    store.evaluate_and_record(
+        tenant_id="t1",
+        owner_user_id="u1",
+        workspace_id="ws1",
+        watch_id="w1",
+        snapshot=srv_snap1,
+        policy=policy,
+        now=T0,
+    )
+    srv_snap_altered = _price_snap("obs-srv-1", 7_777, at=T0, provenance="SERVER_OBSERVATION")
+    with pytest.raises(ChangeVersionConflict, match="OBSERVATION_DIGEST_CONFLICT"):
+        store.evaluate_and_record(
+            tenant_id="t1",
+            owner_user_id="u1",
+            workspace_id="ws1",
+            watch_id="w1",
+            snapshot=srv_snap_altered,
+            policy=policy,
+            now=T0,
+        )
