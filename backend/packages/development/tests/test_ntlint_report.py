@@ -122,6 +122,7 @@ def test_future_fitted_violation_retained_only_as_diagnostic() -> None:
         encode(summary()) + "\n{}\n",
         "x" * 1_048_577,
     ],
+    ids=lambda value: "oversized-output" if isinstance(value, str) and len(value) > 1000 else None,
 )
 def test_malformed_untrusted_output_rejected(bad: str) -> None:
     with pytest.raises(InvalidEvidence):

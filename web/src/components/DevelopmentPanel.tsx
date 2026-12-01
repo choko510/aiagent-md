@@ -90,6 +90,12 @@ export default function DevelopmentPanel({
 
   return (
     <div className="console-split" data-testid="development-panel">
+      <section className="card" aria-label="Semantic Test Quality">
+        <h3>Semantic Test Quality</h3>
+        <p>Unavailable：診断の実行と Provider 接続はまだ利用できません。</p>
+        <p>実行結果・対象ファイル・費用・レビュー判断はありません。</p>
+        <p>将来のスキャンでは、bare でもテスト本文が外部 Provider に送信されます。</p>
+      </section>
       <div className="card">
         <h3>開発プロジェクト (DEV-01 / DEV-09)</h3>
         <form onSubmit={handleCreateProject} className="stack-form">

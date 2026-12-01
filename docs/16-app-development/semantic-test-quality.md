@@ -1,5 +1,11 @@
 # Semantic Test Quality (ntlint) — 後期ロードマップと受信Adapter
 
+> 2026-12-01 update: main `401e3804df34f036503adb12fef416a7fa343248` を取り込み、0.1.1 と依存を lock した合成サンプルのローカル dry-run fixture を追加。実行統合は引き続き **Unavailable**。以下の旧PR状況は当時の記録。
+
+固定対象 `noul-testlint` 0.1.1 の npm tarball integrity は `sha512-z3UvhwL0sye94h8qJuPnYmSamnm2PC3PLTuD80I5noE62ioNQYxSmpVw55BASJNf/QiJY134TlxFYmgnwkoFXA==`。fixture lockfile は全依存の integrity を含むが、Cell image の digest や実行時の認証ではない。Node 26.13.0 / Windows の合成データで dry-run を実行し、1 test・5 questions を確認。コマンドは `backend/packages/development/scripts/ntlint_cell_fixture/README.md` に記載する。実 Cell は Docker daemon が利用できず未検証。
+
+上流 `client.ts` の正式クライアントは Typesafe の `/v1/systemone` を使い、一般的な OpenAI 互換 API への対応は確認できない。CLI の dry-run は JSONL ではなく概算テキストを出し、出力価格は丸められるため費用上限の強制に使えない。既存 SCIP capture は `index.scip` 固定であり、Supervisor の隔離された network namespace から Typesafe への認可済み transport も未接続。既存機構の保証を流用したと見せかけず、実スキャン・Artifact結合・Adaptive Testing・UIは未実装のままとする。
+
 > 2026-11-17: Slice 0 / Read-only code only / **NOT RUNTIME-INTEGRATED** / Non-blocking。
 > DEV-07 Review、DEV-14 Adaptive Testing、CHAT_03/09/11の補助。新しいDEV-ID/Tool権限/DB/API/必須CI Gateは追加しない。
 
