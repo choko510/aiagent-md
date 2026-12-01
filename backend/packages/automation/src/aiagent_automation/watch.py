@@ -165,3 +165,46 @@ class WatchController:
                 self.store.ack(dedupe)
                 sent += 1
         return sent
+
+
+class WatchObservationDispatcher:
+    """Bridges scheduled Watch slots to Change Intelligence evaluation and Outbox handoff."""
+
+    def __init__(self, controller: WatchController, change_store: object) -> None:
+        self.controller = controller
+        self.change_store = change_store
+
+    def run_slot(
+        self,
+        watch: DailyWatch,
+        *,
+        owner_user_id: str,
+        workspace_id: str,
+        snapshot: object,
+        policy: object,
+        binding_ids: tuple[str, ...] = (),
+        expected_version: int | None = None,
+    ) -> dict[str, object]:
+        """Claim due slot via WatchController, then evaluate observation and enqueue Outbox if changed."""
+        from .change_intelligence import ChangePolicy, ChangeSnapshot
+        from .change_store import ChangeStore
+
+        assert isinstance(snapshot, ChangeSnapshot)
+        assert isinstance(policy, ChangePolicy)
+        claimed = self.controller.tick(watch)
+        if not claimed:
+            return {"claimed": False, "relayed": 0, "result": None}
+        relayed = self.controller.relay()
+        store: ChangeStore = self.change_store  # type: ignore[assignment]
+        result = store.evaluate_and_record(
+            tenant_id=watch.tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            watch_id=watch.watch_id,
+            snapshot=snapshot,
+            policy=policy,
+            now=self.controller.clock.now(),
+            expected_version=expected_version,
+            binding_ids=binding_ids,
+        )
+        return {"claimed": True, "relayed": relayed, "result": result}

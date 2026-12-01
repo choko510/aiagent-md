@@ -22,12 +22,15 @@ import {
   type NotificationIntentItem,
   type SessionInfo,
   type TaskSummary,
+  type WatchChangeDetail,
+  type WatchChangePreviewResponse,
   type WatchItem,
 } from "./api/client";
 import AuthSessionBar from "./components/AuthSessionBar";
 import AutomationAndNotifyPanel from "./components/AutomationAndNotifyPanel";
 import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
 import CapabilitiesBanner from "./components/CapabilitiesBanner";
+import ChangeIntelligencePanel from "./components/ChangeIntelligencePanel";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
 import DevelopmentPanel from "./components/DevelopmentPanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
@@ -148,6 +151,9 @@ export default function ConsoleView() {
   const [notifications, setNotifications] = useState<NotificationIntentItem[]>([]);
   const [watchPreview, setWatchPreview] = useState<DryRunPreview | null>(null);
   const [manualPreview, setManualPreview] = useState<DryRunPreview | null>(null);
+  const [changeDetail, setChangeDetail] = useState<WatchChangeDetail | null>(null);
+  const [changePreview, setChangePreview] = useState<WatchChangePreviewResponse | null>(null);
+  const [changeDisabledReason, setChangeDisabledReason] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilityItem[]>([]);
   const [devProjects, setDevProjects] = useState<DevProjectItem[]>([]);
   const [selectedDevProjectId, setSelectedDevProjectId] = useState<string | null>(null);
@@ -888,6 +894,7 @@ export default function ConsoleView() {
         )}
 
         {subTab === "automation" && (
+          <>
           <AutomationAndNotifyPanel
             authenticated={Boolean(session?.authenticated)}
             busy={busy}
@@ -1162,6 +1169,63 @@ export default function ConsoleView() {
               })
             }
           />
+          <ChangeIntelligencePanel
+            authenticated={Boolean(session?.authenticated)}
+            busy={busy}
+            watches={watches}
+            detail={changeDetail}
+            preview={changePreview}
+            disabledReason={changeDisabledReason}
+            onLoadDetail={(watchId) =>
+              runAction("Watch 変化詳細を取得しました。", async () => {
+                try {
+                  const res = await apiFetch<WatchChangeDetail>(
+                    `/v1/watches/${encodeURIComponent(watchId)}/changes`,
+                  );
+                  setChangeDisabledReason(null);
+                  setChangeDetail(res);
+                } catch (err) {
+                  if (err instanceof ApiClientError && err.status === 503) {
+                    setChangeDisabledReason(err.code);
+                    setChangeDetail(null);
+                  }
+                  throw err;
+                }
+              })
+            }
+            onPreviewChange={(watchId, payload) =>
+              runAction("Change Preview を実行しました（通知送信なし）。", async () => {
+                try {
+                  const res = await apiFetch<WatchChangePreviewResponse>(
+                    `/v1/watches/${encodeURIComponent(watchId)}/changes/preview`,
+                    { method: "POST", body: JSON.stringify(payload) },
+                  );
+                  setChangeDisabledReason(null);
+                  setChangePreview(res);
+                } catch (err) {
+                  if (err instanceof ApiClientError && err.status === 503) {
+                    setChangeDisabledReason(err.code);
+                  }
+                  throw err;
+                }
+              })
+            }
+            onRebaseline={(watchId, expectedVersion, payload) =>
+              runAction("Baseline を手動再設定しました。", async () => {
+                await apiFetch(`/v1/watches/${encodeURIComponent(watchId)}/changes/rebaseline`, {
+                  method: "POST",
+                  headers: { "If-Match": String(expectedVersion) },
+                  body: JSON.stringify(payload),
+                });
+                const refreshed = await apiFetch<WatchChangeDetail>(
+                  `/v1/watches/${encodeURIComponent(watchId)}/changes`,
+                );
+                setChangeDetail(refreshed);
+                setChangePreview(null);
+              })
+            }
+          />
+          </>
         )}
 
         {subTab === "development" && (

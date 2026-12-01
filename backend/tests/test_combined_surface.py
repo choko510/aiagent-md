@@ -35,8 +35,8 @@ def test_migrations_sequential_0001_to_0032() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 32
-    expected = list(range(1, 33))
+    assert migrate.APP_SCHEMA_VERSION == 33
+    expected = list(range(1, 34))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -44,9 +44,11 @@ def test_migrations_sequential_0001_to_0032() -> None:
     assert ups[30] == "mcp_authority"
     assert ups[31] == "skill_lifecycle"
     assert ups[32] == "multimodal_ingestion"
+    assert ups[33] == "change_intelligence"
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_api.change_routes import change_intelligence_enabled
     from aiagent_api.skills import skill_lifecycle_enabled
     from aiagent_gateways.executors import from_env as executors_from_env
     from aiagent_gateways.mcp_executor import mcp_from_env
@@ -57,11 +59,13 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "MCP_ADAPTER_ENABLED",
         "AIAGENT_SKILLS_ENABLED",
         "AIAGENT_MMI_ENABLED",
+        "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
 
     assert skill_lifecycle_enabled() is False
+    assert change_intelligence_enabled() is False
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
 
