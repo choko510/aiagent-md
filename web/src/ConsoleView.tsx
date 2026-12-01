@@ -46,8 +46,8 @@ const SUB_TABS: Array<[SubTab, string]> = [
   ["memory", "Memory・Policy"],
   ["browser", "Browser Takeover"],
   ["automation", "Automation・通知"],
-  ["development", "Development・自律開発"],
   ["intelligence", "Intelligence・分析"],
+  ["development", "Development・自律開発"],
 ];
 
 const TERMINAL_TASK_STATES = new Set([
