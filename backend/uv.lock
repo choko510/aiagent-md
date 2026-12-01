@@ -8,6 +8,7 @@ members = [
     "aiagent-automation",
     "aiagent-backend",
     "aiagent-browser",
+    "aiagent-connectors",
     "aiagent-context",
     "aiagent-core",
     "aiagent-development",
@@ -29,6 +30,7 @@ version = "0.3.0"
 source = { editable = "packages/api" }
 dependencies = [
     { name = "aiagent-automation" },
+    { name = "aiagent-connectors" },
     { name = "aiagent-core" },
     { name = "aiagent-development" },
     { name = "aiagent-multimodal" },
@@ -41,6 +43,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiagent-automation", editable = "packages/automation" },
+    { name = "aiagent-connectors", editable = "packages/connectors" },
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },
     { name = "aiagent-multimodal", editable = "packages/multimodal" },
@@ -63,6 +66,7 @@ dependencies = [
     { name = "aiagent-api" },
     { name = "aiagent-automation" },
     { name = "aiagent-browser" },
+    { name = "aiagent-connectors" },
     { name = "aiagent-context" },
     { name = "aiagent-core" },
     { name = "aiagent-development" },
@@ -95,6 +99,7 @@ requires-dist = [
     { name = "aiagent-api", editable = "packages/api" },
     { name = "aiagent-automation", editable = "packages/automation" },
     { name = "aiagent-browser", editable = "packages/browser" },
+    { name = "aiagent-connectors", editable = "packages/connectors" },
     { name = "aiagent-context", editable = "packages/context" },
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },
@@ -143,6 +148,27 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1,<2" },
 ]
 provides-extras = ["test"]
+
+[[package]]
+name = "aiagent-connectors"
+version = "0.1.0"
+source = { editable = "packages/connectors" }
+dependencies = [
+    { name = "aiagent-core" },
+    { name = "aiagent-domain" },
+    { name = "cryptography" },
+    { name = "jsonschema" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiagent-core", editable = "packages/core" },
+    { name = "aiagent-domain", editable = "packages/domain" },
+    { name = "cryptography", specifier = "==50.0.2" },
+    { name = "jsonschema", specifier = ">=4.25,<5" },
+    { name = "pydantic", specifier = ">=2.9,<3" },
+]
 
 [[package]]
 name = "aiagent-context"
@@ -208,6 +234,7 @@ version = "0.3.0"
 source = { editable = "packages/gateways" }
 dependencies = [
     { name = "aiagent-browser" },
+    { name = "aiagent-connectors" },
     { name = "aiagent-context" },
     { name = "aiagent-core" },
     { name = "aiagent-development" },
@@ -225,6 +252,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiagent-browser", editable = "packages/browser" },
+    { name = "aiagent-connectors", editable = "packages/connectors" },
     { name = "aiagent-context", editable = "packages/context" },
     { name = "aiagent-core", editable = "packages/core" },
     { name = "aiagent-development", editable = "packages/development" },

@@ -46,11 +46,13 @@ def test_migrations_sequential_0001_to_0033() -> None:
     assert ups[32] == "multimodal_ingestion"
     assert ups[33] == "device_gateway_authority"
     assert ups[34] == "artifact_generation"
+    assert ups[35] == "connector_framework"
 
 
 def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     from aiagent_api.skills import skill_lifecycle_enabled
     from aiagent_artifact_generation.contracts import artgen_availability_decision
+    from aiagent_connectors.service import connector_availability_decision
     from aiagent_gateways.device_executor import device_real_drivers_enabled
     from aiagent_gateways.executors import from_env as executors_from_env
     from aiagent_gateways.mcp_executor import mcp_from_env
@@ -65,6 +67,7 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "AIAGENT_DEVICE_GATEWAY_ATTESTED",
         "AIAGENT_ARTIFACT_GEN_ENABLED",
         "AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER",
+        "AIAGENT_CONNECTORS_ENABLED",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -75,6 +78,7 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_REAL_DRIVERS_DISABLED")
     assert artgen_availability_decision(profile="development") == (False, "ARTGEN_DISABLED")
     assert artgen_availability_decision(profile="production", enabled_env="1") == (False, "ARTGEN_PRODUCTION_DISABLED")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_DISABLED")
 
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
     execs_off = executors_from_env(db=None, sentinel=None)
@@ -83,6 +87,12 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
     assert "multimodal" not in execs_off
     assert "device" not in execs_off
     assert "artifact_gen" not in execs_off
+    assert "connector" not in execs_off
+
+    # Production with flag set but without VM isolation attestation fails closed.
+    monkeypatch.setenv("AIAGENT_CONNECTORS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", "/nonexistent/isolation.json")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_UNATTESTED")
 
     # Default / development baseline graph tool surfaces are preserved intact.
     assert tool_surface(build_graph("default", None)) == {"tools": ["read_file", "search", "send_message", "task"]}
@@ -97,6 +107,7 @@ def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.Monkey
         "device_action",
         "web_extract_artifact",
         "generate_artifact",
+        "connector_invoke_readonly",
     }.issubset(domain_tools.TOOLS)
 
 

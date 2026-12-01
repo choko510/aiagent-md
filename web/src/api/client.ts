@@ -586,6 +586,45 @@ export type WebExtractionResult = {
   };
 };
 
+export type ConnectorOperationItem = {
+  operationId: string;
+  method: string;
+  pathPattern: string;
+  scope: string;
+  riskClass: string;
+  readOnly: boolean;
+  enabledByDefault: boolean;
+  credentialType: string;
+};
+
+export type ConnectorProviderItem = {
+  providerId: string;
+  displayName: string;
+  version: string;
+  adapterKind: string;
+  origin: string;
+  manifestDigest: string;
+  stage: string;
+  activationRevision: number;
+  revocationEpoch: number;
+  tosApproved: boolean;
+  complianceBasis: string;
+  complianceExpiresAt: string;
+  eligibility: string;
+  operations: ConnectorOperationItem[];
+  connection: {
+    status: string;
+    enabled: boolean;
+    credentialType: string;
+    credentialRef: string | null;
+    grantedScopes: string[];
+    lastErrorCode: string | null;
+    lastHealthAt: string | null;
+    lastObservedAt: string | null;
+    version: number;
+  };
+};
+
 export class ApiClientError extends Error {
   status: number;
   code: string;

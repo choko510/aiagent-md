@@ -420,6 +420,24 @@ TOOLS: dict[str, ToolSpec] = {
         False,
         "artifact_gen",
     ),
+    "connector_invoke_readonly": ToolSpec(
+        "connector_invoke_readonly",
+        "Invoke a published, administrator-approved read-only connector operation via Sentinel-enforced HTTPS egress (returns untrusted Observation + EvidenceRef).",
+        _obj(
+            {
+                "providerId": {"type": "string", "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"},
+                "operationId": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"},
+                "arguments": {"type": "object"},
+                "maxPages": {"type": "integer", "minimum": 1, "maximum": 20},
+                "maxItems": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+            ["providerId", "operationId"],
+        ),
+        "read",
+        False,
+        "connector",
+        ("connector-api", "github-api", "web-fetch"),
+    ),
 }
 
 # Profile -> tools the model may see. Framework built-ins are NOT here and are removed by the runtime.
