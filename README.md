@@ -56,6 +56,8 @@ Skillは[読み取り専用のパッケージデータ](backend/packages/domain/
 
 ## 機能別ロードマップ
 
+- [ホスト保護・メモリリーク耐性仕様](docs/10-infrastructure/host-resource-protection.md) — ホスト/VM/Workerの多層上限、OOM隔離、リソース予算、復旧、将来の2 GiB動作プロファイル（COMP-04、Draft / NOT RUN）。
+
 - [DeckCraft MCPスライド生成の調査・統合ロードマップ](docs/03-tools/deckcraft-mcp-roadmap.md) — DeckCraftの実装・ライセンス・既知リスク、隔離Worker/MCP接続、Phase 0〜5の実装順、受入テストをまとめたDraft計画（未実装）。
 
 ## 実装の進め方（提案）
