@@ -390,7 +390,9 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     from aiagent_web_extraction.service import web_extraction_availability_decision
 
     webext_ok, _ = web_extraction_availability_decision(profile=config.profile())
+    web_exec: Any = None
     if webext_ok:
+        from .browser_executor import BrowserSessionExecutor
         from .extraction_executor import WebExtractionToolExecutor
 
         web_exec = WebExtractionToolExecutor(db)
@@ -398,6 +400,9 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         http_fetch = out.get("http_fetch")
         if isinstance(http_fetch, HttpFetchExecutor):
             http_fetch.artifact_sink = web_exec.record_fetch_response
+        browser_exec = out.get("browser_fixture")
+        if isinstance(browser_exec, BrowserSessionExecutor):
+            browser_exec.artifact_sink = web_exec.record_browser_snapshot
 
     from aiagent_artifact_generation.contracts import artgen_availability_decision
 
@@ -423,5 +428,8 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     if intel_ok and db is not None:
         from .intelligence_executor import IntelligenceToolExecutor
 
-        out["intelligence"] = IntelligenceToolExecutor(db)
+        out["intelligence"] = IntelligenceToolExecutor(
+            db,
+            web_artifact_store=web_exec.service.store if web_exec is not None else None,
+        )
     return out

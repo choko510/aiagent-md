@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 from aiagent_domain import uuid7
 from aiagent_intelligence import (
+    CanonicalEvidenceResolver,
     DiscoveryPlan,
     DiscoverySlot,
     FxRateEvidence,
@@ -113,30 +114,20 @@ def _to_http(exc: IntelligenceError) -> HTTPException:
     return HTTPException(exc.http_status, detail={"error": exc.code, "message": exc.detail})
 
 
-def _bind_records(raw_list: list[dict[str, Any]], principal: Principal) -> list[SourceRecord]:
-    out: list[SourceRecord] = []
-    for raw in raw_list:
-        for field_name, expected in (
-            ("tenant_id", principal.tenant_id),
-            ("owner_user_id", principal.owner_user_id),
-            ("workspace_id", principal.workspace_id),
-        ):
-            if field_name in raw and str(raw[field_name]) != expected:
-                raise HTTPException(404, detail={"error": "CROSS_OWNER_DENIED"})
-        scoped = {
-            **raw,
-            "tenant_id": principal.tenant_id,
-            "owner_user_id": principal.owner_user_id,
-            "workspace_id": principal.workspace_id,
-            "provenance": "USER_PROVIDED",
-        }
-        try:
-            out.append(SourceRecord.model_validate(scoped))
-        except IntelligenceError as exc:
-            raise _to_http(exc) from None
-        except Exception as exc:
-            raise HTTPException(422, detail={"error": "INVALID_SOURCE_RECORD", "message": str(exc)}) from None
-    return out
+def _bind_records(
+    raw_list: list[dict[str, Any]],
+    principal: Principal,
+    *,
+    evidence_resolver: CanonicalEvidenceResolver | None = None,
+    now: datetime | None = None,
+) -> list[SourceRecord]:
+    resolver = evidence_resolver or CanonicalEvidenceResolver()
+    try:
+        return resolver.resolve_records(principal, raw_list, now=now)
+    except IntelligenceError as exc:
+        raise _to_http(exc) from None
+    except Exception as exc:
+        raise HTTPException(422, detail={"error": "INVALID_SOURCE_RECORD", "message": str(exc)}) from None
 
 
 def build_intelligence_router(
@@ -145,6 +136,8 @@ def build_intelligence_router(
     *,
     profile: str = "test",
     service_factory: Callable[[], IntelligenceService] | None = None,
+    web_artifact_store: Any = None,
+    mmi_store: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/intelligence", tags=["intelligence"])
     lock = threading.Lock()
@@ -160,6 +153,15 @@ def build_intelligence_router(
             if "svc" not in holder:
                 holder["svc"] = IntelligenceService(store=PostgresIntelligenceStore(get_db()))
             return holder["svc"]
+
+    def _evidence_resolver() -> CanonicalEvidenceResolver:
+        db = get_db()
+        return CanonicalEvidenceResolver(
+            db=db,
+            wex_store=web_artifact_store,
+            mmi_store=mmi_store,
+            profile=profile,
+        )
 
     async def _principal(s: Annotated[Any, Depends(auth_scope)]) -> Principal:
         return Principal(
@@ -186,7 +188,8 @@ def build_intelligence_router(
     @router.post("/analyze")
     async def analyze(body: AnalyzeRequest, principal: P) -> dict[str, Any]:
         svc = _service()
-        records = _bind_records(body.records, principal)
+        resolver = _evidence_resolver()
+        records = await run_in_threadpool(_bind_records, body.records, principal, evidence_resolver=resolver)
         try:
             extra_buy = [PriceComponent.model_validate(c) for c in body.extra_buy_components]
             extra_sell = [PriceComponent.model_validate(c) for c in body.extra_sell_components]
@@ -246,6 +249,7 @@ def build_intelligence_router(
     @router.post("/radar/plan")
     async def run_radar_plan(body: RadarPlanRequest, principal: P) -> dict[str, Any]:
         svc = _service()
+        resolver = _evidence_resolver()
         now = datetime.now(UTC)
         plan = DiscoveryPlan(
             plan_id=body.plan_id or f"plan:{uuid7()}",
@@ -277,8 +281,13 @@ def build_intelligence_router(
             min_profit_minor=body.min_profit_minor,
             deadline_at=now + timedelta(seconds=body.deadline_seconds),
         )
-        records_by_query = {q: _bind_records(raw_list, principal) for q, raw_list in body.records_by_query.items()}
-        ref_records = _bind_records(body.reference_records, principal)
+        records_by_query = {
+            q: await run_in_threadpool(_bind_records, raw_list, principal, evidence_resolver=resolver, now=now)
+            for q, raw_list in body.records_by_query.items()
+        }
+        ref_records = await run_in_threadpool(
+            _bind_records, body.reference_records, principal, evidence_resolver=resolver, now=now
+        )
         adapter = SearchFetchRadarAdapter(
             search_payloads=body.search_payloads,
             fetch_payloads=body.fetch_payloads,

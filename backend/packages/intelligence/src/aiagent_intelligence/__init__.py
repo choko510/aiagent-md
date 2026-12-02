@@ -35,6 +35,7 @@ from .entity_resolution import (
     resolve_batch,
     validate_gtin,
 )
+from .evidence_resolver import CanonicalEvidenceResolver
 from .opportunity_radar import (
     DiscoveryOutcome,
     DiscoveryPlan,
@@ -65,6 +66,7 @@ from .trend_fusion import (
 __all__ = [
     "AdmissionStatus",
     "AttemptOutcome",
+    "CanonicalEvidenceResolver",
     "ClaimValidationRecord",
     "ConditionClass",
     "DecisionRiskResult",

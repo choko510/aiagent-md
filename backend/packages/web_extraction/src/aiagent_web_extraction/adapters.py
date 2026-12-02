@@ -1,11 +1,14 @@
-"""Adapters bridging HTTP Fetch / Browser Snapshots into ExtractRequest and AI-01/AI-07 Observation records."""
+"""Adapters bridging HTTP Fetch / Browser Snapshots into ExtractRequest and AI-01/AI-06/AI-07 Observation records."""
 
 from __future__ import annotations
 
 import base64
+import html as html_stdlib
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 from aiagent_domain import uuid7
 
@@ -20,6 +23,14 @@ from .contracts import (
     sanitize_url,
     utc_now_iso,
 )
+from .extractor import decode_html_bytes
+from .service import OwnerPrincipal, StoredWebArtifact, WebArtifactStore, _parse_utc
+
+if TYPE_CHECKING:
+    from aiagent_automation.change_intelligence import (
+        ChangeSeriesKey,
+        ChangeSnapshot,
+    )
 
 
 def from_http_fetch_response(
@@ -110,10 +121,11 @@ def from_browser_snapshot(
         truncated = bool(snapshot.get("truncated", False))
         if html_bytes is not None:
             raw = html_bytes
-        elif isinstance(snapshot.get("html"), str):
+        elif isinstance(snapshot.get("html"), str) and snapshot["html"].strip():
             raw = snapshot["html"].encode("utf-8")
         elif isinstance(snapshot.get("observation"), str):
-            raw = f"<html><body><pre>{snapshot['observation']}</pre></body></html>".encode()
+            escaped = html_stdlib.escape(snapshot["observation"])
+            raw = f"<html><body><pre>{escaped}</pre></body></html>".encode()
         else:
             raise WebExtractionError("INVALID_REQUEST", "browser snapshot missing html or observation")
     else:
@@ -124,8 +136,8 @@ def from_browser_snapshot(
         if html_bytes is not None:
             raw = html_bytes
         else:
-            text = str(getattr(snapshot, "text", ""))
-            raw = f"<html><body><pre>{text}</pre></body></html>".encode()
+            escaped = html_stdlib.escape(str(getattr(snapshot, "text", "")))
+            raw = f"<html><body><pre>{escaped}</pre></body></html>".encode()
 
     artifact = ResponseArtifact.from_bytes(
         content_bytes=raw,
@@ -145,6 +157,72 @@ def from_browser_snapshot(
         char_budget=char_budget,
         token_budget=token_budget,
     )
+
+
+def verify_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> bool:
+    """Verify an Evidence locator's digest, URL, spans, and excerpt against the original immutable bytes."""
+    if not isinstance(locator, Mapping) or not locator:
+        return False
+
+    if locator.get("sourceDigest") is not None and str(locator["sourceDigest"]) != artifact.source_digest:
+        raise WebExtractionError("SOURCE_DIGEST_MISMATCH", "locator sourceDigest mismatch", http_status=422)
+
+    if locator.get("url"):
+        cleaned = sanitize_url(str(locator["url"]), allow_fixture=True)
+        if not cleaned or cleaned != artifact.base_url:
+            return False
+
+    decoded_text, encoding_used, _ = decode_html_bytes(
+        artifact.content_bytes,
+        content_type=artifact.content_type,
+        declared_encoding=artifact.encoding,
+    )
+    excerpt = str(locator.get("excerpt") or "")
+
+    raw_bs = locator.get("byteSpan")
+    if isinstance(raw_bs, (list, tuple)) and len(raw_bs) == 2:
+        try:
+            start_b, end_b = int(raw_bs[0]), int(raw_bs[1])
+        except (TypeError, ValueError):
+            return False
+        if start_b < 0 or end_b <= start_b or end_b > len(artifact.content_bytes):
+            return False
+        if excerpt:
+            slice_bytes = artifact.content_bytes[start_b:end_b]
+            slice_text, _, _ = decode_html_bytes(
+                slice_bytes,
+                content_type=artifact.content_type,
+                declared_encoding=encoding_used,
+            )
+            if excerpt not in slice_text and " ".join(excerpt.split()) not in " ".join(slice_text.split()):
+                return False
+        return True
+
+    raw_cs = locator.get("charSpan")
+    if raw_cs is None and isinstance(locator.get("textRange"), Mapping):
+        tr = locator["textRange"]
+        if "start" in tr and "end" in tr:
+            raw_cs = [tr["start"], tr["end"]]
+    if isinstance(raw_cs, (list, tuple)) and len(raw_cs) == 2:
+        try:
+            start_c, end_c = int(raw_cs[0]), int(raw_cs[1])
+        except (TypeError, ValueError):
+            return False
+        if start_c < 0 or end_c <= start_c or end_c > len(decoded_text):
+            return False
+        if excerpt:
+            slice_c = decoded_text[start_c:end_c]
+            if excerpt not in slice_c and " ".join(excerpt.split()) not in " ".join(slice_c.split()):
+                return False
+        return True
+
+    selector = str(locator.get("selector") or locator.get("fragment") or "")
+    if excerpt and selector:
+        norm_dec = " ".join(decoded_text.split())
+        norm_exc = " ".join(excerpt.split())
+        return bool(norm_exc and (excerpt in decoded_text or norm_exc in norm_dec))
+
+    return False
 
 
 def _acquisition_status(result: ExtractResult) -> str:
@@ -274,3 +352,282 @@ def to_evidence_records(
             }
         )
     return out
+
+
+class CanonicalObservationPort(Protocol):
+    """Port contract converting DB-verified WEX artifacts + ExtractResult into AI-07 ChangeSnapshots."""
+
+    def to_canonical_observation_snapshot(
+        self,
+        *,
+        extract_result: ExtractResult,
+        owner: OwnerPrincipal,
+        watch_id: str,
+        watch_definition_revision: int,
+        series_key: ChangeSeriesKey,
+        stored_artifact: StoredWebArtifact | None = None,
+        store: WebArtifactStore | None = None,
+        artifact_id: str | None = None,
+        snapshot_id: str | None = None,
+        observation_id: str | None = None,
+        require_verified_server_artifact: bool = False,
+        now: datetime | None = None,
+    ) -> ChangeSnapshot: ...
+
+
+def _http_redacted_url(raw_url: str) -> str | None:
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", parts.query, ""))
+
+
+def to_canonical_observation_snapshot(
+    *,
+    extract_result: ExtractResult,
+    owner: OwnerPrincipal,
+    watch_id: str,
+    watch_definition_revision: int,
+    series_key: ChangeSeriesKey,
+    stored_artifact: StoredWebArtifact | None = None,
+    store: WebArtifactStore | None = None,
+    artifact_id: str | None = None,
+    snapshot_id: str | None = None,
+    observation_id: str | None = None,
+    require_verified_server_artifact: bool = False,
+    now: datetime | None = None,
+) -> ChangeSnapshot:
+    """Convert a DB/store-verified WEX artifact + ExtractResult into a canonical AI-07 ChangeSnapshot.
+
+    `provenance="SERVER_OBSERVATION"` is emitted ONLY when the resolved immutable artifact in DB/store
+    has `provenance_kind` in (`SERVER_FETCH`, `SERVER_BROWSER`), is unrevoked, unexpired, and its SHA-256
+    bytes match `extract_result.source_digest`. Caller strings on `ExtractResult` cannot forge it.
+    """
+    from aiagent_automation.change_intelligence import (
+        ArticleValue,
+        ChangeSnapshot,
+        ChangeValidationError,
+        FieldObservation,
+        ObservationProvenance,
+        SnapshotStatus,
+        StockValue,
+        TaxMode,
+        ValidityPeriodValue,
+        normalize_stock_availability,
+        parse_money_value,
+        parse_utc_iso,
+    )
+
+    if store is not None:
+        target_aid = artifact_id or (stored_artifact.artifact_id if stored_artifact is not None else None)
+        if not target_aid:
+            raise WebExtractionError("INVALID_REQUEST", "artifact_id is required when store is supplied")
+        resolved = store.get(owner, target_aid)
+    else:
+        if not isinstance(stored_artifact, StoredWebArtifact):
+            raise WebExtractionError(
+                "UNVERIFIED_ACQUISITION",
+                "stored_artifact must be a StoredWebArtifact resolved from store",
+                http_status=403,
+            )
+        if stored_artifact.owner != owner:
+            raise WebExtractionError("NOT_FOUND", "artifact not found", http_status=404)
+        if stored_artifact.revoked_at is not None:
+            raise WebExtractionError("ARTIFACT_REVOKED", "artifact has been revoked", http_status=410)
+        if stored_artifact.expires_at is not None:
+            exp_dt = _parse_utc(stored_artifact.expires_at)
+            ref_now = now or datetime.now(UTC)
+            if exp_dt is not None and exp_dt <= ref_now:
+                raise WebExtractionError("ARTIFACT_EXPIRED", "artifact has expired", http_status=410)
+        resolved = stored_artifact
+
+    actual_sha = sha256(resolved.artifact.content_bytes).hexdigest()
+    if actual_sha != resolved.artifact.source_digest or resolved.artifact.source_digest != extract_result.source_digest:
+        raise WebExtractionError("SOURCE_DIGEST_MISMATCH", "artifact bytes do not match ExtractResult", http_status=422)
+
+    is_server_acq = resolved.artifact.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")
+    if require_verified_server_artifact and not is_server_acq:
+        raise WebExtractionError(
+            "UNVERIFIED_ACQUISITION",
+            "SERVER_OBSERVATION requires SERVER_FETCH or SERVER_BROWSER artifact",
+            http_status=403,
+        )
+    provenance: ObservationProvenance = "SERVER_OBSERVATION" if is_server_acq else "USER_PROVIDED"
+
+    fields: list[FieldObservation] = []
+    seen_paths: set[str] = set()
+    price_roles = ("total_price", "item_price", "unit_price")
+    for f in extract_result.fields:
+        loc_verified = False
+        if f.locator is not None:
+            loc_dict = f.locator.to_dict()
+            loc_dict["url"] = resolved.artifact.base_url
+            loc_verified = verify_locator_against_bytes(resolved.artifact, loc_dict) and f.verified
+        src_locator = f"{f.locator.kind}:{f.locator.selector}" if f.locator is not None else "unknown"
+        conf: Literal["verified_extraction", "estimated", "unknown"] = (
+            "verified_extraction" if (loc_verified and is_server_acq) else "estimated"
+        )
+
+        if f.role in price_roles:
+            fpath = "price.current" if "price.current" not in seen_paths else f"price.{f.field_key}"
+            if f.value_state == "unknown" or f.normalized_value is None or not f.currency:
+                fields.append(
+                    FieldObservation(
+                        field_path=fpath,
+                        kind="price",
+                        value=None,
+                        status="missing",
+                        source_locator=src_locator,
+                        confidence="unknown",
+                    )
+                )
+                seen_paths.add(fpath)
+                continue
+            tax_mode: TaxMode = (
+                "included"
+                if f.condition == "tax_included"
+                else ("excluded" if f.condition == "tax_excluded" else "unknown")
+            )
+            try:
+                money = parse_money_value(str(f.normalized_value), f.currency, tax_mode=tax_mode)
+                fields.append(
+                    FieldObservation(
+                        field_path=fpath,
+                        kind="price",
+                        value=money,
+                        status="valid" if loc_verified else "ambiguous",
+                        source_locator=src_locator,
+                        confidence=conf if loc_verified else "unknown",
+                    )
+                )
+            except ChangeValidationError:
+                fields.append(
+                    FieldObservation(
+                        field_path=fpath,
+                        kind="price",
+                        value=None,
+                        status="ambiguous",
+                        source_locator=src_locator,
+                        confidence="unknown",
+                    )
+                )
+            seen_paths.add(fpath)
+        elif f.role == "stock" and "stock.availability" not in seen_paths:
+            if f.value_state == "unknown" or f.normalized_value is None:
+                fields.append(
+                    FieldObservation(
+                        field_path="stock.availability",
+                        kind="stock",
+                        value=StockValue(availability="unknown"),
+                        status="valid",
+                        source_locator=src_locator,
+                        confidence="unknown",
+                    )
+                )
+            else:
+                try:
+                    avail = normalize_stock_availability(str(f.normalized_value))
+                except ChangeValidationError:
+                    avail = "unknown"
+                fields.append(
+                    FieldObservation(
+                        field_path="stock.availability",
+                        kind="stock",
+                        value=StockValue(availability=avail),
+                        status="valid" if avail != "unknown" else "ambiguous",
+                        source_locator=src_locator,
+                        confidence=conf if avail != "unknown" else "unknown",
+                    )
+                )
+            seen_paths.add("stock.availability")
+        elif f.role in ("sku", "model") and f"identifier.{f.role}" not in seen_paths and f.normalized_value:
+            fields.append(
+                FieldObservation(
+                    field_path=f"identifier.{f.role}",
+                    kind="identifier",
+                    value=str(f.normalized_value),
+                    status="valid" if loc_verified else "ambiguous",
+                    source_locator=src_locator,
+                    confidence=conf,
+                )
+            )
+            seen_paths.add(f"identifier.{f.role}")
+        elif f.role == "valid_until" and "validity.period" not in seen_paths and f.normalized_value:
+            try:
+                vu = parse_utc_iso(str(f.normalized_value), field_name="valid_until")
+                fields.append(
+                    FieldObservation(
+                        field_path="validity.period",
+                        kind="validity_period",
+                        value=ValidityPeriodValue(valid_until=vu),
+                        status="valid" if loc_verified else "ambiguous",
+                        source_locator=src_locator,
+                        confidence=conf,
+                    )
+                )
+                seen_paths.add("validity.period")
+            except ChangeValidationError:
+                pass
+
+    if (extract_result.title or extract_result.main_text) and "article.main" not in seen_paths:
+        fields.append(
+            FieldObservation(
+                field_path="article.main",
+                kind="article",
+                value=ArticleValue(
+                    title=extract_result.title or "",
+                    normalized_text=extract_result.main_text[:1024],
+                ),
+                status="valid",
+                source_locator="dom:main",
+                confidence="verified_extraction" if is_server_acq else "estimated",
+            )
+        )
+
+    sc = resolved.artifact.status_code
+    has_valid = any(fld.status == "valid" for fld in fields)
+    snap_status: SnapshotStatus
+    if sc in (401, 403):
+        snap_status = "unauthorized"
+    elif sc == 304:
+        snap_status = "not_modified"
+    elif sc in (404, 429) or sc >= 500 or extract_result.status == "unavailable":
+        snap_status = "unavailable"
+    elif extract_result.status == "failed" or not has_valid:
+        snap_status = "extraction_failed"
+    else:
+        snap_status = "ok"
+
+    retrieved_dt = parse_utc_iso(resolved.artifact.fetched_at, field_name="fetched_at")
+    observed_dt = parse_utc_iso(extract_result.extracted_at, field_name="extracted_at")
+    pub_raw = next(
+        (str(f.normalized_value) for f in extract_result.fields if f.role == "published_at" and f.normalized_value),
+        None,
+    )
+    source_dt: datetime | None = None
+    if pub_raw:
+        try:
+            source_dt = parse_utc_iso(pub_raw, field_name="published_at")
+        except ChangeValidationError:
+            source_dt = None
+
+    return ChangeSnapshot(
+        snapshot_id=snapshot_id or uuid7(),
+        observation_id=observation_id or uuid7(),
+        watch_id=watch_id,
+        watch_definition_revision=watch_definition_revision,
+        series_key=series_key,
+        status=snap_status,
+        retrieved_at=retrieved_dt,
+        observed_at=observed_dt if snap_status == "ok" else None,
+        source_at=source_dt,
+        evidence_ref=f"wex:{resolved.artifact_id}:{resolved.artifact.source_digest[:16]}",
+        source_url_redacted=_http_redacted_url(resolved.artifact.base_url),
+        raw_html_sha256=resolved.artifact.source_digest,
+        fields=tuple(fields),
+        error_code=None if snap_status == "ok" else f"WEX_{snap_status.upper()}",
+        provenance=provenance,
+    )
