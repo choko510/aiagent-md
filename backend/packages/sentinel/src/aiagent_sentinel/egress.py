@@ -127,7 +127,9 @@ class EgressProxy:
                 raise EgressDenied("PROXY_AUTH")
             identity, token = auth[8:].split(":", 1)
             scoped_forward = (
-                identity in ("human_takeover", "notification") and dest.needs_permit and method != "CONNECT"
+                identity in ("human_takeover", "notification", "marketplace_read")
+                and dest.needs_permit
+                and method != "CONNECT"
             )
             if identity not in dest.identities and not scoped_forward:
                 raise EgressDenied("IDENTITY_NOT_ALLOWED")
@@ -138,7 +140,22 @@ class EgressProxy:
             if hmap.get("transfer-encoding"):
                 raise EgressDenied("CHUNKED_NOT_SUPPORTED")
             pre_read_body: bytes | None = None
-            if identity in ("human_takeover", "notification"):
+            if identity == "marketplace_read":
+                assert inner is not None
+                raw_cl = hmap.get("content-length", "0").strip()
+                if raw_cl and (not raw_cl.isdigit() or int(raw_cl) != 0):
+                    raise EgressDenied("BODY_TOO_LARGE")
+                pre_read_body = b""
+                tenant, pid = await asyncio.to_thread(
+                    self.sentinel.verify_marketplace_read,
+                    token,
+                    scheme,
+                    host,
+                    port,
+                    method,
+                    inner,
+                )
+            elif identity in ("human_takeover", "notification"):
                 assert inner is not None
                 raw_cl = hmap.get("content-length", "0").strip()
                 if raw_cl and not raw_cl.isdigit():

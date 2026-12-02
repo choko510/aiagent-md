@@ -119,6 +119,31 @@ class RpcSentinel:
         )
         return str(res["permit"])
 
+    def authorize_marketplace_read(
+        self,
+        tenant_id: str,
+        user_id: str,
+        workspace_id: str,
+        dest: Destination,
+        *,
+        target_path: str = "/",
+    ) -> str:
+        res = asyncio.run(
+            self.client.call(
+                "sentinel.authorize_marketplace_read",
+                {
+                    "tenantId": tenant_id,
+                    "userId": user_id,
+                    "workspaceId": workspace_id,
+                    "scheme": dest.scheme,
+                    "host": dest.host,
+                    "port": dest.port,
+                    "targetPath": target_path,
+                },
+            )
+        )
+        return str(res["permit"])
+
 
 class LocalSentinel:
     def __init__(self, sentinel: Any) -> None:
@@ -242,5 +267,26 @@ class LocalSentinel:
                 lease_epoch,
                 lease_owner_ref,
                 send_token,
+            )
+        )
+
+    def authorize_marketplace_read(
+        self,
+        tenant_id: str,
+        user_id: str,
+        workspace_id: str,
+        dest: Destination,
+        *,
+        target_path: str = "/",
+    ) -> str:
+        return str(
+            self.s.authorize_marketplace_read(
+                tenant_id,
+                user_id,
+                workspace_id,
+                dest.scheme,
+                dest.host,
+                dest.port,
+                target_path,
             )
         )

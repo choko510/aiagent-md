@@ -469,6 +469,12 @@ def create_app(
     connector_transport: Any = None,
     connector_permit_issuer: Any = None,
     event_ingestion_service: Any = None,
+    marketplace_transport: Any = None,
+    skill_egress: Any = None,
+    mcp_registry_store: Any = None,
+    marketplace_job_store: Any = None,
+    connector_status_provider: Any = None,
+    allow_marketplace_loopback_for_tests: bool = False,
 ) -> FastAPI:
     state: dict[str, Database] = {}
 
@@ -622,23 +628,33 @@ def create_app(
             {"error": "INVALID_REQUEST", "fields": [".".join(map(str, x["loc"])) for x in e.errors()]}, status_code=422
         )
 
-    if skill_lifecycle_enabled():
+    def _skill_registry() -> Any:
         from aiagent_domain.tools import SKILLS_DIR
         from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
         from aiagent_skills.quarantine import QuarantineStore
         from aiagent_skills.registry import SkillRegistry
 
-        from .skills import build_skills_router
+        root = Path(
+            os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
+        ).expanduser()
+        return SkillRegistry(
+            PostgresSkillStore(get_db()),
+            quarantine=QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)),
+            run_authorizer=lambda tenant, run, owner: run_is_owned(get_db(), tenant, run, owner),
+        )
 
-        def _skill_registry() -> SkillRegistry:
-            root = Path(
-                os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
-            ).expanduser()
-            return SkillRegistry(
-                PostgresSkillStore(get_db()),
-                quarantine=QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)),
-                run_authorizer=lambda tenant, run, owner: run_is_owned(get_db(), tenant, run, owner),
-            )
+    def _skill_egress_for_scope(s: Scope) -> Any:
+        if skill_egress is not None:
+            return skill_egress
+        proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
+        if sentinel is None and not proxy:
+            return None
+        from .marketplace_routes import SentinelMarketplaceEgress
+
+        return SentinelMarketplaceEgress(sentinel=sentinel, proxy_url=proxy, scope=s)
+
+    if skill_lifecycle_enabled():
+        from .skills import build_skills_router
 
         app.include_router(
             build_skills_router(
@@ -646,6 +662,7 @@ def create_app(
                 scope_dep=scope,
                 policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
                 enabled=skill_lifecycle_enabled,
+                egress_factory=_skill_egress_for_scope,
             )
         )
 
@@ -2537,6 +2554,55 @@ def create_app(
     from .change_routes import register_change_routes
 
     register_change_routes(app, get_db=get_db, scope_dep=scope)
+
+    class _LazyConnectorStatusProvider:
+        def list_marketplace_provider_summaries(self, conn_scope: Any) -> list[dict[str, Any]]:
+            if connector_status_provider is not None:
+                if hasattr(connector_status_provider, "list_marketplace_provider_summaries"):
+                    return list(connector_status_provider.list_marketplace_provider_summaries(conn_scope))
+                if hasattr(connector_status_provider, "list_providers"):
+                    return list(connector_status_provider.list_providers(conn_scope))
+            if connector_service is not None:
+                if hasattr(connector_service, "list_marketplace_provider_summaries"):
+                    return list(connector_service.list_marketplace_provider_summaries(conn_scope))
+                return list(connector_service.list_providers(conn_scope))
+            from aiagent_connectors.credentials import CredentialVaultCrypto
+            from aiagent_connectors.dispatcher import ForwardProxyConnectorTransport
+            from aiagent_connectors.service import (
+                ConnectorService,
+                connector_availability_decision,
+            )
+            from aiagent_connectors.store import PostgresConnectorStore
+
+            if not connector_availability_decision(profile=config.profile())[0]:
+                return []
+            try:
+                crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
+                svc = ConnectorService(
+                    store=PostgresConnectorStore(get_db()),
+                    crypto=crypto,
+                    transport=connector_transport or ForwardProxyConnectorTransport(proxy_url=egress_proxy),
+                )
+                return list(svc.list_providers(conn_scope))
+            except Exception:
+                return []
+
+    from .marketplace_routes import register_marketplace_routes
+
+    register_marketplace_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        sentinel=sentinel,
+        egress_proxy=egress_proxy,
+        marketplace_transport=marketplace_transport,
+        skill_egress=skill_egress,
+        skill_registry_factory=_skill_registry,
+        mcp_registry_store=mcp_registry_store,
+        job_store=marketplace_job_store,
+        connector_status_provider=connector_status_provider or connector_service or _LazyConnectorStatusProvider(),
+        allow_loopback_for_tests=allow_marketplace_loopback_for_tests,
+    )
 
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
     resolved_dist = web_dist_dir or (

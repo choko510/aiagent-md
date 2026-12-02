@@ -1099,6 +1099,118 @@ class Sentinel:
                 raise EgressDenied("PERMIT_INVALID_AT_SEND")
         return tenant_id, None
 
+    def authorize_marketplace_read(
+        self,
+        tenant_id: str,
+        user_id: str,
+        workspace_id: str,
+        scheme: str,
+        host: str,
+        port: int,
+        target_path: str = "/",
+    ) -> str:
+        """Issue ONE single-use GET-only permit for Marketplace catalog or Skill artifact fetch."""
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host) or scheme not in ("https", "http"):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        _validate_target_path(target_path)
+        dest = self.config.match(scheme, host, port)
+        if dest is None or not dest.needs_permit or "GET" not in dest.methods:
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        with self.db.tx() as c:
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " JOIN agent.workspaces w ON w.tenant_id=tn.id AND w.id=%s AND w.owner_user_id=%s"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL"
+                " AND u.disabled_at IS NULL AND w.disabled_at IS NULL",
+                (user_id, workspace_id, user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise RpcError("SCOPE_REVOKED")
+        nonce = secrets.token_hex(12)
+        expires = int(time.time()) + PERMIT_TTL_S
+        mac = _mac(
+            self.key,
+            "marketplace_read",
+            tenant_id,
+            user_id,
+            nonce,
+            scheme,
+            host,
+            port,
+            "GET",
+            target_path,
+            expires,
+        )
+        return f"mk.{tenant_id}.{user_id}.{nonce}.{expires}.{mac}"
+
+    def verify_marketplace_read(
+        self,
+        token: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        target_path: str = "/",
+    ) -> tuple[str, None]:
+        """Verify MAC, GET-only method, path/origin binding, active scope, and single-use nonce."""
+        if method != "GET":
+            raise EgressDenied("METHOD_NOT_ALLOWED")
+        parts = token.split(".")
+        if len(parts) != 6 or parts[0] != "mk":
+            raise EgressDenied("PERMIT_MALFORMED")
+        _, tenant_id, user_id, nonce, expires_s, mac = parts
+        if not re.fullmatch(r"[0-9a-f]{24}", nonce):
+            raise EgressDenied("PERMIT_MALFORMED")
+        try:
+            expires = int(expires_s)
+        except ValueError:
+            raise EgressDenied("PERMIT_MALFORMED") from None
+        good = _mac(
+            self.key,
+            "marketplace_read",
+            tenant_id,
+            user_id,
+            nonce,
+            scheme,
+            host,
+            port,
+            "GET",
+            target_path,
+            expires,
+        )
+        if not hmac.compare_digest(mac, good):
+            raise EgressDenied("PERMIT_BINDING")
+        if time.time() >= expires:
+            raise EgressDenied("PERMIT_EXPIRED")
+        with self.db.tx() as c:
+            c.execute("DELETE FROM agent.marketplace_egress_nonces WHERE expires_at < now() - interval '60 seconds'")
+            clk = c.execute("SELECT to_timestamp(%s) > clock_timestamp() AS valid", (expires,)).fetchone()
+            if clk is None or not clk["valid"]:
+                raise EgressDenied("PERMIT_EXPIRED")
+            active = c.execute(
+                "SELECT 1 FROM agent.tenants tn"
+                " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+                " JOIN agent.users u ON u.id=m.user_id"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
+                (user_id, tenant_id),
+            ).fetchone()
+            if active is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+            burned = c.execute(
+                "INSERT INTO agent.marketplace_egress_nonces(nonce, tenant_id, user_id, expires_at)"
+                " VALUES (%s,%s,%s,to_timestamp(%s)) ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+                (nonce, tenant_id, user_id, expires),
+            ).fetchone()
+            if burned is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+        return tenant_id, None
+
     def receipt(
         self,
         tenant: str | None,
