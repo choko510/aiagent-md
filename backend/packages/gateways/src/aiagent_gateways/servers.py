@@ -27,7 +27,15 @@ from .context_ingest import MemoryIngest, ingest_handler
 from .context_keys import KeyRing
 from .executors import from_env as executors_from_env
 from .model_gateway import ModelGateway, SealedModelRequest
-from .providers import AnthropicProvider, FakeModelProvider, GeminiProvider, OpenAIProvider
+from .providers import (
+    AnthropicProvider,
+    FakeEmbeddingProvider,
+    FakeModelProvider,
+    GeminiEmbeddingProvider,
+    GeminiProvider,
+    OpenAIEmbeddingProvider,
+    OpenAIProvider,
+)
 from .router import Route
 from .sentinel_port import RpcSentinel
 from .tool_gateway import ToolGateway
@@ -99,6 +107,28 @@ def build_model_server(
         yield {**(await gw.complete_context(claim, head)), "__final__": True}
 
     srv.register("model.context", complete_context, {"runtime"}, streaming=True)
+
+    async def embed(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        try:
+            claim = Claim.from_wire(body["claim"])
+            text = body["text"]
+            purpose = str(body.get("purpose") or "")
+            model_version = body.get("modelVersion")
+            if model_version is not None:
+                model_version = str(model_version)
+            deadline_ms = int(body.get("deadlineMs", 1500))
+        except (KeyError, TypeError, ValueError):
+            raise RpcError("BAD_REQUEST") from None
+        return await gw.embed(
+            claim,
+            text=text,
+            purpose=purpose,
+            model_version=model_version,
+            deadline_ms=deadline_ms,
+        )
+
+    srv.register("model.embed", embed, {"runtime", "api"})
 
     if ingest is not None:
         srv.register("memory.artifact.put", ingest_handler(ingest), {"api"}, streaming=False)
@@ -499,6 +529,39 @@ def load_model_config_from_env() -> tuple[dict[str, Any], dict[str, list[Route]]
     return providers, routes, secrets
 
 
+def load_embedding_providers_from_env() -> dict[str, Any]:
+    """Configure gateway-held embedding providers (secrets never leave Model Gateway)."""
+    _, _, cfg_dims = config.configured_embedding_provider_and_model()
+    emb: dict[str, Any] = {}
+    if config.profile() != "production":
+        emb["fake"] = FakeEmbeddingProvider(dimensions=cfg_dims)
+    proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY_MODEL")
+    proxy_token = config.secret("AIAGENT_EGRESS_MODEL_TOKEN", required=False)
+
+    openai_key = config.secret("AIAGENT_OPENAI_API_KEY", required=False)
+    if openai_key is not None and (config.profile() != "production" or proxy_url):
+        emb["openai"] = OpenAIEmbeddingProvider(
+            openai_key,
+            proxy_url,
+            proxy_token=proxy_token,
+            url=os.environ.get("AIAGENT_OPENAI_EMBED_URL"),
+            dimensions=cfg_dims,
+            timeout_s=float(os.environ.get("AIAGENT_OPENAI_TIMEOUT_S", "30")),
+        )
+
+    gemini_key = config.secret("AIAGENT_GEMINI_API_KEY", required=False)
+    if gemini_key is not None and (config.profile() != "production" or proxy_url):
+        emb["gemini"] = GeminiEmbeddingProvider(
+            gemini_key,
+            proxy_url,
+            proxy_token=proxy_token,
+            url_template=os.environ.get("AIAGENT_GEMINI_EMBED_URL_TEMPLATE"),
+            dimensions=cfg_dims,
+            timeout_s=float(os.environ.get("AIAGENT_GEMINI_TIMEOUT_S", "30")),
+        )
+    return emb
+
+
 def main_model() -> None:
     setup("model_gateway")
     config.require_isolation("model_gateway")
@@ -561,6 +624,7 @@ def main_model() -> None:
         mcp_authority = PostgresMcpAuthority(db, require_core_run=True)
         if not mcp_authority.schema_ready():
             raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0030_mcp_authority migration")
+    embedding_providers = load_embedding_providers_from_env()
     gw = ModelGateway(  # type: ignore[arg-type]
         db,
         providers,
@@ -572,6 +636,7 @@ def main_model() -> None:
         nli_model=os.environ.get("AIAGENT_NLI_MODEL"),
         route_rates=route_rates,
         mcp_authority=mcp_authority,
+        embedding_providers=embedding_providers,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
     srv = build_model_server(

@@ -153,6 +153,57 @@ def _epoch(c: psycopg.Connection[Row], scope: Scope, task_id: str) -> int:
     return int(row["source_epoch"])
 
 
+def _enqueue_index_job(
+    c: psycopg.Connection[Row],
+    scope: Scope,
+    *,
+    task_id: str,
+    memory_id: str,
+    job_kind: str,
+    target_revision: int,
+    target_source_epoch: int,
+) -> str | None:
+    """Enqueue a durable semantic index job inside the same TX ONLY when semantic memory is enabled."""
+    if not config.semantic_memory_availability_decision(profile=config.profile())[0]:
+        return None
+    sc_row = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
+    if sc_row is None:
+        return None
+    restore_incarnation = int(sc_row["restore_incarnation"])
+    _, model_version, _ = config.configured_embedding_provider_and_model()
+    if job_kind == "delete":
+        # Mark older pending upserts/reindexes for this memory stale immediately in the same TX.
+        c.execute(
+            "UPDATE agent.memory_index_jobs"
+            " SET status='rejected_stale', last_error_code='SUPERSEDED_BY_DELETE',"
+            "     completed_at=now(), updated_at=now()"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s AND memory_id=%s"
+            "   AND job_kind IN ('upsert','reindex') AND status='pending' AND target_revision < %s",
+            (scope.tenant_id, scope.user_id, task_id, memory_id, target_revision),
+        )
+    job_id = uuid7()
+    dedupe_key = f"{job_kind}:{memory_id}:{target_revision}:{target_source_epoch}:{restore_incarnation}:{model_version}"
+    cur = c.execute(
+        "INSERT INTO agent.memory_index_jobs(tenant_id, id, owner_user_id, task_id, memory_id, job_kind,"
+        " target_revision, target_source_epoch, restore_incarnation, embedding_model_version, dedupe_key)"
+        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tenant_id, dedupe_key) DO NOTHING",
+        (
+            scope.tenant_id,
+            job_id,
+            scope.user_id,
+            task_id,
+            memory_id,
+            job_kind,
+            target_revision,
+            target_source_epoch,
+            restore_incarnation,
+            model_version,
+            dedupe_key[:256],
+        ),
+    )
+    return str(job_id) if cur.rowcount == 1 else None
+
+
 def create_memory(
     db: Database,
     scope: Scope,
@@ -278,6 +329,15 @@ def create_memory_with_status(
             detail={"taskId": task_id, "revision": 1, "consentBasis": consent_basis, "recipient": recipient},
         )
         epoch = _epoch(c, scope, task_id)
+        _enqueue_index_job(
+            c,
+            scope,
+            task_id=task_id,
+            memory_id=str(memory_id),
+            job_kind="upsert",
+            target_revision=1,
+            target_source_epoch=epoch,
+        )
         _idem_end(c, scope, "memory.create", idempotency_key, {"memory_id": memory_id, "epoch": epoch})
     return memory_id, epoch, True
 
@@ -346,7 +406,17 @@ def revoke_memory(
                 target_ref=memory_id,
                 detail={"taskId": task_id, "revision": int(row["revision"])},
             )
-            return _epoch(c, scope, task_id)
+            new_epoch = _epoch(c, scope, task_id)
+            _enqueue_index_job(
+                c,
+                scope,
+                task_id=task_id,
+                memory_id=memory_id,
+                job_kind="delete",
+                target_revision=int(row["revision"]),
+                target_source_epoch=new_epoch,
+            )
+            return new_epoch
         row = c.execute(
             "SELECT id FROM agent.memory_records WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s AND id=%s",
             (scope.tenant_id, scope.user_id, task_id, memory_id),
@@ -436,6 +506,16 @@ def update_memory(
             subject_ref=scope.user_id,
             target_ref=memory_id,
             detail={"taskId": task_id, "revision": revision},
+        )
+        new_epoch = _epoch(c, scope, task_id)
+        _enqueue_index_job(
+            c,
+            scope,
+            task_id=task_id,
+            memory_id=memory_id,
+            job_kind="upsert",
+            target_revision=revision,
+            target_source_epoch=new_epoch,
         )
         return revision
 
@@ -728,4 +808,215 @@ def context_policy(db: Database, scope: Scope, *, task_id: str) -> dict[str, Any
         "semanticVerifierMode": str(row.get("semantic_verifier_mode") or "HEURISTIC"),
         "recordVersion": int(row["record_version"]),
         "updatedAt": row["updated_at"].isoformat(),
+    }
+
+
+def semantic_index_status(db: Database, scope: Scope, *, task_id: str | None = None) -> dict[str, Any]:
+    """Owner-scoped semantic index status & policy metadata (never returns plaintext or vectors)."""
+    if task_id is not None and not is_uuid7(task_id):
+        raise CommandError("MEMORY_SCOPE_DENIED", 404)
+    eff_profile = config.profile()
+    sem_enabled, sem_reason = config.semantic_memory_availability_decision(profile=eff_profile)
+    autosave_enabled, _ = config.semantic_autosave_availability_decision(profile=eff_profile)
+    provider, model_version, dims = config.configured_embedding_provider_and_model()
+
+    with db.tx(tenant=scope.tenant_id) as c:
+        if not control.scope_active(c, scope.tenant_id, scope.user_id, scope.workspace_id):
+            raise CommandError("MEMORY_SCOPE_DENIED", 404)
+        c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (scope.user_id,))
+        if task_id is not None:
+            _owner_scope(c, scope, task_id, allow_revocation=True)
+
+        pgvec_row = c.execute("SELECT agent.pgvector_available() AS ok").fetchone()
+        pgvector_available = bool(pgvec_row and pgvec_row["ok"])
+
+        consent_row = c.execute(
+            "SELECT revoked_at FROM agent.memory_consents WHERE tenant_id=%s AND owner_user_id=%s AND recipient=%s",
+            (scope.tenant_id, scope.user_id, provider),
+        ).fetchone()
+        consent_granted = consent_row is not None and consent_row["revoked_at"] is None
+
+        task_filter = " AND task_id=%s" if task_id is not None else ""
+        params: tuple[Any, ...] = (
+            (scope.tenant_id, scope.user_id, task_id) if task_id is not None else (scope.tenant_id, scope.user_id)
+        )
+        job_rows = c.execute(
+            f"SELECT status, count(*) AS n FROM agent.memory_index_jobs"
+            f" WHERE tenant_id=%s AND owner_user_id=%s{task_filter} GROUP BY status",
+            params,
+        ).fetchall()
+        counts = {"pending": 0, "processing": 0, "succeeded": 0, "rejected_stale": 0, "failed": 0, "dead_letter": 0}
+        for jr in job_rows:
+            st = str(jr["status"])
+            if st in counts:
+                counts[st] = int(jr["n"])
+
+        cursor_row = None
+        if task_id is not None:
+            cursor_row = c.execute(
+                "SELECT status, last_indexed_source_epoch, restore_incarnation,"
+                " rebuild_requested_at, last_rebuilt_at, last_error_code"
+                " FROM agent.memory_index_cursors"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s AND embedding_model_version=%s",
+                (scope.tenant_id, scope.user_id, task_id, model_version),
+            ).fetchone()
+        else:
+            cursor_row = c.execute(
+                "SELECT status, last_indexed_source_epoch, restore_incarnation,"
+                " rebuild_requested_at, last_rebuilt_at, last_error_code"
+                " FROM agent.memory_index_cursors"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND embedding_model_version=%s"
+                " ORDER BY updated_at DESC LIMIT 1",
+                (scope.tenant_id, scope.user_id, model_version),
+            ).fetchone()
+
+        latest_receipt = c.execute(
+            f"SELECT outcome, reason_code, recorded_at FROM agent.memory_index_receipts"
+            f" WHERE tenant_id=%s AND owner_user_id=%s{task_filter} ORDER BY recorded_at DESC LIMIT 1",
+            params,
+        ).fetchone()
+
+        indexed_row = c.execute(
+            f"SELECT count(*) AS n FROM ("
+            f"  SELECT DISTINCT ON (memory_id) memory_id, outcome"
+            f"    FROM agent.memory_index_receipts"
+            f"   WHERE tenant_id=%s AND owner_user_id=%s{task_filter} AND embedding_model_version=%s"
+            f"   ORDER BY memory_id, recorded_at DESC"
+            f") sub WHERE sub.outcome = 'indexed'",
+            (*params, model_version),
+        ).fetchone()
+        indexed_count = int(indexed_row["n"]) if indexed_row is not None else 0
+
+    return {
+        "schemaVersion": "1.0",
+        "semanticEnabled": sem_enabled,
+        "autoSaveEnabled": autosave_enabled,
+        "availabilityReason": sem_reason,
+        "profile": eff_profile,
+        "productionGate": "hard_off" if eff_profile == "production" else "flag_gated",
+        "pgvectorAvailable": pgvector_available,
+        "provider": provider,
+        "embeddingModelVersion": model_version,
+        "embeddingDimensions": dims,
+        "consentGranted": consent_granted,
+        "cursor": (
+            {
+                "status": str(cursor_row["status"]),
+                "lastIndexedSourceEpoch": int(cursor_row["last_indexed_source_epoch"]),
+                "restoreIncarnation": int(cursor_row["restore_incarnation"]),
+                "rebuildRequestedAt": (
+                    cursor_row["rebuild_requested_at"].isoformat() if cursor_row["rebuild_requested_at"] else None
+                ),
+                "lastRebuiltAt": cursor_row["last_rebuilt_at"].isoformat() if cursor_row["last_rebuilt_at"] else None,
+                "lastErrorCode": cursor_row["last_error_code"],
+            }
+            if cursor_row is not None
+            else None
+        ),
+        "jobs": {
+            "pending": counts["pending"],
+            "processing": counts["processing"],
+            "succeeded": counts["succeeded"],
+            "rejectedStale": counts["rejected_stale"],
+            "failed": counts["failed"],
+            "deadLetter": counts["dead_letter"],
+        },
+        "indexedVectorCount": indexed_count,
+        "latestReceipt": (
+            {
+                "outcome": str(latest_receipt["outcome"]),
+                "reasonCode": latest_receipt["reason_code"],
+                "recordedAt": latest_receipt["recorded_at"].isoformat(),
+            }
+            if latest_receipt is not None
+            else None
+        ),
+    }
+
+
+def request_semantic_reindex(db: Database, scope: Scope, *, task_id: str | None = None) -> dict[str, Any]:
+    """Enqueue bounded reindex jobs ONLY for canonical active non-revoked/non-expired records."""
+    allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
+    if not allowed:
+        raise CommandError(reason, 409)
+    if task_id is not None and not is_uuid7(task_id):
+        raise CommandError("MEMORY_SCOPE_DENIED", 404)
+    _, model_version, _ = config.configured_embedding_provider_and_model()
+    enqueued = 0
+
+    with db.tx(tenant=scope.tenant_id) as c:
+        if not _restore_ready(c):
+            raise CommandError("MEMORY_RESTORE_RECONCILIATION_REQUIRED", 409)
+        if not control.scope_active(c, scope.tenant_id, scope.user_id, scope.workspace_id):
+            raise CommandError("MEMORY_SCOPE_DENIED", 404)
+        c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (scope.user_id,))
+        sc_row = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
+        assert sc_row is not None
+        restore_incarnation = int(sc_row["restore_incarnation"])
+
+        if task_id is not None:
+            _owner_scope(c, scope, task_id)
+            task_ids = [task_id]
+        else:
+            task_rows = c.execute(
+                "SELECT id FROM agent.tasks WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s",
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            ).fetchall()
+            task_ids = [str(r["id"]) for r in task_rows]
+
+        for tid in task_ids:
+            _bind(c, scope.tenant_id, scope.user_id, tid)
+            ep_row = c.execute(
+                "SELECT source_epoch FROM agent.memory_scope_epochs"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s",
+                (scope.tenant_id, scope.user_id, tid),
+            ).fetchone()
+            if ep_row is None:
+                continue
+            cur_epoch = int(ep_row["source_epoch"])
+            active_rows = c.execute(
+                "SELECT id, revision FROM agent.memory_records"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s"
+                "   AND revoked_at IS NULL AND expires_at > clock_timestamp()"
+                " ORDER BY created_at DESC, id LIMIT 500",
+                (scope.tenant_id, scope.user_id, tid),
+            ).fetchall()
+            if not active_rows:
+                continue
+            c.execute(
+                "INSERT INTO agent.memory_index_cursors(tenant_id, owner_user_id, task_id, embedding_model_version,"
+                " restore_incarnation, rebuild_requested_at, status, updated_at)"
+                " VALUES (%s,%s,%s,%s,%s,now(),'rebuilding',now())"
+                " ON CONFLICT (tenant_id, owner_user_id, task_id, embedding_model_version) DO UPDATE"
+                " SET rebuild_requested_at=now(), restore_incarnation=excluded.restore_incarnation,"
+                "     status='rebuilding', last_error_code=NULL, updated_at=now()",
+                (scope.tenant_id, scope.user_id, tid, model_version, restore_incarnation),
+            )
+            for mr in active_rows:
+                job_id = _enqueue_index_job(
+                    c,
+                    scope,
+                    task_id=tid,
+                    memory_id=str(mr["id"]),
+                    job_kind="reindex",
+                    target_revision=int(mr["revision"]),
+                    target_source_epoch=cur_epoch,
+                )
+                if job_id is not None:
+                    enqueued += 1
+            record_audit(
+                c,
+                tenant_id=scope.tenant_id,
+                action_code="memory.semantic_reindex_requested",
+                target_type="task",
+                subject_ref=scope.user_id,
+                target_ref=tid,
+                detail={"enqueued": enqueued, "modelVersion": model_version},
+            )
+
+    return {
+        "schemaVersion": "1.0",
+        "enqueued": enqueued,
+        "status": "rebuilding" if enqueued > 0 else "idle",
+        "embeddingModelVersion": model_version,
     }

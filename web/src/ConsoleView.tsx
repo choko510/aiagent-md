@@ -39,6 +39,7 @@ import {
   type MemoryRevisionItem,
   type NotificationBinding,
   type NotificationIntentItem,
+  type SemanticMemoryStatus,
   type SessionInfo,
   type TaskSummary,
   type WatchChangeDetail,
@@ -188,6 +189,7 @@ export default function ConsoleView({
   const [revisionsByMemory, setRevisionsByMemory] = useState<Record<string, MemoryRevisionItem[]>>({});
   const [consents, setConsents] = useState<ConsentItem[]>([]);
   const [contextPolicy, setContextPolicy] = useState<ContextPolicyItem | null>(null);
+  const [semanticStatus, setSemanticStatus] = useState<SemanticMemoryStatus | null>(null);
 
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
@@ -298,6 +300,7 @@ export default function ConsoleView({
     setRevisionsByMemory({});
     setConsents([]);
     setContextPolicy(null);
+    setSemanticStatus(null);
     setCampaigns([]);
     setSelectedCampaignId(null);
     setCampaignEventsText("");
@@ -399,10 +402,11 @@ export default function ConsoleView({
         "/v1/events/subscriptions",
         { signal: ctrl.signal },
       ),
+      apiFetch<SemanticMemoryStatus>("/v1/memory/semantic/status", { signal: ctrl.signal }),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes] =
+    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes, semRes] =
       settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
@@ -428,6 +432,9 @@ export default function ConsoleView({
       setEventWorkerHealth(evSubRes.value.workerHealth ?? null);
       setEventStats(evSubRes.value.stats ?? null);
       setEventSubs(Array.isArray(evSubRes.value.subscriptions) ? evSubRes.value.subscriptions : []);
+    }
+    if (semRes.status === "fulfilled") {
+      setSemanticStatus(semRes.value);
     }
 
     const partialFailures = settled
@@ -966,6 +973,25 @@ export default function ConsoleView({
             revisionsByMemory={revisionsByMemory}
             consents={consents}
             contextPolicy={contextPolicy}
+            semanticStatus={semanticStatus}
+            onRefreshSemanticStatus={() =>
+              runAction("Semantic Memory 状態を取得しました。", async () => {
+                const query = selectedTaskId ? `?taskId=${encodeURIComponent(selectedTaskId)}` : "";
+                const st = await apiFetch<SemanticMemoryStatus>(`/v1/memory/semantic/status${query}`);
+                setSemanticStatus(st);
+              })
+            }
+            onRequestSemanticReindex={() =>
+              runAction("Semantic Reindex をキューに追加しました。", async () => {
+                await apiFetch("/v1/memory/semantic/reindex", {
+                  method: "POST",
+                  body: JSON.stringify(selectedTaskId ? { taskId: selectedTaskId } : {}),
+                });
+                const query = selectedTaskId ? `?taskId=${encodeURIComponent(selectedTaskId)}` : "";
+                const st = await apiFetch<SemanticMemoryStatus>(`/v1/memory/semantic/status${query}`);
+                setSemanticStatus(st);
+              })
+            }
             onRevokeMemory={(memoryId) =>
               askConfirmation(
                 {

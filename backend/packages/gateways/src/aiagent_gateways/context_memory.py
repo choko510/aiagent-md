@@ -15,16 +15,25 @@ import psycopg
 from aiagent_context.models import SafeStop, Scope
 from aiagent_core import control
 from aiagent_core.db import Database, Row
-from aiagent_memory.retrieval import MemoryRecord, MemoryRetriever, Retrieval
+from aiagent_memory.mem0_adapter import VectorHit
+from aiagent_memory.retrieval import MemoryRecord, MemoryRetriever, Retrieval, SemanticCandidatePort
 
 from .context_artifacts import PostgresArtifactStore
 
 
 class PostgresMemoryRepository:
-    def __init__(self, db: Database, claim: control.Claim, store: PostgresArtifactStore):
+    def __init__(
+        self,
+        db: Database,
+        claim: control.Claim,
+        store: PostgresArtifactStore,
+        *,
+        semantic: SemanticCandidatePort | None = None,
+    ):
         if claim != store._claim or db is not store._db:
             raise ValueError("memory and artifact authority must match")
         self.db, self.claim, self.store = db, claim, store
+        self.semantic = semantic
 
     def _args(self, scope: Scope) -> tuple[str, str, str, str, int, str]:
         claim = self.claim
@@ -115,10 +124,141 @@ class PostgresMemoryRepository:
         except ValueError:
             return False
 
-    def retrieval(self, scope: Scope, *, query: str, recipient: str) -> Retrieval:
-        return MemoryRetriever(self, consent=_Consent(self), retention=_Retention(self), sources=_Sources(self)).read(
-            scope, query=query, recipient=recipient
+    def retrieval(
+        self,
+        scope: Scope,
+        *,
+        query: str,
+        recipient: str,
+        semantic: SemanticCandidatePort | None = None,
+    ) -> Retrieval:
+        sem = semantic if semantic is not None else self.semantic
+        return MemoryRetriever(
+            self,
+            consent=_Consent(self),
+            retention=_Retention(self),
+            sources=_Sources(self),
+            semantic=sem,
+        ).read(scope, query=query, recipient=recipient)
+
+
+class PostgresSemanticVectorStore:
+    """Claim-bound SECURITY DEFINER pgvector reader (never runs DDL; degrades cleanly when vector absent)."""
+
+    def __init__(self, db: Database, claim: control.Claim) -> None:
+        self.db = db
+        self.claim = claim
+
+    def pgvector_available(self) -> bool:
+        try:
+            with self.db.conn() as c:
+                row = c.execute("SELECT agent.pgvector_available() AS ok").fetchone()
+            return bool(row and row["ok"])
+        except Exception:
+            return False
+
+    def upsert_vector(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        task_id: str,
+        memory_id: str,
+        revision: int,
+        source_epoch: int,
+        restore_incarnation: int,
+        embedding_model_version: str,
+        content_digest: str,
+        vector: tuple[float, ...],
+    ) -> None:
+        # Writes happen exclusively via memory_indexer.py CAS routines, never from retrieval path.
+        del (
+            tenant_id,
+            owner_id,
+            task_id,
+            memory_id,
+            revision,
+            source_epoch,
+            restore_incarnation,
+            embedding_model_version,
+            content_digest,
+            vector,
         )
+        raise SafeStop("VECTOR_READ_ONLY_STORE")
+
+    def delete_vector(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        embedding_model_version: str | None = None,
+    ) -> None:
+        del tenant_id, memory_id, embedding_model_version
+        raise SafeStop("VECTOR_READ_ONLY_STORE")
+
+    def search_vectors(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        task_id: str,
+        restore_incarnation: int,
+        embedding_model_version: str,
+        query_vector: tuple[float, ...],
+        top_k: int,
+    ) -> tuple[VectorHit, ...]:
+        from psycopg.types.json import Jsonb
+
+        claim = self.claim
+        if (tenant_id, owner_id, task_id, restore_incarnation) != (
+            claim.tenant_id,
+            claim.owner_user_id,
+            claim.task_id,
+            claim.restore_incarnation,
+        ):
+            raise SafeStop("VECTOR_SCOPE_MISMATCH")
+        if not self.pgvector_available():
+            raise SafeStop("PGVECTOR_UNAVAILABLE")
+        try:
+            with self.db.tx() as c:
+                rows = c.execute(
+                    "SELECT * FROM agent.memory_semantic_candidates(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (
+                        claim.tenant_id,
+                        claim.owner_user_id,
+                        claim.task_id,
+                        claim.run_id,
+                        claim.lease_epoch,
+                        claim.worker_ref,
+                        embedding_model_version,
+                        Jsonb([float(x) for x in query_vector]),
+                        max(1, min(top_k, 80)),
+                    ),
+                ).fetchall()
+        except psycopg.errors.FeatureNotSupported as exc:
+            raise SafeStop("PGVECTOR_UNAVAILABLE") from exc
+        except psycopg.errors.InsufficientPrivilege as exc:
+            raise SafeStop("MEMORY_RESTORE_RECONCILIATION_REQUIRED") from exc
+        out: list[VectorHit] = []
+        for r in rows:
+            out.append(
+                VectorHit(
+                    memory_id=str(r["memory_id"]),
+                    score=float(r["score"]),
+                    metadata={
+                        "tenant_id": claim.tenant_id,
+                        "owner_user_id": claim.owner_user_id,
+                        "task_id": claim.task_id,
+                        "memory_id": str(r["memory_id"]),
+                        "revision": int(r["revision"]),
+                        "source_epoch": int(r["source_epoch"]),
+                        "restore_incarnation": claim.restore_incarnation,
+                        "embedding_model_version": str(r["embedding_model_version"]),
+                        "content_digest": str(r["content_digest"]),
+                    },
+                )
+            )
+        return tuple(out)
 
 
 class _Consent:
