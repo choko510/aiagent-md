@@ -638,6 +638,10 @@ export type WebExtractionCapabilities = {
   parserVersion: string;
   maxInputBytes: number;
   maxClaims: number;
+  developmentOnly?: boolean;
+  retentionGcWired?: boolean;
+  encryptionConfigured?: boolean;
+  productionReady?: boolean;
   note: string;
 };
 
@@ -650,7 +654,11 @@ export type WebExtractionArtifact = {
   byteLength: number;
   fetchedAt: string;
   sourceKind: string;
+  provenanceKind?: string;
   createdAt: string;
+  expiresAt?: string | null;
+  revokedAt?: string | null;
+  encrypted?: boolean;
 };
 
 export type WebExtractionLocator = {
@@ -678,6 +686,30 @@ export type WebExtractionField = {
   unknownReason: string | null;
 };
 
+export type WebExtractionEvidence = {
+  artifactId: string | null;
+  fieldKey: string;
+  role: string;
+  valueState: string;
+  normalizedValue: string | number | boolean | null;
+  currency: string | null;
+  unit: string | null;
+  condition: string | null;
+  sourceLayer: string;
+  rawExcerpt: string;
+  sourceDigest: string;
+  baseUrl: string;
+  fetchedAt: string;
+  provenanceKind: string;
+  verifiedLocator: boolean;
+  verifiedAcquisition: boolean;
+  verified: boolean;
+  verification: string;
+  unknownReason: string | null;
+  locator: WebExtractionLocator | null;
+  untrustedData: true;
+};
+
 export type WebExtractionContradiction = {
   fieldKey: string;
   role: string;
@@ -698,6 +730,7 @@ export type WebExtractionTable = {
 export type WebExtractionResult = {
   artifactId: string;
   untrustedData: true;
+  provenanceKind?: string;
   parserName: string;
   parserVersion: string;
   sourceDigest: string;
@@ -713,6 +746,7 @@ export type WebExtractionResult = {
   fields: WebExtractionField[];
   contradictions: WebExtractionContradiction[];
   tables: WebExtractionTable[];
+  evidence?: WebExtractionEvidence[];
   warnings: string[];
   budget: {
     charBudget: number;
@@ -818,6 +852,31 @@ export type IntelligenceComparison = {
   confidenceLabel: string;
   vetoCodes: string[];
   reasons: string[];
+  features?: Record<string, unknown>;
+};
+
+export type IntelligenceEvidenceRef = {
+  evidence_id: string;
+  source_id: string;
+  fetched_at: string;
+  observed_at?: string | null;
+  source_published_at?: string | null;
+  valid_until?: string | null;
+  artifact_id?: string | null;
+  source_url_sanitized?: string | null;
+  content_sha256?: string | null;
+  locator?: Record<string, unknown> | null;
+};
+
+export type IntelligenceComponentBreakdown = {
+  componentId: string;
+  kind: string;
+  direction: string;
+  quality: string;
+  convertedMinor: string | null;
+  currency: string;
+  evidenceId: string | null;
+  note: string | null;
 };
 
 export type IntelligenceDecisionRisk = {
@@ -826,6 +885,16 @@ export type IntelligenceDecisionRisk = {
   status: string;
   quality: string;
   currency: string;
+  totalCost?: {
+    worstMinor: string | null;
+    baseMinor: string | null;
+    bestMinor: string | null;
+  };
+  grossRevenue?: {
+    worstMinor: string | null;
+    baseMinor: string | null;
+    bestMinor: string | null;
+  };
   netPnl: {
     worstMinor: string | null;
     baseMinor: string | null;
@@ -834,16 +903,27 @@ export type IntelligenceDecisionRisk = {
   meetsMinProfitConfirmed: boolean;
   unknownFactors: string[];
   conditionFailures: string[];
+  breakdown?: IntelligenceComponentBreakdown[];
+  evidenceRefs?: IntelligenceEvidenceRef[];
+  computedAt?: string;
 };
 
 export type IntelligenceTrend = {
   scopeKey: string;
+  metric?: string;
+  unit?: string;
+  currency?: string | null;
+  windowStart?: string;
+  windowEnd?: string;
   status: string;
   direction: string;
+  changeRatio?: number | null;
   coverageRatio: number;
   independentOriginClusters: number;
   independence: string;
   causalityClaim: string;
+  evidenceIds?: string[];
+  warnings?: string[];
 };
 
 export type IntelligenceAnalysisResult = {
@@ -853,6 +933,8 @@ export type IntelligenceAnalysisResult = {
     comparisons: IntelligenceComparison[];
     decisionRisks: IntelligenceDecisionRisk[];
     trendAssessments: IntelligenceTrend[];
+    verifiedAcquisition?: boolean;
+    unverifiedInput?: boolean;
   };
 };
 

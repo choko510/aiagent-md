@@ -18,6 +18,7 @@ from typing import Any
 from aiagent_domain import sha256_hex, uuid7
 
 from .contracts import (
+    ConditionClass,
     EntityKind,
     EntityMapping,
     IntelligenceError,
@@ -30,6 +31,13 @@ RULE_VERSION = "er.rules.v1"
 DEFAULT_MAX_CANDIDATES_PER_INPUT = 200
 
 _CAPACITY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|ギガバイト|ギガ|テラ|メガ)", re.IGNORECASE)
+_BUNDLE_TITLE_RE = re.compile(
+    r"(?:^|[\s(（\[])(\d{1,3})\s*(?:個セット|個組|本入|本入り|枚入|枚入り|パック|台セット|-?pack|pcs)\b",
+    re.IGNORECASE,
+)
+_TITLE_USED_RE = re.compile(r"(?:中古|美品|\bused\b|pre-?owned)", re.IGNORECASE)
+_TITLE_REFURB_RE = re.compile(r"(?:整備済み|再生品|\brefurbished\b)", re.IGNORECASE)
+_TITLE_OPEN_BOX_RE = re.compile(r"(?:開封済み|開封品|\bopen[- ]?box\b)", re.IGNORECASE)
 _SPACE_RE = re.compile(r"\s+")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
@@ -172,12 +180,16 @@ class NormalizedFeatures:
     color: str | None
     generation: str | None
     condition: str
+    condition_contradiction: bool
     bundle_count: int | None
+    bundle_contradiction: bool
     region: str | None
+    region_lock_sig: str | None
     property_id: str | None
     room_plan: str | None
     address_norm: str
     geo_cell: str | None
+    lat_lon: tuple[float, float] | None
     corp_id: str | None
     merchant_provider_id: str | None
     branch_native_id: str | None
@@ -216,9 +228,39 @@ def extract_features(rec: SourceRecord) -> NormalizedFeatures:
 
     color = normalize_color(attrs.get("color"))
     generation = normalize_generation(attrs.get("generation") or attrs.get("model_year"))
+
+    # Detect explicit condition contradictions in title (e.g. declared NEW while title states USED).
+    title_nfkc = unicodedata.normalize("NFKC", rec.title)
+    inferred_title_cond: ConditionClass | None = None
+    if _TITLE_USED_RE.search(title_nfkc):
+        inferred_title_cond = "USED"
+    elif _TITLE_REFURB_RE.search(title_nfkc):
+        inferred_title_cond = "REFURBISHED"
+    elif _TITLE_OPEN_BOX_RE.search(title_nfkc):
+        inferred_title_cond = "OPEN_BOX"
+    condition = rec.condition
+    condition_contradiction = bool(
+        condition != "UNKNOWN" and inferred_title_cond is not None and condition != inferred_title_cond
+    )
+    if condition == "UNKNOWN" and inferred_title_cond is not None:
+        condition = inferred_title_cond
+
     bundle_count = rec.bundle_count
     if bundle_count is None and attrs.get("bundle_count") is not None:
         bundle_count = int(attrs["bundle_count"])
+    bundle_matches = _BUNDLE_TITLE_RE.findall(title_nfkc)
+    title_bundle = int(bundle_matches[0]) if len(bundle_matches) == 1 and int(bundle_matches[0]) >= 1 else None
+    bundle_contradiction = bool(bundle_count is not None and title_bundle is not None and bundle_count != title_bundle)
+    if bundle_count is None and title_bundle is not None:
+        bundle_count = title_bundle
+
+    lock_parts = [
+        normalize_text(str(attrs.get("voltage") or "")),
+        normalize_text(str(attrs.get("plug_type") or "")),
+        normalize_text(str(attrs.get("carrier") or "")),
+        normalize_text(str(attrs.get("sim_lock") or "")),
+    ]
+    region_lock_sig = "|".join(p for p in lock_parts if p) or None
 
     property_id = normalize_text(str(attrs.get("property_id") or "")) or None
     room_plan_parts = [
@@ -226,14 +268,19 @@ def extract_features(rec: SourceRecord) -> NormalizedFeatures:
         normalize_text(str(attrs.get("meal_plan") or "")),
         normalize_text(str(attrs.get("cancel_policy") or "")),
         normalize_text(str(attrs.get("plan_code") or "")),
+        normalize_text(str(attrs.get("occupancy") or "")),
+        normalize_text(str(attrs.get("checkin_date") or attrs.get("stay_date") or "")),
+        normalize_text(str(attrs.get("nights") or "")),
     ]
     room_plan = "|".join(p for p in room_plan_parts if p) or None
     address_norm = normalize_text(str(attrs.get("address") or ""))
     lat = attrs.get("lat")
     lon = attrs.get("lon")
     geo_cell: str | None = None
+    lat_lon: tuple[float, float] | None = None
     if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
         geo_cell = f"{round(float(lat), 2)}:{round(float(lon), 2)}"
+        lat_lon = (float(lat), float(lon))
 
     corp_id = normalize_text(str(attrs.get("corporate_id") or attrs.get("registration_number") or "")) or None
     merchant_provider_id = normalize_text(str(attrs.get("merchant_provider_id") or "")) or None
@@ -259,13 +306,17 @@ def extract_features(rec: SourceRecord) -> NormalizedFeatures:
         capacity=capacity,
         color=color,
         generation=generation,
-        condition=rec.condition,
+        condition=condition,
+        condition_contradiction=condition_contradiction,
         bundle_count=bundle_count,
+        bundle_contradiction=bundle_contradiction,
         region=region,
+        region_lock_sig=region_lock_sig,
         property_id=property_id,
         room_plan=room_plan,
         address_norm=address_norm,
         geo_cell=geo_cell,
+        lat_lon=lat_lon,
         corp_id=corp_id,
         merchant_provider_id=merchant_provider_id,
         branch_native_id=branch_native_id,
@@ -435,10 +486,16 @@ def compare_records(
         "mpnMatch": bool(fl.mpn_norm and fl.mpn_norm == fr.mpn_norm),
         "capacityMatch": fl.capacity is not None and fr.capacity is not None and fl.capacity[0] == fr.capacity[0],
         "conditionMatch": fl.condition != "UNKNOWN" and fl.condition == fr.condition,
+        "regionMatch": fl.region is not None and fr.region is not None and fl.region == fr.region,
+        "bundleMatch": fl.bundle_count is not None and fl.bundle_count == fr.bundle_count,
     }
 
     # 2. Domain-specific hard vetoes
     if kind == "product":
+        if fl.condition_contradiction or fr.condition_contradiction:
+            vetoes.append("VETO_CONDITION_CONTRADICTION")
+        if fl.bundle_contradiction or fr.bundle_contradiction:
+            vetoes.append("VETO_BUNDLE_CONTRADICTION")
         if fl.gtin and fr.gtin and fl.gtin != fr.gtin:
             vetoes.append("VETO_GTIN_CONFLICT")
         if fl.capacity and fr.capacity and fl.capacity[0] != fr.capacity[0]:
@@ -457,14 +514,24 @@ def compare_records(
             vetoes.append("VETO_BRAND_CONFLICT")
         if fl.asin and fr.asin and fl.asin[0] == fr.asin[0] and fl.asin[1] != fr.asin[1] and not features["gtinMatch"]:
             vetoes.append("VETO_MARKET_ASIN_CONFLICT")
+        if fl.region_lock_sig and fr.region_lock_sig and fl.region_lock_sig != fr.region_lock_sig:
+            vetoes.append("VETO_REGION_VARIANT_MISMATCH")
     elif kind == "hotel_property":
         if fl.property_id and fr.property_id and fl.property_id != fr.property_id:
             vetoes.append("VETO_HOTEL_PROPERTY_MISMATCH")
         if fl.address_norm and fr.address_norm and fl.address_norm != fr.address_norm:
             vetoes.append("VETO_HOTEL_ADDRESS_MISMATCH")
+        if (
+            fl.lat_lon is not None
+            and fr.lat_lon is not None
+            and (abs(fl.lat_lon[0] - fr.lat_lon[0]) > 0.05 or abs(fl.lat_lon[1] - fr.lat_lon[1]) > 0.05)
+        ):
+            vetoes.append("VETO_HOTEL_GEO_MISMATCH")
     elif kind == "hotel_rate":
         if fl.property_id and fr.property_id and fl.property_id != fr.property_id:
             vetoes.append("VETO_HOTEL_PROPERTY_MISMATCH")
+        if fl.address_norm and fr.address_norm and fl.address_norm != fr.address_norm:
+            vetoes.append("VETO_HOTEL_ADDRESS_MISMATCH")
         if fl.room_plan and fr.room_plan and fl.room_plan != fr.room_plan:
             vetoes.append("VETO_HOTEL_RATE_MISMATCH")
     elif kind == "organization":
@@ -553,7 +620,22 @@ def compare_records(
             and (fl.brand_norm == fr.brand_norm or not fl.brand_norm or not fr.brand_norm)
             and (features["capacityMatch"] or (fl.capacity is None and fr.capacity is None))
         )
-        if strong_gtin or strong_mpn_cap:
+        ambiguous_reasons: list[str] = []
+        if fl.condition != fr.condition:
+            ambiguous_reasons.append("AMBIGUOUS_CONDITION_UNKNOWN")
+        if (fl.bundle_count is not None and fl.bundle_count > 1 and fr.bundle_count is None) or (
+            fr.bundle_count is not None and fr.bundle_count > 1 and fl.bundle_count is None
+        ):
+            ambiguous_reasons.append("AMBIGUOUS_BUNDLE_COUNT")
+        if fl.region and fr.region and fl.region != fr.region and not strong_gtin:
+            ambiguous_reasons.append("REGION_DIFFERENCE_REVIEW_REQUIRED")
+        if (fl.gtin_invalid_raw or fr.gtin_invalid_raw) and not strong_mpn_cap:
+            ambiguous_reasons.append("INVALID_GTIN_CHECKSUM_REVIEW")
+
+        if ambiguous_reasons and (strong_gtin or strong_mpn_cap or title_sim >= 0.35):
+            decision = "REVIEW"
+            reasons.extend(ambiguous_reasons)
+        elif strong_gtin or strong_mpn_cap:
             if pol.allow_deterministic_auto_match:
                 decision = "MATCH"
                 reasons.append("DETERMINISTIC_PRODUCT_MATCH")
@@ -579,6 +661,9 @@ def compare_records(
     elif kind == "hotel_rate":
         if fl.property_id and fl.property_id == fr.property_id and fl.room_plan and fl.room_plan == fr.room_plan:
             decision = "MATCH" if pol.allow_deterministic_auto_match else "REVIEW"
+        elif fl.property_id and fl.property_id == fr.property_id and (not fl.room_plan or not fr.room_plan):
+            decision = "REVIEW"
+            reasons.append("AMBIGUOUS_HOTEL_RATE_PLAN")
         else:
             decision = "REVIEW" if title_sim >= 0.4 else "UNRESOLVED"
     elif kind == "organization":

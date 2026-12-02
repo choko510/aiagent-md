@@ -58,6 +58,7 @@ const SAMPLE_RECORDS_JSON = JSON.stringify(
       currency: "JPY",
       price_minor: 40000,
       price_exponent: 0,
+      price_role: "purchase_offer",
       condition: "NEW",
       bundle_count: 1,
       region: "JP",
@@ -80,6 +81,7 @@ const SAMPLE_RECORDS_JSON = JSON.stringify(
       currency: "JPY",
       price_minor: 45000,
       price_exponent: 0,
+      price_role: "buyback_quote",
       condition: "NEW",
       bundle_count: 1,
       region: "JP",
@@ -201,11 +203,7 @@ export default function IntelligencePanel({
           </label>
           <label>
             SourceRecords JSON（非信頼入力として型検証）
-            <textarea
-              rows={8}
-              value={recordsJson}
-              onChange={(e) => setRecordsJson(e.target.value)}
-            />
+            <textarea rows={8} value={recordsJson} onChange={(e) => setRecordsJson(e.target.value)} />
           </label>
           <button type="submit" disabled={busy}>
             分析・比較を実行（読み取り専用）
@@ -216,11 +214,26 @@ export default function IntelligencePanel({
       {payload && (
         <div className="panel">
           <h3>分析結果 ({analysis?.assessmentId})</h3>
+          {payload.unverifiedInput ? (
+            <div className="banner banner-error">
+              未検証入力 (USER_PROVIDED): DB上の検証済み取得 (SERVER_FETCH/SERVER_BROWSER + Locator検証) を欠くレコードを含むため、確定利益・信頼度実績には昇格されません。
+            </div>
+          ) : (
+            <div className="banner banner-info">
+              検証済み取得 (VERIFIED_ACQUISITION): 全入力がDB検証済みアーティファクトとバイト位置に紐づいています。
+            </div>
+          )}
+
           <h4>Entity Resolution（未校正スコアは真の確率と表記しません）</h4>
           <ul className="compact-list">
             {payload.comparisons.map((c) => (
               <li key={c.pairKey}>
-                <strong>{c.decision}</strong> [{c.entityKind}] score={c.scoreBps}bps ({c.confidenceLabel})
+                <strong>{c.decision}</strong> [{c.entityKind}] ({c.leftKey} ↔ {c.rightKey}) score={c.scoreBps}bps (
+                {c.confidenceLabel})
+                {c.features &&
+                  ` · features=${Object.entries(c.features)
+                    .map(([k, v]) => `${k}:${String(v)}`)
+                    .join(",")}`}
                 {c.vetoCodes.length > 0 && ` · vetoes=${c.vetoCodes.join(",")}`}
                 {c.reasons.length > 0 && ` · reasons=${c.reasons.join(",")}`}
               </li>
@@ -231,11 +244,55 @@ export default function IntelligencePanel({
           <ul className="compact-list">
             {payload.decisionRisks.map((d) => (
               <li key={d.scenarioId}>
-                <strong>{d.status}</strong> ({d.quality}) {d.currency}: worst={d.netPnl.worstMinor ?? "UNKNOWN"} / base=
-                {d.netPnl.baseMinor ?? "UNKNOWN"} / best={d.netPnl.bestMinor ?? "UNKNOWN"} · minProfitConfirmed=
-                {String(d.meetsMinProfitConfirmed)}
-                {d.unknownFactors.length > 0 && ` · unknown=${d.unknownFactors.join(",")}`}
-                {d.conditionFailures.length > 0 && ` · failures=${d.conditionFailures.join(",")}`}
+                <div>
+                  <strong>{d.status}</strong> ({d.quality}) {d.currency}: netPnl worst=
+                  {d.netPnl.worstMinor ?? "UNKNOWN"} / base={d.netPnl.baseMinor ?? "UNKNOWN"} / best=
+                  {d.netPnl.bestMinor ?? "UNKNOWN"} · minProfitConfirmed={String(d.meetsMinProfitConfirmed)}
+                  {d.computedAt ? ` · computedAt=${d.computedAt}` : ""}
+                </div>
+                {d.totalCost && d.grossRevenue && (
+                  <div className="muted">
+                    totalCost(w/b/best)={d.totalCost.worstMinor ?? "UNKNOWN"}/
+                    {d.totalCost.baseMinor ?? "UNKNOWN"}/{d.totalCost.bestMinor ?? "UNKNOWN"} · grossRev(w/b/best)=
+                    {d.grossRevenue.worstMinor ?? "UNKNOWN"}/{d.grossRevenue.baseMinor ?? "UNKNOWN"}/
+                    {d.grossRevenue.bestMinor ?? "UNKNOWN"}
+                  </div>
+                )}
+                {(d.unknownFactors.length > 0 || d.conditionFailures.length > 0) && (
+                  <div className="error-text">
+                    {d.unknownFactors.length > 0 && `unknown/unverified=${d.unknownFactors.join(", ")}`}
+                    {d.unknownFactors.length > 0 && d.conditionFailures.length > 0 && " · "}
+                    {d.conditionFailures.length > 0 && `failures=${d.conditionFailures.join(", ")}`}
+                  </div>
+                )}
+                {d.breakdown && d.breakdown.length > 0 && (
+                  <div className="muted">
+                    内訳:{" "}
+                    {d.breakdown
+                      .map(
+                        (b) =>
+                          `${b.kind}(${b.quality})=${b.convertedMinor ?? "UNKNOWN"} ${b.currency}${
+                            b.note ? ` [${b.note}]` : ""
+                          }`,
+                      )
+                      .join(" | ")}
+                  </div>
+                )}
+                {d.evidenceRefs && d.evidenceRefs.length > 0 && (
+                  <div className="muted">
+                    証拠:{" "}
+                    {d.evidenceRefs
+                      .map((ev) => {
+                        const loc = ev.locator ? JSON.stringify(ev.locator) : "locator=none";
+                        return `${ev.source_id} (${ev.source_url_sanitized ?? "no-url"}) fetched=${ev.fetched_at}${
+                          ev.observed_at ? ` observed=${ev.observed_at}` : ""
+                        }${ev.valid_until ? ` validUntil=${ev.valid_until}` : ""}${
+                          ev.artifact_id ? ` artifact=${ev.artifact_id}` : ""
+                        } ${loc}`;
+                      })
+                      .join(" || ")}
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -246,8 +303,12 @@ export default function IntelligencePanel({
               <ul className="compact-list">
                 {payload.trendAssessments.map((t) => (
                   <li key={t.scopeKey}>
-                    <strong>{t.status}</strong> dir={t.direction} coverage={t.coverageRatio} indepClusters=
-                    {t.independentOriginClusters} ({t.independence}) · {t.causalityClaim}
+                    <strong>{t.status}</strong> {t.metric ?? "price"} dir={t.direction}
+                    {t.changeRatio !== undefined && t.changeRatio !== null ? ` diffRatio=${t.changeRatio}` : ""} ·
+                    coverage={t.coverageRatio} · indepClusters={t.independentOriginClusters} ({t.independence})
+                    {t.windowStart && t.windowEnd ? ` · window=${t.windowStart}..${t.windowEnd}` : ""}
+                    {t.warnings && t.warnings.length > 0 ? ` · warnings=${t.warnings.join(",")}` : ""} ·{" "}
+                    {t.causalityClaim}
                   </li>
                 ))}
               </ul>
@@ -278,8 +339,8 @@ export default function IntelligencePanel({
           <ul className="compact-list">
             {mappings.map((m) => (
               <li key={m.mapping_id}>
-                <code>{m.canonical_entity_id}</code> rev={m.revision} [{m.status}] <strong>{m.decision}</strong>{" "}
-                ({m.member_record_keys.join(" ↔ ")})
+                <code>{m.canonical_entity_id}</code> rev={m.revision} [{m.status}] <strong>{m.decision}</strong> (
+                {m.member_record_keys.join(" ↔ ")})
                 {m.status === "ACTIVE" && (
                   <span className="row-actions">
                     <button

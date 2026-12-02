@@ -605,6 +605,7 @@ def create_app(
             get_db,
             scope,
             profile=config.profile(),
+            web_artifact_store=web_extraction_service.store if web_extraction_service is not None else None,
         )
     )
 

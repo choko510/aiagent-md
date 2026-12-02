@@ -15,7 +15,7 @@ import json
 import os
 import ssl
 import threading
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -196,6 +196,10 @@ class _HybridCatalogAndWebPort:
         self._allow_private_addrs = allow_private_addrs
         self._verify = verify
         self._require_proxy = require_proxy
+        self._last_fetched: dict[str, tuple[str, int, str, bool]] = {}
+
+    def pop_last_fetched(self, session_id: str) -> tuple[str, int, str, bool] | None:
+        return self._last_fetched.pop(session_id, None)
 
     async def _permit_for(self, url: str, method: str) -> str | None:
         parsed = parse_safe_http_url(url)
@@ -272,8 +276,11 @@ class _HybridCatalogAndWebPort:
 
     async def fetch_session(self, session_id: str, url: str) -> FixtureResponse:
         if url.startswith("fixture://"):
-            return self._catalog.get(url, FixtureResponse(404))
-        return await self._do_web_request(session_id, url)
+            resp = self._catalog.get(url, FixtureResponse(404))
+        else:
+            resp = await self._do_web_request(session_id, url)
+        self._last_fetched[session_id] = (url, resp.status, resp.html, resp.truncated)
+        return resp
 
     async def submit_form(
         self, session_id: str, url: str, method: str, fields: list[tuple[str, str]]
@@ -284,15 +291,19 @@ class _HybridCatalogAndWebPort:
             parts = urlsplit(url)
             q = f"{parts.query}&{encoded}" if (parts.query and encoded) else (encoded or parts.query)
             target_url = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", q, ""))
-            return await self._do_web_request(session_id, target_url, method="GET")
+            resp = await self._do_web_request(session_id, target_url, method="GET")
+            self._last_fetched[session_id] = (target_url, resp.status, resp.html, resp.truncated)
+            return resp
         body = urlencode(fields).encode("utf-8")
-        return await self._do_web_request(
+        resp = await self._do_web_request(
             session_id,
             url,
             method="POST",
             request_body=body,
             content_type="application/x-www-form-urlencoded",
         )
+        self._last_fetched[session_id] = (url, resp.status, resp.html, resp.truncated)
+        return resp
 
 
 class _CoreRedactor:
@@ -326,9 +337,11 @@ class BrowserSessionExecutor:
         worker: WorkerPort | None = None,
         require_proxy: bool = False,
         live_observer: LiveObservationManager | None = None,
+        artifact_sink: Callable[[dict[str, Any], dict[str, Any]], str | None] | None = None,
     ) -> None:
         self._db = db
         self.proxy = proxy
+        self.artifact_sink = artifact_sink
         self.context: dict[str, dict[str, Any]] = {"__active_effect_key__": {}}
         self._storage_key_ring = storage_key_ring
         self._worker = worker if worker is not None else PlaywrightBrowserWorker()
@@ -343,6 +356,7 @@ class BrowserSessionExecutor:
             verify=verify_ssl,
             require_proxy=require_proxy,
         )
+        self._web_port = web_port
         self._service = BrowserSessionService(
             worker=self._worker,
             authority=_DbAuthorityPort(db),
@@ -927,6 +941,31 @@ class BrowserSessionExecutor:
             storage_sha256=s_sha,
         )
 
+    def _record_browser_artifact(
+        self,
+        ctx: dict[str, Any],
+        *,
+        session_id: str,
+        generation: int,
+        cur_url: str | None,
+        obs_text: str,
+        obs_truncated: bool,
+        fetched: tuple[str, int, str, bool] | None,
+    ) -> str | None:
+        if self.artifact_sink is None:
+            return None
+        snap: dict[str, Any] = {
+            "sessionId": session_id,
+            "generation": generation,
+            "currentUrl": fetched[0] if fetched is not None else (cur_url or f"fixture://browser.session/{session_id}"),
+            "statusCode": fetched[1] if fetched is not None else 200,
+            "observation": obs_text,
+            "truncated": obs_truncated or (fetched[3] if fetched is not None else False),
+        }
+        if fetched is not None and fetched[2]:
+            snap["html"] = fetched[2]
+        return self.artifact_sink(ctx, snap)
+
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         return await self._on_persistent_loop(self._execute_on_loop(effect_key, args, permit))
 
@@ -966,7 +1005,8 @@ class BrowserSessionExecutor:
                     await self._sync_takeover_resume_if_needed(sid, authority)
                 obs = await self._service.navigate(sid, authority, str(args["url"]))
                 await self._persist_session_state(sid, authority, obs.text, obs.text_truncated)
-                state, _, _, challenge = self._service.session_details(sid, authority)
+                state, generation, cur_url, challenge = self._service.session_details(sid, authority)
+                fetched_nav = self._web_port.pop_last_fetched(sid)
                 out_nav: dict[str, Any] = {
                     "sessionId": obs.session_id,
                     "generation": obs.generation,
@@ -976,6 +1016,17 @@ class BrowserSessionExecutor:
                 }
                 if challenge is not None:
                     out_nav["takeoverReason"] = challenge
+                aid = self._record_browser_artifact(
+                    ctx,
+                    session_id=sid,
+                    generation=generation,
+                    cur_url=cur_url,
+                    obs_text=obs.text,
+                    obs_truncated=obs.text_truncated,
+                    fetched=fetched_nav,
+                )
+                if aid:
+                    out_nav["artifactId"] = aid
                 return out_nav
 
             sid = str(args["sessionId"])
@@ -988,6 +1039,8 @@ class BrowserSessionExecutor:
                 await self._persist_session_state(
                     sid, authority, out.after_observation.text, out.after_observation.text_truncated
                 )
+                _, generation, cur_url, _ = self._service.session_details(sid, authority)
+                fetched_click = self._web_port.pop_last_fetched(sid)
                 click_res: dict[str, Any] = {
                     "sessionId": out.session_id,
                     "generation": out.generation,
@@ -997,6 +1050,17 @@ class BrowserSessionExecutor:
                 }
                 if out.status in ("NEEDS_LOGIN", "CAPTCHA_CHALLENGE"):
                     click_res["takeoverReason"] = out.status
+                aid = self._record_browser_artifact(
+                    ctx,
+                    session_id=sid,
+                    generation=generation,
+                    cur_url=cur_url,
+                    obs_text=out.after_observation.text,
+                    obs_truncated=out.after_observation.text_truncated,
+                    fetched=fetched_click,
+                )
+                if aid:
+                    click_res["artifactId"] = aid
                 return click_res
 
             if tool_name == "browser_submit":
@@ -1029,6 +1093,8 @@ class BrowserSessionExecutor:
                     )
                 except Exception as exc:
                     raise ExecutorUnknown("POST_SEND_PERSIST_UNKNOWN") from exc
+                _, generation, cur_url, _ = self._service.session_details(sid, authority)
+                fetched_sub = self._web_port.pop_last_fetched(sid)
                 sub_res: dict[str, Any] = {
                     "sessionId": out.session_id,
                     "generation": out.generation,
@@ -1039,6 +1105,18 @@ class BrowserSessionExecutor:
                 }
                 if out.status in ("NEEDS_LOGIN", "CAPTCHA_CHALLENGE"):
                     sub_res["takeoverReason"] = out.status
+                with contextlib.suppress(Exception):
+                    aid = self._record_browser_artifact(
+                        ctx,
+                        session_id=sid,
+                        generation=generation,
+                        cur_url=cur_url,
+                        obs_text=out.after_observation.text,
+                        obs_truncated=out.after_observation.text_truncated,
+                        fetched=fetched_sub,
+                    )
+                    if aid:
+                        sub_res["artifactId"] = aid
                 return sub_res
         except BrowserError as exc:
             if exc.code == "ACTION_OUTCOME_UNKNOWN":
