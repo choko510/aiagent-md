@@ -101,7 +101,18 @@ def _load_mem0_components() -> _Mem0Components:
         from mem0.embeddings.base import EmbeddingBase
         from mem0.utils.scoring import score_and_rank
         from mem0.vector_stores.base import VectorStoreBase
-        from mem0.vector_stores.pgvector import OutputData
+
+        try:
+            from mem0.vector_stores.pgvector import OutputData
+        except ImportError:  # isolated environments without psycopg/psycopg2
+            from pydantic import BaseModel
+
+            class _Mem0OutputData(BaseModel):
+                id: str | None = None
+                score: float | None = None
+                payload: dict[str, Any] | None = None
+
+            OutputData = _Mem0OutputData  # type: ignore[misc]
 
         # Neutralize every telemetry hook verified in mem0ai==2.2.1.
         mem0_telemetry.MEM0_TELEMETRY = False

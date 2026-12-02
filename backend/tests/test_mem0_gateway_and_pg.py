@@ -400,10 +400,21 @@ def _pg_tombstone_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None
                 os.environ[k] = v
 
 
+@pytest.fixture()
+def mem_api(memory_dbs: dict[str, Database], _pg_tombstone_env: None) -> Iterator[TestClient]:
+    from aiagent_api.app import create_app
+
+    with TestClient(create_app(memory_dbs["api"])) as client:
+        yield client
+
+
 @pytest.mark.pg
 def test_migration_0041_up_down_force_rls_and_grants(
-    pg: PgEnv, dbs: dict[str, Database], tenant: dict[str, str]
+    memory_pg: PgEnv, memory_dbs: dict[str, Database], memory_tenant: dict[str, str]
 ) -> None:
+    pg = memory_pg
+    dbs = memory_dbs
+    tenant = memory_tenant
     # Verify FORCE RLS & least-privilege table isolation.
     with connect(pg.owner) as c:
         for tbl in (
@@ -443,15 +454,18 @@ def test_migration_0041_up_down_force_rls_and_grants(
 
 @pytest.mark.pg
 def test_pg_flag_off_zero_jobs_flag_on_durable_jobs_delayed_revocation_and_reindex(
-    pg: PgEnv,
-    dbs: dict[str, Database],
-    tenant: dict[str, str],
-    api: TestClient,
+    memory_pg: PgEnv,
+    memory_dbs: dict[str, Database],
+    memory_tenant: dict[str, str],
+    mem_api: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     _pg_tombstone_env: None,
 ) -> None:
-    del pg
+    del memory_pg
+    dbs = memory_dbs
+    tenant = memory_tenant
+    api = mem_api
     owner = commands.Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
     ids = commands.submit_task(dbs["api"], owner, "semantic memory pg test")
     claim = control.claim_run(dbs["runtime"], owner.tenant_id, ids["runId"], "mem0-pg-worker")

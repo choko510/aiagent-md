@@ -40,11 +40,15 @@ def _setup_notify_and_event_keys(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_pg_signed_http_to_event_worker_supervisor_and_dedupe(
-    pg: PgEnv,
-    dbs: dict[str, Any],
-    tenant: dict[str, str],
+    memory_pg: PgEnv,
+    memory_dbs: dict[str, Any],
+    memory_tenant: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pg = memory_pg
+    dbs = memory_dbs
+    tenant = memory_tenant
+    del pg
     _setup_notify_and_event_keys(monkeypatch)
     monkeypatch.setenv("AIAGENT_EVENT_INGESTION_AUTO_WORKER", "0")
     hdr = {"Authorization": f"Bearer {tenant['token']}"}
@@ -118,11 +122,15 @@ def test_pg_signed_http_to_event_worker_supervisor_and_dedupe(
 
 
 def test_pg_watch_runner_end_to_end_same_tx_outbox_and_relay_isolation(
-    pg: PgEnv,
-    dbs: dict[str, Any],
-    tenant: dict[str, str],
+    memory_pg: PgEnv,
+    memory_dbs: dict[str, Any],
+    memory_tenant: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pg = memory_pg
+    dbs = memory_dbs
+    tenant = memory_tenant
+    del pg
     _setup_notify_and_event_keys(monkeypatch)
     hdr = {"Authorization": f"Bearer {tenant['token']}"}
 

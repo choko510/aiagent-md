@@ -765,7 +765,7 @@ class PostgresConnectorStore:
             updated = c.execute(
                 "UPDATE agent.connector_manifests SET stage=%s, activation_revision=%s, tos_approved=%s,"
                 " reviewed_by=COALESCE(%s, reviewed_by),"
-                " reviewed_at=CASE WHEN %s IS NOT NULL THEN clock_timestamp() ELSE reviewed_at END,"
+                " reviewed_at=CASE WHEN %s::text IS NOT NULL THEN clock_timestamp() ELSE reviewed_at END,"
                 " updated_at=clock_timestamp()"
                 " WHERE tenant_id=%s AND id=%s RETURNING *",
                 (to_stage, next_rev, next_tos, reviewed_by, reviewed_by, scope.tenant_id, row["id"]),
