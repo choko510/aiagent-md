@@ -42,7 +42,7 @@ from aiagent_domain.tools import (
 from .context_dispatch import ContextAdmission
 from .context_keys import KeyRing
 from .privacy import StreamPrivacyGate
-from .providers import MAX_OUTPUT_TOKENS, FakeModelProvider, ProviderError
+from .providers import MAX_OUTPUT_TOKENS, FakeEmbeddingProvider, FakeModelProvider, ProviderError
 from .router import Route, RouteBreaker, RouteRates, route_rejection_reason, select_ordered_routes
 from .tombstone_authority import verify as verify_tombstones
 
@@ -282,6 +282,8 @@ class ModelGateway:
         breaker: RouteBreaker | None = None,
         nli_model: str | None = None,
         mcp_authority: Any = None,
+        embedding_providers: dict[str, Any] | None = None,
+        device_wired_check: Callable[[], bool] | None = None,
     ) -> None:
         self.db, self.providers, self.routes = db, providers, routes
         self.consent = consent or set()
@@ -296,6 +298,13 @@ class ModelGateway:
         self._breaker = breaker if breaker is not None else RouteBreaker()
         self.nli_model = nli_model
         self._mcp_authority = mcp_authority
+        self._device_wired_check = device_wired_check
+        self.memory_index_worker: Any = None
+        self.embedding_providers: dict[str, Any] = (
+            dict(embedding_providers)
+            if embedding_providers is not None
+            else ({"fake": FakeEmbeddingProvider()} if config.profile() != "production" else {})
+        )
         self._attempt_routes: dict[str, Route] = {}
 
     def _resolve_mcp_specs(self, claim: Claim, stream: str, tool_names: list[str]) -> dict[str, ToolSpec]:
@@ -418,6 +427,12 @@ class ModelGateway:
 
             if not intelligence_availability_decision(profile=eff_profile)[0]:
                 return False
+        elif tool_name in ("device_inspect_readonly", "device_action"):
+            from .device_executor import device_gateway_wired, device_tool_surface_allowed
+
+            wired = self._device_wired_check() if self._device_wired_check is not None else device_gateway_wired()
+            if not device_tool_surface_allowed(profile=eff_profile, wired=wired)[0]:
+                return False
         else:
             return False
         c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
@@ -491,7 +506,13 @@ class ModelGateway:
                 ):
                     surface.add("connector_invoke_readonly")
                 if req.stream == "main":
-                    for cap_tool in ("generate_artifact", "web_extract_artifact", "intelligence_analyze"):
+                    for cap_tool in (
+                        "generate_artifact",
+                        "web_extract_artifact",
+                        "intelligence_analyze",
+                        "device_inspect_readonly",
+                        "device_action",
+                    ):
                         if cap_tool in req.tools and self._next_wave_tool_allowed(
                             c, req.claim, str(task["workspace_id"]), cap_tool
                         ):
@@ -1054,8 +1075,12 @@ class ModelGateway:
 
         try:
             head_port = PostgresHeadPort(self.db, claim, context.store, context.memory)
+            semantic_port = self._build_semantic_candidate_port(claim)
             retrieval = context.memory.retrieval(
-                context.scope, query=str(task["goal_text"]), recipient=policy.recipient
+                context.scope,
+                query=str(task["goal_text"]),
+                recipient=policy.recipient,
+                semantic=semantic_port,
             )
             tok_id = tokenizer_for_model(policy.model)
             tok = ModelBoundTokenEstimator()
@@ -1411,3 +1436,336 @@ class ModelGateway:
                 " VALUES (%s,%s,%s,%s,%s)",
                 (req.claim.tenant_id, attempt_id, req.claim.run_id, seq, text),
             )
+
+    def _resolve_embedding_target(self, requested_version: str | None) -> tuple[str, str, int, str, Any]:
+        provider_name, cfg_version, cfg_dims = config.configured_embedding_provider_and_model()
+        if requested_version is not None and requested_version != cfg_version:
+            raise RpcError("EMBEDDING_MODEL_VERSION_MISMATCH")
+        parts = cfg_version.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            raise RpcError("EMBEDDING_MODEL_VERSION_MISMATCH")
+        model_name = parts[1]
+        provider = self.embedding_providers.get(provider_name)
+        if provider is None:
+            raise RpcError("EMBEDDING_PROVIDER_UNAVAILABLE")
+        cap = provider.capability(model_name)
+        if int(cap.dimensions) != cfg_dims:
+            raise RpcError("EMBEDDING_MODEL_VERSION_MISMATCH")
+        return provider_name, model_name, cfg_dims, cfg_version, provider
+
+    def _admit_embed(
+        self,
+        claim: Claim,
+        *,
+        purpose: str,
+        model_version: str,
+        provider_name: str,
+        external_recipient: bool,
+        est_tokens: int,
+        text_sha256: str,
+    ) -> str:
+        attempt_id = uuid7()
+        req_identity = sha256_hex(
+            {
+                "kind": "embed",
+                "tenant": claim.tenant_id,
+                "run": claim.run_id,
+                "goal": claim.goal_revision,
+                "purpose": purpose,
+                "modelVersion": model_version,
+                "textSha256": text_sha256,
+            }
+        )
+        reason: str | None = None
+        exc: Exception | None = None
+        with self.db.tx() as c:
+            try:
+                run = control.check_current(c, claim, for_update=True)
+                verify_tombstones(c, claim, self.tombstone_log)
+                consent_row = c.execute(
+                    "SELECT agent.memory_consent_lock(%s,%s,%s,%s,%s,%s,%s) AS ok",
+                    (
+                        claim.tenant_id,
+                        claim.owner_user_id,
+                        claim.task_id,
+                        claim.run_id,
+                        claim.lease_epoch,
+                        claim.worker_ref,
+                        provider_name,
+                    ),
+                ).fetchone()
+                if (
+                    consent_row is None
+                    or not bool(consent_row["ok"])
+                    or (
+                        external_recipient
+                        and (claim.tenant_id, provider_name) not in self.consent
+                        and ("*", provider_name) not in self.consent
+                    )
+                ):
+                    reason = "RECIPIENT_CONSENT"
+                elif (
+                    run["model_calls"] + 1 > run["max_model_calls"]
+                    or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
+                ):
+                    reason = "BUDGET_EXHAUSTED"
+                if reason is None:
+                    c.execute(
+                        "UPDATE agent.runs SET tokens_reserved = tokens_reserved + %s, model_calls = model_calls + 1,"
+                        " updated_at=now() WHERE tenant_id=%s AND id=%s",
+                        (est_tokens, claim.tenant_id, claim.run_id),
+                    )
+            except control.ControlError as e:
+                reason, exc = e.code, e
+            except RpcError as e:
+                reason = e.code
+            if isinstance(exc, control.TenantMismatch):
+                raise _rpc(exc)
+            c.execute(
+                "INSERT INTO agent.model_attempts(tenant_id, id, task_id, run_id, stream, request_identity, model_key,"
+                " provider_key, run_lease_epoch, goal_revision, admitted, cached, reason_code, status_code,"
+                " tool_surface, tokens_reserved) VALUES (%s,%s,%s,%s,'embed',%s,%s,%s,%s,%s,%s,false,%s,%s,'{}',%s)",
+                (
+                    claim.tenant_id,
+                    attempt_id,
+                    claim.task_id,
+                    claim.run_id,
+                    req_identity,
+                    model_version,
+                    provider_name,
+                    claim.lease_epoch,
+                    claim.goal_revision,
+                    reason is None,
+                    reason,
+                    "DENIED" if reason else "RESERVED",
+                    0 if reason else est_tokens,
+                ),
+            )
+        if exc is not None:
+            raise _rpc(exc)
+        if reason is not None:
+            raise RpcError(reason)
+        return attempt_id
+
+    def _finish_embed(
+        self,
+        claim: Claim,
+        *,
+        attempt_id: str,
+        est_tokens: int,
+        provider_name: str,
+        status: str,
+        usage: dict[str, int],
+        quality: str,
+        reason_code: str | None = None,
+    ) -> None:
+        in_units = usage.get("input_tokens")
+        out_units = usage.get("output_tokens", 0) if quality != "UNKNOWN" else None
+        used = (in_units or 0) + (out_units or 0) if quality != "UNKNOWN" else est_tokens
+        with self.db.tx() as c:
+            c.execute(
+                "UPDATE agent.runs SET tokens_reserved = greatest(0, tokens_reserved - %s),"
+                " tokens_used = tokens_used + %s, updated_at=now() WHERE tenant_id=%s AND id=%s",
+                (est_tokens, used, claim.tenant_id, claim.run_id),
+            )
+            c.execute(
+                "UPDATE agent.model_attempts SET status_code=%s, input_tokens=%s, output_tokens=%s,"
+                " usage_quality=%s, provider_attempts=1, provider_key=%s, reason_code=%s, finished_at=now()"
+                " WHERE tenant_id=%s AND id=%s",
+                (status, in_units, out_units, quality, provider_name, reason_code, claim.tenant_id, attempt_id),
+            )
+            c.execute(
+                "INSERT INTO agent.cost_usage_records(tenant_id, id, task_id, run_id, usage_key, metering_kind_code,"
+                " usage_kind, provider_key, logical_call_id, input_units, output_units) VALUES"
+                " (%s,%s,%s,%s,%s,'model_embed_tokens',%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                (
+                    claim.tenant_id,
+                    uuid7(),
+                    claim.task_id,
+                    claim.run_id,
+                    f"embed:{attempt_id}",
+                    quality,
+                    provider_name,
+                    attempt_id,
+                    in_units,
+                    out_units,
+                ),
+            )
+
+    async def embed(
+        self,
+        claim: Claim,
+        *,
+        text: str,
+        purpose: str,
+        model_version: str | None = None,
+        deadline_ms: int = 1500,
+    ) -> dict[str, Any]:
+        """Claim-bound, consent/tombstone/budget/minimization-gated embedding call."""
+        from aiagent_context.models import SafeStop, forbid_secrets
+
+        allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
+        if not allowed:
+            raise RpcError(reason)
+        if purpose not in ("memory_index", "memory_search"):
+            raise RpcError("BAD_REQUEST", "purpose")
+        if type(deadline_ms) is not int or not 1 <= deadline_ms <= 10_000:
+            raise RpcError("BAD_REQUEST", "deadlineMs")
+        max_chars = 2000 if purpose == "memory_search" else 8000
+        if not isinstance(text, str) or not text.strip() or len(text) > max_chars:
+            raise RpcError("BAD_REQUEST", "text")
+        try:
+            forbid_secrets(text)
+        except SafeStop as exc:
+            raise RpcError(exc.code) from None
+
+        _provider_name, model_name, dims, canonical_version, provider = self._resolve_embedding_target(model_version)
+        cap = provider.capability(model_name)
+        est_tokens = max(1, len(text) // 4 + 1)
+        attempt_id = await asyncio.to_thread(
+            self._admit_embed,
+            claim,
+            purpose=purpose,
+            model_version=canonical_version,
+            provider_name=cap.provider,
+            external_recipient=bool(cap.external_recipient),
+            est_tokens=est_tokens,
+            text_sha256=sha256_hex(text),
+        )
+        try:
+            vec, usage = await asyncio.wait_for(
+                provider.embed(model_name, text, purpose=purpose),
+                timeout=deadline_ms / 1000.0,
+            )
+            if not isinstance(vec, list) or len(vec) != dims or not all(math.isfinite(float(x)) for x in vec):
+                raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
+        except TimeoutError:
+            await asyncio.to_thread(
+                self._finish_embed,
+                claim,
+                attempt_id=attempt_id,
+                est_tokens=est_tokens,
+                provider_name=cap.provider,
+                status="FAILED",
+                usage={},
+                quality="UNKNOWN",
+                reason_code="EMBED_TIMEOUT",
+            )
+            raise RpcError("EMBED_TIMEOUT") from None
+        except ProviderError as exc:
+            quality = "UNKNOWN" if exc.code == "OUTCOME_UNKNOWN" else "ESTIMATED"
+            await asyncio.to_thread(
+                self._finish_embed,
+                claim,
+                attempt_id=attempt_id,
+                est_tokens=est_tokens,
+                provider_name=cap.provider,
+                status="FAILED",
+                usage={},
+                quality=quality,
+                reason_code=f"PROVIDER_{exc.code}",
+            )
+            raise RpcError(f"PROVIDER_{exc.code}") from None
+        except BaseException as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            await asyncio.to_thread(
+                self._finish_embed,
+                claim,
+                attempt_id=attempt_id,
+                est_tokens=est_tokens,
+                provider_name=cap.provider,
+                status="CANCELLED" if cancelled else "FAILED",
+                usage={},
+                quality="UNKNOWN",
+                reason_code="CANCELLED" if cancelled else "EMBED_UNKNOWN",
+            )
+            raise
+
+        clean_vec = [float(x) for x in vec]
+        clean_usage = {
+            "input_tokens": int(usage.get("input_tokens", est_tokens)),
+            "output_tokens": int(usage.get("output_tokens", 0)),
+        }
+        await asyncio.to_thread(
+            self._finish_embed,
+            claim,
+            attempt_id=attempt_id,
+            est_tokens=est_tokens,
+            provider_name=cap.provider,
+            status="COMPLETED",
+            usage=clean_usage,
+            quality="MEASURED",
+        )
+        return {
+            "schemaVersion": "1.0",
+            "embedding": clean_vec,
+            "modelVersion": canonical_version,
+            "dimensions": dims,
+            "provider": cap.provider,
+            "usage": clean_usage,
+        }
+
+    def _embed_sync(
+        self,
+        claim: Claim,
+        *,
+        text: str,
+        purpose: Literal["memory_index", "memory_search"],
+        model_version: str | None = None,
+        deadline_ms: int = 1500,
+    ) -> tuple[float, ...]:
+        import concurrent.futures
+
+        coro = self.embed(claim, text=text, purpose=purpose, model_version=model_version, deadline_ms=deadline_ms)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            res = asyncio.run(coro)
+            return tuple(float(x) for x in res["embedding"])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            res = pool.submit(asyncio.run, coro).result()
+            return tuple(float(x) for x in res["embedding"])
+
+    def _build_semantic_candidate_port(self, claim: Claim) -> Any:
+        if not config.semantic_memory_availability_decision(profile=config.profile())[0]:
+            return None
+        from .context_memory import PostgresSemanticVectorStore
+
+        vec_store = PostgresSemanticVectorStore(self.db, claim)
+        if not vec_store.pgvector_available():
+            return None
+        from aiagent_memory.mem0_adapter import Mem0SemanticAdapter
+
+        _, cfg_version, cfg_dims = config.configured_embedding_provider_and_model()
+        gw = self
+
+        class _GatewayEmbeddingPort:
+            @property
+            def model_version(self) -> str:
+                return cfg_version
+
+            @property
+            def dimensions(self) -> int:
+                return cfg_dims
+
+            def embed(
+                self,
+                text: str,
+                *,
+                purpose: Literal["memory_index", "memory_search"],
+                tenant_id: str,
+                owner_id: str,
+                task_id: str,
+                deadline_ms: int = 1500,
+            ) -> tuple[float, ...]:
+                if (tenant_id, owner_id, task_id) != (claim.tenant_id, claim.owner_user_id, claim.task_id):
+                    raise RpcError("ARTIFACT_UNAVAILABLE")
+                return gw._embed_sync(
+                    claim, text=text, purpose=purpose, model_version=cfg_version, deadline_ms=deadline_ms
+                )
+
+        return Mem0SemanticAdapter(
+            _GatewayEmbeddingPort(),
+            vec_store,
+            restore_incarnation=claim.restore_incarnation,
+        )

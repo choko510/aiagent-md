@@ -3,12 +3,13 @@
 
 use aiagent_device_core::journal::{BeginResult, EffectState, LocalJournal};
 use aiagent_device_core::protocol::{hex_digest, Epoch, Scope};
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const DRIVER_AUTHORITY_DOMAIN: &[u8] = b"aiagent-device-driver-authority-v1\0";
+const RECEIPT_DOMAIN: &[u8] = b"aiagent-device-receipt-v1\0";
 const MAX_CLOCK_SKEW_MS: u64 = 5_000;
 const MAX_GRANT_TTL_MS: u64 = 120_000;
 const MAX_PERMIT_TTL_MS: u64 = 15_000;
@@ -815,6 +816,113 @@ fn map_fence_err(msg: &str) -> GateError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DispatchReceiptPayload {
+    pub version: String,
+    pub dispatch_id: String,
+    pub tool_intent_id: String,
+    pub attempt_id: String,
+    pub device_id: String,
+    pub tenant_id: String,
+    pub owner_user_id: String,
+    pub operation: String,
+    pub args_sha256: String,
+    pub device_claim_epoch: String,
+    pub connection_generation: String,
+    pub status: String,
+    pub receipt: String,
+    pub result_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedDispatchReceipt {
+    pub receipt_id: String,
+    pub payload_json: String,
+    pub signature_hex: String,
+}
+
+pub fn sign_dispatch_receipt(
+    signing_key: &SigningKey,
+    dispatch_id: &str,
+    intent: &DriverActionIntent,
+    status: &str,
+    receipt_id: &str,
+    result_bytes: &[u8],
+) -> Result<SignedDispatchReceipt, GateError> {
+    if !valid_non_empty(dispatch_id, 128)
+        || !valid_non_empty(receipt_id, 120)
+        || !matches!(
+            status,
+            "COMPLETED" | "REJECTED_PRE_SEND" | "FAILED" | "UNKNOWN"
+        )
+    {
+        return Err(GateError::Invalid("INVALID_RECEIPT_FIELDS"));
+    }
+    let payload = DispatchReceiptPayload {
+        version: "1.0".to_owned(),
+        dispatch_id: dispatch_id.to_owned(),
+        tool_intent_id: intent.tool_intent_id.clone(),
+        attempt_id: intent.scope.attempt_id.clone(),
+        device_id: intent.scope.device_id.clone(),
+        tenant_id: intent.scope.tenant_id.clone(),
+        owner_user_id: intent.scope.user_id.clone(),
+        operation: intent.operation.as_str().to_owned(),
+        args_sha256: intent.args_digest.clone(),
+        device_claim_epoch: intent.scope.device_claim_epoch.to_string(),
+        connection_generation: intent.scope.connection_generation.to_string(),
+        status: status.to_owned(),
+        receipt: receipt_id.to_owned(),
+        result_sha256: hex_digest(&Sha256::digest(result_bytes)),
+    };
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| GateError::Invalid("RECEIPT_SERIALIZE_FAILED"))?;
+    let mut msg = Vec::with_capacity(RECEIPT_DOMAIN.len() + payload_json.len());
+    msg.extend_from_slice(RECEIPT_DOMAIN);
+    msg.extend_from_slice(payload_json.as_bytes());
+    let sig = signing_key.sign(&msg).to_bytes();
+    Ok(SignedDispatchReceipt {
+        receipt_id: receipt_id.to_owned(),
+        payload_json,
+        signature_hex: hex_digest(&sig),
+    })
+}
+
+pub fn verify_dispatch_receipt(
+    verifying_key_bytes: [u8; 32],
+    signed: &SignedDispatchReceipt,
+) -> Result<DispatchReceiptPayload, GateError> {
+    if signed.payload_json.len() > 8192 || signed.signature_hex.len() != 128 {
+        return Err(GateError::Signature("INVALID_RECEIPT_SIGNATURE_FORMAT"));
+    }
+    let mut sig_bytes = [0u8; 64];
+    for (i, b) in sig_bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&signed.signature_hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| GateError::Signature("INVALID_RECEIPT_SIGNATURE_HEX"))?;
+    }
+    let key = VerifyingKey::from_bytes(&verifying_key_bytes)
+        .map_err(|_| GateError::Signature("INVALID_DEVICE_VERIFYING_KEY"))?;
+    if key.is_weak() {
+        return Err(GateError::Signature("WEAK_DEVICE_VERIFYING_KEY"));
+    }
+    let mut msg = Vec::with_capacity(RECEIPT_DOMAIN.len() + signed.payload_json.len());
+    msg.extend_from_slice(RECEIPT_DOMAIN);
+    msg.extend_from_slice(signed.payload_json.as_bytes());
+    key.verify_strict(&msg, &Signature::from_bytes(&sig_bytes))
+        .map_err(|_| GateError::Signature("BAD_RECEIPT_SIGNATURE"))?;
+    let parsed: DispatchReceiptPayload = serde_json::from_str(&signed.payload_json)
+        .map_err(|_| GateError::Invalid("MALFORMED_RECEIPT_JSON"))?;
+    if parsed.version != "1.0"
+        || parsed.receipt != signed.receipt_id
+        || !valid_non_empty(&parsed.operation, 64)
+        || !valid_hex64_nonzero(&parsed.args_sha256)
+    {
+        return Err(GateError::Invalid("RECEIPT_PAYLOAD_MISMATCH"));
+    }
+    Ok(parsed)
+}
+
 pub(crate) fn valid_non_empty(value: &str, max_len: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_len
@@ -1115,6 +1223,36 @@ mod tests {
         assert!(matches!(
             enforce_and_execute(&stopped, &mut fence, &intent3, &g3, &p3, 3_000, |_| Ok(())),
             Err(GateError::StoppedOrRevoked(_))
+        ));
+
+        // 8. Signed dispatch receipts bind dispatch/intent/device/status and reject tampering.
+        let device_key = SigningKey::from_bytes(&[99u8; 32]);
+        let receipt = sign_dispatch_receipt(
+            &device_key,
+            "disp-100",
+            &intent3,
+            "COMPLETED",
+            "devrec-disp-100",
+            br#"{"ok":true}"#,
+        )
+        .unwrap();
+        let verified =
+            verify_dispatch_receipt(device_key.verifying_key().to_bytes(), &receipt).unwrap();
+        assert_eq!(verified.dispatch_id, "disp-100");
+        assert_eq!(verified.tool_intent_id, "intent-3");
+        assert_eq!(verified.status, "COMPLETED");
+
+        let wrong_key = SigningKey::from_bytes(&[100u8; 32]);
+        assert!(matches!(
+            verify_dispatch_receipt(wrong_key.verifying_key().to_bytes(), &receipt),
+            Err(GateError::Signature(_))
+        ));
+
+        let mut tampered = receipt.clone();
+        tampered.payload_json = tampered.payload_json.replace("disp-100", "disp-999");
+        assert!(matches!(
+            verify_dispatch_receipt(device_key.verifying_key().to_bytes(), &tampered),
+            Err(GateError::Signature(_))
         ));
     }
 }

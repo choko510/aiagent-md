@@ -45,8 +45,10 @@ class ConnectorToolExecutor:
         service: ConnectorService | None = None,
         store: ConnectorStore | None = None,
         static_manifests: tuple[ConnectorManifest, ...] = BUILTIN_STATIC_MANIFESTS,
+        sentinel: Any = None,
     ) -> None:
         self.db = db
+        self.sentinel = sentinel
         eff_store = store or (PostgresConnectorStore(db) if db is not None else InMemoryConnectorStore())
         eff_crypto = crypto or CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
         self.service = service or ConnectorService(
@@ -215,6 +217,14 @@ class ConnectorToolExecutor:
 
             permit_issuer = _adapt_issuer
 
+        refresh_issuer = None
+        if self.sentinel is not None and hasattr(self.sentinel, "authorize_connector_control"):
+            from .sentinel_port import SentinelConnectorPermitIssuer
+
+            refresh_issuer = SentinelConnectorPermitIssuer(self.sentinel).bind(scope, provider_id, "oauth_refresh")
+        elif permit_issuer is not None:
+            refresh_issuer = permit_issuer
+
         try:
             obs = await self.service.invoke_readonly(
                 scope,
@@ -224,7 +234,10 @@ class ConnectorToolExecutor:
                 arguments=op_args,
                 initial_permit=permit,
                 permit_issuer=permit_issuer,
+                refresh_permit_issuer=refresh_issuer,
             )
+            if obs.status == "uncertain":
+                raise ExecutorUnknown(obs.error_code or "CONNECTOR_OUTCOME_UNKNOWN")
             return obs.to_wire()
         except CredentialAccessError as exc:
             raise ExecutorFailed(exc.code) from exc

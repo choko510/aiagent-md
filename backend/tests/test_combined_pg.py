@@ -51,17 +51,17 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v48_and_role_grants(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_v28_40")
+    env = make_database("aiagent_v28_48")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == [40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
+        assert migrate.down(env.owner, 28) == list(range(48, 28, -1))
         upgraded = migrate.up(env.owner)
-        assert upgraded == [29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
-        assert migrate.down(env.owner, 32) == [40, 39, 38, 37, 36, 35, 34, 33]
-        assert migrate.up(env.owner) == [33, 34, 35, 36, 37, 38, 39, 40]
-        assert migrate.APP_SCHEMA_VERSION == 40
+        assert upgraded == list(range(29, 49))
+        assert migrate.down(env.owner, 32) == list(range(48, 32, -1))
+        assert migrate.up(env.owner) == list(range(33, 49))
+        assert migrate.APP_SCHEMA_VERSION == 48
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -80,8 +80,16 @@ def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
                 (38, "event_ingestion"),
                 (39, "next_wave_hardening"),
                 (40, "next_wave_r2_hardening"),
+                (41, "device_live_relay"),
+                (42, "connector_mcp_live"),
+                (43, "artifact_storage_and_mmi_verification"),
+                (44, "intelligence_wex_canonical"),
+                (45, "watch_event_automation_live"),
+                (46, "marketplace_catalog_and_mcp_registry"),
+                (47, "mem0_semantic_index"),
+                (48, "wave3_r1_remediation"),
             ]
-        # Verify least-privilege role connections succeed against migrated 0029..0040 schema.
+        # Verify least-privilege role connections succeed against migrated 0029..0048 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
             role_db = env.db(role, max_size=2)
             try:

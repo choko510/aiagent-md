@@ -11,6 +11,7 @@ from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_domain import uuid7
 from aiagent_intelligence import (
+    CanonicalEvidenceResolver,
     DiscoveryPlan,
     DiscoverySlot,
     InMemoryIntelligenceStore,
@@ -30,9 +31,18 @@ from .executors import Destination, ExecutorFailed
 class IntelligenceToolExecutor:
     """Executes read-only Intelligence analysis behind Tool Gateway with Run fencing."""
 
-    def __init__(self, db: Database | None = None, *, store: IntelligenceStore | None = None) -> None:
+    def __init__(
+        self,
+        db: Database | None = None,
+        *,
+        store: IntelligenceStore | None = None,
+        web_artifact_store: Any = None,
+        mmi_store: Any = None,
+    ) -> None:
         self.db = db
         self._store = store
+        self._web_artifact_store = web_artifact_store
+        self._mmi_store = mmi_store
         self.context: dict[str, dict[str, Any]] = {}
 
     def destination(self) -> Destination | None:
@@ -90,30 +100,25 @@ class IntelligenceToolExecutor:
 
         principal, store, claim = self._resolve_principal_and_store(ctx)
         service = IntelligenceService(store=store)
+        resolver = CanonicalEvidenceResolver(
+            db=self.db,
+            wex_store=self._web_artifact_store,
+            mmi_store=self._mmi_store,
+            profile=config.profile(),
+        )
 
         raw_records = args.get("records") or []
         parsed_records: list[SourceRecord] = []
         for raw in raw_records:
             if not isinstance(raw, dict):
                 raise ExecutorFailed("INVALID_RECORD")
-            for k, expected in (
-                ("tenant_id", principal.tenant_id),
-                ("owner_user_id", principal.owner_user_id),
-                ("workspace_id", principal.workspace_id),
-            ):
-                if k in raw and str(raw[k]) != expected:
-                    raise ExecutorFailed("CROSS_OWNER_DENIED")
-            scoped = {
-                **raw,
-                "tenant_id": principal.tenant_id,
-                "owner_user_id": principal.owner_user_id,
-                "workspace_id": principal.workspace_id,
-                "provenance": "USER_PROVIDED",
-            }
-            if "entity_kind" not in scoped and args.get("entityKind"):
-                scoped["entity_kind"] = args["entityKind"]
+            scoped_in = dict(raw)
+            if "entity_kind" not in scoped_in and args.get("entityKind"):
+                scoped_in["entity_kind"] = args["entityKind"]
             try:
-                parsed_records.append(SourceRecord.model_validate(scoped))
+                parsed_records.append(resolver.resolve_record(principal, scoped_in))
+            except IntelligenceError as exc:
+                raise ExecutorFailed(exc.code) from exc
             except Exception as exc:
                 raise ExecutorFailed(f"INVALID_RECORD:{exc}") from exc
 

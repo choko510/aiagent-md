@@ -58,9 +58,9 @@ def _make_service(
     return svc, store, resolver
 
 
-def _make_png_bytes() -> bytes:
+def _make_png_bytes(color: tuple[int, int, int] = (40, 110, 200)) -> bytes:
     buf = io.BytesIO()
-    img = Image.new("RGB", (64, 48), color=(40, 110, 200))
+    img = Image.new("RGB", (64, 48), color=color)
     img.save(buf, format="PNG")
     return buf.getvalue()
 
@@ -548,7 +548,9 @@ def test_art_idempotency_conflict_concurrent_revisions_lost_ack_and_fence(tmp_pa
         idempotencyKey="art-idem-1",
     )
     res1 = svc.generate(owner, req1)
-    assert res1["artifact"]["metadataEncrypted"] is False
+    assert res1["artifact"]["metadataEncrypted"] is True
+    assert res1["artifact"]["keyVersion"] == "k1"
+    assert res1["inspection"]["visualQaPerformed"] is False
 
     # Same idempotencyKey + same payload returns cached done artifact cleanly without re-running worker.
     res1_dup = svc.generate(owner, req1)
@@ -634,3 +636,240 @@ def test_art_idempotency_conflict_concurrent_revisions_lost_ack_and_fence(tmp_pa
     assert tx_fenced_job is not None
     assert tx_fenced_job.status == "cancelled"
     assert tx_fenced_job.artifact_id is None
+
+
+def test_w3_encryption_key_rotation_file_secret_and_scoped_port_gc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from aiagent_artifact_generation.storage_port import ScopedArtifactReadPort, VerifiedLocator
+    from aiagent_artifact_generation.store import load_artgen_key_ring_from_env
+
+    # Keyring via *_FILE works in production; inline fails closed in production.
+    key_v1 = bytes.fromhex("22" * 32)
+    key_v2 = bytes.fromhex("33" * 32)
+    key_file = tmp_path / "artgen_keys.json"
+    import json
+
+    key_file.write_text(
+        json.dumps({"active": "k1", "keys": {"k1": key_v1.hex(), "k2": key_v2.hex()}}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AIAGENT_ARTIFACT_GEN_KEYS", raising=False)
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_KEYS_FILE", str(key_file))
+    ring = load_artgen_key_ring_from_env(profile="production")
+    assert ring is not None and ring[1] == "k1" and set(ring[0]) == {"k1", "k2"}
+
+    monkeypatch.delenv("AIAGENT_ARTIFACT_GEN_KEYS_FILE", raising=False)
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_KEYS", json.dumps({"active": "k1", "keys": {"k1": key_v1.hex()}}))
+    with pytest.raises(ArtifactGenError) as prod_err:
+        load_artgen_key_ring_from_env(profile="production")
+    assert prod_err.value.code == "POLICY_DENIED"
+
+    # Metadata sealed at rest under k1 -> rotated keyring with active=k2 unseals + rotates blob key cleanly.
+    blobs_k1 = ArtifactGenBlobStore(
+        tmp_path / "rot_blobs",
+        max_file_bytes=GenerationLimits().max_output_bytes,
+        encryption_keys={"k1": key_v1, "k2": key_v2},
+        active_key_id="k1",
+        require_encryption=True,
+    )
+    store = InMemoryArtifactGenStore()
+    resolver = InMemoryAdmittedImageResolver()
+    svc = ArtifactGenerationService(
+        store=store, blobs=blobs_k1, worker=SubprocessArtifactWorker(), image_resolver=resolver
+    )
+    owner = _principal("1")
+    other = _principal("2")
+    created = svc.generate(
+        owner,
+        GenerationRequestV1(
+            format="html",
+            fileName="enc.html",
+            plan={"title": "秘密レポート", "sections": [{"heading": "機密", "paragraphs": ["極秘データ"]}]},
+        ),
+    )
+    art_id = created["artifact"]["artifactId"]
+    raw_rec = store.get_artifact(owner, art_id)
+    assert raw_rec is not None and raw_rec.metadata_encrypted is True
+    assert raw_rec.manifest.get("__enc__") == "artgen-meta-v1"
+    assert "秘密レポート" not in repr(raw_rec.manifest)
+
+    blobs_k2 = ArtifactGenBlobStore(
+        tmp_path / "rot_blobs",
+        max_file_bytes=GenerationLimits().max_output_bytes,
+        encryption_keys={"k1": key_v1, "k2": key_v2},
+        active_key_id="k2",
+        require_encryption=True,
+    )
+    assert blobs_k2.rotate_blob_key(owner, art_id, raw_rec.storage_key, raw_rec.content_sha256) == "k2"
+    svc2 = ArtifactGenerationService(
+        store=store, blobs=blobs_k2, worker=SubprocessArtifactWorker(), image_resolver=resolver
+    )
+    assert (
+        b"\xe7\xa7\x98\xe5\xaf\x86\xe3\x83\xac\xe3\x83\x9d\xe3\x83\xbc\xe3\x83\x88"
+        in svc2.download_artifact(owner, art_id)[1]
+    )
+
+    # ScopedArtifactReadPort denies cross-owner and verifies backup inventory + DB-first orphan GC.
+    port = ScopedArtifactReadPort(artgen_store=store, artgen_blobs=blobs_k2)
+    verified_loc = port.verify_locator(
+        owner,
+        VerifiedLocator(
+            kind="generated",
+            artifact_id=art_id,
+            source_sha256=raw_rec.content_sha256,
+            locator={"artifactId": art_id},
+            verification_state="verified",
+        ),
+    )
+    assert verified_loc.artifact_id == art_id
+    with pytest.raises(ArtifactGenError) as cross_err:
+        port.read_bytes(other, art_id)
+    assert cross_err.value.code == "ARTIFACT_NOT_FOUND"
+    inv = port.verify_backup_inventory(owner)
+    assert inv.checked_count >= 1 and inv.verified_count >= 1 and inv.missing_artifact_ids == ()
+
+    # Orphan blob cleanup never deletes active/Lost-ACK referenced blobs, only unreferenced stale blobs.
+    orphan_path = tmp_path / "rot_blobs" / "artifacts" / owner.tenant_id / f"{uuid7()}.bin"
+    orphan_path.parent.mkdir(parents=True, exist_ok=True)
+    orphan_path.write_bytes(b"stale-orphan")
+    os.utime(orphan_path, (0, 0))
+    removed = port.gc_orphan_artgen_blobs(tenant_id=owner.tenant_id, grace_seconds=60)
+    assert removed == 1
+    assert not orphan_path.exists()
+    assert blobs_k2.blob_exists(owner, raw_rec.storage_key)
+
+
+def test_w3_legacy_null_digest_conflict_image_hash_binding_deckcraft_and_forbidden_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiagent_artifact_generation.renderers import deck_backend_status
+
+    svc, store, resolver = _make_service(tmp_path)
+    owner = _principal("1")
+
+    # Legacy NULL request_digest on existing job -> 409 conflict.
+    store.create_job(
+        owner,
+        job_id=str(uuid7()),
+        fmt="html",
+        parent_artifact_id=None,
+        idempotency_key="legacy-key",
+        task_id=None,
+        run_id=None,
+        request_digest=None,
+    )
+    with pytest.raises(ArtifactGenError) as legacy_err:
+        svc.generate(
+            owner,
+            GenerationRequestV1(
+                format="html",
+                fileName="legacy.html",
+                plan={"title": "Legacy", "sections": [{"heading": "H", "paragraphs": ["P"]}]},
+                idempotencyKey="legacy-key",
+            ),
+        )
+    assert legacy_err.value.code == "IDEMPOTENCY_KEY_CONFLICT"
+    assert legacy_err.value.http_status == 409
+
+    # Embedded image byte change under the same artifactId & same idempotencyKey triggers 409 conflict.
+    img_id = str(uuid7())
+    resolver.register(owner, img_id, _make_png_bytes((20, 40, 80)))
+    docx_req = GenerationRequestV1(
+        format="docx",
+        fileName="img-dep.docx",
+        plan={
+            "title": "画像ハッシュ拘束",
+            "blocks": [{"kind": "image", "artifactId": img_id, "caption": "図1"}],
+        },
+        idempotencyKey="img-dep-key",
+    )
+    first_docx = svc.generate(owner, docx_req)
+    assert first_docx["status"] == "done"
+    resolver.register(owner, img_id, _make_png_bytes((200, 10, 10)))
+    with pytest.raises(ArtifactGenError) as img_conflict:
+        svc.generate(owner, docx_req)
+    assert img_conflict.value.code == "IDEMPOTENCY_KEY_CONFLICT"
+
+    # Forbidden external URL field / script / PDF active content in plans rejected fail-closed.
+    with pytest.raises(ArtifactGenError):
+        GenerationRequestV1(
+            format="docx",
+            fileName="bad-url.docx",
+            plan={"title": "Bad", "blocks": [{"kind": "paragraph", "text": "<img src='https://evil.example/x.png'>"}]},
+        )
+    with pytest.raises(ArtifactGenError):
+        GenerationRequestV1(
+            format="pdf",
+            fileName="bad-pdf.pdf",
+            plan={"title": "Bad", "blocks": [{"kind": "paragraph", "text": "javascript:alert(1)"}]},
+        )
+
+    # DeckCraft backend reporting and fail-closed vs auto fallback.
+    monkeypatch.delenv("AIAGENT_DECKCRAFT_MCP_CMD", raising=False)
+    status = deck_backend_status()
+    assert status["active"] == "python-pptx"
+    assert status["deckcraftMcp"] == "unconfigured"
+    assert status["fallbackActive"] is True
+    assert status["visualQaPerformed"] is False
+
+    # Explicit deckBackend="deckcraft-mcp" fails closed when unconfigured.
+    with pytest.raises(ArtifactGenError) as dc_err:
+        svc.generate(
+            owner,
+            GenerationRequestV1(
+                format="pptx",
+                fileName="dc-strict.pptx",
+                plan={
+                    "title": "Strict DeckCraft",
+                    "deckBackend": "deckcraft-mcp",
+                    "slides": [{"layout": "title", "title": "S1"}],
+                },
+            ),
+        )
+    assert dc_err.value.code in {"POLICY_DENIED", "DECKCRAFT_UNAVAILABLE", "INVALID_PLAN", "WORKER_CRASH"}
+
+    # deckBackend="auto" falls back cleanly to python-pptx with a warning and visualQaPerformed=False.
+    auto_res = svc.generate(
+        owner,
+        GenerationRequestV1(
+            format="pptx",
+            fileName="auto-deck.pptx",
+            plan={
+                "title": "日本語自動選択デッキ",
+                "deckBackend": "auto",
+                "slides": [{"layout": "title", "title": "自動フォールバック"}],
+            },
+        ),
+    )
+    assert auto_res["artifact"]["renderer"] == "python-pptx"
+    assert auto_res["inspection"]["visualQaPerformed"] is False
+    assert any("DECKCRAFT" in w for w in auto_res["inspection"]["warnings"])
+
+
+def test_pdf_inspector_decodes_one_byte_subset_tounicode_cmaps() -> None:
+    from aiagent_artifact_generation.inspector import _extract_pdf_text_chunks
+
+    cmap = (
+        b"/CIDInit /ProcSet findresource begin\n"
+        b"begincmap\n"
+        b"1 begincodespacerange\n<00> <7F>\nendcodespacerange\n"
+        b"3 beginbfchar\n<01> <65E5>\n<02> <672C>\n<03> <8A9E>\nendbfchar\n"
+        b"endcmap\n"
+    )
+    content = b"BT\n/F2+0 20 Tf\n(\x01\x02\x03PDF) Tj\nET\n"
+    raw_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /F2+0 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Name /F2+0 /ToUnicode 3 0 R >>\nendobj\n"
+        b"3 0 obj\n<< /Length " + str(len(cmap)).encode("ascii") + b" >>\nstream\n" + cmap + b"endstream\nendobj\n"
+        b"4 0 obj\n<< /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"endstream\nendobj\n%%EOF\n"
+    )
+    chunks = _extract_pdf_text_chunks(raw_pdf)
+    assert "\u65e5\u672c\u8a9ePDF" in "\n".join(chunks)

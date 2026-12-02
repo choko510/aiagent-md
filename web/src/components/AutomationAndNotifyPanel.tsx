@@ -37,6 +37,11 @@ type Props = {
     localHour: number;
     localMinute: number;
     maxOccurrences: number;
+    targetUrl?: string;
+    profileCode?: "default" | "browser" | "research" | "sandbox";
+    autoDispatchEnabled?: boolean;
+    notificationBindingIds?: string[];
+    changePolicy?: Record<string, unknown>;
   }) => Promise<boolean>;
   onDryRunWatch: (watchId: string, target: WatchTarget) => Promise<boolean>;
   onTriggerWatch: (watchId: string, target: WatchTarget) => Promise<boolean>;
@@ -113,6 +118,9 @@ export default function AutomationAndNotifyPanel({
   const [watchHour, setWatchHour] = useState(9);
   const [watchMin, setWatchMin] = useState(0);
   const [watchMax, setWatchMax] = useState(5);
+  const [watchTargetUrl, setWatchTargetUrl] = useState("");
+  const [watchProfile, setWatchProfile] = useState<"default" | "browser" | "research" | "sandbox">("default");
+  const [watchAutoDispatch, setWatchAutoDispatch] = useState(false);
   const [watchBindingSel, setWatchBindingSel] = useState("");
 
   // Campaign state
@@ -153,12 +161,25 @@ export default function AutomationAndNotifyPanel({
 
   async function handleWatchSubmit(e: FormEvent) {
     e.preventDefault();
-    await onCreateWatch({
+    const bindingIds =
+      watchBindingSel === "__ALL__"
+        ? activeBindings.map((b) => b.id)
+        : activeBindings.some((b) => b.id === watchBindingSel)
+          ? [watchBindingSel]
+          : [];
+    const ok = await onCreateWatch({
       timezoneId: watchTz.trim() || "UTC",
       localHour: Number(watchHour),
       localMinute: Number(watchMin),
       maxOccurrences: Number(watchMax),
+      ...(watchTargetUrl.trim() ? { targetUrl: watchTargetUrl.trim() } : {}),
+      profileCode: watchProfile,
+      autoDispatchEnabled: watchAutoDispatch,
+      notificationBindingIds: bindingIds,
     });
+    if (ok) {
+      setWatchTargetUrl("");
+    }
   }
 
   async function handleCampaignSubmit(e: FormEvent) {
@@ -231,9 +252,9 @@ export default function AutomationAndNotifyPanel({
     <div className="console" data-testid="automation-notify-panel">
       <div className="console-grid">
         <div className="panel">
-          <h2>Watches（定期スケジュール / 通知トリガー）</h2>
+          <h2>Watches（定期スケジュール / 自動監視・通知トリガー）</h2>
           <p className="muted">
-            時刻スケジュール枠と通知トリガーを管理します（Web ページ差分の内容監視条件は未設定です）。
+            スケジュール枠・監視対象URL・実行プロファイル・通知先Bindingを登録します（自動実行は非本番かつフラグ有効時のみ稼働）。
           </p>
           <form onSubmit={(e) => void handleWatchSubmit(e)} className="stack-form">
             <div className="inline-form">
@@ -268,6 +289,33 @@ export default function AutomationAndNotifyPanel({
                 onChange={(e) => setWatchMax(Number(e.target.value))}
                 aria-label="Watch最大回数"
               />
+            </div>
+            <div className="inline-form">
+              <input
+                type="url"
+                value={watchTargetUrl}
+                onChange={(e) => setWatchTargetUrl(e.target.value)}
+                placeholder="監視対象 URL (任意: https://...)"
+                aria-label="Watch監視対象URL"
+              />
+              <select
+                value={watchProfile}
+                onChange={(e) => setWatchProfile(e.target.value as typeof watchProfile)}
+                aria-label="Watchプロファイル"
+              >
+                <option value="default">default</option>
+                <option value="browser">browser</option>
+                <option value="research">research</option>
+                <option value="sandbox">sandbox</option>
+              </select>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={watchAutoDispatch}
+                  onChange={(e) => setWatchAutoDispatch(e.target.checked)}
+                />
+                自動ディスパッチ有効
+              </label>
             </div>
             <button type="submit" disabled={!authenticated || busy}>
               Watch 作成
@@ -311,10 +359,20 @@ export default function AutomationAndNotifyPanel({
           <ul className="compact-list">
             {watches.map((w) => (
               <li key={w.watchId} className="row-between" data-testid={`watch-${w.watchId}`}>
-                <span>
-                  {w.watchId.slice(0, 8)} · {w.timezoneId} {String(w.localHour).padStart(2, "0")}:
-                  {String(w.localMinute).padStart(2, "0")} · max={w.maxOccurrences} · active={String(w.active)}
-                </span>
+                <div>
+                  <div>
+                    {w.watchId.slice(0, 8)} · {w.timezoneId} {String(w.localHour).padStart(2, "0")}:
+                    {String(w.localMinute).padStart(2, "0")} · max={w.maxOccurrences} · active={String(w.active)} ·{" "}
+                    profile={w.profileCode ?? "default"} · auto={String(Boolean(w.autoDispatchEnabled))}
+                  </div>
+                  <div className="muted">
+                    次回: {w.nextRunUtc ?? "なし"}
+                    {w.targetUrl ? ` · URL: ${w.targetUrl}` : ""}
+                    {w.notificationBindingIds && w.notificationBindingIds.length > 0
+                      ? ` · bindings=${w.notificationBindingIds.length}件`
+                      : ""}
+                  </div>
+                </div>
                 {w.active && (
                   <div className="btn-row">
                     <button

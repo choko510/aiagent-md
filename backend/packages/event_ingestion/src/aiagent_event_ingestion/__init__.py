@@ -50,6 +50,7 @@ from .hmac_verify import (
     verify_webhook_request,
 )
 from .service import EventIngestionService, WebhookIngressResult
+from .service_worker import EventWorkerSupervisor, WorkerHealthSnapshot, WorkerMode, read_worker_health
 from .store import EventIngestionStore, InMemoryEventIngestionStore, PostgresEventIngestionStore
 from .worker import EventIngestionWorker
 
@@ -74,6 +75,7 @@ __all__ = [
     "EventUnavailableError",
     "EventUnsupportedMediaTypeError",
     "EventValidationError",
+    "EventWorkerSupervisor",
     "FilterPredicate",
     "FilterRules",
     "GitHubWebhookAdapter",
@@ -92,6 +94,8 @@ __all__ = [
     "TransportKind",
     "VerifiedWebhook",
     "WebhookIngressResult",
+    "WorkerHealthSnapshot",
+    "WorkerMode",
     "XConnectorPollAdapter",
     "build_bounded_task_goal",
     "compute_dispatch_idempotency_key",
@@ -100,6 +104,7 @@ __all__ = [
     "event_ingestion_enabled",
     "load_secret_ring_from_env",
     "normalize_external_event",
+    "read_worker_health",
     "sign_github_body",
     "sign_standard_webhook",
     "verify_webhook_request",

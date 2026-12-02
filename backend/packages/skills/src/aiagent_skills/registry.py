@@ -483,6 +483,7 @@ class SkillRegistry:
         reenable: bool = False,
         operation_request_id: str | None = None,
         request_policy_revision: str | None = None,
+        capability_digest_value: str | None = None,
         now: str | None = None,
     ) -> OperationReceipt:
         if action not in ("install", "enable", "update", "rollback"):
@@ -502,6 +503,9 @@ class SkillRegistry:
                 installation = self.store.get_installation(tenant_id, installation_id)
                 assert_owner(installation, owner_user_id)
             requested = validate_requested(release.manifest.requested_capabilities)
+            effective_cap_digest = (
+                capability_digest_value if capability_digest_value is not None else capability_digest(requested)
+            )
             approval = create_approval(
                 approval_id=uuid7(),
                 tenant_id=tenant_id,
@@ -509,7 +513,7 @@ class SkillRegistry:
                 actor_user_id=actor_user_id,
                 action=action,
                 release=release,
-                capability_digest=capability_digest(requested),
+                capability_digest=effective_cap_digest,
                 policy_revision=policy_revision,
                 request_id=operation_request_id or "*",
                 expected_installation_revision=expected_installation_revision,

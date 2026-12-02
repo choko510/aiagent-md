@@ -957,3 +957,750 @@ def test_blo02_pre_send_drops_mismatched_tab_or_stale_page_generation_and_blo01_
         assert st.status_code == 200
         assert st.json()["observationAvailable"] is False
         assert st.json()["blockReason"] == "BROWSER_WORKER_OBSERVE_UNWIRED"
+
+
+def test_production_hard_off_enforced_on_http_and_ws_and_unwired_default_hub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Production profile hard-disables both HTTP and WS routes, and missing RPC config stays cleanly unwired."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from aiagent_api.browser_observe_routes import build_browser_observe_router, build_default_observe_hub
+    from fastapi import FastAPI
+
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", "tcp:127.0.0.1:17999")
+    monkeypatch.setenv("AIAGENT_API_TOOL_RPC_KEY", "a" * 64)
+
+    prod_hub = build_default_observe_hub(profile="production")
+    assert prod_hub.manager is None
+    assert prod_hub.relay is None
+
+    h = _make_harness(monkeypatch, enabled=True)
+    sid1 = h["sid1"]
+    asyncio.run(h["worker"].start(sid1))
+    h["mgr"].attach_session(sid1)
+
+    # Even if an app/router is constructed with enabled=lambda: True, profile="production" MUST block HTTP and WS.
+    prod_app = FastAPI()
+    prod_app.include_router(
+        build_browser_observe_router(
+            get_db=lambda: h["db"],
+            scope_dep=lambda: SimpleNamespace(
+                tenant_id=h["snaps"][sid1].tenant_id,
+                user_id=h["snaps"][sid1].owner_user_id,
+                workspace_id=h["snaps"][sid1].workspace_id,
+            ),
+            hub=h["hub"],
+            enabled=lambda: True,
+            profile="production",
+        )
+    )
+    sub_id = uuid7()
+    with TestClient(prod_app) as prod_client:
+        assert prod_client.get(f"/v1/browser/sessions/{sid1}/live-observation").status_code == 503
+        assert prod_client.post(f"/v1/browser/sessions/{sid1}/observations", json={}).status_code == 503
+        assert prod_client.get(f"/v1/browser/sessions/{sid1}/observations/{sub_id}").status_code == 503
+        assert (
+            prod_client.post(
+                f"/v1/browser/sessions/{sid1}/observations/{sub_id}/tab", json={"tabId": "tab-1"}
+            ).status_code
+            == 503
+        )
+        assert prod_client.post(f"/v1/browser/sessions/{sid1}/observations/{sub_id}/close").status_code == 503
+        with pytest.raises(WebSocketDisconnect):
+            with prod_client.websocket_connect(f"/v1/browser/sessions/{sid1}/observations/{sub_id}/frames"):
+                pass
+
+    # Development with flag=1 but missing endpoint/key reports unwired cleanly without faking ready.
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.delenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", raising=False)
+    monkeypatch.delenv("AIAGENT_API_TOOL_RPC_KEY", raising=False)
+    unwired = build_default_observe_hub(profile="development")
+    assert unwired.manager is None
+    assert unwired.relay is None
+
+
+def test_single_use_ws_ticket_rejects_replay_and_invalid_ticket(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    h = _make_harness(monkeypatch, enabled=True)
+    sid1 = h["sid1"]
+    asyncio.run(h["worker"].start(sid1))
+    h["worker"].tabs[sid1]["tab-1"]["url"] = "fixture://alpha.test/safe"
+    h["worker"].tabs[sid1]["tab-1"]["html"] = "<h1>Safe</h1>"
+    h["mgr"].attach_session(sid1)
+
+    with TestClient(h["app"]) as client:
+        r_create = client.post(f"/v1/browser/sessions/{sid1}/observations", headers=h["hdr_a"], json={})
+        assert r_create.status_code == 201
+        ws_path = r_create.json()["wsPath"]
+        ticket = r_create.json()["ticket"]
+
+        # Tampered ticket is rejected
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                ws_path,
+                subprotocols=["aiagent-observe-v1", f"observe-ticket.{ticket}tampered"],
+            ):
+                pass
+
+        # Valid ticket works once
+        with client.websocket_connect(
+            ws_path,
+            subprotocols=["aiagent-observe-v1", f"observe-ticket.{ticket}"],
+        ) as ws:
+            assert ws.receive_json()["state"] == "CONNECTING"
+            # Concurrent replay of the same ticket MUST be rejected (single-use)
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect(
+                    ws_path,
+                    subprotocols=["aiagent-observe-v1", f"observe-ticket.{ticket}"],
+                ):
+                    pass
+
+        # Post-close replay of the same ticket is also rejected
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                ws_path,
+                subprotocols=["aiagent-observe-v1", f"observe-ticket.{ticket}"],
+            ):
+                pass
+
+
+def test_browser_from_env_attaches_live_observer_only_when_enabled_non_prod(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from aiagent_gateways.browser_executor import browser_from_env
+
+    fixture_path = tmp_path / "fixtures.json"
+    fixture_path.write_text(
+        json.dumps({"allowedHosts": ["alpha.test"], "fixtures": {"fixture://alpha.test/": "<h1>OK</h1>"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AIAGENT_BROWSER_FIXTURE_FILE", str(fixture_path))
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.delenv("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", raising=False)
+
+    ex_off = browser_from_env(_FakeDb())  # type: ignore[arg-type]
+    assert ex_off is not None
+    assert ex_off.live_observer is None
+    ex_off.close()
+
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ALLOWED_ORIGINS", "fixture://*,http://127.0.0.1:*")
+    ex_on = browser_from_env(_FakeDb())  # type: ignore[arg-type]
+    assert ex_on is not None
+    assert ex_on.live_observer is not None
+    assert "fixture://*" in ex_on.live_observer.privacy_gate.allowed_origins
+    ex_on.close()
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    ex_prod = browser_from_env(_FakeDb())  # type: ignore[arg-type]
+    assert ex_prod is not None
+    assert ex_prod.live_observer is None
+    ex_prod.close()
+
+
+def _start_rpc_server_thread(srv):
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    port_holder: list[int] = []
+
+    def _run() -> None:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(srv.start())
+        port_holder.append(srv.port)
+        ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            loop.run_until_complete(srv.close(grace_s=1.0))
+            loop.close()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    assert ready.wait(timeout=5.0)
+    return loop, t, port_holder[0]
+
+
+def _stop_rpc_server_thread(loop, t: threading.Thread) -> None:
+    loop.call_soon_threadsafe(loop.stop)
+    t.join(timeout=5.0)
+
+
+def test_cross_process_rpc_relay_end_to_end_scroll_tab_privacy_slow_viewer_and_takeover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real RpcServer (ToolGateway) <-> RpcClient (API RpcLiveObservationRelay) over TCP loopback + WS."""
+    import asyncio
+    import secrets
+
+    from aiagent_api.browser_observe_routes import build_default_observe_hub
+    from aiagent_core.rpc import RpcClient, parse_keys
+    from aiagent_domain.rpcwire import RpcError
+    from aiagent_gateways.browser_executor import BrowserSessionExecutor
+    from aiagent_gateways.servers import build_tool_server
+    from aiagent_gateways.tool_gateway import ToolGateway
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/safe":
+                body = b"<h1>Safe Catalog</h1><p>Product A</p>"
+            elif self.path == "/tab2":
+                body = b"<h1>Safe Tab 2</h1><p>Details</p>"
+            elif self.path == "/login":
+                body = b"<h1>Login</h1><input type='password' name='pw'>"
+            else:
+                body = b"<h1>Other</h1>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    class _ReusableTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    http_srv = _ReusableTCPServer(("127.0.0.1", 0), _Handler)
+    http_port = http_srv.server_address[1]
+    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_thread.start()
+
+    t1 = uuid7()
+    u1_a = uuid7()
+    u1_b = uuid7()
+    w1 = uuid7()
+    task1 = uuid7()
+    run1 = uuid7()
+    sid1 = uuid7()
+
+    snaps: dict[str, ObserveAdmissionSnapshot] = {
+        sid1: ObserveAdmissionSnapshot(
+            tenant_id=t1,
+            owner_user_id=u1_a,
+            workspace_id=w1,
+            task_id=task1,
+            run_id=run1,
+            session_id=sid1,
+            state="ACTIVE",
+            mode="AGENT",
+            session_generation=1,
+            lease_epoch="1",
+            restore_incarnation="1",
+            current_incarnation="1",
+            lease_alive=True,
+            task_active=True,
+            scope_active=True,
+        )
+    }
+
+    class _TakeoverFakeDb(_FakeDb):
+        def __init__(self) -> None:
+            super().__init__()
+            self.browser_rows.append(
+                {
+                    "id": sid1,
+                    "tenant_id": t1,
+                    "owner_user_id": u1_a,
+                    "task_id": task1,
+                    "run_id": run1,
+                    "state": "ACTIVE",
+                    "mode": "AGENT",
+                    "generation": 1,
+                    "goal_revision": 1,
+                    "lease_epoch": 1,
+                }
+            )
+
+        @contextmanager
+        def tx(self, tenant: str | None = None):
+            outer = self
+
+            class _Cur:
+                def __init__(self) -> None:
+                    self._result: list[dict] = []
+
+                def execute(self, sql: str, params: tuple = ()):
+                    if "browser_session_takeover_start" in sql:
+                        ten, sid, uid, _reason = params
+                        row = next(
+                            (
+                                r
+                                for r in outer.browser_rows
+                                if r["tenant_id"] == ten and r["id"] == sid and r["owner_user_id"] == uid
+                            ),
+                            None,
+                        )
+                        if row is not None and row["state"] != "CLOSED":
+                            row["mode"] = "HUMAN"
+                            row["state"] = "PAUSED"
+                            snaps[sid] = replace(snaps[sid], mode="HUMAN", state="PAUSED")
+                            self._result = [dict(row)]
+                        else:
+                            self._result = []
+                    elif "browser_session_takeover_complete" in sql:
+                        ten, sid, uid = params
+                        row = next(
+                            (
+                                r
+                                for r in outer.browser_rows
+                                if r["tenant_id"] == ten and r["id"] == sid and r["owner_user_id"] == uid
+                            ),
+                            None,
+                        )
+                        if row is not None and row["mode"] == "HUMAN":
+                            row["mode"] = "AGENT"
+                            row["state"] = "ACTIVE"
+                            row["generation"] = int(row["generation"]) + 1
+                            snaps[sid] = replace(
+                                snaps[sid], mode="AGENT", state="ACTIVE", session_generation=int(row["generation"])
+                            )
+                            self._result = [dict(row)]
+                        else:
+                            self._result = []
+                    elif "browser_session_takeover_abort" in sql:
+                        ten, sid, uid = params
+                        row = next(
+                            (
+                                r
+                                for r in outer.browser_rows
+                                if r["tenant_id"] == ten and r["id"] == sid and r["owner_user_id"] == uid
+                            ),
+                            None,
+                        )
+                        if row is not None and row["state"] != "CLOSED":
+                            row["state"] = "CLOSED"
+                            snaps[sid] = replace(snaps[sid], state="CLOSED")
+                            self._result = [{"ok": True}]
+                        else:
+                            self._result = [{"ok": False}]
+                    elif "FROM agent.browser_sessions" in sql:
+                        if len(params) >= 3 and "id=%s" in sql.replace(" ", ""):
+                            ten, uid, sid = str(params[0]), str(params[1]), str(params[2])
+                            self._result = [
+                                dict(r)
+                                for r in outer.browser_rows
+                                if r["tenant_id"] == ten and r["owner_user_id"] == uid and r["id"] == sid
+                            ]
+                        elif len(params) >= 2:
+                            ten, uid = str(params[0]), str(params[1])
+                            self._result = [
+                                dict(r)
+                                for r in outer.browser_rows
+                                if r["tenant_id"] == ten and r["owner_user_id"] == uid
+                            ]
+                    else:
+                        self._result = []
+                    return self
+
+                def fetchall(self):
+                    return list(self._result)
+
+                def fetchone(self):
+                    return self._result[0] if self._result else None
+
+            del tenant
+            yield _Cur()
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ALLOWED_ORIGINS", f"http://127.0.0.1:{http_port}")
+
+    db = _TakeoverFakeDb()
+    tok_a = "tok-rpc-owner-a"
+    tok_b = "tok-rpc-owner-b"
+    db.register_token(tok_a, t1, u1_a, w1)
+    db.register_token(tok_b, t1, u1_b, w1)
+    hdr_a = {"Authorization": f"Bearer {tok_a}"}
+    hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+    worker = _HttpTestWorker()
+    executor = BrowserSessionExecutor(db, worker=worker)  # type: ignore[arg-type]
+    assert executor.live_observer is not None
+    mgr = executor.live_observer
+
+    from aiagent_browser.service import _Entry
+
+    executor._service._entries[sid1] = _Entry(scope=(t1, u1_a, task1), state=State.ACTIVE, generation=1)
+    asyncio.run(executor._on_persistent_loop(worker.start(sid1)))
+    worker.set_page(sid1, f"http://127.0.0.1:{http_port}/safe", tab_id="tab-1")
+    worker.set_page(sid1, f"http://127.0.0.1:{http_port}/tab2", tab_id="tab-2")
+
+    async def _attach_initial() -> None:
+        mgr.attach_session(
+            sid1, state=State.ACTIVE, mode="AGENT", session_generation=1, tab_id="tab-1", page_generation=2
+        )
+
+    asyncio.run(executor._on_persistent_loop(_attach_initial()))
+
+    gw = ToolGateway(db, {"browser_fixture": executor})  # type: ignore[arg-type]
+    api_key_hex = secrets.token_hex(32)
+    rt_key_hex = secrets.token_hex(32)
+    keys = parse_keys(f"api={api_key_hex},runtime={rt_key_hex}")
+    tool_srv = build_tool_server(keys, "tcp:127.0.0.1:0", gw)
+    srv_loop, srv_thread, rpc_port = _start_rpc_server_thread(tool_srv)
+
+    try:
+        monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", f"tcp:127.0.0.1:{rpc_port}")
+        monkeypatch.setenv("AIAGENT_API_TOOL_RPC_KEY", api_key_hex)
+
+        # 1. Non-api caller ('runtime') MUST be rejected with FORBIDDEN_METHOD
+        rt_cli = RpcClient(f"tcp:127.0.0.1:{rpc_port}", "runtime", bytes.fromhex(rt_key_hex))
+        with pytest.raises(RpcError, match="FORBIDDEN_METHOD"):
+            asyncio.run(rt_cli.call("browser.observe.status", {"tenantId": t1, "ownerUserId": u1_a, "sessionId": sid1}))
+
+        # 2. Cross-owner RPC call MUST be rejected (SESSION_NOT_FOUND), and API status leaks zero CDP/cookies
+        api_cli = RpcClient(f"tcp:127.0.0.1:{rpc_port}", "api", bytes.fromhex(api_key_hex))
+        with pytest.raises(RpcError, match="SESSION_NOT_FOUND"):
+            asyncio.run(
+                api_cli.call("browser.observe.status", {"tenantId": t1, "ownerUserId": u1_b, "sessionId": sid1})
+            )
+
+        async def lookup(tenant_id: str, owner_user_id: str, session_id: str) -> ObserveAdmissionSnapshot | None:
+            s = snaps.get(session_id)
+            if s is None or s.tenant_id != tenant_id or s.owner_user_id != owner_user_id or not s.scope_active:
+                return None
+            return s
+
+        hub = build_default_observe_hub(profile="development")
+        assert hub.manager is None
+        assert hub.relay is not None
+        hub.admission_lookup = lookup
+        hub.auth_check_interval_s = 0.05
+        app = create_app(db=db, browser_observe_hub=hub)  # type: ignore[arg-type]
+
+        with TestClient(app) as client:
+            st = client.get(f"/v1/browser/sessions/{sid1}/live-observation", headers=hdr_a)
+            assert st.status_code == 200
+            st_json = st.json()
+            assert st_json["observationAvailable"] is True
+            assert len(st_json["tabs"]) == 2
+            assert "ws://" not in json.dumps(st_json) and "devtools" not in json.dumps(st_json)
+
+            # Wrong owner gets 404
+            assert client.get(f"/v1/browser/sessions/{sid1}/live-observation", headers=hdr_b).status_code == 404
+
+            # Create observation and stream over WS via cross-process RPC relay
+            c1 = client.post(f"/v1/browser/sessions/{sid1}/observations", headers=hdr_a, json={"fps": 5.0})
+            assert c1.status_code == 201
+            sub_id = c1.json()["subscriptionId"]
+
+            with client.websocket_connect(
+                c1.json()["wsPath"],
+                subprotocols=["aiagent-observe-v1", f"observe-ticket.{c1.json()['ticket']}"],
+            ) as ws:
+                assert ws.receive_json()["state"] == "CONNECTING"
+                m1, img1 = _decode_binary_frame(ws.receive_bytes())
+                assert m1["tabId"] == "tab-1" and img1[:2] == b"\xff\xd8"
+
+                # Scroll updates frameSeq and image payload over RPC relay
+                asyncio.run(executor._on_persistent_loop(worker.scroll(sid1, 300)))
+                m2 = None
+                for _ in range(20):
+                    msg = ws.receive()
+                    if msg.get("bytes"):
+                        cand_m, cand_img = _decode_binary_frame(msg["bytes"])
+                        if cand_m["frameSeq"] > m1["frameSeq"] and cand_img != img1:
+                            m2 = cand_m
+                            break
+                assert m2 is not None
+
+                # Tab switch wipes old frame and streams tab-2 frames
+                sw = client.post(
+                    f"/v1/browser/sessions/{sid1}/observations/{sub_id}/tab",
+                    headers=hdr_a,
+                    json={"tabId": "tab-2"},
+                )
+                assert sw.status_code == 200
+                saw_tab2 = False
+                for _ in range(30):
+                    msg = ws.receive()
+                    if msg.get("bytes"):
+                        cm, _ = _decode_binary_frame(msg["bytes"])
+                        if cm["tabId"] == "tab-2":
+                            saw_tab2 = True
+                            break
+                assert saw_tab2
+
+                # Privacy block on /login immediately wipes frame and blocks stale frames
+                worker.set_page(sid1, f"http://127.0.0.1:{http_port}/login", tab_id="tab-2")
+
+                async def _bump_gen() -> None:
+                    mgr.update_session_state(sid1, page_generation=worker.tabs[sid1]["tab-2"]["page_generation"])
+
+                asyncio.run(executor._on_persistent_loop(_bump_gen()))
+                saw_block = False
+                for _ in range(30):
+                    msg = ws.receive()
+                    if msg.get("text"):
+                        st_msg = json.loads(msg["text"])
+                        if st_msg.get("state") == "PRIVACY_BLOCKED" and st_msg.get("wipeFrame") is True:
+                            saw_block = True
+                            break
+                assert saw_block
+
+                # Navigate back to safe page, test pause/resume & slow-viewer bounded queue
+                worker.set_page(sid1, f"http://127.0.0.1:{http_port}/tab2", tab_id="tab-2")
+                asyncio.run(executor._on_persistent_loop(_bump_gen()))
+
+                ws.send_json({"type": "pause"})
+                saw_paused = False
+                for _ in range(15):
+                    msg = ws.receive()
+                    if msg.get("text") and json.loads(msg["text"]).get("state") == "PAUSED":
+                        saw_paused = True
+                        break
+                assert saw_paused
+
+                # Slow viewer check on relay queue: push 6 frames directly to relay viewer
+                relay_viewer = hub.relay.get_viewer(sub_id)
+                assert relay_viewer is not None
+                relay_viewer.paused = False
+                from datetime import UTC, datetime
+
+                from aiagent_browser.contracts import CapturedFrame
+                from aiagent_browser.live_observe import ObserveEvent
+
+                now_iso = datetime.now(UTC).isoformat()
+                for seq_i in range(50, 56):
+                    relay_viewer.push_frame(
+                        ObserveEvent(
+                            kind="frame",
+                            state="LIVE",
+                            tab_id="tab-2",
+                            session_generation=1,
+                            page_generation=worker.tabs[sid1]["tab-2"]["page_generation"],
+                            timestamp=now_iso,
+                            frame=CapturedFrame(
+                                session_id=sid1,
+                                tab_id="tab-2",
+                                frame_seq=seq_i,
+                                captured_at=now_iso,
+                                width=320,
+                                height=240,
+                                mime_type="image/jpeg",
+                                session_generation=1,
+                                page_generation=worker.tabs[sid1]["tab-2"]["page_generation"],
+                                privacy_state="ALLOW",
+                                safe_origin=f"http://127.0.0.1:{http_port}",
+                                data=b"\xff\xd8\xff\xe0SLOW\xff\xd9",
+                            ),
+                        )
+                    )
+                assert len(relay_viewer.queue) <= 2
+                assert relay_viewer.frames_dropped >= 4
+                relay_viewer.queue.clear()
+
+                ws.send_json({"type": "resume"})
+
+                # Human Takeover start via app.py propagates via RpcLiveObservationRelay -> browser.observe.revoke!
+                tk_start = client.post(
+                    f"/v1/browser/sessions/{sid1}/takeover/start",
+                    headers=hdr_a,
+                    json={"reason": "LOGIN"},
+                )
+                assert tk_start.status_code == 200
+                saw_ended = False
+                for _ in range(25):
+                    try:
+                        msg = ws.receive()
+                    except WebSocketDisconnect:
+                        saw_ended = True
+                        break
+                    if msg.get("type") == "websocket.close":
+                        saw_ended = True
+                        break
+                    if msg.get("text") and json.loads(msg["text"]).get("state") == "ENDED":
+                        saw_ended = True
+                        break
+                assert saw_ended
+
+            # After WS disconnect, remote viewer MUST be cleaned up (activeViewers == 0)
+            snap_audit = mgr.audit_snapshot(sid1)
+            for _ in range(40):
+                if snap_audit is not None and snap_audit["activeViewers"] == 0:
+                    break
+                time.sleep(0.05)
+                snap_audit = mgr.audit_snapshot(sid1)
+            assert snap_audit is not None and snap_audit["activeViewers"] == 0
+
+            # While mode=HUMAN, observation creation is denied (409)
+            assert client.post(f"/v1/browser/sessions/{sid1}/observations", headers=hdr_a, json={}).status_code == 409
+
+            # Human Takeover complete propagates via browser.observe.reattach -> live observation resumes!
+            tk_complete = client.post(f"/v1/browser/sessions/{sid1}/takeover/complete", headers=hdr_a)
+            assert tk_complete.status_code == 200
+            new_gen = tk_complete.json()["generation"]
+
+            st_after = client.get(f"/v1/browser/sessions/{sid1}/live-observation", headers=hdr_a)
+            assert st_after.status_code == 200
+            assert st_after.json()["observationAvailable"] is True
+            assert st_after.json()["sessionGeneration"] == new_gen
+
+            c2 = client.post(f"/v1/browser/sessions/{sid1}/observations", headers=hdr_a, json={"fps": 5.0})
+            assert c2.status_code == 201
+            with client.websocket_connect(
+                c2.json()["wsPath"],
+                subprotocols=["aiagent-observe-v1", f"observe-ticket.{c2.json()['ticket']}"],
+            ) as ws2:
+                assert ws2.receive_json()["state"] == "CONNECTING"
+                # Lease expiry disconnects active relayed stream
+                snaps[sid1] = replace(snaps[sid1], lease_alive=False)
+                lease_ended = False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        msg = ws2.receive()
+                    except WebSocketDisconnect:
+                        lease_ended = True
+                        break
+                    if msg.get("type") == "websocket.close":
+                        lease_ended = True
+                        break
+                    if msg.get("text") and json.loads(msg["text"]).get("state") == "ENDED":
+                        lease_ended = True
+                        break
+                assert lease_ended
+
+            # Human Takeover abort revokes remote observation
+            snaps[sid1] = replace(snaps[sid1], lease_alive=True)
+            tk_abort = client.post(f"/v1/browser/sessions/{sid1}/takeover/abort", headers=hdr_a)
+            assert tk_abort.status_code == 200
+            assert not mgr.has_session(sid1)
+    finally:
+        _stop_rpc_server_thread(srv_loop, srv_thread)
+        executor.close()
+        http_srv.shutdown()
+        http_srv.server_close()
+
+
+def test_cross_process_rpc_relay_with_real_playwright_chromium(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real PlaywrightBrowserWorker + RpcServer + RpcClient + FastAPI WS; skips cleanly if Chromium is absent."""
+    import asyncio
+    import os
+    import secrets
+
+    from aiagent_api.browser_observe_routes import build_default_observe_hub
+    from aiagent_browser import PlaywrightBrowserWorker
+    from aiagent_core.rpc import parse_keys
+    from aiagent_gateways.browser_executor import BrowserSessionExecutor
+    from aiagent_gateways.servers import build_tool_server
+    from aiagent_gateways.tool_gateway import ToolGateway
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"<h1>Playwright Relay</h1><div style='height:1400px'>Row 1</div>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    class _ReusableTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    http_srv = _ReusableTCPServer(("127.0.0.1", 0), _Handler)
+    http_port = http_srv.server_address[1]
+    threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_BROWSER_LIVE_OBSERVE_ALLOWED_ORIGINS", f"http://127.0.0.1:{http_port}")
+
+    t1, u1, w1, task1, run1, sid1 = uuid7(), uuid7(), uuid7(), uuid7(), uuid7(), uuid7()
+    db = _FakeDb()
+    tok = "tok-pw-relay"
+    db.register_token(tok, t1, u1, w1)
+    hdr = {"Authorization": f"Bearer {tok}"}
+
+    pw_worker = PlaywrightBrowserWorker()
+    executor = BrowserSessionExecutor(db, worker=pw_worker)  # type: ignore[arg-type]
+    assert executor.live_observer is not None
+    mgr = executor.live_observer
+
+    try:
+        try:
+            asyncio.run(executor._on_persistent_loop(pw_worker.start(sid1)))
+        except BrowserError as exc:
+            if exc.code == "BROWSER_START_BLOCKED" and os.environ.get("AIAGENT_REQUIRE_CHROMIUM") != "1":
+                pytest.skip("NOT_RUN: Playwright Chromium binary/sandbox prerequisites unavailable in environment")
+            raise
+
+        safe_url = f"http://127.0.0.1:{http_port}/catalog"
+        asyncio.run(
+            executor._on_persistent_loop(
+                pw_worker.render(
+                    sid1,
+                    "<h1>Playwright Relay</h1><div style='height:1400px;background:#1e3a8a;color:#fff'>Catalog</div>",
+                    origin_url=safe_url,
+                )
+            )
+        )
+
+        async def _attach() -> None:
+            mgr.attach_session(
+                sid1, state=State.ACTIVE, mode="AGENT", session_generation=1, tab_id="tab-1", page_generation=2
+            )
+
+        asyncio.run(executor._on_persistent_loop(_attach()))
+
+        gw = ToolGateway(db, {"browser_fixture": executor})  # type: ignore[arg-type]
+        api_key_hex = secrets.token_hex(32)
+        tool_srv = build_tool_server(parse_keys(f"api={api_key_hex}"), "tcp:127.0.0.1:0", gw)
+        srv_loop, srv_thread, rpc_port = _start_rpc_server_thread(tool_srv)
+        try:
+            monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", f"tcp:127.0.0.1:{rpc_port}")
+            monkeypatch.setenv("AIAGENT_API_TOOL_RPC_KEY", api_key_hex)
+
+            snap = ObserveAdmissionSnapshot(
+                tenant_id=t1,
+                owner_user_id=u1,
+                workspace_id=w1,
+                task_id=task1,
+                run_id=run1,
+                session_id=sid1,
+                state="ACTIVE",
+                mode="AGENT",
+                session_generation=1,
+                lease_epoch="1",
+                restore_incarnation="1",
+                current_incarnation="1",
+                lease_alive=True,
+                task_active=True,
+                scope_active=True,
+            )
+
+            async def lookup(tenant_id: str, owner_user_id: str, session_id: str) -> ObserveAdmissionSnapshot | None:
+                return snap if (tenant_id == t1 and owner_user_id == u1 and session_id == sid1) else None
+
+            hub = build_default_observe_hub(profile="development")
+            hub.admission_lookup = lookup
+            app = create_app(db=db, browser_observe_hub=hub)  # type: ignore[arg-type]
+            with TestClient(app) as client:
+                c = client.post(f"/v1/browser/sessions/{sid1}/observations", headers=hdr, json={"fps": 2.0})
+                assert c.status_code == 201
+                with client.websocket_connect(
+                    c.json()["wsPath"],
+                    subprotocols=["aiagent-observe-v1", f"observe-ticket.{c.json()['ticket']}"],
+                ) as ws:
+                    assert ws.receive_json()["state"] == "CONNECTING"
+                    meta, img = _decode_binary_frame(ws.receive_bytes())
+                    assert meta["privacyState"] == "ALLOW"
+                    assert img[:2] == b"\xff\xd8"
+        finally:
+            _stop_rpc_server_thread(srv_loop, srv_thread)
+    finally:
+        executor.close()
+        http_srv.shutdown()
+        http_srv.server_close()

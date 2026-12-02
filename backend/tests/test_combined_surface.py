@@ -23,7 +23,7 @@ from aiagent_runtime.agent import (
 )
 
 
-def test_migrations_sequential_0001_to_0040() -> None:
+def test_migrations_sequential_0001_to_latest() -> None:
     mig_dir = migrate.default_dir()
     files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
     ups: dict[int, str] = {}
@@ -37,8 +37,8 @@ def test_migrations_sequential_0001_to_0040() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 40
-    expected = list(range(1, 41))
+    assert migrate.APP_SCHEMA_VERSION == 48
+    expected = list(range(1, 49))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -54,14 +54,25 @@ def test_migrations_sequential_0001_to_0040() -> None:
     assert ups[38] == "event_ingestion"
     assert ups[39] == "next_wave_hardening"
     assert ups[40] == "next_wave_r2_hardening"
+    assert ups[41] == "device_live_relay"
+    assert ups[42] == "connector_mcp_live"
+    assert ups[43] == "artifact_storage_and_mmi_verification"
+    assert ups[44] == "intelligence_wex_canonical"
+    assert ups[45] == "watch_event_automation_live"
+    assert ups[46] == "marketplace_catalog_and_mcp_registry"
+    assert ups[47] == "mem0_semantic_index"
+    assert ups[48] == "wave3_r1_remediation"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from aiagent_api.browser_observe_routes import browser_live_observe_enabled
     from aiagent_api.change_routes import change_intelligence_enabled
+    from aiagent_api.marketplace_routes import marketplace_availability_decision
     from aiagent_api.skills import skill_lifecycle_enabled
     from aiagent_artifact_generation.contracts import artgen_availability_decision
+    from aiagent_automation.watch_runner import watch_auto_dispatch_availability_decision
     from aiagent_connectors.service import connector_availability_decision
+    from aiagent_core.config import semantic_autosave_availability_decision, semantic_memory_availability_decision
     from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
     from aiagent_gateways.device_executor import device_real_drivers_enabled
     from aiagent_gateways.executors import from_env as executors_from_env
@@ -88,6 +99,10 @@ def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatc
         "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
         "AIAGENT_EVENT_INGESTION_ENABLED",
         "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
+        "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED",
+        "AIAGENT_MARKETPLACE_ENABLED",
+        "AIAGENT_MEMORY_SEMANTIC_ENABLED",
+        "AIAGENT_MEMORY_AUTOSAVE_ENABLED",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -95,6 +110,29 @@ def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatc
     assert skill_lifecycle_enabled() is False
     assert browser_live_observe_enabled() is False
     assert change_intelligence_enabled() is False
+    assert watch_auto_dispatch_availability_decision(profile="development") == (
+        False,
+        "WATCH_AUTO_DISPATCH_DISABLED",
+    )
+    assert watch_auto_dispatch_availability_decision(profile="production", enabled=True) == (
+        False,
+        "WATCH_AUTO_DISPATCH_PRODUCTION_DISABLED",
+    )
+    assert semantic_memory_availability_decision(profile="development") == (False, "MEMORY_SEMANTIC_DISABLED")
+    assert semantic_memory_availability_decision(profile="production", enabled=True) == (
+        False,
+        "MEMORY_SEMANTIC_PRODUCTION_DISABLED",
+    )
+    assert semantic_autosave_availability_decision(profile="development") == (False, "MEMORY_SEMANTIC_DISABLED")
+    assert semantic_autosave_availability_decision(profile="production", enabled=True) == (
+        False,
+        "MEMORY_SEMANTIC_DISABLED",
+    )
+    assert marketplace_availability_decision(profile="development") == (False, "MARKETPLACE_DISABLED")
+    assert marketplace_availability_decision(profile="production", enabled=True) == (
+        False,
+        "MARKETPLACE_PRODUCTION_DISABLED",
+    )
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_REAL_DRIVERS_DISABLED")
@@ -157,13 +195,30 @@ def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatc
         "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
         "AIAGENT_EVENT_INGESTION_ENABLED",
         "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
+        "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED",
+        "AIAGENT_MARKETPLACE_ENABLED",
+        "AIAGENT_MEMORY_SEMANTIC_ENABLED",
+        "AIAGENT_MEMORY_AUTOSAVE_ENABLED",
     ):
         monkeypatch.setenv(k, "1")
     assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_DISABLED")
+    assert marketplace_availability_decision(profile="production") == (False, "MARKETPLACE_PRODUCTION_DISABLED")
     assert artgen_availability_decision(profile="production") == (False, "ARTGEN_PRODUCTION_DISABLED")
     assert web_extraction_availability_decision(profile="production") == (False, "WEB_EXTRACTION_PRODUCTION_DISABLED")
     assert intelligence_availability_decision(profile="production") == (False, "INTELLIGENCE_PRODUCTION_DISABLED")
     assert change_intelligence_enabled(profile="production") is False
+    assert watch_auto_dispatch_availability_decision(profile="production") == (
+        False,
+        "WATCH_AUTO_DISPATCH_PRODUCTION_DISABLED",
+    )
+    assert semantic_memory_availability_decision(profile="production") == (
+        False,
+        "MEMORY_SEMANTIC_PRODUCTION_DISABLED",
+    )
+    assert semantic_autosave_availability_decision(profile="production") == (
+        False,
+        "MEMORY_SEMANTIC_PRODUCTION_DISABLED",
+    )
     assert event_ingestion_availability_decision(profile="production") == (
         False,
         "EVENT_INGESTION_PRODUCTION_DISABLED",
@@ -425,3 +480,177 @@ def test_skill_executor_capability_is_advisory_and_dev_pr_receipt_url_strict() -
         "https://github.com:[invalid/org/repo/pull/12",
     ):
         assert validate_pr_receipt({**base_item, "html_url": bad_url}, **common_kwargs) is None
+
+
+def test_wave3_cross_area_wiring_wex_to_automation_marketplace_and_mem0(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import UTC, datetime
+
+    from aiagent_automation.change_adapters import DefaultObservationProjectionAdapter
+    from aiagent_connectors.adapters import make_https_json_manifest
+    from aiagent_connectors.contracts import ConnectorScope
+    from aiagent_connectors.credentials import CredentialVaultCrypto, SecretMaterial
+    from aiagent_connectors.service import ConnectorService
+    from aiagent_connectors.store import InMemoryConnectorStore
+    from aiagent_context import Scope
+    from aiagent_gateways.providers import FakeEmbeddingProvider
+    from aiagent_memory import (
+        MemoryRecord,
+        MemoryRetriever,
+        MockConsent,
+        MockMemoryRepository,
+        MockRetention,
+        MockSources,
+    )
+    from aiagent_memory.mem0_adapter import InMemorySemanticVectorStore, Mem0SemanticAdapter
+    from aiagent_web_extraction.contracts import ResponseArtifact, WebExtractionError
+    from aiagent_web_extraction.service import InMemoryWebArtifactStore, OwnerPrincipal, WebExtractionService
+
+    # 1) AI-04/05 -> AI-06: Verified WEX ExtractResult + StoredWebArtifact projects to canonical ChangeSnapshot.
+    wex_store = InMemoryWebArtifactStore()
+    wex_svc = WebExtractionService(store=wex_store)
+    owner = OwnerPrincipal(
+        tenant_id="01940000-0000-7000-8000-000000000001",
+        owner_user_id="01940000-0000-7000-8000-000000000011",
+        workspace_id="01940000-0000-7000-8000-000000000002",
+    )
+    html_bytes = b'<html><body><span class="price">3,500\xe5\x86\x86</span></body></html>'
+    server_art = ResponseArtifact.from_bytes(
+        content_bytes=html_bytes,
+        base_url="https://shop.example.test/item/combined",
+        provenance_kind="SERVER_FETCH",
+    )
+    stored_srv = wex_svc.register_artifact(owner, server_art)
+    job_srv = wex_svc.create_job(owner, stored_srv.artifact_id)
+    finished_srv = wex_svc.run_job(owner, job_srv.job_id)
+    assert finished_srv.status == "SUCCEEDED" and finished_srv.result is not None
+
+    obs_adapter = DefaultObservationProjectionAdapter()
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    snap, _policy = obs_adapter.project_observation(
+        watch_id="w-combined-1",
+        watch_definition_revision=1,
+        tenant_id=owner.tenant_id,
+        owner_user_id=owner.owner_user_id,
+        payload={
+            "wexExtractResult": finished_srv.result,
+            "wexStoredArtifact": stored_srv,
+            "workspaceId": owner.workspace_id,
+            "targetId": "hotel-a",
+            "currency": "JPY",
+        },
+        default_now=now,
+        provenance="SERVER_OBSERVATION",
+    )
+    assert snap.provenance == "SERVER_OBSERVATION"
+    assert snap.raw_html_sha256 == server_art.source_digest
+
+    user_art = ResponseArtifact.from_bytes(
+        content_bytes=html_bytes,
+        base_url="https://shop.example.test/item/user",
+        provenance_kind="USER_PROVIDED",
+    )
+    stored_user = wex_svc.register_artifact(owner, user_art)
+    job_user = wex_svc.create_job(owner, stored_user.artifact_id)
+    finished_user = wex_svc.run_job(owner, job_user.job_id)
+    assert finished_user.result is not None
+    with pytest.raises(WebExtractionError, match="UNVERIFIED_ACQUISITION"):
+        obs_adapter.project_observation(
+            watch_id="w-combined-2",
+            watch_definition_revision=1,
+            tenant_id=owner.tenant_id,
+            owner_user_id=owner.owner_user_id,
+            payload={
+                "wexExtractResult": finished_user.result,
+                "wexStoredArtifact": stored_user,
+                "workspaceId": owner.workspace_id,
+                "targetId": "hotel-a",
+                "currency": "JPY",
+            },
+            default_now=now,
+            provenance="SERVER_OBSERVATION",
+        )
+
+    # 2) AI-03 -> AI-07: ConnectorService exposes secret-free marketplace provider summaries.
+    conn_scope = ConnectorScope(owner.tenant_id, owner.owner_user_id, owner.workspace_id)
+    conn_svc = ConnectorService(store=InMemoryConnectorStore(), crypto=CredentialVaultCrypto({"v1": b"K" * 32}, "v1"))
+    manifest = make_https_json_manifest(
+        provider_id="gh_combined",
+        display_name="GitHub Combined",
+        origin="https://api.github.com",
+        operation_id="get_repo",
+        path_pattern="/repos/{owner}/{repo}",
+        input_schema={"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+        credential_type="oauth2",
+        scope="repo:status",
+    )
+    conn_svc.publish_staged_manifest(conn_scope, manifest, reviewer_id="sec-admin")
+    conn_svc.bind_credential(
+        conn_scope,
+        provider_id="gh_combined",
+        material=SecretMaterial(credential_type="oauth2", _access_token="tok_secret_value"),
+        granted_scopes=("repo:status",),
+    )
+    summaries = conn_svc.list_marketplace_provider_summaries(conn_scope)
+    by_id = {s["providerId"]: s for s in summaries}
+    assert "gh_combined" in by_id
+    assert "tok_secret_value" not in json.dumps(summaries)
+
+    # 3) AI-08 -> Memory/Context: Mem0 semantic adapter retrieves canonical MEMORY_DATA without ~/.mem0 leakage.
+    fake_home = tmp_path / "isolated-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_MEMORY_SEMANTIC_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MEM0_DIR", str(tmp_path / "mem0-dir"))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    class _EmbedPort:
+        model_version = "fake:embed-v1:64"
+        dimensions = 64
+
+        def __init__(self) -> None:
+            self._prov = FakeEmbeddingProvider(dimensions=64)
+
+        def embed(
+            self,
+            text: str,
+            *,
+            purpose: Any,
+            tenant_id: str,
+            owner_id: str,
+            task_id: str,
+            deadline_ms: int = 1500,
+        ) -> tuple[float, ...]:
+            del tenant_id, owner_id, task_id, deadline_ms
+            vec, _ = self._prov.embed_sync("embed-v1", text, purpose=purpose)
+            return tuple(vec)
+
+    mem_scope = Scope("tenant-1", "owner-1", "task-1", "run-1")
+    rec = MemoryRecord(
+        ref="mem:combined",
+        tenant_id="tenant-1",
+        owner_id="owner-1",
+        scope_task_id="task-1",
+        text="likes scenic walking",
+        source_refs=("source:known",),
+        observed_at="2026-11-10T00:00:00Z",
+        expires_at="2026-12-31T00:00:00Z",
+        status="active",
+        revision=1,
+    )
+    repo = MockMemoryRepository((rec,))
+    sem_adapter = Mem0SemanticAdapter(_EmbedPort(), InMemorySemanticVectorStore(), restore_incarnation=1, min_score=0.2)
+    sem_adapter.index_record(rec, task_id="task-1", source_epoch=2)
+    retriever = MemoryRetriever(
+        repo,
+        consent=MockConsent(True),
+        retention=MockRetention(True),
+        sources=MockSources({"source:known"}),
+        semantic=sem_adapter,
+    )
+    ret = retriever.read(mem_scope, query="morning stroll", recipient="fake", now=now)
+    assert [p.ref for p in ret.projections] == ["mem:combined"]
+    assert ret.projections[0].trust_tier == "MEMORY_DATA"
+    assert not (fake_home / ".mem0").exists()

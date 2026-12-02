@@ -30,6 +30,7 @@ from .contracts import (
 from .credentials import (
     CredentialBrokerPort,
     CredentialVaultCrypto,
+    OAuthClientConfig,
     OAuthPkceFlowManager,
     RefusingConnectorCredentialBroker,
     SecretMaterial,
@@ -72,6 +73,8 @@ class ConnectorService:
         static_manifests: Sequence[ConnectorManifest] | None = None,
         adapters: dict[str, ConnectorAdapterPort] | None = None,
         allow_insecure_for_tests: bool = False,
+        oauth_clients: Mapping[str, OAuthClientConfig] | None = None,
+        allowed_redirect_uris: Sequence[str] | None = None,
     ) -> None:
         self.store = store or InMemoryConnectorStore()
         self.crypto = crypto
@@ -82,7 +85,15 @@ class ConnectorService:
         else:
             self.broker = RefusingConnectorCredentialBroker()
         self.oauth: OAuthPkceFlowManager | None = (
-            OAuthPkceFlowManager(self.store, crypto, self.broker) if crypto is not None else None
+            OAuthPkceFlowManager(
+                self.store,
+                crypto,
+                self.broker,
+                client_configs=oauth_clients,
+                allowed_redirect_uris=allowed_redirect_uris,
+            )
+            if crypto is not None
+            else None
         )
         self.registry = registry or ConnectorRegistry(
             self.store,
@@ -96,6 +107,7 @@ class ConnectorService:
             broker=self.broker,
             transport=self.transport,
             adapters=adapters or dict(BUILTIN_ADAPTERS),
+            oauth_clients=oauth_clients,
         )
 
     def _find_manifest(self, scope: ConnectorScope, provider_id: str) -> ConnectorManifest:
@@ -108,7 +120,52 @@ class ConnectorService:
         raise ConnectorError("PROVIDER_NOT_FOUND", f"unknown connector provider {provider_id}", http_status=404)
 
     def list_providers(self, scope: ConnectorScope) -> list[dict[str, Any]]:
-        return self.registry.list_providers(scope)
+        items = self.registry.list_providers(scope)
+        if self.oauth is not None:
+            for item in items:
+                manifest = self._find_manifest(scope, str(item["providerId"]))
+                if manifest.oauth_config is not None:
+                    item["allowedRedirectUris"] = list(self.oauth.effective_redirect_uris(manifest))
+        return items
+
+    def list_marketplace_provider_summaries(self, scope: ConnectorScope) -> list[dict[str, Any]]:
+        """Stable, secret-free provider summaries for AI-07 Marketplace integration."""
+        summaries: list[dict[str, Any]] = []
+        for item in self.list_providers(scope):
+            manifest = self._find_manifest(scope, str(item["providerId"]))
+            conn = item["connection"]
+            cred_ref = conn.get("credentialRef")
+            conn_state = str(conn.get("status") or "disconnected")
+            cred_bound = bool(cred_ref) and conn_state not in ("revoked", "disconnected")
+            needs_cred = any(op.credential_type != "none" for op in manifest.operations if op.read_only)
+            granted_scopes = list(conn.get("grantedScopes") or ())
+            scopes = (
+                granted_scopes
+                if granted_scopes
+                else sorted({str(op["scope"]) for op in (item.get("operations") or [])})
+            )
+            verified = (
+                str(item.get("eligibility") or "") == "ready"
+                and bool(item.get("tosApproved", False))
+                and conn_state not in ("disconnected", "auth_required", "revoked", "unavailable", "unhealthy")
+                and (not needs_cred or cred_bound)
+            )
+            summaries.append(
+                {
+                    "providerId": str(item["providerId"]),
+                    "displayName": str(item["displayName"]),
+                    "version": str(item["version"]),
+                    "manifestDigest": str(item["manifestDigest"]),
+                    "lifecycleState": str(item["stage"]),
+                    "connectionState": conn_state,
+                    "scopes": scopes,
+                    "credentialRefId": cred_ref,
+                    "credentialBound": cred_bound,
+                    "oauthEnabled": manifest.oauth_config is not None,
+                    "verified": verified,
+                }
+            )
+        return summaries
 
     def list_published_for_run(self, scope: ConnectorScope) -> list[dict[str, Any]]:
         """List published, enabled read-only connector operations safe for runtime model context."""
@@ -261,7 +318,7 @@ class ConnectorService:
         ts = utc_now_iso()
         existing = self.store.get_connection(scope, manifest.provider_id)
         conn = ConnectionRecord(
-            id=existing.id if existing is not None else f"conn_{uuid7()}",
+            id=existing.id if existing is not None else uuid7(),
             tenant_id=scope.tenant_id,
             owner_user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
@@ -307,7 +364,7 @@ class ConnectorService:
             return self.store.upsert_connection(scope, conn)
         cred_type = manifest.operations[0].credential_type
         conn = ConnectionRecord(
-            id=f"conn_{uuid7()}",
+            id=uuid7(),
             tenant_id=scope.tenant_id,
             owner_user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
@@ -330,7 +387,7 @@ class ConnectorService:
         existing = self.store.get_connection(scope, provider_id)
         if existing is None:
             conn = ConnectionRecord(
-                id=f"conn_{uuid7()}",
+                id=uuid7(),
                 tenant_id=scope.tenant_id,
                 owner_user_id=scope.owner_user_id,
                 workspace_id=scope.workspace_id,
@@ -431,14 +488,19 @@ class ConnectorService:
             host_hdr = host_net if port == default_port else f"{host_net}:{port}"
 
             async def _sentinel_exchange(token_url: str, auth_code: str, redir: str, verifier: str) -> dict[str, Any]:
-                form_bytes = urlencode(
-                    {
-                        "grant_type": "authorization_code",
-                        "code": auth_code,
-                        "redirect_uri": redir,
-                        "code_verifier": verifier,
-                    }
-                ).encode("utf-8")
+                assert self.oauth is not None
+                client_cfg = self.oauth.resolve_client_config(manifest)
+                form_fields: dict[str, str] = {
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": redir,
+                    "code_verifier": verifier,
+                }
+                if client_cfg is not None and client_cfg.client_id:
+                    form_fields["client_id"] = client_cfg.client_id
+                if client_cfg is not None and client_cfg.client_secret_value():
+                    form_fields["client_secret"] = client_cfg.client_secret_value()
+                form_bytes = urlencode(form_fields).encode("utf-8")
                 dest = EgressDestination(
                     scheme=scheme,
                     host=host,
@@ -481,7 +543,7 @@ class ConnectorService:
         ts = utc_now_iso()
         existing = self.store.get_connection(scope, manifest.provider_id)
         conn = ConnectionRecord(
-            id=existing.id if existing is not None else f"conn_{uuid7()}",
+            id=existing.id if existing is not None else uuid7(),
             tenant_id=scope.tenant_id,
             owner_user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
@@ -511,6 +573,7 @@ class ConnectorService:
         arguments: dict[str, Any] | None = None,
         initial_permit: str | None = None,
         permit_issuer: PermitIssuer | None = None,
+        refresh_permit_issuer: PermitIssuer | None = None,
     ) -> dict[str, Any]:
         manifest = self._find_manifest(scope, provider_id)
         op_id = operation_id or next(
@@ -526,6 +589,7 @@ class ConnectorService:
                 arguments=arguments or {},
                 initial_permit=initial_permit,
                 permit_issuer=permit_issuer,
+                refresh_permit_issuer=refresh_permit_issuer,
             )
             now_iso = utc_now_iso()
             healthy = obs.status in ("ok", "partial")
@@ -565,6 +629,7 @@ class ConnectorService:
         arguments: dict[str, Any],
         initial_permit: str | None = None,
         permit_issuer: PermitIssuer | None = None,
+        refresh_permit_issuer: PermitIssuer | None = None,
     ) -> NormalizedObservation:
         return await self.dispatcher.execute(
             scope,
@@ -574,4 +639,5 @@ class ConnectorService:
             arguments=arguments,
             initial_permit=initial_permit,
             permit_issuer=permit_issuer,
+            refresh_permit_issuer=refresh_permit_issuer,
         )

@@ -360,6 +360,14 @@ class ConnectorRegistry:
                     if rec is not None
                     else manifest.compliance.expires_at,
                     "eligibility": eligibility,
+                    "oauthSupported": manifest.oauth_config is not None,
+                    "allowedScopes": sorted(
+                        {op.scope for op in manifest.operations if op.read_only and op.enabled_by_default}
+                        | (set(manifest.oauth_config.allowed_scopes) if manifest.oauth_config is not None else set())
+                    ),
+                    "allowedRedirectUris": (
+                        list(manifest.oauth_config.allowed_redirect_uris) if manifest.oauth_config is not None else []
+                    ),
                     "operations": published_ops,
                     "connection": (
                         {

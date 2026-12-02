@@ -29,8 +29,10 @@ from aiagent_automation.campaign import (
     StopPolicy,
     SystemClock,
 )
+from aiagent_automation.change_adapters import redact_source_url
+from aiagent_automation.change_intelligence import ChangePolicy
 from aiagent_automation.pg_store import PostgresCampaignStore, PostgresQueueDispatch, PostgresWatchStore
-from aiagent_automation.watch import DailyWatch
+from aiagent_automation.watch import DailyWatch, next_daily
 from aiagent_core import commands, config, memory_tombstones, memory_writer, notifications
 from aiagent_core.commands import CommandError, Scope
 from aiagent_core.db import Database
@@ -469,8 +471,15 @@ def create_app(
     connector_transport: Any = None,
     connector_permit_issuer: Any = None,
     event_ingestion_service: Any = None,
+    marketplace_transport: Any = None,
+    skill_egress: Any = None,
+    mcp_registry_store: Any = None,
+    marketplace_job_store: Any = None,
+    connector_status_provider: Any = None,
+    allow_marketplace_loopback_for_tests: bool = False,
 ) -> FastAPI:
     state: dict[str, Database] = {}
+    supervisor_box: dict[str, Any] = {"event": None}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -483,48 +492,39 @@ def create_app(
         from .event_routes import event_auto_worker_enabled
 
         auto_worker_task: asyncio.Task[None] | None = None
+        event_supervisor: Any | None = None
         if event_auto_worker_enabled():
             from aiagent_event_ingestion import (
-                EventIngestionWorker,
+                EventWorkerSupervisor,
                 PostgresEventIngestionStore,
                 load_secret_ring_from_env,
             )
             from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
 
-            async def _event_worker_loop() -> None:
-                worker_ref = event_ingestion_service.worker if event_ingestion_service is not None else None
-                while True:
-                    if event_ingestion_availability_decision(profile=config.profile())[0]:
-                        try:
-                            if worker_ref is not None:
-                                await asyncio.to_thread(worker_ref.run_once, batch=10)
-                            else:
-
-                                def _poll_pg_tenants() -> None:
-                                    ring = load_secret_ring_from_env(profile=config.profile())
-                                    pg_worker = EventIngestionWorker(
-                                        PostgresEventIngestionStore(state["db"], key_ring=ring)
-                                    )
-                                    with state["db"].conn() as c:
-                                        tenants = c.execute(
-                                            "SELECT id FROM agent.tenants WHERE disabled_at IS NULL"
-                                        ).fetchall()
-                                    for trow in tenants:
-                                        pg_worker.run_once(batch=10, tenant_id=str(trow["id"]))
-
-                                await asyncio.to_thread(_poll_pg_tenants)
-                        except Exception:
-                            pass
-                    await asyncio.sleep(0.25)
-
-            auto_worker_task = asyncio.create_task(_event_worker_loop())
+            if event_ingestion_availability_decision(profile=config.profile())[0]:
+                if event_ingestion_service is not None:
+                    sup_db = (
+                        state["db"] if isinstance(event_ingestion_service.store, PostgresEventIngestionStore) else None
+                    )
+                    event_supervisor = EventWorkerSupervisor(
+                        event_ingestion_service.store,
+                        db=sup_db,
+                        worker=event_ingestion_service.worker,
+                        process_role="api",
+                    )
+                else:
+                    ring = load_secret_ring_from_env(profile=config.profile())
+                    pg_store = PostgresEventIngestionStore(state["db"], key_ring=ring)
+                    event_supervisor = EventWorkerSupervisor(pg_store, db=state["db"], process_role="api")
+                supervisor_box["event"] = event_supervisor
+                auto_worker_task = asyncio.create_task(event_supervisor.run_loop_async())
 
         try:
             yield
         finally:
-            if auto_worker_task is not None:
-                auto_worker_task.cancel()
-                await asyncio.gather(auto_worker_task, return_exceptions=True)
+            if event_supervisor is not None and auto_worker_task is not None:
+                await event_supervisor.shutdown(auto_worker_task, drain_timeout_seconds=10.0)
+                supervisor_box["event"] = None
             if db is None:
                 state["db"].close()
 
@@ -605,6 +605,7 @@ def create_app(
             get_db,
             scope,
             profile=config.profile(),
+            web_artifact_store=web_extraction_service.store if web_extraction_service is not None else None,
         )
     )
 
@@ -622,23 +623,33 @@ def create_app(
             {"error": "INVALID_REQUEST", "fields": [".".join(map(str, x["loc"])) for x in e.errors()]}, status_code=422
         )
 
-    if skill_lifecycle_enabled():
+    def _skill_registry() -> Any:
         from aiagent_domain.tools import SKILLS_DIR
         from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
         from aiagent_skills.quarantine import QuarantineStore
         from aiagent_skills.registry import SkillRegistry
 
-        from .skills import build_skills_router
+        root = Path(
+            os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
+        ).expanduser()
+        return SkillRegistry(
+            PostgresSkillStore(get_db()),
+            quarantine=QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)),
+            run_authorizer=lambda tenant, run, owner: run_is_owned(get_db(), tenant, run, owner),
+        )
 
-        def _skill_registry() -> SkillRegistry:
-            root = Path(
-                os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR", str(Path.home() / ".aiagent" / "skill-quarantine"))
-            ).expanduser()
-            return SkillRegistry(
-                PostgresSkillStore(get_db()),
-                quarantine=QuarantineStore(root, forbidden_roots=(SKILLS_DIR,)),
-                run_authorizer=lambda tenant, run, owner: run_is_owned(get_db(), tenant, run, owner),
-            )
+    def _skill_egress_for_scope(s: Scope) -> Any:
+        if skill_egress is not None:
+            return skill_egress
+        proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
+        if sentinel is None and not proxy:
+            return None
+        from .marketplace_routes import SentinelMarketplaceEgress
+
+        return SentinelMarketplaceEgress(sentinel=sentinel, proxy_url=proxy, scope=s)
+
+    if skill_lifecycle_enabled():
+        from .skills import build_skills_router
 
         app.include_router(
             build_skills_router(
@@ -646,6 +657,7 @@ def create_app(
                 scope_dep=scope,
                 policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
                 enabled=skill_lifecycle_enabled,
+                egress_factory=_skill_egress_for_scope,
             )
         )
 
@@ -1095,6 +1107,35 @@ def create_app(
         )
         return {"schemaVersion": "1.0", "taskId": task_id, "recordVersion": str(version)}
 
+    @app.get("/v1/memory/semantic/status")
+    async def get_semantic_memory_status(s: S, taskId: str | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            memory_writer.semantic_index_status,
+            get_db(),
+            s,
+            task_id=taskId,
+        )
+
+    @app.post("/v1/memory/semantic/reindex")
+    async def request_semantic_memory_reindex(request: Request, s: S) -> dict[str, Any]:
+        task_id: str | None = None
+        raw = await request.body()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError("body must be JSON object")
+                if parsed.get("taskId") is not None:
+                    task_id = str(parsed["taskId"])
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, f"invalid reindex request: {exc}") from None
+        return await asyncio.to_thread(
+            memory_writer.request_semantic_reindex,
+            get_db(),
+            s,
+            task_id=task_id,
+        )
+
     @app.get("/v1/tasks/{task_id}/events/stream")
     async def stream_task_events(
         task_id: str,
@@ -1307,8 +1348,12 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_NOT_ALLOWED"})
-        if observe_hub.manager is not None:
-            observe_hub.manager.revoke_session(session_id, reason="HUMAN_TAKEOVER")
+        await observe_hub.revoke_session(
+            session_id,
+            reason="HUMAN_TAKEOVER",
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+        )
         return data
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/authenticate")
@@ -1702,15 +1747,12 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT" or data is None:
             raise HTTPException(409, detail={"error": "TAKEOVER_COMPLETE_CONFLICT"})
-        if observe_hub.manager is not None:
-            from aiagent_browser import State as BrowserState
-
-            observe_hub.manager.attach_session(
-                session_id,
-                state=BrowserState.ACTIVE,
-                mode="AGENT",
-                session_generation=int(data["generation"]),
-            )
+        await observe_hub.reattach_session(
+            session_id,
+            session_generation=int(data["generation"]),
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+        )
         return data
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/abort")
@@ -1737,8 +1779,12 @@ def create_app(
             raise HTTPException(404)
         if status_flag == "CONFLICT":
             raise HTTPException(409, detail={"error": "SESSION_ALREADY_CLOSED"})
-        if observe_hub.manager is not None:
-            observe_hub.manager.revoke_session(session_id, reason="TAKEOVER_ABORTED")
+        await observe_hub.revoke_session(
+            session_id,
+            reason="TAKEOVER_ABORTED",
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+        )
         return {"schemaVersion": "1.0", "sessionId": session_id, "state": "CLOSED"}
 
     @app.get("/v1/campaigns")
@@ -1769,28 +1815,55 @@ def create_app(
     @app.get("/v1/watches")
     async def list_watches(s: S, limit: int = 50) -> dict[str, Any]:
         bounded = max(1, min(limit, 200))
+        eval_now = datetime.now(UTC)
 
         def q() -> list[dict[str, Any]]:
             with get_db().tx(tenant=s.tenant_id) as c:
                 rows = c.execute(
-                    "SELECT watch_id, timezone_id, local_hour, local_minute, max_occurrences, revision, active, created_at"
+                    "SELECT watch_id, timezone_id, local_hour, local_minute, start_utc, max_occurrences,"
+                    " revision, active, created_at, target_url, source_config_json, extraction_spec_json,"
+                    " change_policy_json, notification_binding_ids_json, profile_code, auto_dispatch_enabled"
                     " FROM agent.automation_watches"
                     " WHERE tenant_id=%s AND owner_user_id=%s ORDER BY created_at DESC LIMIT %s",
                     (s.tenant_id, s.user_id, bounded),
                 ).fetchall()
-                return [
-                    {
-                        "watchId": str(r["watch_id"]),
-                        "timezoneId": str(r["timezone_id"]),
-                        "localHour": int(r.get("local_hour", 9)),
-                        "localMinute": int(r.get("local_minute", 0)),
-                        "maxOccurrences": int(r["max_occurrences"]),
-                        "revision": int(r["revision"]),
-                        "active": bool(r["active"]),
-                        "createdAt": r["created_at"].isoformat(),
-                    }
-                    for r in rows
-                ]
+                out: list[dict[str, Any]] = []
+                for r in rows:
+                    nxt_iso: str | None = None
+                    if bool(r["active"]) and r.get("start_utc") is not None:
+                        dw = DailyWatch(
+                            watch_id=str(r["watch_id"]),
+                            tenant_id=s.tenant_id,
+                            revision=int(r["revision"]),
+                            timezone_id=str(r["timezone_id"]),
+                            local_hour=int(r.get("local_hour", 9)),
+                            local_minute=int(r.get("local_minute", 0)),
+                            start_utc=r["start_utc"].isoformat().replace("+00:00", "Z"),
+                            max_occurrences=int(r["max_occurrences"]),
+                        )
+                        nxt = next_daily(dw, eval_now)
+                        nxt_iso = nxt.isoformat() if nxt else None
+                    out.append(
+                        {
+                            "watchId": str(r["watch_id"]),
+                            "timezoneId": str(r["timezone_id"]),
+                            "localHour": int(r.get("local_hour", 9)),
+                            "localMinute": int(r.get("local_minute", 0)),
+                            "maxOccurrences": int(r["max_occurrences"]),
+                            "revision": int(r["revision"]),
+                            "active": bool(r["active"]),
+                            "createdAt": r["created_at"].isoformat(),
+                            "nextRunUtc": nxt_iso,
+                            "targetUrl": redact_source_url(r.get("target_url")),
+                            "sourceConfig": dict(r.get("source_config_json") or {}),
+                            "extractionSpec": dict(r.get("extraction_spec_json") or {}),
+                            "changePolicy": dict(r.get("change_policy_json") or {}),
+                            "notificationBindingIds": [str(x) for x in (r.get("notification_binding_ids_json") or [])],
+                            "profileCode": str(r.get("profile_code") or "default"),
+                            "autoDispatchEnabled": bool(r.get("auto_dispatch_enabled", False)),
+                        }
+                    )
+                return out
 
         return {"schemaVersion": "1.0", "items": await asyncio.to_thread(q)}
 
@@ -2003,7 +2076,45 @@ def create_app(
         except (TypeError, ValueError):
             raise HTTPException(422, detail={"error": "INVALID_WATCH_NUMBERS"}) from None
 
+        target_url_raw = body.get("targetUrl")
+        target_url: str | None = None
+        if target_url_raw is not None and str(target_url_raw).strip():
+            try:
+                _parse_http_origin_url(str(target_url_raw).strip())
+            except ValueError:
+                raise HTTPException(422, detail={"error": "INVALID_TARGET_URL"}) from None
+            target_url = str(target_url_raw).strip()
+            if len(target_url) > 2048:
+                raise HTTPException(422, detail={"error": "INVALID_TARGET_URL"})
+
+        source_config = body.get("sourceConfig") if body.get("sourceConfig") is not None else {}
+        extraction_spec = body.get("extractionSpec") if body.get("extractionSpec") is not None else {}
+        change_policy_raw = body.get("changePolicy") if body.get("changePolicy") is not None else {}
+        binding_ids_raw = body.get("notificationBindingIds") if body.get("notificationBindingIds") is not None else []
+        if (
+            not isinstance(source_config, dict)
+            or not isinstance(extraction_spec, dict)
+            or not isinstance(change_policy_raw, dict)
+        ):
+            raise HTTPException(422, detail={"error": "INVALID_WATCH_CONFIG"})
+        if not isinstance(binding_ids_raw, list) or not all(
+            isinstance(x, str) and is_uuid7(x.strip()) for x in binding_ids_raw
+        ):
+            raise HTTPException(422, detail={"error": "INVALID_BINDING_IDS"})
+        binding_ids = [x.strip() for x in binding_ids_raw]
+        if change_policy_raw:
+            try:
+                ChangePolicy.from_wire(change_policy_raw)
+            except Exception:
+                raise HTTPException(422, detail={"error": "INVALID_CHANGE_POLICY"}) from None
+        profile_code = str(body.get("profileCode") or body.get("profile") or "default").strip()
+        if profile_code not in ("default", "browser", "research", "sandbox"):
+            raise HTTPException(422, detail={"error": "INVALID_WATCH_PROFILE"})
+        auto_dispatch_enabled = _strict_optional_bool(body, "autoDispatchEnabled", default=False)
+
         def op() -> dict[str, Any]:
+            from psycopg.types.json import Jsonb
+
             try:
                 watch = DailyWatch(
                     watch_id=watch_id,
@@ -2018,14 +2129,32 @@ def create_app(
                 PostgresWatchStore(get_db(), owner_user_id=s.user_id, workspace_id=s.workspace_id).register(watch)
                 with get_db().tx(tenant=s.tenant_id) as c:
                     c.execute(
-                        "UPDATE agent.automation_watches SET local_hour=%s, local_minute=%s, active=true"
+                        "UPDATE agent.automation_watches"
+                        " SET local_hour=%s, local_minute=%s, active=true,"
+                        " target_url=%s, source_config_json=%s, extraction_spec_json=%s,"
+                        " change_policy_json=%s, notification_binding_ids_json=%s,"
+                        " profile_code=%s, auto_dispatch_enabled=%s, updated_at=now()"
                         " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s",
-                        (watch.local_hour, watch.local_minute, s.tenant_id, watch.watch_id, s.user_id),
+                        (
+                            watch.local_hour,
+                            watch.local_minute,
+                            target_url,
+                            Jsonb(source_config),
+                            Jsonb(extraction_spec),
+                            Jsonb(change_policy_raw),
+                            Jsonb(binding_ids),
+                            profile_code,
+                            auto_dispatch_enabled,
+                            s.tenant_id,
+                            watch.watch_id,
+                            s.user_id,
+                        ),
                     )
             except Rejected as exc:
                 raise HTTPException(409, detail={"error": str(exc)}) from None
             except Exception as exc:
                 raise HTTPException(422, detail={"error": f"INVALID_WATCH:{type(exc).__name__}"}) from None
+            nxt = next_daily(watch, datetime.now(UTC))
             return {
                 "schemaVersion": "1.0",
                 "watchId": watch.watch_id,
@@ -2036,6 +2165,14 @@ def create_app(
                 "maxOccurrences": watch.max_occurrences,
                 "revision": watch.revision,
                 "active": True,
+                "nextRunUtc": nxt.isoformat() if nxt else None,
+                "targetUrl": redact_source_url(target_url),
+                "sourceConfig": source_config,
+                "extractionSpec": extraction_spec,
+                "changePolicy": change_policy_raw,
+                "notificationBindingIds": binding_ids,
+                "profileCode": profile_code,
+                "autoDispatchEnabled": auto_dispatch_enabled,
             }
 
         return await asyncio.to_thread(op)
@@ -2520,9 +2657,26 @@ def create_app(
         get_db=get_db,
         scope_dep=scope,
         event_ingestion_service=event_ingestion_service,
+        worker_supervisor_getter=lambda: supervisor_box["event"],
     )
 
     from .connector_routes import register_connector_routes
+
+    eff_connector_permit_issuer = connector_permit_issuer
+    if eff_connector_permit_issuer is None:
+        if sentinel is not None and hasattr(sentinel, "authorize_connector_control"):
+            from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
+
+            eff_connector_permit_issuer = SentinelConnectorPermitIssuer(sentinel)
+        else:
+            conn_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT")
+            conn_sentinel_key = config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
+            if conn_sentinel_ep and conn_sentinel_key is not None:
+                from aiagent_core.rpc import RpcClient
+                from aiagent_gateways.sentinel_port import RpcSentinel, SentinelConnectorPermitIssuer
+
+                rpc_cli = RpcClient(conn_sentinel_ep, "api", bytes.fromhex(conn_sentinel_key.reveal()))
+                eff_connector_permit_issuer = SentinelConnectorPermitIssuer(RpcSentinel(rpc_cli))
 
     register_connector_routes(
         app,
@@ -2531,12 +2685,63 @@ def create_app(
         egress_proxy=egress_proxy,
         connector_service=connector_service,
         connector_transport=connector_transport,
-        connector_permit_issuer=connector_permit_issuer,
+        connector_permit_issuer=eff_connector_permit_issuer,
     )
 
     from .change_routes import register_change_routes
 
     register_change_routes(app, get_db=get_db, scope_dep=scope)
+
+    class _LazyConnectorStatusProvider:
+        def list_marketplace_provider_summaries(self, conn_scope: Any) -> list[dict[str, Any]]:
+            if connector_status_provider is not None:
+                if hasattr(connector_status_provider, "list_marketplace_provider_summaries"):
+                    return list(connector_status_provider.list_marketplace_provider_summaries(conn_scope))
+                if hasattr(connector_status_provider, "list_providers"):
+                    return list(connector_status_provider.list_providers(conn_scope))
+            if connector_service is not None:
+                if hasattr(connector_service, "list_marketplace_provider_summaries"):
+                    return list(connector_service.list_marketplace_provider_summaries(conn_scope))
+                return list(connector_service.list_providers(conn_scope))
+            from aiagent_connectors.credentials import CredentialVaultCrypto
+            from aiagent_connectors.dispatcher import ForwardProxyConnectorTransport
+            from aiagent_connectors.service import (
+                ConnectorService,
+                connector_availability_decision,
+            )
+            from aiagent_connectors.store import PostgresConnectorStore
+
+            if not connector_availability_decision(profile=config.profile())[0]:
+                return []
+            try:
+                crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
+                svc = ConnectorService(
+                    store=PostgresConnectorStore(get_db()),
+                    crypto=crypto,
+                    transport=connector_transport or ForwardProxyConnectorTransport(proxy_url=egress_proxy),
+                )
+                if hasattr(svc, "list_marketplace_provider_summaries"):
+                    return list(svc.list_marketplace_provider_summaries(conn_scope))
+                return list(svc.list_providers(conn_scope))
+            except Exception:
+                return []
+
+    from .marketplace_routes import register_marketplace_routes
+
+    register_marketplace_routes(
+        app,
+        get_db=get_db,
+        scope_dep=scope,
+        sentinel=sentinel,
+        egress_proxy=egress_proxy,
+        marketplace_transport=marketplace_transport,
+        skill_egress=skill_egress,
+        skill_registry_factory=_skill_registry,
+        mcp_registry_store=mcp_registry_store,
+        job_store=marketplace_job_store,
+        connector_status_provider=connector_status_provider or connector_service or _LazyConnectorStatusProvider(),
+        allow_loopback_for_tests=allow_marketplace_loopback_for_tests,
+    )
 
     # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
     resolved_dist = web_dist_dir or (

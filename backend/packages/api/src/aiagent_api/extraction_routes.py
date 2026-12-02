@@ -26,6 +26,7 @@ from aiagent_web_extraction.service import (
     OwnerPrincipal,
     PostgresWebArtifactStore,
     WebExtractionService,
+    load_web_artifact_key_ring,
     web_extraction_availability_decision,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -54,7 +55,16 @@ def build_extraction_router(
         with lock:
             if "service" not in holder:
                 if get_db is not None:
-                    holder["service"] = WebExtractionService(store=PostgresWebArtifactStore(get_db()))
+                    db = get_db()
+                    if db is not None:
+                        holder["service"] = WebExtractionService(
+                            store=PostgresWebArtifactStore(
+                                db,
+                                key_ring=load_web_artifact_key_ring(profile=profile),
+                            )
+                        )
+                    else:
+                        holder["service"] = WebExtractionService()
                 else:
                     holder["service"] = WebExtractionService()
             return holder["service"]
@@ -136,9 +146,10 @@ def build_extraction_router(
                 "maxInputBytes": DEFAULT_LIMITS.max_input_bytes,
                 "maxClaims": DEFAULT_LIMITS.max_claims,
                 "developmentOnly": True,
-                "retentionGcWired": False,
+                "retentionGcWired": True,
+                "encryptionConfigured": load_web_artifact_key_ring(profile=profile) is not None,
                 "productionReady": False,
-                "note": "Offline worker only; persisted raw HTML artifacts are development-only until encrypted retention/GC is wired for production.",
+                "note": "Offline worker only; production remains fail-closed until VM isolation is attested.",
             }
         )
 
@@ -190,7 +201,11 @@ def build_extraction_router(
             )
             if isinstance(body.get("sourceDigest"), str) and body["sourceDigest"] != artifact.source_digest:
                 raise WebExtractionError("SOURCE_DIGEST_MISMATCH", "declared sourceDigest mismatch", http_status=422)
-            stored = svc.register_artifact(p, artifact)
+            raw_ttl = body.get("ttlSeconds")
+            ttl_seconds = int(raw_ttl) if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) else None
+            raw_exp = body.get("expiresAt")
+            expires_at = str(raw_exp) if isinstance(raw_exp, str) and raw_exp.strip() else None
+            stored = svc.register_artifact(p, artifact, expires_at=expires_at, ttl_seconds=ttl_seconds)
         except WebExtractionError as exc:
             raise _http_err(exc) from None
         return JSONResponse(stored.metadata_dict(), status_code=201)
@@ -203,6 +218,15 @@ def build_extraction_router(
         except WebExtractionError as exc:
             raise _http_err(exc) from None
         return JSONResponse(stored.metadata_dict())
+
+    @router.post("/artifacts/{artifact_id}/revoke")
+    async def revoke_artifact(artifact_id: str, p: P) -> JSONResponse:
+        svc = _service()
+        try:
+            revoked = svc.revoke_artifact(p, artifact_id)
+        except WebExtractionError as exc:
+            raise _http_err(exc) from None
+        return JSONResponse(revoked.metadata_dict())
 
     @router.post("/artifacts/{artifact_id}/extract")
     async def extract_artifact(

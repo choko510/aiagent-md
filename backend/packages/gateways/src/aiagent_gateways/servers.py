@@ -11,7 +11,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import Any
 
 from aiagent_core import config, memory_tombstones
@@ -27,7 +27,15 @@ from .context_ingest import MemoryIngest, ingest_handler
 from .context_keys import KeyRing
 from .executors import from_env as executors_from_env
 from .model_gateway import ModelGateway, SealedModelRequest
-from .providers import AnthropicProvider, FakeModelProvider, GeminiProvider, OpenAIProvider
+from .providers import (
+    AnthropicProvider,
+    FakeEmbeddingProvider,
+    FakeModelProvider,
+    GeminiEmbeddingProvider,
+    GeminiProvider,
+    OpenAIEmbeddingProvider,
+    OpenAIProvider,
+)
 from .router import Route
 from .sentinel_port import RpcSentinel
 from .tool_gateway import ToolGateway
@@ -99,6 +107,28 @@ def build_model_server(
         yield {**(await gw.complete_context(claim, head)), "__final__": True}
 
     srv.register("model.context", complete_context, {"runtime"}, streaming=True)
+
+    async def embed(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        try:
+            claim = Claim.from_wire(body["claim"])
+            text = body["text"]
+            purpose = str(body.get("purpose") or "")
+            model_version = body.get("modelVersion")
+            if model_version is not None:
+                model_version = str(model_version)
+            deadline_ms = int(body.get("deadlineMs", 1500))
+        except (KeyError, TypeError, ValueError):
+            raise RpcError("BAD_REQUEST") from None
+        return await gw.embed(
+            claim,
+            text=text,
+            purpose=purpose,
+            model_version=model_version,
+            deadline_ms=deadline_ms,
+        )
+
+    srv.register("model.embed", embed, {"runtime", "api"})
 
     if ingest is not None:
         srv.register("memory.artifact.put", ingest_handler(ingest), {"api"}, streaming=False)
@@ -201,6 +231,106 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
         del caller
         return {"tools": await asyncio.to_thread(gw.list_run_capabilities, claim_of(body))}
 
+    def _observe_scope(body: dict[str, Any]) -> tuple[str, str, str]:
+        tenant_id = body.get("tenantId")
+        owner_user_id = body.get("ownerUserId")
+        session_id = body.get("sessionId")
+        if (
+            not isinstance(tenant_id, str)
+            or not tenant_id.strip()
+            or not isinstance(owner_user_id, str)
+            or not owner_user_id.strip()
+            or not isinstance(session_id, str)
+            or not session_id.strip()
+        ):
+            raise RpcError("BAD_REQUEST")
+        return tenant_id.strip(), owner_user_id.strip(), session_id.strip()
+
+    async def observe_status(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        return await gw.browser_observe_status(tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id)
+
+    async def observe_list_tabs(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        return await gw.browser_observe_list_tabs(
+            tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id
+        )
+
+    async def observe_select_tab(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        tab_id = body.get("tabId")
+        if not isinstance(tab_id, str) or not tab_id.strip() or len(tab_id) > 64:
+            raise RpcError("BAD_REQUEST")
+        return await gw.browser_observe_select_tab(
+            tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id, tab_id=tab_id.strip()
+        )
+
+    async def observe_subscribe(caller: str, body: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        sub_id = body.get("subscriptionId")
+        if not isinstance(sub_id, str) or not sub_id.strip() or len(sub_id) > 64:
+            raise RpcError("BAD_REQUEST")
+        tab_id_raw = body.get("tabId")
+        if tab_id_raw is not None and (
+            not isinstance(tab_id_raw, str) or not tab_id_raw.strip() or len(tab_id_raw) > 64
+        ):
+            raise RpcError("BAD_REQUEST")
+        fps_raw = body.get("fps")
+        fps_val: float | None = None
+        if fps_raw is not None:
+            if isinstance(fps_raw, bool) or not isinstance(fps_raw, (int, float)):
+                raise RpcError("BAD_REQUEST")
+            fps_val = float(fps_raw)
+        fmt_raw = body.get("imageFormat")
+        if fmt_raw is not None and fmt_raw not in ("jpeg", "webp"):
+            raise RpcError("BAD_REQUEST")
+        async for chunk in gw.browser_observe_subscribe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            subscription_id=sub_id.strip(),
+            tab_id=tab_id_raw.strip() if isinstance(tab_id_raw, str) else None,
+            fps=fps_val,
+            image_format=fmt_raw,
+        ):
+            yield chunk
+
+    async def observe_revoke(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        action = str(body.get("action") or "revoke").strip().lower()
+        if action == "reattach":
+            gen = body.get("sessionGeneration")
+            if type(gen) is not int or gen < 1:
+                raise RpcError("BAD_REQUEST")
+            return await gw.browser_observe_reattach(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                session_id=session_id,
+                session_generation=gen,
+            )
+        reason = str(body.get("reason") or "REVOKED").strip()[:64] or "REVOKED"
+        return await gw.browser_observe_revoke(
+            tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id, reason=reason
+        )
+
+    async def observe_reattach(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        gen = body.get("sessionGeneration")
+        if type(gen) is not int or gen < 1:
+            raise RpcError("BAD_REQUEST")
+        return await gw.browser_observe_reattach(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            session_generation=gen,
+        )
+
     srv.register("tool.submit", submit, {"runtime"})
     srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
     srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
@@ -217,10 +347,23 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     srv.register("tool.list_run_connectors", list_run_connectors, {"runtime"})
     srv.register("tool.list_run_capabilities", list_run_capabilities, {"runtime"})
+    srv.register("browser.observe.status", observe_status, {"api"})
+    srv.register("browser.observe.list_tabs", observe_list_tabs, {"api"})
+    srv.register("browser.observe.select_tab", observe_select_tab, {"api"})
+    srv.register("browser.observe.subscribe", observe_subscribe, {"api"}, streaming=True)
+    srv.register("browser.observe.revoke", observe_revoke, {"api"})
+    srv.register("browser.observe.reattach", observe_reattach, {"api"})
     return srv
 
 
-async def _serve(name: str, srv: RpcServer, db: Database, health_port: int | None) -> None:
+async def _serve(
+    name: str,
+    srv: RpcServer,
+    db: Database,
+    health_port: int | None,
+    *,
+    background_tasks: Sequence[Callable[[asyncio.Event], Coroutine[Any, Any, None]]] | None = None,
+) -> None:
     life = Lifecycle(name, health_port=health_port, health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"))
 
     async def db_ready() -> tuple[bool, str]:
@@ -235,7 +378,17 @@ async def _serve(name: str, srv: RpcServer, db: Database, health_port: int | Non
     life.install_signals()
     await srv.start()
     await life.start_health()
-    await life.stopping.wait()
+    bg_handles: list[asyncio.Task[None]] = [asyncio.create_task(fn(life.stopping)) for fn in (background_tasks or ())]
+    try:
+        await life.stopping.wait()
+    finally:
+        life.stop()
+        if bg_handles:
+            _done, pending = await asyncio.wait(bg_handles, timeout=float(os.environ.get("AIAGENT_DRAIN_S", "20")))
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     await srv.close(grace_s=float(os.environ.get("AIAGENT_DRAIN_S", "20")))
     await life.close()
     db.close()
@@ -393,6 +546,39 @@ def load_model_config_from_env() -> tuple[dict[str, Any], dict[str, list[Route]]
     return providers, routes, secrets
 
 
+def load_embedding_providers_from_env() -> dict[str, Any]:
+    """Configure gateway-held embedding providers (secrets never leave Model Gateway)."""
+    _, _, cfg_dims = config.configured_embedding_provider_and_model()
+    emb: dict[str, Any] = {}
+    if config.profile() != "production":
+        emb["fake"] = FakeEmbeddingProvider(dimensions=cfg_dims)
+    proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY_MODEL")
+    proxy_token = config.secret("AIAGENT_EGRESS_MODEL_TOKEN", required=False)
+
+    openai_key = config.secret("AIAGENT_OPENAI_API_KEY", required=False)
+    if openai_key is not None and (config.profile() != "production" or proxy_url):
+        emb["openai"] = OpenAIEmbeddingProvider(
+            openai_key,
+            proxy_url,
+            proxy_token=proxy_token,
+            url=os.environ.get("AIAGENT_OPENAI_EMBED_URL"),
+            dimensions=cfg_dims,
+            timeout_s=float(os.environ.get("AIAGENT_OPENAI_TIMEOUT_S", "30")),
+        )
+
+    gemini_key = config.secret("AIAGENT_GEMINI_API_KEY", required=False)
+    if gemini_key is not None and (config.profile() != "production" or proxy_url):
+        emb["gemini"] = GeminiEmbeddingProvider(
+            gemini_key,
+            proxy_url,
+            proxy_token=proxy_token,
+            url_template=os.environ.get("AIAGENT_GEMINI_EMBED_URL_TEMPLATE"),
+            dimensions=cfg_dims,
+            timeout_s=float(os.environ.get("AIAGENT_GEMINI_TIMEOUT_S", "30")),
+        )
+    return emb
+
+
 def main_model() -> None:
     setup("model_gateway")
     config.require_isolation("model_gateway")
@@ -455,6 +641,7 @@ def main_model() -> None:
         mcp_authority = PostgresMcpAuthority(db, require_core_run=True)
         if not mcp_authority.schema_ready():
             raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0030_mcp_authority migration")
+    embedding_providers = load_embedding_providers_from_env()
     gw = ModelGateway(  # type: ignore[arg-type]
         db,
         providers,
@@ -466,8 +653,15 @@ def main_model() -> None:
         nli_model=os.environ.get("AIAGENT_NLI_MODEL"),
         route_rates=route_rates,
         mcp_authority=mcp_authority,
+        embedding_providers=embedding_providers,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
+    mem_worker = None
+    if config.semantic_memory_availability_decision(profile=config.profile())[0]:
+        from .memory_indexer import MemoryIndexWorker
+
+        mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers)
+        gw.memory_index_worker = mem_worker
     srv = build_model_server(
         db,
         keys,
@@ -475,7 +669,15 @@ def main_model() -> None:
         gw,
         ingest=MemoryIngest(db, ring, max_bytes=config.env_int("AIAGENT_MEMORY_SOURCE_MAX_BYTES", 2_000_000)),
     )
-    asyncio.run(_serve("model_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
+    asyncio.run(
+        _serve(
+            "model_gateway",
+            srv,
+            db,
+            config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
+            background_tasks=[mem_worker.run_loop] if mem_worker is not None else None,
+        )
+    )
 
 
 def main_tool() -> None:

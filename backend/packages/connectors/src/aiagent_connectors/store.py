@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from aiagent_core.db import Database
 from aiagent_domain import uuid7
@@ -20,6 +20,7 @@ from .contracts import (
     ConnectorError,
     ConnectorManifest,
     ConnectorScope,
+    CredentialAccessError,
     CredentialRefMetadata,
     LifecycleStage,
     ManifestLifecycleRecord,
@@ -109,6 +110,27 @@ class ConnectorStore(Protocol):
 
     def revoke_credential_ref(
         self, scope: ConnectorScope, credential_ref: str, *, now_iso: str | None = None
+    ) -> CredentialRefMetadata | None: ...
+
+    def claim_refresh_slot(
+        self,
+        scope: ConnectorScope,
+        credential_ref: str,
+        *,
+        expected_version: int,
+        now_iso: str | None = None,
+    ) -> tuple[str, CredentialRefMetadata, bytes | None, bytes | None]: ...
+
+    def cas_set_credential_state(
+        self,
+        scope: ConnectorScope,
+        credential_ref: str,
+        *,
+        expected_version: int,
+        expected_states: frozenset[str],
+        target_state: Literal["ACTIVE", "AUTH_REQUIRED"],
+        bump_version: bool = True,
+        now_iso: str | None = None,
     ) -> CredentialRefMetadata | None: ...
 
     def save_oauth_state(
@@ -435,6 +457,62 @@ class InMemoryConnectorStore:
             self._credentials[key] = (revoked, None, None)
             return revoked
 
+    def claim_refresh_slot(
+        self,
+        scope: ConnectorScope,
+        credential_ref: str,
+        *,
+        expected_version: int,
+        now_iso: str | None = None,
+    ) -> tuple[str, CredentialRefMetadata, bytes | None, bytes | None]:
+        ts = now_iso or utc_now_iso()
+        key = self._ckey(scope, credential_ref)
+        with self._lock:
+            existing = self._credentials.get(key)
+            if existing is None:
+                raise CredentialAccessError("CREDENTIAL_NOT_FOUND", "credential unavailable", http_status=404)
+            meta, nonce, ct = existing
+            if meta.state == "REVOKED":
+                raise CredentialAccessError("AUTH_REVOKED", "credential revoked", http_status=401)
+            if meta.secret_version != expected_version:
+                if meta.state == "ACTIVE":
+                    return "ALREADY_ROTATED", meta, nonce, ct
+                raise ConnectorError("CREDENTIAL_VERSION_CONFLICT", "credential version mismatch", http_status=409)
+            if meta.state == "ROTATING":
+                raise CredentialAccessError(
+                    "REFRESH_IN_PROGRESS", "credential refresh already in progress", http_status=409
+                )
+            if meta.state != "ACTIVE":
+                raise CredentialAccessError("AUTH_REQUIRED", "credential requires re-authentication", http_status=401)
+            rotating = meta.model_copy(update={"state": "ROTATING", "updated_at": ts})
+            self._credentials[key] = (rotating, nonce, ct)
+            return "CLAIMED", rotating, nonce, ct
+
+    def cas_set_credential_state(
+        self,
+        scope: ConnectorScope,
+        credential_ref: str,
+        *,
+        expected_version: int,
+        expected_states: frozenset[str],
+        target_state: Literal["ACTIVE", "AUTH_REQUIRED"],
+        bump_version: bool = True,
+        now_iso: str | None = None,
+    ) -> CredentialRefMetadata | None:
+        ts = now_iso or utc_now_iso()
+        key = self._ckey(scope, credential_ref)
+        with self._lock:
+            existing = self._credentials.get(key)
+            if existing is None:
+                return None
+            meta, nonce, ct = existing
+            if meta.state == "REVOKED" or meta.state not in expected_states or meta.secret_version != expected_version:
+                return None
+            next_ver = meta.secret_version + (1 if bump_version else 0)
+            updated = meta.model_copy(update={"state": target_state, "secret_version": next_ver, "updated_at": ts})
+            self._credentials[key] = (updated, nonce, ct)
+            return updated
+
     def save_oauth_state(
         self,
         scope: ConnectorScope,
@@ -687,7 +765,7 @@ class PostgresConnectorStore:
             updated = c.execute(
                 "UPDATE agent.connector_manifests SET stage=%s, activation_revision=%s, tos_approved=%s,"
                 " reviewed_by=COALESCE(%s, reviewed_by),"
-                " reviewed_at=CASE WHEN %s IS NOT NULL THEN clock_timestamp() ELSE reviewed_at END,"
+                " reviewed_at=CASE WHEN %s::text IS NOT NULL THEN clock_timestamp() ELSE reviewed_at END,"
                 " updated_at=clock_timestamp()"
                 " WHERE tenant_id=%s AND id=%s RETURNING *",
                 (to_stage, next_rev, next_tos, reviewed_by, reviewed_by, scope.tenant_id, row["id"]),
@@ -797,7 +875,7 @@ class PostgresConnectorStore:
             row = c.execute(
                 "UPDATE agent.connector_connections SET"
                 " status=COALESCE(%s, status),"
-                " last_error_code=CASE WHEN %s='active' THEN NULL ELSE COALESCE(%s, last_error_code) END,"
+                " last_error_code=CASE WHEN %s::text='active' THEN NULL ELSE COALESCE(%s, last_error_code) END,"
                 " last_health_at=COALESCE(%s, last_health_at),"
                 " last_observed_at=COALESCE(%s, last_observed_at),"
                 " updated_at=clock_timestamp()"
@@ -927,6 +1005,78 @@ class PostgresConnectorStore:
                 (scope.tenant_id, scope.owner_user_id, scope.workspace_id, credential_ref),
             ).fetchone()
         return self._row_to_cred_meta(row) if row is not None else None
+
+    def claim_refresh_slot(
+        self,
+        scope: ConnectorScope,
+        credential_ref: str,
+        *,
+        expected_version: int,
+        now_iso: str | None = None,
+    ) -> tuple[str, CredentialRefMetadata, bytes | None, bytes | None]:
+        del now_iso
+        with self.db.tx(tenant=scope.tenant_id) as c:
+            row = c.execute(
+                "SELECT * FROM agent.connector_credential_refs WHERE tenant_id=%s AND owner_user_id=%s"
+                " AND workspace_id=%s AND credential_ref=%s FOR UPDATE",
+                (scope.tenant_id, scope.owner_user_id, scope.workspace_id, credential_ref),
+            ).fetchone()
+            if row is None:
+                raise CredentialAccessError("CREDENTIAL_NOT_FOUND", "credential unavailable", http_status=404)
+            meta = self._row_to_cred_meta(row)
+            nonce = bytes(row["sealed_nonce"]) if row.get("sealed_nonce") is not None else None
+            cipher = bytes(row["sealed_ciphertext"]) if row.get("sealed_ciphertext") is not None else None
+            if meta.state == "REVOKED":
+                raise CredentialAccessError("AUTH_REVOKED", "credential revoked", http_status=401)
+            if meta.secret_version != expected_version:
+                if meta.state == "ACTIVE":
+                    return "ALREADY_ROTATED", meta, nonce, cipher
+                raise ConnectorError("CREDENTIAL_VERSION_CONFLICT", "credential version mismatch", http_status=409)
+            if meta.state == "ROTATING":
+                raise CredentialAccessError(
+                    "REFRESH_IN_PROGRESS", "credential refresh already in progress", http_status=409
+                )
+            if meta.state != "ACTIVE":
+                raise CredentialAccessError("AUTH_REQUIRED", "credential requires re-authentication", http_status=401)
+            updated = c.execute(
+                "UPDATE agent.connector_credential_refs SET state='ROTATING', updated_at=clock_timestamp()"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND credential_ref=%s RETURNING *",
+                (scope.tenant_id, scope.owner_user_id, scope.workspace_id, credential_ref),
+            ).fetchone()
+            assert updated is not None
+            return "CLAIMED", self._row_to_cred_meta(updated), nonce, cipher
+
+    def cas_set_credential_state(
+        self,
+        scope: ConnectorScope,
+        credential_ref: str,
+        *,
+        expected_version: int,
+        expected_states: frozenset[str],
+        target_state: Literal["ACTIVE", "AUTH_REQUIRED"],
+        bump_version: bool = True,
+        now_iso: str | None = None,
+    ) -> CredentialRefMetadata | None:
+        del now_iso
+        with self.db.tx(tenant=scope.tenant_id) as c:
+            existing = c.execute(
+                "SELECT secret_version, state FROM agent.connector_credential_refs WHERE tenant_id=%s"
+                " AND owner_user_id=%s AND workspace_id=%s AND credential_ref=%s FOR UPDATE",
+                (scope.tenant_id, scope.owner_user_id, scope.workspace_id, credential_ref),
+            ).fetchone()
+            if existing is None:
+                return None
+            if existing["state"] == "REVOKED" or existing["state"] not in expected_states:
+                return None
+            if int(existing["secret_version"]) != expected_version:
+                return None
+            next_ver = int(existing["secret_version"]) + (1 if bump_version else 0)
+            row = c.execute(
+                "UPDATE agent.connector_credential_refs SET state=%s, secret_version=%s, updated_at=clock_timestamp()"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND credential_ref=%s RETURNING *",
+                (target_state, next_ver, scope.tenant_id, scope.owner_user_id, scope.workspace_id, credential_ref),
+            ).fetchone()
+            return self._row_to_cred_meta(row) if row is not None else None
 
     def save_oauth_state(
         self,

@@ -58,6 +58,9 @@ class _FakeDeviceDb:
         self.consents: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self.dispatches: list[dict[str, Any]] = []
         self.tasks: dict[str, dict[str, Any]] = {}
+        self.sessions: list[dict[str, Any]] = []
+        self.challenges: list[dict[str, Any]] = []
+        self.audit_records: list[dict[str, Any]] = []
         self.active_tenant: str | None = None
 
     @contextmanager
@@ -247,6 +250,7 @@ class _FakeConn:
                 dev = self._db.devices[f"{tid}:{uid}:{dev_id}"]
                 dev["emergency_stopped"] = True
                 dev["paused"] = True
+                dev["online"] = False
                 dev["revoked"] = bool(dev["revoked"] or revoke)
                 dev["revocation_generation"] += 1
                 dev["device_claim_epoch"] += 1
@@ -269,6 +273,35 @@ class _FakeConn:
                 dev["device_claim_epoch"] += 1
                 dev["revocation_generation"] += 1
                 dev["updated_at"] = now
+            return _FakeResult([])
+
+        if "UPDATE agent.device_connection_sessions" in q:
+            tid, ident_id = params
+            for sess in self._db.sessions:
+                if sess["tenant_id"] == str(tid) and sess["identity_id"] == str(ident_id):
+                    sess["valid"] = False
+            return _FakeResult([])
+
+        if "UPDATE agent.device_connection_challenges" in q:
+            tid, ident_id = params
+            for ch in self._db.challenges:
+                if ch["tenant_id"] == str(tid) and ch["identity_id"] == str(ident_id):
+                    ch["used"] = True
+            return _FakeResult([])
+
+        if "INSERT INTO agent.audit_records" in q:
+            tid, audit_id, subject_ref, action_code, target_type, target_ref, detail_json = params
+            self._db.audit_records.append(
+                {
+                    "tenant_id": str(tid),
+                    "id": str(audit_id),
+                    "subject_ref": subject_ref,
+                    "action_code": action_code,
+                    "target_type": target_type,
+                    "target_ref": target_ref,
+                    "detail": getattr(detail_json, "obj", detail_json),
+                }
+            )
             return _FakeResult([])
 
         if "UPDATE agent.device_consents SET granted=false" in q:
@@ -845,3 +878,441 @@ def test_r2_02_unwired_device_executor_and_factory_fail_closed(monkeypatch: pyte
     assert body["realDriversWired"] is False
     assert body["managementAvailable"] is True
     assert body["mode"] == "foundation_disabled"
+
+
+def test_production_admin_gate_blocks_management_but_allows_emergency_stop_and_revoke(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _FakeDeviceDb()
+    dev_id = uuid7()
+    ident_id = uuid7()
+    now = datetime.now(tz=UTC)
+    db.devices[f"{TENANT_A}:{OWNER_A}:{dev_id}"] = {
+        "tenant_id": TENANT_A,
+        "id": ident_id,
+        "owner_user_id": OWNER_A,
+        "workspace_id": WORKSPACE_A,
+        "device_id": dev_id,
+        "display_name": "ProdLaptop",
+        "origin": "https://localhost",
+        "public_key": b"\x01" * 32,
+        "binding_digest": b"\x02" * 32,
+        "device_claim_epoch": 1,
+        "connection_generation": 3,
+        "revocation_generation": 0,
+        "online": True,
+        "paused": False,
+        "emergency_stopped": False,
+        "revoked": False,
+        "last_seen_at": now,
+        "updated_at": now,
+        "created_at": now,
+    }
+    db.sessions.append({"tenant_id": TENANT_A, "identity_id": ident_id, "valid": True})
+    db.challenges.append({"tenant_id": TENANT_A, "identity_id": ident_id, "used": False})
+    db.dispatches.append(
+        {
+            "tenant_id": TENANT_A,
+            "id": uuid7(),
+            "owner_user_id": OWNER_A,
+            "workspace_id": WORKSPACE_A,
+            "device_id": dev_id,
+            "tool_intent_id": uuid7(),
+            "run_id": uuid7(),
+            "attempt_id": uuid7(),
+            "device_claim_epoch": 1,
+            "lease_epoch": 1,
+            "operation": "desktop_input",
+            "target_fingerprint": "a" * 64,
+            "args_sha256": "b" * 64,
+            "permit_nonce": "c" * 64,
+            "window_identity": "notepad.exe",
+            "window_generation": "1",
+            "status": "DISPATCHED",
+            "receipt_ref": None,
+            "result_json": None,
+            "expires_at": now + timedelta(seconds=30),
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    app = FastAPI()
+    app.include_router(build_device_router(lambda: db, lambda: Scope(TENANT_A, OWNER_A, WORKSPACE_A)))
+    client = TestClient(app)
+
+    cap = client.get("/v1/devices/capabilities")
+    assert cap.status_code == 200
+    assert cap.json()["enabled"] is False
+    assert cap.json()["managementAvailable"] is False
+    assert cap.json()["realDriversWired"] is False
+
+    # Pairing, consent, listing, pause/resume, and dispatches all fail closed with 503 in production.
+    assert client.get("/v1/devices").status_code == 503
+    assert client.get(f"/v1/devices/{dev_id}").status_code == 503
+    assert client.get(f"/v1/devices/{dev_id}/dispatches").status_code == 503
+    assert (
+        client.post("/v1/devices/pair/start", json={"displayName": "X", "origin": "https://localhost"}).status_code
+        == 503
+    )
+    assert (
+        client.post(
+            "/v1/devices/pair/attach",
+            json={
+                "pairingId": uuid7(),
+                "pairingTokenHex": "a" * 64,
+                "publicKeyHex": "b" * 64,
+                "bindingDigestHex": "c" * 64,
+            },
+        ).status_code
+        == 503
+    )
+    assert (
+        client.post("/v1/devices/pair/approve", json={"pairingId": uuid7(), "verificationCode": "123456"}).status_code
+        == 503
+    )
+    assert (
+        client.post(
+            f"/v1/devices/{dev_id}/consents",
+            json={"capabilityKind": "desktop_enumerate", "granted": True, "targetScope": {}},
+        ).status_code
+        == 503
+    )
+    assert client.post(f"/v1/devices/{dev_id}/pause").status_code == 503
+    assert client.post(f"/v1/devices/{dev_id}/resume").status_code == 503
+
+    # Emergency stop and revoke remain available in production and write audit logs.
+    r_stop = client.post(f"/v1/devices/{dev_id}/emergency-stop")
+    assert r_stop.status_code == 200
+    assert r_stop.json()["device"]["emergencyStopped"] is True
+    assert r_stop.json()["device"]["online"] is False
+    assert db.sessions[0]["valid"] is False
+    assert db.challenges[0]["used"] is True
+    assert db.dispatches[0]["status"] == "UNKNOWN"
+    assert db.audit_records[-1]["action_code"] == "DEVICE_EMERGENCY_STOPPED"
+
+    r_rev = client.post(f"/v1/devices/{dev_id}/revoke")
+    assert r_rev.status_code == 200
+    assert r_rev.json()["device"]["revoked"] is True
+    assert db.audit_records[-1]["action_code"] == "DEVICE_REVOKED"
+
+
+def test_cross_process_rpc_signed_dispatch_and_receipt_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from pathlib import Path
+
+    from aiagent_gateways.device_dispatch import DEVICE_RECEIPT_DOMAIN, RpcDeviceDispatcher
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from backend.device_gateway.relay_rpc import build_device_relay_server
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    monkeypatch.setattr("aiagent_gateways.device_executor.control.check_current", lambda _c, _cl: None)
+    monkeypatch.setattr("aiagent_gateways.device_executor.control.scope_active", lambda *_a: True)
+
+    device_priv = Ed25519PrivateKey.generate()
+    device_pub = device_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    wrong_priv = Ed25519PrivateKey.generate()
+
+    db = _FakeDeviceDb()
+    dev_id = uuid7()
+    task_id = uuid7()
+    run_id = uuid7()
+    now = datetime.now(tz=UTC)
+    db.tasks[task_id] = {"tenant_id": TENANT_A, "owner_user_id": OWNER_A, "workspace_id": WORKSPACE_A}
+    db.devices[f"{TENANT_A}:{OWNER_A}:{dev_id}"] = {
+        "tenant_id": TENANT_A,
+        "id": uuid7(),
+        "owner_user_id": OWNER_A,
+        "workspace_id": WORKSPACE_A,
+        "device_id": dev_id,
+        "display_name": "Desk",
+        "origin": "https://localhost",
+        "public_key": device_pub,
+        "binding_digest": b"\x04" * 32,
+        "device_claim_epoch": 1,
+        "connection_generation": 2,
+        "revocation_generation": 0,
+        "online": True,
+        "paused": False,
+        "emergency_stopped": False,
+        "revoked": False,
+        "last_seen_at": now,
+        "updated_at": now,
+        "created_at": now,
+    }
+    db.consents[(TENANT_A, OWNER_A, dev_id, "desktop_enumerate")] = {
+        "tenant_id": TENANT_A,
+        "owner_user_id": OWNER_A,
+        "workspace_id": WORKSPACE_A,
+        "device_id": dev_id,
+        "capability_kind": "desktop_enumerate",
+        "target_scope_json": {},
+        "granted": True,
+        "consent_version": 1,
+        "expires_at": now + timedelta(minutes=10),
+        "revoked_at": None,
+        "updated_at": now,
+    }
+
+    rpc_key = secrets.token_bytes(32)
+    registry = ActiveDeviceRegistry()
+
+    def _make_signed_reply(
+        payload_env: dict[str, Any],
+        *,
+        signer_key: Ed25519PrivateKey,
+        override_dispatch_id: str | None = None,
+        inject_self_pubkey: bool = False,
+    ) -> dict[str, Any]:
+        dispatch_id = override_dispatch_id or str(payload_env["dispatchId"])
+        intent_id = str(payload_env["toolIntentId"])
+        receipt_id = f"devrec-{dispatch_id[:12]}"
+        rec_payload = json.dumps(
+            {
+                "version": "1.0",
+                "dispatchId": dispatch_id,
+                "toolIntentId": intent_id,
+                "attemptId": str(payload_env["attemptId"]),
+                "deviceId": dev_id,
+                "tenantId": TENANT_A,
+                "ownerUserId": OWNER_A,
+                "operation": "desktop_enumerate_windows",
+                "argsSha256": str(payload_env["argsSha256"]),
+                "deviceClaimEpoch": "1",
+                "connectionGeneration": "2",
+                "status": "COMPLETED",
+                "receipt": receipt_id,
+                "resultSha256": "a" * 64,
+            },
+            separators=(",", ":"),
+        )
+        sig = signer_key.sign(DEVICE_RECEIPT_DOMAIN + rec_payload.encode("utf-8"))
+        out: dict[str, Any] = {
+            "status": "COMPLETED",
+            "dispatchId": str(payload_env["dispatchId"]),
+            "toolIntentId": intent_id,
+            "receipt": receipt_id,
+            "receiptPayload": rec_payload,
+            "receiptSignatureHex": sig.hex(),
+            "result": {"windows": [{"title": "Notes", "windowGeneration": "win32:1:2:3"}]},
+        }
+        if inject_self_pubkey:
+            out["publicKeyHex"] = wrong_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        return out
+
+    class _SignedWssChan:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        async def send_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]:
+            if self.mode == "wrong_key":
+                return _make_signed_reply(payload, signer_key=wrong_priv)
+            if self.mode == "mismatch_dispatch":
+                return _make_signed_reply(payload, signer_key=device_priv, override_dispatch_id=uuid7())
+            if self.mode == "self_asserted_key":
+                return _make_signed_reply(payload, signer_key=device_priv, inject_self_pubkey=True)
+            return _make_signed_reply(payload, signer_key=device_priv)
+
+        async def query_receipt(self, tool_intent_id: str) -> dict[str, Any] | None:
+            return {"sent": True, "receipt": f"devrec-{tool_intent_id[:8]}"}
+
+    async def _run() -> None:
+        srv = build_device_relay_server({"tool_gateway": rpc_key}, "tcp:127.0.0.1:0", registry)
+        await srv.start()
+        try:
+            endpoint = f"tcp:127.0.0.1:{srv.port}"
+            monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_ENDPOINT", endpoint)
+            monkeypatch.setenv("AIAGENT_DEVICE_GATEWAY_RPC_KEY", rpc_key.hex())
+
+            execs = executors_from_env(db=db, sentinel=None)  # type: ignore[arg-type]
+            assert "device" in execs
+            ex = execs["device"]
+            assert isinstance(ex, DeviceExecutor)
+            assert ex.dispatcher_wired is True
+            assert isinstance(ex.dispatcher, RpcDeviceDispatcher)
+
+            # Production profile refuses wiring even when env vars are set.
+            monkeypatch.setenv("AIAGENT_PROFILE", "production")
+            assert "device" not in executors_from_env(db=db, sentinel=None)  # type: ignore[arg-type]
+            monkeypatch.setenv("AIAGENT_PROFILE", "development")
+
+            await registry.register(TENANT_A, OWNER_A, dev_id, _SignedWssChan("ok"))
+            intent1 = uuid7()
+            ex.context[f"{TENANT_A}:{intent1}"] = {
+                "tenant_id": TENANT_A,
+                "owner_user_id": OWNER_A,
+                "task_id": task_id,
+                "run_id": run_id,
+                "intent_id": intent1,
+                "attempt_id": uuid7(),
+                "goal_revision": 1,
+                "lease_epoch": 1,
+                "worker_ref": "w1",
+                "restore_incarnation": 0,
+            }
+            res = await ex.execute(
+                f"{TENANT_A}:{intent1}", {"deviceId": dev_id, "operation": "desktop_enumerate_windows"}, None
+            )
+            assert res["operation"] == "desktop_enumerate_windows"
+            assert res["untrustedDeviceData"] is True
+
+            # Stale deviceClaimEpoch rejected pre-dispatch.
+            intent_stale = uuid7()
+            ex.context[f"{TENANT_A}:{intent_stale}"] = {
+                **ex.context[f"{TENANT_A}:{intent1}"],
+                "intent_id": intent_stale,
+                "bound_form": {"deviceClaimEpoch": 999},
+            }
+            with pytest.raises(ExecutorFailed, match="DEVICE_CLAIM_EPOCH_STALE"):
+                await ex.execute(
+                    f"{TENANT_A}:{intent_stale}", {"deviceId": dev_id, "operation": "desktop_enumerate_windows"}, None
+                )
+
+            # Cross-owner rejected pre-dispatch.
+            intent_other = uuid7()
+            db.tasks[task_id] = {"tenant_id": TENANT_A, "owner_user_id": OWNER_B, "workspace_id": WORKSPACE_A}
+            ex.context[f"{TENANT_A}:{intent_other}"] = {
+                **ex.context[f"{TENANT_A}:{intent1}"],
+                "owner_user_id": OWNER_B,
+                "intent_id": intent_other,
+            }
+            with pytest.raises(ExecutorFailed, match="DEVICE_NOT_FOUND"):
+                await ex.execute(
+                    f"{TENANT_A}:{intent_other}", {"deviceId": dev_id, "operation": "desktop_enumerate_windows"}, None
+                )
+            db.tasks[task_id] = {"tenant_id": TENANT_A, "owner_user_id": OWNER_A, "workspace_id": WORKSPACE_A}
+
+            # Wrong-key signed receipt, mismatched dispatchId receipt, and self-asserted publicKey all fail as UNKNOWN.
+            for idx, mode in enumerate(("wrong_key", "mismatch_dispatch", "self_asserted_key")):
+                await registry.register(TENANT_A, OWNER_A, dev_id, _SignedWssChan(mode))
+                bad_intent = uuid7()
+                ex.context[f"{TENANT_A}:{bad_intent}"] = {
+                    **ex.context[f"{TENANT_A}:{intent1}"],
+                    "intent_id": bad_intent,
+                    "attempt_id": uuid7(),
+                }
+                with pytest.raises(ExecutorUnknown):
+                    await ex.execute(
+                        f"{TENANT_A}:{bad_intent}",
+                        {"deviceId": dev_id, "operation": "desktop_enumerate_windows"},
+                        None,
+                    )
+                assert db.dispatches[-1]["status"] == "UNKNOWN", f"mode={mode} idx={idx}"
+        finally:
+            await srv.close()
+
+    asyncio.run(_run())
+
+
+def test_dynamic_device_capability_exposure_requires_flag_and_wired_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiagent_core.control import Claim
+    from aiagent_gateways.tool_gateway import ToolGateway
+    from aiagent_runtime import adapter as runtime_adapter
+
+    db = _FakeDeviceDb()
+    task_id = uuid7()
+    db.tasks[task_id] = {"tenant_id": TENANT_A, "owner_user_id": OWNER_A, "workspace_id": WORKSPACE_A}
+    claim = Claim(
+        tenant_id=TENANT_A,
+        owner_user_id=OWNER_A,
+        task_id=task_id,
+        run_id=uuid7(),
+        lease_epoch=1,
+        goal_revision=1,
+        worker_ref="w-cap",
+        restore_incarnation=1,
+    )
+
+    monkeypatch.setattr("aiagent_gateways.tool_gateway.control.check_current", lambda _c, _cl: None)
+    monkeypatch.setattr("aiagent_gateways.tool_gateway.control.scope_active", lambda *_a: True)
+
+    # 1. Flag off -> never exposed even if executor injected.
+    monkeypatch.delenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", raising=False)
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    wired_exec = DeviceExecutor(db, dispatcher=ActiveDeviceRegistry())  # type: ignore[arg-type]
+    gw_wired = ToolGateway(db, {"device": wired_exec})  # type: ignore[arg-type]
+    assert gw_wired.list_run_capabilities(claim) == []
+
+    # 2. Flag on, unwired executor -> not exposed.
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    unwired_exec = DeviceExecutor(db)  # type: ignore[arg-type]
+    gw_unwired = ToolGateway(db, {"device": unwired_exec})  # type: ignore[arg-type]
+    assert gw_unwired.list_run_capabilities(claim) == []
+
+    # 3. Flag on + wired executor in development -> exposed.
+    assert sorted(gw_wired.list_run_capabilities(claim)) == ["device_action", "device_inspect_readonly"]
+
+    # 4. Production -> never exposed even with flag on + wired executor.
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    assert gw_wired.list_run_capabilities(claim) == []
+
+    # 5. Runtime run_segment only exposes device_* when list_run_capabilities returns them.
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    captured: dict[str, Any] = {}
+
+    def _fake_build_graph(
+        profile: str,
+        saver: Any,
+        *,
+        max_input_tokens: int = 0,
+        extra_tools: list[Any] | None = None,
+        extra_system_prompt: str = "",
+    ) -> str:
+        del profile, saver, max_input_tokens, extra_system_prompt
+        captured["extra_tools"] = sorted(t.name for t in (extra_tools or []))
+        return "graph"
+
+    monkeypatch.setattr(runtime_adapter, "build_graph", _fake_build_graph)
+    monkeypatch.setattr(runtime_adapter.control, "framework_ref", lambda *_a: None)
+    monkeypatch.setattr(runtime_adapter, "context_eligible", lambda _rc: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(runtime_adapter, "maybe_compact_context", lambda _rc, **_kw: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(runtime_adapter, "list_run_skills", lambda _rc: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(runtime_adapter, "list_run_multimodal_artifacts", lambda _rc: asyncio.sleep(0, result=[]))
+
+    class _FakeRtDb:
+        def one(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"status_code": "RUNNING"}
+
+        @contextmanager
+        def conn(self) -> Any:
+            yield None
+
+    class _FakeToolRpc:
+        def __init__(self, caps: list[str]) -> None:
+            self._caps = caps
+
+        async def call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+            del payload
+            if method == "tool.list_mcp_tools":
+                return {"tools": []}
+            if method == "tool.list_run_capabilities":
+                return {"tools": list(self._caps)}
+            raise AssertionError(f"unexpected method {method}")
+
+    class _FakeGw:
+        def __init__(self, caps: list[str]) -> None:
+            self.tool = _FakeToolRpc(caps)
+
+    monkeypatch.setattr(
+        runtime_adapter.DeepAgentsRuntime, "_head", lambda _self, _cl: [{"kind": "user", "content": "hi"}]
+    )
+    monkeypatch.setattr(runtime_adapter.DeepAgentsRuntime, "_settle_pending", lambda _self, _rc: asyncio.sleep(0))
+
+    rt = runtime_adapter.DeepAgentsRuntime(
+        _FakeRtDb(), "postgresql://unused", _FakeGw(gw_wired.list_run_capabilities(claim))
+    )  # type: ignore[arg-type]
+    # Simulate non-resumable segment exiting cleanly via REBUILD or STOP
+    monkeypatch.setattr(runtime_adapter, "final_in_head", lambda _h: True)
+    res_seg = asyncio.run(rt.run_segment(claim, "default"))
+    assert res_seg.status == "FINAL"
+    assert captured["extra_tools"] == ["device_action", "device_inspect_readonly"]

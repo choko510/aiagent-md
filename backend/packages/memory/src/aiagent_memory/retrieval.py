@@ -7,8 +7,10 @@ search exists here. Caller-supplied Scope must originate at authenticated server
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Protocol
 
 from aiagent_context.models import MemoryProjection, SafeStop, Scope, forbid_secrets, utc_instant
@@ -58,20 +60,61 @@ class SourcePort(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class SemanticCandidate:
+    """Non-authoritative vector index hit. Must be re-authorized against canonical DB state."""
+
+    ref: str
+    score: float
+    revision: int
+    source_epoch: str
+    embedding_model_version: str = ""
+    content_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.ref or self.revision < 1 or not self.source_epoch or not math.isfinite(self.score):
+            raise SafeStop("INVALID_SEMANTIC_CANDIDATE")
+
+
+class SemanticCandidatePort(Protocol):
+    def search_candidates(
+        self,
+        scope: Scope,
+        query: str,
+        *,
+        limit: int,
+        deadline_ms: int = 250,
+    ) -> tuple[SemanticCandidate, ...]: ...
+
+
+@dataclass(frozen=True, slots=True)
 class Retrieval:
     projections: tuple[MemoryProjection, ...]
     source_epoch: str
     recipient: str
+    degraded: tuple[str, ...] = ()
 
 
 class MemoryRetriever:
     def __init__(
-        self, repository: RepositoryPort, *, consent: ConsentPort, retention: RetentionPort, sources: SourcePort
+        self,
+        repository: RepositoryPort,
+        *,
+        consent: ConsentPort,
+        retention: RetentionPort,
+        sources: SourcePort,
+        semantic: SemanticCandidatePort | None = None,
+        semantic_min_score: float = 0.25,
+        semantic_deadline_ms: int = 250,
+        semantic_max_candidates: int = 40,
     ):
         self.repository = repository
         self.consent = consent
         self.retention = retention
         self.sources = sources
+        self.semantic = semantic
+        self.semantic_min_score = semantic_min_score
+        self.semantic_deadline_ms = max(1, min(semantic_deadline_ms, 5000))
+        self.semantic_max_candidates = max(1, min(semantic_max_candidates, 40))
 
     def read(
         self,
@@ -99,15 +142,44 @@ class MemoryRetriever:
         if not start_epoch:
             raise SafeStop("MEMORY_POLICY_UNAVAILABLE")
         try:
-            refs = self.repository.search(scope, query, max_items * 4)
+            keyword_refs = self.repository.search(scope, query, min(max_items * 4, 80))
         except SafeStop:
             raise
         except Exception as exc:
             raise SafeStop("MEMORY_POLICY_UNAVAILABLE") from exc
-        selected: list[MemoryProjection] = []
-        used = 0
+
+        degraded: list[str] = []
+        semantic_by_ref: dict[str, SemanticCandidate] = {}
+        if self.semantic is not None:
+            try:
+                raw_candidates = self.semantic.search_candidates(
+                    scope,
+                    query,
+                    limit=min(max_items * 4, self.semantic_max_candidates),
+                    deadline_ms=self.semantic_deadline_ms,
+                )
+                for cand in raw_candidates:
+                    if not math.isfinite(cand.score) or cand.score < self.semantic_min_score:
+                        continue
+                    prev = semantic_by_ref.get(cand.ref)
+                    if prev is None or cand.score > prev.score:
+                        semantic_by_ref[cand.ref] = cand
+            except Exception:
+                degraded.append("VECTOR_UNAVAILABLE")
+                semantic_by_ref.clear()
+
+        keyword_rank: dict[str, int] = {}
+        ordered_refs: list[str] = []
+        for idx, ref in enumerate(dict.fromkeys(keyword_refs)):
+            keyword_rank[ref] = idx
+            ordered_refs.append(ref)
+        for ref in sorted(semantic_by_ref, key=lambda r: (-semantic_by_ref[r].score, r)):
+            if ref not in keyword_rank:
+                ordered_refs.append(ref)
+
+        authorized: list[tuple[MemoryRecord, float, int]] = []
         # Unknown/other-tenant ID returned by malicious index cannot escape.
-        for ref in dict.fromkeys(refs):
+        for ref in ordered_refs:
             try:
                 record = self.repository.get(scope, ref)
             except SafeStop:
@@ -129,6 +201,19 @@ class MemoryRetriever:
             forbid_secrets(record.text)
             for source_ref in record.source_refs:
                 forbid_secrets(source_ref)
+
+            is_keyword = ref in keyword_rank
+            sem = semantic_by_ref.get(ref)
+            sem_score = 0.0
+            if sem is not None:
+                text_digest = sha256(record.text.encode("utf-8")).hexdigest()
+                if sem.revision != record.revision or (sem.content_digest and sem.content_digest != text_digest):
+                    # Stale or poisoned semantic candidate: never admit a semantic-only hit.
+                    if not is_keyword:
+                        continue
+                else:
+                    sem_score = sem.score
+
             # Fail closed if one of the independent ports is unavailable/raises.
             try:
                 permitted = (
@@ -142,6 +227,20 @@ class MemoryRetriever:
                 raise SafeStop("MEMORY_POLICY_UNAVAILABLE") from exc
             if not permitted:
                 continue
+
+            kw_rank = keyword_rank.get(ref)
+            kw_score = (1.0 / (1.0 + kw_rank)) if kw_rank is not None else 0.0
+            combined_score = kw_score + sem_score
+            authorized.append((record, combined_score, kw_rank if kw_rank is not None else 1_000_000))
+
+        # Preserve exact repository.search() ordering when no verified semantic signal applies;
+        # otherwise sort deterministically by combined score, keyword priority, and ref.
+        if any((score > 0.0 and kw_rank == 1_000_000) or (score > 1.0) for _, score, kw_rank in authorized):
+            authorized.sort(key=lambda item: (-item[1], item[2], item[0].ref))
+
+        selected: list[MemoryProjection] = []
+        used = 0
+        for record, _, _ in authorized:
             encoded_length = len(record.text.encode("utf-8"))
             if used + encoded_length > max_bytes:
                 break
@@ -166,7 +265,7 @@ class MemoryRetriever:
             raise SafeStop("MEMORY_POLICY_UNAVAILABLE") from exc
         if end_epoch != start_epoch:
             raise SafeStop("STALE_MEMORY")
-        return Retrieval(tuple(selected), start_epoch, recipient)
+        return Retrieval(tuple(selected), start_epoch, recipient, degraded=tuple(degraded))
 
 
 class MockMemoryRepository:

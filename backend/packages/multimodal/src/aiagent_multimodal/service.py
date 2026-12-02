@@ -242,6 +242,9 @@ class MultimodalService:
                 content_sha256=stored.sha256,
                 byte_length=stored.byte_length,
                 expires_at=_plus(self.config.artifact_ttl_seconds),
+                metadata_encrypted=self.blobs.encrypted_at_rest,
+                key_version=self.blobs.active_key_id,
+                retention_expires_at=_plus(self.config.artifact_ttl_seconds),
             )
             if artifact.storage_key != stored.storage_key:
                 self.blobs.delete(stored.storage_key)
@@ -290,6 +293,23 @@ class MultimodalService:
             max_age_seconds=self.config.upload_ttl_seconds,
             expired_pairs=expired_pairs,
         )
+
+    def ops_gc_orphan_blobs(self, *, tenant_id: str, min_age_seconds: int = 300) -> int:
+        """DB-first orphan GC: only deletes blob objects unreferenced by any active DB row/upload."""
+        active_keys, active_uploads = self.store.referenced_storage_keys(tenant_id=tenant_id)
+        return self.blobs.gc_orphan_blobs(
+            referenced_storage_keys=active_keys,
+            active_tenant_ids={tenant_id} if active_uploads else None,
+            grace_seconds=min_age_seconds,
+        )
+
+    def ops_rotate_blob_key(self, principal: Principal, artifact_id: str) -> dict[str, Any]:
+        """Re-encrypt an admitted artifact blob under the active encryption key."""
+        artifact = self.store.get_artifact(principal, artifact_id)
+        if artifact is None or artifact.quarantine_state == "revoked" or artifact.expires_at <= _now():
+            raise MmiError("POLICY_DENIED", "artifact not found")
+        new_key_id = self.blobs.rotate_blob_key(artifact.storage_key, artifact.content_sha256, artifact.byte_length)
+        return {"artifactId": artifact.id, "keyVersion": new_key_id}
 
     # --------------------------------------------------------------- parse jobs
     def start_parse(
@@ -416,15 +436,39 @@ class MultimodalService:
                     "profile": os.environ.get("AIAGENT_PROFILE", "development").strip().lower(),
                     "isolation": self.isolation_note or "unknown",
                     "sourceSha256": artifact.content_sha256,
+                    "verifierVersion": "1.1.0",
                 }
+                verification_summary = {
+                    "anchored": result.verification.anchored,
+                    "unverified": result.verification.unverified,
+                    "contradicted": result.verification.contradicted,
+                    "warnings": list(result.verification.warnings),
+                }
+                doc_dict = result.document.to_dict()
+                if self.blobs.encrypted_at_rest:
+                    stored_outcome = self.blobs.seal_json(
+                        principal.tenant_id, job.id, outcome_with_prov, purpose="outcome"
+                    )
+                    stored_document = self.blobs.seal_json(principal.tenant_id, job.id, doc_dict, purpose="document")
+                    meta_encrypted = True
+                    meta_key_version = self.blobs.active_key_id
+                else:
+                    stored_outcome = outcome_with_prov
+                    stored_document = doc_dict
+                    meta_encrypted = False
+                    meta_key_version = None
                 ok = self.store.finish_job(
                     principal,
                     job.id,
                     lease_owner=owner,
                     lease_epoch=job.lease_epoch,
-                    outcome=outcome_with_prov,
-                    document=result.document.to_dict(),
+                    outcome=stored_outcome,
+                    document=stored_document,
                     error_code=None,
+                    metadata_encrypted=meta_encrypted,
+                    key_version=meta_key_version,
+                    verification_version="1.1.0",
+                    verification_summary=verification_summary,
                 )
                 if not ok:
                     raise MmiError("STALE_LEASE", "lease was lost before commit")
@@ -459,6 +503,15 @@ class MultimodalService:
                 self._job_cancels.pop(key, None)
             self._parse_slots.release()
 
+    def _unseal_job_dict(
+        self, principal: Principal, job: JobRecord, payload: dict[str, Any] | None, *, purpose: str
+    ) -> dict[str, Any] | None:
+        if payload is None:
+            return None
+        if "__enc__" in payload or job.metadata_encrypted:
+            return self.blobs.unseal_json(principal.tenant_id, job.id, payload, purpose=purpose)
+        return payload
+
     def get_job(self, principal: Principal, job_id: str) -> dict[str, Any]:
         job = self.store.get_job(principal, job_id)
         if job is None:
@@ -471,7 +524,8 @@ class MultimodalService:
             if artifact is not None and artifact.expires_at <= _now():
                 self.purge_expired(principal)
             raise MmiError("POLICY_DENIED", "job not found")
-        return _job_projection(job, artifact)
+        unsealed_outcome = self._unseal_job_dict(principal, job, job.outcome, purpose="outcome")
+        return _job_projection(job, artifact, outcome_override=unsealed_outcome)
 
     def cancel_job(self, principal: Principal, job_id: str) -> dict[str, Any]:
         with self._cancel_lock:
@@ -479,7 +533,8 @@ class MultimodalService:
             ev.set()
         job = self.store.cancel_job(principal, job_id)
         artifact = self.store.get_artifact(principal, job.artifact_id)
-        return _job_projection(job, artifact)
+        unsealed_outcome = self._unseal_job_dict(principal, job, job.outcome, purpose="outcome")
+        return _job_projection(job, artifact, outcome_override=unsealed_outcome)
 
     # ---------------------------------------------------------------- retrieval
     def retrieve(self, principal: Principal, artifact_id: str, query: str, *, limit: int = 8) -> dict[str, Any]:
@@ -495,7 +550,7 @@ class MultimodalService:
 
     def ask(self, principal: Principal, artifact_id: str, question: str) -> dict[str, Any]:
         job, document = self._succeeded_document(principal, artifact_id)
-        outcome = job.outcome or {}
+        outcome = self._unseal_job_dict(principal, job, job.outcome, purpose="outcome") or {}
         candidates = [MmiCandidate.from_dict(c) for c in outcome.get("candidates", [])]
         answer = grounded_answer(question, candidates, document=document)
         answer["artifactId"] = artifact_id
@@ -516,8 +571,11 @@ class MultimodalService:
             or job.expires_at <= _now()
         ):
             raise MmiError("POLICY_DENIED", "no succeeded parse job for artifact")
+        raw_doc = self._unseal_job_dict(principal, job, job.document, purpose="document")
+        if raw_doc is None:
+            raise MmiError("PARSER_CRASH", "stored document projection is missing")
         try:
-            document = Document.from_dict(job.document)
+            document = Document.from_dict(raw_doc)
         except (KeyError, TypeError, ValueError) as exc:
             raise MmiError("PARSER_CRASH", "stored document projection is invalid") from exc
         return job, document
@@ -529,8 +587,11 @@ class MultimodalService:
         artifact = self.store.get_artifact(principal, job.artifact_id)
         if artifact is None or artifact.quarantine_state != "admitted" or artifact.expires_at <= _now():
             return []
+        outcome = self._unseal_job_dict(principal, job, job.outcome, purpose="outcome")
+        if outcome is None:
+            return []
         return citations_from_outcome(
-            job.outcome, fmt=artifact.detected_format, artifact_id=artifact.id, sha=artifact.content_sha256
+            outcome, fmt=artifact.detected_format, artifact_id=artifact.id, sha=artifact.content_sha256
         )
 
 
@@ -556,10 +617,18 @@ def _artifact_projection(artifact: ArtifactRecord) -> dict[str, Any]:
         "createdAt": artifact.created_at,
         "expiresAt": artifact.expires_at,
         "revokedAt": artifact.revoked_at,
+        "metadataEncrypted": artifact.metadata_encrypted,
+        "keyVersion": artifact.key_version,
+        "retentionExpiresAt": artifact.retention_expires_at,
     }
 
 
-def _job_projection(job: JobRecord, artifact: ArtifactRecord | None) -> dict[str, Any]:
+def _job_projection(
+    job: JobRecord,
+    artifact: ArtifactRecord | None,
+    *,
+    outcome_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "jobId": job.id,
         "artifactId": job.artifact_id,
@@ -569,16 +638,21 @@ def _job_projection(job: JobRecord, artifact: ArtifactRecord | None) -> dict[str
         "createdAt": job.created_at,
         "updatedAt": job.updated_at,
         "leaseEpoch": job.lease_epoch,
+        "metadataEncrypted": job.metadata_encrypted,
+        "keyVersion": job.key_version,
+        "verificationVersion": job.verification_version,
+        "verificationSummary": job.verification_summary,
     }
+    outcome = outcome_override if outcome_override is not None else job.outcome
     if (
-        job.outcome is not None
+        outcome is not None
         and artifact is not None
         and artifact.quarantine_state == "admitted"
         and artifact.expires_at > _now()
         and job.expires_at > _now()
     ):
-        payload["outcome"] = job.outcome
+        payload["outcome"] = outcome
         payload["citations"] = citations_from_outcome(
-            job.outcome, fmt=artifact.detected_format, artifact_id=artifact.id, sha=artifact.content_sha256
+            outcome, fmt=artifact.detected_format, artifact_id=artifact.id, sha=artifact.content_sha256
         )
     return payload

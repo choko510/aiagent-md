@@ -10,6 +10,8 @@ import {
 type Props = {
   authenticated: boolean;
   apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
+  seedImageArtifactId?: string;
+  seedGoalSummary?: string;
 };
 
 const PRESETS: Record<GeneratedArtifactFormat, { fileName: string; plan: Record<string, unknown> }> = {
@@ -109,20 +111,42 @@ const PRESETS: Record<GeneratedArtifactFormat, { fileName: string; plan: Record<
   },
 };
 
-export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Props) {
+export default function ArtifactGeneratorPanel({
+  authenticated,
+  apiFetch,
+  seedImageArtifactId,
+  seedGoalSummary,
+}: Props) {
   const [caps, setCaps] = useState<GeneratedArtifactCapabilities | null>(null);
   const [format, setFormat] = useState<GeneratedArtifactFormat>("pptx");
   const [fileName, setFileName] = useState<string>(PRESETS.pptx.fileName);
   const [planText, setPlanText] = useState<string>(() => JSON.stringify(PRESETS.pptx.plan, null, 2));
+  const [embedImageId, setEmbedImageId] = useState<string>(seedImageArtifactId ?? "");
   const [artifacts, setArtifacts] = useState<GeneratedArtifactRef[]>([]);
   const [selected, setSelected] = useState<GeneratedArtifactPreviewResponse | null>(null);
   const [versions, setVersions] = useState<GeneratedArtifactRef[]>([]);
   const [slideNum, setSlideNum] = useState<number>(3);
   const [slideTitle, setSlideTitle] = useState<string>("改訂版スライド3");
   const [slideBullet, setSlideBullet] = useState<string>("最新データを反映");
+  const [revisePlanText, setRevisePlanText] = useState<string>("");
+  const [reviseFileName, setReviseFileName] = useState<string>("");
+  const [reviseNote, setReviseNote] = useState<string>("");
+  const [progressStage, setProgressStage] = useState<string>("待機中");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (seedImageArtifactId) {
+      setEmbedImageId(seedImageArtifactId);
+    }
+  }, [seedImageArtifactId]);
+
+  useEffect(() => {
+    if (seedGoalSummary) {
+      setReviseNote(seedGoalSummary);
+    }
+  }, [seedGoalSummary]);
 
   const loadCapabilitiesAndList = useCallback(async () => {
     try {
@@ -150,9 +174,10 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
   const inspectArtifact = async (artifactId: string) => {
     setBusy(true);
     setError(null);
+    setProgressStage("構造検査・プレビュー取得中...");
     try {
       const [detailRes, previewRes] = await Promise.all([
-        apiFetch<{ artifact: GeneratedArtifactRef; versions: GeneratedArtifactRef[] }>(
+        apiFetch<{ artifact: GeneratedArtifactRef; versions: GeneratedArtifactRef[]; manifest?: Record<string, unknown> }>(
           `/v1/artifacts/generated/${encodeURIComponent(artifactId)}`,
         ),
         apiFetch<GeneratedArtifactPreviewResponse>(
@@ -161,10 +186,43 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
       ]);
       setSelected(previewRes);
       setVersions(detailRes.versions);
+      setReviseFileName(previewRes.artifact.fileName);
+      setRevisePlanText(JSON.stringify(PRESETS[previewRes.artifact.format].plan, null, 2));
+      setProgressStage("検査完了");
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
+      setProgressStage("エラー");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const injectImageIntoPlan = () => {
+    const trimmed = embedImageId.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = JSON.parse(planText) as Record<string, unknown>;
+      if (format === "docx") {
+        const blocks = Array.isArray(parsed.blocks) ? [...parsed.blocks] : [];
+        blocks.push({ kind: "image", artifactId: trimmed, caption: "添付画像", widthInches: 4.5 });
+        parsed.blocks = blocks;
+      } else if (format === "pptx") {
+        const slides = Array.isArray(parsed.slides) ? [...parsed.slides] : [];
+        slides.push({
+          layout: "image",
+          title: "添付画像スライド",
+          bullets: ["オーナー権限検証済み画像を参照"],
+          image: { artifactId: trimmed, caption: "添付画像" },
+        });
+        parsed.slides = slides;
+      } else {
+        setError("画像Artifact埋め込みは DOCX / PPTX プランのみ対応しています。");
+        return;
+      }
+      setPlanText(JSON.stringify(parsed, null, 2));
+      setStatus(`画像Artifact (${trimmed.slice(0, 8)}...) をプランに組み込みました。`);
+    } catch (err) {
+      setError(String(err));
     }
   };
 
@@ -172,6 +230,7 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
     setBusy(true);
     setError(null);
     setStatus(null);
+    setProgressStage("隔離ワーカーで生成・再オープン検査中...");
     try {
       const parsedPlan = JSON.parse(planText) as Record<string, unknown>;
       const res = await apiFetch<{ artifact: GeneratedArtifactRef }>("/v1/artifacts/generated", {
@@ -183,10 +242,40 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
           plan: parsedPlan,
         }),
       });
+      setProgressStage("完了 (検査合格)");
       setStatus(`生成完了: ${res.artifact.fileName} (v${res.artifact.version}, ${res.artifact.byteSize} bytes)`);
       await loadCapabilitiesAndList();
       await inspectArtifact(res.artifact.artifactId);
     } catch (err) {
+      setProgressStage("失敗");
+      setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAgentGenerateTask = async () => {
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    setProgressStage("Agent Task 経由で generate_artifact を投入中...");
+    try {
+      const goal = [
+        `generate_artifact ツールで ${format.toUpperCase()} ファイル (${fileName}) を生成してください。`,
+        seedGoalSummary ? `コンテキスト: ${seedGoalSummary}` : "",
+        embedImageId.trim() ? `埋め込み画像Artifact ID: ${embedImageId.trim()}` : "",
+        `Plan JSON: ${planText}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const created = await apiFetch<{ taskId: string }>("/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify({ schemaVersion: "1.0", goal, profile: "research" }),
+      });
+      setProgressStage("Agent Task 投入完了");
+      setStatus(`Agent Task を作成しました: ${created.taskId}（Tool Gateway 経由で generate_artifact を実行します）`);
+    } catch (err) {
+      setProgressStage("失敗");
       setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
     } finally {
       setBusy(false);
@@ -198,13 +287,15 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
     setBusy(true);
     setError(null);
     setStatus(null);
+    setProgressStage("Plan再生成による改訂中...");
     try {
-      const res = await apiFetch<{ artifact: GeneratedArtifactRef }>(
+      const res = await apiFetch<{ artifact: GeneratedArtifactRef; reviseMode?: string }>(
         `/v1/artifacts/generated/${encodeURIComponent(selected.artifact.artifactId)}/revise`,
         {
           method: "POST",
           body: JSON.stringify({
             schemaVersion: "1.0",
+            instruction: reviseNote.trim() || undefined,
             slideUpdates: [
               {
                 slideNumber: slideNum,
@@ -218,10 +309,48 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
           }),
         },
       );
-      setStatus(`新版を作成しました: v${res.artifact.version} (親: ${selected.artifact.artifactId.slice(0, 8)})`);
+      setProgressStage("改訂版生成完了");
+      setStatus(
+        `新版を作成しました (${res.reviseMode ?? "plan_regeneration"}): v${res.artifact.version} (親: ${selected.artifact.artifactId.slice(0, 8)})`,
+      );
       await loadCapabilitiesAndList();
       await inspectArtifact(res.artifact.artifactId);
     } catch (err) {
+      setProgressStage("失敗");
+      setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevisePlan = async () => {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    setProgressStage("Plan再生成による改訂中...");
+    try {
+      const parsed = JSON.parse(revisePlanText) as Record<string, unknown>;
+      const res = await apiFetch<{ artifact: GeneratedArtifactRef; reviseMode?: string }>(
+        `/v1/artifacts/generated/${encodeURIComponent(selected.artifact.artifactId)}/revise`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            schemaVersion: "1.0",
+            fileName: reviseFileName.trim() || undefined,
+            instruction: reviseNote.trim() || undefined,
+            plan: parsed,
+          }),
+        },
+      );
+      setProgressStage("改訂版生成完了");
+      setStatus(
+        `Plan再生成で新版を作成しました (${res.reviseMode ?? "plan_regeneration"}): v${res.artifact.version}`,
+      );
+      await loadCapabilitiesAndList();
+      await inspectArtifact(res.artifact.artifactId);
+    } catch (err) {
+      setProgressStage("失敗");
       setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
     } finally {
       setBusy(false);
@@ -254,10 +383,14 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
           <span>
             {" "}
             状態: {caps.enabled ? `有効 (${caps.isolation})` : `無効 (${caps.reason})`} / Deck backend:{" "}
-            {caps.deckBackends.active} (DeckCraft: {caps.deckBackends.deckcraftMcp})
+            {caps.deckBackends.active} (DeckCraft: {caps.deckBackends.deckcraftMcp}
+            {caps.deckBackends.fallbackActive ? " · python-pptx fallback" : ""}) / 暗号化:{" "}
+            {caps.encryptedAtRest ? `有効 (${caps.keyVersion ?? "active"})` : "無効"} / 視覚QA:{" "}
+            {caps.visualQaPerformed ? "実施済み" : "未実施 (構造検査のみ)"}
           </span>
         )}
       </p>
+      <p className="muted">処理状態: {progressStage}</p>
 
       {!authenticated && <p className="warn">生成・閲覧にはログインが必要です。</p>}
       {caps && !caps.enabled && (
@@ -299,6 +432,27 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
             onClick={() => void handleGenerate()}
           >
             生成して検査
+          </button>
+          <button
+            type="button"
+            disabled={busy || !authenticated}
+            onClick={() => void handleAgentGenerateTask()}
+          >
+            Agent経由で生成タスク投入
+          </button>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+          <label>
+            埋め込み画像Artifact ID (MMI/生成済み PNG等):{" "}
+            <input
+              aria-label="Embed image artifactId"
+              value={embedImageId}
+              placeholder="UUID"
+              onChange={(e) => setEmbedImageId(e.target.value)}
+            />
+          </label>
+          <button type="button" disabled={busy || !embedImageId.trim()} onClick={injectImageIntoPlan}>
+            プランに画像参照を追加
           </button>
         </div>
         <textarea
@@ -363,6 +517,14 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
             SHA-256: <code>{selected.artifact.sha256}</code> / Verifier: {selected.inspection.verifier} / 検査:{" "}
             {selected.inspection.passed ? "PASS" : "FAIL"}
             {selected.artifact.format === "xlsx" && " / 数式は未評価(formulasEvaluated=false)"}
+            {selected.inspection.visualQaPerformed === false && " / 視覚ラスタQA未実施(visualQaPerformed=false)"}
+            {typeof selected.artifact.metadataEncrypted === "boolean" &&
+              ` / メタデータ暗号化: ${selected.artifact.metadataEncrypted ? selected.artifact.keyVersion ?? "AES-GCM" : "OFF"}`}
+          </p>
+          <p style={{ marginBottom: 8 }}>
+            <a href={selected.artifact.downloadUrl} target="_blank" rel="noreferrer">
+              ファイルをダウンロード ({selected.artifact.fileName})
+            </a>
           </p>
           {selected.artifact.warnings.length > 0 && (
             <p className="warn">警告: {selected.artifact.warnings.join(", ")}</p>
@@ -410,7 +572,7 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
 
           {selected.artifact.format === "pptx" && (
             <div style={{ marginTop: 12, borderTop: "1px solid #e5ebf3", paddingTop: 10 }}>
-              <h5>スライド部分改訂（元版を保持して新版を作成）</h5>
+              <h5>スライド部分改訂（plan_regeneration: 元版を保持して新版を再生成）</h5>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <label>
                   スライド番号:
@@ -437,6 +599,37 @@ export default function ArtifactGeneratorPanel({ authenticated, apiFetch }: Prop
               </div>
             </div>
           )}
+
+          <div style={{ marginTop: 12, borderTop: "1px solid #e5ebf3", paddingTop: 10 }}>
+            <h5>プラン再生成による改訂（plan_regeneration — Officeバイナリ直接ラウンドトリップ編集ではありません）</h5>
+            <p className="muted">
+              既存ファイル内の外部手編集スタイル・マクロ等は維持されず、検証済みPlanから新しいバージョンとして再生成します。
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+              <label>
+                新版ファイル名:{" "}
+                <input value={reviseFileName} onChange={(e) => setReviseFileName(e.target.value)} />
+              </label>
+              <label>
+                改訂メモ:{" "}
+                <input
+                  value={reviseNote}
+                  placeholder="例: Q4数値を更新"
+                  onChange={(e) => setReviseNote(e.target.value)}
+                />
+              </label>
+              <button type="button" disabled={busy} onClick={() => void handleRevisePlan()}>
+                改訂版を再生成
+              </button>
+            </div>
+            <textarea
+              aria-label="Revision plan JSON"
+              rows={6}
+              style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+              value={revisePlanText}
+              onChange={(e) => setRevisePlanText(e.target.value)}
+            />
+          </div>
         </div>
       )}
     </div>

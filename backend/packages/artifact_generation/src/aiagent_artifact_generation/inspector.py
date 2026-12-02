@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import re
 import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from typing import Any
 
 import docx
@@ -23,8 +26,11 @@ from .contracts import (
     DocxTableBlock,
     HtmlPlanV1,
     InspectionReportV1,
+    PdfHeadingBlock,
     PdfPageBreakBlock,
+    PdfParagraphBlock,
     PdfPlanV1,
+    PdfTableBlock,
     PptxPlanV1,
     TypedPlan,
     XlsxFormulaCell,
@@ -32,17 +38,324 @@ from .contracts import (
 )
 
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?![sA-Za-z])")
+_PDF_FORBIDDEN_ACTIVE_RE = re.compile(
+    rb"/(?:Encrypt|JavaScript|JS|Launch|OpenAction|AA|EmbeddedFile|EmbeddedFiles|RichMedia|XFA|URI)\b"
+)
 _DANGEROUS_HTML_OUTPUT_RE = re.compile(
-    r"<\s*script\b|\bon[a-z]+\s*=|javascript\s*:|https?://|file://",
+    r"<\s*(?:script|iframe|object|embed|form)\b|\bon[a-z]+\s*=|(?:javascript|vbscript|data)\s*:|https?://|file://",
     re.IGNORECASE,
 )
 _DANGEROUS_SVG_RE = re.compile(
-    r"<\s*(?:script|foreignObject)\b|\bon[a-z]+\s*=|javascript\s*:|(?:href|xlink:href)\s*=\s*['\"]\s*(?:https?:|file:|javascript:)",
+    r"<\s*(?:script|foreignObject)\b|\bon[a-z]+\s*=|(?:javascript|vbscript|data)\s*:|(?:href|xlink:href)\s*=\s*['\"]\s*(?:https?:|file:|javascript:|vbscript:|data:)",
     re.IGNORECASE,
 )
+_OOXML_FORBIDDEN_PART_RE = re.compile(r"(?:^|/)(?:vbaProject\.bin|activeX/|embeddings/|oleObject)", re.IGNORECASE)
+_OOXML_SAFE_CHART_XLSX_RE = re.compile(r"^ppt/embeddings/[^/]+\.xlsx$", re.IGNORECASE)
+_OOXML_EXTERNAL_REL_RE = re.compile(rb'TargetMode\s*=\s*["\']External["\']', re.IGNORECASE)
+
+
+def _verify_ooxml_archive_safe(raw: bytes, *, depth: int = 0) -> None:
+    """Independently verify generated OOXML ZIP contains no macros, OLE/ActiveX, DTDs, or external relationships."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > 2000:
+                raise ArtifactGenError("VERIFICATION_FAILED", "OOXML entry count exceeds safety limit")
+            total_size = 0
+            for info in infos:
+                name = info.filename
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise ArtifactGenError("VERIFICATION_FAILED", f"unsafe archive member name: {name}")
+                if info.file_size > 32 * 1024 * 1024:
+                    raise ArtifactGenError("VERIFICATION_FAILED", "OOXML entry exceeds size limit")
+                total_size += info.file_size
+                if total_size > 100 * 1024 * 1024:
+                    raise ArtifactGenError("VERIFICATION_FAILED", "OOXML total expanded size exceeds limit")
+                if _OOXML_FORBIDDEN_PART_RE.search(name):
+                    # python-pptx chart slides embed a backing .xlsx sheet under ppt/embeddings/.
+                    if depth == 0 and _OOXML_SAFE_CHART_XLSX_RE.fullmatch(name):
+                        _verify_ooxml_archive_safe(zf.read(info), depth=depth + 1)
+                        continue
+                    raise ArtifactGenError("VERIFICATION_FAILED", f"disallowed active/embedded OOXML part: {name}")
+                if name.endswith(".rels") or name.endswith(".xml"):
+                    data = zf.read(info)
+                    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+                        raise ArtifactGenError("VERIFICATION_FAILED", f"XML DTD/ENTITY forbidden in {name}")
+                    if name.endswith(".rels") and _OOXML_EXTERNAL_REL_RE.search(data):
+                        raise ArtifactGenError(
+                            "VERIFICATION_FAILED", f"external OOXML relationship forbidden in {name}"
+                        )
+    except zipfile.BadZipFile as exc:
+        raise ArtifactGenError("VERIFICATION_FAILED", "generated OOXML archive is invalid") from exc
+
+
+def _decode_pdf_literal_bytes(raw_lit: bytes) -> bytes:
+    out = bytearray()
+    i = 0
+    n = len(raw_lit)
+    while i < n:
+        ch = raw_lit[i]
+        if ch != 0x5C:  # backslash
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        nxt = raw_lit[i]
+        if nxt in b"01234567":
+            oct_digits = bytes([nxt])
+            j = i + 1
+            while j < n and len(oct_digits) < 3 and raw_lit[j] in b"01234567":
+                oct_digits += bytes([raw_lit[j]])
+                j += 1
+            out.append(int(oct_digits, 8) & 0xFF)
+            i = j
+        elif nxt == ord("n"):
+            out.append(0x0A)
+            i += 1
+        elif nxt == ord("r"):
+            out.append(0x0D)
+            i += 1
+        elif nxt == ord("t"):
+            out.append(0x09)
+            i += 1
+        elif nxt == ord("b"):
+            out.append(0x08)
+            i += 1
+        elif nxt == ord("f"):
+            out.append(0x0C)
+            i += 1
+        elif nxt in (0x0A, 0x0D):
+            if nxt == 0x0D and i + 1 < n and raw_lit[i + 1] == 0x0A:
+                i += 2
+            else:
+                i += 1
+        else:
+            out.append(nxt)
+            i += 1
+    return bytes(out)
+
+
+def _decode_pdf_stream(header: bytes, payload: bytes) -> bytes:
+    data = payload.strip(b"\r\n")
+    if b"/ASCII85Decode" in header or data.endswith(b"~>"):
+        try:
+            body = data if data.startswith(b"<~") else b"<~" + data
+            data = base64.a85decode(body, adobe=True)
+        except Exception:
+            return b""
+    if b"/FlateDecode" in header:
+        try:
+            decomp = zlib.decompressobj()
+            out = decomp.decompress(data, 16 * 1024 * 1024 + 1)
+            if len(out) > 16 * 1024 * 1024:
+                raise ArtifactGenError("VERIFICATION_FAILED", "PDF stream expansion exceeded safety limit")
+            return out
+        except ArtifactGenError:
+            raise
+        except zlib.error:
+            return b""
+    return data
+
+
+def _parse_single_tounicode_cmap(stream_bytes: bytes) -> tuple[int, dict[int, str]]:
+    """Parse one PDF ToUnicode CMap stream into `(code_width_bytes, {code: unicode_str})`."""
+    mapping: dict[int, str] = {}
+    code_width = 0
+    for cs_sec in re.finditer(rb"begincodespacerange(.*?)endcodespacerange", stream_bytes, re.S):
+        for cm in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", cs_sec.group(1)):
+            code_width = max(1, len(cm.group(1)) // 2)
+            break
+        if code_width:
+            break
+    for sec in re.finditer(rb"beginbfchar(.*?)endbfchar", stream_bytes, re.S):
+        for m in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", sec.group(1)):
+            key_hex = m.group(1)
+            if not code_width:
+                code_width = max(1, len(key_hex) // 2)
+            cid = int(key_hex, 16)
+            uni = bytes.fromhex(m.group(2).decode("ascii")).decode("utf-16-be", errors="ignore")
+            mapping[cid] = uni
+    for sec in re.finditer(rb"beginbfrange(.*?)endbfrange", stream_bytes, re.S):
+        for m in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", sec.group(1)):
+            key_hex = m.group(1)
+            if not code_width:
+                code_width = max(1, len(key_hex) // 2)
+            start = int(key_hex, 16)
+            end = int(m.group(2), 16)
+            dst = int(m.group(3), 16)
+            for offset in range(min(end - start + 1, 4096)):
+                mapping[start + offset] = chr(dst + offset)
+    return (code_width or 2), mapping
+
+
+def _parse_tounicode_cmaps(streams: list[bytes]) -> dict[int, str]:
+    cmap: dict[int, str] = {}
+    for s in streams:
+        if b"begincmap" not in s:
+            continue
+        _width, parsed = _parse_single_tounicode_cmap(s)
+        cmap.update(parsed)
+    return cmap
+
+
+def _decode_pdf_text_bytes(
+    raw_bytes: bytes,
+    *,
+    is_cid_font: bool,
+    cmap: dict[int, str],
+    code_width: int = 2,
+) -> str:
+    if not raw_bytes:
+        return ""
+    if cmap:
+        if code_width == 1:
+            mapped_1b: list[str] = []
+            hit_1b = 0
+            for b in raw_bytes:
+                if b in cmap:
+                    mapped_1b.append(cmap[b])
+                    hit_1b += 1
+                elif 0x20 <= b <= 0x7E:
+                    mapped_1b.append(chr(b))
+            if hit_1b:
+                return "".join(mapped_1b)
+        elif len(raw_bytes) % 2 == 0:
+            mapped = []
+            hit = 0
+            for i in range(0, len(raw_bytes), 2):
+                code = int.from_bytes(raw_bytes[i : i + 2], "big")
+                if code in cmap:
+                    mapped.append(cmap[code])
+                    hit += 1
+            if hit:
+                return "".join(mapped)
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return raw_bytes[2:].decode("utf-16-be", errors="ignore")
+    if is_cid_font and len(raw_bytes) >= 2 and len(raw_bytes) % 2 == 0:
+        return raw_bytes.decode("utf-16-be", errors="ignore")
+    if b"\x00" in raw_bytes and len(raw_bytes) % 2 == 0:
+        return raw_bytes.decode("utf-16-be", errors="ignore")
+    return raw_bytes.decode("latin1", errors="ignore")
+
+
+def _extract_pdf_text_chunks(raw: bytes) -> list[str]:
+    font_alias_re = rb"(/F\d+(?:\+\d+)?)"
+    cid_fonts = {
+        m.group(1) for m in re.finditer(font_alias_re + rb".*?/Encoding\s*/(?:UniJIS-UCS2-H|Identity-H)", raw, re.S)
+    }
+    obj_bodies: dict[int, bytes] = {}
+    obj_streams: dict[int, bytes] = {}
+    decoded_streams: list[bytes] = []
+    for om in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)endobj", raw, re.S):
+        oid = int(om.group(1))
+        body = om.group(2)
+        obj_bodies[oid] = body
+        sm = re.search(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\n?endstream", body, re.S)
+        if sm is not None:
+            dec = _decode_pdf_stream(sm.group(1), sm.group(2))
+            if dec:
+                obj_streams[oid] = dec
+    for m in re.finditer(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\n?endstream", raw, re.S):
+        decoded = _decode_pdf_stream(m.group(1), m.group(2))
+        if decoded:
+            decoded_streams.append(decoded)
+
+    font_cmaps: dict[bytes, tuple[int, dict[int, str]]] = {}
+    for body in obj_bodies.values():
+        nm = re.search(rb"/Name\s*" + font_alias_re, body)
+        tum = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", body)
+        if nm and tum:
+            tu_stream = obj_streams.get(int(tum.group(1)))
+            if tu_stream and b"begincmap" in tu_stream:
+                font_cmaps[nm.group(1)] = _parse_single_tounicode_cmap(tu_stream)
+        for fm in re.finditer(font_alias_re + rb"\s+(\d+)\s+0\s+R", body):
+            alias = fm.group(1)
+            if alias in font_cmaps:
+                continue
+            target_body = obj_bodies.get(int(fm.group(2)), b"")
+            if re.search(rb"/Encoding\s*/(?:UniJIS-UCS2-H|Identity-H)", target_body):
+                cid_fonts.add(alias)
+            target_tum = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", target_body)
+            if target_tum:
+                tu_stream = obj_streams.get(int(target_tum.group(1)))
+                if tu_stream and b"begincmap" in tu_stream:
+                    font_cmaps[alias] = _parse_single_tounicode_cmap(tu_stream)
+
+    cmap = _parse_tounicode_cmaps(decoded_streams)
+    chunks: list[str] = []
+    for stream_bytes in decoded_streams:
+        if b"BT" not in stream_bytes:
+            continue
+        is_cid = False
+        active_width = 2
+        active_cmap = cmap
+        i = 0
+        n = len(stream_bytes)
+        while i < n:
+            if stream_bytes[i : i + 2] == b"/F":
+                font_match = re.match(font_alias_re + rb"(?=[\s/\[\(<>]|$)", stream_bytes[i:])
+                if font_match:
+                    fname = font_match.group(1)
+                    is_cid = fname in cid_fonts or bool(cid_fonts)
+                    active_width, active_cmap = font_cmaps.get(fname, (2, cmap))
+                    i += len(fname)
+                    continue
+            if stream_bytes[i] == 0x28:  # '('
+                j = i + 1
+                depth = 1
+                lit = bytearray()
+                while j < n and depth > 0:
+                    b = stream_bytes[j]
+                    if b == 0x5C and j + 1 < n:
+                        lit.extend(stream_bytes[j : j + 2])
+                        j += 2
+                        continue
+                    if b == 0x28:
+                        depth += 1
+                    elif b == 0x29:
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    lit.append(b)
+                    j += 1
+                tail = stream_bytes[j : j + 12].lstrip()
+                if tail.startswith((b"Tj", b"'", b'"', b"]")):
+                    txt = _decode_pdf_text_bytes(
+                        _decode_pdf_literal_bytes(bytes(lit)),
+                        is_cid_font=is_cid,
+                        cmap=active_cmap,
+                        code_width=active_width,
+                    )
+                    if txt.strip():
+                        chunks.append(txt.strip())
+                i = j
+                continue
+            if stream_bytes[i] == 0x3C and stream_bytes[i : i + 2] != b"<<":
+                end = stream_bytes.find(b">", i + 1)
+                if end != -1:
+                    hex_body = re.sub(rb"\s+", b"", stream_bytes[i + 1 : end])
+                    if hex_body and re.fullmatch(rb"[0-9A-Fa-f]+", hex_body):
+                        if len(hex_body) % 2 == 1:
+                            hex_body += b"0"
+                        txt = _decode_pdf_text_bytes(
+                            bytes.fromhex(hex_body.decode("ascii")),
+                            is_cid_font=is_cid,
+                            cmap=active_cmap,
+                            code_width=active_width,
+                        )
+                        if txt.strip():
+                            chunks.append(txt.strip())
+                    i = end + 1
+                    continue
+            i += 1
+    return chunks
 
 
 def _inspect_docx(raw: bytes, plan: DocxPlanV1, *, font_status: str, warnings: list[str]) -> InspectionReportV1:
+    _verify_ooxml_archive_safe(raw)
     doc = docx.Document(io.BytesIO(raw))
     paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
     table_texts: list[str] = []
@@ -95,6 +408,7 @@ def _inspect_docx(raw: bytes, plan: DocxPlanV1, *, font_status: str, warnings: l
 
 
 def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: list[str]) -> InspectionReportV1:
+    _verify_ooxml_archive_safe(raw)
     wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
     try:
         expected_names = [s.name for s in plan.sheets]
@@ -172,6 +486,7 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
 
 
 def _inspect_pptx(raw: bytes, plan: PptxPlanV1, *, font_status: str, warnings: list[str]) -> InspectionReportV1:
+    _verify_ooxml_archive_safe(raw)
     prs = pptx.Presentation(io.BytesIO(raw))
     if len(prs.slides) != len(plan.slides):
         raise ArtifactGenError(
@@ -256,6 +571,8 @@ def _inspect_pptx(raw: bytes, plan: PptxPlanV1, *, font_status: str, warnings: l
 def _inspect_pdf(raw: bytes, plan: PdfPlanV1, *, font_status: str, warnings: list[str]) -> InspectionReportV1:
     if not raw.startswith(b"%PDF-") or b"%%EOF" not in raw[-1024:]:
         raise ArtifactGenError("VERIFICATION_FAILED", "invalid PDF header or EOF trailer")
+    if _PDF_FORBIDDEN_ACTIVE_RE.search(raw):
+        raise ArtifactGenError("VERIFICATION_FAILED", "PDF contains disallowed active or external URI content")
     page_count = len(_PDF_PAGE_RE.findall(raw))
     min_expected_pages = 1 + sum(1 for b in plan.blocks if isinstance(b, PdfPageBreakBlock))
     if page_count < min_expected_pages:
@@ -263,10 +580,23 @@ def _inspect_pdf(raw: bytes, plan: PdfPlanV1, *, font_status: str, warnings: lis
             "VERIFICATION_FAILED",
             f"PDF page count {page_count} lower than expected {min_expected_pages}",
         )
+    text_chunks = _extract_pdf_text_chunks(raw)
+    joined_text = "\n".join(text_chunks)
+    if plan.title not in joined_text:
+        raise ArtifactGenError("VERIFICATION_FAILED", "PDF content stream missing planned title")
+    for blk in plan.blocks:
+        if isinstance(blk, PdfHeadingBlock) and blk.text[:40] not in joined_text:
+            raise ArtifactGenError("VERIFICATION_FAILED", "PDF content stream missing planned heading")
+        elif isinstance(blk, PdfParagraphBlock) and blk.text.splitlines()[0][:20] not in joined_text:
+            raise ArtifactGenError("VERIFICATION_FAILED", "PDF content stream missing planned paragraph")
+        elif isinstance(blk, PdfTableBlock):
+            for hdr in blk.headers[:3]:
+                if hdr[:20] not in joined_text:
+                    raise ArtifactGenError("VERIFICATION_FAILED", "PDF content stream missing planned table header")
     return InspectionReportV1(
         passed=True,
         format="pdf",
-        verifier="pdf-structure-check",
+        verifier="pdf-raw-stream-check",
         slide_count=None,
         sheet_count=None,
         paragraph_count=len(plan.blocks),
@@ -274,7 +604,7 @@ def _inspect_pdf(raw: bytes, plan: PdfPlanV1, *, font_status: str, warnings: lis
         row_counts=None,
         formula_cells=[],
         formulas_evaluated=False,
-        extracted_text_sample=[plan.title],
+        extracted_text_sample=text_chunks[:12] or [plan.title],
         numeric_values_found=[],
         required_texts_present=True,
         font_status=font_status,
@@ -285,6 +615,7 @@ def _inspect_pdf(raw: bytes, plan: PdfPlanV1, *, font_status: str, warnings: lis
         visual_preview_available=False,
         visual_preview_reason="PDF_PREVIEW_RENDERER_UNAVAILABLE",
         structured_preview=None,
+        visual_qa_performed=False,
     )
 
 

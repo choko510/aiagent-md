@@ -667,3 +667,84 @@ def test_purge_expired_does_not_wipe_other_tenant_staging_and_jail_bounds_stderr
     from aiagent_multimodal import jail_executor
 
     assert jail_executor._MAX_STDERR_BYTES == 8 * 1024
+
+
+def test_w3_mmi_metadata_encryption_rotation_file_keyring_and_db_first_orphan_gc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    import os as _os
+
+    from aiagent_multimodal.blobstore import load_key_ring_from_env
+
+    # Keyring via *_FILE works in production while inline JSON fails closed.
+    k1 = bytes.fromhex("44" * 32)
+    k2 = bytes.fromhex("55" * 32)
+    kfile = tmp_path / "mmi_keys.json"
+    kfile.write_text(_json.dumps({"active": "k1", "keys": {"k1": k1.hex(), "k2": k2.hex()}}), encoding="utf-8")
+    monkeypatch.delenv("AIAGENT_MMI_ARTIFACT_KEYS", raising=False)
+    monkeypatch.setenv("AIAGENT_MMI_ARTIFACT_KEYS_FILE", str(kfile))
+    loaded = load_key_ring_from_env(profile="production")
+    assert loaded is not None and loaded[1] == "k1" and set(loaded[0]) == {"k1", "k2"}
+
+    monkeypatch.delenv("AIAGENT_MMI_ARTIFACT_KEYS_FILE", raising=False)
+    monkeypatch.setenv("AIAGENT_MMI_ARTIFACT_KEYS", _json.dumps({"active": "k1", "keys": {"k1": k1.hex()}}))
+    with pytest.raises(MmiError) as prod_err:
+        load_key_ring_from_env(profile="production")
+    assert prod_err.value.code == "POLICY_DENIED"
+
+    limits = MmiLimits()
+    store = InMemoryStore()
+    blobs = QuarantineBlobStore(
+        tmp_path / "enc_blobs",
+        max_file_bytes=limits.max_file_bytes,
+        encryption_keys={"k1": k1, "k2": k2},
+        active_key_id="k1",
+    )
+    svc = MultimodalService(store=store, blobs=blobs, executor=InProcessParserExecutor(), limits=limits)
+    principal = _principal()
+    art_id = _upload(svc, principal)
+    job = svc.start_parse(principal, art_id, request=_request(art_id), idempotency_key="enc-job-1")
+    svc.run_job(principal, job.id)
+
+    # Raw stored outcome/document in store are encrypted envelopes, unsealed cleanly on service read.
+    raw_job = store.get_job(principal, job.id)
+    assert raw_job is not None and raw_job.metadata_encrypted is True
+    assert raw_job.outcome is not None and raw_job.outcome.get("__enc__") == "mmi-meta-v1"
+    assert raw_job.document is not None and raw_job.document.get("__enc__") == "mmi-meta-v1"
+    assert raw_job.verification_version == "1.1.0"
+    assert raw_job.verification_summary is not None and raw_job.verification_summary["anchored"] >= 1
+
+    proj = svc.get_job(principal, job.id)
+    assert proj["metadataEncrypted"] is True
+    assert proj["keyVersion"] == "k1"
+    assert "candidates" in proj["outcome"]
+    assert svc.retrieve(principal, art_id, "100")["chunks"]
+    assert svc.ask(principal, art_id, "price")["citations"]
+
+    # Rotate blob encryption key from k1 to k2 and verify DB-first orphan GC keeps live blob.
+    svc2 = MultimodalService(
+        store=store,
+        blobs=QuarantineBlobStore(
+            tmp_path / "enc_blobs",
+            max_file_bytes=limits.max_file_bytes,
+            encryption_keys={"k1": k1, "k2": k2},
+            active_key_id="k2",
+        ),
+        executor=InProcessParserExecutor(),
+        limits=limits,
+    )
+    rotated = svc2.ops_rotate_blob_key(principal, art_id)
+    assert rotated["keyVersion"] == "k2"
+
+    orphan_blob = blobs._blobs / principal.tenant_id / f"{uuid.uuid4()}.bin"
+    orphan_blob.parent.mkdir(parents=True, exist_ok=True)
+    orphan_blob.write_bytes(b"stale")
+    _os.utime(orphan_blob, (0, 0))
+    removed = svc2.ops_gc_orphan_blobs(tenant_id=principal.tenant_id, min_age_seconds=60)
+    assert removed == 1
+    assert not orphan_blob.exists()
+    raw_art = store.get_artifact(principal, art_id)
+    assert (
+        raw_art is not None and svc2.blobs.read(raw_art.storage_key, raw_art.content_sha256, raw_art.byte_length) == CSV
+    )

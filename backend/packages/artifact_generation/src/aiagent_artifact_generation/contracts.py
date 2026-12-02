@@ -370,7 +370,7 @@ class PptxPlanV1(_StrictModel):
     aspectRatio: Literal["16:9"] = "16:9"
     language: str = Field(default="ja", min_length=2, max_length=16)
     fontFamily: str | None = Field(default=None, max_length=64)
-    deckBackend: Literal["python-pptx", "deckcraft-mcp"] = "python-pptx"
+    deckBackend: Literal["python-pptx", "deckcraft-mcp", "auto"] = "python-pptx"
     slides: list[PptxSlideSpec] = Field(min_length=1, max_length=100)
 
 
@@ -509,6 +509,22 @@ _PLAN_BY_FORMAT: dict[ArtifactFormat, type[BaseModel]] = {
 }
 
 
+def _scan_plan_strings(obj: Any) -> None:
+    if isinstance(obj, str):
+        if _DANGEROUS_HTML_RE.search(obj) or re.search(r"(?:file|javascript|vbscript|data)\s*:", obj, re.IGNORECASE):
+            raise ArtifactGenError("POLICY_DENIED", "plan contains disallowed active content or URI scheme")
+        if re.search(r"<\s*img\b[^>]*\bsrc\s*=", obj, re.IGNORECASE):
+            raise ArtifactGenError("EXTERNAL_URL_FORBIDDEN", "plan must not embed external image tags")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in {"imageurl", "image_url", "src", "href", "externalurl", "external_url"}:
+                raise ArtifactGenError("EXTERNAL_URL_FORBIDDEN", f"external image/URL field forbidden: {k}")
+            _scan_plan_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _scan_plan_strings(item)
+
+
 def validate_plan(fmt: ArtifactFormat, raw_plan: dict[str, Any]) -> TypedPlan:
     """Validate raw plan dict against the strict format-specific plan schema."""
     if not isinstance(raw_plan, dict):
@@ -527,6 +543,7 @@ def validate_plan(fmt: ArtifactFormat, raw_plan: dict[str, Any]) -> TypedPlan:
         raise
     except Exception as exc:
         raise ArtifactGenError("INVALID_PLAN", f"invalid {fmt} plan: {exc}") from exc
+    _scan_plan_strings(validated.model_dump(mode="json"))
     return validated  # type: ignore[return-value]
 
 
@@ -662,6 +679,7 @@ class InspectionReportV1:
     visual_preview_available: bool
     visual_preview_reason: str | None
     structured_preview: dict[str, Any] | None = None
+    visual_qa_performed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -685,6 +703,7 @@ class InspectionReportV1:
             "previewReason": self.preview_reason,
             "visualPreviewAvailable": self.visual_preview_available,
             "visualPreviewReason": self.visual_preview_reason,
+            "visualQaPerformed": self.visual_qa_performed,
             "structuredPreview": self.structured_preview,
         }
 
@@ -712,6 +731,7 @@ class InspectionReportV1:
             visual_preview_available=bool(data.get("visualPreviewAvailable", False)),
             visual_preview_reason=data.get("visualPreviewReason"),
             structured_preview=data.get("structuredPreview"),
+            visual_qa_performed=bool(data.get("visualQaPerformed", False)),
         )
 
 

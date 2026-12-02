@@ -381,16 +381,32 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
-    # Real WSS local-device drivers remain unwired in the normal runtime factory (foundation_disabled / M1 / R2-02);
-    # fixture/driver tests inject DeviceExecutor(db, dispatcher=...) directly.
-    from .device_executor import device_real_drivers_enabled
+    from .device_dispatch import DeviceAuthoritySigner, RpcDeviceDispatcher
+    from .device_executor import DeviceExecutor, device_real_drivers_enabled
 
-    _dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+    dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+    dev_endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
+    if db is not None and dev_ok and dev_endpoint:
+        dev_rpc_key = secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
+        assert dev_rpc_key is not None
+        auth_seed = secret("AIAGENT_DEVICE_AUTHORITY_SIGNING_KEY", required=False)
+        signer = (
+            DeviceAuthoritySigner.from_seed_bytes(bytes.fromhex(auth_seed.reveal()))
+            if auth_seed is not None
+            else DeviceAuthoritySigner()
+        )
+        out["device"] = DeviceExecutor(
+            db,
+            dispatcher=RpcDeviceDispatcher(dev_endpoint, bytes.fromhex(dev_rpc_key.reveal())),
+            signer=signer,
+        )
 
     from aiagent_web_extraction.service import web_extraction_availability_decision
 
     webext_ok, _ = web_extraction_availability_decision(profile=config.profile())
+    web_exec: Any = None
     if webext_ok:
+        from .browser_executor import BrowserSessionExecutor
         from .extraction_executor import WebExtractionToolExecutor
 
         web_exec = WebExtractionToolExecutor(db)
@@ -398,6 +414,9 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         http_fetch = out.get("http_fetch")
         if isinstance(http_fetch, HttpFetchExecutor):
             http_fetch.artifact_sink = web_exec.record_fetch_response
+        browser_exec = out.get("browser_fixture")
+        if isinstance(browser_exec, BrowserSessionExecutor):
+            browser_exec.artifact_sink = web_exec.record_browser_snapshot
 
     from aiagent_artifact_generation.contracts import artgen_availability_decision
 
@@ -415,7 +434,7 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .connector_executor import ConnectorToolExecutor
 
         crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
-        out["connector"] = ConnectorToolExecutor(db, proxy_url=proxy_url, crypto=crypto)
+        out["connector"] = ConnectorToolExecutor(db, proxy_url=proxy_url, crypto=crypto, sentinel=sentinel)
 
     from aiagent_intelligence import intelligence_availability_decision
 
@@ -423,5 +442,8 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
     if intel_ok and db is not None:
         from .intelligence_executor import IntelligenceToolExecutor
 
-        out["intelligence"] = IntelligenceToolExecutor(db)
+        out["intelligence"] = IntelligenceToolExecutor(
+            db,
+            web_artifact_store=web_exec.service.store if web_exec is not None else None,
+        )
     return out

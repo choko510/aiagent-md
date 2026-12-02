@@ -254,7 +254,7 @@ class PostgresIntelligenceStore:
                 " (tenant_id, id, owner_user_id, workspace_id, source_id, listing_id,"
                 "  extractor_revision, entity_kind, record_json, evidence_ref_json, fetched_at)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (tenant_id, owner_user_id, source_id, listing_id, extractor_revision) DO NOTHING",
+                " ON CONFLICT (tenant_id, owner_user_id, workspace_id, source_id, listing_id, extractor_revision) DO NOTHING",
                 (
                     principal.tenant_id,
                     str(uuid7()),
@@ -289,7 +289,7 @@ class PostgresIntelligenceStore:
                 " (tenant_id, id, owner_user_id, workspace_id, canonical_entity_id, entity_kind,"
                 "  pair_key, revision, status, decision, mapping_json, supersedes_mapping_id, created_by)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (tenant_id, owner_user_id, pair_key, revision) DO NOTHING",
+                " ON CONFLICT (tenant_id, owner_user_id, workspace_id, pair_key, revision) DO NOTHING",
                 (
                     principal.tenant_id,
                     mapping.mapping_id,
@@ -363,13 +363,14 @@ class PostgresIntelligenceStore:
             )
             c.execute(
                 "UPDATE agent.intel_entity_mappings SET status=%s, mapping_json=%s, updated_at=now()"
-                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND revision=%s",
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s AND revision=%s",
                 (
                     mark_old_status,
                     Jsonb(old_obj.model_dump(mode="json")),
                     principal.tenant_id,
                     mapping_id,
                     principal.owner_user_id,
+                    principal.workspace_id,
                     expected_revision,
                 ),
             )
@@ -404,7 +405,7 @@ class PostgresIntelligenceStore:
                 "INSERT INTO agent.intel_reliability_receipts"
                 " (tenant_id, id, owner_user_id, workspace_id, source_key_digest, attempt_id, outcome, receipt_json, fetched_at)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (tenant_id, owner_user_id, source_key_digest, attempt_id) DO NOTHING",
+                " ON CONFLICT (tenant_id, owner_user_id, workspace_id, source_key_digest, attempt_id) DO NOTHING",
                 (
                     principal.tenant_id,
                     str(uuid7()),
@@ -446,7 +447,7 @@ class PostgresIntelligenceStore:
                 "INSERT INTO agent.intel_assessments"
                 " (tenant_id, id, owner_user_id, workspace_id, kind, entity_id, mapping_revision, input_digest, status, payload_json)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (tenant_id, owner_user_id, kind, input_digest) DO NOTHING",
+                " ON CONFLICT (tenant_id, owner_user_id, workspace_id, kind, input_digest) DO NOTHING",
                 (
                     principal.tenant_id,
                     assessment_id,
@@ -533,7 +534,8 @@ class PostgresIntelligenceStore:
                 " VALUES (%s,%s,%s,%s,%s,1,%s,%s,%s)"
                 " ON CONFLICT (tenant_id, id) DO UPDATE SET"
                 "   status=EXCLUDED.status, outcome_json=EXCLUDED.outcome_json, updated_at=now()"
-                " WHERE agent.intel_radar_plans.owner_user_id=EXCLUDED.owner_user_id",
+                " WHERE agent.intel_radar_plans.owner_user_id=EXCLUDED.owner_user_id"
+                "   AND agent.intel_radar_plans.workspace_id=EXCLUDED.workspace_id",
                 (
                     principal.tenant_id,
                     plan_id,
