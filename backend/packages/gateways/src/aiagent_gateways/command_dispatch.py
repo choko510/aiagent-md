@@ -12,7 +12,7 @@ from typing import Any, cast
 from aiagent_core import config, control
 from aiagent_core.db import Database
 from aiagent_development.code_intelligence.git_proof import GitTreeProof
-from aiagent_development.code_intelligence.projection import ProjectionManifest
+from aiagent_development.code_intelligence.projection import ProjectionManifest, projection_manifest_digest
 from aiagent_development.code_intelligence.projection_stream import ProjectionStreamReceipt
 from aiagent_development.ntlint_recipe import NtlintDryRunRecipe, validate_ntlint_dry_run_recipe
 from aiagent_development.workspace_authority import PreparedExecution, prepare_execution
@@ -47,11 +47,20 @@ class AuthorizedCommandExecutor:
         private_parent: Path,
         *,
         timeout_seconds: float = 40.0,
+        ntlint_dry_run: NtlintDryRunRecipe | None = None,
     ) -> None:
         if config.profile() == "production":
             raise RuntimeError("command execution requires production toolchain attestation")
         if not 0 < timeout_seconds <= 40 or len(receipt_key) < 32:
             raise ValueError("invalid command executor configuration")
+        if ntlint_dry_run is not None:
+            validate_ntlint_dry_run_recipe(ntlint_dry_run)
+            if (
+                manifest.policy != "ntlint-selected-v1"
+                or ntlint_dry_run.manifest_sha256 != projection_manifest_digest(manifest)
+                or set(ntlint_dry_run.argv[4:-5]) != {item.path for item in manifest.files}
+            ):
+                raise ValueError("ntlint dry-run scope mismatch")
         self._db, self._claim, self._snapshot_id, self._recipe_id = db, claim, snapshot_id, recipe_id
         self._lifecycle, self._manifest, self._receipt, self._proof, self._chunks = (
             lifecycle,
@@ -62,6 +71,7 @@ class AuthorizedCommandExecutor:
         )
         self._endpoint, self._rpc_key, self._ticket_key, self._grant_key = endpoint, rpc_key, ticket_key, grant_key
         self._receipt_key, self._private_parent, self._timeout = receipt_key, private_parent, timeout_seconds
+        self._ntlint_dry_run = ntlint_dry_run
         self.context: dict[str, Any] = {}
 
     def destination(self) -> None:
@@ -83,6 +93,11 @@ class AuthorizedCommandExecutor:
         attempt = ctx.get("attempt_id")
         if not isinstance(attempt, str) or not attempt:
             raise ExecutorFailed("command attempt missing")
+        if self._ntlint_dry_run is not None and args != {
+            "argv": list(self._ntlint_dry_run.argv),
+            "cwdRelative": ".",
+        }:
+            raise ExecutorFailed("ntlint dry-run request mismatch")
         deadline = time.monotonic() + self._timeout
         try:
             prepared = cast(
@@ -107,6 +122,7 @@ class AuthorizedCommandExecutor:
                 self._receipt_key,
                 self._private_parent,
                 deadline=deadline,
+                ntlint_dry_run=self._ntlint_dry_run,
             )
         except asyncio.CancelledError:
             raise
@@ -140,7 +156,11 @@ class AuthorizedCommandExecutor:
                 return None
             execution_id, receipt_id = str(rows[0]["execution_id"]), str(rows[0]["receipt_id"])
             payload, digest = self._lifecycle.fetch_command_receipt(
-                execution_id, receipt_id, self._receipt_key, deadline=time.monotonic() + 5
+                execution_id,
+                receipt_id,
+                self._receipt_key,
+                deadline=time.monotonic() + 5,
+                ntlint_dry_run=self._ntlint_dry_run,
             )
             return {
                 "sent": True,

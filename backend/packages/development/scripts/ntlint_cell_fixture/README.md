@@ -58,11 +58,14 @@ production DB admission, full toolchain/image attestation, a separate VM, or
 production provider egress. Keep this fixture offline and do not mount private source.
 
 `backend/tests/test_ntlint_dry_run_e2e.py` additionally exercises canonical DB
-admission, transfer, receipt persistence and re-fetch with disposable PostgreSQL
-and synthetic grants. Set `AIAGENT_NTLINT_PG_E2E=1` and `AIAGENT_TEST_PG_URL`
-to a disposable PostgreSQL superuser URL, then run that test inside the
-privileged fixture with the backend test dependencies available. Its zero-test
-snapshot must return `NO_TESTS`; it is not a test or review gate.
+admission, the opt-in `AuthorizedCommandExecutor`, transfer, receipt persistence,
+reconciliation and re-fetch with disposable PostgreSQL and synthetic grants.
+Set `AIAGENT_NTLINT_PG_E2E=1` and `AIAGENT_TEST_PG_URL` to a disposable
+PostgreSQL superuser URL, then run that test inside the privileged fixture with
+the backend test dependencies available. It checks both `NO_TESTS` and an
+estimate for a synthetic test. `NtlintDryRunReceiptReader.read` returns the
+advisory estimate; the ordinary command receipt reader rejects that receipt.
+This is not a test or review gate and no Development API endpoint is wired.
 
 ## Offline CLI/JSONL compatibility
 

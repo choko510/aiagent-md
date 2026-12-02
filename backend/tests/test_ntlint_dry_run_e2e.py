@@ -18,10 +18,12 @@ from aiagent_development.code_intelligence.projection import prepare_projection
 from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
 from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
 from aiagent_development.ntlint_toolchain import measure_ntlint_toolchain
-from aiagent_gateways.command_dispatch import dispatch_command
+from aiagent_gateways.command_dispatch import AuthorizedCommandExecutor
+from aiagent_gateways.command_receipt_reader import NtlintDryRunReceiptReader
 from aiagent_gateways.execution_artifacts import ExecutionArtifactError
 from aiagent_gateways.execution_capture_proof import HmacCaptureVerifier
 from aiagent_gateways.execution_lifecycle import ExecutionLifecycle
+from aiagent_gateways.executors import ExecutorFailed
 from aiagent_sandbox.command_execution import command_registration_factory
 from aiagent_sandbox.source_rpc import SourceSessions
 from aiagent_sandbox.supervisor import Limits, Supervisor, serve
@@ -37,7 +39,9 @@ pytestmark = [
 ]
 
 
-def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path):
+@pytest.mark.parametrize("has_tests", [False, True])
+def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path, monkeypatch, has_tests):
+    monkeypatch.setenv("AIAGENT_NTLINT_ARTIFACT_E2E", "1" if has_tests else "0")
     setup = request.getfixturevalue("_verified_setup")
     claim, binding_id, old_manifest, git_proof, _, _, parent = setup
     git = shutil.which("git")
@@ -89,9 +93,12 @@ def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path)
                         if (root / "supervisor.sock").exists():
                             break
                         await asyncio.sleep(0.01)
-                    return await dispatch_command(
+                    executor = AuthorizedCommandExecutor(
+                        dbs["tool_gateway"],
+                        claim,
+                        prepared.snapshot_id,
+                        prepared.recipe_id,
                         lifecycle,
-                        prepared,
                         manifest,
                         source_receipt,
                         git_proof,
@@ -102,20 +109,43 @@ def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path)
                         b"g" * 32,
                         b"c" * 32,
                         gateway,
-                        deadline=time.monotonic() + 30,
+                        timeout_seconds=30,
                         ntlint_dry_run=recipe,
                     )
+                    effect_key = f"{claim.tenant_id}:{prepared.intent_id}"
+                    executor.context[effect_key] = {
+                        "tenant_id": claim.tenant_id,
+                        "owner_user_id": claim.owner_user_id,
+                        "task_id": claim.task_id,
+                        "run_id": claim.run_id,
+                        "goal_revision": claim.goal_revision,
+                        "lease_epoch": claim.lease_epoch,
+                        "worker_ref": claim.worker_ref,
+                        "attempt_id": prepared.attempt_id,
+                        "intent_id": prepared.intent_id,
+                    }
+                    with pytest.raises(ExecutorFailed, match="request mismatch"):
+                        await executor.execute(effect_key, {"argv": ["/bin/true"], "cwdRelative": "."}, None)
+                    result = await executor.execute(effect_key, {"argv": list(recipe.argv), "cwdRelative": "."}, None)
+                    reconciled = await executor.query(effect_key)
+                    assert reconciled is not None and reconciled["commandResult"] == result
+                    return result
                 finally:
                     server.cancel()
                     await asyncio.gather(server, return_exceptions=True)
 
             with ThreadPoolExecutor(max_workers=1) as pool:
-                receipt_id, payload, digest = pool.submit(lambda: asyncio.run(exercise())).result(timeout=45)
-            assert payload["ntlint_dry_run"]["status"] == "NO_TESTS"
+                result = pool.submit(lambda: asyncio.run(exercise())).result(timeout=45)
+            receipt_id, digest = result["receiptId"], result["bodySha256"]
             loaded, loaded_digest = lifecycle.fetch_command_receipt(
                 prepared.id, receipt_id, b"c" * 32, deadline=time.monotonic() + 10, ntlint_dry_run=recipe
             )
-            assert loaded == payload and loaded_digest == digest
+            expected_status = "ESTIMATED" if has_tests else "NO_TESTS"
+            assert loaded["ntlint_dry_run"]["status"] == expected_status and loaded_digest == digest
+            estimate_reader = NtlintDryRunReceiptReader(lifecycle, b"c" * 32, recipe)
+            estimate, estimate_digest = estimate_reader.read(prepared.id, receipt_id)
+            assert not callable(estimate_reader) and estimate.status == expected_status and estimate_digest == digest
+            assert (estimate.tests > 0) == has_tests
             with pytest.raises(ExecutionArtifactError, match="COMMAND_RECEIPT_INVALID"):
                 lifecycle.fetch_command_receipt(prepared.id, receipt_id, b"c" * 32, deadline=time.monotonic() + 10)
 
