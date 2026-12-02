@@ -243,8 +243,13 @@ class _MemoryRegistry:
     async def lookup_receipt(
         self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
     ) -> dict[str, Any] | None:
-        del owner_user_id, device_id
-        return self.receipts.get((tenant_id, tool_intent_id))
+        cached = self.receipts.get((tenant_id, tool_intent_id))
+        if cached is not None:
+            return dict(cached)
+        chan = self.channels.get((tenant_id, owner_user_id, device_id))
+        if chan is None:
+            return None
+        return await chan.query_receipt(tool_intent_id)
 
     async def dispatch_to_device(
         self,
@@ -757,8 +762,8 @@ def test_r2_a2_wss_receipt_lookup_preserves_signed_envelope_when_cache_empty(tmp
                     "device.lookup_receipt",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": device_id, "toolIntentId": "int-1"},
                 )
-                assert res_ok["found"] is True
-                entry = res_ok["entry"]
+                entry = res_ok["receipt"]
+                assert isinstance(entry, dict)
                 assert entry["receipt"] == "devrec-wss-ok"
                 assert entry["dispatchId"] == "disp-wss-1"
                 assert (
@@ -767,7 +772,7 @@ def test_r2_a2_wss_receipt_lookup_preserves_signed_envelope_when_cache_empty(tmp
                 assert isinstance(entry["receiptSignatureHex"], str) and len(entry["receiptSignatureHex"]) == 128
 
                 # Forged signature over WSS RECEIPT_RESULT MUST NOT be returned as found
-                registry._receipts.clear()
+                registry.receipts.clear()
                 res_bad = await _rpc_call(
                     "127.0.0.1",
                     rpc_srv.port,
@@ -776,7 +781,7 @@ def test_r2_a2_wss_receipt_lookup_preserves_signed_envelope_when_cache_empty(tmp
                     "device.lookup_receipt",
                     {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": device_id, "toolIntentId": "int-2"},
                 )
-                assert res_bad["found"] is False
+                assert res_bad["receipt"] is None
 
                 await client_task
         finally:
