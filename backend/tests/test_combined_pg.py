@@ -51,17 +51,17 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v41_and_role_grants(pg: PgEnv) -> None:
     del pg
     env = make_database("aiagent_v28_40")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == [40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
+        assert migrate.down(env.owner, 28) == list(range(41, 28, -1))
         upgraded = migrate.up(env.owner)
-        assert upgraded == [29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
-        assert migrate.down(env.owner, 32) == [40, 39, 38, 37, 36, 35, 34, 33]
-        assert migrate.up(env.owner) == [33, 34, 35, 36, 37, 38, 39, 40]
-        assert migrate.APP_SCHEMA_VERSION == 40
+        assert upgraded == list(range(29, 42))
+        assert migrate.down(env.owner, 32) == list(range(41, 32, -1))
+        assert migrate.up(env.owner) == list(range(33, 42))
+        assert migrate.APP_SCHEMA_VERSION == 41
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -80,6 +80,7 @@ def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
                 (38, "event_ingestion"),
                 (39, "next_wave_hardening"),
                 (40, "next_wave_r2_hardening"),
+                (41, "ntlint_channel"),
             ]
         # Verify least-privilege role connections succeed against migrated 0029..0040 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):

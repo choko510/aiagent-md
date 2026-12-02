@@ -190,6 +190,26 @@ class ExecutionLifecycle:
             raise ExecutionArtifactError("SOURCE_SESSION_DENIED") from exc
         return sign_source_ticket(ticket_key, payload)
 
+    def consume_ntlint_channel(self, prepared: PreparedExecution, session_id: str, *, deadline: float) -> None:
+        """Consume the issued session once under its live execution fence.
+
+        This is only replay protection. It does not approve disclosure, authorize
+        egress, reserve spend, or validate the request's source contents.
+        """
+        _deadline(deadline)
+        require_uuid7(prepared.id, "execution id")
+        require_uuid7(session_id, "source session id")
+        workspace = self._workspace(deadline)
+        try:
+            with self._db.tx(tenant=self._claim.tenant_id) as c:
+                _db_deadline(c, deadline)
+                c.execute(
+                    "SELECT agent.ntlint_consume_source_channel(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (*self._scope(workspace, prepared.id), prepared.binding_sha256, session_id),
+                )
+        except psycopg.Error as exc:
+            raise ExecutionArtifactError("NTLINT_CHANNEL_UNAVAILABLE") from exc
+
     def finish(self, execution_id: str, capture_fd: int, proof: bytes, *, deadline: float) -> None:
         """Record only the bytes and binding authenticated by the capture verifier."""
         _deadline(deadline)

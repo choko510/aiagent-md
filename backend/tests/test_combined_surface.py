@@ -23,7 +23,7 @@ from aiagent_runtime.agent import (
 )
 
 
-def test_migrations_sequential_0001_to_0040() -> None:
+def test_migrations_sequential_0001_to_0041() -> None:
     mig_dir = migrate.default_dir()
     files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
     ups: dict[int, str] = {}
@@ -37,8 +37,8 @@ def test_migrations_sequential_0001_to_0040() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 40
-    expected = list(range(1, 41))
+    assert migrate.APP_SCHEMA_VERSION == 41
+    expected = list(range(1, 42))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -54,6 +54,7 @@ def test_migrations_sequential_0001_to_0040() -> None:
     assert ups[38] == "event_ingestion"
     assert ups[39] == "next_wave_hardening"
     assert ups[40] == "next_wave_r2_hardening"
+    assert ups[41] == "ntlint_channel"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
