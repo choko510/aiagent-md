@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -13,6 +15,8 @@ from aiagent_domain import uuid7
 from aiagent_gateways.execution_artifacts import ExecutionArtifactError
 from aiagent_gateways.execution_capture_proof import HmacCaptureVerifier
 from aiagent_gateways.execution_lifecycle import ExecutionLifecycle
+from aiagent_gateways.ntlint_channel_dispatch import serve_execution_ntlint_channel
+from aiagent_sandbox.ntlint_channel import NtlintChannelClient, NtlintChannelContext, NtlintChannelError
 from psycopg.errors import InsufficientPrivilege
 from test_verified_workspace_pg import prepared_execution_fixture
 from test_verified_workspace_pg import verified_setup as _verified_setup  # noqa: F401
@@ -91,5 +95,58 @@ def test_channel_consumption_is_scoped_expiring_and_one_shot(dbs, request):
             assert sorted(pool.map(lambda _: attempt(), range(2))) == ["consumed", "denied"]
         with pytest.raises(ExecutionArtifactError, match="NTLINT_CHANNEL_UNAVAILABLE"):
             consume()
+
+    prepared_execution_fixture(dbs, setup, on_prepared=check)
+
+
+def test_authenticated_channel_uses_canonical_one_shot_fence(dbs, request):
+    setup = request.getfixturevalue("_verified_setup")
+    _, _, manifest, _, receipt, _, _ = setup
+
+    def check(claim, prepared, _snapshot, _parent):
+        db = dbs["tool_gateway"]
+        lifecycle = ExecutionLifecycle(db, claim, HmacCaptureVerifier(db, b"c" * 32))
+        ticket = lifecycle.issue_source_session(prepared, manifest, receipt, b"t" * 32, deadline=time.monotonic() + 20)
+        context = NtlintChannelContext.from_ticket(b"t" * 32, ticket)
+        seen = []
+
+        async def exercise():
+            async def send(body):
+                seen.append(body)
+                return "{}"
+
+            for index in (-1, 0, 1):
+                left, right = socket.socketpair()
+                left.setblocking(False)
+                right.setblocking(False)
+                (sr, sw), (cr, cw) = await asyncio.open_connection(sock=left), await asyncio.open_connection(sock=right)
+                revoked, deadline = asyncio.Event(), time.monotonic() + 10
+                server = asyncio.create_task(
+                    serve_execution_ntlint_channel(
+                        sr,
+                        sw,
+                        lifecycle=lifecycle,
+                        prepared=replace(prepared, binding_sha256="f" * 64) if index == -1 else prepared,
+                        ticket_key=b"t" * 32,
+                        ticket=ticket,
+                        send=send,
+                        active=lambda: True,
+                        revoked=revoked,
+                        deadline=deadline,
+                    )
+                )
+                client = NtlintChannelClient(cr, cw, context, active=lambda: True, revoked=revoked, deadline=deadline)
+                if index == 0:
+                    assert await client.send(b"synthetic") == "{}"
+                else:
+                    with pytest.raises(NtlintChannelError):
+                        await client.send(b"replay")
+                await client.close()
+                await server
+                assert revoked.is_set() == (index != 0)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lambda: asyncio.run(exercise())).result(timeout=25)
+        assert seen == [b"synthetic"]
 
     prepared_execution_fixture(dbs, setup, on_prepared=check)
