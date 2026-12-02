@@ -112,10 +112,17 @@ def _supervised_mock_scan(
                                 active=authority,
                                 revoked=revoked,
                                 deadline=deadline,
+                                allow_plaintext_fixture=True,
                             )
                         )
                         client = NtlintChannelClient(
-                            cr, cw, context, active=authority, revoked=revoked, deadline=deadline
+                            cr,
+                            cw,
+                            context,
+                            active=authority,
+                            revoked=revoked,
+                            deadline=deadline,
+                            allow_plaintext_fixture=True,
                         )
                         bridge = asyncio.create_task(
                             serve_ntlint_bridge(

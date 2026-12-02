@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiagent_development.workspace_authority import PreparedExecution
-from aiagent_sandbox.ntlint_channel import NtlintChannelContext, serve_ntlint_channel
+from aiagent_sandbox.ntlint_channel import NtlintChannelContext, require_ntlint_tls, serve_ntlint_channel
 from aiagent_sandbox.source_ticket import verify_source_ticket
 
 from .execution_lifecycle import ExecutionLifecycle
@@ -30,9 +30,11 @@ async def serve_execution_ntlint_channel(
     active: Callable[[], bool],
     revoked: asyncio.Event,
     deadline: float,
+    allow_plaintext_fixture: bool = False,
 ) -> None:
     """Fence the first authenticated frame in PostgreSQL before invoking send."""
     try:
+        require_ntlint_tls(writer, server_side=True, allow_plaintext_fixture=allow_plaintext_fixture)
         payload = verify_source_ticket(ticket_key, ticket)
         if (
             payload["execution"] != prepared.id

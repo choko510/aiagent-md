@@ -315,6 +315,7 @@ def test_real_cli_uses_framed_bridge_and_stops_on_unknown(tmp_path: Path, monkey
                             active=lambda: True,
                             revoked=revoked,
                             deadline=deadline,
+                            allow_plaintext_fixture=True,
                         )
                         bridge = asyncio.create_task(
                             serve_ntlint_bridge(reader, writer, send=client.send, revoked=revoked, deadline=deadline)

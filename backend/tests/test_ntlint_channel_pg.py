@@ -99,7 +99,8 @@ def test_channel_consumption_is_scoped_expiring_and_one_shot(dbs, request):
     prepared_execution_fixture(dbs, setup, on_prepared=check)
 
 
-def test_authenticated_channel_uses_canonical_one_shot_fence(dbs, request):
+def test_authenticated_channel_uses_canonical_one_shot_fence(dbs, request, monkeypatch):
+    monkeypatch.setenv("AIAGENT_NTLINT_BRIDGE_FIXTURE", "1")
     setup = request.getfixturevalue("_verified_setup")
     _, _, manifest, _, receipt, _, _ = setup
 
@@ -133,9 +134,18 @@ def test_authenticated_channel_uses_canonical_one_shot_fence(dbs, request):
                         active=lambda: True,
                         revoked=revoked,
                         deadline=deadline,
+                        allow_plaintext_fixture=True,
                     )
                 )
-                client = NtlintChannelClient(cr, cw, context, active=lambda: True, revoked=revoked, deadline=deadline)
+                client = NtlintChannelClient(
+                    cr,
+                    cw,
+                    context,
+                    active=lambda: True,
+                    revoked=revoked,
+                    deadline=deadline,
+                    allow_plaintext_fixture=True,
+                )
                 if index == 0:
                     assert await client.send(b"synthetic") == "{}"
                 else:

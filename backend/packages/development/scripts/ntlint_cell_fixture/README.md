@@ -138,7 +138,8 @@ For the additional sender/Credential Broker/proxy fixture path, add
 dependencies at image build time; it is not a production image. Its authority, permit issuer, Provider and
 credential are synthetic. The fixture also runs the bridge through a ticket-bound
 MAC/nonce channel over a local socketpair, with an in-memory one-shot consumer.
-That channel authenticates frames but does not encrypt them. A real cross-VM
-deployment still requires a confidential transport, durable one-shot session
-consumption and canonical approval/budget enforcement. This test does not
-authorize an external scan.
+The fixture explicitly allows plaintext socketpairs in the test profile. The
+client and execution dispatcher otherwise require mutually authenticated TLS,
+verified peer certificates and client hostname checking. A local TLS test
+covers the handshake; cross-VM certificate provisioning and deployment remain
+unwired. Canonical approval and budget enforcement are also still required.

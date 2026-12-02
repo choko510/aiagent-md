@@ -20,6 +20,12 @@ from aiagent_sandbox.ntlint_channel import (
 from aiagent_sandbox.source_ticket import sign_source_ticket
 
 
+@pytest.fixture(autouse=True)
+def plaintext_test_fixture(monkeypatch):
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_NTLINT_BRIDGE_FIXTURE", "1")
+
+
 def context(*, expires=None):
     payload = {
         "version": 1,
@@ -84,7 +90,13 @@ async def test_bound_channel_preserves_order_and_hides_key_in_repr():
         )
     )
     client = NtlintChannelClient(
-        client_reader, client_writer, ctx, active=lambda: True, revoked=revoked, deadline=deadline
+        client_reader,
+        client_writer,
+        ctx,
+        active=lambda: True,
+        revoked=revoked,
+        deadline=deadline,
+        allow_plaintext_fixture=True,
     )
     assert await client.send(b"one") == '{"ok":true}'
     assert await client.send(b"two") == '{"ok":true}'
@@ -182,7 +194,9 @@ async def test_consumed_session_cannot_reconnect():
                 sr, sw, ctx, consume=consume, send=send, active=lambda: True, revoked=revoked, deadline=deadline
             )
         )
-        client = NtlintChannelClient(cr, cw, ctx, active=lambda: True, revoked=revoked, deadline=deadline)
+        client = NtlintChannelClient(
+            cr, cw, ctx, active=lambda: True, revoked=revoked, deadline=deadline, allow_plaintext_fixture=True
+        )
         if index == 0:
             assert await client.send(b"one") == "{}"
         else:
@@ -209,7 +223,9 @@ async def test_forged_response_is_rejected():
         await sw.wait_closed()
 
     server = asyncio.create_task(fake_server())
-    client = NtlintChannelClient(cr, cw, ctx, active=lambda: True, revoked=revoked, deadline=time.monotonic() + 5)
+    client = NtlintChannelClient(
+        cr, cw, ctx, active=lambda: True, revoked=revoked, deadline=time.monotonic() + 5, allow_plaintext_fixture=True
+    )
     with pytest.raises(NtlintChannelError):
         await client.send(b"one")
     assert revoked.is_set()
@@ -238,7 +254,9 @@ async def test_concurrent_requests_revoke_instead_of_queueing():
             sr, sw, ctx, consume=consume, send=send, active=lambda: True, revoked=revoked, deadline=deadline
         )
     )
-    client = NtlintChannelClient(cr, cw, ctx, active=lambda: True, revoked=revoked, deadline=deadline)
+    client = NtlintChannelClient(
+        cr, cw, ctx, active=lambda: True, revoked=revoked, deadline=deadline, allow_plaintext_fixture=True
+    )
     first = asyncio.create_task(client.send(b"one"))
     await asyncio.wait_for(entered.wait(), 5)
     with pytest.raises(NtlintChannelError, match="CONCURRENT"):

@@ -36,7 +36,7 @@ CLI の model は `jev-latest` alias で、公式 response の `model` は alias
 
 test-only fixture では、固定 CLI の `fetch` を接続済み Unix socket の framed bridge に限定する runner を追加した。資格情報は Cell に渡さず、障害時は汎用の非再試行応答と revocation で process group を停止する。実 CLI → Supervisor → socket → 単発送信部品 → 合成 Credential Broker／Sentinel／proxy → JSONL と、通信結果 UNKNOWN 時の停止を network-none Docker で確認した（2 passed）。Supervisor の descriptor 引渡しは test profile 専用で RPC から指定できず、通信相手・VM 間 channel の認証、canonical approval、永続 budget/replay fence、実 Provider は未接続。この試験を production scan と見なさない。
 
-Source Broker の署名済み ticket と実行 binding から導出する専用鍵で、既存 RPC の MAC・nonce を使う順序付き channel を追加し、上記 fixture の socketpair に接続した。改ざん、別 session、順序違反、nonce replay、偽 response、失効、同時要求を拒否する。認証のみで暗号化は提供せず、永続一回限りの session 消費も呼出側の必須契約である。試験の consumer はメモリ内 mock で、confidential な VM 間 transport、canonical DB 消費、実 Provider への接続は未実装。
+Source Broker の署名済み ticket と実行 binding から導出する専用鍵で、既存 RPC の MAC・nonce を使う順序付き channel を追加した。改ざん、別 session、順序違反、nonce replay、偽 response、失効、同時要求を拒否する。Client と execution dispatcher は相互 TLS と検証済み peer を既定で要求し、平文は明示的な test fixture のみ許可する。DB の一回限りの session 消費を dispatcher に接続し、ローカル TLS と DB fixture で検証した。VM 間の証明書配備・接続、canonical disclosure/budget authority、実 Provider は未接続。
 
 上流 0.1.1 の [run.ts](https://github.com/L4Ph/ntlint/blob/b8b80dc4e14d6399a86842760b33befde8fcb0ae/packages/core/src/run.ts) と固定 npm package は、`file` arm の cache key にはファイル全文を使う一方、実 request の `state` を空文字にしている。ネットワーク遮断下の合成 Provider でも `bare` と `file` の両方でこれを観測し、両方がテスト本文を `questions` に含むことを確認した。文書・意図と実装の差異であり、実装全文が送られると断定できず、上流仕様どおりの文脈付き解析も確認できない。将来の修正や test 内の実装内容に備え、`file` 承認は実装ソースを含み得る広い開示範囲を維持する。
 

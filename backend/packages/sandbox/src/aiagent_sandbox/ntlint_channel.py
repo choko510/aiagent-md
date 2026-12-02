@@ -1,9 +1,8 @@
 """Session-bound authenticated ntlint request channel; no listener or authority.
 
 Frames reuse the existing RPC MAC/nonce format and a key derived from the
-one-shot Source Broker ticket. The transport authenticates, but does not
-encrypt, payloads. A trusted caller must supply a confidential cross-VM
-transport, durable one-shot session consumption, and live Run authority.
+one-shot Source Broker ticket. Production callers must supply a mutually
+authenticated TLS transport, durable one-shot consumption and live authority.
 """
 
 from __future__ import annotations
@@ -13,6 +12,8 @@ import base64
 import hmac
 import json
 import math
+import os
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -41,6 +42,30 @@ class NtlintChannelError(RuntimeError):
 
 class _ChannelEof(Exception):
     pass
+
+
+def require_ntlint_tls(
+    writer: asyncio.StreamWriter, *, server_side: bool, allow_plaintext_fixture: bool = False
+) -> None:
+    """Require a verified TLS peer; plain sockets are restricted to test fixtures."""
+    tls = writer.get_extra_info("ssl_object")
+    if tls is None:
+        if (
+            allow_plaintext_fixture is True
+            and os.environ.get("AIAGENT_PROFILE") == "test"
+            and os.environ.get("AIAGENT_NTLINT_BRIDGE_FIXTURE") == "1"
+        ):
+            return
+        raise NtlintChannelError("NTLINT_CHANNEL_TLS_REQUIRED")
+    if (
+        not isinstance(tls, ssl.SSLObject)
+        or tls.server_side is not server_side
+        or tls.context.verify_mode != ssl.CERT_REQUIRED
+        or (not server_side and (not tls.context.check_hostname or not tls.server_hostname))
+        or tls.version() not in ("TLSv1.2", "TLSv1.3")
+        or not tls.getpeercert(binary_form=True)
+    ):
+        raise NtlintChannelError("NTLINT_CHANNEL_TLS_REQUIRED")
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +164,7 @@ class NtlintChannelClient:
         active: Callable[[], bool],
         revoked: asyncio.Event,
         deadline: float,
+        allow_plaintext_fixture: bool = False,
     ) -> None:
         if (
             not isinstance(context.key, bytes)
@@ -147,6 +173,7 @@ class NtlintChannelClient:
             or not time.monotonic() < deadline <= time.monotonic() + 300
         ):
             raise NtlintChannelError("NTLINT_CHANNEL_CONFIG")
+        require_ntlint_tls(writer, server_side=False, allow_plaintext_fixture=allow_plaintext_fixture)
         self._reader, self._writer, self._context = reader, writer, context
         self._active, self._revoked, self._deadline = active, revoked, deadline
         self._sequence = 0
