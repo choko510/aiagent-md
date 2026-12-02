@@ -24,7 +24,7 @@ import time
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from aiagent_core import config, control
 from aiagent_core.control import Claim
@@ -61,6 +61,22 @@ TERMINAL_INTENT = (
 MAX_CONTENT = 64 * 1024
 
 
+class NtlintDryRunService(Protocol):
+    """Trusted, server-constructed adapter to the existing authorized Cell runner.
+
+    It receives only a Gateway-rehydrated committed cycle and current canonical
+    snapshot. The adapter must use an existing trusted worker Run/Execution and
+    the fixed ntlint dry-run recipe. It must not synthesize claims, read source
+    on the Gateway host, or accept manifest/commit data from the API request.
+    """
+
+    async def candidates(self, scope: dict[str, Any]) -> dict[str, Any]: ...
+
+    async def run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]: ...
+
+    async def history(self, scope: dict[str, Any]) -> dict[str, Any]: ...
+
+
 def fault(point: str) -> None:
     if point in os.environ.get("AIAGENT_FAULT", "").split(","):
         os._exit(137)
@@ -85,17 +101,174 @@ class ToolGateway:
         max_tool_calls: int = 32,
         development_git_enabled: bool = False,
         mcp_authority: Any = None,
+        ntlint_dry_run_service: NtlintDryRunService | None = None,
     ) -> None:
         if development_git_enabled and config.profile() == "production":
             raise ValueError("Git commit requires verified production isolation")
         self.db, self.executors, self.sentinel = db, executors, sentinel
         self.ttl, self.max_tool_calls = approval_ttl_s, max_tool_calls
         self._development_git_enabled = development_git_enabled
+        self._ntlint_dry_run_service = ntlint_dry_run_service
         self._mcp_authority = mcp_authority
         # Dynamic specs cannot be recovered from the static TOOLS catalog. Keep the admitted
         # (spec, context) for an approval continuation in-process; a production implementation
         # must persist this binding alongside the intent (migration integration is still gated).
         self._mcp_pending: dict[tuple[str, str, str], tuple[ToolSpec, McpCallContext]] = {}
+
+    def _ntlint_cycle_scope(
+        self, *, tenant_id: str, owner_user_id: str, workspace_id: str, project_id: str, cycle_id: str
+    ) -> dict[str, Any]:
+        """Rehydrate the owner cycle and current immutable snapshot before delegated dry-run work."""
+        if (
+            re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,62}", project_id) is None
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", cycle_id) is None
+        ):
+            raise RpcError("BAD_REQUEST")
+        with self.db.tx(tenant=tenant_id) as c:
+            row = c.execute(
+                "SELECT cy.cycle_json, cy.phase, cy.task_id, cy.run_id, cy.workspace_id, cy.project_id, p.status,"
+                " p.owner_user_id, p.repository_binding_id, p.default_branch, p.repository "
+                "FROM agent.dev_cycles cy JOIN agent.dev_projects p ON p.tenant_id=cy.tenant_id AND p.id=cy.project_id "
+                "WHERE cy.tenant_id=%s AND cy.id=%s AND cy.owner_user_id=%s AND cy.workspace_id=%s"
+                " AND cy.project_id=%s AND p.owner_user_id=%s AND p.workspace_id=%s",
+                (tenant_id, cycle_id, owner_user_id, workspace_id, project_id, owner_user_id, workspace_id),
+            ).fetchone()
+            if row is None or not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                raise RpcError("NOT_FOUND")
+            cycle = dict(row["cycle_json"] or {})
+            raw_scope = cycle.get("scope")
+            raw_commit = cycle.get("commit")
+            if (
+                row["phase"] not in ("COMMITTED", "REVIEWING", "CODE_READY")
+                or not isinstance(raw_scope, dict)
+                or not isinstance(raw_commit, dict)
+                or not isinstance(raw_commit.get("commit_sha"), str)
+                or raw_scope.get("tenant_id") != tenant_id
+                or raw_scope.get("owner_user_id") != owner_user_id
+                or raw_scope.get("workspace_id") != workspace_id
+                or raw_scope.get("project_id") != project_id
+                or raw_scope.get("repository") != row["repository"]
+                or not isinstance(raw_scope.get("branch"), str)
+            ):
+                raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+            raw_binding_id = row["repository_binding_id"]
+            if raw_binding_id is None:
+                raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+            binding_id = str(raw_binding_id)
+            snapshot = c.execute(
+                "SELECT s.id, s.commit_sha, s.workspace_revision, s.manifest_sha256, s.source_sha256, s.source_bytes"
+                " FROM agent.workspace_snapshot_heads h JOIN agent.workspace_snapshot_attestations s"
+                " ON s.tenant_id=h.tenant_id AND s.id=h.snapshot_id"
+                " JOIN agent.repository_bindings b ON b.tenant_id=s.tenant_id AND b.id=s.binding_id"
+                " WHERE h.tenant_id=%s AND h.workspace_id=%s AND s.binding_id=%s AND b.active"
+                " AND b.owner_user_id=%s AND b.generation=s.binding_generation"
+                " AND b.workspace_revision=s.workspace_revision AND b.approved_commit=s.commit_sha"
+                " AND b.repository_ref=%s AND (b.approved_branch IS NULL OR b.approved_branch=%s)"
+                " AND s.owner_user_id=%s",
+                (
+                    tenant_id,
+                    workspace_id,
+                    binding_id,
+                    owner_user_id,
+                    row["repository"],
+                    raw_scope["branch"],
+                    owner_user_id,
+                ),
+            ).fetchone()
+            if (
+                row["status"] != "ACTIVE"
+                or snapshot is None
+                or str(snapshot["commit_sha"]) != raw_commit["commit_sha"]
+                or str(snapshot["workspace_revision"]) != str(raw_scope.get("workspace_revision"))
+            ):
+                raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+            return {
+                "tenantId": tenant_id,
+                "ownerUserId": owner_user_id,
+                "workspaceId": workspace_id,
+                "projectId": project_id,
+                "cycleId": cycle_id,
+                "taskId": str(row["task_id"]),
+                "runId": str(row["run_id"]),
+                "repository": raw_scope.get("repository"),
+                "branch": raw_scope.get("branch"),
+                "commitSha": str(snapshot["commit_sha"]),
+                "snapshotId": str(snapshot["id"]),
+                "workspaceRevision": str(snapshot["workspace_revision"]),
+                "manifestSha256": str(snapshot["manifest_sha256"]).strip(),
+                "sourceSha256": str(snapshot["source_sha256"]).strip(),
+                "sourceBytes": int(snapshot["source_bytes"]),
+            }
+
+    async def ntlint_dry_run_candidates(
+        self, *, tenant_id: str, owner_user_id: str, workspace_id: str, project_id: str, cycle_id: str
+    ) -> dict[str, Any]:
+        scope = await asyncio.to_thread(
+            self._ntlint_cycle_scope,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            cycle_id=cycle_id,
+        )
+        service = self._ntlint_dry_run_service
+        if service is None or not callable(getattr(service, "candidates", None)):
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        return await service.candidates(scope)
+
+    async def run_ntlint_dry_run(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        cycle_id: str,
+        paths: list[str],
+        arm: str,
+    ) -> dict[str, Any]:
+        from aiagent_development.contracts import InvalidPath
+        from aiagent_development.ntlint_limits import MAX_NTLINT_FILES
+        from aiagent_development.paths import safe_relative_path
+
+        if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_NTLINT_FILES or arm not in ("bare", "file"):
+            raise RpcError("BAD_REQUEST")
+        try:
+            if any(
+                type(path) is not str or safe_relative_path(path) != path or path.startswith("-") or len(path) > 1024
+                for path in paths
+            ) or len(set(paths)) != len(paths):
+                raise RpcError("BAD_REQUEST")
+        except (InvalidPath, TypeError, ValueError):
+            raise RpcError("BAD_REQUEST") from None
+        scope = await asyncio.to_thread(
+            self._ntlint_cycle_scope,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            cycle_id=cycle_id,
+        )
+        service = self._ntlint_dry_run_service
+        if service is None or not callable(getattr(service, "run", None)):
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        return await service.run(scope, tuple(paths), arm)
+
+    async def ntlint_dry_run_history(
+        self, *, tenant_id: str, owner_user_id: str, workspace_id: str, project_id: str, cycle_id: str
+    ) -> dict[str, Any]:
+        scope = await asyncio.to_thread(
+            self._ntlint_cycle_scope,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            cycle_id=cycle_id,
+        )
+        service = self._ntlint_dry_run_service
+        if service is None or not callable(getattr(service, "history", None)):
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        return await service.history(scope)
 
     # ------------------------------------------------------------------ helpers
     def _record_head(self, claim: Claim, tool_call_id: str, tool: str, o: dict[str, Any], stream: str) -> None:

@@ -65,7 +65,21 @@ PostgreSQL superuser URL, then run that test inside the privileged fixture with
 the backend test dependencies available. It checks both `NO_TESTS` and an
 estimate for a synthetic test. `NtlintDryRunReceiptReader.read` returns the
 advisory estimate; the ordinary command receipt reader rejects that receipt.
-This is not a test or review gate and no Development API endpoint is wired.
+This is not a test or review gate. The Development API requires an explicitly
+configured trusted runner; the default installation does not supply one.
+
+For a separately provisioned Supervisor, setting
+`AIAGENT_SANDBOX_NTLINT_DRY_RUN=enabled` alongside the existing source-broker
+configuration enables the fixed offline recipe in the `test` or `development`
+profile. The Broker reconstructs each recipe from its verified selected
+manifest, so file selection need not be fixed at startup. Production remains
+unavailable pending execution/image attestation. This setting alone does not
+configure the project source provider, Gateway dispatch or UI.
+When the current canonical snapshot uses the existing `python-scip-v1` full
+projection, the Broker may stage that authenticated full projection and the
+fixed dry-run command examines only the selected files. The dry-run sends no
+source to an external Provider, and the full-projection completeness check
+remains required.
 
 ## Offline CLI/JSONL compatibility
 

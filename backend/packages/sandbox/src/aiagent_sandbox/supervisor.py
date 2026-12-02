@@ -1378,10 +1378,27 @@ def _configured_source_sessions(sup: Supervisor, rpc_key: bytes) -> Any:
     if len({sup.grant_key, rpc_key, ticket_key, capture_key}) != 4:
         raise RuntimeError("source broker keys must be distinct")
     sup.consumed_path = journal
+    scip_factory = scip_registration_factory(sup, source, output, capture, capture_key)
+    ntlint_mode = os.environ.get("AIAGENT_SANDBOX_NTLINT_DRY_RUN", "disabled")
+    if ntlint_mode not in ("enabled", "disabled"):
+        raise RuntimeError("invalid ntlint dry-run configuration")
+    if ntlint_mode == "enabled":
+        from .command_execution import command_registration_factory
+
+        ntlint_factory = command_registration_factory(
+            sup, source, output, capture_key, ("/usr/local/bin/node",), ntlint_dry_run_dynamic=True
+        )
+
+        def registration_factory(ticket: dict[str, Any]) -> Any:
+            if ticket.get("_ntlint_dry_run") is not None:
+                return ntlint_factory(ticket)
+            return scip_factory(ticket)
+    else:
+        registration_factory = scip_factory
     return SourceSessions(
         source,
         ticket_key=ticket_key,
-        registration_factory=scip_registration_factory(sup, source, output, capture, capture_key),
+        registration_factory=registration_factory,
     )
 
 

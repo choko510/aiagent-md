@@ -178,6 +178,41 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             revoke_after=bool(body.get("revokeAfter", True)),
         )
 
+    async def ntlint_dry_run_candidates(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.ntlint_dry_run_candidates(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+        )
+
+    async def ntlint_dry_run(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        paths, arm = body.get("paths"), body.get("arm")
+        if not isinstance(paths, list) or type(arm) is not str:
+            raise RpcError("BAD_REQUEST")
+        return await gw.run_ntlint_dry_run(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+            paths=paths,
+            arm=arm,
+        )
+
+    async def ntlint_dry_run_history(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.ntlint_dry_run_history(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+        )
+
     async def dev_pr_read(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         del caller
         return await gw.dispatch_dev_pr_read(
@@ -214,6 +249,9 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.dev_pr_dispatch", dev_pr_dispatch, {"api"})
     srv.register("tool.dev_pr_read", dev_pr_read, {"api"})
     srv.register("tool.preview_debug", preview_debug, {"api"})
+    srv.register("tool.ntlint_dry_run_candidates", ntlint_dry_run_candidates, {"api"})
+    srv.register("tool.ntlint_dry_run", ntlint_dry_run, {"api"})
+    srv.register("tool.ntlint_dry_run_history", ntlint_dry_run_history, {"api"})
     srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     srv.register("tool.list_run_connectors", list_run_connectors, {"runtime"})
     srv.register("tool.list_run_capabilities", list_run_capabilities, {"runtime"})

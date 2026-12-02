@@ -18,7 +18,7 @@ export type TaskSummary = {
   goalSummary?: string;
   activeRunId: string | null;
   runState: string | null;
-  createdAt: string;
+  createdAt?: string;
   updatedAt: string;
 };
 
@@ -186,7 +186,7 @@ export type GeneratedArtifactRef = {
   status: string;
   warnings: string[];
   formulasEvaluated: boolean;
-  createdAt: string;
+  createdAt?: string;
   expiresAt: string;
   revokedAt: string | null;
   downloadUrl: string;
@@ -487,6 +487,36 @@ export type DevCycleItem = {
   prReceipt: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+export type NtlintDryRunFile = { path: string; language: string };
+export type NtlintDryRunEstimate = {
+  status: "ESTIMATED" | "NO_TESTS";
+  tests: number;
+  files: number;
+  questions: number;
+  estimatedInputTokens: number;
+  displayedUsd: string;
+  displayedUsdPerMillion: string;
+};
+export type NtlintDryRunResult = {
+  status: "ESTIMATED" | "NO_TESTS";
+  commitSha: string;
+  paths: string[];
+  executionId: string;
+  receiptId: string;
+  estimate: NtlintDryRunEstimate;
+  createdAt: string;
+};
+
+export type NtlintDryRunHistoryItem = {
+  status: string;
+  commitSha: string;
+  paths: string[];
+  executionId: string;
+  receiptId: string;
+  estimate: NtlintDryRunEstimate;
+  createdAt: string;
 };
 
 export type DevDesignCandidate = {

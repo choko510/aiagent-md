@@ -56,9 +56,13 @@ class AuthorizedCommandExecutor:
         if ntlint_dry_run is not None:
             validate_ntlint_dry_run_recipe(ntlint_dry_run)
             if (
-                manifest.policy != "ntlint-selected-v1"
+                manifest.policy not in ("ntlint-selected-v1", "python-scip-v1")
                 or ntlint_dry_run.manifest_sha256 != projection_manifest_digest(manifest)
-                or set(ntlint_dry_run.argv[4:-5]) != {item.path for item in manifest.files}
+                or not set(ntlint_dry_run.argv[4:-5]).issubset({item.path for item in manifest.files})
+                or (
+                    manifest.policy == "ntlint-selected-v1"
+                    and set(ntlint_dry_run.argv[4:-5]) != {item.path for item in manifest.files}
+                )
             ):
                 raise ValueError("ntlint dry-run scope mismatch")
         self._db, self._claim, self._snapshot_id, self._recipe_id = db, claim, snapshot_id, recipe_id

@@ -1,13 +1,17 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import type {
   DevCycleItem,
   DevDebugFindingItem,
   DevDesignDecisionItem,
   DevPrRecordItem,
   DevProjectItem,
+  NtlintDryRunFile,
+  NtlintDryRunHistoryItem,
+  NtlintDryRunResult,
 } from "../api/client";
 
 type Props = {
+  apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
   projects: DevProjectItem[];
   selectedProjectId: string | null;
   cycles: DevCycleItem[];
@@ -42,6 +46,7 @@ type Props = {
 };
 
 export default function DevelopmentPanel({
+  apiFetch,
   projects,
   selectedProjectId,
   cycles,
@@ -68,9 +73,103 @@ export default function DevelopmentPanel({
   const [viewportMode, setViewportMode] = useState<"desktop" | "mobile">("desktop");
   const [themeMode, setThemeMode] = useState<"light" | "dark">("light");
   const [feedback, setFeedback] = useState("");
+  const [semanticFiles, setSemanticFiles] = useState<NtlintDryRunFile[]>([]);
+  const [semanticSelected, setSemanticSelected] = useState<string[]>([]);
+  const [semanticArm, setSemanticArm] = useState<"bare" | "file">("bare");
+  const [semanticHistory, setSemanticHistory] = useState<NtlintDryRunHistoryItem[]>([]);
+  const [semanticResult, setSemanticResult] = useState<NtlintDryRunResult | null>(null);
+  const [semanticResultScope, setSemanticResultScope] = useState("");
+  const [semanticLoadedScope, setSemanticLoadedScope] = useState("");
+  const [semanticState, setSemanticState] = useState<"idle" | "loading" | "ready" | "running" | "unavailable" | "error">("idle");
+  const [semanticMessage, setSemanticMessage] = useState("");
+  const semanticGeneration = useRef(0);
 
   const activeCycle = cycles.find((c) => c.id === selectedCycleId) ?? null;
   const latestDesign = designs[0] ?? null;
+
+  useEffect(() => {
+    const generation = ++semanticGeneration.current;
+    const scopeKey = `${selectedProjectId ?? ""}:${selectedCycleId ?? ""}`;
+    if (!selectedProjectId || !selectedCycleId) {
+      setSemanticFiles([]);
+      setSemanticSelected([]);
+      setSemanticHistory([]);
+      setSemanticResult(null);
+      setSemanticResultScope("");
+      setSemanticLoadedScope("");
+      setSemanticState("idle");
+      setSemanticMessage("");
+      return;
+    }
+    let current = true;
+    const base = `/v1/development/projects/${encodeURIComponent(selectedProjectId)}/cycles/${encodeURIComponent(selectedCycleId)}/ntlint`;
+    setSemanticState("loading");
+    setSemanticMessage("");
+    Promise.all([
+      apiFetch<{ status: string; commitSha: string; files: NtlintDryRunFile[] }>(`${base}/candidates`),
+      apiFetch<{ status: string; items: NtlintDryRunHistoryItem[] }>(`${base}/history`),
+    ])
+      .then(([candidateResponse, historyResponse]) => {
+        if (!current || semanticGeneration.current !== generation) return;
+        if (candidateResponse.status !== "AVAILABLE" || !Array.isArray(candidateResponse.files)) {
+          throw new Error("RunnerUnavailable");
+        }
+        setSemanticFiles(candidateResponse.files);
+        setSemanticSelected([]);
+        setSemanticHistory(historyResponse.items ?? []);
+        setSemanticState("ready");
+        setSemanticLoadedScope(scopeKey);
+      })
+      .catch((error: unknown) => {
+        if (!current || semanticGeneration.current !== generation) return;
+        const status = typeof error === "object" && error !== null && "status" in error ? Number(error.status) : 0;
+        const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+        setSemanticState(status === 503 || code.includes("UNAVAILABLE") ? "unavailable" : "error");
+        setSemanticMessage(
+          status === 503 || code.includes("UNAVAILABLE")
+            ? "このサイクルでは dry-run 実行器または認証済みsnapshotが利用できません。"
+            : "対象ファイルまたは実行履歴を読み込めませんでした。",
+        );
+        setSemanticLoadedScope(scopeKey);
+      });
+    return () => { current = false; };
+  }, [apiFetch, selectedProjectId, selectedCycleId]);
+
+  async function handleNtlintDryRun() {
+    if (!selectedProjectId || !selectedCycleId || !semanticSelected.length || semanticState !== "ready") return;
+    const projectId = selectedProjectId;
+    const cycleId = selectedCycleId;
+    const generation = semanticGeneration.current;
+    const scopeKey = `${projectId}:${cycleId}`;
+    setSemanticState("running");
+    setSemanticMessage("");
+    setSemanticResult(null);
+    const base = `/v1/development/projects/${encodeURIComponent(projectId)}/cycles/${encodeURIComponent(cycleId)}/ntlint`;
+    try {
+      const result = await apiFetch<NtlintDryRunResult>(`${base}/dry-run`, {
+        method: "POST",
+        body: JSON.stringify({ paths: semanticSelected, arm: semanticArm }),
+      });
+      if (generation !== semanticGeneration.current) return;
+      setSemanticResult(result);
+      setSemanticResultScope(scopeKey);
+      setSemanticState("ready");
+      try {
+        const history = await apiFetch<{ status: string; items: NtlintDryRunHistoryItem[] }>(`${base}/history`);
+        if (generation === semanticGeneration.current) setSemanticHistory(history.items ?? []);
+      } catch {
+        if (generation === semanticGeneration.current) setSemanticMessage("dry-run は完了しましたが、履歴の再取得に失敗しました。");
+      }
+    } catch (error) {
+      if (generation !== semanticGeneration.current) return;
+      const status = typeof error === "object" && error !== null && "status" in error ? Number(error.status) : 0;
+      const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+      setSemanticState(status === 503 || code.includes("UNAVAILABLE") ? "unavailable" : "error");
+      setSemanticMessage(status === 503 || code.includes("UNAVAILABLE")
+        ? "dry-run runner が未構成です。"
+        : `dry-run に失敗しました (${code || "request failed"})`);
+    }
+  }
 
   async function handleCreateProject(e: FormEvent) {
     e.preventDefault();
@@ -92,9 +191,67 @@ export default function DevelopmentPanel({
     <div className="console-split" data-testid="development-panel">
       <section className="card" aria-label="Semantic Test Quality">
         <h3>Semantic Test Quality</h3>
-        <p>Unavailable：診断の実行と Provider 接続はまだ利用できません。</p>
-        <p>実行結果・対象ファイル・費用・レビュー判断はありません。</p>
-        <p>将来のスキャンでは、bare でもテスト本文が外部 Provider に送信されます。</p>
+        <p>固定 ntlint CLI の dry-run で、選択したテストの検出数と Provider 使用量の概算を表示します。外部 Provider への送信は行いません。</p>
+        {activeCycle?.commitSha && <p>Commit: <code>{activeCycle.commitSha}</code></p>}
+        {!selectedProjectId || !selectedCycleId ? (
+          <p>プロジェクトとコミット済みサイクルを選択してください。</p>
+        ) : semanticLoadedScope !== `${selectedProjectId}:${selectedCycleId}` || semanticState === "loading" ? (
+          <p role="status">対象ファイルと実行履歴を確認しています…</p>
+        ) : semanticState === "unavailable" || semanticState === "error" ? (
+          <p role="status">{semanticMessage || "dry-run は利用できません。"}</p>
+        ) : (
+          <>
+            <fieldset disabled={semanticState === "running" || semanticState !== "ready"} className="stack-form">
+              <legend>対象テストファイル (最大55)</legend>
+              {semanticFiles.length === 0 ? <p>対象ファイルがありません。</p> : semanticFiles.map((file) => (
+                <label className="field-label" key={file.path}>
+                  <input
+                    type="checkbox"
+                    checked={semanticSelected.includes(file.path)}
+                    onChange={(event) => setSemanticSelected((current) => event.target.checked
+                      ? [...current, file.path].slice(0, 55)
+                      : current.filter((path) => path !== file.path))}
+                  />
+                  {file.path} <small>{file.language}</small>
+                </label>
+              ))}
+              <label className="field-label">
+                将来の送信 arm
+                <select value={semanticArm} onChange={(event) => setSemanticArm(event.target.value as "bare" | "file")}>
+                  <option value="bare">bare: テスト本文を送信</option>
+                  <option value="file">file: テスト本文を送信 (実装文脈も開示対象となる場合があります)</option>
+                </select>
+              </label>
+              <p>この dry-run は上記 arm の検出数を測るだけで、Provider へは接続しません。実スキャンは別の認可・開示手順が必要です。</p>
+              <button type="button" disabled={!semanticSelected.length || busy || semanticState === "running"} onClick={() => void handleNtlintDryRun()}>
+                {semanticState === "running" ? "実行中…" : "dry-run を実行"}
+              </button>
+            </fieldset>
+            {semanticMessage && <p role="status">{semanticMessage}</p>}
+          </>
+        )}
+        {semanticResult && semanticResultScope === `${selectedProjectId}:${selectedCycleId}` && (
+          <div role="status" aria-label="最新のSemantic Test Quality dry-run結果">
+            <h4>{semanticResult.estimate.status === "NO_TESTS" ? "テスト未検出" : "概算結果"}</h4>
+            <p>{semanticResult.estimate.tests} tests / {semanticResult.estimate.files} files / {semanticResult.estimate.questions} questions</p>
+            <p>推定入力: {semanticResult.estimate.estimatedInputTokens.toLocaleString()} tokens</p>
+            <p>推定費用: 約 ${semanticResult.estimate.displayedUsd} (料金 ${semanticResult.estimate.displayedUsdPerMillion}/Mtok)</p>
+            <p>実費ではなく、Provider が請求した使用量でもありません。</p>
+            <p>対象: {semanticResult.paths.join(", ")}</p>
+          </div>
+        )}
+        <details>
+          <summary>dry-run 履歴 ({semanticLoadedScope === `${selectedProjectId}:${selectedCycleId}` ? semanticHistory.length : 0})</summary>
+          {semanticLoadedScope !== `${selectedProjectId}:${selectedCycleId}` || semanticHistory.length === 0 ? <p>履歴はありません。</p> : (
+            <ul>
+              {semanticHistory.map((item) => (
+                <li key={item.executionId}>
+                  {item.createdAt ?? item.executionId}: {item.estimate.tests} tests, 約 ${item.estimate.displayedUsd} — {item.paths.join(", ")}
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
       </section>
       <div className="card">
         <h3>開発プロジェクト (DEV-01 / DEV-09)</h3>

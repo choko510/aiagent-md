@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from aiagent_core import config, control
 from aiagent_core.db import Database
 from aiagent_domain import sha256_hex
 
+from .adaptive_testing import AdaptiveGateResult, AdaptiveTestingGate, AdaptiveTestPlan
 from .contracts import (
     Cycle,
     EffectUnknown,
@@ -28,6 +30,8 @@ from .contracts import (
 from .ntlint_report import NtlintReport
 from .ports import SandboxExecutionPort
 from .workflow import DevelopmentWorkflow
+
+_LOGGER = logging.getLogger("aiagent.development.factory")
 
 
 def _complete_sandbox_result(result: Any) -> dict[str, Any]:
@@ -251,6 +255,10 @@ class MultiReviewerRunner:
         build_requests: Callable[[Cycle], tuple[ExecutionRequest, ...]],
         build_patch: Callable[[Cycle], PatchArtifact],
         test_requests: Callable[[Cycle], tuple[ExecutionRequest, ...]],
+        adaptive_gate: AdaptiveTestingGate | None = None,
+        adaptive_plan_builder: Callable[[Cycle], AdaptiveTestPlan] | None = None,
+        adaptive_toolchain_digest: str | None = None,
+        adaptive_result_observer: Callable[[Cycle, AdaptiveGateResult], None] | None = None,
         repair_patch: Callable[[Cycle], PatchArtifact] | None = None,
         max_repairs: int = 1,
     ) -> Cycle:
@@ -267,6 +275,32 @@ class MultiReviewerRunner:
                 message=f"cycle {cycle_id} round {c.round_number}",
                 intent_ref=f"commit:{cycle_id}:r{c.round_number}",
             )
+            # Optional fast feedback runs on the immutable committed SHA before
+            # ordinary test_requests. It never replaces or skips REQUIRED_GATE.
+            # A missing adapter or diagnostic failure leaves the established
+            # Development Workflow untouched.
+            if (
+                adaptive_gate is not None
+                and adaptive_plan_builder is not None
+                and adaptive_toolchain_digest is not None
+                and c.commit is not None
+            ):
+                try:
+                    adaptive_plan = adaptive_plan_builder(c)
+                    result = adaptive_gate.run_gate(
+                        scope=scope,
+                        run=c.run,
+                        plan=plan,
+                        adaptive_plan=adaptive_plan,
+                        toolchain_digest=adaptive_toolchain_digest,
+                        intent_prefix=f"{cycle_id}:round:{c.round_number}:adaptive",
+                        target_commit_sha=c.commit.commit_sha,
+                        run_mandatory=False,
+                    )
+                    if adaptive_result_observer is not None:
+                        adaptive_result_observer(c, result)
+                except Exception:  # noqa: BLE001 - optional feedback cannot stop normal development
+                    _LOGGER.warning("Optional adaptive feedback unavailable")
             for req in test_requests(c):
                 c = self._workflow.execute(scope, cycle_id, req)
             c = self.run_review_round(scope, cycle_id)

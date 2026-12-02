@@ -35,12 +35,16 @@ def command_registration_factory(
     *,
     heartbeat_seconds: float = 3.0,
     ntlint_dry_run: NtlintDryRunRecipe | None = None,
+    ntlint_dry_run_dynamic: bool = False,
 ) -> Any:
     """Prepare a bounded test/development-only factory with a fixed binary allowlist."""
     if os.environ.get("AIAGENT_PROFILE", "production") not in ("test", "development"):
         raise RuntimeError("command execution requires production toolchain attestation")
     if ntlint_dry_run is not None:
         validate_ntlint_dry_run_recipe(ntlint_dry_run)
+    if type(ntlint_dry_run_dynamic) is not bool or (ntlint_dry_run_dynamic and ntlint_dry_run is not None):
+        raise ValueError("invalid ntlint dry-run configuration")
+    ntlint_enabled = ntlint_dry_run is not None or ntlint_dry_run_dynamic
     if (
         not supervisor.require_netns
         or supervisor.cell_uid in (None, 0)
@@ -51,14 +55,19 @@ def command_registration_factory(
     ):
         raise ValueError("command execution isolation unavailable")
     measured = (
-        {ntlint_dry_run.argv[0]: measure_ntlint_toolchain()}
-        if ntlint_dry_run is not None
+        {"/usr/local/bin/node": measure_ntlint_toolchain()}
+        if ntlint_enabled
         else {path: measure_command_toolchain(path) for path in allowed_executables}
     )
-    if ntlint_dry_run is not None and allowed_executables != (ntlint_dry_run.argv[0],):
+    if ntlint_enabled and allowed_executables != ("/usr/local/bin/node",):
         raise ValueError("ntlint executable allowlist mismatch")
 
     def factory(ticket: dict[str, Any]) -> Any:
+        recipe = ticket.get("_ntlint_dry_run") if ntlint_dry_run_dynamic else ntlint_dry_run
+        if ntlint_dry_run_dynamic:
+            if not isinstance(recipe, NtlintDryRunRecipe):
+                raise GrantError("NTLINT_RECIPE_MISMATCH")
+            validate_ntlint_dry_run_recipe(recipe)
         binding, token, descriptor = (
             ticket.get("_execution_binding"),
             ticket.get("_grant"),
@@ -66,13 +75,14 @@ def command_registration_factory(
         )
         if not isinstance(binding, dict) or not isinstance(token, dict) or not isinstance(descriptor, dict):
             raise GrantError("COMMAND_AUTHORITY_REQUIRED")
-        expected_policy = "ntlint-selected-v1" if ntlint_dry_run is not None else "python-scip-v1"
-        if ticket.get("_projection_policy") != expected_policy:
+        policy = ticket.get("_projection_policy")
+        allowed_policies = ("ntlint-selected-v1", "python-scip-v1") if ntlint_enabled else ("python-scip-v1",)
+        if policy not in allowed_policies:
             raise GrantError("COMMAND_SOURCE_POLICY_MISMATCH")
         verify_command_binding(ticket, binding, descriptor)
         argv = descriptor["argv"]
-        if ntlint_dry_run is not None and (
-            argv != list(ntlint_dry_run.argv) or binding.get("manifest_sha256") != ntlint_dry_run.manifest_sha256
+        if recipe is not None and (
+            argv != list(recipe.argv) or binding.get("manifest_sha256") != recipe.manifest_sha256
         ):
             raise GrantError("NTLINT_RECIPE_MISMATCH")
         if argv[0] not in measured or binding.get("toolchain_sha256") != measured[argv[0]]:
@@ -113,7 +123,7 @@ def command_registration_factory(
                     if not authority() or authority.revoked.is_set():
                         raise GrantError("COMMAND_AUTHORITY_REVOKED")
                     body, proof = sign_command_receipt(receipt_key, grant, binding, descriptor, result)
-                    if ntlint_dry_run is not None:
+                    if recipe is not None:
                         # Only the exact fixed offline recipe may return its strictly
                         # parsed numeric estimate. Arbitrary command output stays private.
                         parse_ntlint_dry_run(
@@ -121,7 +131,7 @@ def command_registration_factory(
                             exit_code=result["exitCode"],
                             timed_out=result["timedOut"],
                             truncated=result["truncated"],
-                            expected_files=len(ntlint_dry_run.argv) - 9,
+                            expected_files=len(recipe.argv) - 9,
                         )
                         body = pack_ntlint_dry_run_receipt(body, result["stdout"])
                     if not authority():
@@ -130,6 +140,6 @@ def command_registration_factory(
 
         # Test/build receipts require complete source. The optional ntlint
         # diagnostic deliberately projects only its separately bound files.
-        return authority, run, ntlint_dry_run is None
+        return authority, run, policy == "python-scip-v1"
 
     return factory

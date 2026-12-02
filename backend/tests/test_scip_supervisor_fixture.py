@@ -559,3 +559,13 @@ def test_source_startup_rejects_unsafe_isolation_and_keys(tmp_path: Path, monkey
     key_paths["capture"].write_text((b"t" * 32).hex())
     with pytest.raises(RuntimeError, match="keys must be distinct"):
         _configured_source_sessions(sup, b"r" * 32)
+    key_paths["capture"].write_text((b"c" * 32).hex())
+    monkeypatch.setenv("AIAGENT_SANDBOX_NTLINT_DRY_RUN", "enabled")
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    with pytest.raises(RuntimeError, match="production toolchain attestation"):
+        _configured_source_sessions(sup, b"r" * 32)
+    from aiagent_sandbox import command_execution
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setattr(command_execution, "measure_ntlint_toolchain", lambda: "a" * 64)
+    assert _configured_source_sessions(sup, b"r" * 32) is not None

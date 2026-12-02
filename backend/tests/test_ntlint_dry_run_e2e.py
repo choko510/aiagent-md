@@ -40,15 +40,20 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("has_tests", [False, True])
-def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path, monkeypatch, has_tests):
+@pytest.mark.parametrize("full_snapshot", [False, True])
+def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path, monkeypatch, has_tests, full_snapshot):
     monkeypatch.setenv("AIAGENT_NTLINT_ARTIFACT_E2E", "1" if has_tests else "0")
     setup = request.getfixturevalue("_verified_setup")
     claim, binding_id, old_manifest, git_proof, _, _, parent = setup
     git = shutil.which("git")
     assert git
     reader = GitSnapshot(AuthorizedSnapshot(old_manifest.identity, tmp_path / "repo"), Path(git))
-    manifest = prepare_projection(
-        reader, old_manifest.identity, reader.tree, policy="ntlint-selected-v1", paths=("a.py",)
+    manifest = (
+        old_manifest
+        if full_snapshot
+        else prepare_projection(
+            reader, old_manifest.identity, reader.tree, policy="ntlint-selected-v1", paths=("a.py",)
+        )
     )
     encoder = ProjectionEncoder(reader, manifest)
     wire = b"".join(encoder.chunks())
@@ -81,7 +86,7 @@ def test_ntlint_dry_run_from_broker_to_canonical_receipt(dbs, request, tmp_path,
                     source,
                     ticket_key=b"t" * 32,
                     registration_factory=command_registration_factory(
-                        supervisor, source, output, b"c" * 32, ("/usr/local/bin/node",), ntlint_dry_run=recipe
+                        supervisor, source, output, b"c" * 32, ("/usr/local/bin/node",), ntlint_dry_run_dynamic=True
                     ),
                 )
                 endpoint = f"unix:{root / 'supervisor.sock'}"

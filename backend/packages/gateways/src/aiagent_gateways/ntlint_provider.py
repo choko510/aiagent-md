@@ -18,6 +18,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from aiagent_connectors.contracts import ConnectorScope, CredentialAccessError
+from aiagent_connectors.credentials import CredentialBrokerPort
 from aiagent_core import config
 from aiagent_core.control import Claim
 from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy
@@ -140,6 +142,72 @@ class NtlintCredentialResolver:
         ):
             raise NtlintProviderDenied("NTLINT_CREDENTIAL_UNAVAILABLE")
         return credential
+
+
+class ConnectorNtlintCredentialResolver:
+    """Resolve a vaulted Typesafe key through the existing connector broker.
+
+    The opaque ref and workspace scope come from trusted server configuration,
+    never from Cell/LLM arguments. No secret is returned to the Cell.
+    """
+
+    def __init__(
+        self,
+        broker: CredentialBrokerPort,
+        *,
+        scope: ConnectorScope,
+        resolve_scope: Callable[[Claim], ConnectorScope],
+        credential_ref: str,
+        expected_secret_version: int,
+        provider_id: str = "typesafe-jev",
+    ) -> None:
+        if (
+            not isinstance(credential_ref, str)
+            or not credential_ref
+            or len(credential_ref) > 128
+            or not callable(resolve_scope)
+            or type(expected_secret_version) is not int
+            or expected_secret_version < 1
+            or provider_id != "typesafe-jev"
+        ):
+            raise ValueError("ntlint connector credential binding unavailable")
+        self._broker, self._scope, self._resolve_scope = broker, scope, resolve_scope
+        self._ref, self._version, self._provider = credential_ref, expected_secret_version, provider_id
+
+    async def __call__(self, claim: Claim) -> Credential | None:
+        if (claim.tenant_id, claim.owner_user_id) != (self._scope.tenant_id, self._scope.owner_user_id):
+            raise NtlintProviderDenied("NTLINT_CREDENTIAL_SCOPE")
+        try:
+            current_scope = await asyncio.to_thread(self._resolve_scope, claim)
+        except Exception:
+            raise NtlintProviderDenied("NTLINT_CREDENTIAL_SCOPE") from None
+        if not isinstance(current_scope, ConnectorScope) or current_scope != self._scope:
+            raise NtlintProviderDenied("NTLINT_CREDENTIAL_SCOPE")
+        try:
+            headers, version = await self._broker.build_auth_headers(
+                self._scope,
+                self._ref,
+                provider_id=self._provider,
+                bound_origin=f"https://{_HOST}",
+                required_scope="ntlint:scan",
+                credential_type="api_key",
+            )
+        except CredentialAccessError:
+            raise NtlintProviderDenied("NTLINT_CREDENTIAL_UNAVAILABLE") from None
+        except Exception:
+            raise NtlintProviderDenied("NTLINT_CREDENTIAL_UNAVAILABLE") from None
+        value = headers.get("Authorization") if isinstance(headers, dict) else None
+        if (
+            type(version) is not int
+            or version != self._version
+            or not isinstance(value, str)
+            or not value.startswith("Bearer ")
+            or not value[7:]
+            or len(value) > 4096
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in value[7:])
+        ):
+            raise NtlintProviderDenied("NTLINT_CREDENTIAL_UNAVAILABLE")
+        return Credential("Authorization", value[7:], version=version)
 
 
 def parse_ntlint_wire_request(body: bytes, *, arm: str) -> NtlintWireRequest:

@@ -8,6 +8,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from aiagent_connectors.contracts import ConnectorScope
 from aiagent_core.control import Claim
 from aiagent_development.code_intelligence.models import Coverage, Identity
 from aiagent_development.code_intelligence.projection import ProjectionFile, ProjectionManifest
@@ -15,6 +16,7 @@ from aiagent_development.contracts import ProjectScope
 from aiagent_development.ntlint_disclosure import disclosure_request, disclosure_request_sha256
 from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
 from aiagent_gateways.ntlint_provider import (
+    ConnectorNtlintCredentialResolver,
     NtlintAuthorityDenied,
     NtlintCredentialResolver,
     NtlintProviderDenied,
@@ -137,6 +139,61 @@ async def test_existing_credential_broker_binding_and_refusing_default(monkeypat
         await resolver(replace(claim, owner_user_id="other"))
     with pytest.raises(NtlintProviderDenied):
         await NtlintCredentialResolver(RefusingCredentialBroker(), provider)(claim)
+
+
+@pytest.mark.asyncio
+async def test_connector_credential_broker_binding_is_owner_origin_scope_and_version_bound():
+    claim, _, _, _ = setup_request()
+    scope = ConnectorScope(claim.tenant_id, claim.owner_user_id, "workspace")
+    calls = []
+
+    class Broker:
+        async def build_auth_headers(self, scope, credential_ref, **kwargs):
+            calls.append((scope, credential_ref, kwargs))
+            return {"Authorization": "Bearer connector-secret"}, 7
+
+    resolver = ConnectorNtlintCredentialResolver(
+        Broker(),
+        scope=scope,
+        resolve_scope=lambda _claim: scope,
+        credential_ref="opaque-credential-ref",
+        expected_secret_version=7,
+    )
+    credential = await resolver(claim)
+    assert credential == Credential("Authorization", "connector-secret", version=7)
+    assert calls[0][1] == "opaque-credential-ref"
+    assert calls[0][2] == {
+        "provider_id": "typesafe-jev",
+        "bound_origin": "https://api.typesafe.ai",
+        "required_scope": "ntlint:scan",
+        "credential_type": "api_key",
+    }
+    with pytest.raises(NtlintProviderDenied, match="CREDENTIAL_SCOPE"):
+        await resolver(replace(claim, owner_user_id="other"))
+
+    other_workspace = ConnectorNtlintCredentialResolver(
+        Broker(),
+        scope=scope,
+        resolve_scope=lambda _claim: ConnectorScope(claim.tenant_id, claim.owner_user_id, "another-workspace"),
+        credential_ref="opaque-credential-ref",
+        expected_secret_version=7,
+    )
+    with pytest.raises(NtlintProviderDenied, match="CREDENTIAL_SCOPE"):
+        await other_workspace(claim)
+
+    class WrongVersion(Broker):
+        async def build_auth_headers(self, scope, credential_ref, **kwargs):
+            return {"Authorization": "Bearer connector-secret"}, 8
+
+    stale = ConnectorNtlintCredentialResolver(
+        WrongVersion(),
+        scope=scope,
+        resolve_scope=lambda _claim: scope,
+        credential_ref="opaque-credential-ref",
+        expected_secret_version=7,
+    )
+    with pytest.raises(NtlintProviderDenied, match="CREDENTIAL_UNAVAILABLE"):
+        await stale(claim)
 
 
 async def start_proxy(*, reset=False, status=200, tokens=10, model="jev-fixture-v1"):

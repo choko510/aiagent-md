@@ -263,9 +263,34 @@ class SourceSessions:
 
                 expected_argv = ntlint_scan_recipe(manifest, selected, arm=argv[-3]).argv
             else:
-                expected_argv = ntlint_dry_run_recipe(manifest, selected, arm=argv[-3]).argv
+                dry_run = ntlint_dry_run_recipe(manifest, selected, arm=argv[-3])
+                expected_argv = dry_run.argv
             if argv != list(expected_argv):
                 raise ValueError("selected source recipe mismatch")
+            if not is_scan:
+                # Derived from the verified manifest and exact argv, never supplied by RPC data.
+                p["_ntlint_dry_run"] = dry_run
+        elif isinstance(p.get("_command_descriptor"), dict):
+            descriptor = p["_command_descriptor"]
+            argv = descriptor.get("argv")
+            if (
+                descriptor.get("kind") == "static-check"
+                and isinstance(argv, list)
+                and len(argv) >= 10
+                and argv[:4]
+                == [
+                    "/usr/local/bin/node",
+                    "--openssl-config=/dev/null",
+                    "/usr/local/lib/aiagent-ntlint/node_modules/noul-testlint/dist/main.mjs",
+                    "check",
+                ]
+            ):
+                from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+
+                dry_run = ntlint_dry_run_recipe(manifest, tuple(argv[4:-5]), arm=argv[-3])
+                if argv != list(dry_run.argv):
+                    raise ValueError("ntlint dry-run recipe mismatch")
+                p["_ntlint_dry_run"] = dry_run
         p["_projection_policy"] = manifest.policy
         registration = self._registration_factory(p)
         active, staged = registration[:2]
