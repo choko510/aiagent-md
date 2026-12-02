@@ -20,7 +20,16 @@ from .contracts import (
     State,
     TabSummary,
 )
-from .live_observe import LiveObservationManager, ObserveEvent, PrivacyGate, ViewerSubscription, safe_origin_of
+from .live_observe import (
+    LiveObservationManager,
+    ObserveEvent,
+    PrivacyGate,
+    ViewerSubscription,
+    allowed_observe_origins_from_env,
+    browser_live_observe_availability_decision,
+    browser_live_observe_enabled,
+    safe_origin_of,
+)
 from .service import BrowserSessionService
 from .worker import PlaywrightBrowserWorker
 
@@ -49,5 +58,8 @@ __all__ = [
     "State",
     "TabSummary",
     "ViewerSubscription",
+    "allowed_observe_origins_from_env",
+    "browser_live_observe_availability_decision",
+    "browser_live_observe_enabled",
     "safe_origin_of",
 ]

@@ -201,6 +201,106 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
         del caller
         return {"tools": await asyncio.to_thread(gw.list_run_capabilities, claim_of(body))}
 
+    def _observe_scope(body: dict[str, Any]) -> tuple[str, str, str]:
+        tenant_id = body.get("tenantId")
+        owner_user_id = body.get("ownerUserId")
+        session_id = body.get("sessionId")
+        if (
+            not isinstance(tenant_id, str)
+            or not tenant_id.strip()
+            or not isinstance(owner_user_id, str)
+            or not owner_user_id.strip()
+            or not isinstance(session_id, str)
+            or not session_id.strip()
+        ):
+            raise RpcError("BAD_REQUEST")
+        return tenant_id.strip(), owner_user_id.strip(), session_id.strip()
+
+    async def observe_status(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        return await gw.browser_observe_status(tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id)
+
+    async def observe_list_tabs(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        return await gw.browser_observe_list_tabs(
+            tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id
+        )
+
+    async def observe_select_tab(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        tab_id = body.get("tabId")
+        if not isinstance(tab_id, str) or not tab_id.strip() or len(tab_id) > 64:
+            raise RpcError("BAD_REQUEST")
+        return await gw.browser_observe_select_tab(
+            tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id, tab_id=tab_id.strip()
+        )
+
+    async def observe_subscribe(caller: str, body: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        sub_id = body.get("subscriptionId")
+        if not isinstance(sub_id, str) or not sub_id.strip() or len(sub_id) > 64:
+            raise RpcError("BAD_REQUEST")
+        tab_id_raw = body.get("tabId")
+        if tab_id_raw is not None and (
+            not isinstance(tab_id_raw, str) or not tab_id_raw.strip() or len(tab_id_raw) > 64
+        ):
+            raise RpcError("BAD_REQUEST")
+        fps_raw = body.get("fps")
+        fps_val: float | None = None
+        if fps_raw is not None:
+            if isinstance(fps_raw, bool) or not isinstance(fps_raw, (int, float)):
+                raise RpcError("BAD_REQUEST")
+            fps_val = float(fps_raw)
+        fmt_raw = body.get("imageFormat")
+        if fmt_raw is not None and fmt_raw not in ("jpeg", "webp"):
+            raise RpcError("BAD_REQUEST")
+        async for chunk in gw.browser_observe_subscribe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            subscription_id=sub_id.strip(),
+            tab_id=tab_id_raw.strip() if isinstance(tab_id_raw, str) else None,
+            fps=fps_val,
+            image_format=fmt_raw,
+        ):
+            yield chunk
+
+    async def observe_revoke(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        action = str(body.get("action") or "revoke").strip().lower()
+        if action == "reattach":
+            gen = body.get("sessionGeneration")
+            if type(gen) is not int or gen < 1:
+                raise RpcError("BAD_REQUEST")
+            return await gw.browser_observe_reattach(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                session_id=session_id,
+                session_generation=gen,
+            )
+        reason = str(body.get("reason") or "REVOKED").strip()[:64] or "REVOKED"
+        return await gw.browser_observe_revoke(
+            tenant_id=tenant_id, owner_user_id=owner_user_id, session_id=session_id, reason=reason
+        )
+
+    async def observe_reattach(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id, owner_user_id, session_id = _observe_scope(body)
+        gen = body.get("sessionGeneration")
+        if type(gen) is not int or gen < 1:
+            raise RpcError("BAD_REQUEST")
+        return await gw.browser_observe_reattach(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            session_generation=gen,
+        )
+
     srv.register("tool.submit", submit, {"runtime"})
     srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
     srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
@@ -217,6 +317,12 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     srv.register("tool.list_run_connectors", list_run_connectors, {"runtime"})
     srv.register("tool.list_run_capabilities", list_run_capabilities, {"runtime"})
+    srv.register("browser.observe.status", observe_status, {"api"})
+    srv.register("browser.observe.list_tabs", observe_list_tabs, {"api"})
+    srv.register("browser.observe.select_tab", observe_select_tab, {"api"})
+    srv.register("browser.observe.subscribe", observe_subscribe, {"api"}, streaming=True)
+    srv.register("browser.observe.revoke", observe_revoke, {"api"})
+    srv.register("browser.observe.reattach", observe_reattach, {"api"})
     return srv
 
 

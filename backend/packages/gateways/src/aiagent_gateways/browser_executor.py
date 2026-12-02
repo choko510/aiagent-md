@@ -19,7 +19,7 @@ from collections.abc import Coroutine
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from aiagent_browser import (
@@ -32,9 +32,13 @@ from aiagent_browser import (
     FrameProducerConfig,
     LiveObservationManager,
     LiveObserveWorkerPort,
+    ObserveEvent,
     PlaywrightBrowserWorker,
     PrivacyGate,
     State,
+    allowed_observe_origins_from_env,
+    browser_live_observe_availability_decision,
+    browser_live_observe_enabled,
 )
 from aiagent_browser.contracts import WorkerPort
 from aiagent_browser.pg_fence import PostgresFencePort
@@ -365,6 +369,17 @@ class BrowserSessionExecutor:
         self._bg_lock = threading.Lock()
         self._bg_loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
+        if (
+            live_observer is None
+            and browser_live_observe_enabled(profile=config.profile())
+            and hasattr(self._worker, "inspect_privacy")
+            and hasattr(self._worker, "capture_frame")
+        ):
+            self.attach_live_observer(
+                allowed_origins=allowed_observe_origins_from_env(),
+                allow_insecure_http=(config.profile() != "production"),
+                producer_config=FrameProducerConfig(),
+            )
 
     @property
     def live_observer(self) -> LiveObservationManager | None:
@@ -392,6 +407,243 @@ class BrowserSessionExecutor:
         self._live_observer = mgr
         self._service.attach_live_observer(mgr)
         return mgr
+
+    def _verify_observe_scope(self, session_id: str, tenant_id: str | None, owner_user_id: str | None) -> None:
+        if tenant_id is None or owner_user_id is None:
+            return
+        entry = self._service._entries.get(session_id)
+        if entry is not None and entry.scope[:2] != (tenant_id, owner_user_id):
+            raise BrowserError("SESSION_NOT_FOUND")
+
+    async def observe_status(
+        self,
+        session_id: str,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        async def _op() -> dict[str, Any]:
+            avail, gate_reason = browser_live_observe_availability_decision(profile=config.profile())
+            if not avail:
+                return {"available": False, "hasSession": False, "reason": gate_reason, "tabs": []}
+            self._verify_observe_scope(session_id, tenant_id, owner_user_id)
+            mgr = self._live_observer
+            if mgr is None:
+                return {"available": False, "hasSession": False, "reason": "LIVE_PRODUCER_UNAVAILABLE", "tabs": []}
+            info = mgr.session_info(session_id)
+            if info is None or not info.get("hasSession"):
+                return {
+                    "available": False,
+                    "hasSession": False,
+                    "reason": "LIVE_PRODUCER_UNAVAILABLE",
+                    "tabs": [],
+                    "config": info["config"]
+                    if info is not None
+                    else {
+                        "fps": mgr.config.fps,
+                        "maxFps": mgr.config.max_fps,
+                        "imageFormat": mgr.config.image_format,
+                        "maxQueueSize": mgr.config.max_queue_size,
+                        "maxViewersPerSession": mgr.config.max_viewers_per_session,
+                    },
+                }
+            tabs_payload: list[dict[str, Any]] = []
+            try:
+                tabs = await mgr.list_tabs(session_id)
+                tabs_payload = [
+                    {
+                        "tabId": t.tab_id,
+                        "title": t.title,
+                        "safeOrigin": t.safe_origin,
+                        "active": t.active,
+                        "pageGeneration": t.page_generation,
+                    }
+                    for t in tabs
+                ]
+            except BrowserError as exc:
+                return {
+                    "available": False,
+                    "hasSession": False,
+                    "reason": exc.code,
+                    "tabs": [],
+                    "config": info["config"],
+                }
+            return {
+                "available": True,
+                **info,
+                "tabs": tabs_payload,
+            }
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_list_tabs(
+        self,
+        session_id: str,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        async def _op() -> list[dict[str, Any]]:
+            avail, gate_reason = browser_live_observe_availability_decision(profile=config.profile())
+            if not avail:
+                raise BrowserError(gate_reason)
+            self._verify_observe_scope(session_id, tenant_id, owner_user_id)
+            if self._live_observer is None:
+                raise BrowserError("LIVE_PRODUCER_UNAVAILABLE")
+            tabs = await self._live_observer.list_tabs(session_id)
+            return [
+                {
+                    "tabId": t.tab_id,
+                    "title": t.title,
+                    "safeOrigin": t.safe_origin,
+                    "active": t.active,
+                    "pageGeneration": t.page_generation,
+                }
+                for t in tabs
+            ]
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_select_tab(
+        self,
+        session_id: str,
+        tab_id: str,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        async def _op() -> dict[str, Any]:
+            avail, gate_reason = browser_live_observe_availability_decision(profile=config.profile())
+            if not avail:
+                raise BrowserError(gate_reason)
+            self._verify_observe_scope(session_id, tenant_id, owner_user_id)
+            if self._live_observer is None:
+                raise BrowserError("LIVE_PRODUCER_UNAVAILABLE")
+            t = await self._live_observer.select_tab(session_id, tab_id)
+            return {
+                "tabId": t.tab_id,
+                "title": t.title,
+                "safeOrigin": t.safe_origin,
+                "active": t.active,
+                "pageGeneration": t.page_generation,
+            }
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_subscribe(
+        self,
+        session_id: str,
+        subscription_id: str,
+        *,
+        tab_id: str | None = None,
+        fps: float | None = None,
+        image_format: Literal["jpeg", "webp"] | None = None,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        async def _op() -> dict[str, Any]:
+            avail, gate_reason = browser_live_observe_availability_decision(profile=config.profile())
+            if not avail:
+                raise BrowserError(gate_reason)
+            self._verify_observe_scope(session_id, tenant_id, owner_user_id)
+            if self._live_observer is None:
+                raise BrowserError("LIVE_PRODUCER_UNAVAILABLE")
+            sub = self._live_observer.subscribe(
+                session_id,
+                subscription_id,
+                tab_id=tab_id,
+                fps=fps,
+                image_format=image_format,
+            )
+            info = self._live_observer.session_info(session_id)
+            return {
+                "subscriptionId": sub.subscription_id,
+                "sessionId": sub.session_id,
+                "tabId": sub.tab_id,
+                "fps": sub.fps,
+                "imageFormat": sub.image_format,
+                "revocationCounter": info["revocationCounter"] if info else None,
+                "sessionGeneration": info["sessionGeneration"] if info else None,
+                "pageGeneration": info["pageGeneration"] if info else None,
+            }
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_pop_event(self, subscription_id: str, *, wait_seconds: float = 0.5) -> ObserveEvent | None:
+        async def _op() -> ObserveEvent | None:
+            if self._live_observer is None:
+                return None
+            return await self._live_observer.pop_event(subscription_id, wait_seconds=wait_seconds)
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_is_viewer_closed(self, subscription_id: str) -> bool:
+        async def _op() -> bool:
+            if self._live_observer is None:
+                return True
+            viewer = self._live_observer.get_viewer(subscription_id)
+            return viewer is None or viewer.closed
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_unsubscribe(self, subscription_id: str) -> None:
+        async def _op() -> None:
+            if self._live_observer is not None:
+                self._live_observer.unsubscribe(subscription_id)
+
+        await self._on_persistent_loop(_op())
+
+    async def observe_revoke(
+        self,
+        session_id: str,
+        *,
+        reason: str = "REVOKED",
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        async def _op() -> dict[str, Any]:
+            self._verify_observe_scope(session_id, tenant_id, owner_user_id)
+            if self._live_observer is not None:
+                self._live_observer.revoke_session(session_id, reason=reason)
+                return {"revoked": True, "revocationCounter": self._live_observer.revocation_counter_for(session_id)}
+            return {"revoked": False, "revocationCounter": None}
+
+        return await self._on_persistent_loop(_op())
+
+    async def observe_reattach(
+        self,
+        session_id: str,
+        *,
+        session_generation: int,
+        state: str = "ACTIVE",
+        mode: str = "AGENT",
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        async def _op() -> dict[str, Any]:
+            avail, gate_reason = browser_live_observe_availability_decision(profile=config.profile())
+            if not avail:
+                return {"reattached": False, "reason": gate_reason}
+            self._verify_observe_scope(session_id, tenant_id, owner_user_id)
+            if self._live_observer is None:
+                return {"reattached": False, "reason": "LIVE_PRODUCER_UNAVAILABLE"}
+            worker_pages = getattr(self._worker, "_pages", None)
+            if isinstance(worker_pages, dict) and session_id not in worker_pages:
+                return {"reattached": False, "reason": "BROWSER_SESSION_MISSING"}
+            if session_id not in self._service._entries and not self._live_observer.knows_session(session_id):
+                return {"reattached": False, "reason": "SESSION_NOT_FOUND"}
+            self._live_observer.attach_session(
+                session_id,
+                state=State(state),
+                mode=mode,
+                session_generation=session_generation,
+            )
+            return {
+                "reattached": True,
+                "revocationCounter": self._live_observer.revocation_counter_for(session_id),
+            }
+
+        return await self._on_persistent_loop(_op())
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._bg_lock:
@@ -809,34 +1061,48 @@ def browser_from_env(db: Database | None) -> BrowserSessionExecutor | None:
         return None
     from .servers import load_browser_key_ring
 
+    executor: BrowserSessionExecutor | None = None
     fixture_file = os.environ.get("AIAGENT_BROWSER_FIXTURE_FILE")
     if fixture_file:
         ring: KeyRing | None = None
         if os.environ.get("AIAGENT_BROWSER_STORAGE_KEYS_FILE") or os.environ.get("AIAGENT_BROWSER_STORAGE_KEYS"):
             ring = load_browser_key_ring()
-        return BrowserSessionExecutor.from_fixture_file(db, fixture_file, storage_key_ring=ring)
-
-    web_hosts_raw = os.environ.get("AIAGENT_BROWSER_ALLOWED_WEB_HOSTS")
-    if web_hosts_raw:
-        hosts = frozenset(x.strip().lower() for x in web_hosts_raw.split(",") if x.strip())
-        if hosts:
-            # Fail closed on missing or invalid storageState encryption keys for real web sessions.
-            ring = load_browser_key_ring()
-            allow_priv: frozenset[str] = frozenset()
-            if config.profile() != "production" and os.environ.get("AIAGENT_WEB_FETCH_ALLOW_PRIVATE"):
-                allow_priv = frozenset(
-                    x.strip() for x in os.environ["AIAGENT_WEB_FETCH_ALLOW_PRIVATE"].split(",") if x.strip()
+        executor = BrowserSessionExecutor.from_fixture_file(db, fixture_file, storage_key_ring=ring)
+    else:
+        web_hosts_raw = os.environ.get("AIAGENT_BROWSER_ALLOWED_WEB_HOSTS")
+        if web_hosts_raw:
+            hosts = frozenset(x.strip().lower() for x in web_hosts_raw.split(",") if x.strip())
+            if hosts:
+                # Fail closed on missing or invalid storageState encryption keys for real web sessions.
+                ring = load_browser_key_ring()
+                allow_priv: frozenset[str] = frozenset()
+                if config.profile() != "production" and os.environ.get("AIAGENT_WEB_FETCH_ALLOW_PRIVATE"):
+                    allow_priv = frozenset(
+                        x.strip() for x in os.environ["AIAGENT_WEB_FETCH_ALLOW_PRIVATE"].split(",") if x.strip()
+                    )
+                executor = BrowserSessionExecutor(
+                    db,
+                    allowed_web_hosts=hosts,
+                    allow_https=True,
+                    allow_http_web=(
+                        os.environ.get("AIAGENT_BROWSER_ALLOW_HTTP_WEB", "0") == "1"
+                        and config.profile() != "production"
+                    ),
+                    allow_private_addrs=allow_priv,
+                    proxy=os.environ.get("AIAGENT_EGRESS_PROXY"),
+                    storage_key_ring=ring,
+                    require_proxy=(config.profile() == "production"),
                 )
-            return BrowserSessionExecutor(
-                db,
-                allowed_web_hosts=hosts,
-                allow_https=True,
-                allow_http_web=(
-                    os.environ.get("AIAGENT_BROWSER_ALLOW_HTTP_WEB", "0") == "1" and config.profile() != "production"
-                ),
-                allow_private_addrs=allow_priv,
-                proxy=os.environ.get("AIAGENT_EGRESS_PROXY"),
-                storage_key_ring=ring,
-                require_proxy=(config.profile() == "production"),
-            )
-    return None
+    if (
+        executor is not None
+        and executor.live_observer is None
+        and browser_live_observe_enabled(profile=config.profile())
+        and hasattr(executor._worker, "inspect_privacy")
+        and hasattr(executor._worker, "capture_frame")
+    ):
+        executor.attach_live_observer(
+            allowed_origins=allowed_observe_origins_from_env(),
+            allow_insecure_http=(config.profile() != "production"),
+            producer_config=FrameProducerConfig(),
+        )
+    return executor

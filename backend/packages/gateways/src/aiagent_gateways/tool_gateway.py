@@ -16,16 +16,19 @@ Pipeline for every proposal (an untrusted input):
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import re
 import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+from aiagent_browser import BrowserError, browser_live_observe_availability_decision
 from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database, Row
@@ -1722,6 +1725,259 @@ class ToolGateway:
             "layoutIssues": list(report.layout_issues),
             "status": report.status,
         }
+
+    # ------------------------------------------------------------------ browser live observation RPC
+    def _browser_executor(self) -> Any:
+        ex = self.executors.get("browser_fixture")
+        if ex is not None and hasattr(ex, "observe_status"):
+            return ex
+        for candidate in self.executors.values():
+            if hasattr(candidate, "observe_status") and hasattr(candidate, "observe_subscribe"):
+                return candidate
+        return None
+
+    async def _require_browser_observe(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        require_active: bool = False,
+        require_flag_on: bool = True,
+    ) -> Any:
+        if require_flag_on:
+            avail, reason = browser_live_observe_availability_decision(profile=config.profile())
+            if not avail:
+                raise RpcError("UNAVAILABLE", reason)
+        if not tenant_id.strip() or not owner_user_id.strip() or not is_uuid7(session_id):
+            raise RpcError("BAD_REQUEST")
+        ex = self._browser_executor()
+        if ex is None:
+            raise RpcError("UNAVAILABLE", "BROWSER_WORKER_OBSERVE_UNWIRED")
+        if isinstance(self.db, Database):
+
+            def _check_db() -> dict[str, Any] | None:
+                with self.db.tx(tenant=tenant_id) as c:
+                    return c.execute(
+                        "SELECT bs.state, bs.mode, bs.closed_at"
+                        " FROM agent.browser_sessions bs"
+                        " JOIN agent.tasks t ON t.tenant_id = bs.tenant_id AND t.id = bs.task_id"
+                        " WHERE bs.tenant_id = %s AND bs.owner_user_id = %s AND bs.id = %s"
+                        " AND agent.scope_active(%s, %s, t.workspace_id)",
+                        (tenant_id, owner_user_id, session_id, tenant_id, owner_user_id),
+                    ).fetchone()
+
+            row = await asyncio.to_thread(_check_db)
+            if row is None:
+                raise RpcError("NOT_FOUND")
+            if require_active and (row["closed_at"] is not None or row["mode"] != "AGENT" or row["state"] != "ACTIVE"):
+                raise RpcError("SESSION_NOT_ACTIVE")
+        verify_scope = getattr(ex, "_verify_observe_scope", None)
+        if callable(verify_scope):
+            try:
+                verify_scope(session_id, tenant_id, owner_user_id)
+            except BrowserError as exc:
+                raise RpcError(exc.code) from None
+        return ex
+
+    async def browser_observe_status(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+    ) -> dict[str, Any]:
+        ex = await self._require_browser_observe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+        )
+        try:
+            res: dict[str, Any] = await ex.observe_status(session_id, tenant_id=tenant_id, owner_user_id=owner_user_id)
+            return res
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
+
+    async def browser_observe_list_tabs(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+    ) -> dict[str, Any]:
+        ex = await self._require_browser_observe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+        )
+        try:
+            tabs = await ex.observe_list_tabs(session_id, tenant_id=tenant_id, owner_user_id=owner_user_id)
+            return {"tabs": tabs}
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
+
+    async def browser_observe_select_tab(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        tab_id: str,
+    ) -> dict[str, Any]:
+        if not tab_id.strip() or len(tab_id) > 64:
+            raise RpcError("BAD_REQUEST")
+        ex = await self._require_browser_observe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            require_active=True,
+        )
+        try:
+            res: dict[str, Any] = await ex.observe_select_tab(
+                session_id, tab_id, tenant_id=tenant_id, owner_user_id=owner_user_id
+            )
+            return res
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
+
+    async def browser_observe_subscribe(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        subscription_id: str,
+        tab_id: str | None = None,
+        fps: float | None = None,
+        image_format: Literal["jpeg", "webp"] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        if not subscription_id.strip() or len(subscription_id) > 64:
+            raise RpcError("BAD_REQUEST")
+        if image_format is not None and image_format not in ("jpeg", "webp"):
+            raise RpcError("BAD_REQUEST")
+        ex = await self._require_browser_observe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            require_active=True,
+        )
+        try:
+            meta = await ex.observe_subscribe(
+                session_id,
+                subscription_id,
+                tab_id=tab_id,
+                fps=fps,
+                image_format=image_format,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+            )
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
+
+        yield {"kind": "subscribed", **meta}
+        last_heartbeat = time.monotonic()
+        try:
+            while True:
+                evt = await ex.observe_pop_event(subscription_id, wait_seconds=0.5)
+                if evt is None:
+                    if await ex.observe_is_viewer_closed(subscription_id):
+                        break
+                    now_mono = time.monotonic()
+                    if now_mono - last_heartbeat >= 2.0:
+                        last_heartbeat = now_mono
+                        yield {"kind": "heartbeat", "timestamp": datetime.now(UTC).isoformat()}
+                    continue
+                last_heartbeat = time.monotonic()
+                if evt.kind == "frame" and evt.frame is not None:
+                    yield {
+                        "kind": "frame",
+                        "state": evt.state,
+                        "tabId": evt.tab_id,
+                        "sessionGeneration": evt.session_generation,
+                        "pageGeneration": evt.page_generation,
+                        "timestamp": evt.timestamp,
+                        "safeOrigin": evt.safe_origin,
+                        "wipeFrame": False,
+                        "frame": {
+                            "sessionId": evt.frame.session_id,
+                            "tabId": evt.frame.tab_id,
+                            "frameSeq": evt.frame.frame_seq,
+                            "capturedAt": evt.frame.captured_at,
+                            "width": evt.frame.width,
+                            "height": evt.frame.height,
+                            "mimeType": evt.frame.mime_type,
+                            "sessionGeneration": evt.frame.session_generation,
+                            "pageGeneration": evt.frame.page_generation,
+                            "privacyState": evt.frame.privacy_state,
+                            "safeOrigin": evt.frame.safe_origin,
+                            "dataB64": base64.b64encode(evt.frame.data).decode("ascii"),
+                        },
+                    }
+                else:
+                    yield {
+                        "kind": "status",
+                        "state": evt.state,
+                        "reason": evt.reason,
+                        "tabId": evt.tab_id,
+                        "sessionGeneration": evt.session_generation,
+                        "pageGeneration": evt.page_generation,
+                        "timestamp": evt.timestamp,
+                        "safeOrigin": evt.safe_origin,
+                        "wipeFrame": evt.wipe_frame,
+                    }
+                    if evt.state == "ENDED":
+                        break
+            yield {"__final__": True, "ended": True}
+        finally:
+            await ex.observe_unsubscribe(subscription_id)
+
+    async def browser_observe_revoke(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        reason: str = "REVOKED",
+    ) -> dict[str, Any]:
+        ex = await self._require_browser_observe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+            require_flag_on=False,
+        )
+        try:
+            res: dict[str, Any] = await ex.observe_revoke(
+                session_id, reason=reason, tenant_id=tenant_id, owner_user_id=owner_user_id
+            )
+            return res
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
+
+    async def browser_observe_reattach(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        session_id: str,
+        session_generation: int,
+    ) -> dict[str, Any]:
+        ex = await self._require_browser_observe(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            session_id=session_id,
+        )
+        try:
+            res: dict[str, Any] = await ex.observe_reattach(
+                session_id,
+                session_generation=session_generation,
+                state="ACTIVE",
+                mode="AGENT",
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+            )
+            return res
+        except BrowserError as exc:
+            raise RpcError(exc.code) from None
 
     # ------------------------------------------------------------------ reconciliation (operator / api)
     async def reconcile(self, tenant_id: str, intent_id: str, *, owner_user_id: str | None = None) -> dict[str, Any]:

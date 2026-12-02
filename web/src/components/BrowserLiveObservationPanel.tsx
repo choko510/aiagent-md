@@ -12,6 +12,8 @@ type Props = {
   authenticated: boolean;
   taskId: string | null;
   sessions: BrowserSessionItem[];
+  preferredSessionId?: string | null;
+  showTakeoverButton?: boolean;
   apiFetch?: <T>(path: string, init?: RequestInit) => Promise<T>;
   onOpenTakeover?: (sessionId: string) => void;
 };
@@ -40,9 +42,30 @@ type StatusMessage = {
   reason?: string | null;
   tabId?: string;
   safeOrigin?: string | null;
+  pageGeneration?: number;
   wipeFrame?: boolean;
   timestamp?: string;
 };
+
+function describeReason(reason: string | null): string | null {
+  if (!reason) return null;
+  switch (reason) {
+    case "LIVE_OBSERVATION_UNAVAILABLE":
+    case "BROWSER_LIVE_OBSERVE_DISABLED":
+      return `${reason}（サーバー設定でライブ表示機能が無効です）`;
+    case "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED":
+      return `${reason}（本番プロファイルではライブ表示は無効です）`;
+    case "BROWSER_WORKER_OBSERVE_UNWIRED":
+      return `${reason}（ToolGateway / Browser Worker リレーが未接続です）`;
+    case "LIVE_PRODUCER_UNAVAILABLE":
+      return `${reason}（Browser Worker 上にアクティブなライブセッションがありません）`;
+    case "HUMAN_TAKEOVER_ACTIVE":
+    case "HUMAN_TAKEOVER":
+      return `${reason}（Human Takeover 中のためライブ観測を停止しています）`;
+    default:
+      return reason;
+  }
+}
 
 const STALE_TIMEOUT_MS = 5500;
 
@@ -84,6 +107,8 @@ export default function BrowserLiveObservationPanel({
   authenticated,
   taskId,
   sessions,
+  preferredSessionId = null,
+  showTakeoverButton = true,
   apiFetch,
   onOpenTakeover,
 }: Props) {
@@ -95,6 +120,11 @@ export default function BrowserLiveObservationPanel({
   const [isOpen, setIsOpen] = useState(false);
   const [obsState, setObsState] = useState<LiveObserveState>("UNAVAILABLE");
   const [statusReason, setStatusReason] = useState<string | null>(null);
+  const [capabilityStatus, setCapabilityStatus] = useState<{
+    checked: boolean;
+    available: boolean;
+    reason: string | null;
+  }>({ checked: false, available: false, reason: null });
   const [tabs, setTabs] = useState<LiveObserveTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("tab-1");
   const [safeOrigin, setSafeOrigin] = useState<string | null>(null);
@@ -110,17 +140,27 @@ export default function BrowserLiveObservationPanel({
   const staleTimerRef = useRef<number | null>(null);
   const connectEpochRef = useRef(0);
   const activeSubRef = useRef<string | null>(null);
+  const activeStreamSessionIdRef = useRef<string | null>(null);
   const activeTabRef = useRef<string>("tab-1");
+  const minPageGenRef = useRef<number>(0);
   const pausedRef = useRef(false);
+  const isOpenRef = useRef(false);
+  isOpenRef.current = isOpen;
+  const apiFetchRef = useRef(apiFetch);
+  apiFetchRef.current = apiFetch;
 
   const activeSession = useMemo(() => {
     if (taskSessions.length === 0) return null;
+    if (preferredSessionId) {
+      const pref = taskSessions.find((s) => s.id === preferredSessionId);
+      if (pref) return pref;
+    }
     if (selectedSessionId) {
       const found = taskSessions.find((s) => s.id === selectedSessionId);
       if (found) return found;
     }
     return taskSessions.find((s) => s.state !== "CLOSED") ?? taskSessions[0];
-  }, [taskSessions, selectedSessionId]);
+  }, [taskSessions, preferredSessionId, selectedSessionId]);
 
   const wipeFrame = useCallback(() => {
     if (objectUrlRef.current) {
@@ -164,19 +204,21 @@ export default function BrowserLiveObservationPanel({
         }
       }
       const prevSub = activeSubRef.current;
-      const prevSid = activeSession?.id ?? selectedSessionId;
+      const prevSid = activeStreamSessionIdRef.current;
       activeSubRef.current = null;
+      activeStreamSessionIdRef.current = null;
       setSubscriptionId(null);
       wipeFrame();
-      if (notifyClose && prevSub && prevSid && apiFetch) {
+      const fetchFn = apiFetchRef.current;
+      if (notifyClose && prevSub && prevSid && fetchFn) {
         try {
-          await apiFetch(`/v1/browser/sessions/${prevSid}/observations/${prevSub}/close`, { method: "POST" });
+          await fetchFn(`/v1/browser/sessions/${prevSid}/observations/${prevSub}/close`, { method: "POST" });
         } catch {
           // best effort close
         }
       }
     },
-    [activeSession?.id, apiFetch, clearStaleTimer, selectedSessionId, wipeFrame],
+    [clearStaleTimer, wipeFrame],
   );
 
   useEffect(() => {
@@ -190,13 +232,54 @@ export default function BrowserLiveObservationPanel({
     setPaused(false);
     pausedRef.current = false;
     setExpanded(false);
-  }, [taskId, disconnectStream]);
+    minPageGenRef.current = 0;
+  }, [taskId, preferredSessionId, disconnectStream]);
 
   useEffect(() => {
     return () => {
       void disconnectStream(false);
     };
   }, [disconnectStream]);
+
+  const activeSessionId = activeSession?.id ?? null;
+  useEffect(() => {
+    if (!authenticated || !apiFetch || !activeSessionId) {
+      setCapabilityStatus({ checked: false, available: false, reason: null });
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const dto = await apiFetch<LiveObserveStatusResponse>(
+          `/v1/browser/sessions/${activeSessionId}/live-observation`,
+        );
+        if (cancelled) return;
+        setCapabilityStatus({
+          checked: true,
+          available: Boolean(dto.observationAvailable),
+          reason: dto.blockReason ?? null,
+        });
+        if (!isOpenRef.current) {
+          setTabs(dto.tabs ?? []);
+          if (dto.activeTabId) {
+            setActiveTabId(dto.activeTabId);
+            activeTabRef.current = dto.activeTabId;
+          }
+          setStatusReason(dto.blockReason ?? null);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const reason = err instanceof ApiClientError ? err.code : "LIVE_OBSERVATION_UNAVAILABLE";
+        setCapabilityStatus({ checked: true, available: false, reason });
+        if (!isOpenRef.current) {
+          setStatusReason(reason);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authenticated, apiFetch, activeSessionId, activeSession?.mode, activeSession?.state]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -241,10 +324,16 @@ export default function BrowserLiveObservationPanel({
         setSafeOrigin(foundTab?.safeOrigin ?? null);
 
         if (!statusDto.observationAvailable) {
+          setCapabilityStatus({
+            checked: true,
+            available: false,
+            reason: statusDto.blockReason ?? "OBSERVATION_UNAVAILABLE",
+          });
           setObsState("UNAVAILABLE");
           setStatusReason(statusDto.blockReason ?? "OBSERVATION_UNAVAILABLE");
           return;
         }
+        setCapabilityStatus({ checked: true, available: true, reason: null });
 
         const created = await apiFetch<CreateLiveObservationResponse>(
           `/v1/browser/sessions/${targetSessionId}/observations`,
@@ -257,9 +346,11 @@ export default function BrowserLiveObservationPanel({
         if (isStaleAttempt()) return;
 
         activeSubRef.current = created.subscriptionId;
+        activeStreamSessionIdRef.current = created.sessionId;
         setSubscriptionId(created.subscriptionId);
         activeTabRef.current = created.tabId;
         setActiveTabId(created.tabId);
+        minPageGenRef.current = created.pageGeneration;
 
         const ws = new WebSocket(buildWsUrl(created.wsPath), [
           created.subprotocol,
@@ -289,6 +380,9 @@ export default function BrowserLiveObservationPanel({
                 if (msg.tabId) {
                   activeTabRef.current = msg.tabId;
                   setActiveTabId(msg.tabId);
+                }
+                if (typeof msg.pageGeneration === "number" && msg.pageGeneration > minPageGenRef.current) {
+                  minPageGenRef.current = msg.pageGeneration;
                 }
                 if (msg.safeOrigin !== undefined) {
                   setSafeOrigin(msg.safeOrigin);
@@ -331,8 +425,10 @@ export default function BrowserLiveObservationPanel({
             }
             if (
               meta.type !== "frame" ||
+              meta.sessionId !== activeStreamSessionIdRef.current ||
               meta.subscriptionId !== activeSubRef.current ||
               meta.tabId !== activeTabRef.current ||
+              meta.pageGeneration < minPageGenRef.current ||
               meta.privacyState !== "ALLOW"
             ) {
               return;
@@ -395,14 +491,18 @@ export default function BrowserLiveObservationPanel({
     setObsState("CONNECTING");
     setStatusReason("TAB_SWITCHING");
     try {
-      const res = await apiFetch<{ tabId: string; safeOrigin: string | null }>(
+      const res = await apiFetch<{ tabId: string; safeOrigin: string | null; pageGeneration?: number }>(
         `/v1/browser/sessions/${activeSession.id}/observations/${subscriptionId}/tab`,
         {
           method: "POST",
           body: JSON.stringify({ tabId: nextTabId }),
         },
       );
+      if (typeof res.pageGeneration === "number") {
+        minPageGenRef.current = res.pageGeneration;
+      }
       setSafeOrigin(res.safeOrigin ?? null);
+      setTabs((prev) => prev.map((t) => ({ ...t, active: t.tabId === res.tabId })));
       resetStaleTimer();
     } catch (err) {
       wipeFrame();
@@ -481,7 +581,21 @@ export default function BrowserLiveObservationPanel({
         一時的なライブ観測です。入力・クリック・CDP操作は禁止されており、LIVE表示はタスク完了やEvidence原本を意味しません。
       </p>
 
-      {taskSessions.length > 1 && (
+      {!isOpen && capabilityStatus.checked && (
+        <div className="meta-row" data-testid="live-observe-capability">
+          <span>
+            <strong>配信状態:</strong>{" "}
+            {capabilityStatus.available ? "利用可能 (Observe-only)" : "利用不可 / 停止中"}
+          </span>
+          {capabilityStatus.reason && (
+            <span>
+              <strong>理由:</strong> {describeReason(capabilityStatus.reason)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {taskSessions.length > 1 && !preferredSessionId && (
         <label className="inline-form">
           <span>対象 Session:</span>
           <select
@@ -545,7 +659,7 @@ export default function BrowserLiveObservationPanel({
           </>
         )}
 
-        {onOpenTakeover && (
+        {showTakeoverButton && onOpenTakeover && (
           <button
             type="button"
             className="secondary-btn"
@@ -600,7 +714,7 @@ export default function BrowserLiveObservationPanel({
               role="status"
               data-testid="live-observe-reason"
             >
-              状態理由: {statusReason}
+              状態理由: {describeReason(statusReason)}
             </div>
           )}
 
