@@ -1,5 +1,5 @@
 import { FormEvent, useState } from "react";
-import type { ApprovalRow, BrowserSessionItem, FullTaskView, TaskSummary } from "../api/client";
+import type { ApprovalRow, BrowserSessionItem, FullTaskView, ModelCatalogItem, TaskSummary } from "../api/client";
 import ApprovalPanel from "./ApprovalPanel";
 import BrowserLiveObservationPanel from "./BrowserLiveObservationPanel";
 
@@ -7,6 +7,8 @@ type Props = {
   authenticated: boolean;
   busy: boolean;
   tasks: TaskSummary[];
+  models?: ModelCatalogItem[];
+  modelsGatewayConnected?: boolean;
   selectedTaskId: string | null;
   taskDetail: FullTaskView | null;
   detailMatchesSelected: boolean;
@@ -14,7 +16,11 @@ type Props = {
   browserSessions?: BrowserSessionItem[];
   apiFetch?: <T>(path: string, init?: RequestInit) => Promise<T>;
   onOpenTakeover?: (sessionId: string) => void;
-  onCreateTask: (goal: string, profile: "default" | "browser" | "sandbox" | "anthropic") => Promise<boolean>;
+  onCreateTask: (
+    goal: string,
+    profile: "default" | "browser" | "sandbox" | "anthropic",
+    model?: string | null,
+  ) => Promise<boolean>;
   onSelectTask: (taskId: string) => void;
   onControlTask: (action: "pause" | "resume" | "cancel") => Promise<boolean>;
   onSteerTask: (newGoal: string) => Promise<boolean>;
@@ -25,6 +31,8 @@ export default function TaskWorkspace({
   authenticated,
   busy,
   tasks,
+  models = [],
+  modelsGatewayConnected = false,
   selectedTaskId,
   taskDetail,
   detailMatchesSelected,
@@ -40,12 +48,13 @@ export default function TaskWorkspace({
 }: Props) {
   const [goal, setGoal] = useState("");
   const [profile, setProfile] = useState<"default" | "browser" | "sandbox" | "anthropic">("default");
+  const [selectedModel, setSelectedModel] = useState<string>("");
   const [steerGoal, setSteerGoal] = useState("");
 
   async function submitGoal(e: FormEvent) {
     e.preventDefault();
     if (!goal.trim()) return;
-    if (await onCreateTask(goal.trim(), profile)) {
+    if (await onCreateTask(goal.trim(), profile, selectedModel || null)) {
       setGoal("");
     }
   }
@@ -84,6 +93,24 @@ export default function TaskWorkspace({
             <option value="sandbox">sandbox</option>
             <option value="anthropic">anthropic</option>
           </select>
+          <select
+            value={selectedModel}
+            onChange={(e) => setSelectedModel(e.target.value)}
+            aria-label="使用モデル"
+            data-testid="task-model-select"
+          >
+            <option value="">プロファイル既定モデル</option>
+            {models.map((m) => (
+              <option key={m.model} value={m.model} disabled={!m.selectable}>
+                {m.model} [{m.status}
+                {m.capabilities?.tools ? ", tools" : ""}
+                {!m.selectable ? `: ${m.reason}` : ""}]
+              </option>
+            ))}
+          </select>
+          {models.length > 0 && !modelsGatewayConnected && (
+            <div className="muted">Model Gateway 未接続のためプロファイル既定のみ使用します。</div>
+          )}
           <button type="submit" disabled={!authenticated || busy || !goal.trim()}>
             Task 送信
           </button>
@@ -127,8 +154,29 @@ export default function TaskWorkspace({
             </p>
             <p>
               <strong>Run:</strong> {taskDetail.run.id ?? "-"} / {taskDetail.run.state ?? "-"} (leaseEpoch{" "}
-              {taskDetail.run.leaseEpoch}, HEAD {taskDetail.run.headRevision})
+              {taskDetail.run.leaseEpoch}, HEAD {taskDetail.run.headRevision}
+              {taskDetail.run.allowedModels?.length
+                ? `, models: ${taskDetail.run.allowedModels.join(", ")}`
+                : ""}
+              )
             </p>
+            {taskDetail.usage && (
+              <div className="meta-row" data-testid="task-usage-summary">
+                <span>
+                  Usage: in={taskDetail.usage.totalInputTokens} / out={taskDetail.usage.totalOutputTokens}
+                </span>
+                <span>
+                  Cost:{" "}
+                  {taskDetail.usage.estimatedCostMicroUsd !== null
+                    ? `$${(taskDetail.usage.estimatedCostMicroUsd / 1_000_000).toFixed(6)} (${taskDetail.usage.currency})`
+                    : "未設定/不明"}
+                </span>
+                <span>
+                  Quality: M={taskDetail.usage.qualityCounts.MEASURED} E={taskDetail.usage.qualityCounts.ESTIMATED} U=
+                  {taskDetail.usage.qualityCounts.UNKNOWN}
+                </span>
+              </div>
+            )}
             {taskDetail.run.result && (
               <div className="result-box">
                 <strong>Result:</strong> {taskDetail.run.result}

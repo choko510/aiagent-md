@@ -32,6 +32,84 @@ export type ApprovalRow = {
   goalRevision: string;
 };
 
+export type ModelAttemptUsageItem = {
+  id: string;
+  runId: string;
+  stream: string;
+  model: string;
+  provider: string | null;
+  admitted: boolean;
+  cached: boolean;
+  status: string;
+  reasonCode: string | null;
+  usageQuality: "MEASURED" | "ESTIMATED" | "UNKNOWN";
+  inputTokens: number | null;
+  outputTokens: number | null;
+  estimatedCostMicroUsd: number | null;
+  providerAttempts: number;
+  createdAt: string;
+  finishedAt: string | null;
+};
+
+export type TaskUsageProjection = {
+  currency: string;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  estimatedCostMicroUsd: number | null;
+  hasUnknownUsage: boolean;
+  qualityCounts: {
+    MEASURED: number;
+    ESTIMATED: number;
+    UNKNOWN: number;
+  };
+  attempts: ModelAttemptUsageItem[];
+};
+
+export type ModelCatalogCapabilities = {
+  text: boolean;
+  tools: boolean;
+  streaming: boolean;
+  structuredOutput: boolean;
+  image: boolean;
+  reasoning: boolean;
+  embedding: boolean;
+  maxContextChars: number;
+  maxContextTokens: number | null;
+  maxOutputTokens: number;
+  outputLimitParam: string;
+  thinkingParam: string | null;
+  verified: boolean;
+  verificationStatus: string;
+};
+
+export type ModelCatalogItem = {
+  model: string;
+  enabled: boolean;
+  revision: string;
+  status: string;
+  reason: string;
+  selectable: boolean;
+  externalRecipient: boolean;
+  capabilities: ModelCatalogCapabilities | null;
+  rate: {
+    configured: boolean;
+    currency?: string;
+    inputMicroUsdPer1M?: number;
+    outputMicroUsdPer1M?: number;
+    observedAt?: string | null;
+    source?: string | null;
+  };
+};
+
+export type ModelCatalogResponse = {
+  schemaVersion: string;
+  gatewayConnected: boolean;
+  profile: string;
+  catalogRevision: string;
+  reason?: string;
+  models: ModelCatalogItem[];
+};
+
 export type FullTaskView = {
   id: TaskV1["id"];
   state: TaskV1["state"];
@@ -43,11 +121,13 @@ export type FullTaskView = {
     attemptNo: number | null;
     leaseEpoch: string;
     headRevision: string;
+    allowedModels?: string[];
     result: string | null;
     errorCode: string | null;
   };
   approvals: ApprovalRow[];
   effects: Array<{ tool: string; status: string }>;
+  usage?: TaskUsageProjection;
 };
 
 export type BrowserSessionItem = {

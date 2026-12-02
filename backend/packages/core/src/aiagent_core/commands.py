@@ -87,6 +87,7 @@ def create_task_tx(
     token_budget: int | None = None,
     max_model_calls: int | None = None,
     max_tool_calls: int | None = None,
+    allowed_models: list[str] | None = None,
 ) -> dict[str, str]:
     """Task + goal revision 1 + Run attempt 1 + seed HEAD entry + events + run.start outbox, inside caller's TX."""
     if not scope_active(c, tenant_id, owner_user_id, workspace_id):
@@ -104,6 +105,13 @@ def create_task_tx(
     )
     inc = c.execute("SELECT restore_incarnation FROM agent.schema_control").fetchone()
     assert inc is not None
+    resolved_models = (
+        [str(m).strip() for m in allowed_models if str(m).strip()]
+        if allowed_models is not None
+        else DEFAULT_MODELS.get(profile, DEFAULT_MODELS["default"])
+    )
+    if not resolved_models:
+        raise CommandError("INVALID_MODEL", 422)
     cols = (
         "tenant_id, id, task_id, attempt_no, input_goal_revision, status_code,"
         " allowed_models, restore_incarnation, head_revision, current_checkpoint_id"
@@ -112,7 +120,7 @@ def create_task_tx(
         tenant_id,
         run_id,
         task_id,
-        DEFAULT_MODELS.get(profile, DEFAULT_MODELS["default"]),
+        resolved_models,
         inc["restore_incarnation"],
         cp_id,
     ]
@@ -183,13 +191,22 @@ def create_task_tx(
 
 
 def submit_task(
-    db: Database, s: Scope, goal: str, *, profile: str | None = None, idempotency_key: str | None = None
+    db: Database,
+    s: Scope,
+    goal: str,
+    *,
+    profile: str | None = None,
+    model: str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, str]:
     profile = profile or "default"
     if profile not in DEFAULT_MODELS:
         raise CommandError("UNKNOWN_PROFILE", 422)
+    req_hash_payload: dict[str, Any] = {"goal": goal, "profile": profile}
+    if model is not None:
+        req_hash_payload["model"] = model
     with db.tx(tenant=s.tenant_id) as c:
-        prior = _idem_begin(c, s, "task.submit", idempotency_key, {"goal": goal, "profile": profile})
+        prior = _idem_begin(c, s, "task.submit", idempotency_key, req_hash_payload)
         if prior is not None:
             return dict(prior["response_json"])
         ws = c.execute(
@@ -208,6 +225,7 @@ def submit_task(
             goal=goal,
             profile=profile,
             actor=s.actor,
+            allowed_models=[model] if model is not None else None,
         )
         _idem_end(c, s, "task.submit", idempotency_key, out)
         return out

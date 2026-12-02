@@ -60,6 +60,7 @@ from pydantic import ValidationError
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
 from aiagent_api.extraction_routes import build_extraction_router
 from aiagent_api.intelligence_routes import build_intelligence_router
+from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
 from aiagent_api.multimodal_api import build_router, production_gate
 
 from .browser_observe_routes import (
@@ -479,6 +480,7 @@ def create_app(
     connector_status_provider: Any = None,
     allow_marketplace_loopback_for_tests: bool = False,
     resource_governor: ResourceGovernor | None = None,
+    model_catalog_provider: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
@@ -613,6 +615,13 @@ def create_app(
             scope,
             profile=config.profile(),
             web_artifact_store=web_extraction_service.store if web_extraction_service is not None else None,
+        )
+    )
+    app.include_router(
+        build_model_router(
+            get_db,
+            scope,
+            model_catalog_provider=model_catalog_provider,
         )
     )
 
@@ -847,17 +856,26 @@ def create_app(
                 http_status=503 if decision.blocked else 429,
             )
         cmd: TaskSubmitCommandV1 = await body_of(request, TaskSubmitCommandV1)
+        selected_model = await validate_requested_model(cmd.model, s.tenant_id, provider=model_catalog_provider)
         return await asyncio.to_thread(
-            commands.submit_task, get_db(), s, cmd.goal, profile=cmd.profile, idempotency_key=idempotency_key
+            commands.submit_task,
+            get_db(),
+            s,
+            cmd.goal,
+            profile=cmd.profile,
+            model=selected_model,
+            idempotency_key=idempotency_key,
         )
 
     @app.get("/v1/tasks/{task_id}")
     async def get_task(task_id: str, s: S) -> dict[str, Any]:
+        catalog = await fetch_model_catalog(s.tenant_id, provider=model_catalog_provider)
+
         def q() -> dict[str, Any] | None:
             with get_db().tx(tenant=s.tenant_id) as c:
                 t = c.execute(
                     "SELECT t.id, t.status_code, t.goal_revision, t.active_run_id, t.record_version, r.status_code AS run_state,"
-                    " r.result_text, r.lease_epoch, r.head_revision, r.attempt_no, r.error_code FROM agent.tasks t"
+                    " r.result_text, r.lease_epoch, r.head_revision, r.attempt_no, r.error_code, r.allowed_models FROM agent.tasks t"
                     " LEFT JOIN agent.runs r ON r.tenant_id=t.tenant_id AND r.id=t.active_run_id"
                     " WHERE t.tenant_id=%s AND t.id=%s AND t.owner_user_id=%s",
                     (s.tenant_id, task_id, s.user_id),
@@ -874,6 +892,7 @@ def create_app(
                     " ORDER BY created_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
+                usage = query_task_usage(c, s.tenant_id, task_id, catalog=catalog)
             return {
                 "schemaVersion": "1.0",
                 "id": t["id"],
@@ -886,6 +905,7 @@ def create_app(
                     "attemptNo": t["attempt_no"],
                     "leaseEpoch": str(t["lease_epoch"]),
                     "headRevision": str(t["head_revision"]),
+                    "allowedModels": list(t["allowed_models"] or []),
                     "result": t["result_text"],
                     "errorCode": t["error_code"],
                 },
@@ -902,6 +922,7 @@ def create_app(
                     for a in approvals
                 ],
                 "effects": [{"tool": e["tool_key"], "status": e["status_code"]} for e in effects],
+                "usage": usage,
             }
 
         out = await asyncio.to_thread(q)
