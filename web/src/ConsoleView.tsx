@@ -981,6 +981,7 @@ export default function ConsoleView() {
             selectedSessionId={selectedSessionId}
             observation={observation}
             takeoverResult={takeoverResult}
+            apiFetch={apiFetch}
             onSelectSession={selectBrowserSession}
             onStartTakeover={(sid, reason) => {
               const myAuthEpoch = authEpochRef.current;

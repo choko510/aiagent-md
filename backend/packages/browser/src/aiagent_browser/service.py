@@ -484,6 +484,7 @@ class BrowserSessionService:
             if worker_status in ("NEEDS_LOGIN", "CAPTCHA_CHALLENGE"):
                 entry.state = State.NEEDS_LOGIN
                 entry.last_challenge = worker_status
+                self._notify_observer_state(session_id, state=entry.state, reason=worker_status)
                 outcome_status: Literal["NEEDS_LOGIN", "CAPTCHA_CHALLENGE"] = (
                     "CAPTCHA_CHALLENGE" if worker_status == "CAPTCHA_CHALLENGE" else "NEEDS_LOGIN"
                 )
