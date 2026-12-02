@@ -28,6 +28,7 @@ from aiagent_event_ingestion.contracts import (
 )
 from aiagent_event_ingestion.hmac_verify import load_secret_ring_from_env
 from aiagent_event_ingestion.service import EventIngestionService
+from aiagent_event_ingestion.service_worker import EventWorkerSupervisor, read_worker_health
 from aiagent_event_ingestion.store import PostgresEventIngestionStore
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import ValidationError
@@ -106,6 +107,7 @@ def register_event_routes(
     get_db: Callable[[], Database],
     scope_dep: Callable[..., Any],
     event_ingestion_service: EventIngestionService | None = None,
+    worker_supervisor_getter: Callable[[], EventWorkerSupervisor | None] | None = None,
 ) -> None:
     """Register `/v1/events/...` routes on the FastAPI app."""
     lock = threading.Lock()
@@ -129,30 +131,76 @@ def register_event_routes(
             raise HTTPException(503, detail={"error": reason})
         return _service()
 
+    def _pg_db_if_backed() -> Database | None:
+        if event_ingestion_service is not None and not isinstance(
+            event_ingestion_service.store, PostgresEventIngestionStore
+        ):
+            return None
+        return get_db()
+
+    def _worker_health_and_stats(tenant_id: str, ok: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        sup = worker_supervisor_getter() if worker_supervisor_getter is not None else None
+        pg_db = _pg_db_if_backed()
+        svc = _service() if ok else None
+        store = svc.store if svc is not None else None
+        health = read_worker_health(
+            db=pg_db,
+            supervisor=sup,
+            store=store,
+            auto_worker_enabled=event_auto_worker_enabled(),
+            ingestion_enabled=ok,
+        ).to_public_projection()
+        stats = {"pendingCount": 0, "retryCount": 0, "deadLetterCount": 0, "duplicateCount": 0, "lagSeconds": 0.0}
+        stats_fn = getattr(store, "receipt_stats", None) if store is not None else None
+        if callable(stats_fn):
+            try:
+                stats = dict(stats_fn(tenant_id=tenant_id))
+            except Exception:
+                pass
+        return health, stats
+
     ApiScope = Annotated[Scope, Depends(scope_dep)]
 
     @app.get("/v1/events/capabilities")
     async def event_capabilities(s: ApiScope) -> dict[str, Any]:
-        _scope_ids(s)
+        tenant_id, _, _ = _scope_ids(s)
         ok, reason = event_ingestion_availability_decision(profile=config.profile())
-        return {"enabled": ok, "reason": reason, "dispatchMode": _dispatch_mode()}
+        health, stats = await asyncio.to_thread(lambda: _worker_health_and_stats(tenant_id, ok))
+        return {
+            "enabled": ok,
+            "reason": reason,
+            "dispatchMode": _dispatch_mode(),
+            "workerHealth": health,
+            "stats": stats,
+        }
 
     @app.get("/v1/events/subscriptions")
     async def list_event_subscriptions(s: ApiScope) -> dict[str, Any]:
         tenant_id, user_id, _ = _scope_ids(s)
         ok, reason = event_ingestion_availability_decision(profile=config.profile())
         if not ok:
-            return {"enabled": False, "reason": reason, "dispatchMode": _dispatch_mode(), "subscriptions": []}
+            health, stats = await asyncio.to_thread(lambda: _worker_health_and_stats(tenant_id, False))
+            return {
+                "enabled": False,
+                "reason": reason,
+                "dispatchMode": _dispatch_mode(),
+                "workerHealth": health,
+                "stats": stats,
+                "subscriptions": [],
+            }
         try:
             subs = await asyncio.to_thread(
                 lambda: _service().list_subscriptions(tenant_id=tenant_id, owner_user_id=user_id)
             )
+            health, stats = await asyncio.to_thread(lambda: _worker_health_and_stats(tenant_id, True))
         except EventIngestionError as exc:
             _raise_event_http(exc)
         return {
             "enabled": True,
             "reason": "OK",
             "dispatchMode": _dispatch_mode(),
+            "workerHealth": health,
+            "stats": stats,
             "subscriptions": [sub.to_public_projection() for sub in subs],
         }
 
@@ -397,11 +445,20 @@ def register_event_routes(
                     tenant_id=tenant_id, owner_user_id=user_id, subscription_id=subscription_id
                 )
             )
+            sub_stats_fn = getattr(svc.store, "receipt_stats", None)
+            sub_stats = (
+                await asyncio.to_thread(
+                    lambda: dict(sub_stats_fn(tenant_id=tenant_id, subscription_id=subscription_id))
+                )
+                if callable(sub_stats_fn)
+                else {"pendingCount": 0, "retryCount": 0, "deadLetterCount": 0, "duplicateCount": 0, "lagSeconds": 0.0}
+            )
         except EventIngestionError as exc:
             _raise_event_http(exc)
         return {
             "ingress": [r.to_public_projection() for r in ingress],
             "dispatches": [d.to_public_projection() for d in dispatches],
+            "stats": sub_stats,
         }
 
     @app.post("/v1/events/subscriptions/{subscription_id}/dispatch-pending")

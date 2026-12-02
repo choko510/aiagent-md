@@ -18,6 +18,8 @@ from aiagent_automation.change_intelligence import (
     ChangeVersionConflict,
 )
 from aiagent_automation.change_store import ChangeStore, PostgresChangeStore, build_snapshot_from_dict
+from aiagent_automation.watch_runner import watch_auto_dispatch_availability_decision
+from aiagent_core import config
 from aiagent_core.commands import Scope
 from aiagent_core.db import Database
 from aiagent_core.notifications import NotificationError
@@ -125,34 +127,71 @@ def _map_change_error(exc: Exception) -> HTTPException:
     raise exc
 
 
+def _query_watch_runner_alive(get_db: Callable[[], Database]) -> tuple[bool, str]:
+    ok, reason = watch_auto_dispatch_availability_decision(profile=config.profile())
+    if not ok:
+        return False, reason
+    try:
+        db = get_db()
+        if not hasattr(db, "conn"):
+            return False, "WATCH_RUNNER_NOT_WIRED"
+        with db.conn() as c:
+            row = c.execute(
+                "SELECT mode, (last_heartbeat_at >= now() - interval '30 seconds') AS fresh"
+                " FROM agent.event_worker_health"
+                " WHERE worker_id LIKE 'watch-runner:%%'"
+                " ORDER BY last_heartbeat_at DESC LIMIT 1"
+            ).fetchone()
+        if row is not None and row["mode"] in ("running", "degraded") and bool(row["fresh"]):
+            return True, "OK"
+        return False, "WATCH_RUNNER_STOPPED"
+    except Exception:
+        return False, "WATCH_RUNNER_HEALTH_UNAVAILABLE"
+
+
 def build_change_router(
     *,
     store_factory: Callable[[], ChangeStore],
     scope_dep: Any,
     now_fn: Callable[[], datetime] | None = None,
+    auto_dispatch_wired: bool | Callable[[], tuple[bool, str] | bool] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/watches", tags=["change-intelligence"])
     S = Annotated[Scope, Depends(scope_dep)]
     _now = now_fn or (lambda: datetime.now(UTC))
 
+    def _resolve_dispatch_wiring() -> tuple[bool, str]:
+        ok, reason = watch_auto_dispatch_availability_decision(profile=config.profile())
+        if not ok:
+            return False, reason
+        if auto_dispatch_wired is None:
+            return False, "WATCH_RUNNER_NOT_WIRED"
+        res = auto_dispatch_wired() if callable(auto_dispatch_wired) else auto_dispatch_wired
+        if isinstance(res, tuple):
+            return bool(res[0]), str(res[1])
+        return (True, "OK") if res else (False, "WATCH_RUNNER_STOPPED")
+
     @router.get("/{watch_id}/changes")
     async def get_watch_changes(watch_id: str, s: S, limit: int = 20) -> dict[str, Any]:
         _require_enabled()
 
-        def op() -> dict[str, Any] | None:
-            return store_factory().get_watch_detail(
+        def op() -> tuple[dict[str, Any] | None, tuple[bool, str]]:
+            detail = store_factory().get_watch_detail(
                 tenant_id=s.tenant_id,
                 owner_user_id=s.user_id,
                 watch_id=watch_id,
                 limit=limit,
                 now=_now(),
             )
+            wiring = _resolve_dispatch_wiring()
+            return detail, wiring
 
-        out = await asyncio.to_thread(op)
+        out, (wired, wire_reason) = await asyncio.to_thread(op)
         if out is None:
             raise HTTPException(404, detail={"error": "WATCH_NOT_FOUND"})
-        out["autoWatchDispatchWired"] = False
-        out["mode"] = "preview_and_rebaseline_only"
+        out["autoWatchDispatchWired"] = wired
+        out["watchDispatchReason"] = wire_reason
+        out["mode"] = "auto_watch_dispatch" if wired else "preview_and_rebaseline_only"
         return out
 
     @router.post("/{watch_id}/changes/preview")
@@ -285,9 +324,11 @@ def register_change_routes(
     get_db: Callable[[], Database],
     scope_dep: Any,
     store_factory: Callable[[], ChangeStore] | None = None,
+    auto_dispatch_wired: bool | Callable[[], tuple[bool, str] | bool] | None = None,
 ) -> None:
     factory = store_factory or (lambda: PostgresChangeStore(get_db()))
-    app.include_router(build_change_router(store_factory=factory, scope_dep=scope_dep))
+    wiring = auto_dispatch_wired if auto_dispatch_wired is not None else (lambda: _query_watch_runner_alive(get_db))
+    app.include_router(build_change_router(store_factory=factory, scope_dep=scope_dep, auto_dispatch_wired=wiring))
 
 
 __all__ = ["build_change_router", "change_intelligence_enabled", "register_change_routes"]

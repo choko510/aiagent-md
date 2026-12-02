@@ -218,6 +218,55 @@ class InMemoryEventIngestionStore:
         self.submitted_tasks: list[dict[str, Any]] = []
         self.restore_incarnation: int = 1
         self.revoked_scopes: set[tuple[str, str, str]] = set()
+        self.duplicate_count: int = 0
+        self._duplicate_by_sub: dict[tuple[str, str], int] = {}
+
+    def known_tenants(self) -> list[str]:
+        with self._lock:
+            tids = {tid for (tid, _) in self._subs}
+            tids.update(tid for (tid, _) in self._receipts)
+            return sorted(tids)
+
+    def receipt_stats(
+        self,
+        *,
+        tenant_id: str | None = None,
+        subscription_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        eval_now = _utc(now)
+        with self._lock:
+            pending = 0
+            retry_waiting = 0
+            dead_letter = 0
+            oldest_pending_at: datetime | None = None
+            for r in self._receipts.values():
+                if tenant_id is not None and r.tenant_id != tenant_id:
+                    continue
+                if subscription_id is not None and r.subscription_id != subscription_id:
+                    continue
+                if r.state == "pending":
+                    pending += 1
+                    if r.attempts > 0:
+                        retry_waiting += 1
+                    if oldest_pending_at is None or r.received_at < oldest_pending_at:
+                        oldest_pending_at = r.received_at
+                elif r.state == "dead_letter":
+                    dead_letter += 1
+            if subscription_id is not None and tenant_id is not None:
+                dup_cnt = self._duplicate_by_sub.get((tenant_id, subscription_id), 0)
+            elif tenant_id is not None:
+                dup_cnt = sum(v for (tid, _), v in self._duplicate_by_sub.items() if tid == tenant_id)
+            else:
+                dup_cnt = self.duplicate_count
+            lag = max(0.0, (eval_now - oldest_pending_at).total_seconds()) if oldest_pending_at else 0.0
+            return {
+                "pendingCount": pending,
+                "retryCount": retry_waiting,
+                "deadLetterCount": dead_letter,
+                "duplicateCount": dup_cnt,
+                "lagSeconds": round(lag, 3),
+            }
 
     def bump_restore_incarnation(self) -> int:
         with self._lock:
@@ -487,6 +536,9 @@ class InMemoryEventIngestionStore:
             if existing_id is not None:
                 existing = self._receipts[(receipt.tenant_id, existing_id)]
                 if existing.body_sha256 == receipt.body_sha256:
+                    self.duplicate_count += 1
+                    skey = (receipt.tenant_id, receipt.subscription_id)
+                    self._duplicate_by_sub[skey] = self._duplicate_by_sub.get(skey, 0) + 1
                     return existing.model_copy(deep=True), "duplicate"
                 self.conflict_audits.append(
                     {
@@ -511,6 +563,9 @@ class InMemoryEventIngestionStore:
                         and r.provider == "github"
                         and r.body_sha256 == receipt.body_sha256
                     ):
+                        self.duplicate_count += 1
+                        skey = (receipt.tenant_id, receipt.subscription_id)
+                        self._duplicate_by_sub[skey] = self._duplicate_by_sub.get(skey, 0) + 1
                         return r.model_copy(deep=True), "duplicate"
 
             day_start = eval_now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -956,12 +1011,29 @@ def _row_to_dispatch(row: Row) -> DispatchReceipt:
     )
 
 
+_SUBSCRIPTION_PUBLIC_COLS = (
+    "tenant_id, id, owner_user_id, workspace_id, subscription_ref, provider, transport,"
+    " provider_stable_identity, display_hint, event_types_json, filter_rules_json,"
+    " goal_template, profile_code, budget_cap_json, purpose, consent_ref,"
+    " status, eligibility_state, revision, generation, secret_version, prev_secret_expires_at,"
+    " cursor_json, last_delivery_at, last_dispatch_at, last_error_code,"
+    " created_at, updated_at, revoked_at"
+)
+
+
 class PostgresEventIngestionStore:
     """Durable PostgreSQL store using RLS, FOR UPDATE SKIP LOCKED inbox, and single-TX Task dispatch."""
 
     def __init__(self, db: Database, *, key_ring: SecretEncryptionRing | None = None) -> None:
         self._db = db
         self._ring = key_ring
+        self._dup_lock = threading.Lock()
+        self._duplicate_by_sub: dict[tuple[str, str], int] = {}
+
+    def _inc_dup(self, tenant_id: str, subscription_id: str) -> None:
+        with self._dup_lock:
+            k = (tenant_id, subscription_id)
+            self._duplicate_by_sub[k] = self._duplicate_by_sub.get(k, 0) + 1
 
     def _get_ring(self) -> SecretEncryptionRing:
         return self._ring or load_secret_ring_from_env()
@@ -1019,7 +1091,8 @@ class PostgresEventIngestionStore:
     def get_subscription(self, tenant_id: str, owner_user_id: str, subscription_id: str) -> Subscription | None:
         with self._db.tx(tenant=tenant_id) as c:
             row = c.execute(
-                "SELECT * FROM agent.event_subscriptions WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                f"SELECT {_SUBSCRIPTION_PUBLIC_COLS} FROM agent.event_subscriptions"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
                 (tenant_id, subscription_id, owner_user_id),
             ).fetchone()
         return _row_to_subscription(row) if row is not None else None
@@ -1027,11 +1100,45 @@ class PostgresEventIngestionStore:
     def list_subscriptions(self, tenant_id: str, owner_user_id: str, *, limit: int = 100) -> list[Subscription]:
         with self._db.tx(tenant=tenant_id) as c:
             rows = c.execute(
-                "SELECT * FROM agent.event_subscriptions WHERE tenant_id=%s AND owner_user_id=%s"
-                " ORDER BY created_at DESC LIMIT %s",
+                f"SELECT {_SUBSCRIPTION_PUBLIC_COLS} FROM agent.event_subscriptions"
+                " WHERE tenant_id=%s AND owner_user_id=%s ORDER BY created_at DESC LIMIT %s",
                 (tenant_id, owner_user_id, max(1, min(limit, 200))),
             ).fetchall()
         return [_row_to_subscription(r) for r in rows]
+
+    def receipt_stats(
+        self,
+        *,
+        tenant_id: str,
+        subscription_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        del now
+        with self._db.tx(tenant=tenant_id) as c:
+            sub_filter = " AND subscription_id=%s" if subscription_id is not None else ""
+            params: tuple[Any, ...] = (tenant_id, subscription_id) if subscription_id is not None else (tenant_id,)
+            row = c.execute(
+                "SELECT"
+                " count(*) FILTER (WHERE state='pending')::int AS pending_count,"
+                " count(*) FILTER (WHERE state='pending' AND attempts > 0)::int AS retry_count,"
+                " count(*) FILTER (WHERE state='dead_letter')::int AS dead_letter_count,"
+                " COALESCE(EXTRACT(EPOCH FROM (now() - min(received_at) FILTER (WHERE state='pending'))), 0.0)::double precision AS lag_seconds"
+                f" FROM agent.event_ingress_receipts WHERE tenant_id=%s{sub_filter}",
+                params,
+            ).fetchone()
+        assert row is not None
+        with self._dup_lock:
+            if subscription_id is not None:
+                dup_cnt = self._duplicate_by_sub.get((tenant_id, subscription_id), 0)
+            else:
+                dup_cnt = sum(v for (tid, _), v in self._duplicate_by_sub.items() if tid == tenant_id)
+        return {
+            "pendingCount": int(row["pending_count"]),
+            "retryCount": int(row["retry_count"]),
+            "deadLetterCount": int(row["dead_letter_count"]),
+            "duplicateCount": dup_cnt,
+            "lagSeconds": round(max(0.0, float(row["lag_seconds"])), 3),
+        }
 
     def resolve_subscription_ref(
         self, subscription_ref: str
@@ -1319,6 +1426,7 @@ class PostgresEventIngestionStore:
             if existing is not None:
                 ex_rec = _row_to_receipt(existing)
                 if ex_rec.body_sha256 == receipt.body_sha256:
+                    self._inc_dup(receipt.tenant_id, receipt.subscription_id)
                     return ex_rec, "duplicate"
                 c.execute(
                     "INSERT INTO agent.audit_records(tenant_id, id, subject_ref, action_code, target_type, target_ref,"
@@ -1348,6 +1456,7 @@ class PostgresEventIngestionStore:
                     (receipt.tenant_id, receipt.subscription_id, receipt.body_sha256),
                 ).fetchone()
                 if replay is not None:
+                    self._inc_dup(receipt.tenant_id, receipt.subscription_id)
                     return _row_to_receipt(replay), "duplicate"
 
             cnt = c.execute(
@@ -1550,7 +1659,7 @@ class PostgresEventIngestionStore:
         eval_now = _utc(now)
         with self._db.tx(tenant=receipt.tenant_id) as c:
             sub_row = c.execute(
-                "SELECT * FROM agent.event_subscriptions WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                f"SELECT {_SUBSCRIPTION_PUBLIC_COLS} FROM agent.event_subscriptions WHERE tenant_id=%s AND id=%s FOR UPDATE",
                 (receipt.tenant_id, receipt.subscription_id),
             ).fetchone()
             rec_row = c.execute(

@@ -485,13 +485,25 @@ def enqueue_notification_tx(
     if not clean_key or not clean_title or not clean_summary:
         raise NotificationError("INVALID_NOTIFICATION_CONTENT")
 
-    b = conn.execute(
-        "SELECT id, binding_version, consent_granted, consent_version, opted_out_at, revoked_at,"
-        " quiet_start_hour, quiet_end_hour, timezone_id"
-        " FROM agent.notification_bindings"
-        " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s FOR SHARE",
-        (tenant_id, binding_id, user_id, workspace_id),
+    priv_row = conn.execute(
+        "SELECT (has_table_privilege(current_user, 'agent.notification_bindings', 'SELECT')"
+        " AND has_table_privilege(current_user, 'agent.notification_intents', 'INSERT')) AS direct_priv"
     ).fetchone()
+    direct_priv = bool(priv_row["direct_priv"]) if priv_row is not None else True
+
+    if direct_priv:
+        b = conn.execute(
+            "SELECT id, binding_version, consent_granted, consent_version, opted_out_at, revoked_at,"
+            " quiet_start_hour, quiet_end_hour, timezone_id"
+            " FROM agent.notification_bindings"
+            " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s FOR SHARE",
+            (tenant_id, binding_id, user_id, workspace_id),
+        ).fetchone()
+    else:
+        b = conn.execute(
+            "SELECT * FROM agent.verify_notification_binding_for_enqueue(%s,%s,%s,%s)",
+            (tenant_id, binding_id, user_id, workspace_id),
+        ).fetchone()
     if b is None:
         raise NotificationError("BINDING_NOT_FOUND", http_status=404)
     if not b["consent_granted"] or b["opted_out_at"] is not None or b["revoked_at"] is not None:
@@ -519,46 +531,77 @@ def enqueue_notification_tx(
     not_before = quiet_until or effective_now
 
     intent_id = uuid7()
-    row = conn.execute(
-        "INSERT INTO agent.notification_intents("
-        " tenant_id, id, owner_user_id, workspace_id, binding_id, binding_version, consent_version,"
-        " semantic_event_key, delivery_purpose, source_kind, source_ref, evidence_urls_json, observed_at,"
-        " priority, title, summary_text, status, not_before_at, next_attempt_at, restore_incarnation)"
-        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-        " ON CONFLICT (tenant_id, owner_user_id, binding_id, semantic_event_key, delivery_purpose) DO NOTHING"
-        " RETURNING *",
-        (
-            tenant_id,
-            intent_id,
-            user_id,
-            workspace_id,
-            binding_id,
-            int(b["binding_version"]),
-            int(b["consent_version"]),
-            clean_key,
-            delivery_purpose,
-            source_kind,
-            source_ref[:200],
-            Jsonb(safe_urls),
-            effective_obs,
-            priority,
-            clean_title,
-            clean_summary,
-            init_status,
-            not_before,
-            not_before,
-            incarnation,
-        ),
-    ).fetchone()
-    if row is None:
-        existing = conn.execute(
-            "SELECT * FROM agent.notification_intents"
-            " WHERE tenant_id=%s AND owner_user_id=%s AND binding_id=%s"
-            " AND semantic_event_key=%s AND delivery_purpose=%s",
-            (tenant_id, user_id, binding_id, clean_key, delivery_purpose),
+    if direct_priv:
+        row = conn.execute(
+            "INSERT INTO agent.notification_intents("
+            " tenant_id, id, owner_user_id, workspace_id, binding_id, binding_version, consent_version,"
+            " semantic_event_key, delivery_purpose, source_kind, source_ref, evidence_urls_json, observed_at,"
+            " priority, title, summary_text, status, not_before_at, next_attempt_at, restore_incarnation)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+            " ON CONFLICT (tenant_id, owner_user_id, binding_id, semantic_event_key, delivery_purpose) DO NOTHING"
+            " RETURNING *",
+            (
+                tenant_id,
+                intent_id,
+                user_id,
+                workspace_id,
+                binding_id,
+                int(b["binding_version"]),
+                int(b["consent_version"]),
+                clean_key,
+                delivery_purpose,
+                source_kind,
+                source_ref[:200],
+                Jsonb(safe_urls),
+                effective_obs,
+                priority,
+                clean_title,
+                clean_summary,
+                init_status,
+                not_before,
+                not_before,
+                incarnation,
+            ),
         ).fetchone()
-        assert existing is not None
-        return _format_intent_row(existing, deduplicated=True)
+        if row is None:
+            existing = conn.execute(
+                "SELECT * FROM agent.notification_intents"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND binding_id=%s"
+                " AND semantic_event_key=%s AND delivery_purpose=%s",
+                (tenant_id, user_id, binding_id, clean_key, delivery_purpose),
+            ).fetchone()
+            assert existing is not None
+            return _format_intent_row(existing, deduplicated=True)
+    else:
+        row = conn.execute(
+            "SELECT * FROM agent.insert_notification_intent_tx("
+            "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (
+                tenant_id,
+                intent_id,
+                user_id,
+                workspace_id,
+                binding_id,
+                int(b["binding_version"]),
+                int(b["consent_version"]),
+                clean_key,
+                delivery_purpose,
+                source_kind,
+                source_ref[:200],
+                Jsonb(safe_urls),
+                effective_obs,
+                priority,
+                clean_title,
+                clean_summary,
+                init_status,
+                not_before,
+                not_before,
+                incarnation,
+            ),
+        ).fetchone()
+        assert row is not None
+        if str(row["id"]) != intent_id:
+            return _format_intent_row(row, deduplicated=True)
 
     outbox_payload = {
         "schemaVersion": "1.0",

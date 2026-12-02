@@ -176,6 +176,17 @@ export default function ChangeIntelligencePanel({
               {detail.watch.active ? "稼働中" : "停止中"}) / 次回実行:{" "}
               {detail.watch.nextRunUtc ?? "なし"}
             </div>
+            <div className="muted">
+              配信配線: {detail.autoWatchDispatchWired ? "自動Watch稼働中" : "プレビュー/再設定のみ"} (
+              {detail.mode ?? "preview_and_rebaseline_only"}
+              {detail.watchDispatchReason ? ` / ${detail.watchDispatchReason}` : ""})
+              {" · "}profile={detail.watch.profileCode ?? "default"}
+              {" · "}autoDispatch={String(Boolean(detail.watch.autoDispatchEnabled))}
+              {detail.watch.targetUrl ? ` · URL=${detail.watch.targetUrl}` : ""}
+              {detail.watch.notificationBindingIds && detail.watch.notificationBindingIds.length > 0
+                ? ` · bindings=${detail.watch.notificationBindingIds.length}件`
+                : ""}
+            </div>
             <div>
               <strong>最終成功観測:</strong>{" "}
               {detail.lastSuccessfulObservation
@@ -235,6 +246,8 @@ export default function ChangeIntelligencePanel({
                   {detail.notifications.map((n) => (
                     <li key={n.id}>
                       [{n.status}] {n.title} — {n.summaryText} ({n.createdAt})
+                      {n.semanticEventKey ? ` · key=${n.semanticEventKey}` : ""}
+                      {n.lastErrorCode ? ` · reason=${n.lastErrorCode}` : ""}
                     </li>
                   ))}
                 </ul>
