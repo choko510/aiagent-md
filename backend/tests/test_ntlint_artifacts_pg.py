@@ -44,16 +44,19 @@ def _supervised_mock_scan(
 ):
     """Run the pinned CLI in a disposable Supervisor with a synthetic sender."""
     import asyncio
-    import io
     import socket
     from concurrent.futures import ThreadPoolExecutor
 
-    from aiagent_development.code_intelligence.projection_stage import cell_source_traversal, stage_git_projection
+    from aiagent_development.code_intelligence.projection_stage import cell_source_traversal
+    from aiagent_domain.rpcwire import RpcError
+    from aiagent_gateways.execution_watch import pulse_source_authority
     from aiagent_gateways.ntlint_bridge import serve_ntlint_bridge
     from aiagent_gateways.ntlint_channel_dispatch import serve_execution_ntlint_channel
+    from aiagent_gateways.source_transfer import register_issued_source, register_source, send_source
     from aiagent_sandbox.ntlint_channel import NtlintChannelClient, NtlintChannelContext
     from aiagent_sandbox.projected_output import projected_output
-    from aiagent_sandbox.supervisor import Limits, Supervisor
+    from aiagent_sandbox.source_rpc import SourceAuthority, SourceSessions
+    from aiagent_sandbox.supervisor import Limits, Supervisor, serve
 
     with tempfile.TemporaryDirectory(prefix="ntlint-artifact-cell-", dir="/tmp") as directory:
         root = Path(directory)
@@ -71,13 +74,14 @@ def _supervised_mock_scan(
             cell_gid=20001,
         )
         deadline = time.monotonic() + 20
-        with stage_git_projection(
-            source, io.BytesIO(wire), manifest, receipt, proof, manifest.identity, deadline=deadline
-        ) as staged:
+        results = []
+        authority = SourceAuthority(ticket["payload"]["expires_at"], heartbeat_seconds=3)
+
+        async def run_staged(source_fd):
             with cell_source_traversal(source, cell_gid=20001):
                 with projected_output(output, grant, cell_uid=20001, cell_gid=20001) as output_fd:
 
-                    async def exercise():
+                    async def execute_cell():
                         parent, child = socket.socketpair()
                         parent.setblocking(False)
                         bridge_reader, bridge_writer = await asyncio.open_connection(sock=parent)
@@ -88,7 +92,7 @@ def _supervised_mock_scan(
                             await asyncio.open_connection(sock=left),
                             await asyncio.open_connection(sock=right),
                         )
-                        revoked = asyncio.Event()
+                        revoked = authority.revoked
                         context = NtlintChannelContext.from_ticket(b"t" * 32, ticket)
 
                         async def send(body):
@@ -105,13 +109,13 @@ def _supervised_mock_scan(
                                 ticket_key=b"t" * 32,
                                 ticket=ticket,
                                 send=send,
-                                active=lambda: True,
+                                active=authority,
                                 revoked=revoked,
                                 deadline=deadline,
                             )
                         )
                         client = NtlintChannelClient(
-                            cr, cw, context, active=lambda: True, revoked=revoked, deadline=deadline
+                            cr, cw, context, active=authority, revoked=revoked, deadline=deadline
                         )
                         bridge = asyncio.create_task(
                             serve_ntlint_bridge(
@@ -127,7 +131,7 @@ def _supervised_mock_scan(
                                 token,
                                 descriptor["argv"],
                                 ".",
-                                source_fd=staged.root_fd,
+                                source_fd=source_fd,
                                 output_fd=output_fd,
                                 output_path=output / prepared.id,
                                 source_cwd=True,
@@ -142,8 +146,86 @@ def _supervised_mock_scan(
                         await asyncio.wait_for(remote, 5)
                         return result
 
-                    with ThreadPoolExecutor(max_workers=1) as pool:
-                        result = pool.submit(lambda: asyncio.run(exercise())).result(timeout=25)
+                    results.append(await execute_cell())
+
+        def registration(payload):
+            assert payload["_projection_policy"] == "ntlint-selected-v1"
+            return authority, run_staged, False
+
+        async def exercise():
+            sessions = SourceSessions(
+                source, ticket_key=b"t" * 32, registration_factory=registration, ntlint_scan_fixture=True
+            )
+            endpoint = f"unix:{root / 'supervisor.sock'}"
+            server = asyncio.create_task(
+                serve(supervisor, {"tool_gateway": b"r" * 32}, endpoint, source_sessions=sessions)
+            )
+            pulse = None
+            stop, revoked, ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            try:
+                for _ in range(300):
+                    if (root / "supervisor.sock").exists():
+                        break
+                    await asyncio.sleep(0.01)
+                sessions._ntlint_scan_fixture = False
+                with pytest.raises(RpcError):
+                    await register_source(
+                        endpoint,
+                        b"r" * 32,
+                        b"t" * 32,
+                        ticket,
+                        manifest,
+                        proof,
+                        deadline=deadline,
+                        execution_binding=binding,
+                        grant=token,
+                        command_descriptor=descriptor,
+                    )
+                sessions._ntlint_scan_fixture = True
+                session_id, transfer_key, source_binding = await register_issued_source(
+                    lifecycle,
+                    prepared,
+                    endpoint,
+                    b"r" * 32,
+                    b"t" * 32,
+                    ticket,
+                    manifest,
+                    proof,
+                    deadline=deadline,
+                    execution_binding=binding,
+                    grant=token,
+                    command_descriptor=descriptor,
+                )
+                pulse = asyncio.create_task(
+                    pulse_source_authority(
+                        lifecycle,
+                        endpoint,
+                        b"r" * 32,
+                        revoked,
+                        stop,
+                        ready,
+                        tenant_id=ticket["payload"]["tenant"],
+                        session_id=session_id,
+                        execution_id=prepared.id,
+                        attempt_id=prepared.attempt_id,
+                        binding_sha256=prepared.binding_sha256,
+                    )
+                )
+                await asyncio.wait_for(ready.wait(), 5)
+                await send_source(
+                    endpoint, b"r" * 32, session_id, transfer_key, source_binding, [wire], deadline=deadline
+                )
+                assert not revoked.is_set() and len(results) == 1
+                return results[0]
+            finally:
+                stop.set()
+                if pulse is not None:
+                    await asyncio.gather(pulse, return_exceptions=True)
+                server.cancel()
+                await asyncio.gather(server, return_exceptions=True)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(lambda: asyncio.run(exercise())).result(timeout=25)
     assert result["status"] == "EXITED" and result["exitCode"] == 0
     return result
 

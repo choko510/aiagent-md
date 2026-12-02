@@ -154,10 +154,17 @@ class SourceSessions:
         *,
         ticket_key: bytes | None = None,
         registration_factory: Callable[[dict[str, Any]], Registration] | None = None,
+        ntlint_scan_fixture: bool = False,
     ) -> None:
+        if type(ntlint_scan_fixture) is not bool or (
+            ntlint_scan_fixture
+            and (os.environ.get("AIAGENT_PROFILE") != "test" or os.environ.get("AIAGENT_NTLINT_BRIDGE_FIXTURE") != "1")
+        ):
+            raise ValueError("ntlint scan fixture unavailable")
         self.parent = parent
         self._ticket_key = ticket_key
         self._registration_factory = registration_factory
+        self._ntlint_scan_fixture = ntlint_scan_fixture
         self._pending: dict[str, SourceSession] = {}
         self._used: dict[str, float] = {}
         self._live: dict[str, SourceSession] = {}
@@ -174,6 +181,13 @@ class SourceSessions:
         if (
             self._ticket_key is None
             or self._registration_factory is None
+            or (
+                self._ntlint_scan_fixture
+                and (
+                    os.environ.get("AIAGENT_PROFILE") != "test"
+                    or os.environ.get("AIAGENT_NTLINT_BRIDGE_FIXTURE") != "1"
+                )
+            )
             or set(body)
             not in (
                 base_fields,
@@ -238,13 +252,19 @@ class SourceSessions:
             if not isinstance(descriptor, dict) or descriptor.get("kind") != "static-check":
                 raise ValueError("selected source recipe unavailable")
             argv = descriptor.get("argv")
-            if not isinstance(argv, list) or len(argv) < 10 or argv[-3] not in ("bare", "file"):
+            if not isinstance(argv, list) or len(argv) < 9 or argv[-3] not in ("bare", "file"):
                 raise ValueError("selected source recipe unavailable")
-            selected = tuple(argv[4:-5])
+            is_scan = self._ntlint_scan_fixture and argv[2] == "/usr/local/lib/aiagent-ntlint/scan-runner.mjs"
+            selected = tuple(argv[4:-4] if is_scan else argv[4:-5])
             if set(selected) != {entry.path for entry in entries}:
                 raise ValueError("selected source scope mismatch")
-            recipe = ntlint_dry_run_recipe(manifest, selected, arm=argv[-3])
-            if argv != list(recipe.argv):
+            if is_scan:
+                from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
+
+                expected_argv = ntlint_scan_recipe(manifest, selected, arm=argv[-3]).argv
+            else:
+                expected_argv = ntlint_dry_run_recipe(manifest, selected, arm=argv[-3]).argv
+            if argv != list(expected_argv):
                 raise ValueError("selected source recipe mismatch")
         p["_projection_policy"] = manifest.policy
         registration = self._registration_factory(p)

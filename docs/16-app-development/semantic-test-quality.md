@@ -28,7 +28,7 @@ Adaptive Testing は高速テスト成功後、任意に設定された信頼済
 
 単発送信部品は Typesafe の固定 `/v1/systemone` と既存 Sentinel forward proxy を使い、request body の schema・digest、Credential Broker の owner/version、必須の外部 Authority による承認・予算予約と send fence を要求する。通信後の切断・異常応答・制限超過は UNKNOWN とし、自動再送しない。実際の永続 Authority、Cell bridge と production Credential Broker は未接続で、Tool の egress も未登録。合成 Authority/資格情報/proxy の試験と、実 Sentinel が未認可送信を拒否する DB 試験を実施したが、実 Provider 通信は未実施。公式 [OpenAPI](https://api.typesafe.ai/openapi.json) の `SystemOneRequest`（2026-12-01確認）には入力 token や費用の hard cap 指定項目がなく、`usage` は応答後に返る。概算で事前の強制上限を保証しないため、Provider 契約で保証できる上限と永続 reservation が得られるまで実送信を有効にしない。価格等は [公式料金情報](https://help.typesafe.ai/articles/5187202169-how-much-does-jev-cost) を実行時に再確認する。
 
-2026-12-02 の [API キー公式説明](https://help.typesafe.ai/articles/8310295754-who-can-create-and-manage-api-keys) でもキー単位の支出上限は設定できない。固定 scan recipe は `--cache none` のため、完了した非空レポートに cache hit、0 requests、0 input tokens がある場合は Artifact を拒否する。これは事後検証であり、送信前の上限や通信の証明ではない。
+2026-12-02 の [API キー公式説明](https://help.typesafe.ai/articles/8310295754-who-can-create-and-manage-api-keys) でもキー単位の支出上限は設定できない。固定 scan recipe は `--cache none` のため、完了した非空レポートに cache hit、0 requests、0 input tokens がある場合は Artifact を拒否する。これは事後検証であり、送信前の上限や通信の証明ではない。Source Broker はデフォルトで scan を拒否し、明示的な test profile の fixture だけが固定 scan recipe を登録できる。
 
 CLI の model は `jev-latest` alias で、公式 response の `model` は alias と異なる場合がある。単発送信部品は実際の response model を Authority へ渡し、許容 model と料金上限を照合できない settlement は UNKNOWN にする契約とする。実際の永続 Authority・料金照合・固定 model 保証は未実装。
 
