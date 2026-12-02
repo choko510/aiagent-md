@@ -10,10 +10,11 @@ remain `USER_PROVIDED` and can never forge `VERIFIED_ACQUISITION` or reliability
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from typing import Any
 from urllib.parse import urlsplit
@@ -81,17 +82,27 @@ _NET_PAYOUT_CUE_RE = re.compile(
     r"(?i)(?:手取|手取り|実質受取|純受取|振込額|振込予定|控除後|手数料控除|net[\s_-]*payout|after[\s_-]*fees|take[\s_-]*home)"
 )
 _BUYBACK_CAP_RE = re.compile(r"(?i)(?:買取上限|最大買取|最大査定|上限価格|上限額|up\s+to\b)")
-_SHIPPING_ONLY_RE = re.compile(r"(?i)(?:送料|postage|shipping\s*(?:fee|cost)?)")
+_SHIPPING_ONLY_RE = re.compile(r"(?i)(?:送料|配送料|postage|shipping\s*(?:fee|cost)?|delivery\s*(?:fee|cost))")
 _OUT_OF_STOCK_RE = re.compile(r"(?i)(?:在庫切れ|売り切れ|品切れ|入荷待ち|out\s*of\s*stock|sold\s*out|unavailable)")
 _IN_STOCK_RE = re.compile(r"(?i)(?:在庫あり|在庫有り|在庫僅少|即納|販売中|in\s*stock|instock|available)")
-_USED_CONDITION_RE = re.compile(
-    r"(?i)(?:中古|訳あり|ジャンク|再生品|pre-?owned|second[\s-]*hand|\bused\b|refurbished|junk)"
-)
+_USED_CONDITION_RE = re.compile(r"(?i)(?:中古|美品|訳あり|ジャンク|pre-?owned|second[\s-]*hand|\bused\b|\bjunk\b)")
 _NEW_CONDITION_RE = re.compile(r"(?i)(?:新品|未使用|未開封|brand[\s-]*new|\bnew\b|\bmint\b)")
-_REFURBISHED_CONDITION_RE = re.compile(r"(?i)(?:再生品|整備済|リファービッシュ|\brefurbished\b|\brenewed\b)")
+_REFURBISHED_CONDITION_RE = re.compile(r"(?i)(?:再生品|整備済|整備済み|リファービッシュ|\brefurbished\b|\brenewed\b)")
 _OPEN_BOX_CONDITION_RE = re.compile(r"(?i)(?:(?<!未)開封済|(?<!未)開封品|展示品|\bopen[\s-]*box\b)")
-_ID_SKU_RE = re.compile(r"(?:SKU|JAN|GTIN|EAN|UPC|ASIN|商品コード)\s*[:：#]?\s*([A-Za-z0-9._-]{3,64})", re.IGNORECASE)
+_EXACT_SKU_RE = re.compile(r"(?:SKU|商品コード)\s*[:：#]?\s*([A-Za-z0-9._-]{3,64})", re.IGNORECASE)
+_EXACT_ASIN_RE = re.compile(r"\bASIN\s*[:：#]?\s*([A-Za-z0-9]{10})\b", re.IGNORECASE)
+_EXACT_GTIN_RE = re.compile(r"\bGTIN\s*[:：#]?\s*(\d{8}|\d{12,14})\b", re.IGNORECASE)
+_EXACT_JAN_RE = re.compile(r"\bJAN\s*[:：#]?\s*(\d{8}|\d{13})\b", re.IGNORECASE)
+_EXACT_EAN_RE = re.compile(r"\bEAN\s*[:：#]?\s*(\d{8}|\d{13})\b", re.IGNORECASE)
+_EXACT_UPC_RE = re.compile(r"\bUPC\s*[:：#]?\s*(\d{12})\b", re.IGNORECASE)
+_EXACT_MPN_RE = re.compile(r"\bMPN\s*[:：#]?\s*([A-Za-z0-9._/-]{2,64})", re.IGNORECASE)
+_EXACT_MODEL_RE = re.compile(r"(?:型番|モデル|Model(?:\s*No\.?)?)\s*[:：#]?\s*([A-Za-z0-9._/-]{2,64})", re.IGNORECASE)
+_BARCODE_DIGITS_RE = re.compile(r"^\d{8}$|^\d{12,14}$")
+_CAPACITY_VALUE_RE = re.compile(
+    r"(?i)^\d+(?:\.\d+)?\s*(?:kb|mb|gb|tb|ml|l|g|kg|mah|wh|w|v|mm|cm|in|inch|インチ|個|枚|本)$"
+)
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9._/-]+")
+_CLAUSE_SPLIT_RE = re.compile(r"[;\n/／|｜・]+")
 
 
 def _token_present_in_scope(val: str, scope_low: str) -> bool:
@@ -154,8 +165,69 @@ def _scoped_text_without_sibling_offers(root: Any, matched_node: Any) -> str:
     return " ".join(parts)
 
 
-def _extract_offer_scope_text(tree: Any, matched_node: Any | None, located_text: str) -> tuple[str, bool]:
-    """Return `(offer_scope_text, is_multi_offer)` isolated to `matched_node`'s enclosing offer/product."""
+def _node_attr_ctx(el: Any) -> str:
+    return " ".join(
+        str(el.get(k) or "") for k in ("class", "id", "data-role", "itemprop", "aria-label") if el.get(k)
+    ).strip()
+
+
+def _currency_money_matches(txt: str, money_re: re.Pattern[str]) -> list[re.Match[str]]:
+    return [m for m in money_re.finditer(txt) if (m.group("prefix") or m.group("suffix"))]
+
+
+def _resolve_amount_role_scope(
+    matched_node: Any | None,
+    offer_root: Any | None,
+    offer_scope_text: str,
+    located_text: str,
+    money_re: re.Pattern[str],
+    parsed_minor: int | None,
+    currency_exp: int,
+) -> tuple[str, int]:
+    """Bind the located price to its narrowest enclosing single-amount scope inside the offer."""
+    if matched_node is not None:
+        best_el = matched_node
+        best_txt = _scoped_text_without_sibling_offers(matched_node, matched_node)
+        best_count = len(_currency_money_matches(best_txt, money_re))
+        cur = matched_node.getparent() if hasattr(matched_node, "getparent") else None
+        while cur is not None:
+            cand_txt = _scoped_text_without_sibling_offers(cur, matched_node)
+            cand_count = len(_currency_money_matches(cand_txt, money_re))
+            if cand_count > 1:
+                break
+            best_el = cur
+            best_txt = cand_txt
+            best_count = cand_count
+            if cur is offer_root or str(getattr(cur, "tag", "") or "").lower() == "body":
+                break
+            cur = cur.getparent()
+        combined = f"{_node_attr_ctx(best_el)} {best_txt}".strip()
+        if best_count <= 1:
+            return combined, best_count
+        if parsed_minor is not None:
+            matching_clauses: list[str] = []
+            for raw_clause in _CLAUSE_SPLIT_RE.split(best_txt):
+                clause = raw_clause.strip()
+                ms = _currency_money_matches(clause, money_re)
+                if len(ms) != 1:
+                    continue
+                with contextlib.suppress(InvalidOperation, ValueError):
+                    c_scaled = Decimal(ms[0].group("number").replace(",", "")) * (Decimal(10) ** currency_exp)
+                    if c_scaled == c_scaled.to_integral_value() and int(c_scaled) == parsed_minor:
+                        matching_clauses.append(clause)
+            if len(matching_clauses) == 1:
+                return f"{_node_attr_ctx(matched_node)} {matching_clauses[0]}".strip(), 1
+        return f"{_node_attr_ctx(matched_node)} {located_text}".strip(), best_count
+
+    offer_money_count = len(_currency_money_matches(offer_scope_text, money_re))
+    if offer_money_count <= 1:
+        return f"{located_text} {offer_scope_text}".strip(), offer_money_count
+    loc_count = len(_currency_money_matches(located_text, money_re))
+    return located_text.strip(), loc_count
+
+
+def _extract_offer_scope_text(tree: Any, matched_node: Any | None, located_text: str) -> tuple[str, bool, Any | None]:
+    """Return `(offer_scope_text, is_multi_offer, offer_root)` isolated to `matched_node`'s enclosing offer/product."""
     all_containers = [el for el in tree.iter() if isinstance(getattr(el, "tag", None), str) and _is_offer_container(el)]
     top_containers = [
         c for c in all_containers if not any(anc is not c and _is_offer_container(anc) for anc in c.iterancestors())
@@ -178,10 +250,10 @@ def _extract_offer_scope_text(tree: Any, matched_node: Any | None, located_text:
             if not is_multi_offer:
                 title_nodes = tree.xpath("//head/title | //title")
                 title_txt = " ".join("".join(n.itertext()) for n in title_nodes)
-                return f"{title_txt} {scope_txt}".strip(), False
-            return scope_txt.strip(), True
+                return f"{title_txt} {scope_txt}".strip(), False, offer_root
+            return scope_txt.strip(), True, offer_root
     if is_multi_offer:
-        return located_text, True
+        return located_text, True, None
     title_nodes = tree.xpath("//head/title | //title | //h1 | //h2 | //h3")
     head_txt = " ".join("".join(n.itertext()) for n in title_nodes)
     body_nodes = tree.xpath("//body")
@@ -190,7 +262,7 @@ def _extract_offer_scope_text(tree: Any, matched_node: Any | None, located_text:
         if body_nodes
         else _scoped_text_without_sibling_offers(tree, matched_node)
     )
-    return f"{head_txt} {body_txt}".strip(), False
+    return f"{head_txt} {body_txt}".strip(), False, None
 
 
 def _verify_wex_record_claims(
@@ -205,9 +277,7 @@ def _verify_wex_record_claims(
     """Independently verify SourceRecord scalar values, role, stock, condition, entity attributes, and source_id."""
     from aiagent_web_extraction.extractor import (
         _CURRENCY_DECIMALS,
-        _MODEL_RE,
         _MONEY_RE,
-        _SKU_RE,
         _TAX_EXCLUDED_RE,
         _TAX_INCLUDED_RE,
         _norm_ws,
@@ -226,7 +296,7 @@ def _verify_wex_record_claims(
         if parsed_tree is not None
         else parse_html_tree(decoded_html, content_type=stored.artifact.content_type)
     )
-    offer_scope_text, _is_multi_offer = _extract_offer_scope_text(tree, matched_node, located_text)
+    offer_scope_text, _is_multi_offer, offer_root = _extract_offer_scope_text(tree, matched_node, located_text)
 
     # 1. source_id consistency with evidence_ref & artifact origin/url
     rec_sid = str(scoped.get("source_id") or "").strip()
@@ -246,6 +316,8 @@ def _verify_wex_record_claims(
     raw_minor = scoped.get("price_minor")
     raw_curr = scoped.get("currency")
     raw_exp = scoped.get("price_exponent")
+    parsed_minor_val: int | None = None
+    currency_exp = 0
     if raw_minor is not None or raw_curr is not None:
         if raw_minor is None or raw_curr is None or isinstance(raw_minor, (bool, float)):
             return False
@@ -256,6 +328,7 @@ def _verify_wex_record_claims(
         if parsed_cur.upper() != expected_cur:
             return False
         exp = _CURRENCY_DECIMALS.get(expected_cur, currency_exponent(expected_cur))
+        currency_exp = exp
         if raw_exp is not None and int(raw_exp) != exp:
             return False
         try:
@@ -272,18 +345,34 @@ def _verify_wex_record_claims(
             return False
         if int(raw_minor) != parsed_minor:
             return False
+        parsed_minor_val = parsed_minor
 
-    # 3. Price role binding (strictly offer-scoped; upper-bound buyback caps stay USER_PROVIDED)
+    # 3. Unique amount <-> price role binding (never let another amount's net_payout/buyback cue promote this amount)
     role = str(scoped.get("price_role") or "retail_reference")
+    local_role_scope, local_money_cnt = _resolve_amount_role_scope(
+        matched_node, offer_root, offer_scope_text, located_text, _MONEY_RE, parsed_minor_val, currency_exp
+    )
+    if _SHIPPING_ONLY_RE.search(local_role_scope):
+        return False
     if role == "buyback_quote":
-        role_scope = f"{located_text} {offer_scope_text}"
-        if not _BUYBACK_CUE_RE.search(role_scope) or _BUYBACK_CAP_RE.search(role_scope):
+        if (
+            local_money_cnt > 1
+            or not _BUYBACK_CUE_RE.search(local_role_scope)
+            or _BUYBACK_CAP_RE.search(local_role_scope)
+            or _BUYBACK_CAP_RE.search(offer_scope_text)
+        ):
             return False
     elif role == "net_payout":
-        role_scope = f"{located_text} {offer_scope_text}"
-        if not _NET_PAYOUT_CUE_RE.search(role_scope) or _BUYBACK_CAP_RE.search(role_scope):
+        if (
+            local_money_cnt > 1
+            or not _NET_PAYOUT_CUE_RE.search(local_role_scope)
+            or _BUYBACK_CAP_RE.search(local_role_scope)
+            or _BUYBACK_CAP_RE.search(offer_scope_text)
+        ):
             return False
-    elif role == "purchase_offer" and _SHIPPING_ONLY_RE.search(located_text):
+    elif role == "purchase_offer" and (
+        _BUYBACK_CUE_RE.search(local_role_scope) or _NET_PAYOUT_CUE_RE.search(local_role_scope)
+    ):
         return False
 
     # 4. Stock availability binding strictly within offer_scope_text
@@ -298,39 +387,42 @@ def _verify_wex_record_claims(
     ):
         return False
 
-    # 5. Condition / grading verification binding strictly within offer_scope_text
+    # 5. Mutually exclusive condition classification within offer_scope_text
     claimed_cond = str(scoped.get("condition") or "UNKNOWN").strip().upper()
-    if claimed_cond == "NEW" and (
-        _USED_CONDITION_RE.search(offer_scope_text) or _OPEN_BOX_CONDITION_RE.search(offer_scope_text)
-    ):
+    valid_conditions = {"NEW", "USED", "REFURBISHED", "OPEN_BOX", "UNKNOWN"}
+    if claimed_cond not in valid_conditions:
         return False
-    if (
-        claimed_cond == "USED"
-        and _NEW_CONDITION_RE.search(offer_scope_text)
-        and not _USED_CONDITION_RE.search(offer_scope_text)
-    ):
+    detected_conds: set[str] = set()
+    if _NEW_CONDITION_RE.search(offer_scope_text):
+        detected_conds.add("NEW")
+    if _USED_CONDITION_RE.search(offer_scope_text):
+        detected_conds.add("USED")
+    if _REFURBISHED_CONDITION_RE.search(offer_scope_text):
+        detected_conds.add("REFURBISHED")
+    if _OPEN_BOX_CONDITION_RE.search(offer_scope_text):
+        detected_conds.add("OPEN_BOX")
+    if len(detected_conds) > 1:
         return False
-    if claimed_cond == "REFURBISHED" and not _REFURBISHED_CONDITION_RE.search(offer_scope_text):
-        return False
-    if claimed_cond == "OPEN_BOX" and not _OPEN_BOX_CONDITION_RE.search(offer_scope_text):
-        return False
-    if scoped.get("condition_verified") is True:
-        cond_re_map = {
-            "NEW": _NEW_CONDITION_RE,
-            "USED": _USED_CONDITION_RE,
-            "REFURBISHED": _REFURBISHED_CONDITION_RE,
-            "OPEN_BOX": _OPEN_BOX_CONDITION_RE,
-        }
-        cond_re = cond_re_map.get(claimed_cond)
-        if cond_re is None or not cond_re.search(offer_scope_text):
+    if claimed_cond != "UNKNOWN":
+        if detected_conds and detected_conds != {claimed_cond}:
             return False
+        if claimed_cond in ("REFURBISHED", "OPEN_BOX") and detected_conds != {claimed_cond}:
+            return False
+    if scoped.get("condition_verified") is True and (claimed_cond == "UNKNOWN" or detected_conds != {claimed_cond}):
+        return False
 
-    # 6. Entity / product attributes, title, tax mode, and validity_until binding (never ungrounded)
+    # 6. Typed entity / product attributes, title, tax mode, and validity_until binding
     scope_low = offer_scope_text.lower()
-    scope_skus = {m.strip().lower() for m in _SKU_RE.findall(offer_scope_text)} | {
-        m.strip().lower() for m in _ID_SKU_RE.findall(offer_scope_text)
-    }
-    scope_models = {m.strip().lower() for m in _MODEL_RE.findall(offer_scope_text)}
+    sku_vals = {m.strip().lower() for m in _EXACT_SKU_RE.findall(offer_scope_text)}
+    asin_vals = {m.strip().lower() for m in _EXACT_ASIN_RE.findall(offer_scope_text)}
+    gtin_label_vals = {m.strip().lower() for m in _EXACT_GTIN_RE.findall(offer_scope_text)}
+    jan_label_vals = {m.strip().lower() for m in _EXACT_JAN_RE.findall(offer_scope_text)}
+    ean_label_vals = {m.strip().lower() for m in _EXACT_EAN_RE.findall(offer_scope_text)}
+    upc_label_vals = {m.strip().lower() for m in _EXACT_UPC_RE.findall(offer_scope_text)}
+    gtin_all_vals = gtin_label_vals | jan_label_vals | ean_label_vals | upc_label_vals
+    mpn_label_vals = {m.strip().lower() for m in _EXACT_MPN_RE.findall(offer_scope_text)}
+    model_label_vals = {m.strip().lower() for m in _EXACT_MODEL_RE.findall(offer_scope_text)}
+    all_typed_ids = sku_vals | asin_vals | gtin_all_vals | mpn_label_vals | model_label_vals
 
     raw_attrs = scoped.get("attributes")
     if isinstance(raw_attrs, Mapping):
@@ -353,15 +445,54 @@ def _verify_wex_record_claims(
             val = str(raw_v).strip().lower()
             if not val:
                 continue
-            if attr_key in ("gtin", "jan", "asin", "sku"):
-                if not scope_skus or val not in scope_skus:
+            if attr_key == "sku":
+                if not sku_vals or val not in sku_vals:
                     return False
                 continue
-            if attr_key in ("mpn", "model"):
-                if not scope_models or val not in scope_models:
+            if attr_key == "asin":
+                if not re.fullmatch(r"[a-z0-9]{10}", val) or not asin_vals or val not in asin_vals:
                     return False
                 continue
-            if not _token_present_in_scope(val, scope_low):
+            if attr_key == "gtin":
+                if not _BARCODE_DIGITS_RE.fullmatch(val) or not gtin_all_vals or val not in gtin_all_vals:
+                    return False
+                continue
+            if attr_key == "jan":
+                if not re.fullmatch(r"\d{8}|\d{13}", val) or not jan_label_vals or val not in jan_label_vals:
+                    return False
+                continue
+            if attr_key == "ean":
+                if not re.fullmatch(r"\d{8}|\d{13}", val) or not ean_label_vals or val not in ean_label_vals:
+                    return False
+                continue
+            if attr_key == "upc":
+                if not re.fullmatch(r"\d{12}", val) or not upc_label_vals or val not in upc_label_vals:
+                    return False
+                continue
+            if attr_key == "mpn":
+                allowed_mpns = mpn_label_vals if mpn_label_vals else model_label_vals
+                if not allowed_mpns or val not in allowed_mpns:
+                    return False
+                continue
+            if attr_key == "model":
+                allowed_models = model_label_vals if model_label_vals else mpn_label_vals
+                if not allowed_models or val not in allowed_models:
+                    return False
+                continue
+            if attr_key == "capacity":
+                if not _CAPACITY_VALUE_RE.fullmatch(val) or not _token_present_in_scope(val, scope_low):
+                    return False
+                continue
+            if attr_key == "brand":
+                if (
+                    _CAPACITY_VALUE_RE.fullmatch(val)
+                    or _BARCODE_DIGITS_RE.fullmatch(val)
+                    or val in (sku_vals | asin_vals | gtin_all_vals)
+                    or not _token_present_in_scope(val, scope_low)
+                ):
+                    return False
+                continue
+            if val in all_typed_ids or not _token_present_in_scope(val, scope_low):
                 return False
 
     title_raw = str(scoped.get("title") or "").strip()

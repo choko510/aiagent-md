@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import html as html_stdlib
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -685,6 +686,66 @@ class CanonicalObservationPort(Protocol):
     ) -> ChangeSnapshot: ...
 
 
+_PUBLISHED_META_KEYS: frozenset[str] = frozenset(
+    {
+        "article:published_time",
+        "og:published_time",
+        "pubdate",
+        "publishdate",
+        "publish_date",
+        "published_time",
+        "datepublished",
+        "date",
+        "dc.date.issued",
+        "dcterms.issued",
+        "datecreated",
+    }
+)
+_PUBLISHED_JSON_LD_KEYS: frozenset[str] = frozenset({"datePublished", "dateCreated", "publishedAt"})
+_PUBLISHED_TIME_CUE_RE = re.compile(
+    r"(?i)(?:datepublished|published[\s_-]*(?:at|time|date)?|pubdate|publish[\s_-]*(?:date|time)|"
+    r"datecreated|release[\s_-]*date|公開日|公開日時|掲載日|発売日|投稿日)"
+)
+_NON_PUBLISHED_TIME_RE = re.compile(
+    r"(?i)(?:updated|modified|datemodified|last[\s_-]*mod|valid[\s_-]*(?:until|from|through)|"
+    r"expir|fetched|retrieved|extracted|更新|最終更新|変更日|有効期限|取得日)"
+)
+
+
+def _verify_published_at_semantics(
+    field_key: str,
+    locator: Mapping[str, Any],
+    matched_node: Any | None,
+    located_text: str,
+) -> bool:
+    """Ensure a verified `published_at` locator actually denotes publication time (not `updated_at`/modified/expiry)."""
+    if _NON_PUBLISHED_TIME_RE.search(field_key):
+        return False
+    kind = str(locator.get("kind") or "").strip().lower()
+    selector = str(locator.get("selector") or locator.get("fragment") or "").strip()
+    if kind == "meta":
+        if matched_node is None or str(getattr(matched_node, "tag", "") or "").lower() != "meta":
+            return False
+        meta_key = str(
+            matched_node.get("property") or matched_node.get("name") or matched_node.get("itemprop") or ""
+        ).strip()
+        low_key = meta_key.lower()
+        return low_key in _PUBLISHED_META_KEYS and not bool(_NON_PUBLISHED_TIME_RE.search(low_key))
+    if kind == "json_ld":
+        leaf = selector.rstrip("/").rsplit("/", 1)[-1]
+        return leaf in _PUBLISHED_JSON_LD_KEYS and not bool(_NON_PUBLISHED_TIME_RE.search(leaf))
+    if matched_node is None:
+        return False
+    node_attrs = " ".join(
+        str(matched_node.get(attr) or "")
+        for attr in ("class", "id", "itemprop", "data-role", "property", "name", "aria-label")
+    )
+    sem_ctx = f"{node_attrs} {located_text}".strip()
+    if _NON_PUBLISHED_TIME_RE.search(sem_ctx):
+        return False
+    return bool(_PUBLISHED_TIME_CUE_RE.search(sem_ctx))
+
+
 def _http_redacted_url(raw_url: str) -> str | None:
     try:
         parts = urlsplit(raw_url)
@@ -790,6 +851,7 @@ def to_canonical_observation_snapshot(
         loc_verified = False
         located_text = ""
         matched_node: Any | None = None
+        loc_dict: dict[str, Any] = {}
         if f.locator is not None:
             loc_dict = f.locator.to_dict()
             loc_dict["url"] = resolved.artifact.base_url
@@ -961,6 +1023,7 @@ def to_canonical_observation_snapshot(
             and is_server_acq
             and loc_verified
             and _text_matches_excerpt(located_text, str(f.normalized_value))
+            and _verify_published_at_semantics(f.field_key, loc_dict, matched_node, located_text)
         ):
             verified_published_at = str(f.normalized_value)
 

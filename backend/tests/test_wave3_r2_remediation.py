@@ -30,7 +30,7 @@ from aiagent_web_extraction import (
     resolve_locator_node_against_bytes,
     to_canonical_observation_snapshot,
 )
-from aiagent_web_extraction.contracts import ExtractRequest, ResponseArtifact
+from aiagent_web_extraction.contracts import EvidenceLocator, ExtractedField, ExtractRequest, ResponseArtifact
 from aiagent_web_extraction.service import InMemoryWebArtifactStore, OwnerPrincipal
 from aiagent_web_extraction.worker import SubprocessWebExtractionWorker
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -610,6 +610,211 @@ def test_r2_b1_evidence_resolver_mixed_offer_isolation_and_integrity() -> None:
     )
     assert resolver.resolve_record(principal, net_rec).provenance == "VERIFIED_ACQUISITION"
 
+    # R3-final EVD-01a: Unique amount <-> price_role binding inside a multi-amount offer
+    split_role_html = (
+        "<!doctype html><html><head><title>Widget Split</title></head><body>"
+        '<section class="offer"><h1>Widget Split</h1>'
+        '<div class="gross">査定価格 20,000円</div>'
+        '<div class="net">手取り額 18,000円 (手数料控除後)</div>'
+        "<div>新品</div></section>"
+        "</body></html>"
+    ).encode()
+    art_split_role = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=split_role_html,
+            base_url="https://buyback-split.example.test/s",
+            provenance_kind="SERVER_FETCH",
+        ),
+    )
+    # Gross amount (20,000) CANNOT borrow sibling net_payout cue attached to 18,000
+    assert (
+        resolver.resolve_record(
+            principal,
+            _rec(
+                art_split_role,
+                ".gross",
+                "20,000円",
+                source_id="buyback_split",
+                title="Widget Split",
+                price_minor=20000,
+                stock_available=None,
+                condition="NEW",
+                condition_verified=True,
+                price_role="net_payout",
+                attributes={},
+            ),
+        ).provenance
+        == "USER_PROVIDED"
+    )
+    assert (
+        resolver.resolve_record(
+            principal,
+            _rec(
+                art_split_role,
+                ".gross",
+                "20,000円",
+                source_id="buyback_split",
+                title="Widget Split",
+                price_minor=20000,
+                stock_available=None,
+                condition="NEW",
+                condition_verified=True,
+                price_role="buyback_quote",
+                attributes={},
+            ),
+        ).provenance
+        == "VERIFIED_ACQUISITION"
+    )
+    assert (
+        resolver.resolve_record(
+            principal,
+            _rec(
+                art_split_role,
+                ".net",
+                "18,000円",
+                source_id="buyback_split",
+                title="Widget Split",
+                price_minor=18000,
+                stock_available=None,
+                condition="NEW",
+                condition_verified=True,
+                price_role="net_payout",
+                attributes={},
+            ),
+        ).provenance
+        == "VERIFIED_ACQUISITION"
+    )
+
+    # R3-final EVD-01b: Mutually exclusive condition classification
+    mix_cond_html = (
+        "<!doctype html><html><head><title>Widget CondMix</title></head><body>"
+        '<section class="offer"><h1>Widget CondMix</h1><div class="price">12,000円</div><div>新品 中古</div></section>'
+        "</body></html>"
+    ).encode()
+    art_mix_cond = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=mix_cond_html, base_url="https://cond-mix.example.test/c", provenance_kind="SERVER_FETCH"
+        ),
+    )
+    for c_name in ("NEW", "USED"):
+        assert (
+            resolver.resolve_record(
+                principal,
+                _rec(
+                    art_mix_cond,
+                    ".offer .price",
+                    "12,000円",
+                    source_id="cond_mix",
+                    title="Widget CondMix",
+                    price_minor=12000,
+                    stock_available=None,
+                    condition=c_name,
+                    condition_verified=True,
+                    attributes={},
+                ),
+            ).provenance
+            == "USER_PROVIDED"
+        )
+
+    refurb_html = (
+        "<!doctype html><html><head><title>Widget Refurb</title></head><body>"
+        '<section class="offer"><h1>Widget Refurb</h1><div class="price">12,000円</div><div>再生品</div></section>'
+        "</body></html>"
+    ).encode()
+    art_refurb = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=refurb_html, base_url="https://cond-refurb.example.test/r", provenance_kind="SERVER_FETCH"
+        ),
+    )
+    assert (
+        resolver.resolve_record(
+            principal,
+            _rec(
+                art_refurb,
+                ".offer .price",
+                "12,000円",
+                source_id="cond_refurb",
+                title="Widget Refurb",
+                price_minor=12000,
+                stock_available=None,
+                condition="USED",
+                condition_verified=True,
+                attributes={},
+            ),
+        ).provenance
+        == "USER_PROVIDED"
+    )
+    assert (
+        resolver.resolve_record(
+            principal,
+            _rec(
+                art_refurb,
+                ".offer .price",
+                "12,000円",
+                source_id="cond_refurb",
+                title="Widget Refurb",
+                price_minor=12000,
+                stock_available=None,
+                condition="REFURBISHED",
+                condition_verified=True,
+                attributes={},
+            ),
+        ).provenance
+        == "VERIFIED_ACQUISITION"
+    )
+
+    # R3-final EVD-01c: Typed attribute kind/value binding rejects cross-kind misattribution (e.g. SKU as GTIN)
+    typed_html = (
+        "<!doctype html><html><head><title>Widget Typed 256GB</title></head><body>"
+        '<section class="offer"><h1>Widget Typed 256GB</h1><div class="price">30,000円</div>'
+        "<div>SKU: SKU-W99 / ASIN: B00012345X / JAN: 4901234567894 / MPN: M-99 / 新品</div></section>"
+        "</body></html>"
+    ).encode()
+    art_typed = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=typed_html, base_url="https://typed-id.example.test/t", provenance_kind="SERVER_FETCH"
+        ),
+    )
+    typed_base = _rec(
+        art_typed,
+        ".offer .price",
+        "30,000円",
+        source_id="typed_id",
+        title="Widget Typed 256GB",
+        price_minor=30000,
+        stock_available=None,
+        condition="NEW",
+        condition_verified=True,
+    )
+    for bad_attrs in (
+        {"gtin": "SKU-W99"},
+        {"asin": "SKU-W99"},
+        {"sku": "4901234567894"},
+        {"mpn": "SKU-W99"},
+        {"capacity": "Widget"},
+    ):
+        assert resolver.resolve_record(principal, {**typed_base, "attributes": bad_attrs}).provenance == "USER_PROVIDED"
+    assert (
+        resolver.resolve_record(
+            principal,
+            {
+                **typed_base,
+                "attributes": {
+                    "sku": "SKU-W99",
+                    "asin": "B00012345X",
+                    "gtin": "4901234567894",
+                    "mpn": "M-99",
+                    "capacity": "256GB",
+                },
+            },
+        ).provenance
+        == "VERIFIED_ACQUISITION"
+    )
+
 
 # ------------------------------------------------------------------ B2: R2-EVD-02
 def test_r2_b2_canonical_watch_snapshot_replays_stock_tax_article_and_time() -> None:
@@ -754,6 +959,198 @@ def test_r2_b2_canonical_watch_snapshot_replays_stock_tax_article_and_time() -> 
     assert spoofed_art_obs.status != "valid"
     assert spoofed_art_obs.confidence == "unknown"
     assert role_snap.source_at is None
+
+    # R3-final EVD-02: published_at locator semantics reject updated_at/dateModified spoofing while preserving true published_at
+    pub_html = (
+        "<!doctype html><html><head><title>Pub Watch Page</title>"
+        '<meta property="article:modified_time" content="2026-12-01T00:00:00+00:00" />'
+        '<meta property="article:published_time" content="2026-11-28T00:00:00+00:00" />'
+        '<script type="application/ld+json">'
+        '{"@type":"Article","dateModified":"2026-12-01T08:00:00+00:00","datePublished":"2026-11-28T00:00:00+00:00"}'
+        "</script></head><body>"
+        '<div class="price">3,200円</div>'
+        '<time class="updated-at" itemprop="dateModified">更新日: 2026-12-01T09:00:00+00:00</time>'
+        '<time class="published-at" itemprop="datePublished">公開日: 2026-11-28T00:00:00+00:00</time>'
+        "</body></html>"
+    )
+    art_pub = ResponseArtifact.from_bytes(
+        content_bytes=pub_html.encode("utf-8"),
+        base_url="https://watch.example.test/p/pub",
+        provenance_kind="SERVER_FETCH",
+        fetched_at=server_fetched,
+    )
+    stored_pub = store.put(owner, art_pub)
+    pub_ext = SubprocessWebExtractionWorker().execute(ExtractRequest(artifact=stored_pub.artifact))
+    base_price_fld = next(f for f in pub_ext.fields if f.role == "item_price")
+
+    def _pub_snap(fld: ExtractedField, wid: str) -> Any:
+        return to_canonical_observation_snapshot(
+            extract_result=replace(pub_ext, fields=(base_price_fld, fld)),
+            owner=owner,
+            watch_id=wid,
+            watch_definition_revision=1,
+            series_key=clean_snap.series_key,
+            store=store,
+            artifact_id=stored_pub.artifact_id,
+            require_verified_server_artifact=True,
+        )
+
+    # Spoofed updated_at locators (meta modified_time, json_ld /dateModified, css .updated-at) -> source_at is None
+    assert (
+        _pub_snap(
+            ExtractedField(
+                field_key="article:published_time",
+                role="published_at",
+                value_state="observed",
+                normalized_value="2026-12-01T00:00:00+00:00",
+                source_layer="meta",
+                raw_excerpt="2026-12-01T00:00:00+00:00",
+                locator=EvidenceLocator(
+                    kind="meta",
+                    selector="meta[property='article:modified_time']",
+                    byte_span=None,
+                    char_span=None,
+                    excerpt="2026-12-01T00:00:00+00:00",
+                    source_digest=stored_pub.artifact.source_digest,
+                ),
+                source_digest=stored_pub.artifact.source_digest,
+                verified=True,
+            ),
+            "w-pub-spoof-meta",
+        ).source_at
+        is None
+    )
+    assert (
+        _pub_snap(
+            ExtractedField(
+                field_key="datePublished",
+                role="published_at",
+                value_state="observed",
+                normalized_value="2026-12-01T08:00:00+00:00",
+                source_layer="json_ld",
+                raw_excerpt="2026-12-01T08:00:00+00:00",
+                locator=EvidenceLocator(
+                    kind="json_ld",
+                    selector="/0/dateModified",
+                    byte_span=None,
+                    char_span=None,
+                    excerpt="2026-12-01T08:00:00+00:00",
+                    source_digest=stored_pub.artifact.source_digest,
+                ),
+                source_digest=stored_pub.artifact.source_digest,
+                verified=True,
+            ),
+            "w-pub-spoof-jld",
+        ).source_at
+        is None
+    )
+    upd_str = "更新日: 2026-12-01T09:00:00+00:00"
+    upd_c0 = pub_html.index(upd_str)
+    upd_c1 = upd_c0 + len(upd_str)
+    upd_b0 = len(pub_html[:upd_c0].encode("utf-8"))
+    upd_b1 = len(pub_html[:upd_c1].encode("utf-8"))
+    assert (
+        _pub_snap(
+            ExtractedField(
+                field_key="published_at",
+                role="published_at",
+                value_state="observed",
+                normalized_value="2026-12-01T09:00:00+00:00",
+                source_layer="dom",
+                raw_excerpt=upd_str,
+                locator=EvidenceLocator(
+                    kind="css",
+                    selector="time.updated-at",
+                    byte_span=(upd_b0, upd_b1),
+                    char_span=(upd_c0, upd_c1),
+                    excerpt=upd_str,
+                    source_digest=stored_pub.artifact.source_digest,
+                ),
+                source_digest=stored_pub.artifact.source_digest,
+                verified=True,
+            ),
+            "w-pub-spoof-css",
+        ).source_at
+        is None
+    )
+
+    # Genuine published_at locators (meta article:published_time, json_ld /0/datePublished, css time.published-at) -> preserved
+    snap_meta_ok = _pub_snap(
+        ExtractedField(
+            field_key="article:published_time",
+            role="published_at",
+            value_state="observed",
+            normalized_value="2026-11-28T00:00:00+00:00",
+            source_layer="meta",
+            raw_excerpt="2026-11-28T00:00:00+00:00",
+            locator=EvidenceLocator(
+                kind="meta",
+                selector="meta[property='article:published_time']",
+                byte_span=None,
+                char_span=None,
+                excerpt="2026-11-28T00:00:00+00:00",
+                source_digest=stored_pub.artifact.source_digest,
+            ),
+            source_digest=stored_pub.artifact.source_digest,
+            verified=True,
+        ),
+        "w-pub-ok-meta",
+    )
+    assert snap_meta_ok.source_at is not None
+    assert snap_meta_ok.source_at.isoformat() == "2026-11-28T00:00:00+00:00"
+
+    snap_jld_ok = _pub_snap(
+        ExtractedField(
+            field_key="published_at",
+            role="published_at",
+            value_state="observed",
+            normalized_value="2026-11-28T00:00:00+00:00",
+            source_layer="json_ld",
+            raw_excerpt="2026-11-28T00:00:00+00:00",
+            locator=EvidenceLocator(
+                kind="json_ld",
+                selector="/0/datePublished",
+                byte_span=None,
+                char_span=None,
+                excerpt="2026-11-28T00:00:00+00:00",
+                source_digest=stored_pub.artifact.source_digest,
+            ),
+            source_digest=stored_pub.artifact.source_digest,
+            verified=True,
+        ),
+        "w-pub-ok-jld",
+    )
+    assert snap_jld_ok.source_at is not None
+    assert snap_jld_ok.source_at.isoformat() == "2026-11-28T00:00:00+00:00"
+
+    pub_str = "公開日: 2026-11-28T00:00:00+00:00"
+    pub_c0 = pub_html.index(pub_str)
+    pub_c1 = pub_c0 + len(pub_str)
+    pub_b0 = len(pub_html[:pub_c0].encode("utf-8"))
+    pub_b1 = len(pub_html[:pub_c1].encode("utf-8"))
+    snap_css_ok = _pub_snap(
+        ExtractedField(
+            field_key="published_at",
+            role="published_at",
+            value_state="observed",
+            normalized_value="2026-11-28T00:00:00+00:00",
+            source_layer="dom",
+            raw_excerpt=pub_str,
+            locator=EvidenceLocator(
+                kind="css",
+                selector="time.published-at",
+                byte_span=(pub_b0, pub_b1),
+                char_span=(pub_c0, pub_c1),
+                excerpt=pub_str,
+                source_digest=stored_pub.artifact.source_digest,
+            ),
+            source_digest=stored_pub.artifact.source_digest,
+            verified=True,
+        ),
+        "w-pub-ok-css",
+    )
+    assert snap_css_ok.source_at is not None
+    assert snap_css_ok.source_at.isoformat() == "2026-11-28T00:00:00+00:00"
 
 
 # ------------------------------------------------------------------ B3: R2-EVD-03
