@@ -1525,6 +1525,11 @@ def test_cross_process_rpc_relay_end_to_end_scroll_tab_privacy_slow_viewer_and_t
 
             # After WS disconnect, remote viewer MUST be cleaned up (activeViewers == 0)
             snap_audit = mgr.audit_snapshot(sid1)
+            for _ in range(40):
+                if snap_audit is not None and snap_audit["activeViewers"] == 0:
+                    break
+                time.sleep(0.05)
+                snap_audit = mgr.audit_snapshot(sid1)
             assert snap_audit is not None and snap_audit["activeViewers"] == 0
 
             # While mode=HUMAN, observation creation is denied (409)

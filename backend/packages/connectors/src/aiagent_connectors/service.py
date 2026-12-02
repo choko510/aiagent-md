@@ -318,7 +318,7 @@ class ConnectorService:
         ts = utc_now_iso()
         existing = self.store.get_connection(scope, manifest.provider_id)
         conn = ConnectionRecord(
-            id=existing.id if existing is not None else f"conn_{uuid7()}",
+            id=existing.id if existing is not None else uuid7(),
             tenant_id=scope.tenant_id,
             owner_user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
@@ -364,7 +364,7 @@ class ConnectorService:
             return self.store.upsert_connection(scope, conn)
         cred_type = manifest.operations[0].credential_type
         conn = ConnectionRecord(
-            id=f"conn_{uuid7()}",
+            id=uuid7(),
             tenant_id=scope.tenant_id,
             owner_user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
@@ -387,7 +387,7 @@ class ConnectorService:
         existing = self.store.get_connection(scope, provider_id)
         if existing is None:
             conn = ConnectionRecord(
-                id=f"conn_{uuid7()}",
+                id=uuid7(),
                 tenant_id=scope.tenant_id,
                 owner_user_id=scope.owner_user_id,
                 workspace_id=scope.workspace_id,
@@ -543,7 +543,7 @@ class ConnectorService:
         ts = utc_now_iso()
         existing = self.store.get_connection(scope, manifest.provider_id)
         conn = ConnectionRecord(
-            id=existing.id if existing is not None else f"conn_{uuid7()}",
+            id=existing.id if existing is not None else uuid7(),
             tenant_id=scope.tenant_id,
             owner_user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,

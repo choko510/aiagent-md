@@ -875,7 +875,7 @@ class PostgresConnectorStore:
             row = c.execute(
                 "UPDATE agent.connector_connections SET"
                 " status=COALESCE(%s, status),"
-                " last_error_code=CASE WHEN %s='active' THEN NULL ELSE COALESCE(%s, last_error_code) END,"
+                " last_error_code=CASE WHEN %s::text='active' THEN NULL ELSE COALESCE(%s, last_error_code) END,"
                 " last_health_at=COALESCE(%s, last_health_at),"
                 " last_observed_at=COALESCE(%s, last_observed_at),"
                 " updated_at=clock_timestamp()"
