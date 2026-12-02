@@ -33,12 +33,13 @@ from aiagent_automation.change_adapters import redact_source_url
 from aiagent_automation.change_intelligence import ChangePolicy
 from aiagent_automation.pg_store import PostgresCampaignStore, PostgresQueueDispatch, PostgresWatchStore
 from aiagent_automation.watch import DailyWatch, next_daily
-from aiagent_core import commands, config, memory_tombstones, memory_writer, notifications
+from aiagent_core import commands, config, memory_tombstones, memory_writer, notifications, resources
 from aiagent_core.commands import CommandError, Scope
 from aiagent_core.db import Database
 from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy
 from aiagent_core.logging import redact as redact_secrets
 from aiagent_core.migrate import check_compatible
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.step4_gate import capability_snapshot
 from aiagent_domain import is_uuid7, uuid7
 from aiagent_domain.canonical import sha256_bytes
@@ -477,9 +478,11 @@ def create_app(
     marketplace_job_store: Any = None,
     connector_status_provider: Any = None,
     allow_marketplace_loopback_for_tests: bool = False,
+    resource_governor: ResourceGovernor | None = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
+    governor = resource_governor or ResourceGovernor()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -488,7 +491,11 @@ def create_app(
                 "api",
                 {"browser storage key ring configured": _load_api_storage_keyring() is not None},
             )
-        state["db"] = db or Database(config.secret("AIAGENT_API_DSN").reveal(), max_size=16, name="api")  # type: ignore[union-attr]
+        state["db"] = db or Database(
+            config.secret("AIAGENT_API_DSN").reveal(),  # type: ignore[union-attr]
+            max_size=resources.db_pool_max_size("api", default=16),
+            name="api",
+        )
         from .event_routes import event_auto_worker_enabled
 
         auto_worker_task: asyncio.Task[None] | None = None
@@ -612,6 +619,19 @@ def create_app(
     @app.exception_handler(CommandError)
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:
         return JSONResponse({"error": e.code}, status_code=e.http)
+
+    @app.exception_handler(ResourceExhaustedError)
+    async def _resource_exhausted(_: Request, e: ResourceExhaustedError) -> JSONResponse:
+        return JSONResponse(
+            {
+                "error": e.code,
+                "reason": e.reason,
+                "pressureLevel": e.pressure_level,
+                "retryAfterSeconds": e.retry_after_s,
+            },
+            status_code=e.http_status,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
 
     @app.exception_handler(notifications.NotificationError)
     async def _notify_err(_: Request, e: notifications.NotificationError) -> JSONResponse:
@@ -801,6 +821,9 @@ def create_app(
             await asyncio.to_thread(check)
         except Exception:
             return JSONResponse({"ready": False}, status_code=503)
+        decision = governor.current_decision()
+        if decision.blocked:
+            return JSONResponse({"ready": False, "reason": decision.block_reason}, status_code=503)
         return JSONResponse({"ready": True})
 
     @app.get("/v1/step4/capabilities")
@@ -808,8 +831,21 @@ def create_app(
         """Authenticated, read-only projection. An entry never grants a device or tool capability."""
         return {"schemaVersion": "1.0", "capabilities": capability_snapshot()}
 
+    @app.get("/v1/resources")
+    async def resource_status(_scope: S) -> dict[str, Any]:
+        """Authenticated, secret-free resource governance projection for Console/UI (RES-07 / AI-04)."""
+        return governor.projection(role="api")
+
     @app.post("/v1/tasks", status_code=201)
     async def submit(request: Request, s: S, idempotency_key: Annotated[str | None, Header()] = None) -> dict[str, str]:
+        decision = governor.current_decision()
+        if decision.draining or decision.blocked:
+            raise ResourceExhaustedError(
+                decision.block_reason or f"PRESSURE_{decision.pressure_level}",
+                retry_after_s=decision.retry_after_s or 5,
+                pressure_level=decision.pressure_level,
+                http_status=503 if decision.blocked else 429,
+            )
         cmd: TaskSubmitCommandV1 = await body_of(request, TaskSubmitCommandV1)
         return await asyncio.to_thread(
             commands.submit_task, get_db(), s, cmd.goal, profile=cmd.profile, idempotency_key=idempotency_key
@@ -2772,6 +2808,7 @@ def main() -> None:
 
     setup("api")
     config.require_isolation("api")
+    resources.enforce_startup_feasibility("api")
     preview_attest = config.secret("AIAGENT_PREVIEW_ATTESTATION_KEY", required=False)
     if preview_attest is not None:
         register_secret(preview_attest.reveal())

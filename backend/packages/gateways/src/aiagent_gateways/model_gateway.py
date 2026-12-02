@@ -1769,3 +1769,24 @@ class ModelGateway:
             vec_store,
             restore_incarnation=claim.restore_incarnation,
         )
+
+    async def close(self) -> None:
+        """Close provider and embedding clients on shutdown."""
+        for obj in (*self.providers.values(), *self.embedding_providers.values()):
+            aclose = getattr(obj, "aclose", None)
+            if callable(aclose):
+                try:
+                    res = aclose()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+                continue
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass

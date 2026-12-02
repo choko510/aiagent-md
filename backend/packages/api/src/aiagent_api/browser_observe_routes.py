@@ -311,6 +311,13 @@ class ObserveTicketRegistry:
                 if rec.ended or now >= rec.expires_at_epoch:
                     rec.ended = True
                     self._by_sub.pop(sub_id, None)
+            for idem_key, (_, sub_id) in list(self._idempotency.items()):
+                ticket = self._by_sub.get(sub_id)
+                if ticket is None or ticket.ended or ticket.revoked or now >= ticket.expires_at_epoch:
+                    self._idempotency.pop(idem_key, None)
+            while len(self._idempotency) > 1024:
+                oldest = next(iter(self._idempotency))
+                self._idempotency.pop(oldest, None)
 
     def active_count_for_session(self, session_id: str) -> int:
         now = time.time()

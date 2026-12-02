@@ -14,7 +14,7 @@ import sys
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import Any
 
-from aiagent_core import config, memory_tombstones
+from aiagent_core import config, memory_tombstones, resources
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.logging import register_secret, setup
@@ -363,8 +363,15 @@ async def _serve(
     health_port: int | None,
     *,
     background_tasks: Sequence[Callable[[asyncio.Event], Coroutine[Any, Any, None]]] | None = None,
+    governor: resources.ResourceGovernor | None = None,
+    on_close: Callable[[], Any] | None = None,
 ) -> None:
-    life = Lifecycle(name, health_port=health_port, health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"))
+    life = Lifecycle(
+        name,
+        health_port=health_port,
+        health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"),
+        governor=governor,
+    )
 
     async def db_ready() -> tuple[bool, str]:
         def check() -> tuple[bool, str]:
@@ -390,6 +397,13 @@ async def _serve(
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
     await srv.close(grace_s=float(os.environ.get("AIAGENT_DRAIN_S", "20")))
+    if on_close is not None:
+        try:
+            res = on_close()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
     await life.close()
     db.close()
 
@@ -599,7 +613,9 @@ def main_model() -> None:
     consent = {
         (a, b) for x in os.environ.get("AIAGENT_MODEL_CONSENT", "").split(",") if ":" in x for a, b in [x.split(":", 1)]
     }
-    db = Database(dsn, max_size=8, name="model_gateway")
+    resources.enforce_startup_feasibility("model_gateway")
+    gov = resources.ResourceGovernor()
+    db = Database(dsn, max_size=resources.db_pool_max_size("model_gateway", default=8), name="model_gateway")
     ring = load_key_ring()
     for key in ring.keys.values():
         register_secret(key.hex())
@@ -676,6 +692,8 @@ def main_model() -> None:
             db,
             config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
             background_tasks=[mem_worker.run_loop] if mem_worker is not None else None,
+            governor=gov,
+            on_close=gw.close,
         )
     )
 
@@ -720,10 +738,21 @@ def main_tool() -> None:
             "browser storage key ring configured": browser_ring_ok,
         },
     )
-    db = Database(dsn, max_size=8, name="tool_gateway")
-    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel)
+    resources.enforce_startup_feasibility("tool_gateway")
+    gov = resources.ResourceGovernor()
+    db = Database(dsn, max_size=resources.db_pool_max_size("tool_gateway", default=8), name="tool_gateway")
+    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel, governor=gov)
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
-    asyncio.run(_serve("tool_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
+    asyncio.run(
+        _serve(
+            "tool_gateway",
+            srv,
+            db,
+            config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
+            governor=gov,
+            on_close=gw.close,
+        )
+    )
 
 
 if __name__ == "__main__":
