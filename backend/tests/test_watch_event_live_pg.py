@@ -259,8 +259,11 @@ def test_pg_watch_runner_end_to_end_same_tx_outbox_and_relay_isolation(
 
         det = client.get(f"/v1/watches/{watch_id}/changes", headers=hdr)
         assert det.status_code == 200
-        assert det.json()["autoWatchDispatchWired"] is True
-        assert det.json()["mode"] == "auto_watch_dispatch"
+        assert det.json()["schedulerRunning"] is True
+        assert det.json()["observationCollectorWired"] is False
+        assert det.json()["autoWatchDispatchWired"] is False
+        assert det.json()["watchDispatchReason"] == "WATCH_OBSERVATION_COLLECTOR_UNWIRED"
+        assert det.json()["mode"] == "preview_and_rebaseline_only"
         assert len(det.json()["notifications"]) == 1
 
     # Verify schema version matches APP_SCHEMA_VERSION

@@ -137,10 +137,7 @@ class ArtifactGenToolExecutor:
             if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
                 raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
 
-        raw_idem = args.get("idempotencyKey")
-        eff_idem = (
-            f"tool:{raw_idem.strip()}" if isinstance(raw_idem, str) and raw_idem.strip() else f"tool:{effect_key}"
-        )
+        eff_idem = f"tool:{effect_key}"
         try:
             req = GenerationRequestV1(
                 format=args["format"],
@@ -181,7 +178,7 @@ class ArtifactGenToolExecutor:
             return None
         with self.db.tx(tenant=tenant_id) as c:
             row = c.execute(
-                "SELECT i.safe_arguments_json, t.owner_user_id, t.workspace_id"
+                "SELECT i.safe_arguments_json, i.task_id, i.run_id, t.owner_user_id, t.workspace_id"
                 " FROM agent.tool_intents i"
                 " JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
                 " WHERE i.tenant_id=%s AND i.id=%s",
@@ -194,33 +191,45 @@ class ArtifactGenToolExecutor:
             if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
                 return None
             args_json = row.get("safe_arguments_json")
+            expected_task_id = str(row["task_id"])
+            expected_run_id = str(row["run_id"]) if row.get("run_id") else None
+        if not isinstance(args_json, dict):
+            return None
         principal = Principal(tenant_id, owner_user_id, workspace_id)
-        candidate_keys = [f"tool:{effect_key}"]
-        if isinstance(args_json, dict):
-            raw_idem = args_json.get("idempotencyKey")
-            if isinstance(raw_idem, str) and raw_idem.strip():
-                candidate_keys.insert(0, f"tool:{raw_idem.strip()}")
         svc = self._get_service()
-        for key in candidate_keys:
-            job = svc.store.get_job_by_idempotency(principal, key)
-            if job is None or job.status != "done" or not job.artifact_id:
-                continue
-            try:
-                details = svc.get_artifact(principal, job.artifact_id)
-                svc.download_artifact(principal, job.artifact_id)
-            except ArtifactGenError:
-                continue
-            art_id = str(details["artifact"]["artifactId"])
-            return {
-                "sent": True,
-                "receipt": f"artgen:{art_id}",
-                "artifactResult": {
-                    "artifact": details["artifact"],
-                    "manifest": details["manifest"],
-                    "inspection": details["inspection"],
-                },
-            }
-        return None
+        eff_idem = f"tool:{effect_key}"
+        job = svc.store.get_job_by_idempotency(principal, eff_idem)
+        if job is None or job.status != "done" or not job.artifact_id or not job.request_digest:
+            return None
+        if job.task_id != expected_task_id or (expected_run_id is not None and job.run_id != expected_run_id):
+            return None
+        try:
+            req = GenerationRequestV1(
+                format=args_json["format"],
+                fileName=args_json["fileName"],
+                plan=args_json["plan"],
+                parentArtifactId=args_json.get("parentArtifactId"),
+                idempotencyKey=eff_idem,
+                taskId=expected_task_id,
+                runId=expected_run_id,
+            )
+            _, _, _, _, expected_digest = svc.compute_request_digest(principal, req, require_live_inputs=False)
+            if job.request_digest != expected_digest:
+                return None
+            details = svc.get_artifact(principal, job.artifact_id)
+            svc.download_artifact(principal, job.artifact_id)
+        except Exception:
+            return None
+        art_id = str(details["artifact"]["artifactId"])
+        return {
+            "sent": True,
+            "receipt": f"artgen:{art_id}",
+            "artifactResult": {
+                "artifact": details["artifact"],
+                "manifest": details["manifest"],
+                "inspection": details["inspection"],
+            },
+        }
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         del permit

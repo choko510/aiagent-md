@@ -283,6 +283,7 @@ class ModelGateway:
         nli_model: str | None = None,
         mcp_authority: Any = None,
         embedding_providers: dict[str, Any] | None = None,
+        device_wired_check: Callable[[], bool] | None = None,
     ) -> None:
         self.db, self.providers, self.routes = db, providers, routes
         self.consent = consent or set()
@@ -297,6 +298,8 @@ class ModelGateway:
         self._breaker = breaker if breaker is not None else RouteBreaker()
         self.nli_model = nli_model
         self._mcp_authority = mcp_authority
+        self._device_wired_check = device_wired_check
+        self.memory_index_worker: Any = None
         self.embedding_providers: dict[str, Any] = (
             dict(embedding_providers)
             if embedding_providers is not None
@@ -424,6 +427,12 @@ class ModelGateway:
 
             if not intelligence_availability_decision(profile=eff_profile)[0]:
                 return False
+        elif tool_name in ("device_inspect_readonly", "device_action"):
+            from .device_executor import device_gateway_wired, device_tool_surface_allowed
+
+            wired = self._device_wired_check() if self._device_wired_check is not None else device_gateway_wired()
+            if not device_tool_surface_allowed(profile=eff_profile, wired=wired)[0]:
+                return False
         else:
             return False
         c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
@@ -497,7 +506,13 @@ class ModelGateway:
                 ):
                     surface.add("connector_invoke_readonly")
                 if req.stream == "main":
-                    for cap_tool in ("generate_artifact", "web_extract_artifact", "intelligence_analyze"):
+                    for cap_tool in (
+                        "generate_artifact",
+                        "web_extract_artifact",
+                        "intelligence_analyze",
+                        "device_inspect_readonly",
+                        "device_action",
+                    ):
                         if cap_tool in req.tools and self._next_wave_tool_allowed(
                             c, req.claim, str(task["workspace_id"]), cap_tool
                         ):

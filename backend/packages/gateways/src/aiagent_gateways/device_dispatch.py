@@ -237,7 +237,7 @@ class ActiveDeviceRegistry:
 
     def __init__(self) -> None:
         self._channels: dict[tuple[str, str, str], DeviceChannelSender] = {}
-        self._receipts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._receipts: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     async def register(self, tenant_id: str, owner_user_id: str, device_id: str, sender: DeviceChannelSender) -> None:
@@ -256,15 +256,27 @@ class ActiveDeviceRegistry:
         async with self._lock:
             return self._channels.get((tenant_id, owner_user_id, device_id))
 
-    async def record_receipt(self, tenant_id: str, tool_intent_id: str, receipt: dict[str, Any]) -> None:
+    async def record_receipt(
+        self,
+        tenant_id: str,
+        tool_intent_id: str,
+        receipt: dict[str, Any],
+        *,
+        owner_user_id: str | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        eff_owner = str(owner_user_id or receipt.get("ownerUserId") or "")
+        eff_device = str(device_id or receipt.get("deviceId") or "")
+        if not eff_owner or not eff_device:
+            return
         async with self._lock:
-            self._receipts[(tenant_id, tool_intent_id)] = dict(receipt)
+            self._receipts[(tenant_id, eff_owner, eff_device, tool_intent_id)] = dict(receipt)
 
     async def lookup_receipt(
         self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
     ) -> dict[str, Any] | None:
         async with self._lock:
-            cached = self._receipts.get((tenant_id, tool_intent_id))
+            cached = self._receipts.get((tenant_id, owner_user_id, device_id, tool_intent_id))
             if cached is not None:
                 return dict(cached)
             chan = self._channels.get((tenant_id, owner_user_id, device_id))
@@ -316,15 +328,25 @@ class ActiveDeviceRegistry:
         ):
             raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
         if intent_id:
+            entry: dict[str, Any] = {
+                "sent": True,
+                "status": "COMPLETED",
+                "receipt": receipt,
+                "ownerUserId": owner_user_id,
+                "deviceId": device_id,
+                "toolIntentId": intent_id,
+                "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
+            }
+            if isinstance(res.get("receiptPayload"), str):
+                entry["receiptPayload"] = res["receiptPayload"]
+            if isinstance(res.get("receiptSignatureHex"), str):
+                entry["receiptSignatureHex"] = res["receiptSignatureHex"]
             await self.record_receipt(
                 tenant_id,
                 intent_id,
-                {
-                    "sent": True,
-                    "receipt": receipt,
-                    "deviceId": device_id,
-                    "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
-                },
+                entry,
+                owner_user_id=owner_user_id,
+                device_id=device_id,
             )
         return res
 
@@ -338,8 +360,12 @@ def verify_device_signed_receipt(
     expected_device_id: str,
     expected_tool_intent_id: str,
     expected_dispatch_id: str,
+    expected_operation: str | None = None,
+    expected_args_sha256: str | None = None,
 ) -> None:
     """Verify Ed25519 signature and payload binding on a device dispatch receipt."""
+    if not isinstance(public_key_bytes, (bytes, bytearray, memoryview)) or len(public_key_bytes) != 32:
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_KEY_MISSING")
     if "publicKey" in res or "publicKeyHex" in res:
         raise DeviceOutcomeUnknown("SELF_ASSERTED_DEVICE_KEY_REJECTED")
     payload_raw = res.get("receiptPayload")
@@ -348,7 +374,7 @@ def verify_device_signed_receipt(
         raise DeviceOutcomeUnknown("MISSING_SIGNED_DEVICE_RECEIPT")
     try:
         sig_bytes = bytes.fromhex(sig_hex)
-        key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
+        key = Ed25519PublicKey.from_public_bytes(bytes(public_key_bytes))
         key.verify(sig_bytes, DEVICE_RECEIPT_DOMAIN + payload_raw.encode("utf-8"))
         parsed = json.loads(payload_raw)
     except (ValueError, InvalidSignature) as exc:
@@ -363,6 +389,18 @@ def verify_device_signed_receipt(
         or parsed.get("dispatchId") != expected_dispatch_id
         or parsed.get("status") != "COMPLETED"
         or parsed.get("receipt") != res.get("receipt")
+    ):
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+    if (
+        expected_operation is not None
+        and parsed.get("operation") is not None
+        and parsed.get("operation") != expected_operation
+    ):
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+    if (
+        expected_args_sha256 is not None
+        and parsed.get("argsSha256") is not None
+        and parsed.get("argsSha256") != expected_args_sha256
     ):
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
 

@@ -222,6 +222,8 @@ async def test_api_capabilities_and_gateway_reconcile_lost_ack(monkeypatch: pyte
             elif "FROM agent.tool_intents" in sql:
                 self._row = {
                     "safe_arguments_json": self._args_json,
+                    "task_id": "01940000-0000-7000-8000-000000000301",
+                    "run_id": "01940000-0000-7000-8000-000000000401",
                     "owner_user_id": owner_id,
                     "workspace_id": workspace_id,
                 }

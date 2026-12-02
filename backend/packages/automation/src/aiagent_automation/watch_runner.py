@@ -139,6 +139,7 @@ class WatchRunner:
         self._change_store = change_store or PostgresChangeStore(db)
         self._projection = projection or DefaultObservationProjectionAdapter()
         self._collector = collector
+        self.observation_collector_wired: bool = self._collector is not None
         self.batch_size = max(1, min(int(batch_size), 100))
         self.heartbeat_role = heartbeat_role if heartbeat_role in ("api", "relay", "worker", "test") else "relay"
         self._processed_total = 0
@@ -235,7 +236,7 @@ class WatchRunner:
                 errors.append(err_msg)
 
         self._processed_total += tasks_created + evaluated + reconciled
-        mode = "degraded" if errors else "running"
+        mode = "degraded" if errors else ("running" if self._collector is not None else "manual_only")
         self._record_health(
             mode=mode,
             last_poll_at=eval_now_fallback,

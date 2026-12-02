@@ -1619,17 +1619,19 @@ def build_browser_observe_router(
                             return
                         continue
 
-                    # Linearized final pre-send gate: re-verify admission & revocation immediately before sending bytes.
+                    # Linearized final pre-send gate: re-verify live admission & revocation immediately before sending bytes.
                     cur_snap = await lookup_admission(rec.tenant_id, rec.owner_user_id, session_id)
                     if cur_snap is None:
                         await _send_terminal_and_close("ENDED", "SESSION_NOT_FOUND", wipe=True)
                         return
-                    cur_mismatch = rec.matches_admission(cur_snap, await _current_rev(live_rpc=False))
+                    cur_mismatch = rec.matches_admission(cur_snap, await _current_rev(live_rpc=True))
                     if cur_mismatch is not None:
                         await _send_terminal_and_close("ENDED", cur_mismatch, wipe=True)
                         return
                     if (
-                        evt.frame is None
+                        viewer.closed
+                        or stop_event.is_set()
+                        or evt.frame is None
                         or evt.frame.session_generation != rec.session_generation
                         or evt.frame.tab_id != rec.tab_id
                         or evt.frame.page_generation != rec.page_generation
@@ -1637,6 +1639,8 @@ def build_browser_observe_router(
                     ):
                         continue
                     payload = _encode_binary_frame(subscription_id, evt)
+                    if viewer.closed or stop_event.is_set():
+                        return
                     await websocket.send_bytes(payload)
                     viewer.frames_sent += 1
                     viewer.bytes_sent += len(payload)

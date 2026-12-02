@@ -10,13 +10,16 @@ remain `USER_PROVIDED` and can never forge `VERIFIED_ACQUISITION` or reliability
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from hashlib import sha256
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from .contracts import IntelligenceError, Principal, RecordProvenance, SourceRecord, ensure_utc
+from .contracts import IntelligenceError, Principal, RecordProvenance, SourceRecord, currency_exponent, ensure_utc
 
 
 def _is_valid_uuid(value: str) -> bool:
@@ -71,6 +74,101 @@ def _normalize_ev_ref_dict(raw_ev: Mapping[str, Any]) -> dict[str, Any]:
             val = out.pop(camel)
             out.setdefault(snake, val)
     return out
+
+
+_BUYBACK_CUE_RE = re.compile(r"(?i)(?:買取|買い取り|査定|下取り|buyback|trade[\s-]*in|payout|sell\s*(?:to\s*us|back))")
+_SHIPPING_ONLY_RE = re.compile(r"(?i)(?:送料|postage|shipping\s*(?:fee|cost)?)")
+_OUT_OF_STOCK_RE = re.compile(r"(?i)(?:在庫切れ|売り切れ|品切れ|入荷待ち|out\s*of\s*stock|sold\s*out|unavailable)")
+_IN_STOCK_RE = re.compile(r"(?i)(?:在庫あり|在庫有り|在庫僅少|即納|販売中|in\s*stock|instock|available)")
+_USED_CONDITION_RE = re.compile(
+    r"(?i)(?:中古|訳あり|ジャンク|再生品|pre-?owned|second[\s-]*hand|used|refurbished|junk)"
+)
+_CONDITION_CUE_RE = re.compile(
+    r"(?i)(?:新品|未使用|未開封|中古|美品|状態|コンディション|ランク|買取上限|condition|mint|new|used|refurbished|grade|査定)"
+)
+
+
+def _verify_wex_record_claims(
+    scoped: dict[str, Any],
+    ev_dict: Mapping[str, Any],
+    stored: Any,
+    located_text: str,
+) -> bool:
+    """Independently verify SourceRecord scalar values, role, stock, condition, and source_id against original bytes."""
+    from aiagent_web_extraction.extractor import (
+        _CURRENCY_DECIMALS,
+        _parse_money_text,
+        decode_html_bytes,
+        parse_html_tree,
+    )
+
+    decoded_html, _, _ = decode_html_bytes(
+        stored.artifact.content_bytes,
+        content_type=stored.artifact.content_type,
+        declared_encoding=stored.artifact.encoding,
+    )
+    tree = parse_html_tree(decoded_html, content_type=stored.artifact.content_type)
+    title_nodes = tree.xpath("//head/title | //title | //h1 | //h2 | //h3")
+    heading_text = " ".join("".join(n.itertext()) for n in title_nodes)
+    full_page_text = " ".join(tree.itertext())
+
+    # 1. source_id consistency with evidence_ref & artifact origin/url
+    rec_sid = str(scoped.get("source_id") or "").strip()
+    ev_sid = str(ev_dict.get("source_id") or "").strip()
+    if not rec_sid or (ev_sid and ev_sid != rec_sid):
+        return False
+    sid_tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9]+", rec_sid.lower())
+        if tok not in {"com", "jp", "net", "org", "test", "www", "http", "https"}
+    ]
+    url_tokens = set(re.findall(r"[a-z0-9]+", stored.artifact.base_url.lower()))
+    if sid_tokens and not all(tok in url_tokens for tok in sid_tokens):
+        return False
+
+    # 2. Price, currency, and decimal exponent binding against exact locator text
+    raw_minor = scoped.get("price_minor")
+    raw_curr = scoped.get("currency")
+    raw_exp = scoped.get("price_exponent")
+    if raw_minor is not None or raw_curr is not None:
+        if raw_minor is None or raw_curr is None or isinstance(raw_minor, (bool, float)):
+            return False
+        dec_str, parsed_cur, _cond, _reason = _parse_money_text(located_text)
+        if dec_str is None or parsed_cur is None:
+            return False
+        expected_cur = str(raw_curr).strip().upper()
+        if parsed_cur.upper() != expected_cur:
+            return False
+        exp = _CURRENCY_DECIMALS.get(expected_cur, currency_exponent(expected_cur))
+        if raw_exp is not None and int(raw_exp) != exp:
+            return False
+        try:
+            parsed_minor = int(Decimal(dec_str) * (Decimal(10) ** exp))
+        except Exception:
+            return False
+        if int(raw_minor) != parsed_minor:
+            return False
+
+    # 3. Price role binding (prevent retail listing relabeled as buyback_quote/net_payout or shipping relabeled as offer)
+    role = str(scoped.get("price_role") or "retail_reference")
+    if role in ("buyback_quote", "net_payout"):
+        if not _BUYBACK_CUE_RE.search(f"{located_text} {heading_text} {full_page_text}"):
+            return False
+    elif role == "purchase_offer" and _SHIPPING_ONLY_RE.search(located_text):
+        return False
+
+    # 4. Stock availability binding
+    if scoped.get("stock_available") is True:
+        if _OUT_OF_STOCK_RE.search(located_text) or _OUT_OF_STOCK_RE.search(full_page_text):
+            return False
+        if not _IN_STOCK_RE.search(full_page_text):
+            return False
+
+    # 5. Condition / grading verification binding
+    claimed_cond = str(scoped.get("condition") or "UNKNOWN").strip().upper()
+    if claimed_cond == "NEW" and _USED_CONDITION_RE.search(full_page_text):
+        return False
+    return not (scoped.get("condition_verified") is True and not _CONDITION_CUE_RE.search(full_page_text))
 
 
 class CanonicalEvidenceResolver:
@@ -256,7 +354,7 @@ class CanonicalEvidenceResolver:
 
         wex = self._effective_wex_store()
         if wex is not None:
-            from aiagent_web_extraction.adapters import verify_locator_against_bytes
+            from aiagent_web_extraction.adapters import resolve_locator_against_bytes
             from aiagent_web_extraction.contracts import WebExtractionError
             from aiagent_web_extraction.service import OwnerPrincipal
 
@@ -293,9 +391,10 @@ class CanonicalEvidenceResolver:
 
                 verified_acq = stored.artifact.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")
                 verified_loc = False
+                located_text = ""
                 if locator is not None:
                     try:
-                        verified_loc = verify_locator_against_bytes(stored.artifact, locator)
+                        verified_loc, located_text = resolve_locator_against_bytes(stored.artifact, locator)
                     except WebExtractionError as exc:
                         raise IntelligenceError("EVIDENCE_DIGEST_MISMATCH", exc.detail, http_status=422) from exc
                     if not verified_loc:
@@ -305,15 +404,19 @@ class CanonicalEvidenceResolver:
                             http_status=422,
                         )
 
+                values_verified = verified_loc and _verify_wex_record_claims(scoped, ev_dict, stored, located_text)
                 provenance: RecordProvenance = (
-                    "VERIFIED_ACQUISITION" if (verified_acq and verified_loc) else "USER_PROVIDED"
+                    "VERIFIED_ACQUISITION" if (verified_acq and verified_loc and values_verified) else "USER_PROVIDED"
                 )
+                origin_host = (urlsplit(stored.artifact.base_url).netloc or "").lower()
+                if origin_host and not scoped.get("upstream_origin_id"):
+                    scoped["upstream_origin_id"] = origin_host
                 ev_dict["artifact_id"] = stored.artifact_id
                 ev_dict["content_sha256"] = stored.artifact.source_digest
                 ev_dict["fetched_at"] = stored.artifact.fetched_at
                 ev_dict["source_url_sanitized"] = stored.artifact.base_url
                 ev_dict.setdefault("evidence_id", f"ev:{stored.artifact_id[:16]}")
-                ev_dict.setdefault("source_id", str(scoped.get("source_id") or "web_extraction"))
+                ev_dict["source_id"] = str(scoped.get("source_id") or ev_dict.get("source_id") or "web_extraction")
                 scoped["fetched_at"] = stored.artifact.fetched_at
                 scoped["evidence_ref"] = ev_dict
                 scoped["provenance"] = provenance

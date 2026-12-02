@@ -585,6 +585,9 @@ class MarketplaceCatalogService:
         return item
 
 
+_TERMINAL_JOB_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
+
+
 class MarketplaceJobStore(Protocol):
     def create_or_replay(
         self,
@@ -611,6 +614,7 @@ class MarketplaceJobStore(Protocol):
         result: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_detail: str | None = None,
+        expected_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -618,6 +622,7 @@ class InMemoryMarketplaceJobStore:
     def __init__(self) -> None:
         self._jobs: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._idem: dict[tuple[str, str, str], str] = {}
+        self._lock = threading.Lock()
 
     def create_or_replay(
         self,
@@ -675,18 +680,25 @@ class InMemoryMarketplaceJobStore:
         result: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_detail: str | None = None,
+        expected_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        job = self._jobs.get((tenant_id, owner_user_id, job_id))
-        if job is None:
-            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
-        job["status"] = status
-        job["progressPct"] = progress_pct
-        if result is not None:
-            job["result"] = result
-        job["errorCode"] = error_code
-        job["errorDetail"] = error_detail
-        job["updatedAt"] = utc_instant()
-        return dict(job)
+        with self._lock:
+            job = self._jobs.get((tenant_id, owner_user_id, job_id))
+            if job is None:
+                raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+            cur_status = str(job["status"])
+            if cur_status in _TERMINAL_JOB_STATUSES:
+                raise HTTPException(409, detail={"error": "JOB_ALREADY_TERMINAL", "status": cur_status})
+            if expected_statuses is not None and cur_status not in expected_statuses:
+                raise HTTPException(409, detail={"error": "JOB_STATE_CONFLICT", "status": cur_status})
+            job["status"] = status
+            job["progressPct"] = progress_pct
+            if result is not None:
+                job["result"] = result
+            job["errorCode"] = error_code
+            job["errorDetail"] = error_detail
+            job["updatedAt"] = utc_instant()
+            return dict(job)
 
 
 class PostgresMarketplaceJobStore:
@@ -764,15 +776,23 @@ class PostgresMarketplaceJobStore:
         result: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_detail: str | None = None,
+        expected_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         from psycopg.types.json import Jsonb
 
+        allowed_from = (
+            [s for s in expected_statuses if s not in _TERMINAL_JOB_STATUSES]
+            if expected_statuses is not None
+            else ["queued", "running"]
+        )
+        if not allowed_from:
+            raise HTTPException(409, detail={"error": "JOB_STATE_CONFLICT"})
         with self.db.tx(tenant_id) as c:
             row = c.execute(
                 "UPDATE agent.marketplace_jobs SET status=%s, progress_pct=%s,"
                 " result_json=COALESCE(%s, result_json), error_code=%s, error_detail=%s,"
                 " updated_at=clock_timestamp()"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s RETURNING *",
+                " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s AND status = ANY(%s) RETURNING *",
                 (
                     status,
                     progress_pct,
@@ -782,11 +802,20 @@ class PostgresMarketplaceJobStore:
                     tenant_id,
                     owner_user_id,
                     job_id,
+                    allowed_from,
                 ),
             ).fetchone()
-        if row is None:
+            if row is not None:
+                return self._from_row(row)
+            existing = c.execute(
+                "SELECT status FROM agent.marketplace_jobs WHERE tenant_id=%s AND owner_user_id=%s AND id=%s",
+                (tenant_id, owner_user_id, job_id),
+            ).fetchone()
+        if existing is None:
             raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
-        return self._from_row(row)
+        cur_status = str(existing["status"])
+        err = "JOB_ALREADY_TERMINAL" if cur_status in _TERMINAL_JOB_STATUSES else "JOB_STATE_CONFLICT"
+        raise HTTPException(409, detail={"error": err, "status": cur_status})
 
 
 class _Strict(BaseModel):
@@ -1119,6 +1148,14 @@ def register_marketplace_routes(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> Response:
         _require_enabled()
+        if body.async_mode:
+            raise HTTPException(
+                400,
+                detail={
+                    "error": "ASYNC_MODE_UNSUPPORTED",
+                    "message": "async marketplace staging is disabled; omit asyncMode or set asyncMode=false",
+                },
+            )
         key = _key_or_400(idempotency_key)
         tenant_id, user_id, ws_id = _scope_ids(s)
         egress = _egress_port(s)
@@ -1139,66 +1176,32 @@ def register_marketplace_routes(
             status_code = 202 if job["status"] in ("queued", "running") else 201
             return JSONResponse({"job": job, **job["result"]}, status_code=status_code)
 
-        if body.async_mode:
-
-            def _bg_worker() -> None:
-                try:
-                    jobs.update(tenant_id, user_id, job["id"], status="running", progress_pct=25)
-                    res = _run_stage_sync(
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        egress=egress,
-                        body=body,
-                        request_id=key,
-                    )
-                    jobs.update(
-                        tenant_id,
-                        user_id,
-                        job["id"],
-                        status="succeeded",
-                        progress_pct=100,
-                        result=res,
-                    )
-                except SkillError as exc:
-                    jobs.update(
-                        tenant_id,
-                        user_id,
-                        job["id"],
-                        status="failed",
-                        progress_pct=100,
-                        error_code=exc.code,
-                        error_detail=exc.detail,
-                    )
-                except MarketplaceCatalogError as exc:
-                    jobs.update(
-                        tenant_id,
-                        user_id,
-                        job["id"],
-                        status="failed",
-                        progress_pct=100,
-                        error_code=exc.code,
-                        error_detail=exc.code,
-                    )
-                except Exception as exc:
-                    jobs.update(
-                        tenant_id,
-                        user_id,
-                        job["id"],
-                        status="failed",
-                        progress_pct=100,
-                        error_code="STAGE_FAILED",
-                        error_detail=str(exc)[:240],
-                    )
-
-            threading.Thread(target=_bg_worker, daemon=True, name=f"mkt-stage-{job['id'][:8]}").start()
-            return JSONResponse(
-                {"job": job, "completed": False},
-                status_code=202,
-                headers={"Location": f"/v1/marketplace/jobs/{job['id']}"},
-            )
+        def _fail_job(code: str, detail: str) -> None:
+            try:
+                jobs.update(
+                    tenant_id,
+                    user_id,
+                    job["id"],
+                    status="failed",
+                    progress_pct=100,
+                    error_code=code,
+                    error_detail=detail,
+                    expected_statuses=("queued", "running"),
+                )
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
 
         try:
-            await asyncio.to_thread(jobs.update, tenant_id, user_id, job["id"], status="running", progress_pct=40)
+            await asyncio.to_thread(
+                jobs.update,
+                tenant_id,
+                user_id,
+                job["id"],
+                status="running",
+                progress_pct=40,
+                expected_statuses=("queued",),
+            )
             res = await run_in_threadpool(
                 _run_stage_sync,
                 tenant_id=tenant_id,
@@ -1215,31 +1218,14 @@ def register_marketplace_routes(
                 status="succeeded",
                 progress_pct=100,
                 result=res,
+                expected_statuses=("running",),
             )
             return JSONResponse({"job": done_job, **res}, status_code=201)
         except SkillError as exc:
-            await asyncio.to_thread(
-                jobs.update,
-                tenant_id,
-                user_id,
-                job["id"],
-                status="failed",
-                progress_pct=100,
-                error_code=exc.code,
-                error_detail=exc.detail,
-            )
+            await asyncio.to_thread(_fail_job, exc.code, exc.detail)
             raise HTTPException(exc.http_status, detail={"error": exc.code, "message": exc.detail}) from None
         except MarketplaceCatalogError as exc:
-            await asyncio.to_thread(
-                jobs.update,
-                tenant_id,
-                user_id,
-                job["id"],
-                status="failed",
-                progress_pct=100,
-                error_code=exc.code,
-                error_detail=exc.code,
-            )
+            await asyncio.to_thread(_fail_job, exc.code, exc.code)
             raise HTTPException(exc.status, detail={"error": exc.code}) from None
 
     @router.get("/v1/marketplace/jobs/{job_id}")
@@ -1263,12 +1249,26 @@ def register_marketplace_routes(
         job = await asyncio.to_thread(jobs.get, tenant_id, user_id, job_id)
         if job is None:
             raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
-        if job["status"] in ("succeeded", "failed", "cancelled"):
+        if job["status"] in _TERMINAL_JOB_STATUSES:
             return {"job": job}
-        updated = await asyncio.to_thread(
-            jobs.update, tenant_id, user_id, job_id, status="cancelled", progress_pct=job["progressPct"]
-        )
-        return {"job": updated}
+        try:
+            updated = await asyncio.to_thread(
+                jobs.update,
+                tenant_id,
+                user_id,
+                job_id,
+                status="cancelled",
+                progress_pct=job["progressPct"],
+                expected_statuses=("queued", "running"),
+            )
+            return {"job": updated}
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            latest = await asyncio.to_thread(jobs.get, tenant_id, user_id, job_id)
+            if latest is None:
+                raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"}) from None
+            return {"job": latest}
 
     # ------------------------------------------------------------------ MCP Provider Registry (/v1/mcp/providers)
     def _wire_provider(rec: Any, snap: Any, s: Scope) -> dict[str, Any]:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import html as html_stdlib
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from decimal import Decimal
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -13,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from aiagent_domain import uuid7
 
 from .contracts import (
+    DEFAULT_LIMITS,
     ExpectedFieldSpec,
     ExtractRequest,
     ExtractResult,
@@ -23,7 +26,14 @@ from .contracts import (
     sanitize_url,
     utc_now_iso,
 )
-from .extractor import decode_html_bytes
+from .extractor import (
+    _eval_bounded_selector,
+    _extract_json_ld_blocks,
+    _norm_ws,
+    _parse_money_text,
+    decode_html_bytes,
+    parse_html_tree,
+)
 from .service import OwnerPrincipal, StoredWebArtifact, WebArtifactStore, _parse_utc
 
 if TYPE_CHECKING:
@@ -159,10 +169,50 @@ def from_browser_snapshot(
     )
 
 
-def verify_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> bool:
-    """Verify an Evidence locator's digest, URL, spans, and excerpt against the original immutable bytes."""
-    if not isinstance(locator, Mapping) or not locator:
+def _text_matches_excerpt(candidate_text: str, excerpt: str) -> bool:
+    if not excerpt or not excerpt.strip():
         return False
+    if excerpt in candidate_text:
+        return True
+    norm_cand = _norm_ws(html_stdlib.unescape(candidate_text))
+    norm_exc = _norm_ws(html_stdlib.unescape(excerpt))
+    return bool(norm_exc and norm_exc in norm_cand)
+
+
+def _resolve_json_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
+    if not pointer.startswith("/"):
+        return False, None
+    cur: Any = doc
+    for raw_part in pointer.lstrip("/").split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, list):
+            try:
+                cur = cur[int(part)]
+            except (ValueError, IndexError):
+                return False, None
+        elif isinstance(cur, Mapping):
+            if part not in cur:
+                return False, None
+            cur = cur[part]
+        else:
+            return False, None
+    return True, cur
+
+
+def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> tuple[bool, str]:
+    """Deterministically resolve an Evidence locator against immutable artifact bytes.
+
+    Requires a non-empty excerpt and rejects whole-page fallbacks for selectors/spans.
+    Returns `(True, matched_located_text)` only when all supplied constraints hold.
+    """
+    actual_sha = sha256(artifact.content_bytes).hexdigest()
+    if actual_sha != artifact.source_digest:
+        raise WebExtractionError(
+            "SOURCE_DIGEST_MISMATCH", "artifact bytes failed integrity verification", http_status=422
+        )
+
+    if not isinstance(locator, Mapping) or not locator:
+        return False, ""
 
     if locator.get("sourceDigest") is not None and str(locator["sourceDigest"]) != artifact.source_digest:
         raise WebExtractionError("SOURCE_DIGEST_MISMATCH", "locator sourceDigest mismatch", http_status=422)
@@ -170,7 +220,7 @@ def verify_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[st
     if locator.get("url"):
         cleaned = sanitize_url(str(locator["url"]), allow_fixture=True)
         if not cleaned or cleaned != artifact.base_url:
-            return False
+            return False, ""
 
     decoded_text, encoding_used, _ = decode_html_bytes(
         artifact.content_bytes,
@@ -178,51 +228,121 @@ def verify_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[st
         declared_encoding=artifact.encoding,
     )
     excerpt = str(locator.get("excerpt") or "")
+    if not excerpt.strip():
+        return False, ""
+
+    matched_text: str | None = None
 
     raw_bs = locator.get("byteSpan")
-    if isinstance(raw_bs, (list, tuple)) and len(raw_bs) == 2:
+    if raw_bs is not None:
+        if not isinstance(raw_bs, (list, tuple)) or len(raw_bs) != 2:
+            return False, ""
         try:
             start_b, end_b = int(raw_bs[0]), int(raw_bs[1])
         except (TypeError, ValueError):
-            return False
+            return False, ""
         if start_b < 0 or end_b <= start_b or end_b > len(artifact.content_bytes):
-            return False
-        if excerpt:
-            slice_bytes = artifact.content_bytes[start_b:end_b]
-            slice_text, _, _ = decode_html_bytes(
-                slice_bytes,
-                content_type=artifact.content_type,
-                declared_encoding=encoding_used,
-            )
-            if excerpt not in slice_text and " ".join(excerpt.split()) not in " ".join(slice_text.split()):
-                return False
-        return True
+            return False, ""
+        slice_bytes = artifact.content_bytes[start_b:end_b]
+        slice_text, _, _ = decode_html_bytes(
+            slice_bytes,
+            content_type=artifact.content_type,
+            declared_encoding=encoding_used,
+        )
+        if not _text_matches_excerpt(slice_text, excerpt):
+            return False, ""
+        matched_text = slice_text
 
     raw_cs = locator.get("charSpan")
     if raw_cs is None and isinstance(locator.get("textRange"), Mapping):
         tr = locator["textRange"]
         if "start" in tr and "end" in tr:
             raw_cs = [tr["start"], tr["end"]]
-    if isinstance(raw_cs, (list, tuple)) and len(raw_cs) == 2:
+    if raw_cs is not None:
+        if not isinstance(raw_cs, (list, tuple)) or len(raw_cs) != 2:
+            return False, ""
         try:
             start_c, end_c = int(raw_cs[0]), int(raw_cs[1])
         except (TypeError, ValueError):
-            return False
+            return False, ""
         if start_c < 0 or end_c <= start_c or end_c > len(decoded_text):
-            return False
-        if excerpt:
-            slice_c = decoded_text[start_c:end_c]
-            if excerpt not in slice_c and " ".join(excerpt.split()) not in " ".join(slice_c.split()):
-                return False
-        return True
+            return False, ""
+        slice_c = decoded_text[start_c:end_c]
+        if not _text_matches_excerpt(slice_c, excerpt):
+            return False, ""
+        matched_text = matched_text or slice_c
 
-    selector = str(locator.get("selector") or locator.get("fragment") or "")
-    if excerpt and selector:
-        norm_dec = " ".join(decoded_text.split())
-        norm_exc = " ".join(excerpt.split())
-        return bool(norm_exc and (excerpt in decoded_text or norm_exc in norm_dec))
+    kind = str(locator.get("kind") or "").strip().lower()
+    selector = str(locator.get("selector") or locator.get("fragment") or "").strip()
 
-    return False
+    if selector:
+        tree = parse_html_tree(decoded_text, content_type=artifact.content_type)
+        if kind == "json_ld":
+            blocks, _dups = _extract_json_ld_blocks(tree, DEFAULT_LIMITS, [])
+            ptr = selector
+            resolved_vals: list[str] = []
+            # Pointers from _walk_json_ld may include leading '/<block_idx>/...' or '/...'
+            parts = ptr.lstrip("/").split("/", 1)
+            if parts and parts[0].isdigit():
+                b_idx = int(parts[0])
+                sub_ptr = f"/{parts[1]}" if len(parts) > 1 else "/"
+                if 0 <= b_idx < len(blocks):
+                    ok_p, val = _resolve_json_pointer(blocks, ptr)
+                    if not ok_p:
+                        ok_p, val = _resolve_json_pointer(blocks[b_idx], sub_ptr)
+                    if ok_p:
+                        resolved_vals.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
+            else:
+                for blk in blocks:
+                    ok_p, val = _resolve_json_pointer(blk, ptr)
+                    if ok_p:
+                        resolved_vals.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
+            hit = next((rv for rv in resolved_vals if _text_matches_excerpt(rv, excerpt)), None)
+            if hit is None:
+                return False, ""
+            return True, hit
+        if kind == "meta":
+            if selector == "title":
+                nodes = tree.xpath("//head/title | //title")
+                hit = next(
+                    ("".join(n.itertext()) for n in nodes if _text_matches_excerpt("".join(n.itertext()), excerpt)),
+                    None,
+                )
+                if hit is None:
+                    return False, ""
+                return True, hit
+            try:
+                matches = _eval_bounded_selector(tree, "css", selector, DEFAULT_LIMITS, attribute="content")
+            except WebExtractionError:
+                matches = []
+            hit = next((mt for mt, _ in matches if _text_matches_excerpt(mt, excerpt)), None)
+            if hit is None:
+                return False, ""
+            return True, hit
+        if kind in ("css", "xpath", "table_cell", ""):
+            eff_kind: Literal["css", "xpath"] = "xpath" if (kind == "xpath" or selector.startswith("/")) else "css"
+            try:
+                matches = _eval_bounded_selector(tree, eff_kind, selector, DEFAULT_LIMITS)
+            except WebExtractionError:
+                return False, ""
+            hit = next((mt for mt, _ in matches if _text_matches_excerpt(mt, excerpt)), None)
+            if hit is None:
+                return False, ""
+            return True, hit
+        # For dom_text without CSS/XPath, require at least one verified span match above.
+        if matched_text is not None:
+            return True, matched_text
+        return False, ""
+
+    if matched_text is not None:
+        return True, matched_text
+    return False, ""
+
+
+def verify_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> bool:
+    """Verify an Evidence locator's digest, URL, spans, selector, and excerpt against the original bytes."""
+    ok, _ = resolve_locator_against_bytes(artifact, locator)
+    return ok
 
 
 def _acquisition_status(result: ExtractResult) -> str:
@@ -460,12 +580,22 @@ def to_canonical_observation_snapshot(
     fields: list[FieldObservation] = []
     seen_paths: set[str] = set()
     price_roles = ("total_price", "item_price", "unit_price")
+    decoded_html, _, _ = decode_html_bytes(
+        resolved.artifact.content_bytes,
+        content_type=resolved.artifact.content_type,
+        declared_encoding=resolved.artifact.encoding,
+    )
+    parsed_tree = parse_html_tree(decoded_html, content_type=resolved.artifact.content_type)
+    parsed_body_text = _norm_ws(" ".join(parsed_tree.itertext()))
+
     for f in extract_result.fields:
         loc_verified = False
+        located_text = ""
         if f.locator is not None:
             loc_dict = f.locator.to_dict()
             loc_dict["url"] = resolved.artifact.base_url
-            loc_verified = verify_locator_against_bytes(resolved.artifact, loc_dict) and f.verified
+            loc_verified, located_text = resolve_locator_against_bytes(resolved.artifact, loc_dict)
+            loc_verified = loc_verified and f.verified
         src_locator = f"{f.locator.kind}:{f.locator.selector}" if f.locator is not None else "unknown"
         conf: Literal["verified_extraction", "estimated", "unknown"] = (
             "verified_extraction" if (loc_verified and is_server_acq) else "estimated"
@@ -486,6 +616,17 @@ def to_canonical_observation_snapshot(
                 )
                 seen_paths.add(fpath)
                 continue
+            value_matches_bytes = False
+            if loc_verified and located_text:
+                p_dec, p_cur, _, _ = _parse_money_text(located_text)
+                if p_dec is not None and p_cur is not None and p_cur.upper() == f.currency.upper():
+                    try:
+                        value_matches_bytes = Decimal(p_dec) == Decimal(str(f.normalized_value))
+                    except Exception:
+                        value_matches_bytes = False
+            if not value_matches_bytes:
+                loc_verified = False
+                conf = "unknown"
             tax_mode: TaxMode = (
                 "included"
                 if f.condition == "tax_included"
@@ -497,7 +638,7 @@ def to_canonical_observation_snapshot(
                     FieldObservation(
                         field_path=fpath,
                         kind="price",
-                        value=money,
+                        value=money if loc_verified else None,
                         status="valid" if loc_verified else "ambiguous",
                         source_locator=src_locator,
                         confidence=conf if loc_verified else "unknown",
@@ -532,40 +673,43 @@ def to_canonical_observation_snapshot(
                     avail = normalize_stock_availability(str(f.normalized_value))
                 except ChangeValidationError:
                     avail = "unknown"
+                eff_ok = loc_verified and avail != "unknown"
                 fields.append(
                     FieldObservation(
                         field_path="stock.availability",
                         kind="stock",
-                        value=StockValue(availability=avail),
-                        status="valid" if avail != "unknown" else "ambiguous",
+                        value=StockValue(availability=avail if eff_ok else "unknown"),
+                        status="valid" if eff_ok else "ambiguous",
                         source_locator=src_locator,
-                        confidence=conf if avail != "unknown" else "unknown",
+                        confidence=conf if eff_ok else "unknown",
                     )
                 )
             seen_paths.add("stock.availability")
         elif f.role in ("sku", "model") and f"identifier.{f.role}" not in seen_paths and f.normalized_value:
+            val_ok = loc_verified and _text_matches_excerpt(located_text, str(f.normalized_value))
             fields.append(
                 FieldObservation(
                     field_path=f"identifier.{f.role}",
                     kind="identifier",
-                    value=str(f.normalized_value),
-                    status="valid" if loc_verified else "ambiguous",
+                    value=str(f.normalized_value) if val_ok else "",
+                    status="valid" if val_ok else "ambiguous",
                     source_locator=src_locator,
-                    confidence=conf,
+                    confidence=conf if val_ok else "unknown",
                 )
             )
             seen_paths.add(f"identifier.{f.role}")
         elif f.role == "valid_until" and "validity.period" not in seen_paths and f.normalized_value:
             try:
                 vu = parse_utc_iso(str(f.normalized_value), field_name="valid_until")
+                val_ok = loc_verified and _text_matches_excerpt(located_text, str(f.normalized_value))
                 fields.append(
                     FieldObservation(
                         field_path="validity.period",
                         kind="validity_period",
                         value=ValidityPeriodValue(valid_until=vu),
-                        status="valid" if loc_verified else "ambiguous",
+                        status="valid" if val_ok else "ambiguous",
                         source_locator=src_locator,
-                        confidence=conf,
+                        confidence=conf if val_ok else "unknown",
                     )
                 )
                 seen_paths.add("validity.period")
@@ -573,6 +717,15 @@ def to_canonical_observation_snapshot(
                 pass
 
     if (extract_result.title or extract_result.main_text) and "article.main" not in seen_paths:
+        main_snippet = _norm_ws(extract_result.main_text[:256])
+        title_snippet = _norm_ws(extract_result.title or "")
+        body_matched = bool(
+            (not main_snippet or main_snippet in parsed_body_text)
+            and (not title_snippet or title_snippet in parsed_body_text)
+        )
+        article_conf: Literal["verified_extraction", "estimated", "unknown"] = (
+            "verified_extraction" if (is_server_acq and body_matched) else ("estimated" if body_matched else "unknown")
+        )
         fields.append(
             FieldObservation(
                 field_path="article.main",
@@ -581,9 +734,9 @@ def to_canonical_observation_snapshot(
                     title=extract_result.title or "",
                     normalized_text=extract_result.main_text[:1024],
                 ),
-                status="valid",
+                status="valid" if body_matched else "ambiguous",
                 source_locator="dom:main",
-                confidence="verified_extraction" if is_server_acq else "estimated",
+                confidence=article_conf,
             )
         )
 

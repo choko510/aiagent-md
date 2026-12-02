@@ -696,6 +696,11 @@ def _verify_pdf_raw(
     raw_page_text = page_texts[page1 - 1]
     if not raw_page_text.strip():
         return "unverified", "raw PDF page has no independently decodable native text"
+    if locator.normalized_bbox is not None:
+        return (
+            "unverified",
+            "PDF bounding-box coordinates cannot be independently verified from raw page stream",
+        )
     return _compare_text(candidate, raw_page_text, locale)
 
 

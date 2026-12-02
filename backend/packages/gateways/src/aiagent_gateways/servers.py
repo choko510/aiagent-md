@@ -11,7 +11,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import Any
 
 from aiagent_core import config, memory_tombstones
@@ -356,7 +356,14 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     return srv
 
 
-async def _serve(name: str, srv: RpcServer, db: Database, health_port: int | None) -> None:
+async def _serve(
+    name: str,
+    srv: RpcServer,
+    db: Database,
+    health_port: int | None,
+    *,
+    background_tasks: Sequence[Callable[[asyncio.Event], Coroutine[Any, Any, None]]] | None = None,
+) -> None:
     life = Lifecycle(name, health_port=health_port, health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"))
 
     async def db_ready() -> tuple[bool, str]:
@@ -371,7 +378,17 @@ async def _serve(name: str, srv: RpcServer, db: Database, health_port: int | Non
     life.install_signals()
     await srv.start()
     await life.start_health()
-    await life.stopping.wait()
+    bg_handles: list[asyncio.Task[None]] = [asyncio.create_task(fn(life.stopping)) for fn in (background_tasks or ())]
+    try:
+        await life.stopping.wait()
+    finally:
+        life.stop()
+        if bg_handles:
+            _done, pending = await asyncio.wait(bg_handles, timeout=float(os.environ.get("AIAGENT_DRAIN_S", "20")))
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     await srv.close(grace_s=float(os.environ.get("AIAGENT_DRAIN_S", "20")))
     await life.close()
     db.close()
@@ -639,6 +656,12 @@ def main_model() -> None:
         embedding_providers=embedding_providers,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
+    mem_worker = None
+    if config.semantic_memory_availability_decision(profile=config.profile())[0]:
+        from .memory_indexer import MemoryIndexWorker
+
+        mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers)
+        gw.memory_index_worker = mem_worker
     srv = build_model_server(
         db,
         keys,
@@ -646,7 +669,15 @@ def main_model() -> None:
         gw,
         ingest=MemoryIngest(db, ring, max_bytes=config.env_int("AIAGENT_MEMORY_SOURCE_MAX_BYTES", 2_000_000)),
     )
-    asyncio.run(_serve("model_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
+    asyncio.run(
+        _serve(
+            "model_gateway",
+            srv,
+            db,
+            config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
+            background_tasks=[mem_worker.run_loop] if mem_worker is not None else None,
+        )
+    )
 
 
 def main_tool() -> None:

@@ -79,6 +79,21 @@ def device_gateway_wired() -> bool:
         return False
 
 
+def device_tool_surface_allowed(
+    *,
+    profile: str | None = None,
+    wired: bool | None = None,
+) -> tuple[bool, str]:
+    """Shared fail-closed admission check for `device_inspect_readonly` and `device_action`."""
+    allowed, reason = device_real_drivers_enabled(profile=profile)
+    if not allowed:
+        return False, reason
+    is_wired = wired if wired is not None else device_gateway_wired()
+    if not is_wired:
+        return False, "DEVICE_GATEWAY_UNWIRED"
+    return True, "ok"
+
+
 class DeviceExecutor:
     """Executes admitted `device_inspect_readonly` and `device_action` intents via `DeviceDispatcher`."""
 
@@ -399,8 +414,19 @@ class DeviceExecutor:
             self._admit_and_mint_tx, ctx, args
         )
         device_id = str(envelope["deviceId"])
+        require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher)
+        if require_sig and (device_pubkey is None or len(device_pubkey) != 32):
+            await asyncio.to_thread(
+                self._mark_dispatch_status,
+                tenant_id,
+                dispatch_id,
+                "FAILED",
+                result_json={"error": "DEVICE_RECEIPT_KEY_MISSING"},
+            )
+            raise ExecutorFailed("DEVICE_RECEIPT_KEY_MISSING")
 
         await asyncio.to_thread(self._mark_dispatch_status, tenant_id, dispatch_id, "DISPATCHED")
+        sig_verified = False
         try:
             res = await self.dispatcher.dispatch_to_device(
                 tenant_id=tenant_id,
@@ -409,9 +435,8 @@ class DeviceExecutor:
                 envelope=envelope,
             )
             has_sig = "receiptSignatureHex" in res or "receiptPayload" in res
-            require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher) and device_pubkey is not None
             if has_sig or require_sig:
-                if device_pubkey is None:
+                if device_pubkey is None or len(device_pubkey) != 32:
                     raise DeviceOutcomeUnknown("DEVICE_RECEIPT_KEY_MISSING")
                 verify_device_signed_receipt(
                     device_pubkey,
@@ -421,7 +446,10 @@ class DeviceExecutor:
                     expected_device_id=device_id,
                     expected_tool_intent_id=str(envelope["toolIntentId"]),
                     expected_dispatch_id=dispatch_id,
+                    expected_operation=str(envelope["operation"]),
+                    expected_args_sha256=str(envelope["argsSha256"]),
                 )
+                sig_verified = True
         except DeviceDispatchError as exc:
             await asyncio.to_thread(
                 self._mark_dispatch_status,
@@ -449,38 +477,109 @@ class DeviceExecutor:
             "untrustedDeviceData": True,
             "result": res.get("result") if isinstance(res.get("result"), dict) else {},
         }
+        persisted_result = dict(output)
+        persisted_result["dispatchId"] = dispatch_id
+        persisted_result["signatureVerified"] = sig_verified
+        if sig_verified:
+            persisted_result["receiptPayload"] = res.get("receiptPayload")
+            persisted_result["receiptSignatureHex"] = res.get("receiptSignatureHex")
         await asyncio.to_thread(
             self._mark_dispatch_status,
             tenant_id,
             dispatch_id,
             "COMPLETED",
             receipt_ref=receipt,
-            result_json=output,
+            result_json=persisted_result,
         )
         return output
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
         del permit
+        if not self.dispatcher_wired:
+            return None
+        allowed, _ = device_real_drivers_enabled()
+        if not allowed:
+            return None
         tenant_id, _, intent_id = effect_key.partition(":")
         if not tenant_id or not intent_id:
             return None
 
         def _load() -> dict[str, Any] | None:
             with self.db.tx(tenant=tenant_id) as c:
-                return c.execute(
-                    "SELECT owner_user_id, device_id, status, receipt_ref FROM agent.device_dispatches"
+                row = c.execute(
+                    "SELECT id, owner_user_id, device_id, operation, args_sha256, status, receipt_ref, result_json"
+                    " FROM agent.device_dispatches"
                     " WHERE tenant_id=%s AND tool_intent_id=%s ORDER BY created_at DESC LIMIT 1",
                     (tenant_id, intent_id),
                 ).fetchone()
+                if row is None:
+                    return None
+                dev = c.execute(
+                    "SELECT public_key FROM agent.device_identities"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s",
+                    (tenant_id, str(row["owner_user_id"]), str(row["device_id"])),
+                ).fetchone()
+                out = dict(row)
+                out["public_key"] = dev.get("public_key") if dev is not None else None
+                return out
 
         row = await asyncio.to_thread(_load)
         if row is None:
             return None
+        require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher)
+        rj = row.get("result_json")
         if row["status"] == "COMPLETED" and valid_receipt(row.get("receipt_ref")):
-            return {"sent": True, "receipt": str(row["receipt_ref"])}
+            if not require_sig or (
+                isinstance(rj, dict)
+                and rj.get("signatureVerified") is True
+                and str(rj.get("dispatchId") or "") == str(row["id"])
+            ):
+                return {"sent": True, "receipt": str(row["receipt_ref"])}
+            return None
+        if row["status"] in ("FAILED", "REJECTED"):
+            return None
         rec = await self.dispatcher.lookup_receipt(
             tenant_id, str(row["owner_user_id"]), str(row["device_id"]), intent_id
         )
-        if isinstance(rec, dict) and rec.get("sent") is True and valid_receipt(rec.get("receipt")):
+        if not isinstance(rec, dict) or not valid_receipt(rec.get("receipt")):
+            return None
+        if require_sig:
+            raw_pubkey = row.get("public_key")
+            device_pubkey = bytes(raw_pubkey) if isinstance(raw_pubkey, (bytes, bytearray, memoryview)) else None
+            if device_pubkey is None or len(device_pubkey) != 32:
+                return None
+            try:
+                verify_device_signed_receipt(
+                    device_pubkey,
+                    rec,
+                    expected_tenant_id=tenant_id,
+                    expected_owner_user_id=str(row["owner_user_id"]),
+                    expected_device_id=str(row["device_id"]),
+                    expected_tool_intent_id=intent_id,
+                    expected_dispatch_id=str(row["id"]),
+                    expected_operation=str(row.get("operation") or "") or None,
+                    expected_args_sha256=str(row.get("args_sha256") or "") or None,
+                )
+            except DeviceOutcomeUnknown:
+                return None
+            receipt = str(rec["receipt"])[:120]
+            await asyncio.to_thread(
+                self._mark_dispatch_status,
+                tenant_id,
+                str(row["id"]),
+                "COMPLETED",
+                receipt_ref=receipt,
+                result_json={
+                    "receipt": receipt,
+                    "dispatchId": str(row["id"]),
+                    "signatureVerified": True,
+                    "receiptPayload": rec.get("receiptPayload"),
+                    "receiptSignatureHex": rec.get("receiptSignatureHex"),
+                },
+            )
+            return {"sent": True, "receipt": receipt}
+        if rec.get("sent") is True:
+            if rec.get("dispatchId") is not None and str(rec.get("dispatchId")) != str(row["id"]):
+                return None
             return {"sent": True, "receipt": str(rec["receipt"])}
         return None

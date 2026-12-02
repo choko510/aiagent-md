@@ -51,17 +51,17 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v47_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v48_and_role_grants(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_v28_47")
+    env = make_database("aiagent_v28_48")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == list(range(47, 28, -1))
+        assert migrate.down(env.owner, 28) == list(range(48, 28, -1))
         upgraded = migrate.up(env.owner)
-        assert upgraded == list(range(29, 48))
-        assert migrate.down(env.owner, 32) == list(range(47, 32, -1))
-        assert migrate.up(env.owner) == list(range(33, 48))
-        assert migrate.APP_SCHEMA_VERSION == 47
+        assert upgraded == list(range(29, 49))
+        assert migrate.down(env.owner, 32) == list(range(48, 32, -1))
+        assert migrate.up(env.owner) == list(range(33, 49))
+        assert migrate.APP_SCHEMA_VERSION == 48
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -87,8 +87,9 @@ def test_combined_upgrade_from_v28_to_v47_and_role_grants(pg: PgEnv) -> None:
                 (45, "watch_event_automation_live"),
                 (46, "marketplace_catalog_and_mcp_registry"),
                 (47, "mem0_semantic_index"),
+                (48, "wave3_r1_remediation"),
             ]
-        # Verify least-privilege role connections succeed against migrated 0029..0047 schema.
+        # Verify least-privilege role connections succeed against migrated 0029..0048 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
             role_db = env.db(role, max_size=2)
             try:

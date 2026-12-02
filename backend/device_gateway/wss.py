@@ -469,7 +469,25 @@ class DeviceWss:
                             await self._dispatcher.record_receipt(
                                 tenant,
                                 intent_id,
-                                {"sent": True, "receipt": receipt, "deviceId": device_id_str},
+                                {
+                                    "sent": True,
+                                    "status": "COMPLETED",
+                                    "receipt": receipt,
+                                    "ownerUserId": owner,
+                                    "deviceId": device_id_str,
+                                    "toolIntentId": intent_id,
+                                    "dispatchId": frame.get("dispatchId"),
+                                    **(
+                                        {"receiptPayload": frame["receiptPayload"]}
+                                        if isinstance(frame.get("receiptPayload"), str)
+                                        else {}
+                                    ),
+                                    **(
+                                        {"receiptSignatureHex": frame["receiptSignatureHex"]}
+                                        if isinstance(frame.get("receiptSignatureHex"), str)
+                                        else {}
+                                    ),
+                                },
                             )
                     else:
                         has_sig = "receiptSignatureHex" in frame or "receiptPayload" in frame

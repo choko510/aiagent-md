@@ -55,6 +55,7 @@ _SITE_B_HTML = """<!doctype html>
     <h1 class="title">Acme X1-256 256GB</h1>
     <div class="sku">JAN: 4901234567894</div>
     <div class="model">Model: X1-256</div>
+    <div class="condition">新品未開封 (買取上限)</div>
     <div class="item-price">46,000円 (税込)</div>
   </body>
 </html>
@@ -62,11 +63,12 @@ _SITE_B_HTML = """<!doctype html>
 
 _SITE_C_HTML = """<!doctype html>
 <html lang="ja">
-  <head><title>Acme Phone X2 256GB Black</title></head>
+  <head><title>Acme Phone X2 256GB Black Buyback Quote</title></head>
   <body>
     <h1 class="title">Acme Phone X2 256GB Black</h1>
     <div class="sku">JAN: 4901234567887</div>
     <div class="model">Model: X2-256</div>
+    <div class="condition">新品未開封 (買取上限)</div>
     <div class="item-price">52,000円 (税込)</div>
   </body>
 </html>

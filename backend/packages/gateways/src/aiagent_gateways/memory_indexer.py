@@ -6,11 +6,14 @@ import asyncio
 import base64
 import concurrent.futures
 import json
+import logging
+import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Literal
 
-from aiagent_context.models import SafeStop
+from aiagent_context.models import SafeStop, forbid_secrets
 from aiagent_core import config
 from aiagent_core.db import Database
 from aiagent_memory.mem0_adapter import Mem0SemanticAdapter, VectorHit
@@ -25,7 +28,10 @@ from psycopg.types.json import Jsonb
 
 from .context_artifacts import artifact_aad
 from .context_keys import KeyRing
-from .providers import FakeEmbeddingProvider
+from .providers import FakeEmbeddingProvider, ProviderError
+
+_LOG = logging.getLogger("aiagent.memory_indexer")
+_MAX_INDEX_TEXT_BYTES = 32_768
 
 
 class _BufferedVectorStore:
@@ -215,17 +221,49 @@ class PostgresModelGatewayIndexQueue:
         return "indexed" if outcome == "indexed" else "rejected_stale"
 
 
-def _run_embed_provider(provider: Any, model_name: str, text: str, purpose: str) -> tuple[float, ...]:
+def _is_local_only_embedding_provider(provider_name: str, provider: Any) -> bool:
+    if provider_name in ("fake", "local") or isinstance(provider, FakeEmbeddingProvider):
+        return True
+    cap_fn = getattr(provider, "capability", None)
+    if callable(cap_fn):
+        try:
+            cap = cap_fn("default")
+            return not bool(getattr(cap, "external_recipient", True))
+        except Exception:
+            return False
+    return not bool(getattr(provider, "external_recipient", True))
+
+
+def _run_embed_provider(
+    provider: Any,
+    model_name: str,
+    text: str,
+    purpose: str,
+    *,
+    deadline_ms: int = 1500,
+) -> tuple[float, ...]:
+    timeout_s = max(0.05, float(deadline_ms) / 1000.0)
+
     async def _call() -> tuple[float, ...]:
-        vec, _ = await provider.embed(model_name, text, purpose=purpose)
+        vec, _ = await asyncio.wait_for(provider.embed(model_name, text, purpose=purpose), timeout=timeout_s)
         return tuple(float(x) for x in vec)
 
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(_call())
+        try:
+            return asyncio.run(_call())
+        except TimeoutError as exc:
+            raise SafeStop("EMBED_TIMEOUT") from exc
+        except ProviderError as exc:
+            raise SafeStop(f"PROVIDER_{exc.code}") from exc
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, _call()).result()
+        try:
+            return pool.submit(asyncio.run, _call()).result(timeout=timeout_s + 1.0)
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+            raise SafeStop("EMBED_TIMEOUT") from exc
+        except ProviderError as exc:
+            raise SafeStop(f"PROVIDER_{exc.code}") from exc
 
 
 def run_postgres_index_batch(
@@ -236,8 +274,15 @@ def run_postgres_index_batch(
     worker_id: str = "mem0-indexer",
     max_jobs_per_batch: int = 20,
     now: datetime | None = None,
+    external_background_authorizer: Callable[..., None] | None = None,
 ) -> MemoryIndexBatchReport:
-    """Run one bounded indexing batch against PostgreSQL using gateway-held KeyRing + EmbeddingProvider."""
+    """Run one bounded indexing batch against PostgreSQL using gateway-held KeyRing + EmbeddingProvider.
+
+    MEM-02: Background indexing defaults to local/fake providers ONLY and explicitly refuses
+    external remote embedding calls (`EXTERNAL_BACKGROUND_EMBEDDING_DISABLED`) unless an explicit
+    authorized ModelGateway background policy authorizer approves the request. Delete jobs still
+    run unconditionally so revoked/deleted vectors never linger.
+    """
     allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
     if not allowed:
         return MemoryIndexBatchReport(disabled_reason=reason)
@@ -248,8 +293,6 @@ def run_postgres_index_batch(
         embedding_providers if embedding_providers is not None else {"fake": FakeEmbeddingProvider(dimensions=cfg_dims)}
     )
     provider = providers.get(provider_name)
-    if provider is None:
-        return MemoryIndexBatchReport(disabled_reason="EMBEDDING_PROVIDER_UNAVAILABLE")
 
     class _ProviderEmbeddingPort:
         @property
@@ -270,11 +313,151 @@ def run_postgres_index_batch(
             task_id: str,
             deadline_ms: int = 1500,
         ) -> tuple[float, ...]:
-            del tenant_id, owner_id, task_id, deadline_ms
-            return _run_embed_provider(provider, model_name, text, purpose)
+            if provider is None:
+                raise SafeStop("EMBEDDING_PROVIDER_UNAVAILABLE")
+            if not isinstance(text, str) or not text.strip():
+                raise SafeStop("EMPTY_MEMORY_TEXT")
+            if len(text.encode("utf-8")) > _MAX_INDEX_TEXT_BYTES:
+                raise SafeStop("INDEX_TEXT_TOO_LARGE")
+            forbid_secrets(text)
+            if not _is_local_only_embedding_provider(provider_name, provider):
+                if external_background_authorizer is None:
+                    raise SafeStop("EXTERNAL_BACKGROUND_EMBEDDING_DISABLED")
+                external_background_authorizer(
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    task_id=task_id,
+                    provider_name=provider_name,
+                    model_version=cfg_version,
+                    text=text,
+                    purpose=purpose,
+                    deadline_ms=deadline_ms,
+                )
+            return _run_embed_provider(provider, model_name, text, purpose, deadline_ms=deadline_ms)
 
     buffered = _BufferedVectorStore()
     queue = PostgresModelGatewayIndexQueue(db, key_ring, buffered)
     adapter = Mem0SemanticAdapter(_ProviderEmbeddingPort(), buffered)
     worker = BoundedMemoryIndexer(queue, adapter, worker_id=worker_id, max_jobs_per_batch=max_jobs_per_batch)
     return worker.process_batch(now=now or datetime.now(UTC))
+
+
+class MemoryIndexWorker:
+    """Bounded ModelGateway-owned background loop for Mem0 durable index & delete jobs."""
+
+    def __init__(
+        self,
+        db: Database,
+        key_ring: KeyRing,
+        *,
+        embedding_providers: dict[str, Any] | None = None,
+        worker_id: str | None = None,
+        batch_size: int = 16,
+        poll_interval_s: float | None = None,
+        max_backoff_s: float = 30.0,
+        external_background_authorizer: Callable[..., None] | None = None,
+    ) -> None:
+        self.db = db
+        self.key_ring = key_ring
+        self.embedding_providers = embedding_providers
+        self.worker_id = worker_id or f"model-gateway-mem0-indexer:{os.getpid()}"
+        self.batch_size = max(1, min(int(batch_size), 64))
+        env_poll = os.environ.get("AIAGENT_MEMORY_INDEX_POLL_S", "").strip()
+        raw_poll = float(env_poll) if env_poll else 2.0
+        self.poll_interval_s = max(0.05, poll_interval_s if poll_interval_s is not None else raw_poll)
+        self.max_backoff_s = max(self.poll_interval_s, float(max_backoff_s))
+        self._external_authorizer = external_background_authorizer
+        self.running = False
+        self.pgvector_available: bool | None = None
+        self.last_run_at: datetime | None = None
+        self.last_success_at: datetime | None = None
+        self.last_report: MemoryIndexBatchReport | None = None
+        self.last_error: str | None = None
+        self.consecutive_errors = 0
+
+    def _check_pgvector(self) -> bool:
+        try:
+            with self.db.conn() as c:
+                row = c.execute("SELECT agent.pgvector_available() AS ok").fetchone()
+                avail = bool(row and row["ok"])
+                self.pgvector_available = avail
+                return avail
+        except Exception:
+            self.pgvector_available = False
+            return False
+
+    def run_once(self, *, now: datetime | None = None) -> MemoryIndexBatchReport:
+        allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
+        if not allowed:
+            rep = MemoryIndexBatchReport(disabled_reason=reason)
+            self.last_report = rep
+            return rep
+        self._check_pgvector()
+        self.last_run_at = now or datetime.now(UTC)
+        rep = run_postgres_index_batch(
+            self.db,
+            self.key_ring,
+            embedding_providers=self.embedding_providers,
+            worker_id=self.worker_id,
+            max_jobs_per_batch=self.batch_size,
+            now=now,
+            external_background_authorizer=self._external_authorizer,
+        )
+        self.last_report = rep
+        if rep.failed == 0 and rep.disabled_reason is None:
+            self.last_success_at = self.last_run_at
+            self.last_error = None
+            self.consecutive_errors = 0
+        elif rep.disabled_reason is not None:
+            self.last_error = rep.disabled_reason
+        return rep
+
+    async def run_loop(self, stop_event: asyncio.Event) -> None:
+        self.running = True
+        try:
+            while not stop_event.is_set():
+                delay = self.poll_interval_s
+                try:
+                    rep = await asyncio.to_thread(self.run_once)
+                    if rep.disabled_reason is not None:
+                        delay = self.max_backoff_s
+                    elif rep.claimed >= self.batch_size:
+                        delay = 0.05
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.consecutive_errors += 1
+                    self.last_error = f"{type(exc).__name__}"
+                    _LOG.warning("mem0 index worker iteration failed: %s", type(exc).__name__)
+                    delay = min(self.max_backoff_s, self.poll_interval_s * (2 ** min(self.consecutive_errors, 5)))
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                except TimeoutError:
+                    continue
+        finally:
+            self.running = False
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "workerId": self.worker_id,
+            "running": self.running,
+            "externalBackgroundEmbeddingEnabled": self._external_authorizer is not None,
+            "pgvectorAvailable": self.pgvector_available,
+            "retrievalMode": "pgvector_semantic" if self.pgvector_available else "keyword_fallback",
+            "lastRunAt": self.last_run_at.isoformat() if self.last_run_at else None,
+            "lastSuccessAt": self.last_success_at.isoformat() if self.last_success_at else None,
+            "lastError": self.last_error,
+            "consecutiveErrors": self.consecutive_errors,
+            "lastReport": (
+                {
+                    "claimed": self.last_report.claimed,
+                    "indexed": self.last_report.indexed,
+                    "deleted": self.last_report.deleted,
+                    "rejectedStale": self.last_report.rejected_stale,
+                    "failed": self.last_report.failed,
+                    "disabledReason": self.last_report.disabled_reason,
+                }
+                if self.last_report is not None
+                else None
+            ),
+        }

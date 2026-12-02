@@ -570,6 +570,18 @@ class VaultMcpCredentialBroker:
         return await asyncio.to_thread(self._resolve_sync, provider)
 
 
+def mcp_vault_availability_decision(*, profile: str | None = None) -> tuple[bool, str]:
+    """Wave 3 Vault MCP credential resolution is default-off and hard-off in production."""
+    from aiagent_core import config
+
+    eff_profile = (profile if profile is not None else config.profile()).strip().lower()
+    if eff_profile == "production":
+        return False, "MCP_VAULT_PRODUCTION_DISABLED"
+    return (
+        mcp_vault_crypto_from_env() is not None
+    ), "OK" if mcp_vault_crypto_from_env() is not None else "MCP_VAULT_KEY_MISSING"
+
+
 def mcp_from_env(
     db: Any,
     sentinel: Any = None,
@@ -577,7 +589,15 @@ def mcp_from_env(
     allow_write_tools: bool = False,
     write_effect_verifier: WriteEffectVerifier | None = None,
 ) -> McpToolExecutor | None:
-    """Build the fail-closed read-only MCP executor when `AIAGENT_MCP_ENABLED=1`."""
+    """Build the fail-closed read-only MCP executor when `AIAGENT_MCP_ENABLED=1`.
+
+    Compatibility policy (CON-01):
+    - Legacy pre-Wave-3 admin-vetted static `AIAGENT_MCP_PROVIDERS_JSON` read-only `auth_mode="none"`
+      MCP remains gated by `AIAGENT_MCP_ENABLED=1` + `MCP_ADAPTER_ENABLED=1` + `0030` DB authority +
+      `AIAGENT_EGRESS_PROXY` + `RefusingCredentialBroker`.
+    - Wave 3 Vault MCP credential resolution (`VaultMcpCredentialBroker` / non-`none` `auth_mode`)
+      and write tools (`allow_write_tools=True`) are HARD-OFF in `production`.
+    """
     from aiagent_core import config
 
     from .mcp_authority import PostgresMcpAuthority
@@ -586,6 +606,9 @@ def mcp_from_env(
         return None
     if not adapter_enabled():
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires MCP_ADAPTER_ENABLED=1")
+    eff_profile = config.profile()
+    if eff_profile == "production" and allow_write_tools:
+        raise config.ConfigError("mcp_write_tools_forbidden_in_production")
     if db is None:
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires Postgres database connection")
     if sentinel is None:
@@ -629,8 +652,11 @@ def mcp_from_env(
         cfg = ProviderConfig(**item)
         if cfg.provider_id in providers:
             raise config.ConfigError(f"duplicate MCP provider_id: {cfg.provider_id}")
-        if config.profile() == "production" and cfg.allow_loopback_for_tests:
-            raise config.ConfigError("mcp_loopback_forbidden_in_production")
+        if eff_profile == "production":
+            if cfg.allow_loopback_for_tests:
+                raise config.ConfigError("mcp_loopback_forbidden_in_production")
+            if cfg.auth_mode != "none":
+                raise config.ConfigError("mcp_vault_credentials_forbidden_in_production")
         providers[cfg.provider_id] = cfg
     if not providers:
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires at least one configured MCP provider")
@@ -638,7 +664,7 @@ def mcp_from_env(
     limits = AdapterLimits()
     control_issuer = SentinelControlPermitIssuer(sentinel, providers)
     allowed_origins = frozenset(p.endpoint_origin.origin for p in providers.values())
-    allow_loopback = config.profile() != "production" and any(p.allow_loopback_for_tests for p in providers.values())
+    allow_loopback = eff_profile != "production" and any(p.allow_loopback_for_tests for p in providers.values())
     egress = ForwardProxyEgress(
         proxy_url,
         permit_issuer=control_issuer,
@@ -647,7 +673,8 @@ def mcp_from_env(
         connect_timeout_s=limits.connect_timeout_s,
     )
     transport = SdkStreamableHttpTransport(egress, permit_issuer=control_issuer)
-    vault_crypto = mcp_vault_crypto_from_env()
+    vault_allowed, _ = mcp_vault_availability_decision(profile=eff_profile)
+    vault_crypto = mcp_vault_crypto_from_env() if vault_allowed else None
     broker: CredentialBroker = (
         VaultMcpCredentialBroker(db, vault_crypto) if vault_crypto is not None else RefusingCredentialBroker()
     )

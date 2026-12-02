@@ -121,15 +121,14 @@ class ArtifactGenerationService:
             raise ArtifactGenError("ARTIFACT_EXPIRED", "artifact retention expired", http_status=410)
         return rec
 
-    def generate(
+    def compute_request_digest(
         self,
         principal: Principal,
         request: GenerationRequestV1,
         *,
-        cancel_event: threading.Event | None = None,
-        pre_commit_fence: Callable[[], None] | None = None,
-        commit_tx_fence: Callable[[Any], None] | None = None,
-    ) -> dict[str, Any]:
+        require_live_inputs: bool = True,
+    ) -> tuple[Any, dict[str, bytes], dict[str, str], GeneratedArtifactRecord | None, str]:
+        """Validate request/plan and compute canonical SHA-256 request_digest bound to parent and images."""
         typed_plan = validate_plan(request.format, request.plan)
 
         parent_rec: GeneratedArtifactRecord | None = None
@@ -137,10 +136,11 @@ class ArtifactGenerationService:
             parent_rec = self.store.get_artifact(principal, request.parentArtifactId)
             if parent_rec is None:
                 raise ArtifactGenError("PARENT_NOT_FOUND", "parent artifact not found", http_status=404)
-            if parent_rec.status == "revoked" or parent_rec.revoked_at is not None:
-                raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
-            if parent_rec.expires_at <= utc_now_iso():
-                raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
+            if require_live_inputs:
+                if parent_rec.status == "revoked" or parent_rec.revoked_at is not None:
+                    raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
+                if parent_rec.expires_at <= utc_now_iso():
+                    raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
             if parent_rec.format != request.format:
                 raise ArtifactGenError("INVALID_REQUEST", "revision format must match parent artifact format")
 
@@ -168,6 +168,18 @@ class ArtifactGenerationService:
                 }
             )
         )
+        return typed_plan, images, image_hashes, parent_rec, req_digest
+
+    def generate(
+        self,
+        principal: Principal,
+        request: GenerationRequestV1,
+        *,
+        cancel_event: threading.Event | None = None,
+        pre_commit_fence: Callable[[], None] | None = None,
+        commit_tx_fence: Callable[[Any], None] | None = None,
+    ) -> dict[str, Any]:
+        typed_plan, images, image_hashes, parent_rec, req_digest = self.compute_request_digest(principal, request)
 
         new_job_id = str(uuid7())
         job, created = self.store.create_job(

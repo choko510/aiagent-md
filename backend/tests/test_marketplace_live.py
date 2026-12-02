@@ -504,10 +504,10 @@ def test_skill_marketplace_full_lifecycle_quarantine_revocation_and_escalation(
     assert cat_res.status_code == 200
     assert cat_res.json()["items"][0]["identity"] == "alice/mkt-demo"
 
-    # 2. Async stage returns 202 Accepted (never completed!) and job transitions to succeeded
-    stage_res = client.post(
+    # 2. Explicit asyncMode=True is rejected fail-closed (ASYNC_MODE_UNSUPPORTED); sync stage completes with CAS.
+    bad_async = client.post(
         "/v1/marketplace/skills/stage",
-        headers={"Idempotency-Key": "stage-async-1"},
+        headers={"Idempotency-Key": "stage-async-rejected"},
         json={
             "sourceKind": "clawhub",
             "ownerHandle": "alice",
@@ -517,17 +517,26 @@ def test_skill_marketplace_full_lifecycle_quarantine_revocation_and_escalation(
             "asyncMode": True,
         },
     )
-    assert stage_res.status_code == 202
-    job_id = stage_res.json()["job"]["id"]
-    deadline = time.time() + 5.0
+    assert bad_async.status_code == 400
+    assert bad_async.json()["detail"]["error"] == "ASYNC_MODE_UNSUPPORTED"
+
+    stage_res = client.post(
+        "/v1/marketplace/skills/stage",
+        headers={"Idempotency-Key": "stage-sync-1"},
+        json={
+            "sourceKind": "clawhub",
+            "ownerHandle": "alice",
+            "slug": "mkt-demo",
+            "version": "1.0.0",
+            "expectedPublisherId": "pub-alice",
+            "asyncMode": False,
+        },
+    )
+    assert stage_res.status_code == 201
     final_job = stage_res.json()
-    while time.time() < deadline:
-        poll = client.get(f"/v1/marketplace/jobs/{job_id}")
-        assert poll.status_code == 200
-        if poll.json()["job"]["status"] in ("succeeded", "failed", "cancelled"):
-            final_job = poll.json()
-            break
-        time.sleep(0.05)
+    job_id = final_job["job"]["id"]
+    poll = client.get(f"/v1/marketplace/jobs/{job_id}")
+    assert poll.status_code == 200 and poll.json()["job"]["status"] == "succeeded"
     assert final_job["job"]["status"] == "succeeded"
     rel = final_job["release"]
     rel_id = rel["id"]
@@ -881,7 +890,7 @@ def test_mcp_provider_registry_connector_link_and_tamper_defenses(
     assert p["connected"] is False
     assert len(mcp_store.list_active_run_tools(TENANT, OWNER_A)) == 0
 
-    # AI-03 marks connector as connected -> enable succeeds & appears in active run tool catalog!
+    # AI-03 marks connector as connected: without runtime AIAGENT_MCP_PROVIDERS_JSON, readiness is config_required!
     conn_status.summaries = [
         {"providerId": "github", "connected": True, "authState": "connected", "eligibility": "ready"}
     ]
@@ -896,7 +905,33 @@ def test_mcp_provider_registry_connector_link_and_tamper_defenses(
     )
     assert en_ok.status_code == 200
     p = en_ok.json()["provider"]
-    assert p["enabled"] is True and p["connected"] is True
+    assert p["desiredEnabled"] is True
+    assert p["executionReadiness"] == "config_required"
+    assert p["runtimeExecutable"] is False
+    assert p["enabled"] is False and p["connected"] is False
+
+    # Once runtime AIAGENT_MCP_ENABLED + MCP_ADAPTER_ENABLED + AIAGENT_MCP_PROVIDERS_JSON configure the matching origin:
+    monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
+    monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
+    monkeypatch.setenv(
+        "AIAGENT_MCP_PROVIDERS_JSON",
+        json.dumps(
+            [
+                {
+                    "provider_id": "github_mcp",
+                    "tenant_id": TENANT,
+                    "owner_user_id": OWNER_A,
+                    "display_name": "GitHub MCP",
+                    "endpoint": "https://mcp.github.example.com/v1",
+                    "enabled": True,
+                }
+            ]
+        ),
+    )
+    ready_p = client.get("/v1/mcp/providers/github_mcp").json()["provider"]
+    assert ready_p["executionReadiness"] == "ready"
+    assert ready_p["runtimeExecutable"] is True
+    assert ready_p["enabled"] is True and ready_p["connected"] is True
     assert len(mcp_store.list_active_run_tools(TENANT, OWNER_A)) == 1
 
     # Cross-owner sees 404
@@ -956,7 +991,9 @@ def test_ingest_source_pinned_github_and_job_cancel(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
 
     sha = "0123456789abcdef0123456789abcdef01234567"
+    sha2 = "fedcba9876543210fedcba9876543210fedcba98"
     zip_bytes = _skill_zip(name="gh-pinned", version="1.0.0", prefix="repo-0123/packs/one/")
+    zip_bytes_2 = _skill_zip(name="gh-pinned", version="1.0.1", prefix="repo-fedc/packs/one/")
 
     class _SlowEgress(_StubEgress):
         def fetch_bytes(self, url: str, *, max_bytes: int) -> bytes:
@@ -967,8 +1004,12 @@ def test_ingest_source_pinned_github_and_job_cancel(tmp_path: Path, monkeypatch:
         {
             "https://api.github.com/repos/octo/skills": {"owner": {"id": 77, "login": "octo"}},
             f"https://api.github.com/repos/octo/skills/commits/{sha}": {"sha": sha},
+            f"https://api.github.com/repos/octo/skills/commits/{sha2}": {"sha": sha2},
         },
-        {f"https://api.github.com/repos/octo/skills/zipball/{sha}": zip_bytes},
+        {
+            f"https://api.github.com/repos/octo/skills/zipball/{sha}": zip_bytes,
+            f"https://api.github.com/repos/octo/skills/zipball/{sha2}": zip_bytes_2,
+        },
     )
     client, _, _, _ = _build_api(tmp_path, egress=egress)
 
@@ -993,14 +1034,22 @@ def test_ingest_source_pinned_github_and_job_cancel(tmp_path: Path, monkeypatch:
     assert ok_gh.status_code == 201
     assert ok_gh.json()["release"]["manifest"]["name"] == "gh-pinned"
 
-    # Async stage cancel transitions queued/running job to cancelled
-    st = client.post(
+    # Async stage is explicitly rejected, sync stage succeeds cleanly with pinned SHA
+    st_async = client.post(
         "/v1/marketplace/skills/stage",
-        headers={"Idempotency-Key": "gh-async-cancel"},
+        headers={"Idempotency-Key": "gh-async-rejected"},
         json={"sourceKind": "github", "locator": f"octo/skills@{sha}#packs/one", "asyncMode": True},
     )
-    assert st.status_code == 202
+    assert st_async.status_code == 400
+    assert st_async.json()["detail"]["error"] == "ASYNC_MODE_UNSUPPORTED"
+
+    st = client.post(
+        "/v1/marketplace/skills/stage",
+        headers={"Idempotency-Key": "gh-sync-ok"},
+        json={"sourceKind": "github", "locator": f"octo/skills@{sha2}#packs/one", "asyncMode": False},
+    )
+    assert st.status_code == 201
     job_id = st.json()["job"]["id"]
     cancel = client.post(f"/v1/marketplace/jobs/{job_id}/cancel")
     assert cancel.status_code == 200
-    assert cancel.json()["job"]["status"] in ("cancelled", "succeeded")
+    assert cancel.json()["job"]["status"] == "succeeded"

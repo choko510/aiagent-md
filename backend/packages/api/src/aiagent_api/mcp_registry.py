@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
+from aiagent_core import config
 from aiagent_core.db import Database
 from aiagent_domain import uuid7
 from aiagent_domain.canonical import canonical_json, sha256_hex
 from aiagent_domain.ids import utc_instant
 from aiagent_gateways.mcp_authority import PostgresMcpAuthority
-from aiagent_mcp_adapter.config import AdapterLimits, parse_endpoint
+from aiagent_mcp_adapter.config import AdapterLimits, adapter_enabled, parse_endpoint
 from aiagent_mcp_adapter.contracts import (
     RISK_CLASSES,
     RegistrySnapshot,
@@ -172,6 +175,60 @@ def compute_tool_schemas_digest(tool_schemas: Sequence[Mapping[str, Any]]) -> st
     return sha256_hex(canonical_json(normalized))
 
 
+def _normalized_origin(endpoint_url: str) -> str:
+    try:
+        u = urlsplit(endpoint_url.strip())
+    except ValueError:
+        return ""
+    scheme = u.scheme.lower()
+    host = (u.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return ""
+    port = u.port or (443 if scheme == "https" else 80)
+    return f"{scheme}://{host}:{port}"
+
+
+def configured_runtime_mcp_provider(
+    *,
+    tenant_id: str,
+    owner_user_id: str,
+    provider_id: str,
+    endpoint_url: str,
+    auth_mode: str = "none",
+) -> tuple[bool, str]:
+    """Check whether runtime `ToolGateway` (`AIAGENT_MCP_PROVIDERS_JSON`) actually configures this registered provider."""
+    eff_profile = config.profile()
+    if eff_profile == "production" and auth_mode != "none":
+        return False, "MCP_VAULT_PRODUCTION_DISABLED"
+    if os.environ.get("AIAGENT_MCP_ENABLED", "").strip() != "1" or not adapter_enabled():
+        return False, "MCP_RUNTIME_DISABLED"
+    raw = os.environ.get("AIAGENT_MCP_PROVIDERS_JSON", "").strip()
+    if not raw:
+        return False, "CONFIG_REQUIRED"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return False, "CONFIG_REQUIRED"
+    if isinstance(parsed, dict):
+        items = [{"provider_id": str(k), **v} for k, v in parsed.items() if isinstance(v, Mapping)]
+    elif isinstance(parsed, list):
+        items = [dict(v) for v in parsed if isinstance(v, Mapping)]
+    else:
+        return False, "CONFIG_REQUIRED"
+    want_origin = _normalized_origin(endpoint_url)
+    for item in items:
+        if (
+            str(item.get("provider_id") or "") == provider_id
+            and str(item.get("tenant_id") or "") == tenant_id
+            and str(item.get("owner_user_id") or "") == owner_user_id
+            and bool(item.get("enabled", False))
+            and _normalized_origin(str(item.get("endpoint") or item.get("endpointUrl") or "")) == want_origin
+            and want_origin != ""
+        ):
+            return True, "OK"
+    return False, "CONFIG_REQUIRED"
+
+
 @dataclass(frozen=True)
 class McpRegisteredProvider:
     id: str
@@ -216,23 +273,51 @@ class McpRegisteredProvider:
         *,
         connector_summary: Mapping[str, Any] | None = None,
         snapshot: RegistrySnapshot | None = None,
+        runtime_configured: bool | None = None,
     ) -> dict[str, Any]:
         installed = self.effective_state != "revoked"
         if self.effective_state == "revoked":
-            connected = False
+            base_connected = False
             auth_state = "revoked"
         elif self.auth_mode == "none":
-            connected = installed and self.effective_state == "enabled"
+            base_connected = installed and self.effective_state == "enabled"
             auth_state = "not_required"
         elif connector_summary is not None:
-            connected = bool(connector_summary.get("connected", False))
-            auth_state = str(connector_summary.get("authState") or ("connected" if connected else "auth_required"))
+            base_connected = bool(connector_summary.get("connected", False))
+            auth_state = str(connector_summary.get("authState") or ("connected" if base_connected else "auth_required"))
         elif self.credential_binding_ref:
-            connected = False
+            base_connected = False
             auth_state = "binding_unverified"
         else:
-            connected = False
+            base_connected = False
             auth_state = "auth_required"
+
+        if runtime_configured is None:
+            runtime_ok, runtime_reason = configured_runtime_mcp_provider(
+                tenant_id=self.tenant_id,
+                owner_user_id=self.owner_user_id,
+                provider_id=self.provider_id,
+                endpoint_url=self.endpoint_url,
+                auth_mode=self.auth_mode,
+            )
+        else:
+            runtime_ok = bool(runtime_configured)
+            runtime_reason = "OK" if runtime_ok else "CONFIG_REQUIRED"
+
+        if self.effective_state == "revoked":
+            execution_readiness = "revoked"
+        elif self.effective_state == "auth_required":
+            execution_readiness = "credential_required"
+        elif self.effective_state != "enabled":
+            execution_readiness = "registered_disabled"
+        elif self.auth_mode != "none" and not base_connected:
+            execution_readiness = "credential_required"
+        elif not runtime_ok:
+            execution_readiness = "config_required"
+        else:
+            execution_readiness = "ready"
+
+        runtime_executable = execution_readiness == "ready"
         return {
             "id": self.id,
             "providerId": self.provider_id,
@@ -255,10 +340,15 @@ class McpRegisteredProvider:
             "approvedAt": self.approved_at,
             "approvalDigest": self.approval_digest,
             "desiredState": self.desired_state,
+            "desiredEnabled": self.desired_state == "enabled",
             "effectiveState": self.effective_state,
+            "executionReadiness": execution_readiness,
+            "runtimeConfigured": runtime_ok,
+            "runtimeConfigReason": runtime_reason,
+            "runtimeExecutable": runtime_executable,
             "installed": installed,
-            "enabled": self.effective_state == "enabled",
-            "connected": connected,
+            "enabled": runtime_executable,
+            "connected": runtime_executable,
             "authMode": self.auth_mode,
             "authState": auth_state,
             "connectorProviderId": self.connector_provider_id,

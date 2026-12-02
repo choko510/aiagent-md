@@ -721,8 +721,10 @@ class DefaultObservationProjectionAdapter:
         policy = ChangePolicy.from_wire(policy_raw) if isinstance(policy_raw, dict) else ChangePolicy()
 
         # 0. Direct verified WEX ExtractResult + Artifact Store canonical snapshot (AI-04/05 -> AI-06)
-        if merged.get("wexExtractResult") is not None and (
-            merged.get("wexStoredArtifact") is not None or merged.get("wexStore") is not None
+        if (
+            provenance == "SERVER_OBSERVATION"
+            and merged.get("wexExtractResult") is not None
+            and (merged.get("wexStoredArtifact") is not None or merged.get("wexStore") is not None)
         ):
             from aiagent_web_extraction.adapters import to_canonical_observation_snapshot
             from aiagent_web_extraction.service import OwnerPrincipal
@@ -931,7 +933,7 @@ class DefaultObservationProjectionAdapter:
                 if isinstance(loc_obj, Mapping)
                 else "wex:field"
             )
-            verified = bool(rec.get("verifiedLocator", True)) and bool(rec.get("verifiedAcquisition", True))
+            verified = bool(rec.get("verifiedLocator", False)) and bool(rec.get("verifiedAcquisition", False))
             conf: Literal["verified_extraction", "estimated", "unknown"] = (
                 "verified_extraction" if verified else "estimated"
             )

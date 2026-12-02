@@ -1438,6 +1438,7 @@ class Sentinel:
             "marketplace_read",
             tenant_id,
             user_id,
+            workspace_id,
             nonce,
             scheme,
             host,
@@ -1446,7 +1447,7 @@ class Sentinel:
             target_path,
             expires,
         )
-        return f"mk.{tenant_id}.{user_id}.{nonce}.{expires}.{mac}"
+        return f"mk.{tenant_id}.{user_id}.{workspace_id}.{nonce}.{expires}.{mac}"
 
     def verify_marketplace_read(
         self,
@@ -1457,14 +1458,14 @@ class Sentinel:
         method: str,
         target_path: str = "/",
     ) -> tuple[str, None]:
-        """Verify MAC, GET-only method, path/origin binding, active scope, and single-use nonce."""
+        """Verify MAC, GET-only method, path/origin/workspace binding, active scope, and single-use nonce."""
         if method != "GET":
             raise EgressDenied("METHOD_NOT_ALLOWED")
         parts = token.split(".")
-        if len(parts) != 6 or parts[0] != "mk":
+        if len(parts) != 7 or parts[0] != "mk":
             raise EgressDenied("PERMIT_MALFORMED")
-        _, tenant_id, user_id, nonce, expires_s, mac = parts
-        if not re.fullmatch(r"[0-9a-f]{24}", nonce):
+        _, tenant_id, user_id, workspace_id, nonce, expires_s, mac = parts
+        if not re.fullmatch(r"[0-9a-f]{24}", nonce) or not workspace_id:
             raise EgressDenied("PERMIT_MALFORMED")
         try:
             expires = int(expires_s)
@@ -1475,6 +1476,7 @@ class Sentinel:
             "marketplace_read",
             tenant_id,
             user_id,
+            workspace_id,
             nonce,
             scheme,
             host,
@@ -1496,15 +1498,17 @@ class Sentinel:
                 "SELECT 1 FROM agent.tenants tn"
                 " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
                 " JOIN agent.users u ON u.id=m.user_id"
-                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL AND u.disabled_at IS NULL",
-                (user_id, tenant_id),
+                " JOIN agent.workspaces w ON w.tenant_id=tn.id AND w.id=%s AND w.owner_user_id=%s"
+                " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL"
+                " AND u.disabled_at IS NULL AND w.disabled_at IS NULL",
+                (user_id, workspace_id, user_id, tenant_id),
             ).fetchone()
             if active is None:
                 raise EgressDenied("PERMIT_INVALID_AT_SEND")
             burned = c.execute(
-                "INSERT INTO agent.marketplace_egress_nonces(nonce, tenant_id, user_id, expires_at)"
-                " VALUES (%s,%s,%s,to_timestamp(%s)) ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
-                (nonce, tenant_id, user_id, expires),
+                "INSERT INTO agent.marketplace_egress_nonces(nonce, tenant_id, user_id, workspace_id, expires_at)"
+                " VALUES (%s,%s,%s,%s,to_timestamp(%s)) ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+                (nonce, tenant_id, user_id, workspace_id, expires),
             ).fetchone()
             if burned is None:
                 raise EgressDenied("PERMIT_INVALID_AT_SEND")
