@@ -289,3 +289,55 @@ def test_change_routes_end_to_end_detail_preview_evaluate_rebaseline_and_isolati
     # 7. Cross-owner access fails closed with 404
     client_other, _, _, _ = _build_test_client(user_id=USER_B)
     assert client_other.get("/v1/watches/watch-1/changes").status_code == 404
+
+
+def test_change_routes_runtime_auto_watch_wiring_and_production_hard_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIAGENT_CHANGE_INTELLIGENCE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_WATCH_AUTO_DISPATCH_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+
+    wired_state = {"alive": False}
+    store = InMemoryChangeStore()
+    store.register_watch(
+        WatchRegistration(
+            tenant_id=TENANT_ID,
+            watch_id="watch-w",
+            owner_user_id=USER_A,
+            workspace_id=WS_ID,
+            revision=1,
+            active=True,
+            target_url="https://shop.example/item",
+            auto_dispatch_enabled=True,
+        )
+    )
+    app = FastAPI()
+    app.include_router(
+        build_change_router(
+            store_factory=lambda: store,
+            scope_dep=lambda: Scope(TENANT_ID, USER_A, WS_ID),
+            auto_dispatch_wired=lambda: wired_state["alive"],
+        )
+    )
+    client = TestClient(app)
+
+    # Flag on but runner not alive -> autoWatchDispatchWired is False
+    r_stopped = client.get("/v1/watches/watch-w/changes")
+    assert r_stopped.status_code == 200
+    assert r_stopped.json()["autoWatchDispatchWired"] is False
+    assert r_stopped.json()["mode"] == "preview_and_rebaseline_only"
+    assert r_stopped.json()["watchDispatchReason"] == "WATCH_RUNNER_STOPPED"
+
+    # Runner alive -> autoWatchDispatchWired is True
+    wired_state["alive"] = True
+    r_live = client.get("/v1/watches/watch-w/changes")
+    assert r_live.status_code == 200
+    assert r_live.json()["autoWatchDispatchWired"] is True
+    assert r_live.json()["mode"] == "auto_watch_dispatch"
+
+    # Production hard-off -> 503 regardless of flags or wired_state
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    r_prod = client.get("/v1/watches/watch-w/changes")
+    assert r_prod.status_code == 503
+    assert r_prod.json()["detail"]["error"] == "CHANGE_INTELLIGENCE_PRODUCTION_DISABLED"

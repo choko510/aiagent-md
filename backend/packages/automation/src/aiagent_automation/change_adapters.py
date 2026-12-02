@@ -22,10 +22,12 @@ from urllib.parse import urlsplit, urlunsplit
 from .change_intelligence import (
     MAX_FIELDS_PER_SNAPSHOT,
     ArticleValue,
+    ChangePolicy,
     ChangeSeriesKey,
     ChangeSnapshot,
     ChangeValidationError,
     FieldObservation,
+    ObservationProvenance,
     SnapshotStatus,
     StockValue,
     StructuredAttributesValue,
@@ -640,3 +642,357 @@ def adapt_ai06_extraction(
         fields=tuple(fields),
         error_code=None if has_valid else "AI06_NO_VALID_CANDIDATES",
     )
+
+
+class ObservationProjectionPort(Protocol):
+    """Port projecting WEX/MMI/AI-05 canonical observation payloads into (ChangeSnapshot, ChangePolicy)."""
+
+    def project_observation(
+        self,
+        *,
+        watch_id: str,
+        watch_definition_revision: int,
+        tenant_id: str,
+        owner_user_id: str,
+        payload: Mapping[str, Any],
+        default_now: datetime,
+        provenance: ObservationProvenance = "SERVER_OBSERVATION",
+        series_defaults: Mapping[str, Any] | None = None,
+    ) -> tuple[ChangeSnapshot, ChangePolicy]: ...
+
+
+_WEX_ACQ_TO_STATUS: dict[str, SnapshotStatus] = {
+    "ok": "ok",
+    "succeeded": "ok",
+    "not_modified": "not_modified",
+    "unavailable": "unavailable",
+    "failed": "unavailable",
+    "network_error": "unavailable",
+    "timeout": "unavailable",
+    "rate_limited": "unavailable",
+    "unauthorized": "unauthorized",
+    "auth_required": "unauthorized",
+    "access_denied": "unauthorized",
+    "stale": "stale",
+    "expired": "stale",
+    "extraction_failed": "extraction_failed",
+    "parse_error": "extraction_failed",
+    "unknown": "extraction_failed",
+}
+
+
+class DefaultObservationProjectionAdapter:
+    """Default ObservationProjectionPort supporting WEX records, MMI candidates, AI-05 hooks, and raw payloads."""
+
+    def project_observation(
+        self,
+        *,
+        watch_id: str,
+        watch_definition_revision: int,
+        tenant_id: str,
+        owner_user_id: str,
+        payload: Mapping[str, Any],
+        default_now: datetime,
+        provenance: ObservationProvenance = "SERVER_OBSERVATION",
+        series_defaults: Mapping[str, Any] | None = None,
+    ) -> tuple[ChangeSnapshot, ChangePolicy]:
+        from .change_store import build_snapshot_from_dict
+
+        # AI-05 integration hook: if an upstream canonical snapshot provider is attached, delegate cleanly.
+        canonical_fn = getattr(payload, "to_canonical_observation_snapshot", None)
+        if callable(canonical_fn):
+            projected = canonical_fn(
+                watch_id=watch_id,
+                watch_definition_revision=watch_definition_revision,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                default_now=default_now,
+                provenance=provenance,
+            )
+            if isinstance(projected, tuple) and len(projected) == 2:
+                return projected
+            if isinstance(projected, Mapping):
+                payload = projected
+
+        merged: dict[str, Any] = dict(series_defaults or {})
+        merged.update(dict(payload))
+
+        policy_raw = merged.get("policy")
+        policy = ChangePolicy.from_wire(policy_raw) if isinstance(policy_raw, dict) else ChangePolicy()
+
+        # 1. WEX observationRecords projection (from aiagent_web_extraction.adapters.to_observation_records)
+        wex_records: list[Mapping[str, Any]] | None = None
+        if isinstance(merged.get("observationRecords"), list):
+            wex_records = [r for r in merged["observationRecords"] if isinstance(r, Mapping)]
+        elif "acquisition" in merged and ("fieldKey" in merged or "valueState" in merged):
+            wex_records = [merged]
+
+        if wex_records is not None:
+            return self._project_wex_records(
+                wex_records,
+                merged=merged,
+                policy=policy,
+                watch_id=watch_id,
+                watch_definition_revision=watch_definition_revision,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                default_now=default_now,
+                provenance=provenance,
+            )
+
+        # 2. MMI / AI-06 candidates projection
+        if isinstance(merged.get("ai06Outcome"), Mapping) or isinstance(merged.get("candidates"), Sequence):
+            ai06_outcome = merged["ai06Outcome"] if isinstance(merged.get("ai06Outcome"), Mapping) else merged
+            series_key = self._series_key_from_dict(
+                merged, watch_id=watch_id, tenant_id=tenant_id, owner_user_id=owner_user_id
+            )
+            snap_id = str(merged.get("snapshotId") or merged.get("observationId") or f"snap-{watch_id}")
+            obs_id = str(merged.get("observationId") or snap_id)
+            ret_at = (
+                parse_utc_iso(str(merged["retrievedAt"]), field_name="retrievedAt")
+                if merged.get("retrievedAt")
+                else default_now
+            )
+            src_at = parse_utc_iso(str(merged["sourceAt"]), field_name="sourceAt") if merged.get("sourceAt") else None
+            raw_cites = merged.get("ai06Citations") or merged.get("citations") or ()
+            cites = [c for c in raw_cites if isinstance(c, Mapping)] if isinstance(raw_cites, Sequence) else ()
+            snap = adapt_ai06_extraction(
+                snapshot_id=snap_id,
+                observation_id=obs_id,
+                watch_id=watch_id,
+                watch_definition_revision=watch_definition_revision,
+                series_key=series_key,
+                retrieved_at=ret_at,
+                ai06_outcome=ai06_outcome,
+                ai06_citations=cites,
+                evidence_ref=str(merged["evidenceRef"]) if merged.get("evidenceRef") else None,
+                source_at=src_at,
+            )
+            eff_prov: ObservationProvenance = (
+                "USER_PROVIDED" if merged.get("provenanceKind") == "USER_PROVIDED" else provenance
+            )
+            snap = ChangeSnapshot(**{**snap.__dict__, "provenance": eff_prov})
+            return snap, policy
+
+        # 3. Default ChangeSnapshot / rawPayload projection
+        eff_prov_default: ObservationProvenance = (
+            "USER_PROVIDED" if merged.get("provenanceKind") == "USER_PROVIDED" else provenance
+        )
+        return build_snapshot_from_dict(
+            watch_id=watch_id,
+            watch_definition_revision=watch_definition_revision,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            body=merged,
+            default_now=default_now,
+            provenance=eff_prov_default,
+        )
+
+    def _series_key_from_dict(
+        self,
+        data: Mapping[str, Any],
+        *,
+        watch_id: str,
+        tenant_id: str,
+        owner_user_id: str,
+    ) -> ChangeSeriesKey:
+        entity_res = DefaultEntityMappingAdapter().resolve(
+            tenant_id=tenant_id,
+            target_id=str(data.get("targetId") or f"watch:{watch_id}"),
+            raw_attributes={"entityId": data.get("entityId"), "mappingRevision": data.get("mappingRevision")},
+        )
+        return ChangeSeriesKey(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            target_id=str(data.get("targetId") or f"watch:{watch_id}").strip(),
+            entity_mapping_ref=str(data.get("entityMappingRef") or entity_res.to_series_ref()).strip(),
+            locale=str(data.get("locale") or "ja-JP").strip(),
+            region=str(data.get("region") or "JP").strip(),
+            session_profile=str(data.get("sessionProfile") or "anonymous").strip(),
+            condition=str(data.get("condition") or "default").strip(),
+            currency=str(data.get("currency") or "JPY").strip().upper(),
+            extractor_revision=str(data.get("extractorRevision") or "v1").strip(),
+        )
+
+    def _project_wex_records(
+        self,
+        records: list[Mapping[str, Any]],
+        *,
+        merged: Mapping[str, Any],
+        policy: ChangePolicy,
+        watch_id: str,
+        watch_definition_revision: int,
+        tenant_id: str,
+        owner_user_id: str,
+        default_now: datetime,
+        provenance: ObservationProvenance,
+    ) -> tuple[ChangeSnapshot, ChangePolicy]:
+        first = records[0] if records else {}
+        prov_kind = str(merged.get("provenanceKind") or first.get("provenanceKind") or "")
+        eff_prov: ObservationProvenance = "USER_PROVIDED" if prov_kind == "USER_PROVIDED" else provenance
+
+        raw_acq = str(merged.get("acquisition") or first.get("acquisition") or "unknown").strip().lower()
+        acq_status = _WEX_ACQ_TO_STATUS.get(raw_acq, "extraction_failed")
+        snap_id = str(merged.get("snapshotId") or first.get("observationId") or f"wex-{watch_id}").strip()
+        obs_id = str(merged.get("observationId") or first.get("observationId") or snap_id).strip()
+        raw_ret = merged.get("fetchedAt") or first.get("fetchedAt") or merged.get("retrievedAt")
+        retrieved_at = parse_utc_iso(str(raw_ret), field_name="retrievedAt") if raw_ret else default_now
+        raw_obs = merged.get("observedAt") or first.get("observedAt")
+        observed_at = parse_utc_iso(str(raw_obs), field_name="observedAt") if raw_obs else retrieved_at
+        raw_src = merged.get("publishedAt") or first.get("publishedAt") or merged.get("sourceAt")
+        source_at = parse_utc_iso(str(raw_src), field_name="sourceAt") if raw_src else None
+        source_url = redact_source_url(
+            str(merged.get("sourceUrlSanitized") or first.get("sourceUrlSanitized") or merged.get("sourceUrl") or "")
+        )
+        evidence_ref = (
+            str(
+                merged.get("evidenceRef") or first.get("sourceArtifactId") or merged.get("sourceArtifactId") or ""
+            ).strip()
+            or None
+        )
+
+        series_data = dict(merged)
+        if not series_data.get("currency") and first.get("currency"):
+            series_data["currency"] = first["currency"]
+        if not series_data.get("condition") and first.get("condition"):
+            series_data["condition"] = first["condition"]
+        if not series_data.get("extractorRevision") and first.get("extractorVersion"):
+            series_data["extractorRevision"] = first["extractorVersion"]
+        series_key = self._series_key_from_dict(
+            series_data, watch_id=watch_id, tenant_id=tenant_id, owner_user_id=owner_user_id
+        )
+
+        if acq_status != "ok":
+            return (
+                ChangeSnapshot(
+                    snapshot_id=snap_id,
+                    observation_id=obs_id,
+                    watch_id=watch_id,
+                    watch_definition_revision=watch_definition_revision,
+                    series_key=series_key,
+                    status=acq_status,
+                    retrieved_at=retrieved_at,
+                    observed_at=None,
+                    source_at=source_at,
+                    evidence_ref=evidence_ref,
+                    source_url_redacted=source_url,
+                    fields=(),
+                    error_code=str(merged.get("errorCode") or first.get("unknownReason") or f"WEX_{raw_acq.upper()}"),
+                    max_freshness_seconds=policy.max_freshness_seconds,
+                    provenance=eff_prov,
+                ),
+                policy,
+            )
+
+        fields: list[FieldObservation] = []
+        err_reason: str | None = None
+        for rec in records[:MAX_FIELDS_PER_SNAPSHOT]:
+            role = str(rec.get("role") or "").strip().lower()
+            field_key = str(rec.get("fieldKey") or role or "field").strip()
+            value_state = str(rec.get("valueState") or "unknown").strip().lower()
+            raw_val = rec.get("value")
+            loc_obj = rec.get("locator")
+            locator = (
+                str(loc_obj.get("selector") or loc_obj.get("fragment") or "wex:field")
+                if isinstance(loc_obj, Mapping)
+                else "wex:field"
+            )
+            verified = bool(rec.get("verifiedLocator", True)) and bool(rec.get("verifiedAcquisition", True))
+            conf: Literal["verified_extraction", "estimated", "unknown"] = (
+                "verified_extraction" if verified else "estimated"
+            )
+            if value_state not in ("ok", "valid") or raw_val is None:
+                err_reason = err_reason or str(rec.get("unknownReason") or "WEX_FIELD_UNKNOWN")
+                continue
+            if role in ("price", "amount") or field_key.startswith("price"):
+                curr = str(rec.get("currency") or series_key.currency).upper()
+                try:
+                    money = parse_money_value(raw_val, curr, tax_mode="included")
+                    fields.append(
+                        FieldObservation(
+                            field_path="price.current" if field_key in ("price", "amount") else field_key,
+                            kind="price",
+                            value=money,
+                            status="valid",
+                            source_locator=locator,
+                            confidence=conf,
+                        )
+                    )
+                except ChangeValidationError as exc:
+                    err_reason = err_reason or exc.code
+            elif role in ("stock", "availability") or field_key.startswith("stock"):
+                fields.append(
+                    FieldObservation(
+                        field_path="stock.availability" if field_key == "stock" else field_key,
+                        kind="stock",
+                        value=StockValue(availability=normalize_stock_availability(str(raw_val))),
+                        status="valid",
+                        source_locator=locator,
+                        confidence=conf,
+                    )
+                )
+            elif role in ("valid_until", "published_at") or field_key.startswith("campaign."):
+                try:
+                    dt = parse_utc_iso(str(raw_val), field_name=field_key)
+                except ChangeValidationError:
+                    err_reason = err_reason or "INVALID_VALIDITY_INSTANT"
+                    continue
+                fields.append(
+                    FieldObservation(
+                        field_path=field_key if "." in field_key else "campaign.validity",
+                        kind="validity_period",
+                        value=ValidityPeriodValue(
+                            valid_until=dt if role == "valid_until" else None,
+                            valid_from=dt if role == "published_at" else None,
+                        ),
+                        status="valid",
+                        source_locator=locator,
+                        confidence=conf,
+                    )
+                )
+            elif role == "identifier" or field_key.startswith("release."):
+                fields.append(
+                    FieldObservation(
+                        field_path=field_key if "." in field_key else "release.identifier",
+                        kind="identifier",
+                        value=str(raw_val).strip(),
+                        status="valid",
+                        source_locator=locator,
+                        confidence=conf,
+                    )
+                )
+            else:
+                norm = normalize_article_text(str(raw_val))
+                if norm:
+                    fields.append(
+                        FieldObservation(
+                            field_path=field_key if "." in field_key else f"article.{field_key}",
+                            kind="article",
+                            value=ArticleValue(title=field_key, normalized_text=norm),
+                            status="valid",
+                            source_locator=locator,
+                            confidence=conf,
+                        )
+                    )
+
+        final_status: SnapshotStatus = "ok" if fields else "extraction_failed"
+        return (
+            ChangeSnapshot(
+                snapshot_id=snap_id,
+                observation_id=obs_id,
+                watch_id=watch_id,
+                watch_definition_revision=watch_definition_revision,
+                series_key=series_key,
+                status=final_status,
+                retrieved_at=retrieved_at,
+                observed_at=observed_at if final_status == "ok" else None,
+                source_at=source_at,
+                evidence_ref=evidence_ref,
+                source_url_redacted=source_url,
+                fields=tuple(fields),
+                error_code=None if final_status == "ok" else (err_reason or "NO_VALID_OBSERVATION_FIELDS"),
+                max_freshness_seconds=policy.max_freshness_seconds,
+                provenance=eff_prov,
+            ),
+            policy,
+        )

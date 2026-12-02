@@ -23,7 +23,9 @@ import {
   type DryRunPreview,
   type EventDispatchReceiptItem,
   type EventIngressReceiptItem,
+  type EventQueueStats,
   type EventSubscriptionItem,
+  type EventWorkerHealth,
   type FullTaskView,
   type IntelligenceAnalysisResult,
   type IntelligenceEntityMapping,
@@ -216,8 +218,12 @@ export default function ConsoleView() {
   const [intelRadar, setIntelRadar] = useState<IntelligenceRadarResult | null>(null);
   const [eventsEnabled, setEventsEnabled] = useState(false);
   const [eventsDisabledReason, setEventsDisabledReason] = useState<string | null>(null);
+  const [eventDispatchMode, setEventDispatchMode] = useState<string>("manual_dispatch_only");
+  const [eventWorkerHealth, setEventWorkerHealth] = useState<EventWorkerHealth | null>(null);
+  const [eventStats, setEventStats] = useState<EventQueueStats | null>(null);
   const [eventSubs, setEventSubs] = useState<EventSubscriptionItem[]>([]);
   const [selectedEventSubId, setSelectedEventSubId] = useState<string | null>(null);
+  const [selectedEventSubStats, setSelectedEventSubStats] = useState<EventQueueStats | null>(null);
   const [eventIngressReceipts, setEventIngressReceipts] = useState<EventIngressReceiptItem[]>([]);
   const [eventDispatchReceipts, setEventDispatchReceipts] = useState<EventDispatchReceiptItem[]>([]);
   const [lastIssuedEventSecret, setLastIssuedEventSecret] = useState<string | null>(null);
@@ -310,8 +316,12 @@ export default function ConsoleView() {
     setIntelRadar(null);
     setEventsEnabled(false);
     setEventsDisabledReason(null);
+    setEventDispatchMode("manual_dispatch_only");
+    setEventWorkerHealth(null);
+    setEventStats(null);
     setEventSubs([]);
     setSelectedEventSubId(null);
+    setSelectedEventSubStats(null);
     setEventIngressReceipts([]);
     setEventDispatchReceipts([]);
     setLastIssuedEventSecret(null);
@@ -363,7 +373,14 @@ export default function ConsoleView() {
       apiFetch<{ enabled: boolean; reason?: string; providers: ConnectorProviderItem[] }>("/v1/connectors/providers", {
         signal: ctrl.signal,
       }),
-      apiFetch<{ enabled: boolean; reason?: string; subscriptions: EventSubscriptionItem[] }>(
+      apiFetch<{
+        enabled: boolean;
+        reason?: string;
+        dispatchMode?: string;
+        workerHealth?: EventWorkerHealth;
+        stats?: EventQueueStats;
+        subscriptions: EventSubscriptionItem[];
+      }>(
         "/v1/events/subscriptions",
         { signal: ctrl.signal },
       ),
@@ -390,6 +407,9 @@ export default function ConsoleView() {
     if (evSubRes.status === "fulfilled") {
       setEventsEnabled(Boolean(evSubRes.value.enabled));
       setEventsDisabledReason(evSubRes.value.reason ?? null);
+      setEventDispatchMode(evSubRes.value.dispatchMode ?? "manual_dispatch_only");
+      setEventWorkerHealth(evSubRes.value.workerHealth ?? null);
+      setEventStats(evSubRes.value.stats ?? null);
       setEventSubs(Array.isArray(evSubRes.value.subscriptions) ? evSubRes.value.subscriptions : []);
     }
 
@@ -1440,6 +1460,10 @@ export default function ConsoleView() {
             busy={busy}
             enabled={eventsEnabled}
             disabledReason={eventsDisabledReason}
+            dispatchMode={eventDispatchMode}
+            workerHealth={eventWorkerHealth}
+            stats={eventStats}
+            selectedSubStats={selectedEventSubStats}
             subscriptions={eventSubs}
             selectedSubId={selectedEventSubId}
             ingressReceipts={eventIngressReceipts}
@@ -1449,16 +1473,22 @@ export default function ConsoleView() {
             onSelectSub={(subscriptionId) => {
               setSelectedEventSubId(subscriptionId);
               setLastEventDryRun(null);
-              void apiFetch<{ ingress: EventIngressReceiptItem[]; dispatches: EventDispatchReceiptItem[] }>(
+              void apiFetch<{
+                ingress: EventIngressReceiptItem[];
+                dispatches: EventDispatchReceiptItem[];
+                stats?: EventQueueStats;
+              }>(
                 `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/deliveries`,
               )
                 .then((res) => {
                   setEventIngressReceipts(res.ingress);
                   setEventDispatchReceipts(res.dispatches);
+                  setSelectedEventSubStats(res.stats ?? null);
                 })
                 .catch(() => {
                   setEventIngressReceipts([]);
                   setEventDispatchReceipts([]);
+                  setSelectedEventSubStats(null);
                 });
             }}
             onCreateSub={(payload) =>

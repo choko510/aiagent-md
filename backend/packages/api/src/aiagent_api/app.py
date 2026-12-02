@@ -29,8 +29,10 @@ from aiagent_automation.campaign import (
     StopPolicy,
     SystemClock,
 )
+from aiagent_automation.change_adapters import redact_source_url
+from aiagent_automation.change_intelligence import ChangePolicy
 from aiagent_automation.pg_store import PostgresCampaignStore, PostgresQueueDispatch, PostgresWatchStore
-from aiagent_automation.watch import DailyWatch
+from aiagent_automation.watch import DailyWatch, next_daily
 from aiagent_core import commands, config, memory_tombstones, memory_writer, notifications
 from aiagent_core.commands import CommandError, Scope
 from aiagent_core.db import Database
@@ -471,6 +473,7 @@ def create_app(
     event_ingestion_service: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
+    supervisor_box: dict[str, Any] = {"event": None}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -483,48 +486,39 @@ def create_app(
         from .event_routes import event_auto_worker_enabled
 
         auto_worker_task: asyncio.Task[None] | None = None
+        event_supervisor: Any | None = None
         if event_auto_worker_enabled():
             from aiagent_event_ingestion import (
-                EventIngestionWorker,
+                EventWorkerSupervisor,
                 PostgresEventIngestionStore,
                 load_secret_ring_from_env,
             )
             from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
 
-            async def _event_worker_loop() -> None:
-                worker_ref = event_ingestion_service.worker if event_ingestion_service is not None else None
-                while True:
-                    if event_ingestion_availability_decision(profile=config.profile())[0]:
-                        try:
-                            if worker_ref is not None:
-                                await asyncio.to_thread(worker_ref.run_once, batch=10)
-                            else:
-
-                                def _poll_pg_tenants() -> None:
-                                    ring = load_secret_ring_from_env(profile=config.profile())
-                                    pg_worker = EventIngestionWorker(
-                                        PostgresEventIngestionStore(state["db"], key_ring=ring)
-                                    )
-                                    with state["db"].conn() as c:
-                                        tenants = c.execute(
-                                            "SELECT id FROM agent.tenants WHERE disabled_at IS NULL"
-                                        ).fetchall()
-                                    for trow in tenants:
-                                        pg_worker.run_once(batch=10, tenant_id=str(trow["id"]))
-
-                                await asyncio.to_thread(_poll_pg_tenants)
-                        except Exception:
-                            pass
-                    await asyncio.sleep(0.25)
-
-            auto_worker_task = asyncio.create_task(_event_worker_loop())
+            if event_ingestion_availability_decision(profile=config.profile())[0]:
+                if event_ingestion_service is not None:
+                    sup_db = (
+                        state["db"] if isinstance(event_ingestion_service.store, PostgresEventIngestionStore) else None
+                    )
+                    event_supervisor = EventWorkerSupervisor(
+                        event_ingestion_service.store,
+                        db=sup_db,
+                        worker=event_ingestion_service.worker,
+                        process_role="api",
+                    )
+                else:
+                    ring = load_secret_ring_from_env(profile=config.profile())
+                    pg_store = PostgresEventIngestionStore(state["db"], key_ring=ring)
+                    event_supervisor = EventWorkerSupervisor(pg_store, db=state["db"], process_role="api")
+                supervisor_box["event"] = event_supervisor
+                auto_worker_task = asyncio.create_task(event_supervisor.run_loop_async())
 
         try:
             yield
         finally:
-            if auto_worker_task is not None:
-                auto_worker_task.cancel()
-                await asyncio.gather(auto_worker_task, return_exceptions=True)
+            if event_supervisor is not None and auto_worker_task is not None:
+                await event_supervisor.shutdown(auto_worker_task, drain_timeout_seconds=10.0)
+                supervisor_box["event"] = None
             if db is None:
                 state["db"].close()
 
@@ -1769,28 +1763,55 @@ def create_app(
     @app.get("/v1/watches")
     async def list_watches(s: S, limit: int = 50) -> dict[str, Any]:
         bounded = max(1, min(limit, 200))
+        eval_now = datetime.now(UTC)
 
         def q() -> list[dict[str, Any]]:
             with get_db().tx(tenant=s.tenant_id) as c:
                 rows = c.execute(
-                    "SELECT watch_id, timezone_id, local_hour, local_minute, max_occurrences, revision, active, created_at"
+                    "SELECT watch_id, timezone_id, local_hour, local_minute, start_utc, max_occurrences,"
+                    " revision, active, created_at, target_url, source_config_json, extraction_spec_json,"
+                    " change_policy_json, notification_binding_ids_json, profile_code, auto_dispatch_enabled"
                     " FROM agent.automation_watches"
                     " WHERE tenant_id=%s AND owner_user_id=%s ORDER BY created_at DESC LIMIT %s",
                     (s.tenant_id, s.user_id, bounded),
                 ).fetchall()
-                return [
-                    {
-                        "watchId": str(r["watch_id"]),
-                        "timezoneId": str(r["timezone_id"]),
-                        "localHour": int(r.get("local_hour", 9)),
-                        "localMinute": int(r.get("local_minute", 0)),
-                        "maxOccurrences": int(r["max_occurrences"]),
-                        "revision": int(r["revision"]),
-                        "active": bool(r["active"]),
-                        "createdAt": r["created_at"].isoformat(),
-                    }
-                    for r in rows
-                ]
+                out: list[dict[str, Any]] = []
+                for r in rows:
+                    nxt_iso: str | None = None
+                    if bool(r["active"]) and r.get("start_utc") is not None:
+                        dw = DailyWatch(
+                            watch_id=str(r["watch_id"]),
+                            tenant_id=s.tenant_id,
+                            revision=int(r["revision"]),
+                            timezone_id=str(r["timezone_id"]),
+                            local_hour=int(r.get("local_hour", 9)),
+                            local_minute=int(r.get("local_minute", 0)),
+                            start_utc=r["start_utc"].isoformat().replace("+00:00", "Z"),
+                            max_occurrences=int(r["max_occurrences"]),
+                        )
+                        nxt = next_daily(dw, eval_now)
+                        nxt_iso = nxt.isoformat() if nxt else None
+                    out.append(
+                        {
+                            "watchId": str(r["watch_id"]),
+                            "timezoneId": str(r["timezone_id"]),
+                            "localHour": int(r.get("local_hour", 9)),
+                            "localMinute": int(r.get("local_minute", 0)),
+                            "maxOccurrences": int(r["max_occurrences"]),
+                            "revision": int(r["revision"]),
+                            "active": bool(r["active"]),
+                            "createdAt": r["created_at"].isoformat(),
+                            "nextRunUtc": nxt_iso,
+                            "targetUrl": redact_source_url(r.get("target_url")),
+                            "sourceConfig": dict(r.get("source_config_json") or {}),
+                            "extractionSpec": dict(r.get("extraction_spec_json") or {}),
+                            "changePolicy": dict(r.get("change_policy_json") or {}),
+                            "notificationBindingIds": [str(x) for x in (r.get("notification_binding_ids_json") or [])],
+                            "profileCode": str(r.get("profile_code") or "default"),
+                            "autoDispatchEnabled": bool(r.get("auto_dispatch_enabled", False)),
+                        }
+                    )
+                return out
 
         return {"schemaVersion": "1.0", "items": await asyncio.to_thread(q)}
 
@@ -2003,7 +2024,45 @@ def create_app(
         except (TypeError, ValueError):
             raise HTTPException(422, detail={"error": "INVALID_WATCH_NUMBERS"}) from None
 
+        target_url_raw = body.get("targetUrl")
+        target_url: str | None = None
+        if target_url_raw is not None and str(target_url_raw).strip():
+            try:
+                _parse_http_origin_url(str(target_url_raw).strip())
+            except ValueError:
+                raise HTTPException(422, detail={"error": "INVALID_TARGET_URL"}) from None
+            target_url = str(target_url_raw).strip()
+            if len(target_url) > 2048:
+                raise HTTPException(422, detail={"error": "INVALID_TARGET_URL"})
+
+        source_config = body.get("sourceConfig") if body.get("sourceConfig") is not None else {}
+        extraction_spec = body.get("extractionSpec") if body.get("extractionSpec") is not None else {}
+        change_policy_raw = body.get("changePolicy") if body.get("changePolicy") is not None else {}
+        binding_ids_raw = body.get("notificationBindingIds") if body.get("notificationBindingIds") is not None else []
+        if (
+            not isinstance(source_config, dict)
+            or not isinstance(extraction_spec, dict)
+            or not isinstance(change_policy_raw, dict)
+        ):
+            raise HTTPException(422, detail={"error": "INVALID_WATCH_CONFIG"})
+        if not isinstance(binding_ids_raw, list) or not all(
+            isinstance(x, str) and is_uuid7(x.strip()) for x in binding_ids_raw
+        ):
+            raise HTTPException(422, detail={"error": "INVALID_BINDING_IDS"})
+        binding_ids = [x.strip() for x in binding_ids_raw]
+        if change_policy_raw:
+            try:
+                ChangePolicy.from_wire(change_policy_raw)
+            except Exception:
+                raise HTTPException(422, detail={"error": "INVALID_CHANGE_POLICY"}) from None
+        profile_code = str(body.get("profileCode") or body.get("profile") or "default").strip()
+        if profile_code not in ("default", "browser", "research", "sandbox"):
+            raise HTTPException(422, detail={"error": "INVALID_WATCH_PROFILE"})
+        auto_dispatch_enabled = _strict_optional_bool(body, "autoDispatchEnabled", default=False)
+
         def op() -> dict[str, Any]:
+            from psycopg.types.json import Jsonb
+
             try:
                 watch = DailyWatch(
                     watch_id=watch_id,
@@ -2018,14 +2077,32 @@ def create_app(
                 PostgresWatchStore(get_db(), owner_user_id=s.user_id, workspace_id=s.workspace_id).register(watch)
                 with get_db().tx(tenant=s.tenant_id) as c:
                     c.execute(
-                        "UPDATE agent.automation_watches SET local_hour=%s, local_minute=%s, active=true"
+                        "UPDATE agent.automation_watches"
+                        " SET local_hour=%s, local_minute=%s, active=true,"
+                        " target_url=%s, source_config_json=%s, extraction_spec_json=%s,"
+                        " change_policy_json=%s, notification_binding_ids_json=%s,"
+                        " profile_code=%s, auto_dispatch_enabled=%s, updated_at=now()"
                         " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s",
-                        (watch.local_hour, watch.local_minute, s.tenant_id, watch.watch_id, s.user_id),
+                        (
+                            watch.local_hour,
+                            watch.local_minute,
+                            target_url,
+                            Jsonb(source_config),
+                            Jsonb(extraction_spec),
+                            Jsonb(change_policy_raw),
+                            Jsonb(binding_ids),
+                            profile_code,
+                            auto_dispatch_enabled,
+                            s.tenant_id,
+                            watch.watch_id,
+                            s.user_id,
+                        ),
                     )
             except Rejected as exc:
                 raise HTTPException(409, detail={"error": str(exc)}) from None
             except Exception as exc:
                 raise HTTPException(422, detail={"error": f"INVALID_WATCH:{type(exc).__name__}"}) from None
+            nxt = next_daily(watch, datetime.now(UTC))
             return {
                 "schemaVersion": "1.0",
                 "watchId": watch.watch_id,
@@ -2036,6 +2113,14 @@ def create_app(
                 "maxOccurrences": watch.max_occurrences,
                 "revision": watch.revision,
                 "active": True,
+                "nextRunUtc": nxt.isoformat() if nxt else None,
+                "targetUrl": redact_source_url(target_url),
+                "sourceConfig": source_config,
+                "extractionSpec": extraction_spec,
+                "changePolicy": change_policy_raw,
+                "notificationBindingIds": binding_ids,
+                "profileCode": profile_code,
+                "autoDispatchEnabled": auto_dispatch_enabled,
             }
 
         return await asyncio.to_thread(op)
@@ -2520,6 +2605,7 @@ def create_app(
         get_db=get_db,
         scope_dep=scope,
         event_ingestion_service=event_ingestion_service,
+        worker_supervisor_getter=lambda: supervisor_box["event"],
     )
 
     from .connector_routes import register_connector_routes

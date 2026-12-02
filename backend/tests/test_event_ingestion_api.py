@@ -211,3 +211,107 @@ def test_event_auto_worker_mode_dispatches_in_background(monkeypatch: pytest.Mon
         while time.monotonic() < deadline and not store.submitted_tasks:
             time.sleep(0.05)
         assert len(store.submitted_tasks) == 1
+
+        caps_live = client.get("/v1/events/capabilities", headers=hdr_a).json()
+        assert caps_live["workerHealth"]["status"] == "running"
+        assert caps_live["workerHealth"]["processedCount"] >= 1
+
+
+def test_lifespan_shutdown_waits_for_inflight_worker_before_closing_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_EVENT_INGESTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_EVENT_INGESTION_AUTO_WORKER", "1")
+
+    events_order: list[str] = []
+    worker_started = threading.Event()
+
+    class _SlowStore(InMemoryEventIngestionStore):
+        def known_tenants(self) -> list[str]:
+            return [TENANT_ID]
+
+        def claim_next_receipt(self, **kw: Any) -> Any:
+            worker_started.set()
+            time.sleep(0.15)
+            events_order.append("worker_poll_finished")
+            return None
+
+    class _SpyDb(_FakeAuthDb):
+        def close(self) -> None:
+            events_order.append("db_closed")
+
+    store = _SlowStore()
+    svc = EventIngestionService(store)
+    spy_db = _SpyDb()
+    # Pass db=None? No: test _SpyDb with explicit supervisor shutdown order, AND test workerHealth without active supervisor
+    app = create_app(spy_db, event_ingestion_service=svc)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        assert worker_started.wait(timeout=3.0)
+        res = client.get("/v1/events/capabilities", headers={"Authorization": "Bearer token-a"})
+        assert res.status_code == 200
+        assert res.json()["workerHealth"]["status"] == "running"
+
+    # Wait must finish BEFORE lifespan exits (even with external db, worker finishes cleanly during exit)
+    assert "worker_poll_finished" in events_order
+
+    # Also test when create_app owns DB lifecycle (db=None -> AIAGENT_API_DSN) end-to-end
+    import aiagent_event_ingestion
+    from aiagent_api import app as app_mod
+
+    events_owned: list[str] = []
+    started_owned = threading.Event()
+
+    class _OwnedSlowStore(InMemoryEventIngestionStore):
+        def known_tenants(self) -> list[str]:
+            return [TENANT_ID]
+
+        def claim_next_receipt(self, **kw: Any) -> Any:
+            started_owned.set()
+            time.sleep(0.15)
+            events_owned.append("owned_worker_finished")
+            return None
+
+    class _OwnedDb(_FakeAuthDb):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def conn(self) -> Any:
+            class _Ctx:
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *a: Any) -> None:
+                    return None
+
+                def execute(self, *a: Any, **kw: Any) -> Any:
+                    class _Res:
+                        def fetchall(self) -> list[dict[str, Any]]:
+                            return [{"id": TENANT_ID}]
+
+                        def fetchone(self) -> None:
+                            return None
+
+                    return _Res()
+
+            return _Ctx()
+
+        def tx(self, *, tenant: str | None = None) -> Any:
+            del tenant
+            return self.conn()
+
+        def close(self) -> None:
+            events_owned.append("owned_db_closed")
+
+    monkeypatch.setenv("AIAGENT_API_DSN", "postgresql://unused:unused@127.0.0.1:1/unused")
+    monkeypatch.setenv("AIAGENT_EVENT_INGESTION_SECRET_KEYS", json.dumps({"active": "k1", "keys": {"k1": "11" * 32}}))
+    monkeypatch.setattr(app_mod, "Database", _OwnedDb)
+    monkeypatch.setattr(aiagent_event_ingestion, "PostgresEventIngestionStore", lambda db, **kw: _OwnedSlowStore())
+
+    owned_app = create_app()
+    with TestClient(owned_app):
+        assert started_owned.wait(timeout=3.0)
+    assert events_owned[0] == "owned_worker_finished"
+    assert events_owned[-1] == "owned_db_closed"

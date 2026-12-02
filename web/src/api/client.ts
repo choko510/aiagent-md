@@ -248,6 +248,14 @@ export type WatchItem = {
   revision: number;
   active: boolean;
   createdAt: string;
+  nextRunUtc?: string | null;
+  targetUrl?: string | null;
+  sourceConfig?: Record<string, unknown>;
+  extractionSpec?: Record<string, unknown>;
+  changePolicy?: Record<string, unknown>;
+  notificationBindingIds?: string[];
+  profileCode?: string;
+  autoDispatchEnabled?: boolean;
 };
 
 export type NotificationBinding = {
@@ -368,6 +376,9 @@ export type ChangeBaselineItem = {
 
 export type WatchChangeDetail = {
   schemaVersion: string;
+  autoWatchDispatchWired?: boolean;
+  watchDispatchReason?: string;
+  mode?: string;
   watch: {
     watchId: string;
     active: boolean;
@@ -376,6 +387,13 @@ export type WatchChangeDetail = {
     localHour: number;
     localMinute: number;
     nextRunUtc: string | null;
+    targetUrl?: string | null;
+    sourceConfig?: Record<string, unknown>;
+    extractionSpec?: Record<string, unknown>;
+    changePolicy?: Record<string, unknown>;
+    notificationBindingIds?: string[];
+    profileCode?: string;
+    autoDispatchEnabled?: boolean;
   };
   series: ChangeBaselineItem[];
   latestDecision: ChangeDecisionItem | null;
@@ -422,6 +440,32 @@ export type EventIngressReceiptItem = {
   maxAttempts: number;
   lastErrorCode: string | null;
   receivedAt: string;
+};
+
+export type EventWorkerHealth = {
+  workerId: string;
+  processRole: string;
+  status: "running" | "manual_only" | "stopped" | "degraded";
+  startedAt: string | null;
+  lastPollAt: string | null;
+  lastHeartbeatAt: string | null;
+  stoppedAt: string | null;
+  lagSeconds: number;
+  pendingCount: number;
+  retryCount: number;
+  deadLetterCount: number;
+  duplicateCount: number;
+  processedCount: number;
+  errorCount: number;
+  lastError: string | null;
+};
+
+export type EventQueueStats = {
+  pendingCount: number;
+  retryCount: number;
+  deadLetterCount: number;
+  duplicateCount: number;
+  lagSeconds: number;
 };
 
 export type EventDispatchReceiptItem = {
