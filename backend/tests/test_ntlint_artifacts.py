@@ -126,7 +126,7 @@ def report_fixture(monkeypatch):
         max_cost_micro_usd=1000,
     )
 
-    def artifact(*, file="test_sample.py", exit_code=0, complete=True, timed_out=False, verdicts=1):
+    def artifact(*, file="test_sample.py", exit_code=0, complete=True, timed_out=False, verdicts=1, **usage):
         finding = {
             "type": "finding",
             "ruleId": "test-name-verifies-claim",
@@ -157,6 +157,7 @@ def report_fixture(monkeypatch):
             "failures": 0,
             "complete": complete,
         }
+        summary.update(usage)
         output = "\n".join(json.dumps(v) for v in ([finding] if verdicts else []) + [summary])
         result = {
             "status": "EXITED",
@@ -218,6 +219,13 @@ def test_reported_budget_excess_is_rejected(report_fixture):
         )
         with pytest.raises(ExecutionArtifactError, match="NTLINT_ARTIFACT_INVALID"):
             verifier.parse(claim, prepared.id, artifact())
+
+
+@pytest.mark.parametrize("usage", [{"cached": 1}, {"requests": 0}, {"inputTokens": 0}])
+def test_no_cache_scan_requires_actual_reported_provider_usage(report_fixture, usage):
+    claim, prepared, _, _, _, _, verifier, artifact = report_fixture
+    with pytest.raises(ExecutionArtifactError, match="NTLINT_ARTIFACT_INVALID"):
+        verifier.parse(claim, prepared.id, artifact(**usage))
 
 
 def test_production_validation_stays_unavailable(report_fixture, monkeypatch):

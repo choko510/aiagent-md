@@ -193,6 +193,11 @@ class NtlintArtifactVerifier:
             if not report.complete:
                 raise ValueError("incomplete")
             summary = json.loads(output.splitlines()[-1], parse_float=Decimal, parse_int=Decimal)
+            # This exact scan recipe uses --cache none. A completed nonempty
+            # scan cannot have come entirely from cache or from no requests;
+            # the guarded Provider also rejects zero-token responses.
+            if summary["cached"] != 0 or summary["requests"] < 1 or report.input_tokens < 1:
+                raise ValueError("inconsistent scan usage")
             if report.input_tokens > self._max_input_tokens or summary["usd"] * 1_000_000 > self._max_cost_micro_usd:
                 raise ValueError("budget exceeded")
             return report
