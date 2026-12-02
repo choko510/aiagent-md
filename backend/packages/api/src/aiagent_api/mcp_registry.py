@@ -9,6 +9,7 @@ import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -188,6 +189,28 @@ def _normalized_origin(endpoint_url: str) -> str:
     return f"{scheme}://{host}:{port}"
 
 
+def _normalized_endpoint(endpoint_url: str) -> str:
+    stripped = endpoint_url.strip()
+    if not stripped or any(ch in stripped for ch in ("\\", "\r", "\n", "\0", " ")):
+        return ""
+    try:
+        u = urlsplit(stripped)
+        port = u.port
+    except ValueError:
+        return ""
+    scheme = u.scheme.lower()
+    host = (u.hostname or "").strip().lower().rstrip(".")
+    if scheme not in ("http", "https") or not host:
+        return ""
+    if u.username is not None or u.password is not None or u.query or u.fragment:
+        return ""
+    eff_port = port or (443 if scheme == "https" else 80)
+    if not 1 <= eff_port <= 65535:
+        return ""
+    path = u.path or "/"
+    return f"{scheme}://{host}:{eff_port}{path}"
+
+
 def configured_runtime_mcp_provider(
     *,
     tenant_id: str,
@@ -195,8 +218,13 @@ def configured_runtime_mcp_provider(
     provider_id: str,
     endpoint_url: str,
     auth_mode: str = "none",
+    credential_binding_ref: str | None = None,
+    credential_version: int | None = None,
+    policy_revision: int | None = None,
+    allowed_tools: Sequence[str] | None = None,
+    endpoint_fingerprint: str | None = None,
 ) -> tuple[bool, str]:
-    """Check whether runtime `ToolGateway` (`AIAGENT_MCP_PROVIDERS_JSON`) actually configures this registered provider."""
+    """Check whether static runtime `AIAGENT_MCP_PROVIDERS_JSON` matches this provider's bound endpoint/auth/policy/tools."""
     eff_profile = config.profile()
     if eff_profile == "production" and auth_mode != "none":
         return False, "MCP_VAULT_PRODUCTION_DISABLED"
@@ -215,18 +243,64 @@ def configured_runtime_mcp_provider(
         items = [dict(v) for v in parsed if isinstance(v, Mapping)]
     else:
         return False, "CONFIG_REQUIRED"
-    want_origin = _normalized_origin(endpoint_url)
+    want_ep = _normalized_endpoint(endpoint_url)
+    if not want_ep:
+        return False, "ENDPOINT_MISMATCH"
+    want_fp = endpoint_fingerprint or hashlib.sha256(want_ep.encode()).hexdigest()[:32]
+    if auth_mode not in ("none", "bearer", "api_key_header"):
+        return False, "AUTH_MODE_MISMATCH"
+    mismatch_reason = "CONFIG_REQUIRED"
     for item in items:
         if (
-            str(item.get("provider_id") or "") == provider_id
-            and str(item.get("tenant_id") or "") == tenant_id
-            and str(item.get("owner_user_id") or "") == owner_user_id
-            and bool(item.get("enabled", False))
-            and _normalized_origin(str(item.get("endpoint") or item.get("endpointUrl") or "")) == want_origin
-            and want_origin != ""
+            str(item.get("provider_id") or "") != provider_id
+            or str(item.get("tenant_id") or "") != tenant_id
+            or str(item.get("owner_user_id") or "") != owner_user_id
+            or not bool(item.get("enabled", False))
         ):
-            return True, "OK"
-    return False, "CONFIG_REQUIRED"
+            continue
+        item_ep = _normalized_endpoint(str(item.get("endpoint") or item.get("endpointUrl") or ""))
+        if not item_ep or item_ep != want_ep:
+            mismatch_reason = "ENDPOINT_MISMATCH"
+            continue
+        if hashlib.sha256(item_ep.encode()).hexdigest()[:32] != want_fp:
+            mismatch_reason = "ENDPOINT_MISMATCH"
+            continue
+        item_auth = str(item.get("auth_mode") or item.get("authMode") or "none")
+        if item_auth != auth_mode:
+            mismatch_reason = "AUTH_MODE_MISMATCH"
+            continue
+        item_cred_ref = item.get("credential_binding_ref") or item.get("credentialBindingRef")
+        if auth_mode == "none":
+            if item_cred_ref or credential_binding_ref:
+                mismatch_reason = "CREDENTIAL_BINDING_MISMATCH"
+                continue
+        elif not credential_binding_ref or str(item_cred_ref or "") != credential_binding_ref:
+            mismatch_reason = "CREDENTIAL_BINDING_MISMATCH"
+            continue
+        if (
+            credential_version is not None
+            and "credential_version" in item
+            and int(item["credential_version"]) != credential_version
+        ):
+            mismatch_reason = "POLICY_OR_CREDENTIAL_VERSION_MISMATCH"
+            continue
+        if (
+            policy_revision is not None
+            and "policy_revision" in item
+            and int(item["policy_revision"]) != policy_revision
+        ):
+            mismatch_reason = "POLICY_OR_CREDENTIAL_VERSION_MISMATCH"
+            continue
+        if allowed_tools is not None and len(allowed_tools) > 0:
+            raw_tools = item.get("allowed_tools") if "allowed_tools" in item else item.get("allowedTools")
+            if not isinstance(raw_tools, list | tuple) or not all(isinstance(t, str) and t for t in raw_tools):
+                mismatch_reason = "ALLOWED_TOOLS_MISMATCH"
+                continue
+            if set(raw_tools) != set(allowed_tools):
+                mismatch_reason = "ALLOWED_TOOLS_MISMATCH"
+                continue
+        return True, "CONFIG_MATCHES_UNVERIFIED"
+    return False, mismatch_reason
 
 
 @dataclass(frozen=True)
@@ -274,6 +348,7 @@ class McpRegisteredProvider:
         connector_summary: Mapping[str, Any] | None = None,
         snapshot: RegistrySnapshot | None = None,
         runtime_configured: bool | None = None,
+        runtime_verified: bool = False,
     ) -> dict[str, Any]:
         installed = self.effective_state != "revoked"
         if self.effective_state == "revoked":
@@ -292,6 +367,32 @@ class McpRegisteredProvider:
             base_connected = False
             auth_state = "auth_required"
 
+        now_utc = datetime.now(UTC)
+        snapshot_exp = (
+            None
+            if snapshot is None
+            else (
+                snapshot.expires_at
+                if snapshot.expires_at.tzinfo is not None
+                else snapshot.expires_at.replace(tzinfo=UTC)
+            )
+        )
+        snapshot_ok = bool(
+            snapshot is not None
+            and snapshot.tenant_id == self.tenant_id
+            and snapshot.owner_user_id == self.owner_user_id
+            and snapshot.provider_id == self.provider_id
+            and snapshot.endpoint_fingerprint == self.endpoint_fingerprint
+            and snapshot.policy_revision == self.policy_revision
+            and snapshot.credential_version == self.credential_version
+            and snapshot.generation == self.generation
+            and snapshot.invalidation_epoch == self.revocation_epoch
+            and len(snapshot.entries) > 0
+            and snapshot_exp is not None
+            and snapshot_exp > now_utc
+            and (not self.allowed_tools or {e.source_name for e in snapshot.entries}.issubset(set(self.allowed_tools)))
+        )
+
         if runtime_configured is None:
             runtime_ok, runtime_reason = configured_runtime_mcp_provider(
                 tenant_id=self.tenant_id,
@@ -299,10 +400,15 @@ class McpRegisteredProvider:
                 provider_id=self.provider_id,
                 endpoint_url=self.endpoint_url,
                 auth_mode=self.auth_mode,
+                credential_binding_ref=self.credential_binding_ref,
+                credential_version=self.credential_version,
+                policy_revision=self.policy_revision,
+                allowed_tools=self.allowed_tools,
+                endpoint_fingerprint=self.endpoint_fingerprint,
             )
         else:
             runtime_ok = bool(runtime_configured)
-            runtime_reason = "OK" if runtime_ok else "CONFIG_REQUIRED"
+            runtime_reason = "CONFIG_MATCHES_UNVERIFIED" if runtime_ok else "CONFIG_REQUIRED"
 
         if self.effective_state == "revoked":
             execution_readiness = "revoked"
@@ -312,8 +418,12 @@ class McpRegisteredProvider:
             execution_readiness = "registered_disabled"
         elif self.auth_mode != "none" and not base_connected:
             execution_readiness = "credential_required"
+        elif not snapshot_ok:
+            execution_readiness = "snapshot_required"
         elif not runtime_ok:
             execution_readiness = "config_required"
+        elif not runtime_verified:
+            execution_readiness = "configured_unverified"
         else:
             execution_readiness = "ready"
 
@@ -345,6 +455,7 @@ class McpRegisteredProvider:
             "executionReadiness": execution_readiness,
             "runtimeConfigured": runtime_ok,
             "runtimeConfigReason": runtime_reason,
+            "runtimeVerified": bool(runtime_verified and runtime_executable),
             "runtimeExecutable": runtime_executable,
             "installed": installed,
             "enabled": runtime_executable,

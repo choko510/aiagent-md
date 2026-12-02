@@ -1227,6 +1227,12 @@ def register_marketplace_routes(
         except MarketplaceCatalogError as exc:
             await asyncio.to_thread(_fail_job, exc.code, exc.code)
             raise HTTPException(exc.status, detail={"error": exc.code}) from None
+        except HTTPException as exc:
+            await asyncio.to_thread(_fail_job, "STAGE_HTTP_ERROR", str(exc.detail)[:256])
+            raise
+        except Exception as exc:
+            await asyncio.to_thread(_fail_job, "STAGE_INTERNAL_ERROR", type(exc).__name__)
+            raise HTTPException(500, detail={"error": "STAGE_INTERNAL_ERROR"}) from None
 
     @router.get("/v1/marketplace/jobs/{job_id}")
     async def get_marketplace_job(job_id: str, s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
@@ -1251,6 +1257,15 @@ def register_marketplace_routes(
             raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
         if job["status"] in _TERMINAL_JOB_STATUSES:
             return {"job": job}
+        if job["status"] == "running":
+            raise HTTPException(
+                409,
+                detail={
+                    "error": "JOB_IN_PROGRESS",
+                    "message": "Synchronous marketplace staging is already running and cannot be cancelled; wait for completion.",
+                    "job": job,
+                },
+            )
         try:
             updated = await asyncio.to_thread(
                 jobs.update,
@@ -1259,7 +1274,7 @@ def register_marketplace_routes(
                 job_id,
                 status="cancelled",
                 progress_pct=job["progressPct"],
-                expected_statuses=("queued", "running"),
+                expected_statuses=("queued",),
             )
             return {"job": updated}
         except HTTPException as exc:
@@ -1268,6 +1283,15 @@ def register_marketplace_routes(
             latest = await asyncio.to_thread(jobs.get, tenant_id, user_id, job_id)
             if latest is None:
                 raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"}) from None
+            if latest["status"] == "running":
+                raise HTTPException(
+                    409,
+                    detail={
+                        "error": "JOB_IN_PROGRESS",
+                        "message": "Synchronous marketplace staging is already running and cannot be cancelled; wait for completion.",
+                        "job": latest,
+                    },
+                ) from None
             return {"job": latest}
 
     # ------------------------------------------------------------------ MCP Provider Registry (/v1/mcp/providers)

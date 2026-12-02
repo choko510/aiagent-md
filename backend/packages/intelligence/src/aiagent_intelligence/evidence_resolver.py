@@ -77,6 +77,7 @@ def _normalize_ev_ref_dict(raw_ev: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _BUYBACK_CUE_RE = re.compile(r"(?i)(?:買取|買い取り|査定|下取り|buyback|trade[\s-]*in|payout|sell\s*(?:to\s*us|back))")
+_BUYBACK_CAP_RE = re.compile(r"(?i)(?:買取上限|最大買取|最大査定|上限価格|上限額|up\s+to\b)")
 _SHIPPING_ONLY_RE = re.compile(r"(?i)(?:送料|postage|shipping\s*(?:fee|cost)?)")
 _OUT_OF_STOCK_RE = re.compile(r"(?i)(?:在庫切れ|売り切れ|品切れ|入荷待ち|out\s*of\s*stock|sold\s*out|unavailable)")
 _IN_STOCK_RE = re.compile(r"(?i)(?:在庫あり|在庫有り|在庫僅少|即納|販売中|in\s*stock|instock|available)")
@@ -84,8 +85,99 @@ _USED_CONDITION_RE = re.compile(
     r"(?i)(?:中古|訳あり|ジャンク|再生品|pre-?owned|second[\s-]*hand|used|refurbished|junk)"
 )
 _CONDITION_CUE_RE = re.compile(
-    r"(?i)(?:新品|未使用|未開封|中古|美品|状態|コンディション|ランク|買取上限|condition|mint|new|used|refurbished|grade|査定)"
+    r"(?i)(?:新品|未使用|未開封|中古|美品|状態|コンディション|ランク|買取査定|condition|mint|new|used|refurbished|grade|査定)"
 )
+_OFFER_CONTAINER_TAGS = frozenset({"article", "section"})
+_OFFER_CLASS_TOKENS = frozenset({"offer", "product", "item", "card", "listing", "buyback-offer"})
+_AD_OR_NOISE_TOKENS = frozenset(
+    {"ad", "ads", "advert", "advertisement", "promo", "sponsored", "banner", "recommend", "related", "other-item"}
+)
+
+
+def _is_offer_container(el: Any) -> bool:
+    tag = str(getattr(el, "tag", "") or "").lower()
+    if tag in _OFFER_CONTAINER_TAGS:
+        return True
+    if el.get("data-offer") is not None or el.get("data-product") is not None or el.get("itemscope") is not None:
+        return True
+    tokens = set(re.findall(r"[a-z0-9_-]+", f"{el.get('class') or ''} {el.get('id') or ''}".lower()))
+    return bool(tokens & _OFFER_CLASS_TOKENS)
+
+
+def _is_noise_subtree(el: Any) -> bool:
+    tag = str(getattr(el, "tag", "") or "").lower()
+    if tag in {"aside", "script", "style", "noscript"}:
+        return True
+    tokens = set(re.findall(r"[a-z0-9_-]+", f"{el.get('class') or ''} {el.get('id') or ''}".lower()))
+    return bool(tokens & _AD_OR_NOISE_TOKENS)
+
+
+def _node_contains(ancestor: Any, target: Any) -> bool:
+    cur = target
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = cur.getparent()
+    return False
+
+
+def _scoped_text_without_sibling_offers(root: Any, matched_node: Any) -> str:
+    parts: list[str] = []
+
+    def _walk(el: Any) -> None:
+        if el is not matched_node and not _node_contains(el, matched_node):
+            if _is_noise_subtree(el) or _is_offer_container(el):
+                return
+        elif str(getattr(el, "tag", "") or "").lower() in {"script", "style", "noscript"}:
+            return
+        if el.text:
+            parts.append(el.text)
+        for child in el:
+            _walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    _walk(root)
+    return " ".join(parts)
+
+
+def _extract_offer_scope_text(tree: Any, matched_node: Any | None, located_text: str) -> tuple[str, bool]:
+    """Return `(offer_scope_text, is_multi_offer)` isolated to `matched_node`'s enclosing offer/product."""
+    all_containers = [el for el in tree.iter() if isinstance(getattr(el, "tag", None), str) and _is_offer_container(el)]
+    top_containers = [
+        c for c in all_containers if not any(anc is not c and _is_offer_container(anc) for anc in c.iterancestors())
+    ]
+    is_multi_offer = len(top_containers) >= 2
+    if matched_node is not None:
+        cur = matched_node
+        offer_root = None
+        while cur is not None:
+            if cur is not matched_node and _is_offer_container(cur):
+                offer_root = cur
+                break
+            tag = str(getattr(cur, "tag", "") or "").lower()
+            if tag == "body":
+                offer_root = cur
+                break
+            cur = cur.getparent()
+        if offer_root is not None:
+            scope_txt = _scoped_text_without_sibling_offers(offer_root, matched_node)
+            if not is_multi_offer:
+                title_nodes = tree.xpath("//head/title | //title")
+                title_txt = " ".join("".join(n.itertext()) for n in title_nodes)
+                return f"{title_txt} {scope_txt}".strip(), False
+            return scope_txt.strip(), True
+    if is_multi_offer:
+        return located_text, True
+    title_nodes = tree.xpath("//head/title | //title | //h1 | //h2 | //h3")
+    head_txt = " ".join("".join(n.itertext()) for n in title_nodes)
+    body_nodes = tree.xpath("//body")
+    body_txt = (
+        _scoped_text_without_sibling_offers(body_nodes[0], matched_node)
+        if body_nodes
+        else _scoped_text_without_sibling_offers(tree, matched_node)
+    )
+    return f"{head_txt} {body_txt}".strip(), False
 
 
 def _verify_wex_record_claims(
@@ -93,10 +185,19 @@ def _verify_wex_record_claims(
     ev_dict: Mapping[str, Any],
     stored: Any,
     located_text: str,
+    *,
+    matched_node: Any | None = None,
+    parsed_tree: Any | None = None,
 ) -> bool:
-    """Independently verify SourceRecord scalar values, role, stock, condition, and source_id against original bytes."""
+    """Independently verify SourceRecord scalar values, role, stock, condition, entity attributes, and source_id."""
     from aiagent_web_extraction.extractor import (
         _CURRENCY_DECIMALS,
+        _MODEL_RE,
+        _MONEY_RE,
+        _SKU_RE,
+        _TAX_EXCLUDED_RE,
+        _TAX_INCLUDED_RE,
+        _norm_ws,
         _parse_money_text,
         decode_html_bytes,
         parse_html_tree,
@@ -107,10 +208,13 @@ def _verify_wex_record_claims(
         content_type=stored.artifact.content_type,
         declared_encoding=stored.artifact.encoding,
     )
-    tree = parse_html_tree(decoded_html, content_type=stored.artifact.content_type)
-    title_nodes = tree.xpath("//head/title | //title | //h1 | //h2 | //h3")
-    heading_text = " ".join("".join(n.itertext()) for n in title_nodes)
+    tree = (
+        parsed_tree
+        if parsed_tree is not None
+        else parse_html_tree(decoded_html, content_type=stored.artifact.content_type)
+    )
     full_page_text = " ".join(tree.itertext())
+    offer_scope_text, is_multi_offer = _extract_offer_scope_text(tree, matched_node, located_text)
 
     # 1. source_id consistency with evidence_ref & artifact origin/url
     rec_sid = str(scoped.get("source_id") or "").strip()
@@ -126,7 +230,7 @@ def _verify_wex_record_claims(
     if sid_tokens and not all(tok in url_tokens for tok in sid_tokens):
         return False
 
-    # 2. Price, currency, and decimal exponent binding against exact locator text
+    # 2. Exact price, currency, and non-truncating decimal exponent binding against exact locator text
     raw_minor = scoped.get("price_minor")
     raw_curr = scoped.get("currency")
     raw_exp = scoped.get("price_exponent")
@@ -143,32 +247,97 @@ def _verify_wex_record_claims(
         if raw_exp is not None and int(raw_exp) != exp:
             return False
         try:
-            parsed_minor = int(Decimal(dec_str) * (Decimal(10) ** exp))
+            raw_m = _MONEY_RE.search(_norm_ws(located_text))
+            if raw_m is not None:
+                raw_scaled = Decimal(raw_m.group("number").replace(",", "")) * (Decimal(10) ** exp)
+                if raw_scaled != raw_scaled.to_integral_value():
+                    return False
+            scaled = Decimal(dec_str) * (Decimal(10) ** exp)
+            if scaled != scaled.to_integral_value():
+                return False
+            parsed_minor = int(scaled)
         except Exception:
             return False
         if int(raw_minor) != parsed_minor:
             return False
 
-    # 3. Price role binding (prevent retail listing relabeled as buyback_quote/net_payout or shipping relabeled as offer)
+    # 3. Price role binding (strictly offer-scoped; upper-bound buyback caps stay USER_PROVIDED)
     role = str(scoped.get("price_role") or "retail_reference")
     if role in ("buyback_quote", "net_payout"):
-        if not _BUYBACK_CUE_RE.search(f"{located_text} {heading_text} {full_page_text}"):
+        role_scope = f"{located_text} {offer_scope_text}"
+        if not _BUYBACK_CUE_RE.search(role_scope) or _BUYBACK_CAP_RE.search(role_scope):
             return False
     elif role == "purchase_offer" and _SHIPPING_ONLY_RE.search(located_text):
         return False
 
-    # 4. Stock availability binding
-    if scoped.get("stock_available") is True:
-        if _OUT_OF_STOCK_RE.search(located_text) or _OUT_OF_STOCK_RE.search(full_page_text):
+    # 4. Stock availability binding strictly within offer_scope_text
+    stock_claim = scoped.get("stock_available")
+    if stock_claim is True:
+        if _OUT_OF_STOCK_RE.search(located_text) or _OUT_OF_STOCK_RE.search(offer_scope_text):
             return False
-        if not _IN_STOCK_RE.search(full_page_text):
+        if not _IN_STOCK_RE.search(offer_scope_text):
+            return False
+    elif (
+        stock_claim is False and _IN_STOCK_RE.search(offer_scope_text) and not _OUT_OF_STOCK_RE.search(offer_scope_text)
+    ):
+        return False
+
+    # 5. Condition / grading verification binding strictly within offer_scope_text
+    claimed_cond = str(scoped.get("condition") or "UNKNOWN").strip().upper()
+    if claimed_cond == "NEW" and _USED_CONDITION_RE.search(offer_scope_text):
+        return False
+    if scoped.get("condition_verified") is True and not _CONDITION_CUE_RE.search(offer_scope_text):
+        return False
+
+    # 6. Entity / product attributes, title, tax mode, and validity_until binding
+    scope_low = offer_scope_text.lower()
+    full_low = full_page_text.lower()
+    page_skus = {m.strip().lower() for m in _SKU_RE.findall(full_page_text)}
+    page_models = {m.strip().lower() for m in _MODEL_RE.findall(full_page_text)}
+    scope_skus = {m.strip().lower() for m in _SKU_RE.findall(offer_scope_text)}
+    scope_models = {m.strip().lower() for m in _MODEL_RE.findall(offer_scope_text)}
+    has_page_ids = bool(page_skus or page_models)
+
+    raw_attrs = scoped.get("attributes")
+    if isinstance(raw_attrs, Mapping):
+        for attr_key in ("gtin", "jan", "asin", "sku", "mpn", "model", "brand", "capacity"):
+            raw_v = raw_attrs.get(attr_key)
+            if raw_v is None:
+                continue
+            val = str(raw_v).strip().lower()
+            if not val:
+                continue
+            if attr_key in ("gtin", "jan", "asin", "sku") and scope_skus and val not in scope_skus:
+                return False
+            if attr_key in ("mpn", "model") and scope_models and val not in scope_models:
+                return False
+            if val in full_low and val not in scope_low:
+                return False
+            if (has_page_ids or is_multi_offer) and val not in scope_low:
+                return False
+        if raw_attrs.get("tax_included") is True:
+            if _TAX_EXCLUDED_RE.search(located_text) or not _TAX_INCLUDED_RE.search(offer_scope_text):
+                return False
+        elif raw_attrs.get("tax_included") is False and (
+            _TAX_INCLUDED_RE.search(located_text) or not _TAX_EXCLUDED_RE.search(offer_scope_text)
+        ):
             return False
 
-    # 5. Condition / grading verification binding
-    claimed_cond = str(scoped.get("condition") or "UNKNOWN").strip().upper()
-    if claimed_cond == "NEW" and _USED_CONDITION_RE.search(full_page_text):
-        return False
-    return not (scoped.get("condition_verified") is True and not _CONDITION_CUE_RE.search(full_page_text))
+    title_raw = str(scoped.get("title") or "").strip()
+    if title_raw:
+        title_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9-]{2,}", title_raw) if len(tok) >= 2]
+        if is_multi_offer and title_tokens and not any(tok in scope_low for tok in title_tokens):
+            return False
+        if any(tok in full_low and tok not in scope_low for tok in title_tokens):
+            return False
+
+    vu_raw = scoped.get("valid_until") or ev_dict.get("valid_until")
+    if isinstance(vu_raw, str) and vu_raw.strip():
+        iso_date = vu_raw.strip()[:10]
+        if iso_date not in offer_scope_text:
+            return False
+
+    return True
 
 
 class CanonicalEvidenceResolver:
@@ -354,7 +523,7 @@ class CanonicalEvidenceResolver:
 
         wex = self._effective_wex_store()
         if wex is not None:
-            from aiagent_web_extraction.adapters import resolve_locator_against_bytes
+            from aiagent_web_extraction.adapters import resolve_locator_node_against_bytes
             from aiagent_web_extraction.contracts import WebExtractionError
             from aiagent_web_extraction.service import OwnerPrincipal
 
@@ -392,9 +561,13 @@ class CanonicalEvidenceResolver:
                 verified_acq = stored.artifact.provenance_kind in ("SERVER_FETCH", "SERVER_BROWSER")
                 verified_loc = False
                 located_text = ""
+                matched_node: Any = None
+                parsed_tree: Any = None
                 if locator is not None:
                     try:
-                        verified_loc, located_text = resolve_locator_against_bytes(stored.artifact, locator)
+                        verified_loc, located_text, matched_node, parsed_tree = resolve_locator_node_against_bytes(
+                            stored.artifact, locator
+                        )
                     except WebExtractionError as exc:
                         raise IntelligenceError("EVIDENCE_DIGEST_MISMATCH", exc.detail, http_status=422) from exc
                     if not verified_loc:
@@ -404,12 +577,19 @@ class CanonicalEvidenceResolver:
                             http_status=422,
                         )
 
-                values_verified = verified_loc and _verify_wex_record_claims(scoped, ev_dict, stored, located_text)
+                values_verified = verified_loc and _verify_wex_record_claims(
+                    scoped,
+                    ev_dict,
+                    stored,
+                    located_text,
+                    matched_node=matched_node,
+                    parsed_tree=parsed_tree,
+                )
                 provenance: RecordProvenance = (
                     "VERIFIED_ACQUISITION" if (verified_acq and verified_loc and values_verified) else "USER_PROVIDED"
                 )
                 origin_host = (urlsplit(stored.artifact.base_url).netloc or "").lower()
-                if origin_host and not scoped.get("upstream_origin_id"):
+                if origin_host:
                     scoped["upstream_origin_id"] = origin_host
                 ev_dict["artifact_id"] = stored.artifact_id
                 ev_dict["content_sha256"] = stored.artifact.source_digest

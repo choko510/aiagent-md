@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.resources
 import json
 import logging
@@ -163,6 +164,19 @@ def verify_signed_receipt_frame(
         parsed.get("dispatchId") != frame.get("dispatchId") or parsed.get("status") != frame.get("status")
     ):
         return False, "DEVICE_RECEIPT_MISMATCH"
+    args_sha = parsed.get("argsSha256")
+    if (
+        parsed.get("status") != "COMPLETED"
+        or not isinstance(parsed.get("dispatchId"), str)
+        or not parsed["dispatchId"]
+        or (frame.get("dispatchId") is not None and parsed["dispatchId"] != frame.get("dispatchId"))
+        or not isinstance(parsed.get("operation"), str)
+        or not parsed["operation"]
+        or not isinstance(args_sha, str)
+        or len(args_sha) != 64
+        or any(ch not in "0123456789abcdef" for ch in args_sha)
+    ):
+        return False, "DEVICE_RECEIPT_MISMATCH"
     return True, "ok"
 
 
@@ -225,7 +239,22 @@ class DeviceWssChannel:
         if fut is not None and not fut.done():
             receipt = frame.get("receipt")
             if frame.get("sent") is True and isinstance(receipt, str) and receipt.strip():
-                fut.set_result({"sent": True, "receipt": receipt})
+                envelope: dict[str, Any] = {
+                    "sent": True,
+                    "status": str(frame.get("status") or "COMPLETED"),
+                    "receipt": receipt,
+                    "toolIntentId": intent_id,
+                }
+                for opt_key in (
+                    "dispatchId",
+                    "ownerUserId",
+                    "deviceId",
+                    "receiptPayload",
+                    "receiptSignatureHex",
+                ):
+                    if isinstance(frame.get(opt_key), str) and frame[opt_key]:
+                        envelope[opt_key] = frame[opt_key]
+                fut.set_result(envelope)
             else:
                 fut.set_result(None)
 
@@ -505,7 +534,37 @@ class DeviceWss:
                             if not sig_ok:
                                 wss_channel.resolve_receipt({"toolIntentId": frame.get("toolIntentId"), "sent": False})
                                 continue
-                        wss_channel.resolve_receipt(frame)
+                        resolved_frame = dict(frame)
+                        resolved_frame["ownerUserId"] = owner
+                        resolved_frame["deviceId"] = device_id_str
+                        if has_sig and isinstance(frame.get("receiptPayload"), str):
+                            with contextlib.suppress(ValueError):
+                                parsed_pl = json.loads(frame["receiptPayload"])
+                                if isinstance(parsed_pl, dict) and isinstance(parsed_pl.get("dispatchId"), str):
+                                    resolved_frame.setdefault("dispatchId", parsed_pl["dispatchId"])
+                        wss_channel.resolve_receipt(resolved_frame)
+                        intent_id = frame.get("toolIntentId")
+                        receipt = frame.get("receipt")
+                        if (
+                            frame.get("sent") is True
+                            and has_sig
+                            and isinstance(intent_id, str)
+                            and intent_id
+                            and isinstance(receipt, str)
+                            and receipt.strip()
+                        ):
+                            rec_entry: dict[str, Any] = {
+                                "sent": True,
+                                "status": "COMPLETED",
+                                "receipt": receipt,
+                                "ownerUserId": owner,
+                                "deviceId": device_id_str,
+                                "toolIntentId": intent_id,
+                            }
+                            for k_opt in ("dispatchId", "receiptPayload", "receiptSignatureHex"):
+                                if isinstance(resolved_frame.get(k_opt), str) and resolved_frame[k_opt]:
+                                    rec_entry[k_opt] = resolved_frame[k_opt]
+                            await self._dispatcher.record_receipt(tenant, intent_id, rec_entry)
         except (
             InvalidFrame,
             PairingRejected,

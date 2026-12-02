@@ -910,7 +910,8 @@ def test_mcp_provider_registry_connector_link_and_tamper_defenses(
     assert p["runtimeExecutable"] is False
     assert p["enabled"] is False and p["connected"] is False
 
-    # Once runtime AIAGENT_MCP_ENABLED + MCP_ADAPTER_ENABLED + AIAGENT_MCP_PROVIDERS_JSON configure the matching origin:
+    # Static AIAGENT_MCP_PROVIDERS_JSON without matching auth_mode/allowed_tools remains config_required
+    # and never claims live connected without runtime verification.
     monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
     monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
     monkeypatch.setenv(
@@ -928,10 +929,11 @@ def test_mcp_provider_registry_connector_link_and_tamper_defenses(
             ]
         ),
     )
-    ready_p = client.get("/v1/mcp/providers/github_mcp").json()["provider"]
-    assert ready_p["executionReadiness"] == "ready"
-    assert ready_p["runtimeExecutable"] is True
-    assert ready_p["enabled"] is True and ready_p["connected"] is True
+    wire_p = client.get("/v1/mcp/providers/github_mcp").json()["provider"]
+    assert wire_p["executionReadiness"] == "config_required"
+    assert wire_p["runtimeConfigured"] is False
+    assert wire_p["runtimeExecutable"] is False
+    assert wire_p["enabled"] is False and wire_p["connected"] is False
     assert len(mcp_store.list_active_run_tools(TENANT, OWNER_A)) == 1
 
     # Cross-owner sees 404

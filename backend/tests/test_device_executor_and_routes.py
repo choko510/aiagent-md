@@ -1085,6 +1085,7 @@ def test_cross_process_rpc_signed_dispatch_and_receipt_rejection(monkeypatch: py
                 "tenantId": TENANT_A,
                 "ownerUserId": OWNER_A,
                 "operation": "desktop_enumerate_windows",
+                "argsSha256": str(payload_env["argsSha256"]),
                 "deviceClaimEpoch": "1",
                 "connectionGeneration": "2",
                 "status": "COMPLETED",

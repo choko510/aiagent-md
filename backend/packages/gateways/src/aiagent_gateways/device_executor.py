@@ -527,15 +527,39 @@ class DeviceExecutor:
         if row is None:
             return None
         require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher)
+        expected_op = str(row.get("operation") or "")
+        expected_digest = str(row.get("args_sha256") or "")
+        raw_pubkey = row.get("public_key")
+        device_pubkey = bytes(raw_pubkey) if isinstance(raw_pubkey, (bytes, bytearray, memoryview)) else None
         rj = row.get("result_json")
         if row["status"] == "COMPLETED" and valid_receipt(row.get("receipt_ref")):
-            if not require_sig or (
-                isinstance(rj, dict)
-                and rj.get("signatureVerified") is True
-                and str(rj.get("dispatchId") or "") == str(row["id"])
-            ):
+            if not require_sig:
                 return {"sent": True, "receipt": str(row["receipt_ref"])}
-            return None
+            if (
+                device_pubkey is None
+                or len(device_pubkey) != 32
+                or not expected_op
+                or not expected_digest
+                or not isinstance(rj, dict)
+                or rj.get("signatureVerified") is not True
+                or str(rj.get("dispatchId") or "") != str(row["id"])
+            ):
+                return None
+            try:
+                verify_device_signed_receipt(
+                    device_pubkey,
+                    {**rj, "receipt": str(row["receipt_ref"])},
+                    expected_tenant_id=tenant_id,
+                    expected_owner_user_id=str(row["owner_user_id"]),
+                    expected_device_id=str(row["device_id"]),
+                    expected_tool_intent_id=intent_id,
+                    expected_dispatch_id=str(row["id"]),
+                    expected_operation=expected_op,
+                    expected_args_sha256=expected_digest,
+                )
+            except DeviceOutcomeUnknown:
+                return None
+            return {"sent": True, "receipt": str(row["receipt_ref"])}
         if row["status"] in ("FAILED", "REJECTED"):
             return None
         rec = await self.dispatcher.lookup_receipt(
@@ -544,9 +568,7 @@ class DeviceExecutor:
         if not isinstance(rec, dict) or not valid_receipt(rec.get("receipt")):
             return None
         if require_sig:
-            raw_pubkey = row.get("public_key")
-            device_pubkey = bytes(raw_pubkey) if isinstance(raw_pubkey, (bytes, bytearray, memoryview)) else None
-            if device_pubkey is None or len(device_pubkey) != 32:
+            if device_pubkey is None or len(device_pubkey) != 32 or not expected_op or not expected_digest:
                 return None
             try:
                 verify_device_signed_receipt(
@@ -557,8 +579,8 @@ class DeviceExecutor:
                     expected_device_id=str(row["device_id"]),
                     expected_tool_intent_id=intent_id,
                     expected_dispatch_id=str(row["id"]),
-                    expected_operation=str(row.get("operation") or "") or None,
-                    expected_args_sha256=str(row.get("args_sha256") or "") or None,
+                    expected_operation=expected_op,
+                    expected_args_sha256=expected_digest,
                 )
             except DeviceOutcomeUnknown:
                 return None

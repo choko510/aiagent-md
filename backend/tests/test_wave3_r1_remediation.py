@@ -298,6 +298,7 @@ def test_t02_device_rpc_requires_pubkey_pre_send_and_signed_receipt_on_reconcile
                         "tenantId": DT_A,
                         "ownerUserId": OWNER_A,
                         "operation": "desktop_enumerate_windows",
+                        "argsSha256": str(payload["argsSha256"]),
                         "status": "COMPLETED",
                         "receipt": rec_id,
                     },
@@ -422,6 +423,7 @@ def test_t02_device_rpc_requires_pubkey_pre_send_and_signed_receipt_on_reconcile
                     "tenantId": DT_A,
                     "ownerUserId": OWNER_A,
                     "operation": "desktop_enumerate_windows",
+                    "argsSha256": "b" * 64,
                     "status": "COMPLETED",
                     "receipt": f"rc-{bad_d[:8]}",
                 },
@@ -581,7 +583,7 @@ def test_t04_locator_selector_specificity_and_independent_value_binding() -> Non
     html_sell = (
         b"<!doctype html><html><head><title>Buyback Quote Widget</title></head><body>"
         b'<div class="item-price">15,000\xe5\x86\x86</div>'
-        b'<div class="condition">\xe6\x96\xb0\xe5\x93\x81\xe6\x9c\xaa\xe9\x96\x8b\xe5\xb0\x81 \xe8\xb2\xb7\xe5\x8f\x96\xe4\xb8\x8a\xe9\x99\x90</div>'
+        b'<div class="condition">\xe6\x96\xb0\xe5\x93\x81\xe6\x9c\xaa\xe9\x96\x8b\xe5\xb0\x81 \xe8\xb2\xb7\xe5\x8f\x96\xe6\x9f\xbb\xe5\xae\x9a\xe7\xa2\xba\xe5\xae\x9a</div>'
         b"</body></html>"
     )
     art_sell = ResponseArtifact.from_bytes(
@@ -1090,7 +1092,7 @@ def test_t09_t10_t12_and_blo01_remediations(tmp_path: Path, monkeypatch: pytest.
     assert w_no_cfg["runtimeExecutable"] is False
     assert w_no_cfg["enabled"] is False and w_no_cfg["connected"] is False
 
-    # Configured runtime -> ready
+    # Configured runtime matching endpoint/auth/allowed_tools -> configured_unverified until live verified
     monkeypatch.setenv("AIAGENT_MCP_ENABLED", "1")
     monkeypatch.setenv("MCP_ADAPTER_ENABLED", "1")
     monkeypatch.setenv(
@@ -1103,15 +1105,27 @@ def test_t09_t10_t12_and_blo01_remediations(tmp_path: Path, monkeypatch: pytest.
                     "owner_user_id": USER_A,
                     "display_name": "Demo",
                     "endpoint": "https://mcp.demo.example/v1",
+                    "auth_mode": "none",
+                    "allowed_tools": ["echo"],
                     "enabled": True,
                 }
             ]
         ),
     )
-    w_ready = reg.to_wire(snapshot=snap)
+    w_unverified = reg.to_wire(snapshot=snap)
+    assert w_unverified["executionReadiness"] == "configured_unverified"
+    assert w_unverified["runtimeConfigured"] is True
+    assert w_unverified["runtimeExecutable"] is False
+    assert w_unverified["enabled"] is False and w_unverified["connected"] is False
+
+    w_ready = reg.to_wire(snapshot=snap, runtime_verified=True)
     assert w_ready["executionReadiness"] == "ready"
     assert w_ready["runtimeExecutable"] is True
     assert w_ready["enabled"] is True and w_ready["connected"] is True
+
+    w_no_snap = reg.to_wire(snapshot=None, runtime_verified=True)
+    assert w_no_snap["executionReadiness"] == "snapshot_required"
+    assert w_no_snap["runtimeExecutable"] is False
 
     reg_rev, snap_rev = mcp_store.revoke(
         tenant_id=TENANT_A, owner_user_id=USER_A, workspace_id=WS_A, provider_id="demo_mcp", request_id="req-t12-rev"

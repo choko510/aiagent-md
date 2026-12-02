@@ -827,6 +827,7 @@ pub struct DispatchReceiptPayload {
     pub tenant_id: String,
     pub owner_user_id: String,
     pub operation: String,
+    pub args_sha256: String,
     pub device_claim_epoch: String,
     pub connection_generation: String,
     pub status: String,
@@ -868,6 +869,7 @@ pub fn sign_dispatch_receipt(
         tenant_id: intent.scope.tenant_id.clone(),
         owner_user_id: intent.scope.user_id.clone(),
         operation: intent.operation.as_str().to_owned(),
+        args_sha256: intent.args_digest.clone(),
         device_claim_epoch: intent.scope.device_claim_epoch.to_string(),
         connection_generation: intent.scope.connection_generation.to_string(),
         status: status.to_owned(),
@@ -911,7 +913,11 @@ pub fn verify_dispatch_receipt(
         .map_err(|_| GateError::Signature("BAD_RECEIPT_SIGNATURE"))?;
     let parsed: DispatchReceiptPayload = serde_json::from_str(&signed.payload_json)
         .map_err(|_| GateError::Invalid("MALFORMED_RECEIPT_JSON"))?;
-    if parsed.version != "1.0" || parsed.receipt != signed.receipt_id {
+    if parsed.version != "1.0"
+        || parsed.receipt != signed.receipt_id
+        || !valid_non_empty(&parsed.operation, 64)
+        || !valid_hex64_nonzero(&parsed.args_sha256)
+    {
         return Err(GateError::Invalid("RECEIPT_PAYLOAD_MISMATCH"));
     }
     Ok(parsed)

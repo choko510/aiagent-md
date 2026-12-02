@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
+from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
@@ -27,7 +28,10 @@ from .contracts import (
     utc_now_iso,
 )
 from .extractor import (
-    _eval_bounded_selector,
+    _IN_STOCK_RE,
+    _OUT_OF_STOCK_RE,
+    _PREORDER_RE,
+    _eval_bounded_elements,
     _extract_json_ld_blocks,
     _norm_ws,
     _parse_money_text,
@@ -199,11 +203,141 @@ def _resolve_json_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
     return True, cur
 
 
-def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> tuple[bool, str]:
-    """Deterministically resolve an Evidence locator against immutable artifact bytes.
+_VOID_HTML_TAGS: frozenset[str] = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+_STRUCTURAL_ROOT_TAGS: frozenset[str] = frozenset({"html", "head", "body"})
 
-    Requires a non-empty excerpt and rejects whole-page fallbacks for selectors/spans.
-    Returns `(True, matched_located_text)` only when all supplied constraints hold.
+
+def _element_key(tag: str, el_id: str | None, el_cls: str | None) -> tuple[str, str, tuple[str, ...]]:
+    return (
+        tag.lower(),
+        (el_id or "").strip(),
+        tuple((el_cls or "").split()),
+    )
+
+
+class _HtmlSourceSpanIndexer(HTMLParser):
+    """Map `(tag, id, classes)` pre-order occurrences to `[start, end)` character offsets in `decoded_text`."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self._text = text
+        self._line_starts: list[int] = [0]
+        pos = 0
+        while True:
+            idx = text.find("\n", pos)
+            if idx < 0:
+                break
+            self._line_starts.append(idx + 1)
+            pos = idx + 1
+        self._counts: dict[tuple[str, str, tuple[str, ...]], int] = {}
+        self._stack: list[tuple[str, tuple[str, str, tuple[str, ...]], int, int]] = []
+        self.ranges: dict[tuple[tuple[str, str, tuple[str, ...]], int], tuple[int, int]] = {}
+
+    def _offset(self) -> int:
+        lineno, col = self.getpos()
+        idx = lineno - 1
+        base = self._line_starts[idx] if 0 <= idx < len(self._line_starts) else len(self._text)
+        return min(len(self._text), base + col)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low in _STRUCTURAL_ROOT_TAGS:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        key = _element_key(low, attr_map.get("id"), attr_map.get("class"))
+        ord_idx = self._counts.get(key, 0)
+        self._counts[key] = ord_idx + 1
+        start = self._offset()
+        raw_start = self.get_starttag_text() or ""
+        tag_end = min(len(self._text), start + len(raw_start))
+        if low in _VOID_HTML_TAGS:
+            self.ranges[(key, ord_idx)] = (start, tag_end)
+        else:
+            self._stack.append((low, key, ord_idx, start))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low in _STRUCTURAL_ROOT_TAGS:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        key = _element_key(low, attr_map.get("id"), attr_map.get("class"))
+        ord_idx = self._counts.get(key, 0)
+        self._counts[key] = ord_idx + 1
+        start = self._offset()
+        raw_start = self.get_starttag_text() or ""
+        tag_end = min(len(self._text), start + len(raw_start))
+        self.ranges[(key, ord_idx)] = (start, tag_end)
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in _STRUCTURAL_ROOT_TAGS:
+            return
+        pos = self._offset()
+        gt = self._text.find(">", pos)
+        end = min(len(self._text), gt + 1) if gt >= 0 else pos
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == low:
+                for _, key, ord_idx, start in self._stack[idx:]:
+                    self.ranges[(key, ord_idx)] = (start, end)
+                del self._stack[idx:]
+                return
+
+    def finalize(self) -> None:
+        self.feed(self._text)
+        self.close()
+        end_all = len(self._text)
+        for _, key, ord_idx, start in self._stack:
+            self.ranges[(key, ord_idx)] = (start, end_all)
+        self._stack.clear()
+
+
+def _index_lxml_elements(tree: Any) -> dict[int, tuple[tuple[str, str, tuple[str, ...]], int]]:
+    counts: dict[tuple[str, str, tuple[str, ...]], int] = {}
+    out: dict[int, tuple[tuple[str, str, tuple[str, ...]], int]] = {}
+    for el in tree.iter():
+        if not isinstance(getattr(el, "tag", None), str):
+            continue
+        low = el.tag.lower()
+        if low in _STRUCTURAL_ROOT_TAGS:
+            continue
+        key = _element_key(low, el.get("id"), el.get("class"))
+        ord_idx = counts.get(key, 0)
+        counts[key] = ord_idx + 1
+        out[id(el)] = (key, ord_idx)
+    return out
+
+
+def _visible_tree_text(node: Any) -> str:
+    parts: list[str] = []
+
+    def _walk(el: Any) -> None:
+        tag = el.tag.lower() if isinstance(getattr(el, "tag", None), str) else ""
+        if tag in {"script", "style", "noscript"}:
+            return
+        if el.text:
+            parts.append(el.text)
+        for child in el:
+            _walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    _walk(node)
+    return _norm_ws(" ".join(parts))
+
+
+def resolve_locator_node_against_bytes(
+    artifact: ResponseArtifact,
+    locator: Mapping[str, Any] | None,
+) -> tuple[bool, str, Any | None, Any | None]:
+    """Resolve an Evidence locator against immutable bytes and return `(ok, located_text, matched_node, parsed_tree)`.
+
+    Enforces:
+    - non-empty excerpt and SHA-256/URL integrity,
+    - exact alignment between `byteSpan` and `charSpan` in `decoded_text`,
+    - positional containment of span inside the DOM element selected by `selector`,
+    - rejection of ambiguous multi-match CSS/XPath/meta/JSON-LD selectors when unanchored.
     """
     actual_sha = sha256(artifact.content_bytes).hexdigest()
     if actual_sha != artifact.source_digest:
@@ -212,7 +346,7 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
         )
 
     if not isinstance(locator, Mapping) or not locator:
-        return False, ""
+        return False, "", None, None
 
     if locator.get("sourceDigest") is not None and str(locator["sourceDigest"]) != artifact.source_digest:
         raise WebExtractionError("SOURCE_DIGEST_MISMATCH", "locator sourceDigest mismatch", http_status=422)
@@ -220,7 +354,7 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
     if locator.get("url"):
         cleaned = sanitize_url(str(locator["url"]), allow_fixture=True)
         if not cleaned or cleaned != artifact.base_url:
-            return False, ""
+            return False, "", None, None
 
     decoded_text, encoding_used, _ = decode_html_bytes(
         artifact.content_bytes,
@@ -229,20 +363,21 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
     )
     excerpt = str(locator.get("excerpt") or "")
     if not excerpt.strip():
-        return False, ""
+        return False, "", None, None
 
     matched_text: str | None = None
+    span_char_bounds: tuple[int, int] | None = None
 
     raw_bs = locator.get("byteSpan")
     if raw_bs is not None:
-        if not isinstance(raw_bs, (list, tuple)) or len(raw_bs) != 2:
-            return False, ""
+        if not isinstance(raw_bs, (list, tuple)) or len(raw_bs) != 2 or any(isinstance(v, bool) for v in raw_bs):
+            return False, "", None, None
         try:
             start_b, end_b = int(raw_bs[0]), int(raw_bs[1])
         except (TypeError, ValueError):
-            return False, ""
+            return False, "", None, None
         if start_b < 0 or end_b <= start_b or end_b > len(artifact.content_bytes):
-            return False, ""
+            return False, "", None, None
         slice_bytes = artifact.content_bytes[start_b:end_b]
         slice_text, _, _ = decode_html_bytes(
             slice_bytes,
@@ -250,7 +385,15 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
             declared_encoding=encoding_used,
         )
         if not _text_matches_excerpt(slice_text, excerpt):
-            return False, ""
+            return False, "", None, None
+        try:
+            prefix_text = artifact.content_bytes[:start_b].decode(encoding_used, errors="strict")
+            slice_strict = slice_bytes.decode(encoding_used, errors="strict")
+        except UnicodeDecodeError:
+            return False, "", None, None
+        if decoded_text[len(prefix_text) : len(prefix_text) + len(slice_strict)] != slice_strict:
+            return False, "", None, None
+        span_char_bounds = (len(prefix_text), len(prefix_text) + len(slice_strict))
         matched_text = slice_text
 
     raw_cs = locator.get("charSpan")
@@ -259,17 +402,20 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
         if "start" in tr and "end" in tr:
             raw_cs = [tr["start"], tr["end"]]
     if raw_cs is not None:
-        if not isinstance(raw_cs, (list, tuple)) or len(raw_cs) != 2:
-            return False, ""
+        if not isinstance(raw_cs, (list, tuple)) or len(raw_cs) != 2 or any(isinstance(v, bool) for v in raw_cs):
+            return False, "", None, None
         try:
             start_c, end_c = int(raw_cs[0]), int(raw_cs[1])
         except (TypeError, ValueError):
-            return False, ""
+            return False, "", None, None
         if start_c < 0 or end_c <= start_c or end_c > len(decoded_text):
-            return False, ""
+            return False, "", None, None
         slice_c = decoded_text[start_c:end_c]
         if not _text_matches_excerpt(slice_c, excerpt):
-            return False, ""
+            return False, "", None, None
+        if span_char_bounds is not None and span_char_bounds != (start_c, end_c):
+            return False, "", None, None
+        span_char_bounds = (start_c, end_c)
         matched_text = matched_text or slice_c
 
     kind = str(locator.get("kind") or "").strip().lower()
@@ -281,9 +427,9 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
             blocks, _dups = _extract_json_ld_blocks(tree, DEFAULT_LIMITS, [])
             ptr = selector
             resolved_vals: list[str] = []
-            # Pointers from _walk_json_ld may include leading '/<block_idx>/...' or '/...'
             parts = ptr.lstrip("/").split("/", 1)
-            if parts and parts[0].isdigit():
+            explicit_block = bool(parts and parts[0].isdigit())
+            if explicit_block:
                 b_idx = int(parts[0])
                 sub_ptr = f"/{parts[1]}" if len(parts) > 1 else "/"
                 if 0 <= b_idx < len(blocks):
@@ -297,46 +443,81 @@ def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[s
                     ok_p, val = _resolve_json_pointer(blk, ptr)
                     if ok_p:
                         resolved_vals.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
-            hit = next((rv for rv in resolved_vals if _text_matches_excerpt(rv, excerpt)), None)
-            if hit is None:
-                return False, ""
-            return True, hit
+            str_hits = [rv for rv in resolved_vals if _text_matches_excerpt(rv, excerpt)]
+            if len(str_hits) != 1:
+                return False, "", None, tree
+            return True, str_hits[0], None, tree
+
         if kind == "meta":
             if selector == "title":
                 nodes = tree.xpath("//head/title | //title")
-                hit = next(
-                    ("".join(n.itertext()) for n in nodes if _text_matches_excerpt("".join(n.itertext()), excerpt)),
-                    None,
-                )
-                if hit is None:
-                    return False, ""
-                return True, hit
+                el_hits: list[tuple[Any, str]] = [
+                    (n, "".join(n.itertext())) for n in nodes if _text_matches_excerpt("".join(n.itertext()), excerpt)
+                ]
+                if len(el_hits) != 1:
+                    return False, "", None, tree
+                return True, el_hits[0][1], el_hits[0][0], tree
             try:
-                matches = _eval_bounded_selector(tree, "css", selector, DEFAULT_LIMITS, attribute="content")
+                el_matches = _eval_bounded_elements(tree, "css", selector, DEFAULT_LIMITS, attribute="content")
             except WebExtractionError:
-                matches = []
-            hit = next((mt for mt, _ in matches if _text_matches_excerpt(mt, excerpt)), None)
-            if hit is None:
-                return False, ""
-            return True, hit
+                el_matches = []
+            el_hits = [(el, mt) for el, mt, _ in el_matches if _text_matches_excerpt(mt, excerpt)]
+            if len(el_hits) != 1:
+                return False, "", None, tree
+            return True, el_hits[0][1], el_hits[0][0], tree
+
         if kind in ("css", "xpath", "table_cell", ""):
             eff_kind: Literal["css", "xpath"] = "xpath" if (kind == "xpath" or selector.startswith("/")) else "css"
             try:
-                matches = _eval_bounded_selector(tree, eff_kind, selector, DEFAULT_LIMITS)
+                el_matches = _eval_bounded_elements(tree, eff_kind, selector, DEFAULT_LIMITS)
             except WebExtractionError:
-                return False, ""
-            hit = next((mt for mt, _ in matches if _text_matches_excerpt(mt, excerpt)), None)
-            if hit is None:
-                return False, ""
-            return True, hit
-        # For dom_text without CSS/XPath, require at least one verified span match above.
+                return False, "", None, tree
+            el_hits = [(el, mt) for el, mt, _ in el_matches if _text_matches_excerpt(mt, excerpt)]
+            if not el_hits:
+                return False, "", None, tree
+            if span_char_bounds is not None:
+                sc_start, sc_end = span_char_bounds
+                span_indexer = _HtmlSourceSpanIndexer(decoded_text)
+                span_indexer.finalize()
+                lxml_index = _index_lxml_elements(tree)
+                contained: list[tuple[Any, str]] = []
+                for el, mt in el_hits:
+                    if el is None:
+                        continue
+                    tag_low = el.tag.lower() if isinstance(getattr(el, "tag", None), str) else ""
+                    if tag_low in _STRUCTURAL_ROOT_TAGS:
+                        contained.append((el, mt))
+                        continue
+                    k_ord = lxml_index.get(id(el))
+                    if k_ord is None:
+                        continue
+                    el_bounds = span_indexer.ranges.get(k_ord)
+                    if el_bounds is not None and el_bounds[0] <= sc_start and sc_end <= el_bounds[1]:
+                        contained.append((el, mt))
+                if len(contained) != 1:
+                    return False, "", None, tree
+                return True, contained[0][1], contained[0][0], tree
+            if len(el_hits) != 1:
+                return False, "", None, tree
+            return True, el_hits[0][1], el_hits[0][0], tree
+
         if matched_text is not None:
-            return True, matched_text
-        return False, ""
+            return True, matched_text, None, tree
+        return False, "", None, tree
 
     if matched_text is not None:
-        return True, matched_text
-    return False, ""
+        return True, matched_text, None, None
+    return False, "", None, None
+
+
+def resolve_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> tuple[bool, str]:
+    """Deterministically resolve an Evidence locator against immutable artifact bytes.
+
+    Requires a non-empty excerpt and rejects whole-page fallbacks for selectors/spans.
+    Returns `(True, matched_located_text)` only when all supplied constraints hold.
+    """
+    ok, txt, _, _ = resolve_locator_node_against_bytes(artifact, locator)
+    return ok, txt
 
 
 def verify_locator_against_bytes(artifact: ResponseArtifact, locator: Mapping[str, Any] | None) -> bool:
@@ -586,7 +767,10 @@ def to_canonical_observation_snapshot(
         declared_encoding=resolved.artifact.encoding,
     )
     parsed_tree = parse_html_tree(decoded_html, content_type=resolved.artifact.content_type)
-    parsed_body_text = _norm_ws(" ".join(parsed_tree.itertext()))
+    parsed_body_text = _visible_tree_text(parsed_tree)
+    parsed_title_text = _norm_ws(
+        " ".join("".join(n.itertext()) for n in parsed_tree.xpath("//head/title | //title | //h1 | //h2"))
+    )
 
     for f in extract_result.fields:
         loc_verified = False
@@ -617,20 +801,29 @@ def to_canonical_observation_snapshot(
                 seen_paths.add(fpath)
                 continue
             value_matches_bytes = False
+            replayed_tax_mode: TaxMode = "unknown"
             if loc_verified and located_text:
-                p_dec, p_cur, _, _ = _parse_money_text(located_text)
+                p_dec, p_cur, p_cond, _ = _parse_money_text(located_text)
                 if p_dec is not None and p_cur is not None and p_cur.upper() == f.currency.upper():
                     try:
                         value_matches_bytes = Decimal(p_dec) == Decimal(str(f.normalized_value))
                     except Exception:
                         value_matches_bytes = False
+                if (f.condition == "tax_included" and p_cond != "tax_included") or (
+                    f.condition == "tax_excluded" and p_cond != "tax_excluded"
+                ):
+                    value_matches_bytes = False
+                if p_cond == "tax_included":
+                    replayed_tax_mode = "included"
+                elif p_cond == "tax_excluded":
+                    replayed_tax_mode = "excluded"
             if not value_matches_bytes:
                 loc_verified = False
                 conf = "unknown"
             tax_mode: TaxMode = (
                 "included"
                 if f.condition == "tax_included"
-                else ("excluded" if f.condition == "tax_excluded" else "unknown")
+                else ("excluded" if f.condition == "tax_excluded" else replayed_tax_mode)
             )
             try:
                 money = parse_money_value(str(f.normalized_value), f.currency, tax_mode=tax_mode)
@@ -673,7 +866,21 @@ def to_canonical_observation_snapshot(
                     avail = normalize_stock_availability(str(f.normalized_value))
                 except ChangeValidationError:
                     avail = "unknown"
-                eff_ok = loc_verified and avail != "unknown"
+                replayed_avail: str = "unknown"
+                if loc_verified and located_text:
+                    low_compact = located_text.lower().replace("_", "").replace("-", "").replace(" ", "")
+                    has_out = bool(_OUT_OF_STOCK_RE.search(located_text) or "outofstock" in low_compact)
+                    has_in = bool(_IN_STOCK_RE.search(located_text) or ("instock" in low_compact and not has_out))
+                    has_pre = bool(_PREORDER_RE.search(located_text) or "preorder" in low_compact)
+                    if has_out and has_in:
+                        replayed_avail = "unknown"
+                    elif has_out:
+                        replayed_avail = "out_of_stock"
+                    elif has_in:
+                        replayed_avail = "in_stock"
+                    elif has_pre:
+                        replayed_avail = "preorder"
+                eff_ok = loc_verified and avail != "unknown" and replayed_avail == avail
                 fields.append(
                     FieldObservation(
                         field_path="stock.availability",
@@ -717,22 +924,24 @@ def to_canonical_observation_snapshot(
                 pass
 
     if (extract_result.title or extract_result.main_text) and "article.main" not in seen_paths:
-        main_snippet = _norm_ws(extract_result.main_text[:256])
+        main_stored = _norm_ws(extract_result.main_text[:1024])
         title_snippet = _norm_ws(extract_result.title or "")
         body_matched = bool(
-            (not main_snippet or main_snippet in parsed_body_text)
-            and (not title_snippet or title_snippet in parsed_body_text)
+            (main_stored or title_snippet)
+            and (not main_stored or main_stored in parsed_body_text)
+            and (not title_snippet or title_snippet in parsed_title_text)
         )
         article_conf: Literal["verified_extraction", "estimated", "unknown"] = (
-            "verified_extraction" if (is_server_acq and body_matched) else ("estimated" if body_matched else "unknown")
+            "verified_extraction" if (is_server_acq and body_matched) else "unknown"
         )
         fields.append(
             FieldObservation(
                 field_path="article.main",
                 kind="article",
-                value=ArticleValue(
-                    title=extract_result.title or "",
-                    normalized_text=extract_result.main_text[:1024],
+                value=(
+                    ArticleValue(title=title_snippet, normalized_text=main_stored)
+                    if body_matched
+                    else ArticleValue(title="", normalized_text="")
                 ),
                 status="valid" if body_matched else "ambiguous",
                 source_locator="dom:main",
@@ -755,7 +964,9 @@ def to_canonical_observation_snapshot(
         snap_status = "ok"
 
     retrieved_dt = parse_utc_iso(resolved.artifact.fetched_at, field_name="fetched_at")
-    observed_dt = parse_utc_iso(extract_result.extracted_at, field_name="extracted_at")
+    observed_dt = (
+        retrieved_dt if is_server_acq else parse_utc_iso(extract_result.extracted_at, field_name="extracted_at")
+    )
     pub_raw = next(
         (str(f.normalized_value) for f in extract_result.fields if f.role == "published_at" and f.normalized_value),
         None,

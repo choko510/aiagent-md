@@ -457,6 +457,8 @@ def test_wss_agent_store_live_signed_dispatch_large_frame_and_disconnect(tmp_pat
                                 "deviceId": device_id,
                                 "tenantId": tenant_id,
                                 "ownerUserId": owner_id,
+                                "operation": str(disp.get("operation") or "desktop_enumerate_windows"),
+                                "argsSha256": str(disp.get("argsSha256") or ("a" * 64)),
                                 "status": "COMPLETED",
                                 "receipt": rec_id,
                             },
@@ -490,6 +492,8 @@ def test_wss_agent_store_live_signed_dispatch_large_frame_and_disconnect(tmp_pat
                                 "deviceId": device_id,
                                 "tenantId": tenant_id,
                                 "ownerUserId": owner_id,
+                                "operation": str(disp2.get("operation") or "desktop_enumerate_windows"),
+                                "argsSha256": str(disp2.get("argsSha256") or ("a" * 64)),
                                 "status": "COMPLETED",
                                 "receipt": "devrec-forged",
                             },
@@ -591,6 +595,190 @@ def test_wss_agent_store_live_signed_dispatch_large_frame_and_disconnect(tmp_pat
                             "backend.device_gateway.connections", fromlist=["ConnectionChannel"]
                         ).ConnectionChannel(),
                     )
+        finally:
+            await rpc_srv.close()
+
+    asyncio.run(_run())
+
+
+def test_r2_a2_wss_receipt_lookup_preserves_signed_envelope_when_cache_empty(tmp_path: Any) -> None:
+    tenant_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    ident_id = str(uuid.uuid4())
+    device_id = str(uuid.uuid4())
+    signing = SigningKey.generate()
+    wrong_signing = SigningKey.generate()
+    pub_bytes = bytes(signing.verify_key)
+    binding_digest = secrets.token_bytes(32)
+    args_sha = hashlib.sha256(b'{"deviceId":"d"}').hexdigest()
+
+    db = _FakeAgentDb()
+    db.identities[(tenant_id, owner_id, ident_id)] = {
+        "tenant_id": tenant_id,
+        "id": ident_id,
+        "owner_user_id": owner_id,
+        "device_id": device_id,
+        "public_key": pub_bytes,
+        "binding_digest": binding_digest,
+        "connection_generation": 0,
+        "revocation_generation": 0,
+        "authority_incarnation": 0,
+        "online": False,
+        "revoked": False,
+        "emergency_stopped": False,
+    }
+    store = AgentPostgresDeviceStore(db, restore_incarnation=0)
+    registry = _MemoryRegistry()
+    gateway = DeviceWss(store, dispatcher=registry, require_signed_receipt=True)
+    srv_tls, cli_tls = _generate_loopback_tls(tmp_path)
+    rpc_key = secrets.token_bytes(32)
+
+    async def _run() -> None:
+        rpc_srv = build_device_relay_server({"tool_gateway": rpc_key}, "tcp:127.0.0.1:0", registry)
+        await rpc_srv.start()
+        try:
+            async with gateway.listen("127.0.0.1", 0, srv_tls, development_only=True) as ws_srv:
+                ws_port = ws_srv.sockets[0].getsockname()[1]
+
+                async def _device_client() -> None:
+                    async with ws_connect(
+                        f"wss://127.0.0.1:{ws_port}/v1/device/connect",
+                        ssl=cli_tls,
+                        subprotocols=["aiagent-device.v1"],
+                        proxy=None,
+                    ) as sock:
+                        await sock.send(
+                            json.dumps(
+                                {
+                                    "version": "1.2",
+                                    "kind": "HELLO",
+                                    "tenantId": tenant_id,
+                                    "ownerId": owner_id,
+                                    "identityId": ident_id,
+                                }
+                            )
+                        )
+                        chal = json.loads(await sock.recv())
+                        msg = connection_proof_bytes(
+                            binding_digest,
+                            pub_bytes,
+                            bytes.fromhex(chal["nonce"]),
+                            bytes.fromhex(chal["channelDigest"]),
+                            int(chal["generation"]),
+                            int(chal["issuedMs"]),
+                            int(chal["expiresMs"]),
+                        )
+                        sig = signing.sign(msg).signature
+                        await sock.send(json.dumps({"version": "1.2", "kind": "PROOF", "signature": sig.hex()}))
+                        accepted = json.loads(await sock.recv())
+                        assert accepted["kind"] == "ACCEPTED"
+
+                        # 1) First RECEIPT_QUERY -> genuine signed RECEIPT_RESULT
+                        q1 = json.loads(await sock.recv())
+                        assert q1["kind"] == "RECEIPT_QUERY"
+                        pl1 = json.dumps(
+                            {
+                                "version": "1.0",
+                                "dispatchId": "disp-wss-1",
+                                "toolIntentId": q1["toolIntentId"],
+                                "deviceId": device_id,
+                                "tenantId": tenant_id,
+                                "ownerUserId": owner_id,
+                                "operation": "desktop_enumerate_windows",
+                                "argsSha256": args_sha,
+                                "status": "COMPLETED",
+                                "receipt": "devrec-wss-ok",
+                            },
+                            separators=(",", ":"),
+                        )
+                        sig1 = signing.sign(RECEIPT_DOMAIN + pl1.encode("utf-8")).signature
+                        await sock.send(
+                            json.dumps(
+                                {
+                                    "version": "1.2",
+                                    "kind": "RECEIPT_RESULT",
+                                    "toolIntentId": q1["toolIntentId"],
+                                    "sent": True,
+                                    "status": "COMPLETED",
+                                    "receipt": "devrec-wss-ok",
+                                    "receiptPayload": pl1,
+                                    "receiptSignatureHex": sig1.hex(),
+                                }
+                            )
+                        )
+
+                        # 2) Second RECEIPT_QUERY -> forged signer
+                        q2 = json.loads(await sock.recv())
+                        assert q2["kind"] == "RECEIPT_QUERY"
+                        pl2 = json.dumps(
+                            {
+                                "version": "1.0",
+                                "dispatchId": "disp-wss-2",
+                                "toolIntentId": q2["toolIntentId"],
+                                "deviceId": device_id,
+                                "tenantId": tenant_id,
+                                "ownerUserId": owner_id,
+                                "operation": "desktop_enumerate_windows",
+                                "argsSha256": args_sha,
+                                "status": "COMPLETED",
+                                "receipt": "devrec-wss-bad",
+                            },
+                            separators=(",", ":"),
+                        )
+                        sig2 = wrong_signing.sign(RECEIPT_DOMAIN + pl2.encode("utf-8")).signature
+                        await sock.send(
+                            json.dumps(
+                                {
+                                    "version": "1.2",
+                                    "kind": "RECEIPT_RESULT",
+                                    "toolIntentId": q2["toolIntentId"],
+                                    "sent": True,
+                                    "status": "COMPLETED",
+                                    "receipt": "devrec-wss-bad",
+                                    "receiptPayload": pl2,
+                                    "receiptSignatureHex": sig2.hex(),
+                                }
+                            )
+                        )
+                        await asyncio.sleep(0.05)
+
+                client_task = asyncio.create_task(_device_client())
+                for _ in range(50):
+                    if await registry.get(tenant_id, owner_id, device_id) is not None:
+                        break
+                    await asyncio.sleep(0.02)
+
+                # Cache intentionally empty -> must query over WSS and return full signed envelope
+                res_ok = await _rpc_call(
+                    "127.0.0.1",
+                    rpc_srv.port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.lookup_receipt",
+                    {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": device_id, "toolIntentId": "int-1"},
+                )
+                assert res_ok["found"] is True
+                entry = res_ok["entry"]
+                assert entry["receipt"] == "devrec-wss-ok"
+                assert entry["dispatchId"] == "disp-wss-1"
+                assert (
+                    isinstance(entry["receiptPayload"], str) and "desktop_enumerate_windows" in entry["receiptPayload"]
+                )
+                assert isinstance(entry["receiptSignatureHex"], str) and len(entry["receiptSignatureHex"]) == 128
+
+                # Forged signature over WSS RECEIPT_RESULT MUST NOT be returned as found
+                registry._receipts.clear()
+                res_bad = await _rpc_call(
+                    "127.0.0.1",
+                    rpc_srv.port,
+                    "tool_gateway",
+                    rpc_key,
+                    "device.lookup_receipt",
+                    {"tenantId": tenant_id, "ownerUserId": owner_id, "deviceId": device_id, "toolIntentId": "int-2"},
+                )
+                assert res_bad["found"] is False
+
+                await client_task
         finally:
             await rpc_srv.close()
 

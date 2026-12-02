@@ -17,6 +17,7 @@ PARSER_VERSION = "1.0.0"
 from .adapters import (  # noqa: E402
     CanonicalObservationPort,
     resolve_locator_against_bytes,
+    resolve_locator_node_against_bytes,
     to_canonical_observation_snapshot,
     verify_locator_against_bytes,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "PARSER_VERSION",
     "CanonicalObservationPort",
     "resolve_locator_against_bytes",
+    "resolve_locator_node_against_bytes",
     "to_canonical_observation_snapshot",
     "verify_locator_against_bytes",
 ]

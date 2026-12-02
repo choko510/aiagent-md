@@ -351,6 +351,21 @@ class ActiveDeviceRegistry:
         return res
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k}")
+            out[k] = v
+        return out
+
+    def _invalid_const(tok: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {tok}")
+
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_const)
+
+
 def verify_device_signed_receipt(
     public_key_bytes: bytes,
     res: dict[str, Any],
@@ -363,7 +378,7 @@ def verify_device_signed_receipt(
     expected_operation: str | None = None,
     expected_args_sha256: str | None = None,
 ) -> None:
-    """Verify Ed25519 signature and payload binding on a device dispatch receipt."""
+    """Verify Ed25519 signature and strict payload binding on a device dispatch receipt."""
     if not isinstance(public_key_bytes, (bytes, bytearray, memoryview)) or len(public_key_bytes) != 32:
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_KEY_MISSING")
     if "publicKey" in res or "publicKeyHex" in res:
@@ -376,8 +391,8 @@ def verify_device_signed_receipt(
         sig_bytes = bytes.fromhex(sig_hex)
         key = Ed25519PublicKey.from_public_bytes(bytes(public_key_bytes))
         key.verify(sig_bytes, DEVICE_RECEIPT_DOMAIN + payload_raw.encode("utf-8"))
-        parsed = json.loads(payload_raw)
-    except (ValueError, InvalidSignature) as exc:
+        parsed = _strict_json_loads(payload_raw)
+    except (ValueError, InvalidSignature, RecursionError) as exc:
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_SIGNATURE_INVALID") from exc
     if not isinstance(parsed, dict) or parsed.get("version") != "1.0":
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
@@ -391,16 +406,12 @@ def verify_device_signed_receipt(
         or parsed.get("receipt") != res.get("receipt")
     ):
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
-    if (
-        expected_operation is not None
-        and parsed.get("operation") is not None
-        and parsed.get("operation") != expected_operation
+    if expected_operation is not None and (
+        not isinstance(parsed.get("operation"), str) or parsed["operation"] != expected_operation
     ):
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
-    if (
-        expected_args_sha256 is not None
-        and parsed.get("argsSha256") is not None
-        and parsed.get("argsSha256") != expected_args_sha256
+    if expected_args_sha256 is not None and (
+        not isinstance(parsed.get("argsSha256"), str) or parsed["argsSha256"] != expected_args_sha256
     ):
         raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
 
