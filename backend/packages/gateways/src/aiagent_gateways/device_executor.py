@@ -23,9 +23,12 @@ from aiagent_domain import canonical_json, is_uuid7, sha256_hex, uuid7
 from .device_dispatch import (
     ActiveDeviceRegistry,
     DeviceAuthoritySigner,
+    DeviceDispatcher,
     DeviceDispatchError,
     DeviceOutcomeUnknown,
+    RpcDeviceDispatcher,
     build_signed_grant_and_permit,
+    verify_device_signed_receipt,
 )
 from .executors import Destination, ExecutorFailed, ExecutorUnknown, valid_receipt
 
@@ -66,19 +69,29 @@ def device_real_drivers_enabled(*, profile: str | None = None) -> tuple[bool, st
     return True, "ok"
 
 
+def device_gateway_wired() -> bool:
+    """True only when cross-process Device Gateway relay endpoint + RPC key are both configured."""
+    if not os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip():
+        return False
+    try:
+        return config.secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY", required=False) is not None
+    except config.ConfigError:
+        return False
+
+
 class DeviceExecutor:
-    """Executes admitted `device_inspect_readonly` and `device_action` intents via `ActiveDeviceRegistry`."""
+    """Executes admitted `device_inspect_readonly` and `device_action` intents via `DeviceDispatcher`."""
 
     def __init__(
         self,
         db: Database,
         *,
-        dispatcher: ActiveDeviceRegistry | None = None,
+        dispatcher: DeviceDispatcher | None = None,
         signer: DeviceAuthoritySigner | None = None,
     ) -> None:
         self.db = db
         self.dispatcher_wired: bool = dispatcher is not None
-        self.dispatcher = dispatcher or ActiveDeviceRegistry()
+        self.dispatcher: DeviceDispatcher = dispatcher or ActiveDeviceRegistry()
         self.signer = signer or DeviceAuthoritySigner()
         self.context: dict[str, dict[str, Any]] = {}
 
@@ -184,7 +197,7 @@ class DeviceExecutor:
         self,
         ctx: dict[str, Any],
         args: dict[str, Any],
-    ) -> tuple[str, str, str, dict[str, Any]]:
+    ) -> tuple[str, str, str, dict[str, Any], bytes | None]:
         claim = Claim(
             tenant_id=str(ctx["tenant_id"]),
             owner_user_id=str(ctx["owner_user_id"]),
@@ -332,6 +345,9 @@ class DeviceExecutor:
                 ),
             )
 
+            raw_pubkey = dev.get("public_key")
+            device_pubkey = bytes(raw_pubkey) if isinstance(raw_pubkey, (bytes, bytearray, memoryview)) else None
+
         envelope = {
             "schemaVersion": "device-action/1",
             "dispatchId": dispatch_id,
@@ -344,7 +360,7 @@ class DeviceExecutor:
             "grant": grant_env,
             "startPermit": permit_env,
         }
-        return claim.tenant_id, claim.owner_user_id, dispatch_id, envelope
+        return claim.tenant_id, claim.owner_user_id, dispatch_id, envelope, device_pubkey
 
     def _mark_dispatch_status(
         self,
@@ -379,7 +395,9 @@ class DeviceExecutor:
         if ctx is None:
             raise ExecutorFailed("NO_ADMISSION_CONTEXT")
 
-        tenant_id, owner_user_id, dispatch_id, envelope = await asyncio.to_thread(self._admit_and_mint_tx, ctx, args)
+        tenant_id, owner_user_id, dispatch_id, envelope, device_pubkey = await asyncio.to_thread(
+            self._admit_and_mint_tx, ctx, args
+        )
         device_id = str(envelope["deviceId"])
 
         await asyncio.to_thread(self._mark_dispatch_status, tenant_id, dispatch_id, "DISPATCHED")
@@ -390,6 +408,20 @@ class DeviceExecutor:
                 device_id=device_id,
                 envelope=envelope,
             )
+            has_sig = "receiptSignatureHex" in res or "receiptPayload" in res
+            require_sig = isinstance(self.dispatcher, RpcDeviceDispatcher) and device_pubkey is not None
+            if has_sig or require_sig:
+                if device_pubkey is None:
+                    raise DeviceOutcomeUnknown("DEVICE_RECEIPT_KEY_MISSING")
+                verify_device_signed_receipt(
+                    device_pubkey,
+                    res,
+                    expected_tenant_id=tenant_id,
+                    expected_owner_user_id=owner_user_id,
+                    expected_device_id=device_id,
+                    expected_tool_intent_id=str(envelope["toolIntentId"]),
+                    expected_dispatch_id=dispatch_id,
+                )
         except DeviceDispatchError as exc:
             await asyncio.to_thread(
                 self._mark_dispatch_status,

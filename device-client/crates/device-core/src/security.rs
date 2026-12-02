@@ -9,6 +9,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 const LEGACY_PREFIX: &str = "enc:v1:";
@@ -122,10 +123,177 @@ pub fn key_file_path(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+pub(crate) struct PathLockGuard {
+    _in_proc: std::sync::MutexGuard<'static, ()>,
+    file: std::fs::File,
+}
+
+impl Drop for PathLockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut core::ffi::c_void,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn UnlockFileEx(
+                    h_file: *mut core::ffi::c_void,
+                    dw_reserved: u32,
+                    n_bytes_low: u32,
+                    n_bytes_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: core::ptr::null_mut(),
+            };
+            unsafe {
+                UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut ov);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+pub(crate) fn acquire_path_lock(
+    in_proc_lock: &'static OnceLock<Mutex<()>>,
+    lock_path: &Path,
+) -> Result<PathLockGuard, String> {
+    let in_proc = in_proc_lock
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "journal lock poisoned".to_string())?;
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(lock_path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("unsafe journal lock file".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err("unsafe journal lock file".into());
+        }
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut core::ffi::c_void,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                h_file: *mut core::ffi::c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_bytes_low: u32,
+                n_bytes_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: core::ptr::null_mut(),
+        };
+        if unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "LockFileEx failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("flock failed: {err}"));
+        }
+    }
+    Ok(PathLockGuard {
+        _in_proc: in_proc,
+        file,
+    })
+}
+
 pub fn load_or_create_journal_key(db_path: &Path) -> Result<[u8; 32], String> {
+    load_or_create_journal_key_inner(db_path, false)
+}
+
+pub(crate) fn load_or_create_journal_key_for_open(db_path: &Path) -> Result<[u8; 32], String> {
+    load_or_create_journal_key_inner(db_path, true)
+}
+
+fn load_or_create_journal_key_inner(
+    db_path: &Path,
+    require_db_if_key_exists: bool,
+) -> Result<[u8; 32], String> {
+    static KEY_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let key_path = key_file_path(db_path);
+    let mut lock_os = key_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let _guard = acquire_path_lock(&KEY_INIT_LOCK, &PathBuf::from(lock_os))?;
+
     if key_path.exists() {
-        if !db_path.exists() {
+        if require_db_if_key_exists && !db_path.exists() {
             return Err("journal database missing for existing key".into());
         }
         let raw = read_existing_journal_key(&key_path)?;
@@ -194,10 +362,12 @@ pub fn load_or_create_journal_key(db_path: &Path) -> Result<[u8; 32], String> {
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
 
-    match std::fs::hard_link(&tmp.0, &key_path) {
+    let link_res = std::fs::hard_link(&tmp.0, &key_path);
+    // Drop the pending link immediately so `nlink` returns to 1 before any reader inspects `key_path`.
+    drop(tmp);
+    match link_res {
         Ok(()) => Ok(*key),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || key_path.exists() => {
-            drop(tmp);
             let raw = read_existing_journal_key(&key_path)?;
             unprotect_key_blob(&raw)
         }
@@ -1094,9 +1264,10 @@ mod tests {
     fn load_or_create_journal_key_concurrent_race_returns_same_key() {
         let dir = TestDir::new();
         let db_path = dir.0.join("journal.db");
-        let barrier = Arc::new(Barrier::new(2));
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
         let mut handles = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..THREADS {
             let b = barrier.clone();
             let p = db_path.clone();
             handles.push(std::thread::spawn(move || {
@@ -1104,9 +1275,13 @@ mod tests {
                 load_or_create_journal_key(&p)
             }));
         }
-        let k1 = handles.pop().unwrap().join().unwrap().unwrap();
-        let k2 = handles.pop().unwrap().join().unwrap().unwrap();
-        assert_eq!(k1, k2);
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        for k in &keys[1..] {
+            assert_eq!(k, &keys[0]);
+        }
         let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
             .unwrap()
             .filter_map(Result::ok)

@@ -1,13 +1,14 @@
 use crate::protocol::Scope;
 use crate::security::{
-    is_legacy_payload, load_or_create_journal_key, open_payload, restrict_path_owner_only,
-    seal_payload,
+    acquire_path_lock, is_legacy_payload, load_or_create_journal_key_for_open, open_payload,
+    restrict_path_owner_only, seal_payload,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use zeroize::Zeroize;
 
@@ -167,7 +168,9 @@ impl LocalJournal {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             restrict_path_owner_only(parent, true)?;
         }
-        let master_key = load_or_create_journal_key(path)?;
+        static DB_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _init_lock = acquire_path_lock(&DB_INIT_LOCK, &companion_path(path, ".init.lock"))?;
+        let master_key = load_or_create_journal_key_for_open(path)?;
         let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
         restrict_path_owner_only(path, false)?;
         conn.busy_timeout(Duration::from_millis(5000))
@@ -1534,5 +1537,36 @@ mod tests {
             .is_err());
         let migrated = legacy_journal.load_control(vec![]).unwrap();
         assert!(migrated.stopped);
+    }
+
+    #[test]
+    fn concurrent_open_initializes_journal_without_key_or_db_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent_journal.db");
+        let scope = Scope {
+            os_user: "u-race".into(),
+            tenant_id: "t-race".into(),
+            owner_user_id: "o-race".into(),
+            device_identity_id: "di-race".into(),
+            device_id: "d-race".into(),
+        };
+        const THREADS: usize = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let b = barrier.clone();
+            let p = path.clone();
+            let s = scope.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let j = LocalJournal::open(&p, &s)?;
+                j.load_control(vec![])
+            }));
+        }
+        for h in handles {
+            let ctrl = h.join().unwrap().unwrap();
+            assert!(!ctrl.stopped);
+            assert!(!ctrl.revoked);
+        }
     }
 }
