@@ -198,6 +198,16 @@ class _HybridCatalogAndWebPort:
         self._require_proxy = require_proxy
         self._last_fetched: dict[str, tuple[str, int, str, bool]] = {}
 
+    @staticmethod
+    def _bounded_put(mapping: dict[Any, Any], key: Any, value: Any, *, max_entries: int = 256) -> None:
+        if key in mapping:
+            mapping[key] = value
+            return
+        while len(mapping) >= max_entries:
+            oldest = next(iter(mapping))
+            mapping.pop(oldest, None)
+        mapping[key] = value
+
     def pop_last_fetched(self, session_id: str) -> tuple[str, int, str, bool] | None:
         return self._last_fetched.pop(session_id, None)
 
@@ -279,7 +289,7 @@ class _HybridCatalogAndWebPort:
             resp = self._catalog.get(url, FixtureResponse(404))
         else:
             resp = await self._do_web_request(session_id, url)
-        self._last_fetched[session_id] = (url, resp.status, resp.html, resp.truncated)
+        self._bounded_put(self._last_fetched, session_id, (url, resp.status, resp.html, resp.truncated))
         return resp
 
     async def submit_form(
@@ -292,7 +302,7 @@ class _HybridCatalogAndWebPort:
             q = f"{parts.query}&{encoded}" if (parts.query and encoded) else (encoded or parts.query)
             target_url = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", q, ""))
             resp = await self._do_web_request(session_id, target_url, method="GET")
-            self._last_fetched[session_id] = (target_url, resp.status, resp.html, resp.truncated)
+            self._bounded_put(self._last_fetched, session_id, (target_url, resp.status, resp.html, resp.truncated))
             return resp
         body = urlencode(fields).encode("utf-8")
         resp = await self._do_web_request(
@@ -302,7 +312,7 @@ class _HybridCatalogAndWebPort:
             request_body=body,
             content_type="application/x-www-form-urlencoded",
         )
-        self._last_fetched[session_id] = (url, resp.status, resp.html, resp.truncated)
+        self._bounded_put(self._last_fetched, session_id, (url, resp.status, resp.html, resp.truncated))
         return resp
 
 
@@ -319,6 +329,8 @@ def _storage_aad(authority: Authority, session_id: str) -> bytes:
 
 class BrowserSessionExecutor:
     """Browser executor enforcing PostgresFencePort + ApprovalPort + PlaywrightBrowserWorker + encrypted storageState."""
+
+    _bounded_put = staticmethod(_HybridCatalogAndWebPort._bounded_put)
 
     def __init__(
         self,
@@ -709,6 +721,22 @@ class BrowserSessionExecutor:
             loop.call_soon_threadsafe(loop.stop)
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
+        self._web_port._last_fetched.clear()
+        self._task_sessions.clear()
+        active_map = self.context.get("__active_effect_key__")
+        self.context.clear()
+        if isinstance(active_map, dict):
+            active_map.clear()
+        self.context["__active_effect_key__"] = {}
+
+    async def shutdown_if_idle(self) -> bool:
+        """Shut down the browser process when no active sessions exist."""
+        if self._service._entries:
+            return False
+        fn = getattr(self._worker, "shutdown_if_idle", None)
+        if not callable(fn):
+            return False
+        return bool(await self._on_persistent_loop(fn()))
 
     def destination(self) -> Destination | None:
         return None

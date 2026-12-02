@@ -887,6 +887,14 @@ class PlaywrightBrowserWorker:
             except Exception:
                 pass
 
+    async def shutdown_if_idle(self) -> bool:
+        """Close the underlying browser process when zero sessions remain open."""
+        async with self._lock:
+            if self._pages:
+                return False
+            await self._shutdown_browser()
+            return True
+
     async def shutdown(self) -> None:
         async with self._lock:
             for session_id in tuple(self._pages):

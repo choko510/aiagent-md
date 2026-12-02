@@ -16,11 +16,12 @@ import socket
 from datetime import UTC, datetime
 from typing import Any
 
-from aiagent_core import config, control
+from aiagent_core import config, control, resources
 from aiagent_core.db import Database
 from aiagent_core.logging import log, setup
 from aiagent_core.migrate import check_compatible
 from aiagent_core.queue import Job, QueuePort
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.rpc import RpcClient
 from aiagent_core.service import Lifecycle
 from pydantic import ValidationError
@@ -42,17 +43,34 @@ class RuntimeWorker:
         concurrency: int = 2,
         lease_s: float = 30.0,
         poll_s: float = 0.5,
+        governor: ResourceGovernor | None = None,
     ) -> None:
         self.db, self.runtime, self.worker_id = db, runtime, worker_id
         self.queue = QueuePort(db)
         self.sem = asyncio.Semaphore(concurrency)
         self.lease_s, self.poll_s = lease_s, poll_s
+        self.governor = governor or ResourceGovernor()
         self.inflight: set[asyncio.Task[Any]] = set()
+        self.recycle_reason: str | None = None
 
     # ------------------------------------------------------------------ main loop
     async def run(self, stopping: asyncio.Event, *, max_jobs: int | None = None, idle_exit: bool = False) -> int:
         done = 0
         while not stopping.is_set():
+            recycle, reason = self.governor.should_recycle()
+            if recycle:
+                self.recycle_reason = reason
+                self.governor.mark_recycle()
+                log(logger, logging.WARNING, "worker safe recycle initiated", worker=self.worker_id, reason=reason)
+                break
+            can_claim, claim_reason = self.governor.can_claim()
+            if not can_claim:
+                if idle_exit and not self.inflight:
+                    break
+                log(logger, logging.WARNING, "worker claim paused", worker=self.worker_id, reason=claim_reason)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stopping.wait(), timeout=self.poll_s)
+                continue
             await self.sem.acquire()
             job = await asyncio.to_thread(self.queue.dequeue, "run", self.worker_id)
             if job is None:
@@ -91,6 +109,8 @@ class RuntimeWorker:
             await asyncio.to_thread(self.queue.nack, job, "WORKER_ERROR")
         finally:
             self.sem.release()
+            remaining = max(0, len(self.inflight) - 1)
+            self.governor.record_job_completed(inflight_jobs=remaining)
 
     # ------------------------------------------------------------------ one job
     async def handle(self, job: Job) -> str:
@@ -145,28 +165,43 @@ class RuntimeWorker:
             await asyncio.to_thread(self.queue.nack, job, e.code)
             return e.code
         fault("worker_after_claim")
-        profile = await asyncio.to_thread(self._profile, claim)
-        hb = asyncio.create_task(self._heartbeat(claim, job))
         try:
+            run_lease = self.governor.admit(
+                "run",
+                owner_key=claim.owner_user_id,
+                task_id=claim.task_id,
+                run_id=claim.run_id,
+                lease_epoch=claim.lease_epoch,
+            )
+        except ResourceExhaustedError as exc:
+            await asyncio.to_thread(control.release, self.db, claim)
+            await asyncio.to_thread(self.queue.nack, job, "RESOURCE_EXHAUSTED", min_delay_s=float(exc.retry_after_s))
+            return "RESOURCE_EXHAUSTED"
+        try:
+            profile = await asyncio.to_thread(self._profile, claim)
+            hb = asyncio.create_task(self._heartbeat(claim, job))
             try:
-                await asyncio.to_thread(control.mark_running, self.db, claim)
-            except control.Cancelled:
-                outcome = SegmentOutcome("CANCELLED")
-            except control.Paused:
-                outcome = SegmentOutcome("PAUSED")
-            except control.ScopeRevoked:
-                outcome = SegmentOutcome("REVOKED", detail="SCOPE_REVOKED")
-            else:
-                outcome = SegmentOutcome("CANCELLED")
-                for _ in range(MAX_REBUILDS + 1):
-                    outcome = await self.runtime.run_segment(claim, profile)
-                    if outcome.status != "REBUILD":
-                        break
-                    log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)
+                try:
+                    await asyncio.to_thread(control.mark_running, self.db, claim)
+                except control.Cancelled:
+                    outcome = SegmentOutcome("CANCELLED")
+                except control.Paused:
+                    outcome = SegmentOutcome("PAUSED")
+                except control.ScopeRevoked:
+                    outcome = SegmentOutcome("REVOKED", detail="SCOPE_REVOKED")
+                else:
+                    outcome = SegmentOutcome("CANCELLED")
+                    for _ in range(MAX_REBUILDS + 1):
+                        outcome = await self.runtime.run_segment(claim, profile)
+                        if outcome.status != "REBUILD":
+                            break
+                        log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)
+            finally:
+                hb.cancel()
+                with contextlib.suppress(BaseException):
+                    await hb
         finally:
-            hb.cancel()
-            with contextlib.suppress(BaseException):
-                await hb
+            self.governor.release(run_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
         last_attempt = job.attempts >= job.max_attempts
         result = await asyncio.to_thread(self._finish, claim, outcome, last_attempt)
         fault("worker_before_ack")
@@ -264,25 +299,32 @@ class RuntimeWorker:
 
 
 def build_from_env() -> tuple[RuntimeWorker, Database, DeepAgentsRuntime]:
+    gov = ResourceGovernor()
     keys = {k: bytes.fromhex(config.require_secret(f"AIAGENT_RUNTIME_{k.upper()}_RPC_KEY")) for k in ("model", "tool")}
     gws = Gateways(
         RpcClient(config.env("AIAGENT_MODEL_GATEWAY_ENDPOINT"), "runtime", keys["model"]),
         RpcClient(config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), "runtime", keys["tool"]),
     )
-    db = Database(config.require_secret("AIAGENT_RUNTIME_DSN"), max_size=16, name="runtime")
+    db = Database(
+        config.require_secret("AIAGENT_RUNTIME_DSN"),
+        max_size=resources.db_pool_max_size("runtime", default=16),
+        name="runtime",
+    )
     rt = DeepAgentsRuntime(
         db,
         config.require_secret("AIAGENT_CHECKPOINTER_DSN"),
         gws,
         model=os.environ.get("AIAGENT_MODEL", "fake-gateway"),
         max_input_tokens=config.env_int("AIAGENT_MAX_INPUT_TOKENS", 100_000),
+        checkpointer_max_size=resources.db_pool_max_size("checkpointer", default=8),
     )
     w = RuntimeWorker(
         db,
         rt,
         worker_id=os.environ.get("AIAGENT_WORKER_ID", f"{socket.gethostname()}:{os.getpid()}"),
-        concurrency=config.env_int("AIAGENT_WORKER_CONCURRENCY", 2),
+        concurrency=resources.worker_concurrency_limit(default=2),
         lease_s=float(config.env_int("AIAGENT_LEASE_S", 30)),
+        governor=gov,
     )
     return w, db, rt
 
@@ -290,6 +332,7 @@ def build_from_env() -> tuple[RuntimeWorker, Database, DeepAgentsRuntime]:
 async def main_async() -> None:
     setup("runtime_worker")
     config.require_isolation("runtime_worker")
+    resources.enforce_startup_feasibility("runtime_worker")
     w, db, rt = build_from_env()
     with db.conn() as c:
         check_compatible(c)
@@ -297,6 +340,7 @@ async def main_async() -> None:
         "runtime_worker",
         health_port=config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
         health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"),
+        governor=w.governor,
     )
     life.install_signals()
     await rt.launch()

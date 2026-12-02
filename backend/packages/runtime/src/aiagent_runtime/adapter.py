@@ -148,9 +148,11 @@ class DeepAgentsRuntime:
         *,
         model: str = "fake-gateway",
         max_input_tokens: int = 100_000,
+        checkpointer_max_size: int = 8,
     ) -> None:
         self.db, self.checkpointer_dsn, self.gw = db, checkpointer_dsn, gateways
         self.model, self.max_input_tokens = model, max_input_tokens
+        self.checkpointer_max_size = max(1, int(checkpointer_max_size))
         self.graphs: dict[str, Any] = {}
         self.pool: Any = None
         self.saver: Any = None
@@ -165,7 +167,7 @@ class DeepAgentsRuntime:
         self.pool = AsyncConnectionPool(
             self.checkpointer_dsn,
             min_size=1,
-            max_size=8,
+            max_size=self.checkpointer_max_size,
             open=False,
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         )
@@ -173,8 +175,11 @@ class DeepAgentsRuntime:
         self.saver = AsyncPostgresSaver(self.pool, serde=StrictSerializer())  # type: ignore[arg-type]
 
     async def close(self) -> None:
+        self.graphs.clear()
+        self.saver = None
         if self.pool is not None:
             await self.pool.close()
+            self.pool = None
 
     def graph(self, profile: str) -> Any:
         if profile not in self.graphs:

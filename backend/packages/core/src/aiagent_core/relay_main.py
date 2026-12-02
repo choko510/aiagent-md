@@ -10,7 +10,7 @@ import os
 import socket
 from typing import Any
 
-from . import config
+from . import config, resources
 from .db import Database
 from .logging import log, setup
 from .migrate import check_compatible
@@ -28,6 +28,12 @@ def _build_optional_runners(db: Database, owner: str) -> tuple[Any | None, Any |
     prof = config.profile()
     watch_runner: Any | None = None
     event_supervisor: Any | None = None
+
+    if (
+        os.environ.get("AIAGENT_RESOURCE_PROFILE", "").strip() == "development-core-2g"
+        and os.environ.get("AIAGENT_ALLOW_OPTIONAL_WORKERS", "0").strip().lower() not in _TRUTHY
+    ):
+        return None, None
 
     if prof != "production":
         if os.environ.get("AIAGENT_WATCH_AUTO_DISPATCH_ENABLED", "0").strip().lower() in _TRUTHY:
@@ -62,7 +68,13 @@ def _build_optional_runners(db: Database, owner: str) -> tuple[Any | None, Any |
 async def main_async() -> None:
     setup("relay")
     config.require_isolation("relay")
-    db = Database(config.secret("AIAGENT_RELAY_DSN").reveal(), max_size=4, name="relay")  # type: ignore[union-attr]
+    resources.enforce_startup_feasibility("relay")
+    gov = resources.ResourceGovernor()
+    db = Database(
+        config.secret("AIAGENT_RELAY_DSN").reveal(),  # type: ignore[union-attr]
+        max_size=resources.db_pool_max_size("relay", default=4),
+        name="relay",
+    )
     with db.conn() as c:
         check_compatible(c)
     owner = os.environ.get("AIAGENT_WORKER_ID", f"relay:{socket.gethostname()}:{os.getpid()}")
@@ -72,6 +84,7 @@ async def main_async() -> None:
         "relay",
         health_port=config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
         health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"),
+        governor=gov,
     )
 
     async def ready() -> tuple[bool, str]:

@@ -26,13 +26,14 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 from aiagent_browser import BrowserError, browser_live_observe_availability_decision
 from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database, Row
 from aiagent_core.events import append_event, enqueue_run_job
+from aiagent_core.resources import ResourceClass, ResourceExhaustedError, ResourceGovernor
 from aiagent_core.step4_gate import is_reserved_tool
 from aiagent_domain import canonical_json, is_uuid7, sha256_hex, uuid7
 from aiagent_domain.rpcwire import RpcError
@@ -78,6 +79,14 @@ def content_of(o: dict[str, Any]) -> str:
 
 
 class ToolGateway:
+    _EXECUTOR_RESOURCE_CLASS: ClassVar[dict[str, ResourceClass]] = {
+        "browser_fixture": "browser",
+        "sandbox_cell": "build",
+        "web_extraction": "parser",
+        "artifact_gen": "build",
+        "multimodal": "parser",
+    }
+
     def __init__(
         self,
         db: Database,
@@ -88,6 +97,7 @@ class ToolGateway:
         max_tool_calls: int = 32,
         development_git_enabled: bool = False,
         mcp_authority: Any = None,
+        governor: ResourceGovernor | None = None,
     ) -> None:
         if development_git_enabled and config.profile() == "production":
             raise ValueError("Git commit requires verified production isolation")
@@ -95,10 +105,24 @@ class ToolGateway:
         self.ttl, self.max_tool_calls = approval_ttl_s, max_tool_calls
         self._development_git_enabled = development_git_enabled
         self._mcp_authority = mcp_authority
+        self.governor = governor
         # Dynamic specs cannot be recovered from the static TOOLS catalog. Keep the admitted
         # (spec, context) for an approval continuation in-process; a production implementation
         # must persist this binding alongside the intent (migration integration is still gated).
         self._mcp_pending: dict[tuple[str, str, str], tuple[ToolSpec, McpCallContext]] = {}
+
+    def close(self) -> None:
+        """Release bounded executor resources (browser contexts/loops, HTTP clients, cached contexts)."""
+        self._mcp_pending.clear()
+        for ex in self.executors.values():
+            close_fn = getattr(ex, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        _run(res)
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------ helpers
     def _record_head(self, claim: Claim, tool_call_id: str, tool: str, o: dict[str, Any], stream: str) -> None:
@@ -156,6 +180,9 @@ class ToolGateway:
         *,
         deadline_at: datetime | None = None,
     ) -> None:
+        while len(self._mcp_pending) >= 256:
+            oldest = next(iter(self._mcp_pending))
+            self._mcp_pending.pop(oldest, None)
         self._mcp_pending[(claim.tenant_id, claim.run_id, tool_call_id)] = (spec, context)
         authority = self._mcp_authority_obj()
         if (
@@ -1092,6 +1119,64 @@ class ToolGateway:
                 {"error": "executor unavailable"},
                 effect="FAILED",
             )
+        res_class: ResourceClass = self._EXECUTOR_RESOURCE_CLASS.get(spec.executor, "tool")
+        res_lease = None
+        if self.governor is not None:
+            try:
+                res_lease = self.governor.admit(
+                    res_class,
+                    owner_key=claim.owner_user_id,
+                    task_id=claim.task_id,
+                    run_id=claim.run_id,
+                    lease_epoch=claim.lease_epoch,
+                )
+            except ResourceExhaustedError as exc:
+                return self._settle(
+                    claim,
+                    intent,
+                    attempt_id,
+                    tool_call_id,
+                    tool,
+                    stream,
+                    "FAILED",
+                    {"error": f"RESOURCE_EXHAUSTED:{exc.reason}"[:100]},
+                    effect="FAILED",
+                )
+        try:
+            return self._dispatch_with_lease(
+                claim,
+                intent,
+                attempt_id,
+                tool_call_id,
+                tool,
+                args,
+                stream,
+                effect_key=effect_key,
+                executor=executor,
+                bound_form=bound_form,
+                spec=spec,
+                mcp_context=mcp_context,
+            )
+        finally:
+            if self.governor is not None and res_lease is not None:
+                self.governor.release(res_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
+
+    def _dispatch_with_lease(
+        self,
+        claim: Claim,
+        intent: Row,
+        attempt_id: str,
+        tool_call_id: str,
+        tool: str,
+        args: dict[str, Any],
+        stream: str,
+        *,
+        effect_key: str,
+        executor: Executor,
+        bound_form: dict[str, Any] | None,
+        spec: ToolSpec,
+        mcp_context: McpCallContext | None,
+    ) -> dict[str, Any]:
         permit = None
         try:
             if mcp_context is not None and mcp_context.entry is not None:
