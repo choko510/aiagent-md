@@ -248,6 +248,7 @@ class DeepAgentsRuntime:
                 "AIAGENT_ARTIFACT_GEN_ENABLED",
                 "AIAGENT_WEB_EXTRACTION_ENABLED",
                 "AIAGENT_INTELLIGENCE_ENABLED",
+                "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
             )
         )
         cap_tools = await list_run_capabilities(rc) if any_cap_flag else []

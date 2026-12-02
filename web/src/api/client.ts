@@ -564,6 +564,10 @@ export type DeviceCapabilitiesItem = {
   profile: string;
   realDriversDefaultOff: boolean;
   productionReady: boolean;
+  realDriversFlagEnabled?: boolean;
+  realDriversWired?: boolean;
+  managementAvailable?: boolean;
+  mode?: string;
 };
 
 export type DeviceItem = {

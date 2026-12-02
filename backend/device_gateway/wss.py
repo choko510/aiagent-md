@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 import psycopg
 from jsonschema import Draft202012Validator
+from nacl.exceptions import BadSignatureError, CryptoError
+from nacl.signing import VerifyKey
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
@@ -20,6 +22,8 @@ from .pairing import PairingRejected, PairingService
 
 MAX_BYTES = 8192
 MAX_DISPATCH_BYTES = 65536
+MAX_WSS_FRAME_BYTES = MAX_DISPATCH_BYTES + 4096
+RECEIPT_DOMAIN = b"aiagent-device-receipt-v1\0"
 _SCHEMA_PACKAGE = f"{__package__}.schemas" if __package__ else "device_gateway.schemas"
 _SCHEMA_FILES = importlib.resources.files(_SCHEMA_PACKAGE)
 SCHEMA = json.loads((_SCHEMA_FILES / "device-connection-v1.schema.json").read_text(encoding="utf-8"))
@@ -97,10 +101,18 @@ def decode_dispatch_frame(raw: str | bytes) -> dict[str, Any]:
     kind = data.get("kind")
     if kind == "HEARTBEAT":
         return decode_frame(raw, "HEARTBEAT")
+    if "publicKey" in data or "publicKeyHex" in data:
+        raise InvalidFrame()
     if data.get("version") != "1.2" or kind not in ("DISPATCH_RESULT", "RECEIPT_RESULT"):
         raise InvalidFrame()
     for val in data.values():
         if isinstance(val, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            raise InvalidFrame()
+    if "receiptPayload" in data and (not isinstance(data["receiptPayload"], str) or len(data["receiptPayload"]) > 8192):
+        raise InvalidFrame()
+    if "receiptSignatureHex" in data:
+        sig_hex = data["receiptSignatureHex"]
+        if not isinstance(sig_hex, str) or len(sig_hex) != 128 or any(ch not in "0123456789abcdef" for ch in sig_hex):
             raise InvalidFrame()
     if kind == "DISPATCH_RESULT":
         dispatch_id = data.get("dispatchId")
@@ -114,6 +126,44 @@ def decode_dispatch_frame(raw: str | bytes) -> dict[str, Any]:
         if not isinstance(intent_id, str) or not 1 <= len(intent_id) <= 128:
             raise InvalidFrame()
     return data
+
+
+def verify_signed_receipt_frame(
+    public_key: bytes,
+    frame: dict[str, Any],
+    *,
+    bound_tenant: str,
+    bound_owner: str,
+    bound_device_id: str,
+) -> tuple[bool, str]:
+    """Verify Ed25519 receipt signature strictly against DB-persisted `public_key`."""
+    payload_raw = frame.get("receiptPayload")
+    sig_hex = frame.get("receiptSignatureHex")
+    if not isinstance(payload_raw, str) or not isinstance(sig_hex, str):
+        return False, "DEVICE_RECEIPT_SIGNATURE_MISSING"
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+        if len(sig_bytes) != 64:
+            return False, "DEVICE_RECEIPT_SIGNATURE_INVALID"
+        VerifyKey(public_key).verify(RECEIPT_DOMAIN + payload_raw.encode("utf-8"), sig_bytes)
+        parsed = json.loads(payload_raw, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    except (ValueError, BadSignatureError, CryptoError, InvalidFrame):
+        return False, "DEVICE_RECEIPT_SIGNATURE_INVALID"
+    if not isinstance(parsed, dict) or parsed.get("version") != "1.0":
+        return False, "DEVICE_RECEIPT_MISMATCH"
+    if (
+        parsed.get("tenantId") != bound_tenant
+        or parsed.get("ownerUserId") != bound_owner
+        or parsed.get("deviceId") != bound_device_id
+        or parsed.get("toolIntentId") != frame.get("toolIntentId")
+        or parsed.get("receipt") != frame.get("receipt")
+    ):
+        return False, "DEVICE_RECEIPT_MISMATCH"
+    if frame.get("kind") == "DISPATCH_RESULT" and (
+        parsed.get("dispatchId") != frame.get("dispatchId") or parsed.get("status") != frame.get("status")
+    ):
+        return False, "DEVICE_RECEIPT_MISMATCH"
+    return True, "ok"
 
 
 class DeviceWssChannel:
@@ -192,17 +242,19 @@ class DeviceWssChannel:
 class DeviceWss:
     def __init__(
         self,
-        service: ConnectionService,
+        service: ConnectionService | Any,
         pairing: PairingService | None = None,
         *,
         max_connections: int = 32,
         dispatcher: DeviceDispatcherPort | None = None,
+        require_signed_receipt: bool = False,
     ) -> None:
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("invalid connection limit")
         self._service = service
         self._pairing = pairing
         self._dispatcher = dispatcher
+        self._require_signed_receipt = require_signed_receipt
         self._slots = asyncio.Semaphore(max_connections)
 
     async def _pair(self, socket: ServerConnection) -> None:
@@ -335,6 +387,12 @@ class DeviceWss:
                 device_uuid = await asyncio.to_thread(self._service.device_id_for_identity, tenant, owner, identity)
                 if device_uuid is None:
                     raise ConnectionRejected()
+                identity_pubkey: bytes | None = None
+                pub_lookup = getattr(self._service, "public_key_for_identity", None)
+                if callable(pub_lookup):
+                    identity_pubkey = await asyncio.to_thread(pub_lookup, tenant, owner, identity)
+                if self._require_signed_receipt and identity_pubkey is None:
+                    raise ConnectionRejected()
                 device_id_str = str(device_uuid)
                 send_lock = asyncio.Lock()
                 wss_channel = DeviceWssChannel(socket, send_lock)
@@ -369,6 +427,35 @@ class DeviceWss:
                                 },
                             )
                     elif kind == "DISPATCH_RESULT":
+                        has_sig = "receiptSignatureHex" in frame or "receiptPayload" in frame
+                        if frame.get("status") == "COMPLETED" and (self._require_signed_receipt or has_sig):
+                            if identity_pubkey is None:
+                                wss_channel.resolve_dispatch(
+                                    {
+                                        "dispatchId": frame.get("dispatchId"),
+                                        "toolIntentId": frame.get("toolIntentId"),
+                                        "status": "UNKNOWN",
+                                        "error": "DEVICE_RECEIPT_KEY_UNAVAILABLE",
+                                    }
+                                )
+                                continue
+                            sig_ok, sig_err = verify_signed_receipt_frame(
+                                identity_pubkey,
+                                frame,
+                                bound_tenant=tenant,
+                                bound_owner=owner,
+                                bound_device_id=device_id_str,
+                            )
+                            if not sig_ok:
+                                wss_channel.resolve_dispatch(
+                                    {
+                                        "dispatchId": frame.get("dispatchId"),
+                                        "toolIntentId": frame.get("toolIntentId"),
+                                        "status": "UNKNOWN",
+                                        "error": sig_err,
+                                    }
+                                )
+                                continue
                         wss_channel.resolve_dispatch(frame)
                         intent_id = frame.get("toolIntentId")
                         receipt = frame.get("receipt")
@@ -385,6 +472,21 @@ class DeviceWss:
                                 {"sent": True, "receipt": receipt, "deviceId": device_id_str},
                             )
                     else:
+                        has_sig = "receiptSignatureHex" in frame or "receiptPayload" in frame
+                        if frame.get("sent") is True and (self._require_signed_receipt or has_sig):
+                            if identity_pubkey is None:
+                                wss_channel.resolve_receipt({"toolIntentId": frame.get("toolIntentId"), "sent": False})
+                                continue
+                            sig_ok, _ = verify_signed_receipt_frame(
+                                identity_pubkey,
+                                frame,
+                                bound_tenant=tenant,
+                                bound_owner=owner,
+                                bound_device_id=device_id_str,
+                            )
+                            if not sig_ok:
+                                wss_channel.resolve_receipt({"toolIntentId": frame.get("toolIntentId"), "sent": False})
+                                continue
                         wss_channel.resolve_receipt(frame)
         except (
             InvalidFrame,
@@ -426,7 +528,7 @@ class DeviceWss:
             origins=[None],
             subprotocols=["aiagent-device.v1"],
             compression=None,
-            max_size=MAX_BYTES,
+            max_size=MAX_WSS_FRAME_BYTES,
             max_queue=4,
             open_timeout=10,
             server_header=None,

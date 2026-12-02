@@ -381,11 +381,25 @@ def from_env(db: Any = None, *, sentinel: Any = None) -> dict[str, Executor]:
         from .multimodal_executor import MultimodalToolExecutor
 
         out["multimodal"] = MultimodalToolExecutor(db)
-    # Real WSS local-device drivers remain unwired in the normal runtime factory (foundation_disabled / M1 / R2-02);
-    # fixture/driver tests inject DeviceExecutor(db, dispatcher=...) directly.
-    from .device_executor import device_real_drivers_enabled
+    from .device_dispatch import DeviceAuthoritySigner, RpcDeviceDispatcher
+    from .device_executor import DeviceExecutor, device_real_drivers_enabled
 
-    _dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+    dev_ok, _ = device_real_drivers_enabled(profile=config.profile())
+    dev_endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
+    if db is not None and dev_ok and dev_endpoint:
+        dev_rpc_key = secret("AIAGENT_DEVICE_GATEWAY_RPC_KEY")
+        assert dev_rpc_key is not None
+        auth_seed = secret("AIAGENT_DEVICE_AUTHORITY_SIGNING_KEY", required=False)
+        signer = (
+            DeviceAuthoritySigner.from_seed_bytes(bytes.fromhex(auth_seed.reveal()))
+            if auth_seed is not None
+            else DeviceAuthoritySigner()
+        )
+        out["device"] = DeviceExecutor(
+            db,
+            dispatcher=RpcDeviceDispatcher(dev_endpoint, bytes.fromhex(dev_rpc_key.reveal())),
+            signer=signer,
+        )
 
     from aiagent_web_extraction.service import web_extraction_availability_decision
 

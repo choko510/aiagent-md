@@ -1388,6 +1388,8 @@ class ToolGateway:
         from aiagent_intelligence import intelligence_availability_decision
         from aiagent_web_extraction.service import web_extraction_availability_decision
 
+        from .device_executor import device_real_drivers_enabled
+
         eff_profile = config.profile()
         with self.db.tx() as c:
             try:
@@ -1410,6 +1412,13 @@ class ToolGateway:
             tools.append("web_extract_artifact")
         if "intelligence" in self.executors and intelligence_availability_decision(profile=eff_profile)[0]:
             tools.append("intelligence_analyze")
+        dev_exec = self.executors.get("device")
+        if (
+            dev_exec is not None
+            and bool(getattr(dev_exec, "dispatcher_wired", False))
+            and device_real_drivers_enabled(profile=eff_profile)[0]
+        ):
+            tools.extend(["device_inspect_readonly", "device_action"])
         return tools
 
     # ------------------------------------------------------------------ child result admission

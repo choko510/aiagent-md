@@ -590,6 +590,80 @@ async def intelligence_analyze(
 
 
 @tool
+async def device_inspect_readonly(
+    deviceId: str,
+    operation: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    windowIdentity: str | None = None,
+    windowGeneration: str | None = None,
+    workspaceId: str | None = None,
+    roi: dict[str, int] | None = None,
+    serial: str | None = None,
+    packageId: str | None = None,
+    origin: str | None = None,
+    tabId: str | None = None,
+    documentGeneration: str | None = None,
+) -> str:
+    """Read-only scoped inspection of a paired, owner-consented local device (permitted windows/ROI/tab/project metadata)."""
+    args: dict[str, Any] = {"deviceId": deviceId, "operation": operation}
+    for k, v in (
+        ("windowIdentity", windowIdentity),
+        ("windowGeneration", windowGeneration),
+        ("workspaceId", workspaceId),
+        ("roi", dict(roi) if isinstance(roi, dict) else None),
+        ("serial", serial),
+        ("packageId", packageId),
+        ("origin", origin),
+        ("tabId", tabId),
+        ("documentGeneration", documentGeneration),
+    ):
+        if v is not None:
+            args[k] = v
+    return await gateway_tool(run_ctx(config), tool_call_id, "device_inspect_readonly", args)
+
+
+@tool
+async def device_action(
+    deviceId: str,
+    operation: str,
+    tool_call_id: Annotated[str, InjectedToolCallId],
+    config: RunnableConfig,
+    windowIdentity: str | None = None,
+    windowGeneration: str | None = None,
+    workspaceId: str | None = None,
+    serial: str | None = None,
+    packageId: str | None = None,
+    apkSha256: str | None = None,
+    origin: str | None = None,
+    tabId: str | None = None,
+    documentGeneration: str | None = None,
+    recipe: str | None = None,
+    actionPayload: dict[str, Any] | None = None,
+    expiresAtMs: str | None = None,
+) -> str:
+    """Perform an owner-approved, permit-fenced action on a paired local device (Cua/Chrome/Build recipe/ADB install). Irreversible; requires explicit approval."""
+    args: dict[str, Any] = {"deviceId": deviceId, "operation": operation}
+    for k, v in (
+        ("windowIdentity", windowIdentity),
+        ("windowGeneration", windowGeneration),
+        ("workspaceId", workspaceId),
+        ("serial", serial),
+        ("packageId", packageId),
+        ("apkSha256", apkSha256),
+        ("origin", origin),
+        ("tabId", tabId),
+        ("documentGeneration", documentGeneration),
+        ("recipe", recipe),
+        ("actionPayload", dict(actionPayload) if isinstance(actionPayload, dict) else None),
+        ("expiresAtMs", expiresAtMs),
+    ):
+        if v is not None:
+            args[k] = v
+    return await gateway_tool(run_ctx(config), tool_call_id, "device_action", args)
+
+
+@tool
 async def dev_github_pr(
     projectId: str,
     cycleId: str,
@@ -637,6 +711,8 @@ STUBS = {
     "connector_invoke_readonly": connector_invoke_readonly,
     "generate_artifact": generate_artifact,
     "intelligence_analyze": intelligence_analyze,
+    "device_inspect_readonly": device_inspect_readonly,
+    "device_action": device_action,
 }
 
 

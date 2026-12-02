@@ -416,11 +416,13 @@ export default function ConsoleView() {
   );
 
   const refreshDevices = useCallback(async () => {
-    const [capRes, devRes] = await Promise.all([
-      apiFetch<DeviceCapabilitiesItem>("/v1/devices/capabilities"),
-      apiFetch<{ devices: DeviceItem[] }>("/v1/devices"),
-    ]);
+    const capRes = await apiFetch<DeviceCapabilitiesItem>("/v1/devices/capabilities");
     setDeviceCapabilities(capRes);
+    if (capRes.managementAvailable === false) {
+      setDevices([]);
+      return;
+    }
+    const devRes = await apiFetch<{ devices: DeviceItem[] }>("/v1/devices");
     setDevices(devRes.devices);
     if (selectedDeviceId) {
       await loadDeviceDetail(selectedDeviceId);

@@ -78,6 +78,20 @@ export default function DeviceControlPanel({
   const [ttlSeconds, setTtlSeconds] = useState(1800);
   const [scopeText, setScopeText] = useState('{"allowedWindowIdentities":["notepad.exe"]}');
   const [scopeError, setScopeError] = useState<string | null>(null);
+  const [emergencyDeviceId, setEmergencyDeviceId] = useState("");
+
+  const managementDisabled = capabilities?.managementAvailable === false;
+  const statusLabel = capabilities?.enabled
+    ? `ENABLED (${capabilities.mode ?? "live_relay"})`
+    : capabilities?.realDriversFlagEnabled && !capabilities?.realDriversWired
+      ? "UNWIRED (relay未接続)"
+      : "DISABLED (default-off)";
+
+  const loadConsentIntoEditor = (c: DeviceConsentItem) => {
+    setCapKind(c.capabilityKind);
+    setScopeText(JSON.stringify(c.targetScope ?? {}));
+    setScopeError(null);
+  };
 
   const handleConsentSubmit = async (granted: boolean) => {
     if (!selectedDeviceId) return;
@@ -113,10 +127,44 @@ export default function DeviceControlPanel({
 
       <p className="muted">
         実機ドライバ状態:{" "}
-        <strong>{capabilities?.enabled ? "ENABLED" : "DISABLED (default-off)"}</strong>
-        {capabilities ? ` · reason=${capabilities.reason} · profile=${capabilities.profile}` : ""}
+        <strong>{statusLabel}</strong>
+        {capabilities
+          ? ` · wired=${String(Boolean(capabilities.realDriversWired))} · flag=${String(Boolean(capabilities.realDriversFlagEnabled))} · mgmt=${String(capabilities.managementAvailable ?? true)} · reason=${capabilities.reason} · profile=${capabilities.profile}`
+          : ""}
         {" · "}productionReady={String(capabilities?.productionReady ?? false)}
       </p>
+
+      {managementDisabled && (
+        <div className="warning-banner" role="status">
+          production プロファイルではペアリング・同意変更・端末一覧は停止されています（503）。既存端末の緊急停止 / 失効のみ実行できます。
+          <div className="form-row">
+            <label>
+              対象 deviceId (UUID)
+              <input
+                value={emergencyDeviceId}
+                onChange={(e) => setEmergencyDeviceId(e.target.value)}
+                placeholder="paired device UUID"
+              />
+            </label>
+            <button
+              type="button"
+              className="danger"
+              disabled={busy || !emergencyDeviceId.trim()}
+              onClick={() => void onControlDevice(emergencyDeviceId.trim(), "emergency-stop")}
+            >
+              緊急停止 (Emergency Stop)
+            </button>
+            <button
+              type="button"
+              className="danger"
+              disabled={busy || !emergencyDeviceId.trim()}
+              onClick={() => void onControlDevice(emergencyDeviceId.trim(), "revoke")}
+            >
+              端末失効 (Revoke)
+            </button>
+          </div>
+        </div>
+      )}
 
       {unknownCount > 0 && (
         <div className="warning-banner" role="alert">
@@ -146,7 +194,7 @@ export default function DeviceControlPanel({
             </label>
             <button
               type="button"
-              disabled={busy || !displayName.trim()}
+              disabled={busy || managementDisabled || !displayName.trim()}
               onClick={async () => {
                 const res = await onStartPairing(displayName.trim(), origin.trim());
                 if (res) {
@@ -185,7 +233,7 @@ export default function DeviceControlPanel({
             </label>
             <button
               type="button"
-              disabled={busy || !approvePairId.trim() || !verificationCode.trim()}
+              disabled={busy || managementDisabled || !approvePairId.trim() || !verificationCode.trim()}
               onClick={() => void onApprovePairing(approvePairId.trim(), verificationCode.trim())}
             >
               ペアリング承認
@@ -238,14 +286,20 @@ export default function DeviceControlPanel({
           <div className="button-row">
             <button
               type="button"
-              disabled={busy || selectedDevice.paused || selectedDevice.revoked}
+              disabled={busy || managementDisabled || selectedDevice.paused || selectedDevice.revoked}
               onClick={() => void onControlDevice(selectedDevice.deviceId, "pause")}
             >
               一時停止 (Pause)
             </button>
             <button
               type="button"
-              disabled={busy || !selectedDevice.paused || selectedDevice.emergencyStopped || selectedDevice.revoked}
+              disabled={
+                busy ||
+                managementDisabled ||
+                !selectedDevice.paused ||
+                selectedDevice.emergencyStopped ||
+                selectedDevice.revoked
+              }
               onClick={() => void onControlDevice(selectedDevice.deviceId, "resume")}
             >
               再開 (Resume)
@@ -294,10 +348,10 @@ export default function DeviceControlPanel({
               Target Scope JSON
               <input value={scopeText} onChange={(e) => setScopeText(e.target.value)} />
             </label>
-            <button type="button" disabled={busy} onClick={() => void handleConsentSubmit(true)}>
+            <button type="button" disabled={busy || managementDisabled} onClick={() => void handleConsentSubmit(true)}>
               許可 (Grant)
             </button>
-            <button type="button" disabled={busy} onClick={() => void handleConsentSubmit(false)}>
+            <button type="button" disabled={busy || managementDisabled} onClick={() => void handleConsentSubmit(false)}>
               取消 (Revoke)
             </button>
           </div>
@@ -307,7 +361,10 @@ export default function DeviceControlPanel({
             {consents.map((c) => (
               <li key={c.capabilityKind}>
                 <strong>{c.capabilityKind}</strong>: granted={String(c.granted)} · ver={c.consentVersion} · expires=
-                {c.expiresAt ?? "none"} · scope={JSON.stringify(c.targetScope)}
+                {c.expiresAt ?? "none"} · scope={JSON.stringify(c.targetScope)}{" "}
+                <button type="button" disabled={busy || managementDisabled} onClick={() => loadConsentIntoEditor(c)}>
+                  読込
+                </button>
               </li>
             ))}
           </ul>
