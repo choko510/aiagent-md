@@ -17,6 +17,7 @@ from aiagent_artifact_generation.contracts import (
     RevisionRequestV1,
     artgen_availability_decision,
 )
+from aiagent_artifact_generation.renderers import deck_backend_status
 from aiagent_artifact_generation.service import ArtifactGenerationService
 from aiagent_artifact_generation.store import (
     AdmittedImageResolver,
@@ -66,7 +67,7 @@ def build_artifact_gen_router(
         with lock:
             if "service" not in holder:
                 limits = GenerationLimits()
-                keyring = load_artgen_key_ring_from_env()
+                keyring = load_artgen_key_ring_from_env(profile=profile)
                 blobs = ArtifactGenBlobStore(
                     _root(),
                     max_file_bytes=limits.max_output_bytes,
@@ -82,6 +83,7 @@ def build_artifact_gen_router(
                     artgen_blobs=blobs,
                     db=None if store is not None else get_db(),
                     mmi_blob_root=mmi_root,
+                    mmi_profile=profile,
                 )
                 eff_worker = worker or SubprocessArtifactWorker()
                 holder["service"] = ArtifactGenerationService(
@@ -120,13 +122,16 @@ def build_artifact_gen_router(
     @router.get("/capabilities")
     async def capabilities() -> JSONResponse:
         allowed, reason = artgen_availability_decision(profile=profile)
+        deck_info = deck_backend_status()
         if not allowed:
             return JSONResponse(
                 {
                     "enabled": False,
                     "reason": reason,
                     "formats": [],
-                    "deckBackends": {"active": "python-pptx", "deckcraftMcp": "unconfigured"},
+                    "deckBackends": deck_info,
+                    "visualQaPerformed": False,
+                    "metadataEncryptionSupported": True,
                     "encryptedAtRest": False,
                     "isolation": "unavailable",
                 }
@@ -137,8 +142,11 @@ def build_artifact_gen_router(
                 "enabled": True,
                 "reason": "OK",
                 "formats": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"],
-                "deckBackends": {"active": "python-pptx", "deckcraftMcp": "unconfigured"},
+                "deckBackends": deck_info,
+                "visualQaPerformed": False,
+                "metadataEncryptionSupported": True,
                 "encryptedAtRest": svc.blobs.encrypted_at_rest,
+                "keyVersion": svc.blobs.active_key_id,
                 "isolation": svc.isolation_note,
             }
         )

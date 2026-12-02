@@ -841,8 +841,8 @@ def test_jail_executor_aborts_when_worker_ignores_stdin(monkeypatch: pytest.Monk
 
 
 def test_non_independent_formats_stay_unverified_while_contradictions_rejected() -> None:
-    data = xlsx_bytes([["item", "price"], ["apple", "100円"]])
-    doc = XlsxParser().parse(make_input("xlsx", data))
+    data = pptx_bytes([{"title": "item", "body": "100円"}])
+    doc = PptxParser().parse(make_input("pptx", data))
     extraction = extract_candidates(doc, ["amount"], locale="ja-JP")
     assert extraction.candidates
     res = verify_candidates(doc, extraction.candidates, data, locale="ja-JP")
@@ -854,3 +854,110 @@ def test_non_independent_formats_stay_unverified_while_contradictions_rejected()
     )
     contradicted = verify_candidates(doc, [wrong_doc], data, locale="ja-JP")
     assert contradicted.candidates[0].verification == "contradicted"
+
+
+def test_w3_independent_raw_verifiers_xlsx_docx_pdf_and_unverified_ocr_formula() -> None:
+    # 1. XLSX: regular raw cells verify `anchored`; cached formula cells stay `unverified`; wrong amount is `contradicted`.
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws["A1"] = "品目"
+    ws["B1"] = "金額"
+    ws["A2"] = "本体価格"
+    ws["B2"] = "1280円"
+    ws["A3"] = "合計"
+    ws["B3"] = "=B2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    xlsx_raw = buf.getvalue()
+
+    doc_xlsx = XlsxParser().parse(make_input("xlsx", xlsx_raw))
+    ext_xlsx = extract_candidates(doc_xlsx, ["amount"], locale="ja-JP")
+    assert ext_xlsx.candidates
+    ver_xlsx = verify_candidates(doc_xlsx, ext_xlsx.candidates, xlsx_raw, locale="ja-JP")
+    assert ver_xlsx.anchored >= 1
+    assert any(c.verification == "anchored" for c in ver_xlsx.candidates)
+
+    formula_cand = dataclasses.replace(
+        ext_xlsx.candidates[0],
+        locator=MmiSourceLocator(
+            kind="sheet",
+            artifact_id="art_01",
+            source_sha256=doc_xlsx.source_sha256,
+            sheet_name="Sheet1",
+            sheet_ordinal1=1,
+            cell_a1="B3",
+            hidden_state="visible",
+            raw_type="formula",
+        ),
+        provenance={**ext_xlsx.candidates[0].provenance, "hasFormula": True},
+    )
+    ver_formula = verify_candidates(doc_xlsx, [formula_cand], xlsx_raw, locale="ja-JP")
+    assert ver_formula.candidates[0].verification == "unverified"
+
+    # 2. DOCX: independent ZIP + word/document.xml paragraph/table verification (Japanese UTF-8).
+    docx_raw = docx_bytes(["請求書 2026年04月01日", "合計金額 4,500円"])
+    doc_docx = DocxParser().parse(make_input("docx", docx_raw))
+    ext_docx = extract_candidates(doc_docx, ["amount", "date"], locale="ja-JP")
+    ver_docx = verify_candidates(doc_docx, ext_docx.candidates, docx_raw, locale="ja-JP")
+    assert ver_docx.anchored >= 1
+    assert any(c.verification == "anchored" for c in ver_docx.candidates)
+    bad_docx = dataclasses.replace(
+        ext_docx.candidates[0], normalized={"schema": "mmi.money/1", "amount": "99999", "currency": "JPY"}
+    )
+    assert (
+        verify_candidates(doc_docx, [bad_docx], docx_raw, locale="ja-JP").candidates[0].verification == "contradicted"
+    )
+
+    # 3. PDF: raw PDF stream text verifies `anchored` independently of pdfplumber, while OCR remains `unverified`.
+    pdf_raw = pdf_bytes("Total $1980 Date 2026-04-01")
+    pdf_sha = hashlib.sha256(pdf_raw).hexdigest()
+    pdf_loc = MmiSourceLocator(
+        kind="pdf", artifact_id="art_01", source_sha256=pdf_sha, page1=1, layer="native", rotation_deg=0
+    )
+    doc_pdf = Document(
+        source_artifact_id="art_01",
+        source_sha256=pdf_sha,
+        format="pdf",
+        sections=[
+            Section(
+                section_id="page:1",
+                kind="page",
+                ordinal1=1,
+                label="Page 1",
+                locator=pdf_loc,
+                blocks=[
+                    TextBlock(block_id="p1:b1", kind="paragraph", text="Total $1980 Date 2026-04-01", locator=pdf_loc)
+                ],
+            )
+        ],
+        parser_revision="1.0.0",
+        build_digest="test-build",
+    )
+    ext_pdf = extract_candidates(doc_pdf, ["amount", "date"], locale="en-US")
+    assert ext_pdf.candidates
+    ver_pdf = verify_candidates(doc_pdf, ext_pdf.candidates, pdf_raw, locale="en-US")
+    assert ver_pdf.anchored >= 1
+    assert any(c.verification == "anchored" for c in ver_pdf.candidates)
+
+    anchored_pdf = next(c for c in ver_pdf.candidates if c.verification == "anchored")
+    bad_pdf = dataclasses.replace(
+        anchored_pdf,
+        normalized=(
+            {"schema": "mmi.date/1", "value": "2099-01-01"}
+            if anchored_pdf.field_key == "date"
+            else {"schema": "mmi.money/1", "amount": "99999", "currency": "USD"}
+        ),
+    )
+    assert verify_candidates(doc_pdf, [bad_pdf], pdf_raw, locale="en-US").candidates[0].verification == "contradicted"
+
+    ocr_cand = dataclasses.replace(
+        anchored_pdf,
+        extraction_method="ocr",
+        provenance={**anchored_pdf.provenance, "ocrConfidence": 0.99},
+    )
+    ver_ocr = verify_candidates(doc_pdf, [ocr_cand], pdf_raw, locale="en-US")
+    assert ver_ocr.candidates[0].verification == "unverified"
+    assert ver_ocr.anchored == 0

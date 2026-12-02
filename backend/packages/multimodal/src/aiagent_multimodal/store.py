@@ -57,6 +57,9 @@ class ArtifactRecord:
     created_at: str
     expires_at: str
     revoked_at: str | None
+    metadata_encrypted: bool = False
+    key_version: str | None = None
+    retention_expires_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +81,10 @@ class JobRecord:
     created_at: str
     updated_at: str
     expires_at: str
+    metadata_encrypted: bool = False
+    key_version: str | None = None
+    verification_version: str | None = None
+    verification_summary: dict[str, Any] | None = None
 
 
 class ChunkTxn(Protocol):
@@ -125,6 +132,9 @@ class Store(Protocol):
         content_sha256: str,
         byte_length: int,
         expires_at: str,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        retention_expires_at: str | None = None,
     ) -> ArtifactRecord: ...
 
     def admit_artifact(self, principal: Principal, artifact_id: str) -> ArtifactRecord: ...
@@ -169,6 +179,10 @@ class Store(Protocol):
         outcome: dict[str, Any] | None,
         document: dict[str, Any] | None,
         error_code: str | None,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        verification_version: str | None = None,
+        verification_summary: dict[str, Any] | None = None,
     ) -> bool: ...
 
     def cancel_job(self, principal: Principal, job_id: str) -> JobRecord: ...
@@ -176,6 +190,8 @@ class Store(Protocol):
     def count_active_jobs(self, principal: Principal) -> int: ...
 
     def purge_expired(self, principal: Principal) -> tuple[str, ...]: ...
+
+    def referenced_storage_keys(self, *, tenant_id: str | None = None) -> tuple[set[str], set[str]]: ...
 
 
 def _now() -> str:
@@ -322,6 +338,9 @@ class InMemoryStore:
         content_sha256: str,
         byte_length: int,
         expires_at: str,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        retention_expires_at: str | None = None,
     ) -> ArtifactRecord:
         with self._lock:
             item = self.get_upload(principal, upload_id)
@@ -349,6 +368,9 @@ class InMemoryStore:
                 _now(),
                 expires_at,
                 None,
+                metadata_encrypted,
+                key_version,
+                retention_expires_at or expires_at,
             )
             self._artifacts[(principal.tenant_id, artifact_id)] = artifact
             completed = UploadSession(
@@ -389,6 +411,9 @@ class InMemoryStore:
                 item.created_at,
                 item.expires_at,
                 item.revoked_at,
+                item.metadata_encrypted,
+                item.key_version,
+                item.retention_expires_at,
             )
             self._artifacts[(principal.tenant_id, artifact_id)] = updated
             return updated
@@ -417,6 +442,9 @@ class InMemoryStore:
                 item.created_at,
                 item.expires_at,
                 revoked_at,
+                item.metadata_encrypted,
+                item.key_version,
+                item.retention_expires_at,
             )
             self._artifacts[(principal.tenant_id, artifact_id)] = updated
             for key, job in list(self._jobs.items()):
@@ -564,6 +592,10 @@ class InMemoryStore:
         outcome: dict[str, Any] | None,
         document: dict[str, Any] | None,
         error_code: str | None,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        verification_version: str | None = None,
+        verification_summary: dict[str, Any] | None = None,
     ) -> bool:
         with self._lock:
             job = self.get_job(principal, job_id)
@@ -598,6 +630,10 @@ class InMemoryStore:
                 job.created_at,
                 _now(),
                 job.expires_at,
+                metadata_encrypted,
+                key_version,
+                verification_version,
+                verification_summary,
             )
             self._jobs[(principal.tenant_id, job_id)] = finished
             return True
@@ -668,6 +704,9 @@ class InMemoryStore:
                             art.created_at,
                             art.expires_at,
                             now,
+                            art.metadata_encrypted,
+                            art.key_version,
+                            art.retention_expires_at,
                         )
                     purged.append(art.storage_key)
                     for jkey, job in list(self._jobs.items()):
@@ -690,8 +729,30 @@ class InMemoryStore:
                                 job.created_at,
                                 now,
                                 job.expires_at,
+                                False,
+                                None,
+                                job.verification_version,
+                                job.verification_summary,
                             )
             return tuple(purged)
+
+    def referenced_storage_keys(self, *, tenant_id: str | None = None) -> tuple[set[str], set[str]]:
+        """Return (active_artifact_storage_keys, active_open_upload_ids) for DB-first orphan GC."""
+        with self._lock:
+            now = _now()
+            storage_keys: set[str] = set()
+            for (t, _aid), art in self._artifacts.items():
+                if tenant_id is not None and t != tenant_id:
+                    continue
+                if art.quarantine_state != "revoked" and art.expires_at > now:
+                    storage_keys.add(art.storage_key)
+            upload_ids: set[str] = set()
+            for (t, uid), up in self._uploads.items():
+                if tenant_id is not None and t != tenant_id:
+                    continue
+                if up.state == "open" and up.expires_at > now:
+                    upload_ids.add(uid)
+            return storage_keys, upload_ids
 
 
 class _MemoryChunkTxn:
@@ -906,6 +967,9 @@ class PostgresStore:
         content_sha256: str,
         byte_length: int,
         expires_at: str,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        retention_expires_at: str | None = None,
     ) -> ArtifactRecord:
         key = f"finalize:{principal.tenant_id}:{upload_id}"
         with self.db.tx(principal.tenant_id) as c:
@@ -939,8 +1003,8 @@ class PostgresStore:
             c.execute(
                 "INSERT INTO agent.mmi_artifacts(tenant_id,id,owner_user_id,workspace_id,"
                 "original_filename,declared_media_type,detected_format,content_sha256,byte_length,"
-                "storage_key,quarantine_state,expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
-                "'quarantined',%s)",
+                "storage_key,quarantine_state,expires_at,metadata_encrypted,key_version,retention_expires_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'quarantined',%s,%s,%s,%s)",
                 (
                     principal.tenant_id,
                     artifact_id,
@@ -953,6 +1017,9 @@ class PostgresStore:
                     byte_length,
                     storage_key,
                     expires_at,
+                    metadata_encrypted,
+                    key_version,
+                    retention_expires_at or expires_at,
                 ),
             )
             c.execute(
@@ -1148,12 +1215,17 @@ class PostgresStore:
         outcome: dict[str, Any] | None,
         document: dict[str, Any] | None,
         error_code: str | None,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        verification_version: str | None = None,
+        verification_summary: dict[str, Any] | None = None,
     ) -> bool:
         from psycopg.types.json import Jsonb
 
         with self.db.tx(principal.tenant_id) as c:
             row = c.execute(
                 "UPDATE agent.mmi_parse_jobs AS j SET status=%s, outcome_json=%s, document_json=%s, error_code=%s,"
+                " metadata_encrypted=%s, key_version=%s, verification_version=%s, verification_summary_json=%s,"
                 " updated_at=now() WHERE j.tenant_id=%s AND j.id=%s AND j.owner_user_id=%s AND j.workspace_id=%s"
                 " AND j.status='leased' AND j.lease_owner=%s AND j.lease_epoch=%s AND j.lease_expires_at>now()"
                 " AND j.expires_at>now() AND agent.scope_active(j.tenant_id, j.owner_user_id, j.workspace_id)"
@@ -1165,6 +1237,10 @@ class PostgresStore:
                     Jsonb(outcome) if outcome is not None else None,
                     Jsonb(document) if document is not None else None,
                     error_code,
+                    bool(metadata_encrypted and (outcome is not None or document is not None)),
+                    key_version,
+                    verification_version,
+                    Jsonb(verification_summary) if verification_summary is not None else None,
                     principal.tenant_id,
                     job_id,
                     principal.owner_user_id,
@@ -1216,11 +1292,32 @@ class PostgresStore:
             if expired_ids:
                 c.execute(
                     "UPDATE agent.mmi_parse_jobs SET status='cancelled', outcome_json=NULL,"
-                    " document_json=NULL, error_code=coalesce(error_code, 'EXPIRED'), updated_at=clock_timestamp()"
+                    " document_json=NULL, metadata_encrypted=false, key_version=NULL,"
+                    " error_code=coalesce(error_code, 'EXPIRED'), updated_at=clock_timestamp()"
                     " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND artifact_id = ANY(%s) AND status<>'cancelled'",
                     (principal.tenant_id, principal.owner_user_id, principal.workspace_id, expired_ids),
                 )
             return tuple(str(r["storage_key"]) for r in rows)
+
+    def referenced_storage_keys(self, *, tenant_id: str | None = None) -> tuple[set[str], set[str]]:
+        if tenant_id is None:
+            # Querying across tenants is only allowed from a system/admin connection; refuse ambiguous cross-tenant query.
+            raise MmiError("POLICY_DENIED", "tenant_id required for referenced_storage_keys in PostgresStore")
+        with self.db.tx(tenant_id) as c:
+            art_rows = c.execute(
+                "SELECT storage_key FROM agent.mmi_artifacts"
+                " WHERE tenant_id=%s AND quarantine_state<>'revoked' AND expires_at>clock_timestamp()",
+                (tenant_id,),
+            ).fetchall()
+            up_rows = c.execute(
+                "SELECT id FROM agent.mmi_upload_sessions"
+                " WHERE tenant_id=%s AND state='open' AND expires_at>clock_timestamp()",
+                (tenant_id,),
+            ).fetchall()
+            return (
+                {str(r["storage_key"]) for r in art_rows},
+                {str(r["id"]) for r in up_rows},
+            )
 
 
 def _upload(row: dict[str, Any]) -> UploadSession:
@@ -1255,6 +1352,9 @@ def _artifact(row: dict[str, Any]) -> ArtifactRecord:
         _iso(row["created_at"]) or "",
         _iso(row["expires_at"]) or "",
         _iso(row.get("revoked_at")),
+        bool(row.get("metadata_encrypted", False)),
+        row.get("key_version"),
+        _iso(row.get("retention_expires_at")),
     )
 
 
@@ -1277,4 +1377,8 @@ def _job(row: dict[str, Any]) -> JobRecord:
         _iso(row["created_at"]) or "",
         _iso(row["updated_at"]) or "",
         _iso(row["expires_at"]) or "",
+        bool(row.get("metadata_encrypted", False)),
+        row.get("key_version"),
+        row.get("verification_version"),
+        row.get("verification_summary_json"),
     )

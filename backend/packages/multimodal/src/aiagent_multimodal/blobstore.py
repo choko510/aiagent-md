@@ -8,14 +8,17 @@ Writes are atomic (temp + fsync + replace / link).
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
@@ -26,6 +29,7 @@ from .errors import MmiError
 _KEY: Final = re.compile(r"^[0-9a-f-]{36}/[0-9a-f-]{36}\.bin$")
 _COPY: Final = 1 << 20
 _MAGIC: Final = b"MMIENC1\x00"
+_META_ENC_TAG: Final = "mmi-meta-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +39,46 @@ class StoredBlob:
     byte_length: int
 
 
-def load_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
-    """Load AES-256 keyring from environment (AIAGENT_MMI_ARTIFACT_KEYS or single hex key)."""
-    import json
+def _read_secret_value(name: str, *, profile: str | None) -> str:
+    try:
+        from aiagent_core import config as core_config
 
-    raw_json = os.environ.get("AIAGENT_MMI_ARTIFACT_KEYS", "").strip()
+        if os.environ.get(f"{name}_FILE"):
+            sec = core_config.secret(name, required=False)
+            return sec.reveal() if sec is not None else ""
+        eff_profile = (profile if profile is not None else core_config.profile()).strip().lower()
+        file_path = os.environ.get(f"{name}_FILE", "").strip()
+        if eff_profile == "production":
+            if not file_path and os.environ.get(name, "").strip():
+                raise MmiError("POLICY_DENIED", f"{name} must be provided via {name}_FILE in production")
+            sec = core_config.secret(name, required=False)
+            return sec.reveal() if sec is not None else ""
+        if file_path or os.environ.get("AIAGENT_PROFILE") is not None:
+            sec = core_config.secret(name, required=False)
+            return sec.reveal() if sec is not None else ""
+        return os.environ.get(name, "").strip()
+    except ImportError:
+        file_path = os.environ.get(f"{name}_FILE", "").strip()
+        if file_path:
+            try:
+                val = Path(file_path).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise MmiError("POLICY_DENIED", f"cannot read secret file for {name}") from exc
+            if not val:
+                raise MmiError("POLICY_DENIED", f"secret file for {name} is empty") from None
+            return val
+        eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip()
+        inline = os.environ.get(name, "").strip()
+        if inline and eff_profile == "production":
+            raise MmiError("POLICY_DENIED", f"{name} must be provided via {name}_FILE in production") from None
+        return inline
+    except Exception as exc:
+        raise MmiError("POLICY_DENIED", f"invalid secret configuration for {name}: {exc}") from exc
+
+
+def load_key_ring_from_env(*, profile: str | None = None) -> tuple[dict[str, bytes], str] | None:
+    """Load AES-256 keyring from `<NAME>_FILE` or non-production env (`AIAGENT_MMI_ARTIFACT_KEYS` / `_KEY`)."""
+    raw_json = _read_secret_value("AIAGENT_MMI_ARTIFACT_KEYS", profile=profile)
     if raw_json:
         try:
             doc = json.loads(raw_json)
@@ -47,10 +86,10 @@ def load_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
             keys = {str(k): bytes.fromhex(str(v)) for k, v in dict(doc["keys"]).items()}
         except (ValueError, KeyError, TypeError) as exc:
             raise MmiError("POLICY_DENIED", "invalid MMI artifact keyring") from exc
-        if active not in keys or any(len(v) != 32 for v in keys.values()):
+        if active not in keys or any(len(v) != 32 or not k or len(k.encode("utf-8")) > 64 for k, v in keys.items()):
             raise MmiError("POLICY_DENIED", "invalid MMI artifact keyring sizes")
         return keys, active
-    single = os.environ.get("AIAGENT_MMI_ARTIFACT_KEY", "").strip()
+    single = _read_secret_value("AIAGENT_MMI_ARTIFACT_KEY", profile=profile)
     if single:
         try:
             key = bytes.fromhex(single)
@@ -58,7 +97,10 @@ def load_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
             raise MmiError("POLICY_DENIED", "invalid MMI artifact key") from exc
         if len(key) != 32:
             raise MmiError("POLICY_DENIED", "invalid MMI artifact key length")
-        return {"v1": key}, "v1"
+        version = os.environ.get("AIAGENT_MMI_ARTIFACT_KEY_VERSION", "v1").strip() or "v1"
+        if len(version.encode("utf-8")) > 64:
+            raise MmiError("POLICY_DENIED", "invalid MMI artifact key version")
+        return {version: key}, version
     return None
 
 
@@ -96,10 +138,53 @@ class QuarantineBlobStore:
         self._blobs.mkdir(parents=True, exist_ok=True)
         self._chmod(self._stage, 0o700)
         self._chmod(self._blobs, 0o700)
+        self._chunk_write_lock = threading.Lock()
 
     @property
     def encrypted_at_rest(self) -> bool:
         return self._keys is not None
+
+    @property
+    def active_key_id(self) -> str | None:
+        return self._active_key_id
+
+    @staticmethod
+    def _meta_aad(tenant_id: str, object_id: str, purpose: str) -> bytes:
+        return f"mmi-meta-v1|{tenant_id}|{object_id}|{purpose}".encode()
+
+    def seal_json(self, tenant_id: str, object_id: str, payload: dict[str, Any], *, purpose: str) -> dict[str, Any]:
+        if self._keys is None or self._active_key_id is None:
+            return payload
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        nonce = os.urandom(12)
+        aad = self._meta_aad(tenant_id, object_id, purpose)
+        ct = AESGCM(self._keys[self._active_key_id]).encrypt(nonce, raw, aad)
+        return {
+            "__enc__": _META_ENC_TAG,
+            "kid": self._active_key_id,
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ct": base64.b64encode(ct).decode("ascii"),
+        }
+
+    def unseal_json(self, tenant_id: str, object_id: str, payload: dict[str, Any], *, purpose: str) -> dict[str, Any]:
+        if payload.get("__enc__") != _META_ENC_TAG:
+            return payload
+        if self._keys is None:
+            raise MmiError("POLICY_DENIED", "quarantine encryption key ring is required to read encrypted metadata")
+        kid = str(payload.get("kid") or "")
+        key = self._keys.get(kid)
+        if key is None:
+            raise MmiError("SOURCE_MISMATCH", "unknown metadata encryption key")
+        try:
+            nonce = base64.b64decode(str(payload.get("nonce") or ""), validate=True)
+            ct = base64.b64decode(str(payload.get("ct") or ""), validate=True)
+            raw = AESGCM(key).decrypt(nonce, ct, self._meta_aad(tenant_id, object_id, purpose))
+            decoded = json.loads(raw.decode("utf-8"))
+        except (ValueError, InvalidTag, UnicodeDecodeError) as exc:
+            raise MmiError("SOURCE_MISMATCH", "metadata ciphertext authentication failed") from exc
+        if not isinstance(decoded, dict):
+            raise MmiError("SOURCE_MISMATCH", "decrypted metadata payload is not an object")
+        return decoded
 
     def _seal(self, data: bytes, *, aad: bytes) -> bytes:
         if self._keys is None or self._active_key_id is None:
@@ -187,6 +272,16 @@ class QuarantineBlobStore:
                 existing = self._unseal(target.read_bytes(), aad=aad)
                 if existing != data:
                     raise MmiError("POLICY_DENIED", "chunk replay differs") from None
+            except PermissionError:
+                # Windows sandbox / restricted filesystems may deny hardlink creation.
+                with self._chunk_write_lock:
+                    if target.exists():
+                        existing = self._unseal(target.read_bytes(), aad=aad)
+                        if existing != data:
+                            raise MmiError("POLICY_DENIED", "chunk replay differs") from None
+                    else:
+                        os.replace(temp, target)
+                        self._chmod(target, 0o600)
         finally:
             temp.unlink(missing_ok=True)
         return hashlib.sha256(data).hexdigest()
@@ -347,4 +442,57 @@ class QuarantineBlobStore:
                         removed += 1
             except OSError:
                 continue
+        return removed
+
+    def rotate_blob_key(self, storage_key: str, expected_sha256: str, expected_bytes: int) -> str | None:
+        """Re-encrypt an existing blob under active_key_id after verifying its tag and SHA-256."""
+        if self._keys is None or self._active_key_id is None:
+            return None
+        path = self._resolve(storage_key)
+        plain = self.read(storage_key, expected_sha256, expected_bytes)
+        tenant, fname = storage_key.split("/", 1)
+        artifact_id = fname[:-4]
+        sealed = self._seal(plain, aad=self._blob_aad(tenant, artifact_id, expected_sha256))
+        tmp = path.parent / f".rotate-{artifact_id}.{uuid4().hex}.tmp"
+        try:
+            with tmp.open("wb") as fh:
+                fh.write(sealed)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            self._chmod(path, 0o600)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return self._active_key_id
+
+    def gc_orphan_blobs(
+        self,
+        *,
+        referenced_storage_keys: set[str],
+        active_tenant_ids: set[str] | None = None,
+        grace_seconds: int = 3600,
+    ) -> int:
+        """Remove unreferenced quarantine blobs only after DB verification and grace window."""
+        cutoff = time.time() - max(0, grace_seconds)
+        skip_tenants = active_tenant_ids or set()
+        removed = 0
+        for tenant_dir in self._blobs.iterdir():
+            if not tenant_dir.is_dir():
+                continue
+            tenant_id = tenant_dir.name
+            if tenant_id in skip_tenants or not re.fullmatch(r"[0-9a-f-]{36}", tenant_id):
+                continue
+            for blob_path in tenant_dir.iterdir():
+                if not blob_path.is_file() or blob_path.is_symlink() or not blob_path.name.endswith(".bin"):
+                    continue
+                storage_key = f"{tenant_id}/{blob_path.name}"
+                if not _KEY.fullmatch(storage_key) or storage_key in referenced_storage_keys:
+                    continue
+                try:
+                    if blob_path.stat().st_mtime <= cutoff:
+                        blob_path.unlink(missing_ok=True)
+                        if not blob_path.exists():
+                            removed += 1
+                except OSError:
+                    continue
         return removed

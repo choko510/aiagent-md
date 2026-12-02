@@ -1769,10 +1769,25 @@ class ToolGateway:
         # Command reconciliation may restore only the redacted fields derived
         # from its signature-verified canonical receipt. Other executors keep
         # the original receipt-only reconciliation contract.
+        from .artifact_gen_executor import ArtifactGenToolExecutor
         from .command_dispatch import AuthorizedCommandExecutor
         from .dev_github_executor import DevGitHubPrExecutor
 
-        if isinstance(executor, DevGitHubPrExecutor):
+        if isinstance(executor, ArtifactGenToolExecutor):
+            art_res = answer.get("artifactResult")
+            if (
+                not isinstance(art_res, dict)
+                or set(art_res) != {"artifact", "manifest", "inspection"}
+                or not isinstance(art_res.get("artifact"), dict)
+                or not isinstance(art_res.get("manifest"), dict)
+                or not isinstance(art_res.get("inspection"), dict)
+                or not isinstance(art_res["artifact"].get("artifactId"), str)
+                or not art_res["artifact"]["artifactId"]
+                or answer["receipt"] != "artgen:" + art_res["artifact"]["artifactId"]
+            ):
+                return {"status": "UNKNOWN"}
+            result.update(art_res)
+        elif isinstance(executor, DevGitHubPrExecutor):
             pr_res = answer.get("prResult")
             if (
                 not isinstance(pr_res, dict)

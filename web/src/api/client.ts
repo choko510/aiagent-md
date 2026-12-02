@@ -186,7 +186,10 @@ export type GeneratedArtifactRef = {
   formulasEvaluated: boolean;
   createdAt: string;
   expiresAt: string;
+  retentionExpiresAt?: string | null;
   revokedAt: string | null;
+  metadataEncrypted?: boolean;
+  keyVersion?: string | null;
   downloadUrl: string;
   inspectUrl: string;
 };
@@ -195,8 +198,17 @@ export type GeneratedArtifactCapabilities = {
   enabled: boolean;
   reason: string;
   formats: GeneratedArtifactFormat[];
-  deckBackends: { active: string; deckcraftMcp: string };
+  deckBackends: {
+    active: string;
+    deckcraftMcp: string;
+    deckcraftConfigured?: boolean;
+    fallbackActive?: boolean;
+    visualQaPerformed?: boolean;
+  };
+  visualQaPerformed?: boolean;
+  metadataEncryptionSupported?: boolean;
   encryptedAtRest: boolean;
+  keyVersion?: string | null;
   isolation: string;
 };
 
@@ -212,6 +224,7 @@ export type GeneratedArtifactPreviewResponse = {
     pageCount: number | null;
     formulaCells: Array<{ sheet: string; cell: string; formula: string }>;
     formulasEvaluated: boolean;
+    visualQaPerformed?: boolean;
     fontStatus: string;
     warnings: string[];
     previewKind: string;
