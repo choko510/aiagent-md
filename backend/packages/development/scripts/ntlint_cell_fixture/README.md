@@ -102,6 +102,16 @@ encryption domains and that missing mandatory tests keep the gate closed. It
 does not prove the signed receipt came from a real Cell: the test signs a
 synthetic execution record, and the Provider is the local mock.
 
+To exercise the same Artifact, Adaptive Testing and reviewer path with the
+actual CLI process under the test Supervisor, run `tests/test_ntlint_artifacts_pg.py`
+inside the privileged Supervisor fixture with disposable PostgreSQL and backend
+test dependencies, setting `AIAGENT_NTLINT_CELL_ARTIFACT_E2E=1`,
+`AIAGENT_NTLINT_ARTIFACT_E2E=1`, and `AIAGENT_NTLINT_BRIDGE_FIXTURE=1`.
+The test uses canonical DB execution/session fencing and a staged synthetic Git
+projection, then signs the actual Supervisor result with a test key. Its sender,
+approvals and reviewers are synthetic; it does not use the normal Source Broker
+registration, a real Provider, or a production VM.
+
 ## Test-only Cell bridge
 
 After the images above are built, the following runs the pinned CLI inside the

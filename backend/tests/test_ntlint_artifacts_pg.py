@@ -39,6 +39,115 @@ from test_verified_workspace_pg import verified_setup as _verified_setup  # noqa
 pytestmark = [pytest.mark.pg, pytest.mark.skipif(os.name != "posix", reason="requires POSIX private descriptors")]
 
 
+def _supervised_mock_scan(
+    lifecycle, prepared, ticket, token, grant, binding, descriptor, manifest, receipt, proof, wire
+):
+    """Run the pinned CLI in a disposable Supervisor with a synthetic sender."""
+    import asyncio
+    import io
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aiagent_development.code_intelligence.projection_stage import cell_source_traversal, stage_git_projection
+    from aiagent_gateways.ntlint_bridge import serve_ntlint_bridge
+    from aiagent_gateways.ntlint_channel_dispatch import serve_execution_ntlint_channel
+    from aiagent_sandbox.ntlint_channel import NtlintChannelClient, NtlintChannelContext
+    from aiagent_sandbox.projected_output import projected_output
+    from aiagent_sandbox.supervisor import Limits, Supervisor
+
+    with tempfile.TemporaryDirectory(prefix="ntlint-artifact-cell-", dir="/tmp") as directory:
+        root = Path(directory)
+        os.chown(root, -1, 20001)
+        root.chmod(0o710)
+        source, output = root / "source", root / "output"
+        source.mkdir(mode=0o700)
+        output.mkdir(mode=0o700)
+        supervisor = Supervisor(
+            root / "cells",
+            b"g" * 32,
+            limits=Limits(cpu_s=60, memory_bytes=2 * 1024**3, nproc=64),
+            require_netns=True,
+            cell_uid=20001,
+            cell_gid=20001,
+        )
+        deadline = time.monotonic() + 20
+        with stage_git_projection(
+            source, io.BytesIO(wire), manifest, receipt, proof, manifest.identity, deadline=deadline
+        ) as staged:
+            with cell_source_traversal(source, cell_gid=20001):
+                with projected_output(output, grant, cell_uid=20001, cell_gid=20001) as output_fd:
+
+                    async def exercise():
+                        parent, child = socket.socketpair()
+                        parent.setblocking(False)
+                        bridge_reader, bridge_writer = await asyncio.open_connection(sock=parent)
+                        left, right = socket.socketpair()
+                        left.setblocking(False)
+                        right.setblocking(False)
+                        (sr, sw), (cr, cw) = (
+                            await asyncio.open_connection(sock=left),
+                            await asyncio.open_connection(sock=right),
+                        )
+                        revoked = asyncio.Event()
+                        context = NtlintChannelContext.from_ticket(b"t" * 32, ticket)
+
+                        async def send(body):
+                            request = json.loads(body)
+                            answers = {key: {"type": "noul", "noul": 0.99} for key in request["questions"]}
+                            return json.dumps({"answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0}})
+
+                        remote = asyncio.create_task(
+                            serve_execution_ntlint_channel(
+                                sr,
+                                sw,
+                                lifecycle=lifecycle,
+                                prepared=prepared,
+                                ticket_key=b"t" * 32,
+                                ticket=ticket,
+                                send=send,
+                                active=lambda: True,
+                                revoked=revoked,
+                                deadline=deadline,
+                            )
+                        )
+                        client = NtlintChannelClient(
+                            cr, cw, context, active=lambda: True, revoked=revoked, deadline=deadline
+                        )
+                        bridge = asyncio.create_task(
+                            serve_ntlint_bridge(
+                                bridge_reader,
+                                bridge_writer,
+                                send=client.send,
+                                revoked=revoked,
+                                deadline=deadline,
+                            )
+                        )
+                        try:
+                            result = await supervisor._execute(
+                                token,
+                                descriptor["argv"],
+                                ".",
+                                source_fd=staged.root_fd,
+                                output_fd=output_fd,
+                                output_path=output / prepared.id,
+                                source_cwd=True,
+                                revoked=revoked,
+                                heartbeat_seconds=10,
+                                ntlint_bridge_fd=child.fileno(),
+                            )
+                        finally:
+                            child.close()
+                        await asyncio.wait_for(bridge, 5)
+                        await client.close()
+                        await asyncio.wait_for(remote, 5)
+                        return result
+
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        result = pool.submit(lambda: asyncio.run(exercise())).result(timeout=25)
+    assert result["status"] == "EXITED" and result["exitCode"] == 0
+    return result
+
+
 def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
     setup = request.getfixturevalue("_verified_setup")
     claim, binding_id, old_manifest, git_proof, _, _, parent = setup
@@ -94,7 +203,22 @@ def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
             "failures": 0,
             "complete": True,
         }
-        if os.environ.get("AIAGENT_NTLINT_ARTIFACT_E2E") == "1":
+        if os.environ.get("AIAGENT_NTLINT_CELL_ARTIFACT_E2E") == "1":
+            result = _supervised_mock_scan(
+                lifecycle,
+                prepared,
+                ticket,
+                token,
+                grant,
+                binding,
+                descriptor,
+                manifest,
+                source_receipt,
+                git_proof,
+                wire,
+            )
+            output = result["stdout"]
+        elif os.environ.get("AIAGENT_NTLINT_ARTIFACT_E2E") == "1":
             from test_ntlint_cli_fixture import _run_fixture
 
             cli = _run_fixture(fail=False, source=tmp_path / "repo", target="a.py")
@@ -102,16 +226,17 @@ def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
             output = cli.stdout
         else:
             output = "\n".join(json.dumps(item) for item in (finding, summary))
-        result = {
-            "status": "EXITED",
-            "executionId": prepared.id,
-            "attemptId": prepared.attempt_id,
-            "exitCode": 0,
-            "timedOut": False,
-            "truncated": False,
-            "stdout": output,
-            "stderr": "",
-        }
+        if os.environ.get("AIAGENT_NTLINT_CELL_ARTIFACT_E2E") != "1":
+            result = {
+                "status": "EXITED",
+                "executionId": prepared.id,
+                "attemptId": prepared.attempt_id,
+                "exitCode": 0,
+                "timedOut": False,
+                "truncated": False,
+                "stdout": output,
+                "stderr": "",
+            }
         body, proof = sign_command_receipt(b"r" * 32, grant, binding, descriptor, result)
         artifact = pack_ntlint_report_artifact(body, proof, output)
         validator = NtlintArtifactVerifier(
@@ -301,4 +426,11 @@ def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
         with pytest.raises(ExecutionArtifactError):
             loader(scope, run, snapshot.commit)
 
-    prepared_execution_fixture(dbs, setup, on_prepared=publish, expected_state="PUBLISHED", ntlint_scan=True)
+    toolchain = "b" * 64
+    if os.environ.get("AIAGENT_NTLINT_CELL_ARTIFACT_E2E") == "1":
+        from aiagent_development.ntlint_toolchain import measure_ntlint_toolchain
+
+        toolchain = measure_ntlint_toolchain()
+    prepared_execution_fixture(
+        dbs, setup, on_prepared=publish, expected_state="PUBLISHED", ntlint_scan=True, toolchain_digest=toolchain
+    )
