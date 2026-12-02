@@ -24,6 +24,8 @@ Broker に `ntlint-selected-v1` 投影を追加した。Python、JavaScript/Type
 
 `ntlint.scan` の予約済み Tool Schema と開示要求 builder は project、workspace、snapshot、commit、対象ファイル、Provider、arm、入力量、token/費用/時間上限、recipe/toolchain/image digest を既存 Tool Intent の request hash に束縛する。認証済み owner の承認画面は `bare` でもテスト本文が外部送信される旨と全対象ファイル・上限を表示する。現時点で Tool はどの model profile にも公開せず、入口や egress destination を登録しない。承認 API も `APPROVED` を `NTLINT_UNAVAILABLE` で拒否し、拒否操作のみ可能。これは事前承認の準備であり、budget reservation、資格情報、Sentinel 通信、実スキャンを実装・承認したものではない。
 
+Adaptive Testing は高速テスト成功後、任意に設定された信頼済み診断または scoped Artifact loader から同一 commit の候補を取得できる。未設定・失敗・不完全・古い結果を診断完了とせず、診断結果は必須テストや独立 Review の代替にならない。実行・認可を提供する callback は未構成であり、これは live scan の有効化ではない。
+
 単発送信部品は Typesafe の固定 `/v1/systemone` と既存 Sentinel forward proxy を使い、request body の schema・digest、Credential Broker の owner/version、必須の外部 Authority による承認・予算予約と send fence を要求する。通信後の切断・異常応答・制限超過は UNKNOWN とし、自動再送しない。実際の永続 Authority、Cell bridge と production Credential Broker は未接続で、Tool の egress も未登録。合成 Authority/資格情報/proxy の試験と、実 Sentinel が未認可送信を拒否する DB 試験を実施したが、実 Provider 通信は未実施。公式 [OpenAPI](https://api.typesafe.ai/openapi.json) の `SystemOneRequest`（2026-12-01確認）には入力 token や費用の hard cap 指定項目がなく、`usage` は応答後に返る。概算で事前の強制上限を保証しないため、Provider 契約で保証できる上限と永続 reservation が得られるまで実送信を有効にしない。価格等は [公式料金情報](https://help.typesafe.ai/articles/5187202169-how-much-does-jev-cost) を実行時に再確認する。
 
 2026-12-02 の [API キー公式説明](https://help.typesafe.ai/articles/8310295754-who-can-create-and-manage-api-keys) でもキー単位の支出上限は設定できない。固定 scan recipe は `--cache none` のため、完了した非空レポートに cache hit、0 requests、0 input tokens がある場合は Artifact を拒否する。これは事後検証であり、送信前の上限や通信の証明ではない。

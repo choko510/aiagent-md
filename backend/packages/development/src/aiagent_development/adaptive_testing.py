@@ -15,12 +15,14 @@ import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import Literal
 
 from .code_intelligence.git_reader import GitSnapshot
 from .code_intelligence.impact import impact
 from .code_intelligence.inventory import LOCKS, MANIFESTS, RepositoryInventory
 from .code_intelligence.models import Coverage
 from .contracts import ExecutionEvidence, ExecutionRequest, ProjectScope, RunFence, TaskPlan
+from .ntlint_report import NtlintReport
 from .ports import SandboxExecutionPort
 
 _MANDATORY_FALLBACK_SUFFIXES = frozenset({".sql", ".yml", ".yaml", ".toml", ".json", ".ts", ".tsx"})
@@ -120,6 +122,8 @@ class AdaptiveGateResult:
     overall_passed: bool
     impacted_evidence: tuple[ExecutionEvidence, ...]
     mandatory_evidence: tuple[ExecutionEvidence, ...]
+    semantic_status: Literal["NOT_RUN", "UNAVAILABLE", "INCOMPLETE", "COMPLETE"] = "NOT_RUN"
+    semantic_report: NtlintReport | None = None
 
 
 def _evidence_matches_and_passed(
@@ -220,10 +224,35 @@ class AdaptiveTestingGate:
         *,
         receipt_verifier: ReceiptVerifier | None = None,
         allow_unverified_receipts_for_test: bool = False,
+        semantic_diagnostic: Callable[[ProjectScope, RunFence, str], NtlintReport | None] | None = None,
     ) -> None:
         self._sandbox = sandbox
         self._receipt_verifier = receipt_verifier
         self._allow_unverified_for_test = allow_unverified_receipts_for_test
+        # Trusted integration must enforce approval, scope and budget or load
+        # an already authenticated Artifact. This callback grants no authority.
+        self._semantic_diagnostic = semantic_diagnostic
+
+    def _run_semantic_diagnostic(
+        self, scope: ProjectScope, run: RunFence, target_commit_sha: str | None
+    ) -> tuple[Literal["NOT_RUN", "UNAVAILABLE", "INCOMPLETE", "COMPLETE"], NtlintReport | None]:
+        if self._semantic_diagnostic is None:
+            return "NOT_RUN", None
+        if target_commit_sha is None:
+            return "UNAVAILABLE", None
+        try:
+            candidate = self._semantic_diagnostic(scope, run, target_commit_sha)
+            if candidate is None:
+                return "UNAVAILABLE", None
+            if (
+                isinstance(candidate, NtlintReport)
+                and candidate.source_sha == target_commit_sha
+                and candidate.status in ("REVIEW_REQUIRED", "NO_CANDIDATES")
+            ):
+                return "COMPLETE", candidate
+            return "INCOMPLETE", None
+        except Exception:  # noqa: BLE001 - optional diagnostic cannot suppress required checks
+            return "UNAVAILABLE", None
 
     def run_gate(
         self,
@@ -301,6 +330,11 @@ class AdaptiveTestingGate:
 
         impacted_status = "PASSED" if (impacted_ev and impacted_ok) else "FAILED"
 
+        semantic_status: Literal["NOT_RUN", "UNAVAILABLE", "INCOMPLETE", "COMPLETE"] = "NOT_RUN"
+        semantic_report: NtlintReport | None = None
+        if impacted_status == "PASSED":
+            semantic_status, semantic_report = self._run_semantic_diagnostic(scope, run, target_commit_sha)
+
         mandatory_ok = True
         if run_mandatory:
             for idx, m_target in enumerate(authoritative_mandatory):
@@ -348,4 +382,6 @@ class AdaptiveTestingGate:
             overall_passed=overall_passed,
             impacted_evidence=tuple(impacted_ev),
             mandatory_evidence=tuple(mandatory_ev),
+            semantic_status=semantic_status,
+            semantic_report=semantic_report,
         )

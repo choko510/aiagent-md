@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from aiagent_core.control import FencedOut
+from aiagent_development.adaptive_testing import AdaptiveTestingGate, AdaptiveTestPlan
 from aiagent_development.code_intelligence.git_reader import GitSnapshot
 from aiagent_development.code_intelligence.models import AuthorizedSnapshot
 from aiagent_development.code_intelligence.projection import prepare_projection
@@ -178,6 +179,25 @@ def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
         report = loader(scope, run, snapshot.commit)
         assert report.status == "REVIEW_REQUIRED" and report.findings[0].file == "a.py"
         assert not hasattr(report.findings[0], "subject")
+
+        class PassingMockSandbox(MockSandbox):
+            def execute(self, request):
+                return replace(super().execute(request), test_id=request.test_id)
+
+        adaptive = AdaptiveTestingGate(
+            PassingMockSandbox(), receipt_verifier=lambda _request, _evidence: True, semantic_diagnostic=loader
+        ).run_gate(
+            scope=scope,
+            run=run,
+            plan=TaskPlan("plan", "change", ("unit",), 1),
+            adaptive_plan=AdaptiveTestPlan(("a.py",), ("a.py",), (), False, ()),
+            toolchain_digest="b" * 64,
+            intent_prefix="adaptive",
+            target_commit_sha=snapshot.commit,
+            run_mandatory=False,
+        )
+        assert adaptive.semantic_status == "COMPLETE" and adaptive.semantic_report == report
+        assert adaptive.mandatory_status == "SKIPPED" and not adaptive.overall_passed
         evidence = loader.load_evidence(scope, run, snapshot.commit)
         assert evidence.report == report and evidence.artifact_id == ref.id and evidence.artifact_sha256 == ref.sha256
         assert (evidence.execution_id, evidence.attempt_id) == (prepared.id, prepared.attempt_id)
