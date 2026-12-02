@@ -720,6 +720,40 @@ class DefaultObservationProjectionAdapter:
         policy_raw = merged.get("policy")
         policy = ChangePolicy.from_wire(policy_raw) if isinstance(policy_raw, dict) else ChangePolicy()
 
+        # 0. Direct verified WEX ExtractResult + Artifact Store canonical snapshot (AI-04/05 -> AI-06)
+        if merged.get("wexExtractResult") is not None and (
+            merged.get("wexStoredArtifact") is not None or merged.get("wexStore") is not None
+        ):
+            from aiagent_web_extraction.adapters import to_canonical_observation_snapshot
+            from aiagent_web_extraction.service import OwnerPrincipal
+
+            series_key = self._series_key_from_dict(
+                merged, watch_id=watch_id, tenant_id=tenant_id, owner_user_id=owner_user_id
+            )
+            snap = to_canonical_observation_snapshot(
+                extract_result=merged["wexExtractResult"],
+                owner=OwnerPrincipal(
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                    workspace_id=str(merged.get("workspaceId") or f"ws:{tenant_id}"),
+                ),
+                watch_id=watch_id,
+                watch_definition_revision=watch_definition_revision,
+                series_key=series_key,
+                stored_artifact=merged.get("wexStoredArtifact"),
+                store=merged.get("wexStore"),
+                artifact_id=str(merged["wexArtifactId"])
+                if merged.get("wexArtifactId")
+                else (str(merged["artifactId"]) if merged.get("artifactId") else None),
+                snapshot_id=str(merged["snapshotId"]) if merged.get("snapshotId") else None,
+                observation_id=str(merged["observationId"]) if merged.get("observationId") else None,
+                require_verified_server_artifact=(
+                    provenance == "SERVER_OBSERVATION" and merged.get("provenanceKind") != "USER_PROVIDED"
+                ),
+                now=default_now,
+            )
+            return snap, policy
+
         # 1. WEX observationRecords projection (from aiagent_web_extraction.adapters.to_observation_records)
         wex_records: list[Mapping[str, Any]] | None = None
         if isinstance(merged.get("observationRecords"), list):

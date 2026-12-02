@@ -233,13 +233,14 @@ class _FakeDb:
         return _Ctx()
 
 
-def test_migration_0041_present_and_app_schema_version_41() -> None:
-    assert migrate.APP_SCHEMA_VERSION == 41
+def test_migration_0044_present_and_app_schema_version_at_least_44() -> None:
+    assert migrate.APP_SCHEMA_VERSION >= 44
     migs = migrate.discover()
-    assert migs[-1].version == 41
-    assert migs[-1].name == "intelligence_wex_canonical"
-    assert migs[-1].down is not None and migs[-1].down.exists()
-    up_sql = migs[-1].up.read_text(encoding="utf-8")
+    mig_44 = next((m for m in migs if m.version == 44), None)
+    assert mig_44 is not None
+    assert mig_44.name == "intelligence_wex_canonical"
+    assert mig_44.down is not None and mig_44.down.exists()
+    up_sql = mig_44.up.read_text(encoding="utf-8")
     assert "intel_source_records_ws_uniq" in up_sql
     assert "web_extraction_jobs" in up_sql
     assert "FORCE ROW LEVEL SECURITY" in up_sql

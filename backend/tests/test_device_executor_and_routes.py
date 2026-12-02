@@ -1000,7 +1000,14 @@ def test_production_admin_gate_blocks_management_but_allows_emergency_stop_and_r
 
 
 def test_cross_process_rpc_signed_dispatch_and_receipt_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from pathlib import Path
+
     from aiagent_gateways.device_dispatch import DEVICE_RECEIPT_DOMAIN, RpcDeviceDispatcher
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from backend.device_gateway.relay_rpc import build_device_relay_server
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat

@@ -2720,6 +2720,8 @@ def create_app(
                     crypto=crypto,
                     transport=connector_transport or ForwardProxyConnectorTransport(proxy_url=egress_proxy),
                 )
+                if hasattr(svc, "list_marketplace_provider_summaries"):
+                    return list(svc.list_marketplace_provider_summaries(conn_scope))
                 return list(svc.list_providers(conn_scope))
             except Exception:
                 return []

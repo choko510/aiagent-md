@@ -192,6 +192,7 @@ async def test_api_capabilities_and_gateway_reconcile_lost_ack(monkeypatch: pyte
     )
     from aiagent_artifact_generation.worker import SubprocessArtifactWorker
 
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
     monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ALLOW_IN_DEV", "1")
     client = _make_test_app(tmp_path, profile="development")

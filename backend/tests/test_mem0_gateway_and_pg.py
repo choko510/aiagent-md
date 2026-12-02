@@ -426,11 +426,11 @@ def test_migration_0041_up_down_force_rls_and_grants(
         ).fetchone()
         assert priv is not None and not priv["api_sel"] and not priv["gw_sel"] and not priv["gw_jobs"]
 
-    # Roundtrip down to 40 and back up to 41 cleanly on disposable DB.
+    # Roundtrip down to 46 and back up to 47 cleanly on disposable DB.
     os.environ["AIAGENT_ALLOW_DOWN"] = "1"
     try:
-        assert migrate.down(pg.owner, 40) == [41]
-        assert migrate.up(pg.owner) == [41]
+        assert migrate.down(pg.owner, 46) == [47]
+        assert migrate.up(pg.owner) == [47]
     finally:
         os.environ.pop("AIAGENT_ALLOW_DOWN", None)
 
