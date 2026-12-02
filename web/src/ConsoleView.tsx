@@ -37,6 +37,8 @@ import {
   type IntelligenceStatus,
   type MemoryItem,
   type MemoryRevisionItem,
+  type ModelCatalogItem,
+  type ModelCatalogResponse,
   type NotificationBinding,
   type NotificationIntentItem,
   type SemanticMemoryStatus,
@@ -172,6 +174,8 @@ export default function ConsoleView({
   const [confirmReq, setConfirmReq] = useState<ConfirmRequest | null>(null);
 
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [models, setModels] = useState<ModelCatalogItem[]>([]);
+  const [modelsGatewayConnected, setModelsGatewayConnected] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<FullTaskView | null>(null);
   const [eventsText, setEventsText] = useState("");
@@ -289,6 +293,8 @@ export default function ConsoleView({
     setConfirmReq(null);
     setSession(null);
     setTasks([]);
+    setModels([]);
+    setModelsGatewayConnected(false);
     setSelectedTaskId(null);
     setTaskDetail(null);
     setEventsText("");
@@ -403,11 +409,26 @@ export default function ConsoleView({
         { signal: ctrl.signal },
       ),
       apiFetch<SemanticMemoryStatus>("/v1/memory/semantic/status", { signal: ctrl.signal }),
+      apiFetch<ModelCatalogResponse>("/v1/models", { signal: ctrl.signal }),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes, semRes] =
-      settled;
+    const [
+      tRes,
+      bRes,
+      cRes,
+      wRes,
+      conRes,
+      bindRes,
+      notRes,
+      capRes,
+      devProjRes,
+      devCycRes,
+      connRes,
+      evSubRes,
+      semRes,
+      modRes,
+    ] = settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
     if (cRes.status === "fulfilled") setCampaigns(cRes.value.items);
@@ -435,6 +456,10 @@ export default function ConsoleView({
     }
     if (semRes.status === "fulfilled") {
       setSemanticStatus(semRes.value);
+    }
+    if (modRes.status === "fulfilled") {
+      setModels(Array.isArray(modRes.value.models) ? modRes.value.models : []);
+      setModelsGatewayConnected(Boolean(modRes.value.gatewayConnected));
     }
 
     const partialFailures = settled
@@ -865,6 +890,8 @@ export default function ConsoleView({
             authenticated={Boolean(session?.authenticated)}
             busy={busy}
             tasks={tasks}
+            models={models}
+            modelsGatewayConnected={modelsGatewayConnected}
             selectedTaskId={selectedTaskId}
             taskDetail={taskDetail}
             detailMatchesSelected={detailMatchesSelected}
@@ -875,11 +902,13 @@ export default function ConsoleView({
               setSubTab("browser");
               void selectBrowserSession(sid);
             }}
-            onCreateTask={(goal, profile) =>
+            onCreateTask={(goal, profile, model) =>
               runAction("タスクを投入しました。", async () => {
+                const payload: Record<string, unknown> = { schemaVersion: "1.0", goal, profile };
+                if (model) payload.model = model;
                 const res = await apiFetch<{ taskId: string }>("/v1/tasks", {
                   method: "POST",
-                  body: JSON.stringify({ schemaVersion: "1.0", goal, profile }),
+                  body: JSON.stringify(payload),
                 });
                 await refreshWorkspace();
                 selectTask(res.taskId);

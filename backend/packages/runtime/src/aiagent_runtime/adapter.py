@@ -231,8 +231,27 @@ class DeepAgentsRuntime:
         raw = res.get("tools")
         return [dict(item) for item in raw] if isinstance(raw, list) else []
 
+    def _run_model(self, claim: Claim) -> str:
+        try:
+            with self.db.conn() as c:
+                row = c.execute(
+                    "SELECT allowed_models FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                    (claim.tenant_id, claim.run_id),
+                ).fetchone()
+        except Exception:
+            return self.model
+        if not row:
+            return self.model
+        allowed = [str(m) for m in (row.get("allowed_models") or []) if m]
+        if not allowed:
+            return self.model
+        if self.model in allowed:
+            return self.model
+        return allowed[0]
+
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
-        rc = RunCtx(claim, self.gw, self.model, on_delta)
+        selected_model = self._run_model(claim)
+        rc = RunCtx(claim, self.gw, selected_model, on_delta)
         mcp_specs = await self._load_mcp_tools(rc)
         artifacts = await list_run_multimodal_artifacts(rc)
         connectors_enabled = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower() in {
@@ -268,7 +287,7 @@ class DeepAgentsRuntime:
         except GatewayRejected as e:
             return SegmentOutcome(_CODE_TO_STATUS.get(e.code, "ERROR"), detail=e.code)
         if context_head is not None:
-            rc = RunCtx(claim, self.gw, self.model, on_delta, ContextUse(context_head))
+            rc = RunCtx(claim, self.gw, selected_model, on_delta, ContextUse(context_head))
         extra_tools = [
             *make_mcp_tools(mcp_specs),
             *([STUBS["skill_read"]] if skills else []),

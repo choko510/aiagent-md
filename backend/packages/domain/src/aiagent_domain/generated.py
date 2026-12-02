@@ -244,6 +244,7 @@ class TaskSubmitCommandV1(_Contract):
     schema_version: Annotated[SchemaVersion, Field(alias="schemaVersion")]
     goal: Annotated[str, StringConstraints(min_length=1, max_length=20000)]
     profile: Annotated[str, StringConstraints(pattern='^[a-z][a-z0-9_-]{0,63}$')] | None = None
+    model: Annotated[str, StringConstraints(pattern='^[A-Za-z0-9._:/-]{1,128}$')] | None = None
     deadline_at: Annotated[UtcInstant | None, Field(alias="deadlineAt")] = None
 
 
