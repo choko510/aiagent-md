@@ -16,12 +16,11 @@ import hmac
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from aiagent_core import config
 from aiagent_core.logging import register_secret
@@ -31,6 +30,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import (
+    ConnectorError,
     ConnectorManifest,
     ConnectorScope,
     CredentialAccessError,
@@ -46,7 +46,7 @@ from .store import ConnectorStore
 
 @dataclass(frozen=True)
 class SecretMaterial:
-    """In-memory sealed wrapper; repr/str never reveal token or cookie bytes."""
+    """In-memory sealed wrapper; repr/str never reveal token, client_secret, or cookie bytes."""
 
     credential_type: CredentialType
     _access_token: str = field(default="", repr=False)
@@ -55,9 +55,17 @@ class SecretMaterial:
     _cookies: dict[str, str] = field(default_factory=dict, repr=False)
     header_name: str = "Authorization"
     header_prefix: str = "Bearer "
+    client_id: str = ""
+    _client_secret: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        for val in (self._access_token, self._refresh_token, self._api_key, *self._cookies.values()):
+        for val in (
+            self._access_token,
+            self._refresh_token,
+            self._api_key,
+            self._client_secret,
+            *self._cookies.values(),
+        ):
             if val:
                 register_secret(val)
 
@@ -67,7 +75,7 @@ class SecretMaterial:
     __str__ = __repr__
 
     def to_sealed_json(self) -> bytes:
-        payload = {
+        payload: dict[str, Any] = {
             "credential_type": self.credential_type,
             "access_token": self._access_token,
             "refresh_token": self._refresh_token,
@@ -76,6 +84,10 @@ class SecretMaterial:
             "header_name": self.header_name,
             "header_prefix": self.header_prefix,
         }
+        if self.client_id:
+            payload["client_id"] = self.client_id
+        if self._client_secret:
+            payload["client_secret"] = self._client_secret
         return canonical_json(payload).encode("utf-8")
 
     @classmethod
@@ -89,6 +101,8 @@ class SecretMaterial:
             _cookies={str(k): str(v) for k, v in dict(obj.get("cookies") or {}).items()},
             header_name=str(obj["header_name"]) if obj.get("header_name") is not None else "Authorization",
             header_prefix=str(obj["header_prefix"]) if obj.get("header_prefix") is not None else "Bearer ",
+            client_id=str(obj.get("client_id") or ""),
+            _client_secret=str(obj.get("client_secret") or ""),
         )
 
     def has_refresh_token(self) -> bool:
@@ -96,6 +110,9 @@ class SecretMaterial:
 
     def refresh_token_value(self) -> str:
         return self._refresh_token
+
+    def client_secret_value(self) -> str:
+        return self._client_secret
 
     def egress_headers(self) -> dict[str, str]:
         if self.credential_type == "none":
@@ -133,20 +150,16 @@ class CredentialVaultCrypto:
 
     @classmethod
     def from_env(cls, *, allow_ephemeral_test_key: bool = False) -> CredentialVaultCrypto | None:
-        raw_path = os.environ.get("AIAGENT_CONNECTOR_KEYS_FILE")
-        if raw_path:
-            raw_json = Path(raw_path).read_text(encoding="utf-8")
-            return cls._from_ring_json(raw_json)
-        if config.profile() == "production":
-            return None
         ring_secret = config.secret("AIAGENT_CONNECTOR_KEYS", required=False)
         if ring_secret is not None:
             return cls._from_ring_json(ring_secret.reveal())
         single = config.secret("AIAGENT_CONNECTOR_KEY", required=False)
         if single is not None:
-            kb = bytes.fromhex(single.reveal())
-            register_secret(single.reveal())
-            return cls({"v1": kb}, "v1")
+            raw_hex = single.reveal().strip()
+            kb = bytes.fromhex(raw_hex)
+            register_secret(raw_hex)
+            kv = os.environ.get("AIAGENT_CONNECTOR_KEY_VERSION", "v1").strip() or "v1"
+            return cls({kv: kb}, kv)
         if allow_ephemeral_test_key and config.profile() == "test":
             return cls({"test-v1": secrets.token_bytes(32)}, "test-v1")
         return None
@@ -154,11 +167,32 @@ class CredentialVaultCrypto:
     @classmethod
     def _from_ring_json(cls, raw_json: str) -> CredentialVaultCrypto:
         doc = json.loads(raw_json)
+        if not isinstance(doc, dict) or not isinstance(doc.get("keys"), dict) or not doc.get("active"):
+            raise ValueError("invalid connector keyring JSON")
         active = str(doc["active"])
-        keys = {str(k): bytes.fromhex(str(v)) for k, v in dict(doc["keys"]).items()}
+        keys = {str(k): bytes.fromhex(str(v).strip()) for k, v in dict(doc["keys"]).items()}
         for v in dict(doc["keys"]).values():
-            register_secret(str(v))
+            register_secret(str(v).strip())
         return cls(keys, active)
+
+    @property
+    def key_versions(self) -> tuple[str, ...]:
+        return tuple(self._keys.keys())
+
+    def needs_rekey(self, key_version: str) -> bool:
+        return key_version != self.active_key_id
+
+    def rekey_sealed(
+        self,
+        *,
+        old_key_version: str,
+        nonce: bytes,
+        ciphertext: bytes,
+        old_aad: bytes,
+        new_aad: bytes,
+    ) -> tuple[str, bytes, bytes]:
+        plaintext = self.unseal(old_key_version, nonce, ciphertext, old_aad)
+        return self.seal(plaintext, new_aad, key_version=self.active_key_id)
 
     @staticmethod
     def aad_for_credential(
@@ -215,6 +249,86 @@ class RefreshResult:
     granted_scopes: tuple[str, ...] | None = None
     permanent_revocation: bool = False
     error_code: str | None = None
+    uncertain: bool = False
+    pre_send: bool = False
+
+
+@dataclass(frozen=True)
+class OAuthClientConfig:
+    """OAuth2 client identity and optional sealed secret; repr never leaks client_secret."""
+
+    client_id: str
+    _client_secret: str = field(default="", repr=False)
+    allowed_redirect_uris: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self._client_secret:
+            register_secret(self._client_secret)
+
+    def __repr__(self) -> str:
+        return f"OAuthClientConfig(client_id={self.client_id!r}, has_secret={bool(self._client_secret)})"
+
+    __str__ = __repr__
+
+    def client_secret_value(self) -> str:
+        return self._client_secret
+
+
+def _parse_redirect_uri_list(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(x).strip() for x in raw if isinstance(x, str) and str(x).strip())
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return ()
+        if s.startswith("["):
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return tuple(str(x).strip() for x in parsed if isinstance(x, str) and str(x).strip())
+        return tuple(part.strip() for part in s.split(",") if part.strip())
+    return ()
+
+
+def load_oauth_client_configs_from_env() -> tuple[dict[str, OAuthClientConfig], tuple[str, ...]]:
+    """Load OAuth client_id/client_secret and global redirect URI allowlist from config.secret/env."""
+    clients: dict[str, OAuthClientConfig] = {}
+    raw_clients = config.secret("AIAGENT_CONNECTOR_OAUTH_CLIENTS", required=False)
+    if raw_clients is not None:
+        doc = json.loads(raw_clients.reveal())
+        if not isinstance(doc, dict):
+            raise ValueError("AIAGENT_CONNECTOR_OAUTH_CLIENTS must be a JSON object")
+        for pid, entry in doc.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"AIAGENT_CONNECTOR_OAUTH_CLIENTS[{pid!r}] must be an object")
+            cid = str(entry.get("client_id") or entry.get("clientId") or "").strip()
+            csec = str(entry.get("client_secret") or entry.get("clientSecret") or "")
+            redirs = _parse_redirect_uri_list(entry.get("allowed_redirect_uris") or entry.get("allowedRedirectUris"))
+            if csec:
+                register_secret(csec)
+            clients[str(pid)] = OAuthClientConfig(client_id=cid, _client_secret=csec, allowed_redirect_uris=redirs)
+    global_redirs = _parse_redirect_uri_list(os.environ.get("AIAGENT_CONNECTOR_OAUTH_REDIRECT_URIS", ""))
+    return clients, global_redirs
+
+
+def resolve_oauth_client_for_provider(
+    provider_id: str,
+    *,
+    configured: Mapping[str, OAuthClientConfig] | None = None,
+) -> OAuthClientConfig | None:
+    if configured and provider_id in configured:
+        return configured[provider_id]
+    env_clients, _ = load_oauth_client_configs_from_env()
+    if provider_id in env_clients:
+        return env_clients[provider_id]
+    prefix = f"AIAGENT_CONNECTOR_OAUTH_{provider_id.upper().replace('-', '_')}"
+    cid_sec = config.secret(f"{prefix}_CLIENT_ID", required=False)
+    cid = cid_sec.reveal().strip() if cid_sec is not None else os.environ.get(f"{prefix}_CLIENT_ID", "").strip()
+    csec_obj = config.secret(f"{prefix}_CLIENT_SECRET", required=False)
+    csec = csec_obj.reveal() if csec_obj is not None else ""
+    redirs = _parse_redirect_uri_list(os.environ.get(f"{prefix}_REDIRECT_URIS", ""))
+    if cid or csec or redirs:
+        return OAuthClientConfig(client_id=cid, _client_secret=csec, allowed_redirect_uris=redirs)
+    return None
 
 
 RefreshFn = Callable[[str], Awaitable[RefreshResult]]
@@ -279,6 +393,10 @@ class CredentialBrokerPort(Protocol):
         granted_scopes: tuple[str, ...] | None = None,
         expires_at: str | None = None,
     ) -> CredentialRefMetadata: ...
+
+    def rotate_vault_key(self, scope: ConnectorScope, credential_ref: str) -> CredentialRefMetadata: ...
+
+    def oauth_client_for_credential(self, scope: ConnectorScope, credential_ref: str) -> OAuthClientConfig | None: ...
 
     def revoke(self, scope: ConnectorScope, credential_ref: str) -> CredentialRefMetadata | None: ...
 
@@ -362,6 +480,14 @@ class RefusingConnectorCredentialBroker:
     ) -> CredentialRefMetadata:
         del scope, credential_ref, material, expected_version, granted_scopes, expires_at
         raise CredentialAccessError("UNAVAILABLE", "credential broker not wired", http_status=503)
+
+    def rotate_vault_key(self, scope: ConnectorScope, credential_ref: str) -> CredentialRefMetadata:
+        del scope, credential_ref
+        raise CredentialAccessError("UNAVAILABLE", "credential broker not wired", http_status=503)
+
+    def oauth_client_for_credential(self, scope: ConnectorScope, credential_ref: str) -> OAuthClientConfig | None:
+        del scope, credential_ref
+        return None
 
     def revoke(self, scope: ConnectorScope, credential_ref: str) -> CredentialRefMetadata | None:
         del scope, credential_ref
@@ -567,8 +693,10 @@ class VaultConnectorCredentialBroker:
     ) -> CredentialStatus:
         lock = self._lock_for(scope, credential_ref)
         async with lock:
-            meta, material = self._load_refresh_token(scope, credential_ref)
-            if meta.secret_version != expected_version and meta.state == "ACTIVE":
+            slot_state, meta, nonce, ct = self.store.claim_refresh_slot(
+                scope, credential_ref, expected_version=expected_version
+            )
+            if slot_state == "ALREADY_ROTATED":
                 moment = now or datetime.now(UTC)
                 if meta.expires_at is None or parse_iso_datetime(meta.expires_at, field_name="expires_at") > moment:
                     # Another concurrent worker already completed the refresh for this generation.
@@ -581,14 +709,92 @@ class VaultConnectorCredentialBroker:
                         secret_version=meta.secret_version,
                         expires_at=meta.expires_at,
                     )
+                raise CredentialAccessError(
+                    "CREDENTIAL_VERSION_CONFLICT", "credential version mismatch", http_status=409
+                )
+            if nonce is None or ct is None:
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="AUTH_REQUIRED",
+                    bump_version=True,
+                )
+                raise CredentialAccessError("AUTH_REQUIRED", "missing credential payload", http_status=401)
+            aad = self.crypto.aad_for_credential(
+                scope,
+                meta.credential_ref,
+                meta.provider_id,
+                meta.bound_origin,
+                meta.key_version,
+                meta.secret_version,
+            )
+            plaintext = self.crypto.unseal(meta.key_version, nonce, ct, aad)
+            material = SecretMaterial.from_sealed_json(plaintext)
             if not material.has_refresh_token():
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="AUTH_REQUIRED",
+                    bump_version=True,
+                )
                 return CredentialStatus(
                     available=False,
                     status="AUTH_REQUIRED",
                     credential_ref=meta.credential_ref,
                     reason_code="NO_REFRESH_TOKEN",
                 )
-            result = await refresh_fn(material.refresh_token_value())
+            try:
+                result = await refresh_fn(material.refresh_token_value())
+            except CredentialAccessError as exc:
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="ACTIVE",
+                    bump_version=False,
+                )
+                return CredentialStatus(
+                    available=False,
+                    status="AUTH_REQUIRED",
+                    credential_ref=meta.credential_ref,
+                    reason_code=exc.code,
+                )
+            except Exception as exc:
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="AUTH_REQUIRED",
+                    bump_version=True,
+                )
+                err_code = getattr(exc, "code", None) or "REFRESH_OUTCOME_UNKNOWN"
+                return CredentialStatus(
+                    available=False,
+                    status="UNKNOWN",
+                    credential_ref=meta.credential_ref,
+                    reason_code=str(err_code),
+                )
+            if result.uncertain:
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="AUTH_REQUIRED",
+                    bump_version=True,
+                )
+                return CredentialStatus(
+                    available=False,
+                    status="UNKNOWN",
+                    credential_ref=meta.credential_ref,
+                    reason_code=result.error_code or "REFRESH_OUTCOME_UNKNOWN",
+                )
             if not result.ok or not result.access_token:
                 if result.permanent_revocation:
                     self.revoke(scope, credential_ref)
@@ -598,6 +804,29 @@ class VaultConnectorCredentialBroker:
                         credential_ref=meta.credential_ref,
                         reason_code=result.error_code or "AUTH_REVOKED",
                     )
+                if result.pre_send:
+                    self.store.cas_set_credential_state(
+                        scope,
+                        credential_ref,
+                        expected_version=meta.secret_version,
+                        expected_states=frozenset({"ROTATING"}),
+                        target_state="ACTIVE",
+                        bump_version=False,
+                    )
+                    return CredentialStatus(
+                        available=False,
+                        status="UNAVAILABLE",
+                        credential_ref=meta.credential_ref,
+                        reason_code=result.error_code or "REFRESH_PRE_SEND_FAILED",
+                    )
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="AUTH_REQUIRED",
+                    bump_version=True,
+                )
                 return CredentialStatus(
                     available=False,
                     status="AUTH_REQUIRED",
@@ -606,6 +835,14 @@ class VaultConnectorCredentialBroker:
                 )
             next_scopes = result.granted_scopes if result.granted_scopes is not None else meta.granted_scopes
             if not set(next_scopes).issubset(set(meta.granted_scopes)):
+                self.store.cas_set_credential_state(
+                    scope,
+                    credential_ref,
+                    expected_version=meta.secret_version,
+                    expected_states=frozenset({"ROTATING"}),
+                    target_state="AUTH_REQUIRED",
+                    bump_version=True,
+                )
                 raise CredentialAccessError(
                     "EXCESSIVE_OAUTH_SCOPE", "refresh attempted to widen scopes", http_status=403
                 )
@@ -615,15 +852,36 @@ class VaultConnectorCredentialBroker:
                 _refresh_token=result.refresh_token or material.refresh_token_value(),
                 header_name=material.header_name,
                 header_prefix=material.header_prefix,
+                client_id=material.client_id,
+                _client_secret=material.client_secret_value(),
             )
-            rotated = self.rotate(
-                scope,
-                credential_ref,
-                new_material,
-                expected_version=meta.secret_version,
-                granted_scopes=next_scopes,
-                expires_at=result.expires_at,
-            )
+            try:
+                rotated = self.rotate(
+                    scope,
+                    credential_ref,
+                    new_material,
+                    expected_version=meta.secret_version,
+                    granted_scopes=next_scopes,
+                    expires_at=result.expires_at,
+                )
+            except ConnectorError as exc:
+                if exc.code == "AUTH_REVOKED":
+                    return CredentialStatus(
+                        available=False,
+                        status="REVOKED",
+                        credential_ref=meta.credential_ref,
+                        reason_code="AUTH_REVOKED",
+                    )
+                if exc.code == "CREDENTIAL_VERSION_CONFLICT":
+                    latest = self.store.get_sealed_credential(scope, credential_ref)
+                    if latest is not None and latest[0].state == "REVOKED":
+                        return CredentialStatus(
+                            available=False,
+                            status="REVOKED",
+                            credential_ref=meta.credential_ref,
+                            reason_code="AUTH_REVOKED",
+                        )
+                raise
             return CredentialStatus(
                 available=True,
                 status="ACTIVE",
@@ -725,6 +983,53 @@ class VaultConnectorCredentialBroker:
             sealed_ciphertext=ciphertext,
         )
 
+    def rotate_vault_key(self, scope: ConnectorScope, credential_ref: str) -> CredentialRefMetadata:
+        """Re-seal an active credential under `crypto.active_key_id` using CAS version bump."""
+        loaded = self.store.get_sealed_credential(scope, credential_ref)
+        if loaded is None:
+            raise CredentialAccessError("CREDENTIAL_NOT_FOUND", "credential unavailable", http_status=404)
+        meta, nonce, ct = loaded
+        if meta.state == "REVOKED":
+            raise CredentialAccessError("AUTH_REVOKED", "cannot rekey revoked credential", http_status=401)
+        if nonce is None or ct is None:
+            raise CredentialAccessError("AUTH_REQUIRED", "missing credential payload", http_status=401)
+        old_aad = self.crypto.aad_for_credential(
+            scope,
+            meta.credential_ref,
+            meta.provider_id,
+            meta.bound_origin,
+            meta.key_version,
+            meta.secret_version,
+        )
+        material = SecretMaterial.from_sealed_json(self.crypto.unseal(meta.key_version, nonce, ct, old_aad))
+        return self.rotate(
+            scope,
+            credential_ref,
+            material,
+            expected_version=meta.secret_version,
+        )
+
+    def oauth_client_for_credential(self, scope: ConnectorScope, credential_ref: str) -> OAuthClientConfig | None:
+        """Internal egress-time lookup for sealed OAuth client_id/client_secret; never exposed to model/logs."""
+        loaded = self.store.get_sealed_credential(scope, credential_ref)
+        if loaded is None:
+            return None
+        meta, nonce, ct = loaded
+        if meta.state == "REVOKED" or nonce is None or ct is None:
+            return None
+        aad = self.crypto.aad_for_credential(
+            scope,
+            meta.credential_ref,
+            meta.provider_id,
+            meta.bound_origin,
+            meta.key_version,
+            meta.secret_version,
+        )
+        mat = SecretMaterial.from_sealed_json(self.crypto.unseal(meta.key_version, nonce, ct, aad))
+        if not mat.client_id and not mat.client_secret_value():
+            return None
+        return OAuthClientConfig(client_id=mat.client_id, _client_secret=mat.client_secret_value())
+
     def revoke(self, scope: ConnectorScope, credential_ref: str) -> CredentialRefMetadata | None:
         return self.store.revoke_credential_ref(scope, credential_ref)
 
@@ -755,10 +1060,16 @@ class OAuthPkceFlowManager:
         broker: CredentialBrokerPort,
         *,
         state_hmac_key: bytes | None = None,
+        client_configs: Mapping[str, OAuthClientConfig] | None = None,
+        allowed_redirect_uris: Sequence[str] | None = None,
     ) -> None:
         self.store = store
         self.crypto = crypto
         self.broker = broker
+        self._client_configs = dict(client_configs or {})
+        self._extra_redirect_uris = tuple(
+            str(u).strip() for u in (allowed_redirect_uris or ()) if isinstance(u, str) and str(u).strip()
+        )
         if state_hmac_key is not None:
             self._state_key = state_hmac_key
         else:
@@ -790,6 +1101,43 @@ class OAuthPkceFlowManager:
                     http_status=503,
                 )
 
+    def resolve_client_config(self, manifest: ConnectorManifest) -> OAuthClientConfig | None:
+        cfg = resolve_oauth_client_for_provider(manifest.provider_id, configured=self._client_configs)
+        if cfg is not None:
+            return cfg
+        if manifest.oauth_config is not None and manifest.oauth_config.client_id:
+            return OAuthClientConfig(client_id=manifest.oauth_config.client_id)
+        return None
+
+    def effective_redirect_uris(self, manifest: ConnectorManifest) -> tuple[str, ...]:
+        cfg = manifest.oauth_config
+        if cfg is None:
+            return ()
+        allow_insecure = manifest.allow_insecure_for_tests or cfg.allow_insecure_for_tests
+        _, env_global = load_oauth_client_configs_from_env()
+        client_cfg = self.resolve_client_config(manifest)
+        candidates = (
+            list(cfg.allowed_redirect_uris)
+            + list(self._extra_redirect_uris)
+            + list(env_global)
+            + (list(client_cfg.allowed_redirect_uris) if client_cfg is not None else [])
+        )
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in candidates:
+            if not raw or raw in seen:
+                continue
+            ru = urlsplit(raw)
+            if ru.fragment or ru.username or ru.password:
+                continue
+            try:
+                normalize_origin_parts(f"{ru.scheme}://{ru.netloc}", allow_insecure_for_tests=allow_insecure)
+            except ConnectorError:
+                continue
+            seen.add(raw)
+            out.append(raw)
+        return tuple(out)
+
     def _state_mac(self, scope: ConnectorScope, provider_id: str, nonce: str) -> str:
         msg = f"{scope.tenant_id}|{scope.owner_user_id}|{scope.workspace_id}|{provider_id}|{nonce}".encode()
         return hmac.new(self._state_key, msg, hashlib.sha256).hexdigest()
@@ -806,7 +1154,8 @@ class OAuthPkceFlowManager:
         cfg = manifest.oauth_config
         if cfg is None:
             raise CredentialAccessError("OAUTH_NOT_CONFIGURED", "provider does not support OAuth", http_status=400)
-        if redirect_uri not in cfg.allowed_redirect_uris:
+        allowed_redirects = self.effective_redirect_uris(manifest)
+        if redirect_uri not in allowed_redirects:
             raise CredentialAccessError(
                 "INVALID_REDIRECT_URI", "redirect_uri not in manifest allowlist", http_status=400
             )
@@ -839,16 +1188,18 @@ class OAuthPkceFlowManager:
             key_version=key_ver,
             expires_at=expires_at,
         )
-        qs = urlencode(
-            {
-                "response_type": "code",
-                "redirect_uri": redirect_uri,
-                "scope": " ".join(requested_scopes),
-                "state": state,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            }
-        )
+        auth_params: dict[str, str] = {
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "scope": " ".join(requested_scopes),
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        client_cfg = self.resolve_client_config(manifest)
+        if client_cfg is not None and client_cfg.client_id:
+            auth_params["client_id"] = client_cfg.client_id
+        qs = urlencode(auth_params)
         return {
             "providerId": manifest.provider_id,
             "authorizationUrl": f"{cfg.authorization_url}?{qs}",
@@ -873,7 +1224,8 @@ class OAuthPkceFlowManager:
         cfg = manifest.oauth_config
         if cfg is None:
             raise CredentialAccessError("OAUTH_NOT_CONFIGURED", "provider does not support OAuth", http_status=400)
-        if redirect_uri not in cfg.allowed_redirect_uris:
+        allowed_redirects = self.effective_redirect_uris(manifest)
+        if redirect_uri not in allowed_redirects:
             raise CredentialAccessError("INVALID_REDIRECT_URI", "redirect_uri not in allowlist", http_status=400)
         if not code or not code.strip():
             raise CredentialAccessError("INVALID_OAUTH_CODE", "authorization code required", http_status=400)
@@ -942,10 +1294,13 @@ class OAuthPkceFlowManager:
         if isinstance(expires_in, (int, float)) and expires_in > 0:
             expires_at = (datetime.now(UTC) + timedelta(seconds=float(expires_in))).isoformat().replace("+00:00", "Z")
 
+        client_cfg = self.resolve_client_config(manifest)
         material = SecretMaterial(
             credential_type="oauth2",
             _access_token=access_token,
             _refresh_token=refresh_token,
+            client_id=client_cfg.client_id if client_cfg is not None else "",
+            _client_secret=client_cfg.client_secret_value() if client_cfg is not None else "",
         )
         return self.broker.store_secret(
             scope,

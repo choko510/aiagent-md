@@ -62,6 +62,18 @@ def _raise_connector_http(exc: ConnectorError) -> None:
     ) from None
 
 
+def _bind_permit_issuer(
+    issuer: Any,
+    scope: ConnectorScope,
+    provider_id: str,
+    operation: str,
+) -> PermitIssuer:
+    bind_fn = getattr(issuer, "bind", None)
+    if callable(bind_fn):
+        return bind_fn(scope, provider_id, operation)  # type: ignore[no-any-return]
+    return issuer  # type: ignore[no-any-return]
+
+
 def register_connector_routes(
     app: FastAPI,
     *,
@@ -70,7 +82,7 @@ def register_connector_routes(
     egress_proxy: str | None = None,
     connector_service: ConnectorService | None = None,
     connector_transport: ConnectorEgressTransport | None = None,
-    connector_permit_issuer: PermitIssuer | None = None,
+    connector_permit_issuer: Any = None,
     static_manifests: tuple[ConnectorManifest, ...] = BUILTIN_STATIC_MANIFESTS,
 ) -> None:
     """Register `/v1/connectors/...` routes without disturbing MCP/Skills/Development routes."""
@@ -307,7 +319,7 @@ def register_connector_routes(
                 state=str(body.get("state") or ""),
                 code=str(body.get("code") or ""),
                 redirect_uri=str(body.get("redirectUri") or ""),
-                permit_issuer=connector_permit_issuer,
+                permit_issuer=_bind_permit_issuer(connector_permit_issuer, conn_scope, provider_id, "oauth_exchange"),
             )
         except ConnectorError as exc:
             _raise_connector_http(exc)
@@ -347,7 +359,10 @@ def register_connector_routes(
                 provider_id=provider_id,
                 operation_id=eff_op_id,
                 arguments=op_args,
-                permit_issuer=connector_permit_issuer,
+                permit_issuer=_bind_permit_issuer(connector_permit_issuer, conn_scope, provider_id, "connection_test"),
+                refresh_permit_issuer=_bind_permit_issuer(
+                    connector_permit_issuer, conn_scope, provider_id, "oauth_refresh"
+                ),
             )
         except ConnectorError as exc:
             _raise_connector_http(exc)

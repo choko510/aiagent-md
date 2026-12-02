@@ -30,7 +30,7 @@ from aiagent_mcp_adapter.contracts import (
     ToolEntry,
     ToolRef,
 )
-from aiagent_mcp_adapter.credentials import RefusingCredentialBroker
+from aiagent_mcp_adapter.credentials import CredentialBroker, RefusingCredentialBroker
 from aiagent_mcp_adapter.egress import EgressTarget, ForwardProxyEgress
 from aiagent_mcp_adapter.errors import ErrorCode, McpError
 from aiagent_mcp_adapter.normalization import normalize_result, result_fingerprint
@@ -39,6 +39,7 @@ from aiagent_mcp_adapter.schema_validation import clone_arguments, compile_schem
 from aiagent_mcp_adapter.sdk_transport import SdkStreamableHttpTransport
 from aiagent_mcp_adapter.session_manager import SessionManager
 from aiagent_mcp_adapter.telemetry import InMemoryTelemetry, TelemetrySink
+from aiagent_mcp_adapter.transport import Credential
 
 from .executors import Destination, ExecutorFailed, ExecutorUnknown
 
@@ -370,7 +371,212 @@ class SentinelControlPermitIssuer:
         )
 
 
-def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
+def mcp_vault_crypto_from_env() -> Any:
+    """Load AEAD keyring for MCP credentials when explicitly configured (supports *_FILE in production)."""
+    from aiagent_connectors.credentials import CredentialVaultCrypto
+    from aiagent_core import config
+    from aiagent_core.logging import register_secret
+
+    for ring_var in ("AIAGENT_MCP_KEYS", "AIAGENT_CONNECTOR_KEYS"):
+        ring_secret = config.secret(ring_var, required=False)
+        if ring_secret is not None:
+            return CredentialVaultCrypto._from_ring_json(ring_secret.reveal())
+    for single_var, ver_var in (
+        ("AIAGENT_MCP_KEY", "AIAGENT_MCP_KEY_VERSION"),
+        ("AIAGENT_CONNECTOR_KEY", "AIAGENT_CONNECTOR_KEY_VERSION"),
+    ):
+        single = config.secret(single_var, required=False)
+        if single is not None:
+            raw_hex = single.reveal().strip()
+            kb = bytes.fromhex(raw_hex)
+            register_secret(raw_hex)
+            kv = os.environ.get(ver_var, "v1").strip() or "v1"
+            return CredentialVaultCrypto({kv: kb}, kv)
+    return None
+
+
+class VaultMcpCredentialBroker:
+    """AEAD DB/Vault-backed MCP Credential Broker reading/sealing `agent.mcp_credential_refs`."""
+
+    def __init__(self, db: Any, crypto: Any) -> None:
+        self.db = db
+        self.crypto = crypto
+
+    @staticmethod
+    def _aad(
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        credential_binding_ref: str,
+        provider_id: str,
+        auth_mode: str,
+        header_name: str,
+        bound_origin: str,
+        key_version: str,
+        credential_version: int,
+    ) -> bytes:
+        return (
+            f"mcp-cred-v1|{tenant_id}|{owner_user_id}|{credential_binding_ref}|"
+            f"{provider_id}|{auth_mode}|{header_name}|{bound_origin}|{key_version}|{credential_version}"
+        ).encode()
+
+    @staticmethod
+    def _expected_header(provider: ProviderConfig) -> str:
+        return provider.credential_header or ("Authorization" if provider.auth_mode == "bearer" else "")
+
+    def store_credential(
+        self,
+        provider: ProviderConfig,
+        secret_value: str,
+        *,
+        expires_at: str | None = None,
+    ) -> None:
+        from aiagent_core.logging import register_secret
+
+        if provider.auth_mode == "none" or not provider.credential_binding_ref or not secret_value:
+            raise McpError(ErrorCode.CONFIG_INVALID, "invalid_mcp_credential_binding")
+        register_secret(secret_value)
+        header_name = self._expected_header(provider)
+        bound_origin = provider.endpoint_origin.origin
+        kv = self.crypto.active_key_id
+        aad = self._aad(
+            tenant_id=provider.tenant_id,
+            owner_user_id=provider.owner_user_id,
+            credential_binding_ref=provider.credential_binding_ref,
+            provider_id=provider.provider_id,
+            auth_mode=provider.auth_mode,
+            header_name=header_name,
+            bound_origin=bound_origin,
+            key_version=kv,
+            credential_version=provider.credential_version,
+        )
+        plaintext = json.dumps({"secret": secret_value}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        key_ver, nonce, ct = self.crypto.seal(plaintext, aad, key_version=kv)
+        with self.db.tx(tenant=provider.tenant_id) as c:
+            existing = c.execute(
+                "SELECT state FROM agent.mcp_credential_refs"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s FOR UPDATE",
+                (provider.tenant_id, provider.owner_user_id, provider.credential_binding_ref),
+            ).fetchone()
+            if existing is not None and existing["state"] == "REVOKED":
+                raise McpError(ErrorCode.POLICY_DENIED, "credential_revoked")
+            c.execute(
+                "INSERT INTO agent.mcp_credential_refs(tenant_id, owner_user_id, credential_binding_ref, provider_id,"
+                " auth_mode, header_name, bound_origin, credential_version, key_version, sealed_nonce,"
+                " sealed_ciphertext, state, expires_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'ACTIVE',%s)"
+                " ON CONFLICT (tenant_id, owner_user_id, credential_binding_ref) DO UPDATE SET"
+                " provider_id=EXCLUDED.provider_id, auth_mode=EXCLUDED.auth_mode, header_name=EXCLUDED.header_name,"
+                " bound_origin=EXCLUDED.bound_origin, credential_version=EXCLUDED.credential_version,"
+                " key_version=EXCLUDED.key_version, sealed_nonce=EXCLUDED.sealed_nonce,"
+                " sealed_ciphertext=EXCLUDED.sealed_ciphertext, state='ACTIVE', expires_at=EXCLUDED.expires_at,"
+                " revoked_at=NULL, updated_at=clock_timestamp()",
+                (
+                    provider.tenant_id,
+                    provider.owner_user_id,
+                    provider.credential_binding_ref,
+                    provider.provider_id,
+                    provider.auth_mode,
+                    header_name,
+                    bound_origin,
+                    provider.credential_version,
+                    key_ver,
+                    nonce,
+                    ct,
+                    expires_at,
+                ),
+            )
+
+    def revoke_credential(self, *, tenant_id: str, owner_user_id: str, credential_binding_ref: str) -> bool:
+        with self.db.tx(tenant=tenant_id) as c:
+            row = c.execute(
+                "UPDATE agent.mcp_credential_refs SET state='REVOKED', credential_version=credential_version+1,"
+                " sealed_nonce=NULL, sealed_ciphertext=NULL, revoked_at=clock_timestamp(), updated_at=clock_timestamp()"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s RETURNING credential_binding_ref",
+                (tenant_id, owner_user_id, credential_binding_ref),
+            ).fetchone()
+        return row is not None
+
+    def _resolve_sync(self, provider: ProviderConfig) -> Credential | None:
+        from datetime import UTC, datetime
+
+        from aiagent_connectors.contracts import CredentialAccessError
+        from aiagent_core.logging import register_secret
+
+        if provider.auth_mode == "none":
+            return None
+        if not provider.credential_binding_ref:
+            raise McpError(ErrorCode.CREDENTIAL_UNAVAILABLE, "credential_binding_ref_missing")
+        with self.db.tx(tenant=provider.tenant_id) as c:
+            row = c.execute(
+                "SELECT provider_id, auth_mode, header_name, bound_origin, credential_version,"
+                " key_version, sealed_nonce, sealed_ciphertext, state, expires_at"
+                " FROM agent.mcp_credential_refs"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s",
+                (provider.tenant_id, provider.owner_user_id, provider.credential_binding_ref),
+            ).fetchone()
+        if row is None:
+            raise McpError(ErrorCode.CREDENTIAL_UNAVAILABLE, "credential_not_found")
+        if str(row["provider_id"]) != provider.provider_id:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "credential_provider_mismatch")
+        if str(row["auth_mode"]) != provider.auth_mode:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "credential_auth_mode_mismatch")
+        expected_header = self._expected_header(provider)
+        if str(row["header_name"]) != expected_header:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "credential_header_mismatch")
+        if str(row["bound_origin"]) != provider.endpoint_origin.origin:
+            raise McpError(ErrorCode.BINDING_MISMATCH, "credential_origin_mismatch")
+        if str(row["state"]) == "REVOKED":
+            raise McpError(ErrorCode.POLICY_DENIED, "credential_revoked")
+        if str(row["state"]) != "ACTIVE" or row["sealed_nonce"] is None or row["sealed_ciphertext"] is None:
+            raise McpError(ErrorCode.CREDENTIAL_UNAVAILABLE, "credential_unavailable")
+        exp = row.get("expires_at")
+        if exp is not None:
+            exp_dt = exp if isinstance(exp, datetime) else datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+            if exp_dt.astimezone(UTC) <= datetime.now(UTC):
+                raise McpError(ErrorCode.CREDENTIAL_STALE, "credential_expired")
+        if int(row["credential_version"]) != provider.credential_version:
+            raise McpError(ErrorCode.CREDENTIAL_STALE, "credential_version_mismatch")
+        aad = self._aad(
+            tenant_id=provider.tenant_id,
+            owner_user_id=provider.owner_user_id,
+            credential_binding_ref=provider.credential_binding_ref,
+            provider_id=provider.provider_id,
+            auth_mode=provider.auth_mode,
+            header_name=expected_header,
+            bound_origin=provider.endpoint_origin.origin,
+            key_version=str(row["key_version"]),
+            credential_version=int(row["credential_version"]),
+        )
+        try:
+            plaintext = self.crypto.unseal(
+                str(row["key_version"]), bytes(row["sealed_nonce"]), bytes(row["sealed_ciphertext"]), aad
+            )
+            doc = json.loads(plaintext.decode("utf-8"))
+            secret_val = str(doc.get("secret") or "")
+        except (CredentialAccessError, UnicodeDecodeError, ValueError) as exc:
+            raise McpError(ErrorCode.CREDENTIAL_UNAVAILABLE, "credential_integrity_failure") from exc
+        if not secret_val:
+            raise McpError(ErrorCode.CREDENTIAL_UNAVAILABLE, "credential_empty")
+        register_secret(secret_val)
+        return Credential(header_name=expected_header, value=secret_val, version=int(row["credential_version"]))
+
+    async def resolve(self, provider: ProviderConfig, *, run_id: str | None = None) -> Credential | None:
+        del run_id
+        if provider.auth_mode == "none":
+            return None
+        return await asyncio.to_thread(self._resolve_sync, provider)
+
+
+def mcp_from_env(
+    db: Any,
+    sentinel: Any = None,
+    *,
+    allow_write_tools: bool = False,
+    write_effect_verifier: WriteEffectVerifier | None = None,
+) -> McpToolExecutor | None:
     """Build the fail-closed read-only MCP executor when `AIAGENT_MCP_ENABLED=1`."""
     from aiagent_core import config
 
@@ -384,6 +590,8 @@ def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires Postgres database connection")
     if sentinel is None:
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires Sentinel authority")
+    if allow_write_tools and write_effect_verifier is None:
+        raise config.ConfigError("allow_write_tools requires an independent write_effect_verifier")
     proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
     if not proxy_url:
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires AIAGENT_EGRESS_PROXY")
@@ -439,7 +647,11 @@ def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
         connect_timeout_s=limits.connect_timeout_s,
     )
     transport = SdkStreamableHttpTransport(egress, permit_issuer=control_issuer)
-    sessions = SessionManager(transport, RefusingCredentialBroker(), limits)
+    vault_crypto = mcp_vault_crypto_from_env()
+    broker: CredentialBroker = (
+        VaultMcpCredentialBroker(db, vault_crypto) if vault_crypto is not None else RefusingCredentialBroker()
+    )
+    sessions = SessionManager(transport, broker, limits)
     return McpToolExecutor(
         store=SnapshotStore(limits),
         sessions=sessions,
@@ -447,6 +659,6 @@ def mcp_from_env(db: Any, sentinel: Any = None) -> McpToolExecutor | None:
         limits=limits,
         telemetry=InMemoryTelemetry(),
         authority=authority,
-        allow_write_tools=False,
-        write_effect_verifier=None,
+        allow_write_tools=allow_write_tools,
+        write_effect_verifier=write_effect_verifier,
     )

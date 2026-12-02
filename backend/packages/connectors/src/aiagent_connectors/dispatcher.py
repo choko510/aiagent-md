@@ -20,7 +20,7 @@ import os
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -54,7 +54,12 @@ from .contracts import (
     redact_url_secrets,
     utc_now_iso,
 )
-from .credentials import CredentialBrokerPort, RefreshResult
+from .credentials import (
+    CredentialBrokerPort,
+    OAuthClientConfig,
+    RefreshResult,
+    resolve_oauth_client_for_provider,
+)
 from .registry import ConnectorRegistry
 from .store import ConnectorStore
 
@@ -157,10 +162,11 @@ class ForwardProxyConnectorTransport:
         if target_origin != expected_origin:
             raise EgressSecurityError("ORIGIN_MISMATCH", "outbound target URL does not match manifest origin")
         proxy_url = self._resolve_proxy_url()
+        effective_identity = "connector_control" if permit.startswith("cc.") else self._identity
         try:
             raw_resp = await send_via_forward_proxy_raw(
                 proxy_url,
-                identity=self._identity,
+                identity=effective_identity,
                 permit=permit,
                 method=method,
                 target_url=target_url,
@@ -514,6 +520,7 @@ class ConnectorDispatcher:
         transport: ConnectorEgressTransport,
         adapters: dict[str, ConnectorAdapterPort],
         rate_limiter: OperationRateLimiter | None = None,
+        oauth_clients: Mapping[str, OAuthClientConfig] | None = None,
     ) -> None:
         self.registry = registry
         self.store = store
@@ -521,6 +528,7 @@ class ConnectorDispatcher:
         self.transport = transport
         self.adapters = dict(adapters)
         self.rate_limiter = rate_limiter or OperationRateLimiter()
+        self._oauth_clients = dict(oauth_clients or {})
 
     async def execute(
         self,
@@ -532,6 +540,7 @@ class ConnectorDispatcher:
         arguments: dict[str, Any],
         initial_permit: str | None = None,
         permit_issuer: PermitIssuer | None = None,
+        refresh_permit_issuer: PermitIssuer | None = None,
     ) -> NormalizedObservation:
         if not ctx.gateway_attested:
             raise ConnectorError("UNATTESTED_EXECUTION", "gateway attestation required", http_status=403)
@@ -597,12 +606,24 @@ class ConnectorDispatcher:
                     manifest=manifest,
                     credential_ref=cred_ref,
                     expected_version=cred_status.secret_version,
-                    permit_issuer=permit_issuer,
+                    permit_issuer=refresh_permit_issuer or permit_issuer,
                 )
             if not cred_status.available:
+                if cred_status.status == "REVOKED":
+                    raise CredentialAccessError("AUTH_REVOKED", "credential revoked", http_status=401)
                 obs_status: ObservationStatus = (
-                    "unavailable" if cred_status.status == "UNAVAILABLE" else "auth_required"
+                    "unavailable"
+                    if cred_status.status == "UNAVAILABLE"
+                    else ("uncertain" if cred_status.status == "UNKNOWN" else "auth_required")
                 )
+                if cred_status.status == "UNKNOWN" and conn is not None:
+                    self.store.update_connection_health(
+                        scope,
+                        manifest.provider_id,
+                        status="auth_required",
+                        last_error_code=cred_status.reason_code or "REFRESH_OUTCOME_UNKNOWN",
+                        last_health_at=now_iso,
+                    )
                 return self._fail_closed_observation(
                     manifest=manifest,
                     op=op,
@@ -674,7 +695,13 @@ class ConnectorDispatcher:
             seen_urls.add(target_url)
             last_url = target_url
 
-            resp, permit_used, refreshed_once, rate_limited_retry = await self._execute_single_page_with_retry(
+            (
+                resp,
+                permit_used,
+                refreshed_once,
+                rate_limited_retry,
+                refresh_failed_status,
+            ) = await self._execute_single_page_with_retry(
                 scope=scope,
                 manifest=manifest,
                 op=op,
@@ -690,8 +717,30 @@ class ConnectorDispatcher:
                 initial_permit=initial_permit,
                 initial_permit_used=permit_used,
                 permit_issuer=permit_issuer,
+                refresh_permit_issuer=refresh_permit_issuer,
                 refreshed_once=refreshed_once,
             )
+
+            if refresh_failed_status is not None:
+                if refresh_failed_status.status == "REVOKED":
+                    raise CredentialAccessError("AUTH_REVOKED", "credential revoked", http_status=401)
+                if refresh_failed_status.status == "UNKNOWN":
+                    if conn is not None:
+                        self.store.update_connection_health(
+                            scope,
+                            manifest.provider_id,
+                            status="auth_required",
+                            last_error_code=refresh_failed_status.reason_code or "REFRESH_OUTCOME_UNKNOWN",
+                            last_health_at=utc_now_iso(),
+                        )
+                    return self._fail_closed_observation(
+                        manifest=manifest,
+                        op=op,
+                        fetched_at=utc_now_iso(),
+                        status="uncertain",
+                        error_code=refresh_failed_status.reason_code or "REFRESH_OUTCOME_UNKNOWN",
+                        source_url=last_url,
+                    )
 
             if rate_limited_retry is not None:
                 if pages_fetched == 0:
@@ -872,8 +921,9 @@ class ConnectorDispatcher:
         initial_permit: str | None,
         initial_permit_used: bool,
         permit_issuer: PermitIssuer | None,
+        refresh_permit_issuer: PermitIssuer | None = None,
         refreshed_once: bool,
-    ) -> tuple[HttpTransportResponse, bool, bool, float | None]:
+    ) -> tuple[HttpTransportResponse, bool, bool, float | None, Any]:
         idempotent_ro = op.read_only and op.method in ("GET", "HEAD")
         max_retries = op.rate_limit.max_retries if idempotent_ro else 0
         permit_used = initial_permit_used
@@ -967,13 +1017,14 @@ class ConnectorDispatcher:
                         cur_body = None
                     continue
 
+                eff_refresh_issuer = refresh_permit_issuer or permit_issuer
                 if (
                     resp.status == 401
                     and not cur_refreshed
                     and cred_ref is not None
                     and op.credential_type == "oauth2"
                     and manifest.oauth_config is not None
-                    and permit_issuer is not None
+                    and eff_refresh_issuer is not None
                 ):
                     cur_refreshed = True
                     refreshed = await self._refresh_oauth_via_egress(
@@ -981,11 +1032,11 @@ class ConnectorDispatcher:
                         manifest=manifest,
                         credential_ref=cred_ref,
                         expected_version=cred_version,
-                        permit_issuer=permit_issuer,
+                        permit_issuer=eff_refresh_issuer,
                     )
                     if refreshed.available:
                         continue
-                    return resp, permit_used, cur_refreshed, None
+                    return resp, permit_used, cur_refreshed, None, refreshed
 
                 if resp.status == 429:
                     retry_after = parse_retry_after_s(resp.header("retry-after"), cap_s=op.rate_limit.retry_after_cap_s)
@@ -1004,14 +1055,14 @@ class ConnectorDispatcher:
                     ):
                         await asyncio.sleep(delay)
                         break
-                    return resp, permit_used, cur_refreshed, delay
+                    return resp, permit_used, cur_refreshed, delay, None
 
                 if resp.status >= 500 and idempotent_ro and attempt < max_retries:
                     backoff = min(0.2 * (2**attempt), op.rate_limit.retry_after_cap_s)
                     if backoff < (rem_deadline_s - (time.monotonic() - start_mon) - 0.05):
                         await asyncio.sleep(backoff)
                         break
-                return resp, permit_used, cur_refreshed, None
+                return resp, permit_used, cur_refreshed, None, None
             else:
                 raise EgressSecurityError("TOO_MANY_REDIRECTS", "redirect limit exceeded")
 
@@ -1040,13 +1091,22 @@ class ConnectorDispatcher:
         token_path = f"{u.path or '/'}?{u.query}" if u.query else (u.path or "/")
         host_hdr = _format_host_header(scheme, host, port)
 
+        client_cfg = resolve_oauth_client_for_provider(manifest.provider_id, configured=self._oauth_clients)
+        if client_cfg is None and hasattr(self.broker, "oauth_client_for_credential"):
+            client_cfg = self.broker.oauth_client_for_credential(scope, credential_ref)
+        client_id = client_cfg.client_id if client_cfg is not None else (oauth_cfg.client_id or "")
+        client_secret = client_cfg.client_secret_value() if client_cfg is not None else ""
+
         async def _do_refresh(refresh_token: str) -> RefreshResult:
-            form_bytes = urlencode(
-                {
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_token,
-                }
-            ).encode("utf-8")
+            form_fields: dict[str, str] = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }
+            if client_id:
+                form_fields["client_id"] = client_id
+            if client_secret:
+                form_fields["client_secret"] = client_secret
+            form_bytes = urlencode(form_fields).encode("utf-8")
             dest = EgressDestination(
                 scheme=scheme,
                 host=host,
@@ -1055,21 +1115,29 @@ class ConnectorDispatcher:
                 target_path=token_path,
                 body_sha256=sha256_bytes(form_bytes),
             )
-            issued = permit_issuer(dest)
-            if inspect.isawaitable(issued):
-                issued = await issued
-            resp = await self.transport.send(
-                method="POST",
-                target_url=oauth_cfg.token_url,
-                host_header=host_hdr,
-                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-                body=form_bytes,
-                timeout_s=10.0,
-                max_response_bytes=65_536,
-                permit=str(issued),
-                expected_origin=token_origin,
-                allow_insecure_for_tests=manifest.allow_insecure_for_tests or oauth_cfg.allow_insecure_for_tests,
-            )
+            try:
+                issued = permit_issuer(dest)
+                if inspect.isawaitable(issued):
+                    issued = await issued
+                resp = await self.transport.send(
+                    method="POST",
+                    target_url=oauth_cfg.token_url,
+                    host_header=host_hdr,
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                    body=form_bytes,
+                    timeout_s=10.0,
+                    max_response_bytes=65_536,
+                    permit=str(issued),
+                    expected_origin=token_origin,
+                    allow_insecure_for_tests=manifest.allow_insecure_for_tests or oauth_cfg.allow_insecure_for_tests,
+                )
+            except ConnectorError as exc:
+                return RefreshResult(
+                    ok=False,
+                    uncertain=exc.post_send,
+                    pre_send=not exc.post_send,
+                    error_code=exc.code,
+                )
             if resp.status in (400, 401):
                 err_code = "REFRESH_FAILED"
                 permanent = False
@@ -1081,11 +1149,16 @@ class ConnectorDispatcher:
                 except ValueError:
                     pass
                 return RefreshResult(ok=False, permanent_revocation=permanent, error_code=err_code)
+            if resp.status >= 500:
+                return RefreshResult(ok=False, uncertain=True, error_code=f"TOKEN_HTTP_{resp.status}")
             if resp.status >= 400:
                 return RefreshResult(ok=False, error_code=f"TOKEN_HTTP_{resp.status}")
-            doc = json.loads(resp.body.decode("utf-8", "strict"))
+            try:
+                doc = json.loads(resp.body.decode("utf-8", "strict"))
+            except (UnicodeDecodeError, ValueError):
+                return RefreshResult(ok=False, uncertain=True, error_code="INVALID_TOKEN_RESPONSE")
             if not isinstance(doc, dict) or not doc.get("access_token"):
-                return RefreshResult(ok=False, error_code="INVALID_TOKEN_RESPONSE")
+                return RefreshResult(ok=False, uncertain=True, error_code="INVALID_TOKEN_RESPONSE")
             expires_at: str | None = None
             if isinstance(doc.get("expires_in"), (int, float)) and float(doc["expires_in"]) > 0:
                 from datetime import timedelta

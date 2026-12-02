@@ -18,11 +18,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from .contracts import (
     ComplianceSpec,
+    ConnectorError,
     ConnectorManifest,
     ConnectorOperationSpec,
     CredentialType,
     OAuthProviderConfig,
     RateLimitSpec,
+    normalize_origin_parts,
     redact_url_secrets,
 )
 from .dispatcher import ConnectorAdapterPort, ExtractedPage
@@ -51,7 +53,13 @@ def extract_dot_path(obj: Any, path: str | None) -> Any:
     return cur
 
 
-def _extract_next_cursor_from_link(link_header: str | None, *, expected_origin: str, param: str) -> str | None:
+def _extract_next_cursor_from_link(
+    link_header: str | None,
+    *,
+    expected_origin: str,
+    param: str,
+    allow_insecure_for_tests: bool = False,
+) -> str | None:
     if not link_header:
         return None
     for raw_url, rel_val in _LINK_NEXT_RE.findall(link_header):
@@ -59,9 +67,16 @@ def _extract_next_cursor_from_link(link_header: str | None, *, expected_origin: 
         if "next" not in rels:
             continue
         parsed = urlsplit(raw_url)
-        link_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-        if parsed.scheme and parsed.netloc and link_origin != expected_origin:
-            continue
+        if parsed.scheme and parsed.netloc:
+            try:
+                _, _, _, link_origin = normalize_origin_parts(
+                    f"{parsed.scheme}://{parsed.netloc}",
+                    allow_insecure_for_tests=allow_insecure_for_tests,
+                )
+            except ConnectorError:
+                continue
+            if link_origin != expected_origin:
+                continue
         qs = parse_qs(parsed.query)
         vals = qs.get(param)
         if vals:
@@ -244,26 +259,205 @@ class GitHubPublicReadonlyAdapter:
                         "html_url": iss.get("html_url"),
                     }
                 )
+        elif op.operation_id == "get_issue" and isinstance(payload, dict):
+            event_at = _opt_str(payload.get("updated_at") or payload.get("created_at"))
+            user_obj = payload.get("user")
+            raw_labels = payload.get("labels")
+            labels = [
+                str(lb.get("name"))
+                for lb in (raw_labels if isinstance(raw_labels, list) else [])
+                if isinstance(lb, dict) and lb.get("name")
+            ]
+            body_raw = payload.get("body")
+            items.append(
+                {
+                    "id": payload.get("id"),
+                    "number": payload.get("number"),
+                    "title": payload.get("title"),
+                    "state": payload.get("state"),
+                    "author": user_obj.get("login") if isinstance(user_obj, dict) else None,
+                    "labels": labels,
+                    "body": str(body_raw)[:8192] if isinstance(body_raw, str) else None,
+                    "is_pull_request": "pull_request" in payload,
+                    "created_at": _opt_str(payload.get("created_at")),
+                    "updated_at": event_at,
+                    "html_url": payload.get("html_url"),
+                }
+            )
         else:
             missing.append("payload")
 
-        next_page = _extract_next_cursor_from_link(headers.get("link"), expected_origin=manifest.origin, param="page")
+        next_page = _extract_next_cursor_from_link(
+            headers.get("link"),
+            expected_origin=manifest.origin,
+            param="page",
+            allow_insecure_for_tests=manifest.allow_insecure_for_tests,
+        )
         return ExtractedPage(
             items=items,
             next_cursor=next_page,
-            conditions={"provider": "github_public", "read_only": True},
+            conditions={"provider": self.adapter_kind, "read_only": True},
             missing_fields=missing,
             event_at=event_at,
             claim_kind="observed",
         )
 
 
+class GitHubReadonlyAdapter(GitHubPublicReadonlyAdapter):
+    """Authenticated read-only GitHub repo/releases/issues adapter (distinct from `dev_github_pr`)."""
+
+    adapter_kind = "github_readonly"
+
+
 class GoogleDriveReadonlyAdapter(GenericHttpsJsonAdapter):
+    """Read-only Google Drive v3 files metadata adapter (`list_files`, `get_file`)."""
+
     adapter_kind = "google_drive"
+
+    def extract_page(
+        self,
+        manifest: ConnectorManifest,
+        op: ConnectorOperationSpec,
+        payload: Any,
+        *,
+        headers: dict[str, str],
+        fetched_at: str,
+        request_url: str,
+    ) -> ExtractedPage:
+        del headers, fetched_at, request_url
+        if not isinstance(payload, dict):
+            return ExtractedPage(items=[], missing_fields=["payload"], claim_kind="unverified")
+        missing: list[str] = []
+        items: list[dict[str, Any]] = []
+        event_at: str | None = None
+        if op.operation_id == "get_file":
+            mod = _opt_str(payload.get("modifiedTime"))
+            event_at = mod
+            for req_key in ("id", "name", "mimeType"):
+                if payload.get(req_key) is None:
+                    missing.append(req_key)
+            web_link = _opt_str(payload.get("webViewLink"))
+            items.append(
+                {
+                    "id": payload.get("id"),
+                    "name": payload.get("name"),
+                    "mimeType": payload.get("mimeType"),
+                    "modifiedTime": mod,
+                    "size": payload.get("size"),
+                    "trashed": payload.get("trashed"),
+                    "webViewLink": redact_url_secrets(web_link) if web_link else None,
+                }
+            )
+            return ExtractedPage(
+                items=items,
+                next_cursor=None,
+                conditions={"provider": "google_drive", "read_only": True},
+                missing_fields=sorted(set(missing)),
+                event_at=event_at,
+                claim_kind="observed",
+            )
+        if op.operation_id == "list_files":
+            raw_files = payload.get("files")
+            if not isinstance(raw_files, list):
+                return ExtractedPage(items=[], missing_fields=["files"], claim_kind="observed")
+            for f in raw_files:
+                if not isinstance(f, dict):
+                    continue
+                mod = _opt_str(f.get("modifiedTime"))
+                if event_at is None and mod:
+                    event_at = mod
+                web_link = _opt_str(f.get("webViewLink"))
+                items.append(
+                    {
+                        "id": f.get("id"),
+                        "name": f.get("name"),
+                        "mimeType": f.get("mimeType"),
+                        "modifiedTime": mod,
+                        "size": f.get("size"),
+                        "webViewLink": redact_url_secrets(web_link) if web_link else None,
+                    }
+                )
+            return ExtractedPage(
+                items=items,
+                next_cursor=_opt_str(payload.get("nextPageToken")),
+                conditions={"provider": "google_drive", "read_only": True},
+                missing_fields=missing,
+                event_at=event_at,
+                claim_kind="observed",
+            )
+        return super().extract_page(manifest, op, payload, headers={}, fetched_at="", request_url="")
+
+
+_SAFE_GMAIL_HEADERS = frozenset({"subject", "from", "to", "date", "message-id"})
 
 
 class GoogleGmailReadonlyAdapter(GenericHttpsJsonAdapter):
+    """Read-only Google Gmail v1 messages adapter (`list_messages`, `get_message`)."""
+
     adapter_kind = "google_gmail"
+
+    def extract_page(
+        self,
+        manifest: ConnectorManifest,
+        op: ConnectorOperationSpec,
+        payload: Any,
+        *,
+        headers: dict[str, str],
+        fetched_at: str,
+        request_url: str,
+    ) -> ExtractedPage:
+        del headers, fetched_at, request_url
+        if not isinstance(payload, dict):
+            return ExtractedPage(items=[], missing_fields=["payload"], claim_kind="unverified")
+        if op.operation_id == "get_message":
+            msg_payload = payload.get("payload")
+            hdr_list = msg_payload.get("headers") if isinstance(msg_payload, dict) else None
+            safe_headers: dict[str, str] = {}
+            if isinstance(hdr_list, list):
+                for hdr in hdr_list:
+                    if not isinstance(hdr, dict):
+                        continue
+                    hname = str(hdr.get("name") or "").strip()
+                    if hname.lower() in _SAFE_GMAIL_HEADERS and hdr.get("value") is not None:
+                        safe_headers[hname.lower()] = str(hdr["value"])[:512]
+            snippet = payload.get("snippet")
+            label_ids = payload.get("labelIds")
+            return ExtractedPage(
+                items=[
+                    {
+                        "id": payload.get("id"),
+                        "threadId": payload.get("threadId"),
+                        "labelIds": [str(x) for x in label_ids] if isinstance(label_ids, list) else [],
+                        "snippet": str(snippet)[:500] if isinstance(snippet, str) else None,
+                        "internalDate": _opt_str(payload.get("internalDate")),
+                        "headers": safe_headers,
+                    }
+                ],
+                next_cursor=None,
+                conditions={"provider": "google_gmail", "read_only": True},
+                missing_fields=["id"] if payload.get("id") is None else [],
+                event_at=safe_headers.get("date"),
+                claim_kind="observed",
+            )
+        if op.operation_id == "list_messages":
+            raw_msgs = payload.get("messages")
+            items: list[dict[str, Any]] = []
+            if isinstance(raw_msgs, list):
+                for m in raw_msgs:
+                    if isinstance(m, dict):
+                        items.append({"id": m.get("id"), "threadId": m.get("threadId")})
+            return ExtractedPage(
+                items=items,
+                next_cursor=_opt_str(payload.get("nextPageToken")),
+                conditions={
+                    "provider": "google_gmail",
+                    "read_only": True,
+                    "result_size_estimate": payload.get("resultSizeEstimate"),
+                },
+                missing_fields=[],
+                claim_kind="observed",
+            )
+        return super().extract_page(manifest, op, payload, headers={}, fetched_at="", request_url="")
 
 
 class AmazonKeepaReadonlyAdapter:
@@ -543,6 +737,105 @@ def make_https_json_manifest(
     )
 
 
+def _github_readonly_operations(*, credential_type: CredentialType, scope: str) -> tuple[ConnectorOperationSpec, ...]:
+    return (
+        ConnectorOperationSpec(
+            operation_id="get_repo",
+            method="GET",
+            path_pattern="/repos/{owner}/{repo}",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "owner": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "repo": {"type": "string", "minLength": 1, "maxLength": 100},
+                },
+                "required": ["owner", "repo"],
+            },
+            output_schema={"type": "object"},
+            scope=scope,
+            risk_class="read",
+            read_only=True,
+            enabled_by_default=True,
+            credential_type=credential_type,
+            max_pages=1,
+            max_items=1,
+        ),
+        ConnectorOperationSpec(
+            operation_id="list_releases",
+            method="GET",
+            path_pattern="/repos/{owner}/{repo}/releases",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "owner": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "repo": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "per_page": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "required": ["owner", "repo"],
+            },
+            output_schema={"type": "array"},
+            scope=scope,
+            risk_class="read",
+            read_only=True,
+            enabled_by_default=True,
+            credential_type=credential_type,
+            max_pages=3,
+            max_items=50,
+            pagination={"style": "page", "page_param": "page", "limit_param": "per_page"},
+        ),
+        ConnectorOperationSpec(
+            operation_id="list_issues",
+            method="GET",
+            path_pattern="/repos/{owner}/{repo}/issues",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "owner": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "repo": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "state": {"type": "string", "enum": ["open", "closed", "all"]},
+                    "per_page": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "required": ["owner", "repo"],
+            },
+            output_schema={"type": "array"},
+            scope=scope,
+            risk_class="read",
+            read_only=True,
+            enabled_by_default=True,
+            credential_type=credential_type,
+            max_pages=3,
+            max_items=50,
+            pagination={"style": "page", "page_param": "page", "limit_param": "per_page"},
+        ),
+        ConnectorOperationSpec(
+            operation_id="get_issue",
+            method="GET",
+            path_pattern="/repos/{owner}/{repo}/issues/{issue_number}",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "owner": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "repo": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "issue_number": {"type": "integer", "minimum": 1},
+                },
+                "required": ["owner", "repo", "issue_number"],
+            },
+            output_schema={"type": "object"},
+            scope=scope,
+            risk_class="read",
+            read_only=True,
+            enabled_by_default=True,
+            credential_type=credential_type,
+            max_pages=1,
+            max_items=1,
+        ),
+    )
+
+
 def build_builtin_manifests() -> tuple[ConnectorManifest, ...]:
     """Static administrator-declared built-in connector manifests (ZERO network I/O)."""
     github_public = ConnectorManifest(
@@ -551,82 +844,32 @@ def build_builtin_manifests() -> tuple[ConnectorManifest, ...]:
         display_name="GitHub Public Metadata (Read-only)",
         adapter_kind="github_public",
         origin="https://api.github.com",
-        operations=(
-            ConnectorOperationSpec(
-                operation_id="get_repo",
-                method="GET",
-                path_pattern="/repos/{owner}/{repo}",
-                input_schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "owner": {"type": "string", "minLength": 1, "maxLength": 100},
-                        "repo": {"type": "string", "minLength": 1, "maxLength": 100},
-                    },
-                    "required": ["owner", "repo"],
-                },
-                output_schema={"type": "object"},
-                scope="public:repo:read",
-                risk_class="read",
-                read_only=True,
-                enabled_by_default=True,
-                credential_type="none",
-                max_pages=1,
-                max_items=1,
-            ),
-            ConnectorOperationSpec(
-                operation_id="list_releases",
-                method="GET",
-                path_pattern="/repos/{owner}/{repo}/releases",
-                input_schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "owner": {"type": "string", "minLength": 1, "maxLength": 100},
-                        "repo": {"type": "string", "minLength": 1, "maxLength": 100},
-                        "per_page": {"type": "integer", "minimum": 1, "maximum": 50},
-                    },
-                    "required": ["owner", "repo"],
-                },
-                output_schema={"type": "array"},
-                scope="public:repo:read",
-                risk_class="read",
-                read_only=True,
-                enabled_by_default=True,
-                credential_type="none",
-                max_pages=3,
-                max_items=50,
-                pagination={"style": "page", "page_param": "page", "limit_param": "per_page"},
-            ),
-            ConnectorOperationSpec(
-                operation_id="list_issues",
-                method="GET",
-                path_pattern="/repos/{owner}/{repo}/issues",
-                input_schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "owner": {"type": "string", "minLength": 1, "maxLength": 100},
-                        "repo": {"type": "string", "minLength": 1, "maxLength": 100},
-                        "state": {"type": "string", "enum": ["open", "closed", "all"]},
-                        "per_page": {"type": "integer", "minimum": 1, "maximum": 50},
-                    },
-                    "required": ["owner", "repo"],
-                },
-                output_schema={"type": "array"},
-                scope="public:repo:read",
-                risk_class="read",
-                read_only=True,
-                enabled_by_default=True,
-                credential_type="none",
-                max_pages=3,
-                max_items=50,
-                pagination={"style": "page", "page_param": "page", "limit_param": "per_page"},
-            ),
-        ),
+        operations=_github_readonly_operations(credential_type="none", scope="public:repo:read"),
         compliance=ComplianceSpec(
             basis="official_api",
             evidence_ref="github-rest-api-public-readonly-2026",
+            tos_approved=True,
+            reviewed_at="2026-01-01T00:00:00Z",
+            expires_at="2028-01-01T00:00:00Z",
+        ),
+    )
+
+    github_readonly = ConnectorManifest(
+        provider_id="github_readonly",
+        version="1.0.0",
+        display_name="GitHub Authenticated Metadata (Read-only)",
+        adapter_kind="github_readonly",
+        origin="https://api.github.com",
+        operations=_github_readonly_operations(credential_type="oauth2", scope="repo:status"),
+        oauth_config=OAuthProviderConfig(
+            authorization_url="https://github.com/login/oauth/authorize",
+            token_url="https://github.com/login/oauth/access_token",  # noqa: S106
+            allowed_redirect_uris=("https://localhost/v1/connectors/oauth/callback",),
+            allowed_scopes=("repo:status", "read:user"),
+        ),
+        compliance=ComplianceSpec(
+            basis="official_api",
+            evidence_ref="github-rest-api-oauth-readonly-2026",
             tos_approved=True,
             reviewed_at="2026-01-01T00:00:00Z",
             expires_at="2028-01-01T00:00:00Z",
@@ -666,6 +909,30 @@ def build_builtin_manifests() -> tuple[ConnectorManifest, ...]:
                     "next_cursor_path": "nextPageToken",
                     "fields": {"id": "id", "name": "name", "mimeType": "mimeType", "modifiedTime": "modifiedTime"},
                 },
+            ),
+            ConnectorOperationSpec(
+                operation_id="get_file",
+                method="GET",
+                path_pattern="/drive/v3/files/{file_id}",
+                input_schema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "file_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_-]+$"},
+                        "fields": {"type": "string", "minLength": 1, "maxLength": 256},
+                    },
+                    "required": ["file_id"],
+                },
+                output_schema={"type": "object"},
+                scope="https://www.googleapis.com/auth/drive.readonly",
+                risk_class="read",
+                read_only=True,
+                enabled_by_default=True,
+                credential_type="oauth2",
+                max_pages=1,
+                max_items=1,
+                max_bytes=524_288,
+                deadline_s=15.0,
             ),
         ),
         oauth_config=OAuthProviderConfig(
@@ -716,6 +983,35 @@ def build_builtin_manifests() -> tuple[ConnectorManifest, ...]:
                     "next_cursor_path": "nextPageToken",
                     "fields": {"id": "id", "threadId": "threadId"},
                 },
+            ),
+            ConnectorOperationSpec(
+                operation_id="get_message",
+                method="GET",
+                path_pattern="/gmail/v1/users/me/messages/{message_id}",
+                input_schema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "message_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "pattern": "^[A-Za-z0-9_-]+$",
+                        },
+                        "format": {"type": "string", "enum": ["minimal", "metadata", "full"]},
+                    },
+                    "required": ["message_id"],
+                },
+                output_schema={"type": "object"},
+                scope="https://www.googleapis.com/auth/gmail.readonly",
+                risk_class="read",
+                read_only=True,
+                enabled_by_default=True,
+                credential_type="oauth2",
+                max_pages=1,
+                max_items=1,
+                max_bytes=524_288,
+                deadline_s=15.0,
             ),
             ConnectorOperationSpec(
                 operation_id="send_message_disabled",
@@ -884,6 +1180,7 @@ def build_builtin_manifests() -> tuple[ConnectorManifest, ...]:
 
     return (
         github_public,
+        github_readonly,
         google_drive,
         google_gmail,
         amazon_keepa,
@@ -897,6 +1194,7 @@ BUILTIN_STATIC_MANIFESTS: tuple[ConnectorManifest, ...] = build_builtin_manifest
 BUILTIN_ADAPTERS: dict[str, ConnectorAdapterPort] = {
     "https_json": GenericHttpsJsonAdapter(),
     "github_public": GitHubPublicReadonlyAdapter(),
+    "github_readonly": GitHubReadonlyAdapter(),
     "google_drive": GoogleDriveReadonlyAdapter(),
     "google_gmail": GoogleGmailReadonlyAdapter(),
     "amazon_keepa": AmazonKeepaReadonlyAdapter(),

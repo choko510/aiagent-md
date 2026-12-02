@@ -716,6 +716,10 @@ export type ConnectorOperationItem = {
   readOnly: boolean;
   enabledByDefault: boolean;
   credentialType: string;
+  maxPages?: number;
+  maxItems?: number;
+  maxBytes?: number;
+  deadlineS?: number;
 };
 
 export type ConnectorProviderItem = {
@@ -732,6 +736,9 @@ export type ConnectorProviderItem = {
   complianceBasis: string;
   complianceExpiresAt: string;
   eligibility: string;
+  oauthSupported?: boolean;
+  allowedScopes?: string[];
+  allowedRedirectUris?: string[];
   operations: ConnectorOperationItem[];
   connection: {
     status: string;
@@ -744,6 +751,32 @@ export type ConnectorProviderItem = {
     lastObservedAt: string | null;
     version: number;
   };
+};
+
+export type ConnectorProvidersResponse = {
+  enabled: boolean;
+  reason?: string;
+  oauthEnabled: boolean;
+  oauthDisabledReason: string | null;
+  providers: ConnectorProviderItem[];
+};
+
+export type ConnectorOAuthStartResult = {
+  providerId: string;
+  authorizationUrl: string;
+  state: string;
+  codeChallengeMethod: string;
+  requestedScopes: string[];
+  expiresAt: string;
+};
+
+export type ConnectorTestResult = {
+  providerId: string;
+  operationId: string;
+  ok: boolean;
+  status: string;
+  errorCode: string | null;
+  checkedAt: string;
 };
 
 export type IntelligenceStatus = {

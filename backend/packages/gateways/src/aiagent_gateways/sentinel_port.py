@@ -8,6 +8,7 @@ from typing import Any
 
 from aiagent_core.control import Claim
 from aiagent_core.rpc import RpcClient
+from aiagent_domain.rpcwire import RpcError
 
 from .executors import Destination
 
@@ -57,6 +58,35 @@ class RpcSentinel:
                     "port": port,
                     "method": method,
                     "purpose": purpose,
+                },
+            )
+        )
+        return str(res["permit"])
+
+    def authorize_connector_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        provider_id: str,
+        operation: str,
+        dest: Destination,
+    ) -> str:
+        res = asyncio.run(
+            self.client.call(
+                "sentinel.authorize_connector_control",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "workspaceId": workspace_id,
+                    "providerId": provider_id,
+                    "operation": operation,
+                    "scheme": dest.scheme,
+                    "host": dest.host,
+                    "port": dest.port,
+                    "method": dest.method,
+                    "targetPath": dest.target_path or "/",
+                    "bodySha256": dest.body_sha256 if dest.body_sha256 is not None else _EMPTY_BODY_SHA256,
                 },
             )
         )
@@ -244,3 +274,85 @@ class LocalSentinel:
                 send_token,
             )
         )
+
+    def authorize_connector_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        provider_id: str,
+        operation: str,
+        dest: Destination,
+    ) -> str:
+        return str(
+            self.s.authorize_connector_control(
+                tenant_id,
+                owner_user_id,
+                workspace_id,
+                provider_id,
+                operation,
+                dest.scheme,
+                dest.host,
+                dest.port,
+                dest.method,
+                dest.target_path or "/",
+                dest.body_sha256 if dest.body_sha256 is not None else _EMPTY_BODY_SHA256,
+            )
+        )
+
+
+class SentinelConnectorPermitIssuer:
+    """Issues short-lived Sentinel `cc.` permits for Connector OAuth exchange, refresh, and test."""
+
+    def __init__(self, sentinel: Any) -> None:
+        self._sentinel = sentinel
+
+    async def issue(
+        self,
+        *,
+        scope: Any,
+        provider_id: str,
+        operation: str,
+        dest: Any,
+    ) -> str:
+        from aiagent_connectors.contracts import ConnectorError, EgressSecurityError
+
+        gw_dest = (
+            dest
+            if isinstance(dest, Destination)
+            else Destination(
+                scheme=dest.scheme,
+                host=dest.host,
+                port=dest.port,
+                method=dest.method,
+                target_path=getattr(dest, "target_path", None),
+                body_sha256=getattr(dest, "body_sha256", None),
+            )
+        )
+        try:
+            return str(
+                await asyncio.to_thread(
+                    self._sentinel.authorize_connector_control,
+                    scope.tenant_id,
+                    scope.owner_user_id,
+                    scope.workspace_id,
+                    provider_id,
+                    operation,
+                    gw_dest,
+                )
+            )
+        except RpcError as exc:
+            if exc.code in ("SENTINEL_UNAVAILABLE", "CONNECTION_FAILED"):
+                raise ConnectorError(exc.code, "sentinel unavailable", http_status=503) from exc
+            raise EgressSecurityError(exc.code, f"sentinel denied connector control: {exc.code}") from exc
+
+    def bind(self, scope: Any, provider_id: str, operation: str) -> Any:
+        async def _issue(dest: Any) -> str:
+            return await self.issue(
+                scope=scope,
+                provider_id=provider_id,
+                operation=operation,
+                dest=dest,
+            )
+
+        return _issue
