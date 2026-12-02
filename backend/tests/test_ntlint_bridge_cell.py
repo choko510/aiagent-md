@@ -31,8 +31,10 @@ from aiagent_gateways.ntlint_bridge import serve_ntlint_bridge
 from aiagent_sandbox.command_authority import command_template_digest
 from aiagent_sandbox.command_receipt import sign_command_receipt
 from aiagent_sandbox.grant import Grant, GrantError, sign
+from aiagent_sandbox.ntlint_channel import NtlintChannelClient, NtlintChannelContext, serve_ntlint_channel
 from aiagent_sandbox.ntlint_report_artifact import pack_ntlint_report_artifact
 from aiagent_sandbox.projected_output import projected_output
+from aiagent_sandbox.source_ticket import sign_source_ticket
 from aiagent_sandbox.supervisor import Limits, Supervisor
 
 pytestmark = pytest.mark.skipif(
@@ -163,6 +165,35 @@ def test_real_cli_uses_framed_bridge_and_stops_on_unknown(tmp_path: Path, monkey
             execution_binding_sha256=prepared.binding_sha256,
         )
         token = sign(b"g" * 32, grant)
+        session_id = uuid7()
+        ticket = sign_source_ticket(
+            b"t" * 32,
+            {
+                "version": 1,
+                "direction": "gateway-to-supervisor",
+                "session": session_id,
+                "tenant": "tenant",
+                "owner": "owner",
+                "task": "task",
+                "run": "run",
+                "goal": 1,
+                "lease": 1,
+                "execution": execution,
+                "attempt": attempt,
+                "snapshot": snapshot_id,
+                "recipe": recipe_id,
+                "binding_sha256": prepared.binding_sha256,
+                "repository_binding": "binding",
+                "revision": "1",
+                "commit": identity.commit,
+                "tree": manifest.tree,
+                "manifest_sha256": projection_manifest_digest(manifest),
+                "source_sha256": encoder.receipt.sha256,
+                "source_bytes": encoder.receipt.byte_length,
+                "expires_at": int(time.time()) + 30,
+            },
+        )
+        channel_context = NtlintChannelContext.from_ticket(b"t" * 32, ticket)
         deadline = time.monotonic() + 20
         with stage_git_projection(
             source, io.BytesIO(wire), manifest, encoder.receipt, proof, identity, deadline=deadline
@@ -253,8 +284,40 @@ def test_real_cli_uses_framed_bridge_and_stops_on_unknown(tmp_path: Path, monkey
                                 {"answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0}}
                             )
 
+                        channel_left, channel_right = socket.socketpair()
+                        channel_left.setblocking(False)
+                        channel_right.setblocking(False)
+                        remote_reader, remote_writer = await asyncio.open_connection(sock=channel_left)
+                        local_reader, local_writer = await asyncio.open_connection(sock=channel_right)
+                        consumed = set()
+
+                        async def consume(session):
+                            if session in consumed:
+                                raise ValueError("fixture replay")
+                            consumed.add(session)
+
+                        remote = asyncio.create_task(
+                            serve_ntlint_channel(
+                                remote_reader,
+                                remote_writer,
+                                channel_context,
+                                consume=consume,
+                                send=fake_sender,
+                                active=lambda: True,
+                                revoked=revoked,
+                                deadline=deadline,
+                            )
+                        )
+                        client = NtlintChannelClient(
+                            local_reader,
+                            local_writer,
+                            channel_context,
+                            active=lambda: True,
+                            revoked=revoked,
+                            deadline=deadline,
+                        )
                         bridge = asyncio.create_task(
-                            serve_ntlint_bridge(reader, writer, send=fake_sender, revoked=revoked, deadline=deadline)
+                            serve_ntlint_bridge(reader, writer, send=client.send, revoked=revoked, deadline=deadline)
                         )
                         try:
                             monkeypatch.setenv("AIAGENT_PROFILE", "production")
@@ -302,6 +365,9 @@ def test_real_cli_uses_framed_bridge_and_stops_on_unknown(tmp_path: Path, monkey
                         finally:
                             child.close()
                         await asyncio.wait_for(bridge, timeout=5)
+                        await client.close()
+                        await asyncio.wait_for(remote, timeout=5)
+                        assert consumed == {session_id}
                         if proxy_server is not None:
                             proxy_server.close()
                             await proxy_server.wait_closed()
