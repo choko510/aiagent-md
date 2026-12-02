@@ -127,7 +127,7 @@ class EgressProxy:
                 raise EgressDenied("PROXY_AUTH")
             identity, token = auth[8:].split(":", 1)
             scoped_forward = (
-                identity in ("human_takeover", "notification", "connector_control")
+                identity in ("human_takeover", "notification", "connector_control", "marketplace_read")
                 and dest.needs_permit
                 and method != "CONNECT"
             )
@@ -136,13 +136,28 @@ class EgressProxy:
             if identity == "connector_control" and method not in ("GET", "POST"):
                 raise EgressDenied("METHOD_NOT_ALLOWED")
             # A TLS tunnel can contain unlimited operations; only the separate model
-            # provider identity can open one, never a Tool, Human Takeover, Notification, or Connector Control permit.
+            # provider identity can open one, never a Tool, Human Takeover, Notification, Connector Control, or Marketplace permit.
             if method == "CONNECT" and (dest.needs_permit or identity != "model_gateway"):
                 raise EgressDenied("CONNECT_TOOL_FORBIDDEN")
             if hmap.get("transfer-encoding"):
                 raise EgressDenied("CHUNKED_NOT_SUPPORTED")
             pre_read_body: bytes | None = None
-            if identity in ("human_takeover", "notification", "connector_control"):
+            if identity == "marketplace_read":
+                assert inner is not None
+                raw_cl = hmap.get("content-length", "0").strip()
+                if raw_cl and (not raw_cl.isdigit() or int(raw_cl) != 0):
+                    raise EgressDenied("BODY_TOO_LARGE")
+                pre_read_body = b""
+                tenant, pid = await asyncio.to_thread(
+                    self.sentinel.verify_marketplace_read,
+                    token,
+                    scheme,
+                    host,
+                    port,
+                    method,
+                    inner,
+                )
+            elif identity in ("human_takeover", "notification", "connector_control"):
                 assert inner is not None
                 raw_cl = hmap.get("content-length", "0").strip()
                 if raw_cl and not raw_cl.isdigit():

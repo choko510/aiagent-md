@@ -1,0 +1,1514 @@
+"""Integrated Extension Marketplace, Sentinel Egress, and MCP Provider Registry routes."""
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal, Protocol
+from urllib.parse import quote, urlencode, urlsplit
+
+from aiagent_core import config
+from aiagent_core.commands import Scope
+from aiagent_core.db import Database
+from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy_raw
+from aiagent_domain import is_uuid7, uuid7
+from aiagent_domain.canonical import canonical_json, sha256_hex
+from aiagent_domain.ids import utc_instant
+from aiagent_domain.tools import SKILLS_DIR
+from aiagent_gateways.executors import Destination
+from aiagent_gateways.mcp_authority import PostgresMcpAuthority
+from aiagent_mcp_adapter.errors import McpError
+from aiagent_skills.errors import SkillError
+from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
+from aiagent_skills.quarantine import QuarantineStore
+from aiagent_skills.registry import InMemorySkillStore, SkillRegistry
+from aiagent_skills.sources import (
+    EgressPort,
+    GitHubResolver,
+    parse_pinned_github_locator,
+    resolve_clawhub_source,
+)
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
+
+from .mcp_registry import (
+    ConnectorStatusProviderPort,
+    InMemoryMcpRegistryStore,
+    McpRegistryError,
+    PostgresMcpRegistryStore,
+    read_connector_summaries,
+)
+
+CATALOG_BASE_URLS: dict[str, str] = {
+    "mcp": "https://registry.modelcontextprotocol.io",
+    "clawhub": "https://clawhub.ai",
+}
+ALLOWED_MARKETPLACE_ORIGINS: frozenset[str] = frozenset(
+    {
+        "https://registry.modelcontextprotocol.io:443",
+        "https://clawhub.ai:443",
+        "https://api.github.com:443",
+        "https://codeload.github.com:443",
+    }
+)
+MAX_CATALOG_RESPONSE_BYTES = 512 * 1024
+MAX_SOURCE_ARCHIVE_BYTES = 2 * 1024 * 1024
+MAX_QUERY_LENGTH = 200
+MAX_CURSOR_LENGTH = 4096
+MAX_ID_LENGTH = 512
+CURSOR_TTL_SECONDS = 900
+_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+
+
+def marketplace_availability_decision(*, profile: str | None = None, enabled: bool | None = None) -> tuple[bool, str]:
+    """Fail-closed availability gate: default-off everywhere and hard-off in production."""
+    if enabled is None:
+        raw = os.environ.get("AIAGENT_MARKETPLACE_ENABLED", "0").strip().lower()
+        is_enabled = raw in {"1", "true", "yes", "on"}
+    else:
+        is_enabled = bool(enabled)
+    if not is_enabled:
+        return False, "MARKETPLACE_DISABLED"
+    eff_profile = (profile if profile is not None else config.profile()).strip().lower()
+    if eff_profile == "production":
+        return False, "MARKETPLACE_PRODUCTION_DISABLED"
+    return True, "OK"
+
+
+def marketplace_enabled(*, profile: str | None = None) -> bool:
+    return marketplace_availability_decision(profile=profile)[0]
+
+
+@dataclass
+class MarketplaceCatalogError(Exception):
+    code: str
+    status: int = 503
+    retry_after: int | None = None
+
+    def __str__(self) -> str:
+        return self.code
+
+
+class CatalogTransportPort(Protocol):
+    async def get(self, source: str, path: str, params: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+class SentinelMarketplaceEgress:
+    """Routes Marketplace catalog GETs and Skill source fetches exclusively through Sentinel Forward Proxy."""
+
+    def __init__(
+        self,
+        *,
+        sentinel: Any,
+        proxy_url: str,
+        scope: Scope,
+        base_urls: Mapping[str, str] | None = None,
+        extra_allowed_origins: frozenset[str] = frozenset(),
+        allow_loopback_for_tests: bool = False,
+        timeout_s: float = 10.0,
+    ) -> None:
+        self._sentinel = sentinel
+        self._proxy_url = proxy_url
+        self._scope = scope
+        self._base_urls = dict(base_urls or CATALOG_BASE_URLS)
+        self._allowed = ALLOWED_MARKETPLACE_ORIGINS | extra_allowed_origins
+        self._allow_loopback = allow_loopback_for_tests
+        self._timeout_s = timeout_s
+
+    def _validate_url(self, url: str) -> tuple[str, str, int, str, str]:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        if scheme not in ("https", "http") or not host or parts.username is not None or parts.password is not None:
+            raise MarketplaceCatalogError("INVALID_SOURCE_URL", 400)
+        if parts.fragment:
+            raise MarketplaceCatalogError("INVALID_SOURCE_URL", 400)
+        port = parts.port or (443 if scheme == "https" else 80)
+        if not (1 <= port <= 65535):
+            raise MarketplaceCatalogError("INVALID_SOURCE_URL", 400)
+        if scheme != "https" and not (self._allow_loopback and config.profile() == "test"):
+            raise MarketplaceCatalogError("HTTPS_REQUIRED", 403)
+        origin = f"{scheme}://{host}:{port}"
+        if origin not in self._allowed:
+            raise MarketplaceCatalogError("ORIGIN_NOT_ALLOWED", 403)
+        target_path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        default_port = 443 if scheme == "https" else 80
+        host_net = f"[{host}]" if ":" in host else host
+        host_hdr = host_net if port == default_port else f"{host_net}:{port}"
+        return scheme, host, port, target_path, host_hdr
+
+    async def _get_bytes_async(self, url: str, *, max_bytes: int) -> bytes:
+        if self._sentinel is None or not self._proxy_url:
+            raise MarketplaceCatalogError("MARKETPLACE_EGRESS_UNCONFIGURED", 503)
+        scheme, host, port, target_path, host_hdr = self._validate_url(url)
+        dest = Destination(scheme=scheme, host=host, port=port, method="GET", target_path=target_path)
+        permit = await asyncio.to_thread(
+            self._sentinel.authorize_marketplace_read,
+            self._scope.tenant_id,
+            self._scope.user_id,
+            self._scope.workspace_id,
+            dest,
+            target_path=target_path,
+        )
+        try:
+            resp = await send_via_forward_proxy_raw(
+                self._proxy_url,
+                identity="marketplace_read",
+                permit=str(permit),
+                method="GET",
+                target_url=url,
+                host_header=host_hdr,
+                headers={"Accept": "application/json, application/zip, application/octet-stream"},
+                body=None,
+                timeout_s=self._timeout_s,
+                max_response_bytes=max_bytes,
+            )
+        except ForwardProxyError as exc:
+            if exc.code == "RESPONSE_TOO_LARGE":
+                raise MarketplaceCatalogError("UPSTREAM_RESPONSE_TOO_LARGE", 503) from exc
+            if exc.http_status == 403:
+                raise MarketplaceCatalogError("EGRESS_DENIED", 403) from exc
+            raise MarketplaceCatalogError("UPSTREAM_UNAVAILABLE", 503) from exc
+        if 300 <= resp.status <= 399:
+            # Never follow arbitrary upstream redirects (SSRF / OAuth redirect protection).
+            raise MarketplaceCatalogError("REDIRECT_FORBIDDEN", 503)
+        if resp.status == 429:
+            ra = (resp.header("Retry-After") or "").strip()
+            retry_after = min(120, max(1, int(ra))) if len(ra) <= 5 and ra.isascii() and ra.isdigit() else None
+            raise MarketplaceCatalogError("RATE_LIMITED", 503, retry_after=retry_after)
+        if resp.status == 404:
+            raise MarketplaceCatalogError("ITEM_NOT_FOUND", 404)
+        if resp.status != 200:
+            raise MarketplaceCatalogError("UPSTREAM_UNAVAILABLE", 503)
+        if len(resp.body) > max_bytes:
+            raise MarketplaceCatalogError("UPSTREAM_RESPONSE_TOO_LARGE", 503)
+        return resp.body
+
+    async def get(self, source: str, path: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        if source not in self._base_urls:
+            raise MarketplaceCatalogError("INVALID_SOURCE", 400)
+        if not path.startswith("/") or path.startswith("//") or len(path) > 600 or any(c in path for c in "\r\n\\"):
+            raise MarketplaceCatalogError("INVALID_PATH", 400)
+        query = urlencode({str(k): str(v) for k, v in params.items() if v is not None})
+        url = self._base_urls[source].rstrip("/") + path + (f"?{query}" if query else "")
+        raw = await self._get_bytes_async(url, max_bytes=MAX_CATALOG_RESPONSE_BYTES)
+        try:
+            payload = json.loads(raw.decode("utf-8", "strict"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MarketplaceCatalogError("UPSTREAM_INVALID_JSON", 503) from exc
+        if not isinstance(payload, dict):
+            raise MarketplaceCatalogError("UPSTREAM_INVALID_SCHEMA", 503)
+        return payload
+
+    def as_egress_port(self) -> EgressPort:
+        parent = self
+
+        class _SyncBridge:
+            def fetch_json(self, url: str, *, max_bytes: int) -> Mapping[str, object]:
+                raw = asyncio.run(parent._get_bytes_async(url, max_bytes=max_bytes))
+                try:
+                    data = json.loads(raw.decode("utf-8", "strict"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise MarketplaceCatalogError("UPSTREAM_INVALID_JSON", 503) from exc
+                if not isinstance(data, dict):
+                    raise MarketplaceCatalogError("UPSTREAM_INVALID_SCHEMA", 503)
+                return data
+
+            def fetch_bytes(self, url: str, *, max_bytes: int) -> bytes:
+                return asyncio.run(parent._get_bytes_async(url, max_bytes=max_bytes))
+
+        return _SyncBridge()
+
+
+class CachedCatalogTransport:
+    """Bounded TTL metadata cache. Caches successes only, never errors."""
+
+    def __init__(self, inner: CatalogTransportPort, *, ttl_seconds: float = 45.0, max_entries: int = 256) -> None:
+        self.inner = inner
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max_entries
+        self._entries: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+
+    async def get(self, source: str, path: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        key = (source, path, tuple(sorted((str(k), str(v)) for k, v in params.items())))
+        now = time.monotonic()
+        cached = self._entries.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+        result = await self.inner.get(source, path, params)
+        if len(self._entries) >= self.max_entries:
+            self._entries.pop(min(self._entries, key=lambda k: self._entries[k][0]), None)
+        self._entries[key] = (time.monotonic() + self.ttl_seconds, result)
+        return result
+
+
+def _text(value: Any, max_len: int = 320) -> str:
+    return value[:max_len] if isinstance(value, str) else ""
+
+
+def _catalog_id(source: str, identity: str) -> str:
+    raw = json.dumps([source, identity], separators=(",", ":"), ensure_ascii=False).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _read_id(value: str) -> tuple[str, str]:
+    if len(value) > MAX_ID_LENGTH or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise MarketplaceCatalogError("INVALID_ITEM_ID", 400)
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        payload = json.loads(raw)
+    except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
+        raise MarketplaceCatalogError("INVALID_ITEM_ID", 400) from exc
+    if (
+        not isinstance(payload, list)
+        or len(payload) != 2
+        or not isinstance(payload[0], str)
+        or not isinstance(payload[1], str)
+    ):
+        raise MarketplaceCatalogError("INVALID_ITEM_ID", 400)
+    source, identity = payload
+    if source not in CATALOG_BASE_URLS or not (1 <= len(identity) <= 200):
+        raise MarketplaceCatalogError("INVALID_ITEM_ID", 400)
+    if source == "clawhub":
+        parts = identity.split("/")
+        if len(parts) != 2 or any(not _SLUG_RE.fullmatch(p) for p in parts):
+            raise MarketplaceCatalogError("INVALID_ITEM_ID", 400)
+    elif any(c in identity for c in "\r\n"):
+        raise MarketplaceCatalogError("INVALID_ITEM_ID", 400)
+    return source, identity
+
+
+def _normalize_mcp_entry(entry: Any) -> dict[str, Any] | None:
+    if not isinstance(entry, dict) or not isinstance(entry.get("server"), dict):
+        return None
+    server = entry["server"]
+    name = server.get("name")
+    if (
+        not isinstance(name, str)
+        or not (2 <= len(name) <= 200)
+        or "/" not in name
+        or any(ord(char) < 32 for char in name)
+    ):
+        return None
+    raw_meta = entry.get("_meta")
+    metadata: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_info = metadata.get("io.modelcontextprotocol.registry/official")
+    info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+    if info.get("status") == "deleted" or info.get("isLatest") is False:
+        return None
+    remotes = server.get("remotes") if isinstance(server.get("remotes"), list) else []
+    streamable_urls = [
+        r["url"]
+        for r in remotes
+        if isinstance(r, dict)
+        and r.get("type") == "streamable-http"
+        and isinstance(r.get("url"), str)
+        and r["url"].startswith("https://")
+    ]
+    has_remote = bool(streamable_urls)
+    return {
+        "id": _catalog_id("mcp", name),
+        "source": "mcp",
+        "kind": "MCP",
+        "name": _text(server.get("title")) or name.rsplit("/", 1)[-1],
+        "summary": _text(server.get("description"), 1200),
+        "publisher": name.split("/", 1)[0],
+        "version": _text(server.get("version"), 100) or None,
+        "url": CATALOG_BASE_URLS["mcp"],
+        "identity": name,
+        "transport": "streamable-http" if has_remote else "unsupported",
+        "endpointUrl": streamable_urls[0] if has_remote else None,
+        "catalogStatus": _text(info.get("status")) or "unknown",
+        "installable": has_remote,
+        "installed": False,
+        "connected": False,
+        "enabled": False,
+        "provenance": {
+            "source": "mcp",
+            "registryUrl": CATALOG_BASE_URLS["mcp"],
+            "publisher": name.split("/", 1)[0],
+            "status": _text(info.get("status")) or "unknown",
+            "untrustedMetadataNotice": "MCP Registry metadata/descriptions do not grant execution or approval.",
+        },
+        "notice": (
+            "Remote Streamable HTTP MCP 候補です。登録・承認・ツールPin後に利用可能になります。"
+            if has_remote
+            else "このMCPの実行方式は未対応です (v1はRemote Streamable HTTPのみ)。"
+        ),
+    }
+
+
+def _normalize_clawhub_entry(entry: Any, *, detail_owner: str | None = None) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_owner = entry.get("owner")
+    owner: dict[str, Any] = raw_owner if isinstance(raw_owner, dict) else {}
+    handle = detail_owner or entry.get("ownerHandle") or owner.get("handle")
+    slug = entry.get("slug")
+    if (
+        not isinstance(handle, str)
+        or not isinstance(slug, str)
+        or not _SLUG_RE.fullmatch(handle)
+        or not _SLUG_RE.fullmatch(slug)
+    ):
+        return None
+    raw_latest = entry.get("latestVersion")
+    version = raw_latest.get("version") if isinstance(raw_latest, dict) else entry.get("version")
+    pub_id = owner.get("id") if isinstance(owner.get("id"), (str, int)) else entry.get("ownerId")
+    return {
+        "id": _catalog_id("clawhub", f"{handle}/{slug}"),
+        "source": "clawhub",
+        "kind": "SKILL",
+        "name": _text(entry.get("displayName"), 160) or slug,
+        "summary": _text(entry.get("summary"), 1200),
+        "publisher": handle,
+        "publisherId": str(pub_id) if pub_id is not None else None,
+        "slug": slug,
+        "version": _text(version, 100) or None,
+        "url": f"{CATALOG_BASE_URLS['clawhub']}/{quote(handle, safe='')}/skills/{quote(slug, safe='')}",
+        "identity": f"{handle}/{slug}",
+        "transport": None,
+        "catalogStatus": "public-unverified",
+        "installable": True,
+        "installed": False,
+        "connected": False,
+        "enabled": False,
+        "provenance": {
+            "source": "clawhub",
+            "ownerHandle": handle,
+            "publisherId": str(pub_id) if pub_id is not None else None,
+            "slug": slug,
+            "untrustedMetadataNotice": "掲載・外部スキャン結果は安全性の保証ではありません。取得後に検疫スキャンを実行します。",
+        },
+        "notice": "取得・検疫スキャン・明示承認を経てインストールできます（202/queuedは完了ではありません）。",
+    }
+
+
+class MarketplaceCatalogService:
+    def __init__(self, transport: CatalogTransportPort, *, secret: bytes | None = None) -> None:
+        self.transport = transport
+        self._secret = secret or secrets.token_bytes(32)
+        self._source_retry_at: dict[str, float] = {}
+        self._list_snapshots: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def _seal(self, payload: dict[str, Any]) -> str:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+        sig = hmac.new(self._secret, body, hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(body + sig).decode().rstrip("=")
+
+    def _unseal(self, token: str) -> dict[str, Any]:
+        if not token or len(token) > MAX_CURSOR_LENGTH:
+            raise MarketplaceCatalogError("INVALID_CURSOR", 400)
+        try:
+            blob = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+            body, sig = blob[:-32], blob[-32:]
+            if not hmac.compare_digest(hmac.new(self._secret, body, hashlib.sha256).digest(), sig):
+                raise ValueError("invalid MAC")
+            value = json.loads(body)
+            if not isinstance(value, dict) or value.get("exp", 0) < time.time():
+                raise ValueError("expired")
+            return value
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise MarketplaceCatalogError("INVALID_CURSOR", 400) from exc
+
+    async def list_items(
+        self, *, q: str = "", kind: str = "all", source: str = "all", limit: int = 20, cursor: str | None = None
+    ) -> dict[str, Any]:
+        q = q.strip()
+        if (
+            len(q) > MAX_QUERY_LENGTH
+            or kind not in ("all", "MCP", "SKILL")
+            or source not in ("all", "mcp", "clawhub")
+            or not 1 <= limit <= 50
+        ):
+            raise MarketplaceCatalogError("INVALID_FILTER", 422)
+        if (kind == "SKILL" and source == "mcp") or (kind == "MCP" and source == "clawhub"):
+            raise MarketplaceCatalogError("INVALID_FILTER", 422)
+        short_mcp_query = bool(q and len(q) < 3 and kind != "SKILL")
+        if short_mcp_query and (source == "mcp" or kind == "MCP"):
+            raise MarketplaceCatalogError("MCP_QUERY_TOO_SHORT", 422)
+        selected = [
+            s
+            for s in ("mcp", "clawhub")
+            if (source in ("all", s))
+            and (kind == "all" or (kind == "MCP") == (s == "mcp"))
+            and not (s == "mcp" and short_mcp_query)
+        ]
+        fingerprint = {"q": q, "kind": kind, "source": source, "limit": limit}
+        state: dict[str, Any] = {s: {"cursor": None, "done": False} for s in selected}
+        page_number = 0
+        if cursor:
+            c = self._unseal(cursor)
+            page_number = c.get("page", 0)
+            if not isinstance(page_number, int) or not 0 <= page_number <= 10000:
+                raise MarketplaceCatalogError("INVALID_CURSOR", 400)
+            if c.get("filters") != fingerprint or not isinstance(c.get("state"), dict):
+                raise MarketplaceCatalogError("CURSOR_FILTER_MISMATCH", 400)
+            state = c["state"]
+            if set(state) != set(selected):
+                raise MarketplaceCatalogError("INVALID_CURSOR", 400)
+        entries: list[dict[str, Any]] = []
+        warnings: list[dict[str, str | int]] = (
+            [{"source": "mcp", "code": "MCP_QUERY_TOO_SHORT"}] if short_mcp_query else []
+        )
+        progressed = False
+        active = [name for name in selected if not state[name]["done"]]
+        base_quota, extra = divmod(limit, len(active)) if active else (0, 0)
+        for index, s in enumerate(active):
+            offset = (index - page_number) % len(active)
+            quota = base_quota + (1 if offset < extra else 0)
+            if quota == 0:
+                continue
+            remaining = self._source_retry_at.get(s, 0) - time.monotonic()
+            if remaining > 0:
+                warnings.append(
+                    {
+                        "source": s,
+                        "code": "RATE_LIMITED",
+                        "retryAfterSeconds": min(120, max(1, math.ceil(remaining))),
+                    }
+                )
+                continue
+            try:
+                if s == "mcp":
+                    params: dict[str, Any] = {"limit": quota, "version": "latest"}
+                    if q:
+                        params["search"] = q
+                    if state[s]["cursor"]:
+                        params["cursor"] = state[s]["cursor"]
+                    result = await self.transport.get("mcp", "/v0.1/servers", params)
+                    raw = result.get("servers")
+                    if not isinstance(raw, list):
+                        raise MarketplaceCatalogError("UPSTREAM_INVALID_SCHEMA")
+                    pending_items = list(filter(None, (_normalize_mcp_entry(x) for x in raw)))
+                    meta = result.get("metadata") or {}
+                    next_cursor = meta.get("nextCursor") if isinstance(meta, dict) else None
+                else:
+                    params = {"limit": quota, "nonSuspiciousOnly": "true"}
+                    if q:
+                        params["q"] = q
+                        result = await self.transport.get("clawhub", "/api/v1/search", params)
+                        raw = result.get("results")
+                    else:
+                        params["sort"] = "recommended"
+                        if state[s]["cursor"]:
+                            params["cursor"] = state[s]["cursor"]
+                        result = await self.transport.get("clawhub", "/api/v1/skills", params)
+                        raw = result.get("items")
+                    if not isinstance(raw, list):
+                        raise MarketplaceCatalogError("UPSTREAM_INVALID_SCHEMA")
+                    pending_items = list(filter(None, (_normalize_clawhub_entry(x) for x in raw)))
+                    next_cursor = None if q else result.get("nextCursor")
+                if next_cursor is not None and (
+                    not isinstance(next_cursor, str) or not next_cursor or len(next_cursor) > 1024
+                ):
+                    raise MarketplaceCatalogError("UPSTREAM_INVALID_SCHEMA")
+                if next_cursor and next_cursor == state[s]["cursor"]:
+                    raise MarketplaceCatalogError("UPSTREAM_CURSOR_LOOP")
+                entries.extend(pending_items)
+                state[s] = {"cursor": next_cursor, "done": not bool(next_cursor)}
+                progressed = True
+                if s == "clawhub":
+                    now = time.monotonic()
+                    for item in pending_items:
+                        if len(self._list_snapshots) >= 512:
+                            self._list_snapshots.pop(next(iter(self._list_snapshots)))
+                        self._list_snapshots[item["id"]] = (now + 300, dict(item))
+            except MarketplaceCatalogError as exc:
+                if exc.code == "RATE_LIMITED":
+                    seconds = min(120, max(1, exc.retry_after if exc.retry_after is not None else 30))
+                    self._source_retry_at[s] = time.monotonic() + seconds
+                    warnings.append({"source": s, "code": exc.code, "retryAfterSeconds": seconds})
+                else:
+                    warnings.append({"source": s, "code": exc.code})
+        next_token = None
+        if progressed and any(not v["done"] for v in state.values()):
+            next_token = self._seal(
+                {
+                    "filters": fingerprint,
+                    "state": state,
+                    "page": page_number + 1,
+                    "exp": int(time.time()) + CURSOR_TTL_SECONDS,
+                }
+            )
+        if warnings and not entries and not next_token:
+            return {"items": [], "nextCursor": None, "warnings": warnings, "partial": True}
+        return {"items": entries[:limit], "nextCursor": next_token, "warnings": warnings, "partial": bool(warnings)}
+
+    async def detail(self, item_id: str) -> dict[str, Any]:
+        source, identity = _read_id(item_id)
+        if source == "mcp":
+            path = f"/v0.1/servers/{quote(identity, safe='')}/versions/latest"
+            result = await self.transport.get("mcp", path, {})
+            item = _normalize_mcp_entry(result)
+        else:
+            handle, slug = identity.split("/", 1)
+            result = await self.transport.get(
+                "clawhub", f"/api/v1/skills/{quote(slug, safe='')}", {"ownerHandle": handle}
+            )
+            skill = result.get("skill")
+            raw_owner = result.get("owner")
+            owner: dict[str, Any] = raw_owner if isinstance(raw_owner, dict) else {}
+            if isinstance(skill, dict) and owner.get("handle") == handle and skill.get("slug") == slug:
+                moderation = result.get("moderation")
+                if isinstance(moderation, dict) and moderation.get("isMalwareBlocked"):
+                    raise MarketplaceCatalogError("ITEM_NOT_FOUND", 404)
+                item = _normalize_clawhub_entry(
+                    {**skill, "owner": owner, "latestVersion": result.get("latestVersion")},
+                    detail_owner=handle,
+                )
+            else:
+                snapshot = self._list_snapshots.get(item_id)
+                if snapshot is None or snapshot[0] < time.monotonic():
+                    raise MarketplaceCatalogError("ITEM_NOT_FOUND", 404)
+                item = dict(snapshot[1])
+                item["installable"] = False
+                item["catalogStatus"] = "listing-only-unverified"
+                item["notice"] = (
+                    "発行者を特定した詳細を取得できないため、一覧のスナップショットのみ表示しています。"
+                    "この状態ではインストールできません。"
+                )
+        if item is None or item["id"] != item_id:
+            raise MarketplaceCatalogError("ITEM_NOT_FOUND", 404)
+        return item
+
+
+class MarketplaceJobStore(Protocol):
+    def create_or_replay(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        kind: str,
+        idempotency_key: str,
+        request_payload: dict[str, Any],
+        target_ref: str,
+    ) -> tuple[dict[str, Any], bool]: ...
+
+    def get(self, tenant_id: str, owner_user_id: str, job_id: str) -> dict[str, Any] | None: ...
+
+    def update(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        job_id: str,
+        *,
+        status: str,
+        progress_pct: int,
+        result: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+    ) -> dict[str, Any]: ...
+
+
+class InMemoryMarketplaceJobStore:
+    def __init__(self) -> None:
+        self._jobs: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._idem: dict[tuple[str, str, str], str] = {}
+
+    def create_or_replay(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        kind: str,
+        idempotency_key: str,
+        request_payload: dict[str, Any],
+        target_ref: str,
+    ) -> tuple[dict[str, Any], bool]:
+        req_hash = sha256_hex(canonical_json(request_payload))
+        existing_id = self._idem.get((tenant_id, owner_user_id, idempotency_key))
+        if existing_id is not None:
+            job = self._jobs[(tenant_id, owner_user_id, existing_id)]
+            if job["requestSha256"] != req_hash or job["kind"] != kind:
+                raise HTTPException(409, detail={"error": "IDEMPOTENCY_KEY_REUSED"})
+            return dict(job), True
+        now = utc_instant()
+        job_id = uuid7()
+        job = {
+            "id": job_id,
+            "tenantId": tenant_id,
+            "ownerUserId": owner_user_id,
+            "workspaceId": workspace_id,
+            "kind": kind,
+            "status": "queued",
+            "idempotencyKey": idempotency_key,
+            "requestSha256": req_hash,
+            "targetRef": target_ref,
+            "progressPct": 0,
+            "result": {},
+            "errorCode": None,
+            "errorDetail": None,
+            "createdAt": now,
+            "updatedAt": now,
+        }
+        self._jobs[(tenant_id, owner_user_id, job_id)] = job
+        self._idem[(tenant_id, owner_user_id, idempotency_key)] = job_id
+        return dict(job), False
+
+    def get(self, tenant_id: str, owner_user_id: str, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get((tenant_id, owner_user_id, job_id))
+        return dict(job) if job is not None else None
+
+    def update(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        job_id: str,
+        *,
+        status: str,
+        progress_pct: int,
+        result: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+    ) -> dict[str, Any]:
+        job = self._jobs.get((tenant_id, owner_user_id, job_id))
+        if job is None:
+            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+        job["status"] = status
+        job["progressPct"] = progress_pct
+        if result is not None:
+            job["result"] = result
+        job["errorCode"] = error_code
+        job["errorDetail"] = error_detail
+        job["updatedAt"] = utc_instant()
+        return dict(job)
+
+
+class PostgresMarketplaceJobStore:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    @staticmethod
+    def _from_row(row: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "tenantId": str(row["tenant_id"]),
+            "ownerUserId": str(row["owner_user_id"]),
+            "workspaceId": str(row["workspace_id"]),
+            "kind": str(row["kind"]),
+            "status": str(row["status"]),
+            "idempotencyKey": str(row["idempotency_key"]),
+            "requestSha256": str(row["request_sha256"]),
+            "targetRef": str(row["target_ref"]),
+            "progressPct": int(row["progress_pct"]),
+            "result": dict(row["result_json"] or {}),
+            "errorCode": str(row["error_code"]) if row["error_code"] is not None else None,
+            "errorDetail": str(row["error_detail"]) if row["error_detail"] is not None else None,
+            "createdAt": utc_instant(row["created_at"]),
+            "updatedAt": utc_instant(row["updated_at"]),
+        }
+
+    def create_or_replay(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        kind: str,
+        idempotency_key: str,
+        request_payload: dict[str, Any],
+        target_ref: str,
+    ) -> tuple[dict[str, Any], bool]:
+        req_hash = sha256_hex(canonical_json(request_payload))
+        job_id = uuid7()
+        with self.db.tx(tenant_id) as c:
+            row = c.execute(
+                "INSERT INTO agent.marketplace_jobs"
+                " (id, tenant_id, owner_user_id, workspace_id, kind, status, idempotency_key, request_sha256, target_ref)"
+                " VALUES (%s,%s,%s,%s,%s,'queued',%s,%s,%s)"
+                " ON CONFLICT (tenant_id, owner_user_id, idempotency_key) DO NOTHING RETURNING *",
+                (job_id, tenant_id, owner_user_id, workspace_id, kind, idempotency_key, req_hash, target_ref[:512]),
+            ).fetchone()
+            if row is not None:
+                return self._from_row(row), False
+            existing = c.execute(
+                "SELECT * FROM agent.marketplace_jobs WHERE tenant_id=%s AND owner_user_id=%s AND idempotency_key=%s",
+                (tenant_id, owner_user_id, idempotency_key),
+            ).fetchone()
+            assert existing is not None
+            if str(existing["request_sha256"]) != req_hash or str(existing["kind"]) != kind:
+                raise HTTPException(409, detail={"error": "IDEMPOTENCY_KEY_REUSED"})
+            return self._from_row(existing), True
+
+    def get(self, tenant_id: str, owner_user_id: str, job_id: str) -> dict[str, Any] | None:
+        with self.db.tx(tenant_id) as c:
+            row = c.execute(
+                "SELECT * FROM agent.marketplace_jobs WHERE tenant_id=%s AND owner_user_id=%s AND id=%s",
+                (tenant_id, owner_user_id, job_id),
+            ).fetchone()
+        return self._from_row(row) if row is not None else None
+
+    def update(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        job_id: str,
+        *,
+        status: str,
+        progress_pct: int,
+        result: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+    ) -> dict[str, Any]:
+        from psycopg.types.json import Jsonb
+
+        with self.db.tx(tenant_id) as c:
+            row = c.execute(
+                "UPDATE agent.marketplace_jobs SET status=%s, progress_pct=%s,"
+                " result_json=COALESCE(%s, result_json), error_code=%s, error_detail=%s,"
+                " updated_at=clock_timestamp()"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND id=%s RETURNING *",
+                (
+                    status,
+                    progress_pct,
+                    Jsonb(result) if result is not None else None,
+                    error_code,
+                    error_detail,
+                    tenant_id,
+                    owner_user_id,
+                    job_id,
+                ),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+        return self._from_row(row)
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class StageSkillRequest(_Strict):
+    source_kind: Literal["clawhub", "github"] = Field(alias="sourceKind")
+    locator: str | None = Field(default=None, max_length=512)
+    owner_handle: str | None = Field(default=None, alias="ownerHandle", max_length=128)
+    slug: str | None = Field(default=None, max_length=128)
+    version: str | None = Field(default=None, max_length=128)
+    expected_publisher_id: str | None = Field(default=None, alias="expectedPublisherId", max_length=128)
+    expected_publisher_handle: str | None = Field(default=None, alias="expectedPublisherHandle", max_length=128)
+    async_mode: bool = Field(default=False, alias="asyncMode")
+
+
+class RegisterMcpProviderRequest(_Strict):
+    provider_id: str = Field(alias="providerId", min_length=3, max_length=64)
+    display_name: str = Field(alias="displayName", min_length=1, max_length=128)
+    source_kind: Literal["official_mcp_registry", "manual", "connector_linked"] = Field(
+        default="manual", alias="sourceKind"
+    )
+    catalog_identity: str | None = Field(default=None, alias="catalogIdentity", max_length=256)
+    source_url: str | None = Field(default=None, alias="sourceUrl", max_length=2048)
+    endpoint_url: str = Field(alias="endpointUrl", min_length=8, max_length=2048)
+    transport: str = Field(default="streamable_http")
+    pinned_version: str = Field(alias="pinnedVersion", min_length=1, max_length=128)
+    manifest: dict[str, Any] = Field(default_factory=dict)
+    allowed_tools: list[str] = Field(default_factory=list, alias="allowedTools")
+    tool_schemas: list[dict[str, Any]] | None = Field(default=None, alias="toolSchemas")
+    auth_mode: Literal["none", "bearer", "api_key_header", "oauth2"] = Field(default="none", alias="authMode")
+    connector_provider_id: str | None = Field(default=None, alias="connectorProviderId", max_length=128)
+    credential_binding_ref: str | None = Field(default=None, alias="credentialBindingRef", max_length=256)
+    vetting_status: Literal["pending", "vetted", "rejected", "quarantined"] = Field(
+        default="pending", alias="vettingStatus"
+    )
+
+
+class ApproveMcpProviderRequest(_Strict):
+    expected_record_version: int = Field(alias="expectedRecordVersion", ge=1)
+    expected_manifest_digest: str = Field(alias="expectedManifestDigest", min_length=64, max_length=64)
+    expected_schema_digest: str = Field(alias="expectedSchemaDigest", min_length=64, max_length=64)
+    actor_role: Literal["owner", "human_admin"] = Field(default="owner", alias="actorRole")
+    actor_type: str = Field(default="owner", alias="actorType", max_length=32)
+    self_approved: bool = Field(default=False, alias="selfApproved")
+
+
+class PinMcpProviderRequest(_Strict):
+    expected_record_version: int = Field(alias="expectedRecordVersion", ge=1)
+    expected_schema_digest: str = Field(alias="expectedSchemaDigest", min_length=64, max_length=64)
+    tools: list[dict[str, Any]] = Field(min_length=1, max_length=128)
+    protocol_revision: str = Field(default="2025-11-25", alias="protocolRevision", max_length=64)
+    ttl_seconds: int = Field(default=600, alias="ttlSeconds", ge=60, le=1800)
+
+
+class EnableMcpProviderRequest(_Strict):
+    expected_record_version: int = Field(alias="expectedRecordVersion", ge=1)
+    expected_manifest_digest: str = Field(alias="expectedManifestDigest", min_length=64, max_length=64)
+    expected_schema_digest: str = Field(alias="expectedSchemaDigest", min_length=64, max_length=64)
+
+
+class DisableMcpProviderRequest(_Strict):
+    expected_record_version: int = Field(alias="expectedRecordVersion", ge=1)
+
+
+class UpgradeMcpProviderRequest(_Strict):
+    expected_record_version: int = Field(alias="expectedRecordVersion", ge=1)
+    endpoint_url: str = Field(alias="endpointUrl", min_length=8, max_length=2048)
+    pinned_version: str = Field(alias="pinnedVersion", min_length=1, max_length=128)
+    manifest: dict[str, Any] = Field(default_factory=dict)
+    allowed_tools: list[str] = Field(default_factory=list, alias="allowedTools")
+    tool_schemas: list[dict[str, Any]] | None = Field(default=None, alias="toolSchemas")
+
+
+def _raise_mcp(exc: McpRegistryError) -> None:
+    raise HTTPException(exc.http_status, detail={"error": exc.code, "message": exc.detail}) from None
+
+
+def _key_or_400(key: str | None) -> str:
+    if not key or len(key) > 128:
+        raise HTTPException(400, detail={"error": "IDEMPOTENCY_KEY_REQUIRED"})
+    return key
+
+
+def register_marketplace_routes(
+    app: FastAPI,
+    *,
+    get_db: Callable[[], Database] | None = None,
+    scope_dep: Callable[..., Any],
+    sentinel: Any = None,
+    egress_proxy: str | None = None,
+    marketplace_transport: CatalogTransportPort | None = None,
+    skill_egress: EgressPort | None = None,
+    skill_registry_factory: Callable[[], SkillRegistry] | None = None,
+    mcp_registry_store: Any = None,
+    job_store: MarketplaceJobStore | None = None,
+    connector_status_provider: ConnectorStatusProviderPort | Any = None,
+    allow_loopback_for_tests: bool = False,
+) -> None:
+    """Register `/v1/marketplace/...`, `/api/v1/marketplace/...`, and `/v1/mcp/providers...` routes."""
+    cache_holder: dict[str, CachedCatalogTransport] = {}
+    in_mem_mcp = InMemoryMcpRegistryStore(allow_loopback_for_tests=allow_loopback_for_tests)
+    in_mem_jobs = InMemoryMarketplaceJobStore()
+    in_mem_skills = SkillRegistry(InMemorySkillStore())
+    catalog_secret = secrets.token_bytes(32)
+
+    def _require_enabled() -> None:
+        ok, reason = marketplace_availability_decision(profile=config.profile())
+        if not ok:
+            raise HTTPException(503, detail={"error": reason})
+
+    def _scope_ids(s: Scope) -> tuple[str, str, str]:
+        if not s.tenant_id or not s.user_id or not s.workspace_id:
+            raise HTTPException(401, detail={"error": "UNAUTHENTICATED"})
+        return str(s.tenant_id), str(s.user_id), str(s.workspace_id)
+
+    def _mcp_store() -> Any:
+        if mcp_registry_store is not None:
+            return mcp_registry_store
+        if get_db is not None:
+            db = get_db()
+            return PostgresMcpRegistryStore(
+                db,
+                authority=PostgresMcpAuthority(db, require_core_run=True),
+                allow_loopback_for_tests=allow_loopback_for_tests,
+            )
+        return in_mem_mcp
+
+    def _skills_registry() -> SkillRegistry:
+        if skill_registry_factory is not None:
+            return skill_registry_factory()
+        if get_db is not None:
+            db = get_db()
+            root = os.environ.get("AIAGENT_SKILL_QUARANTINE_DIR")
+            from pathlib import Path
+
+            q_root = Path(root).expanduser() if root else Path.home() / ".aiagent" / "skill-quarantine"
+            return SkillRegistry(
+                PostgresSkillStore(db),
+                quarantine=QuarantineStore(q_root, forbidden_roots=(SKILLS_DIR,)),
+                run_authorizer=lambda tenant, run, owner: run_is_owned(db, tenant, run, owner),
+            )
+        return in_mem_skills
+
+    def _jobs() -> MarketplaceJobStore:
+        if job_store is not None:
+            return job_store
+        if get_db is not None:
+            return PostgresMarketplaceJobStore(get_db())
+        return in_mem_jobs
+
+    def _catalog_service(s: Scope) -> MarketplaceCatalogService:
+        if marketplace_transport is not None:
+            inner = marketplace_transport
+        else:
+            proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
+            inner = SentinelMarketplaceEgress(
+                sentinel=sentinel,
+                proxy_url=proxy,
+                scope=s,
+                allow_loopback_for_tests=allow_loopback_for_tests,
+            )
+        # Key cache per transport identity so mock transports don't leak across scopes
+        cache_key = str(s.tenant_id)
+        cached = cache_holder.get(cache_key)
+        if cached is None or marketplace_transport is not None:
+            cached = CachedCatalogTransport(inner)
+            cache_holder[cache_key] = cached
+        return MarketplaceCatalogService(cached, secret=catalog_secret)
+
+    def _egress_port(s: Scope) -> EgressPort:
+        if skill_egress is not None:
+            return skill_egress
+        proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
+        if sentinel is None or not proxy:
+            raise HTTPException(503, detail={"error": "MARKETPLACE_EGRESS_UNCONFIGURED"})
+        return SentinelMarketplaceEgress(
+            sentinel=sentinel,
+            proxy_url=proxy,
+            scope=s,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+        ).as_egress_port()
+
+    def _enrich_catalog_items(items: list[dict[str, Any]], s: Scope) -> list[dict[str, Any]]:
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        reg = _skills_registry()
+        installed_skills = {
+            inst.skill_name: inst
+            for inst in reg.store.list_installations(tenant_id, user_id)
+            if inst.effective.value not in ("REMOVED", "REVOKED")
+        }
+        mcp_items = {
+            rec.catalog_identity or rec.provider_id: (rec, snap)
+            for rec, snap in _mcp_store().list_providers(tenant_id, user_id, ws_id)
+        }
+        conn_summaries = read_connector_summaries(connector_status_provider, s)
+        out: list[dict[str, Any]] = []
+        for item in items:
+            enriched = dict(item)
+            if item.get("kind") == "SKILL":
+                slug = str(item.get("slug") or "")
+                inst = installed_skills.get(slug)
+                if inst is not None:
+                    enriched["installed"] = True
+                    enriched["enabled"] = inst.effective.value == "ENABLED"
+                    enriched["installationId"] = inst.id
+                    enriched["effectiveState"] = inst.effective.value
+            elif item.get("kind") == "MCP":
+                ident = str(item.get("identity") or "")
+                pair = mcp_items.get(ident)
+                if pair is not None:
+                    rec, snap = pair
+                    cs = conn_summaries.get(rec.connector_provider_id or rec.provider_id)
+                    wire = rec.to_wire(connector_summary=cs, snapshot=snap)
+                    enriched["installed"] = wire["installed"]
+                    enriched["enabled"] = wire["enabled"]
+                    enriched["connected"] = wire["connected"]
+                    enriched["authState"] = wire["authState"]
+                    enriched["providerId"] = rec.provider_id
+                    enriched["effectiveState"] = rec.effective_state
+            out.append(enriched)
+        return out
+
+    router = APIRouter(tags=["marketplace"])
+
+    @router.get("/v1/marketplace/status")
+    async def marketplace_status(_s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
+        ok, reason = marketplace_availability_decision(profile=config.profile())
+        return {
+            "enabled": ok,
+            "reason": reason,
+            "profile": config.profile(),
+            "productionReady": False,
+        }
+
+    async def _list_items_impl(
+        s: Scope,
+        q: str,
+        kind: str,
+        source: str,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, Any]:
+        _require_enabled()
+        svc = _catalog_service(s)
+        try:
+            res = await svc.list_items(q=q, kind=kind, source=source, limit=limit, cursor=cursor)
+        except MarketplaceCatalogError as exc:
+            headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+            raise HTTPException(status_code=exc.status, detail={"error": exc.code}, headers=headers) from exc
+        res["items"] = await run_in_threadpool(_enrich_catalog_items, res["items"], s)
+        return res
+
+    async def _get_item_impl(s: Scope, item_id: str) -> dict[str, Any]:
+        _require_enabled()
+        svc = _catalog_service(s)
+        try:
+            item = await svc.detail(item_id)
+        except MarketplaceCatalogError as exc:
+            raise HTTPException(status_code=exc.status, detail={"error": exc.code}) from exc
+        enriched = await run_in_threadpool(_enrich_catalog_items, [item], s)
+        return enriched[0]
+
+    @router.get("/v1/marketplace/items")
+    @router.get("/api/v1/marketplace/items")
+    async def list_marketplace_items(
+        s: Annotated[Scope, Depends(scope_dep)],
+        q: str = Query(default="", max_length=200),
+        kind: str = Query(default="all"),
+        source: str = Query(default="all"),
+        limit: int = Query(default=20, ge=1, le=50),
+        cursor: str | None = Query(default=None, max_length=4096),
+    ) -> dict[str, Any]:
+        return await _list_items_impl(s, q, kind, source, limit, cursor)
+
+    @router.get("/v1/marketplace/items/{item_id}")
+    @router.get("/api/v1/marketplace/items/{item_id}")
+    async def get_marketplace_item(item_id: str, s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
+        return await _get_item_impl(s, item_id)
+
+    def _run_stage_sync(
+        *,
+        tenant_id: str,
+        user_id: str,
+        egress: EgressPort,
+        body: StageSkillRequest,
+        request_id: str,
+    ) -> dict[str, Any]:
+        reg = _skills_registry()
+        if body.source_kind == "github":
+            if not body.locator:
+                raise HTTPException(422, detail={"error": "GITHUB_LOCATOR_REQUIRED"})
+            locator = parse_pinned_github_locator(body.locator)
+            resolved = GitHubResolver(egress).resolve(
+                locator,
+                expected_publisher_id=body.expected_publisher_id,
+                expected_publisher_handle=body.expected_publisher_handle,
+                max_archive_bytes=MAX_SOURCE_ARCHIVE_BYTES,
+            )
+        else:
+            if not body.owner_handle or not body.slug:
+                raise HTTPException(422, detail={"error": "CLAWHUB_OWNER_AND_SLUG_REQUIRED"})
+            resolved = resolve_clawhub_source(
+                owner_handle=body.owner_handle,
+                slug=body.slug,
+                version=body.version,
+                egress=egress,
+                expected_publisher_id=body.expected_publisher_id,
+                max_archive_bytes=MAX_SOURCE_ARCHIVE_BYTES,
+            )
+        receipt = reg.ingest(
+            tenant_id=tenant_id,
+            owner_user_id=user_id,
+            actor_user_id=user_id,
+            source=resolved.source,
+            archive=resolved.archive,
+            request_id=request_id,
+        )
+        return {
+            "receipt": receipt.to_wire(),
+            "release": receipt.result.get("release"),
+            "scan": receipt.result.get("scan"),
+        }
+
+    @router.post("/v1/marketplace/skills/stage")
+    async def stage_marketplace_skill(
+        body: StageSkillRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> Response:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        egress = _egress_port(s)
+        jobs = _jobs()
+        target_ref = body.locator or f"clawhub:{body.owner_handle}/{body.slug}@{body.version or 'latest'}"
+        req_payload = body.model_dump(by_alias=True)
+        job, replayed = await asyncio.to_thread(
+            jobs.create_or_replay,
+            tenant_id=tenant_id,
+            owner_user_id=user_id,
+            workspace_id=ws_id,
+            kind="skill_ingest",
+            idempotency_key=key,
+            request_payload=req_payload,
+            target_ref=target_ref,
+        )
+        if replayed:
+            status_code = 202 if job["status"] in ("queued", "running") else 201
+            return JSONResponse({"job": job, **job["result"]}, status_code=status_code)
+
+        if body.async_mode:
+
+            def _bg_worker() -> None:
+                try:
+                    jobs.update(tenant_id, user_id, job["id"], status="running", progress_pct=25)
+                    res = _run_stage_sync(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        egress=egress,
+                        body=body,
+                        request_id=key,
+                    )
+                    jobs.update(
+                        tenant_id,
+                        user_id,
+                        job["id"],
+                        status="succeeded",
+                        progress_pct=100,
+                        result=res,
+                    )
+                except SkillError as exc:
+                    jobs.update(
+                        tenant_id,
+                        user_id,
+                        job["id"],
+                        status="failed",
+                        progress_pct=100,
+                        error_code=exc.code,
+                        error_detail=exc.detail,
+                    )
+                except MarketplaceCatalogError as exc:
+                    jobs.update(
+                        tenant_id,
+                        user_id,
+                        job["id"],
+                        status="failed",
+                        progress_pct=100,
+                        error_code=exc.code,
+                        error_detail=exc.code,
+                    )
+                except Exception as exc:
+                    jobs.update(
+                        tenant_id,
+                        user_id,
+                        job["id"],
+                        status="failed",
+                        progress_pct=100,
+                        error_code="STAGE_FAILED",
+                        error_detail=str(exc)[:240],
+                    )
+
+            threading.Thread(target=_bg_worker, daemon=True, name=f"mkt-stage-{job['id'][:8]}").start()
+            return JSONResponse(
+                {"job": job, "completed": False},
+                status_code=202,
+                headers={"Location": f"/v1/marketplace/jobs/{job['id']}"},
+            )
+
+        try:
+            await asyncio.to_thread(jobs.update, tenant_id, user_id, job["id"], status="running", progress_pct=40)
+            res = await run_in_threadpool(
+                _run_stage_sync,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                egress=egress,
+                body=body,
+                request_id=key,
+            )
+            done_job = await asyncio.to_thread(
+                jobs.update,
+                tenant_id,
+                user_id,
+                job["id"],
+                status="succeeded",
+                progress_pct=100,
+                result=res,
+            )
+            return JSONResponse({"job": done_job, **res}, status_code=201)
+        except SkillError as exc:
+            await asyncio.to_thread(
+                jobs.update,
+                tenant_id,
+                user_id,
+                job["id"],
+                status="failed",
+                progress_pct=100,
+                error_code=exc.code,
+                error_detail=exc.detail,
+            )
+            raise HTTPException(exc.http_status, detail={"error": exc.code, "message": exc.detail}) from None
+        except MarketplaceCatalogError as exc:
+            await asyncio.to_thread(
+                jobs.update,
+                tenant_id,
+                user_id,
+                job["id"],
+                status="failed",
+                progress_pct=100,
+                error_code=exc.code,
+                error_detail=exc.code,
+            )
+            raise HTTPException(exc.status, detail={"error": exc.code}) from None
+
+    @router.get("/v1/marketplace/jobs/{job_id}")
+    async def get_marketplace_job(job_id: str, s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
+        _require_enabled()
+        tenant_id, user_id, _ = _scope_ids(s)
+        if not is_uuid7(job_id):
+            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+        job = await asyncio.to_thread(_jobs().get, tenant_id, user_id, job_id)
+        if job is None:
+            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+        return {"job": job, **job["result"]}
+
+    @router.post("/v1/marketplace/jobs/{job_id}/cancel")
+    async def cancel_marketplace_job(job_id: str, s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
+        _require_enabled()
+        tenant_id, user_id, _ = _scope_ids(s)
+        if not is_uuid7(job_id):
+            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+        jobs = _jobs()
+        job = await asyncio.to_thread(jobs.get, tenant_id, user_id, job_id)
+        if job is None:
+            raise HTTPException(404, detail={"error": "JOB_NOT_FOUND"})
+        if job["status"] in ("succeeded", "failed", "cancelled"):
+            return {"job": job}
+        updated = await asyncio.to_thread(
+            jobs.update, tenant_id, user_id, job_id, status="cancelled", progress_pct=job["progressPct"]
+        )
+        return {"job": updated}
+
+    # ------------------------------------------------------------------ MCP Provider Registry (/v1/mcp/providers)
+    def _wire_provider(rec: Any, snap: Any, s: Scope) -> dict[str, Any]:
+        summaries = read_connector_summaries(connector_status_provider, s)
+        cs = summaries.get(rec.connector_provider_id or rec.provider_id)
+        return dict(rec.to_wire(connector_summary=cs, snapshot=snap))
+
+    @router.get("/v1/mcp/providers")
+    async def list_mcp_providers(s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
+        _require_enabled()
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        rows = await asyncio.to_thread(_mcp_store().list_providers, tenant_id, user_id, ws_id)
+        return {"providers": [_wire_provider(rec, snap, s) for rec, snap in rows]}
+
+    @router.get("/v1/mcp/providers/{provider_id}")
+    async def get_mcp_provider(provider_id: str, s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
+        _require_enabled()
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(_mcp_store().get_provider, tenant_id, user_id, ws_id, provider_id)
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers", status_code=201)
+    async def register_mcp_provider(
+        body: RegisterMcpProviderRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(
+                _mcp_store().register,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=body.provider_id,
+                display_name=body.display_name,
+                source_kind=body.source_kind,
+                endpoint_url=body.endpoint_url,
+                transport=body.transport,
+                pinned_version=body.pinned_version,
+                manifest=body.manifest,
+                allowed_tools=body.allowed_tools,
+                tool_schemas=body.tool_schemas,
+                auth_mode=body.auth_mode,
+                catalog_identity=body.catalog_identity,
+                source_url=body.source_url,
+                connector_provider_id=body.connector_provider_id,
+                credential_binding_ref=body.credential_binding_ref,
+                vetting_status=body.vetting_status,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/approve")
+    async def approve_mcp_provider(
+        provider_id: str,
+        body: ApproveMcpProviderRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(
+                _mcp_store().approve,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                actor_user_id=user_id,
+                actor_role=body.actor_role,
+                actor_type=body.actor_type,
+                self_approved=body.self_approved,
+                provider_id=provider_id,
+                expected_record_version=body.expected_record_version,
+                expected_manifest_digest=body.expected_manifest_digest,
+                expected_schema_digest=body.expected_schema_digest,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/pin")
+    async def pin_mcp_provider(
+        provider_id: str,
+        body: PinMcpProviderRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(
+                _mcp_store().pin,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                expected_record_version=body.expected_record_version,
+                expected_schema_digest=body.expected_schema_digest,
+                tools=body.tools,
+                protocol_revision=body.protocol_revision,
+                ttl_seconds=body.ttl_seconds,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        except McpError as exc:
+            raise HTTPException(409, detail={"error": str(exc.code), "message": exc.detail}) from None
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/enable")
+    async def enable_mcp_provider(
+        provider_id: str,
+        body: EnableMcpProviderRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        store = _mcp_store()
+        try:
+            cur_rec, _ = await asyncio.to_thread(store.get_provider, tenant_id, user_id, ws_id, provider_id)
+            summaries = read_connector_summaries(connector_status_provider, s)
+            cs = summaries.get(cur_rec.connector_provider_id or cur_rec.provider_id)
+            connector_connected = bool(cs and cs.get("connected")) or bool(
+                cur_rec.credential_binding_ref and cur_rec.connector_provider_id is None
+            )
+            rec, snap = await asyncio.to_thread(
+                store.enable,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                expected_record_version=body.expected_record_version,
+                expected_manifest_digest=body.expected_manifest_digest,
+                expected_schema_digest=body.expected_schema_digest,
+                connector_connected=connector_connected,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/disable")
+    async def disable_mcp_provider(
+        provider_id: str,
+        body: DisableMcpProviderRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(
+                _mcp_store().disable,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                expected_record_version=body.expected_record_version,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/revoke")
+    async def revoke_mcp_provider(
+        provider_id: str,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(
+                _mcp_store().revoke,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/upgrade")
+    async def upgrade_mcp_provider(
+        provider_id: str,
+        body: UpgradeMcpProviderRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        try:
+            rec, snap = await asyncio.to_thread(
+                _mcp_store().upgrade,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                expected_record_version=body.expected_record_version,
+                endpoint_url=body.endpoint_url,
+                pinned_version=body.pinned_version,
+                manifest=body.manifest,
+                allowed_tools=body.allowed_tools,
+                tool_schemas=body.tool_schemas,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        return {"provider": _wire_provider(rec, snap, s)}
+
+    app.include_router(router)
+
+
+__all__ = [
+    "CachedCatalogTransport",
+    "InMemoryMarketplaceJobStore",
+    "MarketplaceCatalogError",
+    "MarketplaceCatalogService",
+    "PostgresMarketplaceJobStore",
+    "SentinelMarketplaceEgress",
+    "marketplace_availability_decision",
+    "marketplace_enabled",
+    "register_marketplace_routes",
+]

@@ -1043,11 +1043,213 @@ export function extractErrorCode(rawText: string, status: number): string {
   return rawText.trim() || `HTTP_${status}`;
 }
 
-export function createClientRequest(
+export type ApiStatusResponse<T> = {
+  status: number;
+  data: T;
+  location: string | null;
+};
+
+export type MarketplaceStatusResponse = {
+  enabled: boolean;
+  reason: string;
+  profile: string;
+  productionReady: boolean;
+};
+
+export type MarketplaceWarning = {
+  source: string;
+  code: string;
+  retryAfterSeconds?: number;
+};
+
+export type MarketplaceItem = {
+  id: string;
+  source: "mcp" | "clawhub";
+  kind: "MCP" | "SKILL";
+  name: string;
+  summary: string;
+  publisher: string;
+  publisherId?: string | null;
+  slug?: string | null;
+  version?: string | null;
+  url: string;
+  identity: string;
+  transport?: string | null;
+  endpointUrl?: string | null;
+  catalogStatus: string;
+  installable: boolean;
+  installed: boolean;
+  connected: boolean;
+  enabled: boolean;
+  authState?: string;
+  providerId?: string;
+  installationId?: string;
+  effectiveState?: string;
+  provenance: Record<string, unknown>;
+  notice: string;
+};
+
+export type MarketplaceListResponse = {
+  items: MarketplaceItem[];
+  nextCursor: string | null;
+  warnings: MarketplaceWarning[];
+  partial: boolean;
+};
+
+export type MarketplaceJob = {
+  id: string;
+  kind: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  targetRef: string;
+  progressPct: number;
+  result: Record<string, unknown>;
+  errorCode: string | null;
+  errorDetail: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SkillScanFinding = {
+  ruleId: string;
+  severity: string;
+  path: string;
+  line: number | null;
+  rationale: string;
+  recommendation: string;
+};
+
+export type SkillScanResult = {
+  blocking: boolean;
+  complete: boolean;
+  truncated: boolean;
+  digest: string;
+  findings: SkillScanFinding[];
+  limitations: string;
+};
+
+export type SkillFileEntry = {
+  relativePath: string;
+  sha256: string;
+  byteSize: number;
+  mediaType: string;
+};
+
+export type SkillManifestWire = {
+  name: string;
+  version: string;
+  description: string;
+  entry: string;
+  source: {
+    kind: string;
+    originUri: string;
+    publisherId: string | null;
+    publisherHandle: string | null;
+    commitSha: string | null;
+    artifactDigest: string | null;
+    catalogKey: string | null;
+    subdir: string | null;
+  };
+  requestedCapabilities: string[];
+  dependencies: Array<{ skillName: string; range: string; optional: boolean }>;
+  files: SkillFileEntry[];
+  provenance: Record<string, unknown>;
+};
+
+export type SkillReleaseWire = {
+  id: string;
+  state: string;
+  trustLevel: string;
+  contentDigest: string;
+  manifest: SkillManifestWire;
+  scan: SkillScanResult | null;
+  createdAt: string;
+};
+
+export type SkillInstallationWire = {
+  id: string;
+  skillName: string;
+  releaseId: string;
+  desired: string;
+  effective: string;
+  recordVersion: number;
+  activationGeneration: number;
+  revocationEpoch: number;
+  approvedReleaseDigest: string | null;
+  policyRevision: string | null;
+  createdAt: string;
+  updatedAt: string;
+  revokedAt: string | null;
+};
+
+export type SkillReceiptWire = {
+  id: string;
+  action: string;
+  outcome: string;
+  installationId: string | null;
+  releaseId: string | null;
+  result: Record<string, unknown>;
+  createdAt: string;
+};
+
+export type McpPinnedToolItem = {
+  toolId: string;
+  alias: string;
+  sourceName: string;
+  descriptorRevision: string;
+  riskClass: string;
+  approvalRequired: boolean;
+};
+
+export type McpProviderItem = {
+  id: string;
+  providerId: string;
+  displayName: string;
+  sourceKind: "official_mcp_registry" | "manual" | "connector_linked";
+  catalogIdentity: string | null;
+  sourceUrl: string | null;
+  endpointUrl: string;
+  endpointFingerprint: string;
+  transport: "streamable_http";
+  pinnedVersion: string;
+  manifestDigest: string;
+  schemaDigest: string;
+  manifest: Record<string, unknown>;
+  allowedTools: string[];
+  vettingStatus: string;
+  approvalStatus: "pending" | "approved" | "rejected" | "revoked";
+  approvedByUserId: string | null;
+  approvedByRole: string | null;
+  approvedAt: string | null;
+  desiredState: "disabled" | "enabled";
+  effectiveState: string;
+  installed: boolean;
+  enabled: boolean;
+  connected: boolean;
+  authMode: "none" | "bearer" | "api_key_header" | "oauth2";
+  authState: string;
+  connectorProviderId: string | null;
+  connectorSummary: Record<string, unknown> | null;
+  connectorSetupTab: string;
+  credentialBindingRef: string | null;
+  recordVersion: number;
+  revocationEpoch: number;
+  generation: number;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  pinnedTools: McpPinnedToolItem[];
+};
+
+export type ApiClient = ReturnType<typeof createClientRequest>;
+
+export function createClientRequestWithStatus(
   getCsrf: () => string | null,
   onUnauthorized: () => void,
 ) {
-  return async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return async function apiFetchWithStatus<T>(
+    path: string,
+    init: RequestInit = {},
+  ): Promise<ApiStatusResponse<T>> {
     const method = (init.method ?? "GET").toUpperCase();
     const headers = new Headers(init.headers ?? {});
     if (init.body && !headers.has("Content-Type")) {
@@ -1069,6 +1271,29 @@ export function createClientRequest(
       }
       throw new ApiClientError(res.status, extractErrorCode(text, res.status));
     }
-    return (text ? JSON.parse(text) : {}) as T;
+    return {
+      status: res.status,
+      data: (text ? JSON.parse(text) : {}) as T,
+      location: res.headers.get("Location"),
+    };
   };
+}
+
+export function createClientRequest(
+  getCsrf: () => string | null,
+  onUnauthorized: () => void,
+) {
+  const withStatus = createClientRequestWithStatus(getCsrf, onUnauthorized);
+  return async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const res = await withStatus<T>(path, init);
+    return res.data;
+  };
+}
+
+export function makeIdempotencyKey(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `${prefix}-${rand}`.slice(0, 120);
 }

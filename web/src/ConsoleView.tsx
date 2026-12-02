@@ -61,7 +61,7 @@ import IntelligencePanel from "./components/IntelligencePanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab =
+export type SubTab =
   | "tasks"
   | "memory"
   | "browser"
@@ -158,8 +158,12 @@ function consumeSseFrames(
   return added;
 }
 
-export default function ConsoleView() {
-  const [subTab, setSubTab] = useState<SubTab>("tasks");
+export default function ConsoleView({
+  requestedSubTab,
+}: {
+  requestedSubTab?: { tab: SubTab; seq: number } | null;
+} = {}) {
+  const [subTab, setSubTab] = useState<SubTab>(requestedSubTab?.tab ?? "tasks");
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -583,6 +587,12 @@ export default function ConsoleView() {
     },
     [apiFetch, loadTaskMetadata],
   );
+
+  useEffect(() => {
+    if (requestedSubTab) {
+      setSubTab(requestedSubTab.tab);
+    }
+  }, [requestedSubTab]);
 
   // Restore HttpOnly cookie session transparently across page reloads
   useEffect(() => {

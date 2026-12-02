@@ -18,7 +18,14 @@ from aiagent_skills.digest import capability_digest
 from aiagent_skills.errors import ApprovalInvalid, SkillError
 from aiagent_skills.policy import validate_requested
 from aiagent_skills.registry import SkillRegistry
-from aiagent_skills.sources import upload_source
+from aiagent_skills.sources import (
+    EgressPort,
+    GitHubResolver,
+    parse_pinned_github_locator,
+    resolve_clawhub,
+    resolve_clawhub_source,
+    upload_source,
+)
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -91,6 +98,17 @@ class PinRequest(_Strict):
     run_id: UUID = Field(alias="runId")
 
 
+class IngestSourceRequest(_Strict):
+    source_kind: Literal["clawhub", "github"] = Field(alias="sourceKind")
+    locator: str | None = Field(default=None, max_length=512)
+    owner_handle: str | None = Field(default=None, alias="ownerHandle", max_length=128)
+    slug: str | None = Field(default=None, max_length=128)
+    version: str | None = Field(default=None, max_length=128)
+    expected_publisher_id: str | None = Field(default=None, alias="expectedPublisherId", max_length=128)
+    expected_publisher_handle: str | None = Field(default=None, alias="expectedPublisherHandle", max_length=128)
+    release_payload: dict[str, Any] | None = Field(default=None, alias="releasePayload")
+
+
 def _ids(scope: Any) -> tuple[str, str]:
     tenant_id = getattr(scope, "tenant_id", None)
     user_id = getattr(scope, "user_id", None)
@@ -157,6 +175,31 @@ def _requested_digest(release: SkillRelease) -> str:
     return capability_digest(validate_requested(release.manifest.requested_capabilities))
 
 
+def _closure_capability_digest(
+    registry: SkillRegistry,
+    tenant_id: str,
+    owner_user_id: str,
+    release: SkillRelease,
+) -> str:
+    own_caps = sorted(validate_requested(release.manifest.requested_capabilities))
+    if not release.manifest.dependencies:
+        return capability_digest(own_caps)
+    resolution = registry.resolve_dependencies(tenant_id, owner_user_id, release)
+    dep_caps: list[dict[str, Any]] = []
+    for dep in resolution.exact:
+        dep_release = registry.store.get_release(tenant_id, dep.release_id)
+        dep_caps.append(
+            {
+                "skillName": dep.skill_name,
+                "version": dep.version,
+                "releaseId": dep.release_id,
+                "contentDigest": dep.content_digest,
+                "requestedCapabilities": sorted(validate_requested(dep_release.manifest.requested_capabilities)),
+            }
+        )
+    return sha256_hex(canonical_json({"self": own_caps, "dependencyClosure": dep_caps}))
+
+
 def _load_persisted_approval(
     registry: SkillRegistry, tenant_id: str, owner_user_id: str, approval_id: str
 ) -> SkillApproval:
@@ -177,6 +220,7 @@ def build_skills_router(
     policy_revision: str,
     max_upload_bytes: int = MAX_UPLOAD_BYTES,
     enabled: Callable[[], bool] | None = None,
+    egress_factory: Callable[[Any], EgressPort] | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["skills"])
 
@@ -245,6 +289,29 @@ def build_skills_router(
         if row.owner_user_id != user_id:
             raise HTTPException(404, detail={"error": "SKILL_NOT_FOUND"})
         return {"installation": row.to_wire()}
+
+    @router.get("/v1/extensions/skills/installations/{installation_id}/history")
+    def list_installation_history(installation_id: str, scope: object = Depends(scope_dep)) -> dict[str, Any]:
+        require_enabled()
+        installation_id = _uuid_or_404(installation_id)
+        tenant_id, user_id = _ids(scope)
+        registry = registry_factory()
+        try:
+            row = registry.store.get_installation(tenant_id, installation_id)
+        except SkillError as exc:
+            _raise(exc)
+        if row.owner_user_id != user_id:
+            raise HTTPException(404, detail={"error": "SKILL_NOT_FOUND"})
+        release_ids = registry.store.list_history(tenant_id, installation_id)
+        releases: list[dict[str, Any]] = []
+        for rid in release_ids:
+            try:
+                rel = registry.store.get_release(tenant_id, rid)
+            except SkillError:
+                continue
+            if rel.owner_user_id in (None, user_id):
+                releases.append(rel.to_wire())
+        return {"installationId": installation_id, "releases": releases}
 
     @router.get("/v1/extensions/skills/releases/{release_id}")
     def get_release_route(release_id: str, scope: object = Depends(scope_dep)) -> dict[str, Any]:
@@ -342,6 +409,95 @@ def build_skills_router(
             _raise(exc)
         return {"receipt": receipt.to_wire()}
 
+    @router.post("/v1/extensions/skills/ingest-source", status_code=201)
+    async def ingest_skill_from_source(
+        body: IngestSourceRequest,
+        scope: object = Depends(scope_dep),
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> dict[str, Any]:
+        require_enabled()
+        key = key_or_400(idempotency_key)
+        tenant_id, user_id = _ids(scope)
+        if egress_factory is None:
+            raise HTTPException(503, detail={"error": "SKILL_EGRESS_UNAVAILABLE"})
+        egress = egress_factory(scope)
+        registry = registry_factory()
+        payload = {
+            "sourceKind": body.source_kind,
+            "locator": body.locator,
+            "ownerHandle": body.owner_handle,
+            "slug": body.slug,
+            "version": body.version,
+            "expectedPublisherId": body.expected_publisher_id,
+            "expectedPublisherHandle": body.expected_publisher_handle,
+            "releasePayload": body.release_payload,
+        }
+        replayed = _replay(
+            registry,
+            tenant_id=tenant_id,
+            actor_user_id=user_id,
+            request_id=key,
+            action="ingest",
+            payload=payload,
+        )
+        if replayed is not None:
+            return {
+                "receipt": replayed.to_wire(),
+                "release": replayed.result.get("release"),
+                "scan": replayed.result.get("scan"),
+            }
+
+        def _resolve_and_ingest() -> Any:
+            if body.source_kind == "github":
+                if not body.locator:
+                    raise HTTPException(422, detail={"error": "GITHUB_LOCATOR_REQUIRED"})
+                locator = parse_pinned_github_locator(body.locator)
+                resolved = GitHubResolver(egress).resolve(
+                    locator,
+                    expected_publisher_id=body.expected_publisher_id,
+                    expected_publisher_handle=body.expected_publisher_handle,
+                    max_archive_bytes=max_upload_bytes,
+                )
+            elif body.release_payload is not None:
+                if not body.expected_publisher_id or not body.expected_publisher_handle:
+                    raise HTTPException(422, detail={"error": "PUBLISHER_IDENTITY_REQUIRED"})
+                resolved = resolve_clawhub(
+                    body.release_payload,
+                    egress=egress,
+                    expected_publisher_id=body.expected_publisher_id,
+                    expected_publisher_handle=body.expected_publisher_handle,
+                    max_archive_bytes=max_upload_bytes,
+                )
+            else:
+                if not body.owner_handle or not body.slug:
+                    raise HTTPException(422, detail={"error": "CLAWHUB_OWNER_AND_SLUG_REQUIRED"})
+                resolved = resolve_clawhub_source(
+                    owner_handle=body.owner_handle,
+                    slug=body.slug,
+                    version=body.version,
+                    egress=egress,
+                    expected_publisher_id=body.expected_publisher_id,
+                    max_archive_bytes=max_upload_bytes,
+                )
+            return registry.ingest(
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                actor_user_id=user_id,
+                source=resolved.source,
+                archive=resolved.archive,
+                request_id=key,
+            )
+
+        try:
+            receipt = await run_in_threadpool(_resolve_and_ingest)
+        except SkillError as exc:
+            _raise(exc)
+        return {
+            "receipt": receipt.to_wire(),
+            "release": receipt.result.get("release"),
+            "scan": receipt.result.get("scan"),
+        }
+
     @router.post("/v1/extensions/skills/approvals", status_code=201)
     def create_review_approval(
         body: CreateApprovalRequest,
@@ -390,6 +546,7 @@ def build_skills_router(
         inst_id = _uuid_or_404(body.installation_id) if body.installation_id is not None else None
         target_id = _uuid_or_404(body.target_release_id) if body.target_release_id is not None else None
         try:
+            cap_digest = _closure_capability_digest(registry, tenant_id, user_id, release)
             receipt = registry.record_approval(
                 tenant_id=tenant_id,
                 owner_user_id=user_id,
@@ -407,6 +564,7 @@ def build_skills_router(
                 reenable=body.reenable,
                 operation_request_id=body.operation_request_id,
                 request_policy_revision=body.policy_revision,
+                capability_digest_value=cap_digest,
             )
         except SkillError as exc:
             return _recover(
@@ -479,7 +637,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 release_id=release.id,
                 approval=approval,
-                capability_digest_value=_requested_digest(release),
+                capability_digest_value=_closure_capability_digest(registry, tenant_id, user_id, release),
                 policy_revision=policy,
                 request_id=key,
                 request_policy_revision=body.policy_revision,
@@ -581,7 +739,7 @@ def build_skills_router(
                 actor_user_id=user_id,
                 installation_id=installation_id,
                 approval=approval,
-                capability_digest_value=_requested_digest(release),
+                capability_digest_value=_closure_capability_digest(registry, tenant_id, user_id, release),
                 policy_revision=policy,
                 expected_revision=body.expected_revision,
                 request_id=key,
@@ -700,7 +858,7 @@ def build_skills_router(
                 installation_id=installation_id,
                 target_release_id=target.id,
                 approval=approval,
-                capability_digest_value=_requested_digest(target),
+                capability_digest_value=_closure_capability_digest(registry, tenant_id, user_id, target),
                 policy_revision=policy,
                 expected_revision=body.expected_revision,
                 enable_after=body.enable_after,
@@ -785,7 +943,7 @@ def build_skills_router(
                 installation_id=installation_id,
                 target_release_id=target.id,
                 approval=approval,
-                capability_digest_value=_requested_digest(target),
+                capability_digest_value=_closure_capability_digest(registry, tenant_id, user_id, target),
                 policy_revision=policy,
                 expected_revision=body.expected_revision,
                 reenable=body.reenable,

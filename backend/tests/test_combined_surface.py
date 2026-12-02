@@ -57,11 +57,15 @@ def test_migrations_sequential_0001_to_0041() -> None:
     assert ups[41] == "device_live_relay"
     assert ups[42] == "connector_mcp_live"
     assert ups[43] == "artifact_storage_and_mmi_verification"
+    assert ups[44] == "intelligence_wex_canonical"
+    assert ups[45] == "watch_event_automation_live"
+    assert ups[46] == "marketplace_catalog_and_mcp_registry"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from aiagent_api.browser_observe_routes import browser_live_observe_enabled
     from aiagent_api.change_routes import change_intelligence_enabled
+    from aiagent_api.marketplace_routes import marketplace_availability_decision
     from aiagent_api.skills import skill_lifecycle_enabled
     from aiagent_artifact_generation.contracts import artgen_availability_decision
     from aiagent_connectors.service import connector_availability_decision
@@ -91,6 +95,7 @@ def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatc
         "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
         "AIAGENT_EVENT_INGESTION_ENABLED",
         "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
+        "AIAGENT_MARKETPLACE_ENABLED",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -98,6 +103,11 @@ def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatc
     assert skill_lifecycle_enabled() is False
     assert browser_live_observe_enabled() is False
     assert change_intelligence_enabled() is False
+    assert marketplace_availability_decision(profile="development") == (False, "MARKETPLACE_DISABLED")
+    assert marketplace_availability_decision(profile="production", enabled=True) == (
+        False,
+        "MARKETPLACE_PRODUCTION_DISABLED",
+    )
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
     assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_REAL_DRIVERS_DISABLED")
@@ -160,9 +170,11 @@ def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatc
         "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
         "AIAGENT_EVENT_INGESTION_ENABLED",
         "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
+        "AIAGENT_MARKETPLACE_ENABLED",
     ):
         monkeypatch.setenv(k, "1")
     assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_DISABLED")
+    assert marketplace_availability_decision(profile="production") == (False, "MARKETPLACE_PRODUCTION_DISABLED")
     assert artgen_availability_decision(profile="production") == (False, "ARTGEN_PRODUCTION_DISABLED")
     assert web_extraction_availability_decision(profile="production") == (False, "WEB_EXTRACTION_PRODUCTION_DISABLED")
     assert intelligence_availability_decision(profile="production") == (False, "INTELLIGENCE_PRODUCTION_DISABLED")

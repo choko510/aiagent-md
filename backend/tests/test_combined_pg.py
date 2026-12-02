@@ -51,9 +51,9 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v41_and_role_grants(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_v28_40")
+    env = make_database("aiagent_v28_41")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
         assert migrate.down(env.owner, 28) == [41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
@@ -83,8 +83,11 @@ def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
                 (41, "device_live_relay"),
                 (42, "connector_mcp_live"),
                 (43, "artifact_storage_and_mmi_verification"),
+                (44, "intelligence_wex_canonical"),
+                (45, "watch_event_automation_live"),
+                (46, "marketplace_catalog_and_mcp_registry"),
             ]
-        # Verify least-privilege role connections succeed against migrated 0029..0040 schema.
+        # Verify least-privilege role connections succeed against migrated 0029..0041 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
             role_db = env.db(role, max_size=2)
             try:
