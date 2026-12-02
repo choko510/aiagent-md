@@ -81,6 +81,7 @@ def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
                 (39, "next_wave_hardening"),
                 (40, "next_wave_r2_hardening"),
                 (41, "device_live_relay"),
+                (42, "connector_mcp_live"),
             ]
         # Verify least-privilege role connections succeed against migrated 0029..0040 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):

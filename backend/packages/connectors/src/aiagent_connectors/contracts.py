@@ -290,6 +290,7 @@ class OAuthProviderConfig(_StrictModel):
     allowed_scopes: tuple[str, ...]
     pkce_required: Literal[True] = True
     allow_insecure_for_tests: bool = False
+    client_id: str | None = Field(default=None, max_length=256)
 
     @model_validator(mode="after")
     def _validate_oauth(self) -> OAuthProviderConfig:
@@ -500,7 +501,7 @@ class CredentialRefMetadata(_StrictModel):
 
 class CredentialStatus(_StrictModel):
     available: bool
-    status: Literal["ACTIVE", "AUTH_REQUIRED", "UNAVAILABLE", "REVOKED", "EXPIRED"]
+    status: Literal["ACTIVE", "AUTH_REQUIRED", "UNAVAILABLE", "REVOKED", "EXPIRED", "UNKNOWN"]
     credential_ref: str | None = None
     bound_origin: str | None = None
     granted_scopes: tuple[str, ...] = ()

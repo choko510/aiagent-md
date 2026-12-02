@@ -2529,6 +2529,22 @@ def create_app(
 
     from .connector_routes import register_connector_routes
 
+    eff_connector_permit_issuer = connector_permit_issuer
+    if eff_connector_permit_issuer is None:
+        if sentinel is not None and hasattr(sentinel, "authorize_connector_control"):
+            from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
+
+            eff_connector_permit_issuer = SentinelConnectorPermitIssuer(sentinel)
+        else:
+            conn_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT")
+            conn_sentinel_key = config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
+            if conn_sentinel_ep and conn_sentinel_key is not None:
+                from aiagent_core.rpc import RpcClient
+                from aiagent_gateways.sentinel_port import RpcSentinel, SentinelConnectorPermitIssuer
+
+                rpc_cli = RpcClient(conn_sentinel_ep, "api", bytes.fromhex(conn_sentinel_key.reveal()))
+                eff_connector_permit_issuer = SentinelConnectorPermitIssuer(RpcSentinel(rpc_cli))
+
     register_connector_routes(
         app,
         get_db=get_db,
@@ -2536,7 +2552,7 @@ def create_app(
         egress_proxy=egress_proxy,
         connector_service=connector_service,
         connector_transport=connector_transport,
-        connector_permit_issuer=connector_permit_issuer,
+        connector_permit_issuer=eff_connector_permit_issuer,
     )
 
     from .change_routes import register_change_routes

@@ -15,6 +15,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiagent_core import control
 from aiagent_core.control import Claim
@@ -46,6 +47,48 @@ _MCP_CONTROL_PURPOSES: dict[str, tuple[str, frozenset[str]]] = {
     "mcp_stream": ("GET", frozenset()),
     "mcp_close": ("DELETE", frozenset()),
 }
+_CONNECTOR_PROVIDER_RE = re.compile(r"^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$")
+_CONNECTOR_PATH_PARAM_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_CONNECTOR_CONTROL_OPS: dict[str, frozenset[str]] = {
+    "oauth_exchange": frozenset({"POST"}),
+    "oauth_refresh": frozenset({"POST"}),
+    "connection_test": frozenset({"GET", "POST"}),
+}
+
+
+def _connector_path_matches(pattern: str, req_path: str) -> bool:
+    base_pattern = pattern.split("?", 1)[0]
+    parts: list[str] = ["^"]
+    pos = 0
+    for m in _CONNECTOR_PATH_PARAM_RE.finditer(base_pattern):
+        parts.append(re.escape(base_pattern[pos : m.start()]))
+        parts.append(r"[^/]+")
+        pos = m.end()
+    parts.append(re.escape(base_pattern[pos:]))
+    parts.append("$")
+    return re.fullmatch("".join(parts), req_path) is not None
+
+
+def _matches_origin_url(raw_url: str, scheme: str, host: str, port: int, target_path: str | None = None) -> bool:
+    u = urlsplit(raw_url)
+    u_scheme = u.scheme.lower()
+    if not u_scheme or not u.hostname:
+        return False
+    try:
+        u_host = normalize_host(u.hostname)
+    except EgressDenied:
+        return False
+    u_port = u.port or (443 if u_scheme == "https" else 80)
+    if (u_scheme, u_host, u_port) != (scheme, host, port):
+        return False
+    if target_path is not None:
+        u_path = u.path or "/"
+        req_path = target_path.split("?", 1)[0]
+        if u_path != req_path:
+            return False
+        if u.query and target_path != f"{u_path}?{u.query}":
+            return False
+    return True
 
 
 def _validate_target_path(target_path: str) -> None:
@@ -1094,6 +1137,262 @@ class Sentinel:
                 "INSERT INTO agent.mcp_control_nonces(nonce, tenant_id, provider_id, purpose, expires_at)"
                 " VALUES (%s,%s,%s,%s,to_timestamp(%s)) ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
                 (nonce, tenant_id, provider_id, purpose, expires),
+            ).fetchone()
+            if burned is None:
+                raise EgressDenied("PERMIT_INVALID_AT_SEND")
+        return tenant_id, None
+
+    @staticmethod
+    def _verify_connector_control_db(
+        c: Any,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        provider_id: str,
+        operation: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        target_path: str,
+        scope_err: Exception,
+        auth_err: Exception,
+    ) -> None:
+        active = c.execute(
+            "SELECT 1 FROM agent.tenants tn"
+            " JOIN agent.tenant_memberships m ON m.tenant_id=tn.id AND m.user_id=%s"
+            " JOIN agent.users u ON u.id=m.user_id"
+            " JOIN agent.workspaces w ON w.tenant_id=tn.id AND w.id=%s AND w.owner_user_id=%s"
+            " WHERE tn.id=%s AND tn.disabled_at IS NULL AND m.disabled_at IS NULL"
+            " AND u.disabled_at IS NULL AND w.disabled_at IS NULL",
+            (owner_user_id, workspace_id, owner_user_id, tenant_id),
+        ).fetchone()
+        if active is None:
+            raise scope_err
+        mrow = c.execute(
+            "SELECT stage, tos_approved, (compliance_expires_at > now()) AS compliance_fresh, manifest_json"
+            " FROM agent.connector_manifests"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
+            " ORDER BY CASE stage"
+            "   WHEN 'published' THEN 4 WHEN 'activated' THEN 3 WHEN 'reviewed' THEN 2"
+            "   WHEN 'staged' THEN 1 WHEN 'disabled' THEN 0 WHEN 'revoked' THEN -1 ELSE -2"
+            " END DESC, activation_revision DESC, created_at DESC LIMIT 1",
+            (tenant_id, owner_user_id, workspace_id, provider_id),
+        ).fetchone()
+        if mrow is None:
+            raise auth_err
+        stage = str(mrow["stage"])
+        manifest_json = mrow["manifest_json"] if isinstance(mrow["manifest_json"], dict) else {}
+        if operation == "oauth_exchange":
+            if stage in ("revoked", "quarantined", "disabled"):
+                raise auth_err
+            oauth_cfg = manifest_json.get("oauth_config")
+            token_url = str(oauth_cfg.get("token_url") or "") if isinstance(oauth_cfg, dict) else ""
+            if not token_url or not _matches_origin_url(token_url, scheme, host, port, target_path):
+                raise auth_err
+            ost = c.execute(
+                "SELECT 1 FROM agent.connector_oauth_states"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s"
+                " AND expires_at > now() AND (consumed_at IS NULL OR consumed_at >= now() - interval '120 seconds')"
+                " LIMIT 1",
+                (tenant_id, owner_user_id, workspace_id, provider_id),
+            ).fetchone()
+            if ost is None:
+                raise auth_err
+            return
+        if stage != "published" or not bool(mrow["tos_approved"]) or not bool(mrow["compliance_fresh"]):
+            raise auth_err
+        crow = c.execute(
+            "SELECT status, enabled, credential_type, credential_ref FROM agent.connector_connections"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND provider_id=%s",
+            (tenant_id, owner_user_id, workspace_id, provider_id),
+        ).fetchone()
+        if operation == "oauth_refresh":
+            oauth_cfg = manifest_json.get("oauth_config")
+            token_url = str(oauth_cfg.get("token_url") or "") if isinstance(oauth_cfg, dict) else ""
+            if not token_url or not _matches_origin_url(token_url, scheme, host, port, target_path):
+                raise auth_err
+            if (
+                crow is None
+                or not bool(crow["enabled"])
+                or crow["status"] == "revoked"
+                or crow["credential_type"] != "oauth2"
+                or not crow["credential_ref"]
+            ):
+                raise auth_err
+            return
+        # connection_test
+        origin = str(manifest_json.get("origin") or "")
+        if not origin or not _matches_origin_url(origin, scheme, host, port):
+            raise auth_err
+        req_path = target_path.split("?", 1)[0]
+        raw_ops = manifest_json.get("operations")
+        ops = raw_ops if isinstance(raw_ops, list) else []
+        matched_op: dict[str, Any] | None = None
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            if (
+                op.get("read_only") is True
+                and op.get("risk_class") == "read"
+                and op.get("enabled_by_default") is True
+                and op.get("method") == method
+                and _connector_path_matches(str(op.get("path_pattern") or ""), req_path)
+            ):
+                matched_op = op
+                break
+        if matched_op is None:
+            raise auth_err
+        if crow is not None and (not bool(crow["enabled"]) or crow["status"] == "revoked"):
+            raise auth_err
+        if matched_op.get("credential_type", "none") != "none" and (crow is None or not crow["credential_ref"]):
+            raise auth_err
+
+    def authorize_connector_control(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        provider_id: str,
+        operation: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        target_path: str = "/",
+        body_sha256: str = _EMPTY_BODY_SHA256,
+    ) -> str:
+        """Issue a single-use short-lived permit exclusively for Connector control/OAuth/test traffic."""
+        allowed_methods = _CONNECTOR_CONTROL_OPS.get(operation)
+        if allowed_methods is None or not _CONNECTOR_PROVIDER_RE.fullmatch(provider_id):
+            raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+        if method not in allowed_methods:
+            raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
+        try:
+            host = normalize_host(host)
+        except EgressDenied as e:
+            raise RpcError(e.code) from None
+        if not _PG_PERMIT_HOST.fullmatch(host):
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        _validate_target_path(target_path)
+        if not isinstance(body_sha256, str) or _SHA256_HEX_RE.fullmatch(body_sha256) is None:
+            raise RpcError("BAD_REQUEST")
+        dest = self.config.match(scheme, host, port)
+        if dest is None or not dest.needs_permit or method not in dest.methods or dest.host == "*":
+            raise RpcError("DESTINATION_NOT_ALLOWED")
+        with self.db.tx() as c:
+            self._verify_connector_control_db(
+                c,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                operation=operation,
+                scheme=scheme,
+                host=host,
+                port=port,
+                method=method,
+                target_path=target_path,
+                scope_err=RpcError("SCOPE_REVOKED"),
+                auth_err=RpcError("CONNECTOR_NOT_AUTHORIZED"),
+            )
+        nonce = secrets.token_hex(12)
+        expires = int(time.time()) + PERMIT_TTL_S
+        prov_b64 = base64.urlsafe_b64encode(provider_id.encode("utf-8")).decode("ascii").rstrip("=")
+        mac = _mac(
+            self.key,
+            "connector_control",
+            tenant_id,
+            owner_user_id,
+            workspace_id,
+            provider_id,
+            operation,
+            scheme,
+            host,
+            port,
+            method,
+            target_path,
+            body_sha256,
+            expires,
+            nonce,
+        )
+        return f"cc.{tenant_id}.{owner_user_id}.{workspace_id}.{prov_b64}.{operation}.{expires}.{nonce}.{mac}"
+
+    def verify_connector_control(
+        self,
+        token: str,
+        scheme: str,
+        host: str,
+        port: int,
+        method: str,
+        target_path: str = "/",
+        body_sha256: str = _EMPTY_BODY_SHA256,
+    ) -> tuple[str, None]:
+        """Verify MAC, destination/path/body/operation binding, DB manifest/connection state, and burn single-use nonce."""
+        parts = token.split(".")
+        if len(parts) != 9 or parts[0] != "cc":
+            raise EgressDenied("PERMIT_MALFORMED")
+        _, tenant_id, owner_user_id, workspace_id, prov_b64, operation, expires_s, nonce, mac = parts
+        if not re.fullmatch(r"[0-9a-f]{24}", nonce):
+            raise EgressDenied("PERMIT_MALFORMED")
+        try:
+            expires = int(expires_s)
+            pad = "=" * (-len(prov_b64) % 4)
+            provider_id = base64.urlsafe_b64decode(prov_b64 + pad).decode("utf-8")
+        except Exception:
+            raise EgressDenied("PERMIT_MALFORMED") from None
+        if not _CONNECTOR_PROVIDER_RE.fullmatch(provider_id):
+            raise EgressDenied("PERMIT_MALFORMED")
+        allowed_methods = _CONNECTOR_CONTROL_OPS.get(operation)
+        if allowed_methods is None or method not in allowed_methods:
+            raise EgressDenied("PERMIT_BINDING")
+        good = _mac(
+            self.key,
+            "connector_control",
+            tenant_id,
+            owner_user_id,
+            workspace_id,
+            provider_id,
+            operation,
+            scheme,
+            host,
+            port,
+            method,
+            target_path,
+            body_sha256,
+            expires,
+            nonce,
+        )
+        if not hmac.compare_digest(mac, good):
+            raise EgressDenied("PERMIT_BINDING")
+        if time.time() >= expires:
+            raise EgressDenied("PERMIT_EXPIRED")
+        with self.db.tx() as c:
+            c.execute("DELETE FROM agent.connector_control_nonces WHERE expires_at < now() - interval '60 seconds'")
+            clk = c.execute("SELECT to_timestamp(%s) > clock_timestamp() AS valid", (expires,)).fetchone()
+            if clk is None or not clk["valid"]:
+                raise EgressDenied("PERMIT_EXPIRED")
+            self._verify_connector_control_db(
+                c,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                provider_id=provider_id,
+                operation=operation,
+                scheme=scheme,
+                host=host,
+                port=port,
+                method=method,
+                target_path=target_path,
+                scope_err=EgressDenied("PERMIT_INVALID_AT_SEND"),
+                auth_err=EgressDenied("PERMIT_INVALID_AT_SEND"),
+            )
+            burned = c.execute(
+                "INSERT INTO agent.connector_control_nonces(nonce, tenant_id, owner_user_id, workspace_id,"
+                " provider_id, operation, expires_at) VALUES (%s,%s,%s,%s,%s,%s,to_timestamp(%s))"
+                " ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+                (nonce, tenant_id, owner_user_id, workspace_id, provider_id, operation, expires),
             ).fetchone()
             if burned is None:
                 raise EgressDenied("PERMIT_INVALID_AT_SEND")

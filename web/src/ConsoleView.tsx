@@ -7,7 +7,10 @@ import {
   type BrowserSessionItem,
   type CampaignItem,
   type CapabilityItem,
+  type ConnectorOAuthStartResult,
   type ConnectorProviderItem,
+  type ConnectorProvidersResponse,
+  type ConnectorTestResult,
   type ConsentItem,
   type ContextPolicyItem,
   type DevCycleItem,
@@ -208,7 +211,15 @@ export default function ConsoleView() {
   const [deviceUnknownCount, setDeviceUnknownCount] = useState(0);
   const [connectorsEnabled, setConnectorsEnabled] = useState(false);
   const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
+  const [connectorsOAuthEnabled, setConnectorsOAuthEnabled] = useState(false);
+  const [connectorsOAuthDisabledReason, setConnectorsOAuthDisabledReason] = useState<string | null>(null);
   const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
+  const [connectorOAuthStarts, setConnectorOAuthStarts] = useState<
+    Record<string, ConnectorOAuthStartResult>
+  >({});
+  const [connectorTestResults, setConnectorTestResults] = useState<
+    Record<string, ConnectorTestResult>
+  >({});
   const [intelStatus, setIntelStatus] = useState<IntelligenceStatus | null>(null);
   const [intelAnalysis, setIntelAnalysis] = useState<IntelligenceAnalysisResult | null>(null);
   const [intelMappings, setIntelMappings] = useState<IntelligenceEntityMapping[]>([]);
@@ -360,7 +371,7 @@ export default function ConsoleView() {
       apiFetch<{ capabilities: CapabilityItem[] }>("/v1/step4/capabilities", { signal: ctrl.signal }),
       apiFetch<{ items: DevProjectItem[] }>("/v1/development/projects", { signal: ctrl.signal }),
       apiFetch<{ items: DevCycleItem[] }>("/v1/development/cycles", { signal: ctrl.signal }),
-      apiFetch<{ enabled: boolean; reason?: string; providers: ConnectorProviderItem[] }>("/v1/connectors/providers", {
+      apiFetch<ConnectorProvidersResponse>("/v1/connectors/providers", {
         signal: ctrl.signal,
       }),
       apiFetch<{ enabled: boolean; reason?: string; subscriptions: EventSubscriptionItem[] }>(
@@ -385,6 +396,8 @@ export default function ConsoleView() {
     if (connRes.status === "fulfilled") {
       setConnectorsEnabled(Boolean(connRes.value.enabled));
       setConnectorsDisabledReason(connRes.value.reason ?? null);
+      setConnectorsOAuthEnabled(Boolean(connRes.value.oauthEnabled));
+      setConnectorsOAuthDisabledReason(connRes.value.oauthDisabledReason ?? null);
       setConnectorProviders(Array.isArray(connRes.value.providers) ? connRes.value.providers : []);
     }
     if (evSubRes.status === "fulfilled") {
@@ -1390,12 +1403,43 @@ export default function ConsoleView() {
             busy={busy}
             enabled={connectorsEnabled}
             disabledReason={connectorsDisabledReason}
+            oauthEnabled={connectorsOAuthEnabled}
+            oauthDisabledReason={connectorsOAuthDisabledReason}
             providers={connectorProviders}
+            oauthStartByProvider={connectorOAuthStarts}
+            testResultByProvider={connectorTestResults}
             onStageProvider={(providerId) =>
               runAction(`Connector ${providerId} を Stage しました。`, async () => {
                 await apiFetch("/v1/connectors/manifests/stage", {
                   method: "POST",
                   body: JSON.stringify({ providerId }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onReviewProvider={(providerId, version, expectedDigest, approved, tosApproved) =>
+              runAction(`Connector ${providerId} を Review しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/review`, {
+                  method: "POST",
+                  body: JSON.stringify({ version, expectedDigest, approved, tosApproved }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onActivateProvider={(providerId, version, expectedDigest, expectedRevision) =>
+              runAction(`Connector ${providerId} を Activate しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/activate`, {
+                  method: "POST",
+                  body: JSON.stringify({ version, expectedDigest, expectedRevision }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onPublishProvider={(providerId, version, expectedDigest, expectedRevision) =>
+              runAction(`Connector ${providerId} を Publish しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/publish`, {
+                  method: "POST",
+                  body: JSON.stringify({ version, expectedDigest, expectedRevision }),
                 });
                 await refreshWorkspace();
               })
@@ -1425,11 +1469,51 @@ export default function ConsoleView() {
                 await refreshWorkspace();
               })
             }
-            onTestProvider={(providerId) =>
+            onTestProvider={(providerId, operationId) =>
               runAction(`Connector ${providerId} 接続テストを実行しました。`, async () => {
-                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/test`, {
+                const res = await apiFetch<ConnectorTestResult>(
+                  `/v1/connectors/providers/${encodeURIComponent(providerId)}/test`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify(operationId ? { operationId } : {}),
+                  },
+                );
+                setConnectorTestResults((prev) => ({ ...prev, [providerId]: res }));
+                await refreshWorkspace();
+              })
+            }
+            onStartOAuth={(providerId, redirectUri, requestedScopes) =>
+              runAction(`Connector ${providerId} OAuth PKCE を開始しました。`, async () => {
+                const res = await apiFetch<ConnectorOAuthStartResult>(
+                  `/v1/connectors/providers/${encodeURIComponent(providerId)}/oauth/start`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify({ redirectUri, requestedScopes }),
+                  },
+                );
+                setConnectorOAuthStarts((prev) => ({ ...prev, [providerId]: res }));
+              })
+            }
+            onCompleteOAuth={(providerId, state, code, redirectUri) =>
+              runAction(`Connector ${providerId} OAuth 認証を完了しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/oauth/callback`, {
                   method: "POST",
-                  body: JSON.stringify({}),
+                  body: JSON.stringify({ state, code, redirectUri }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onBindApiKey={(providerId, apiKey, headerName, headerPrefix, grantedScopes) =>
+              runAction(`Connector ${providerId} API キーを Vault に保存しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/credentials`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    credentialType: "api_key",
+                    apiKey,
+                    headerName,
+                    headerPrefix,
+                    grantedScopes,
+                  }),
                 });
                 await refreshWorkspace();
               })
