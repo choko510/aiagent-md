@@ -9,7 +9,9 @@ fallback, budget, privacy gating and the response checkpoint. Credentials are in
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 import ssl
@@ -20,6 +22,14 @@ from typing import Any
 
 import httpx
 from aiagent_core.config import Secret
+
+
+@dataclass(frozen=True)
+class EmbeddingCapability:
+    provider: str
+    external_recipient: bool
+    dimensions: int
+    max_input_chars: int = 8000
 
 
 @dataclass(frozen=True)
@@ -823,3 +833,207 @@ class GeminiProvider:
             raise ProviderError("OUTCOME_UNKNOWN", False) from exc
         if not finish_seen:
             raise ProviderError("INCOMPLETE_STREAM", False)
+
+
+# ------------------------------------------------------------------------------------------------ Embeddings
+_DEFAULT_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("walk", "walking", "stroll", "hike", "hiking", "trail", "scenic", "散歩", "散策", "ハイキング"),
+    ("hotel", "lodging", "inn", "accommodation", "stay", "resort", "ホテル", "宿泊", "宿"),
+    ("quiet", "silent", "peaceful", "calm", "tranquil", "静か", "落ち着いた"),
+    ("parking", "garage", "car", "park", "駐車場", "車"),
+    ("budget", "price", "cost", "fare", "cheap", "affordable", "予算", "価格", "料金"),
+    ("food", "dinner", "breakfast", "meal", "restaurant", "cuisine", "食事", "夕食", "朝食"),
+    ("japan", "japanese", "nihongo", "tokyo", "kyoto", "日本語", "東京", "京都"),
+)
+
+
+class FakeEmbeddingProvider:
+    """Deterministic zero-network embedding fixture with concept-bucket + trigram projection."""
+
+    def __init__(
+        self,
+        *,
+        dimensions: int = 64,
+        synonym_groups: tuple[tuple[str, ...], ...] = _DEFAULT_SYNONYM_GROUPS,
+        provider_name: str = "fake",
+    ) -> None:
+        self.dimensions = max(8, min(dimensions, 4096))
+        self.provider_name = provider_name
+        self._synonym_map: dict[str, int] = {}
+        for idx, group in enumerate(synonym_groups):
+            for term in group:
+                self._synonym_map[term.casefold()] = idx
+
+    def capability(self, model: str) -> EmbeddingCapability:
+        del model
+        return EmbeddingCapability(self.provider_name, False, self.dimensions, 8000)
+
+    def embed_sync(
+        self, model: str, text: str, *, purpose: str = "memory_search"
+    ) -> tuple[list[float], dict[str, int]]:
+        del model, purpose
+        vec = [0.0] * self.dimensions
+        norm_text = text.casefold()
+        words = re.findall(r"[a-z0-9_]+|[\u3040-\u30ff\u4e00-\u9fff]+", norm_text)
+        for word in words:
+            concept_idx = self._synonym_map.get(word)
+            if concept_idx is not None:
+                bucket = concept_idx % self.dimensions
+                vec[bucket] += 4.0
+                vec[(bucket + 17) % self.dimensions] += 2.0
+            else:
+                digest = hashlib.sha256(f"w:{word}".encode()).digest()
+                idx = int.from_bytes(digest[:4], "big") % self.dimensions
+                sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+                vec[idx] += sign * 1.5
+        for i in range(max(0, len(norm_text) - 2)):
+            tri = norm_text[i : i + 3]
+            if tri.isspace():
+                continue
+            digest = hashlib.sha256(f"t:{tri}".encode()).digest()
+            idx = int.from_bytes(digest[:4], "big") % self.dimensions
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[idx] += sign * 0.35
+        norm = math.sqrt(sum(v * v for v in vec))
+        if norm > 0.0:
+            vec = [round(v / norm, 8) for v in vec]
+        else:
+            vec[0] = 1.0
+        tokens = max(1, len(text) // 4 + 1)
+        return vec, {"input_tokens": tokens, "output_tokens": 0}
+
+    async def embed(
+        self, model: str, text: str, *, purpose: str = "memory_search"
+    ) -> tuple[list[float], dict[str, int]]:
+        return self.embed_sync(model, text, purpose=purpose)
+
+
+class OpenAIEmbeddingProvider:
+    """OpenAI `/v1/embeddings` provider routed strictly through the Sentinel static egress proxy."""
+
+    URL = "https://api.openai.com/v1/embeddings"
+
+    def __init__(
+        self,
+        key: Secret | None,
+        proxy: str | None,
+        *,
+        proxy_token: Secret | None = None,
+        url: str | None = None,
+        provider_name: str = "openai",
+        external_recipient: bool = True,
+        dimensions: int = 1536,
+        timeout_s: float = 30.0,
+        verify: bool | ssl.SSLContext = True,
+    ) -> None:
+        self.key = key
+        self.proxy = proxy
+        self.proxy_token = proxy_token
+        self.url = url or self.URL
+        self.provider_name = provider_name
+        self.external_recipient = external_recipient
+        self.dimensions = dimensions
+        self.timeout_s = timeout_s
+        self.verify = verify
+
+    def capability(self, model: str) -> EmbeddingCapability:
+        del model
+        return EmbeddingCapability(self.provider_name, self.external_recipient, self.dimensions, 8000)
+
+    async def embed(
+        self, model: str, text: str, *, purpose: str = "memory_search"
+    ) -> tuple[list[float], dict[str, int]]:
+        del purpose
+        body: dict[str, Any] = {"model": model, "input": text}
+        if self.dimensions > 0 and model.startswith("text-embedding-3"):
+            body["dimensions"] = self.dimensions
+        headers = {"content-type": "application/json"}
+        if self.key is not None:
+            headers["authorization"] = "Bearer " + self.key.reveal()
+        try:
+            async with _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify) as client:
+                resp = await client.post(self.url, headers=headers, json=body)
+                if resp.status_code in (429, 529):
+                    raise ProviderError("RATE_LIMITED", True)
+                if resp.status_code >= 500:
+                    raise ProviderError("OUTCOME_UNKNOWN", False)
+                if resp.status_code >= 400:
+                    raise ProviderError(f"HTTP_{resp.status_code}", False)
+                data = resp.json()
+        except httpx.TransportError as exc:
+            raise ProviderError("OUTCOME_UNKNOWN", False) from exc
+        items = data.get("data") or []
+        if not items or not isinstance(items[0].get("embedding"), list):
+            raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
+        vec = [float(x) for x in items[0]["embedding"]]
+        usage_raw = data.get("usage") or {}
+        usage = {
+            "input_tokens": int(usage_raw.get("prompt_tokens") or max(1, len(text) // 4 + 1)),
+            "output_tokens": 0,
+        }
+        return vec, usage
+
+
+class GeminiEmbeddingProvider:
+    """Google Gemini `:embedContent` provider (header API key, Sentinel static egress proxy only)."""
+
+    URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent"
+
+    def __init__(
+        self,
+        key: Secret,
+        proxy: str | None,
+        *,
+        proxy_token: Secret | None = None,
+        url_template: str | None = None,
+        provider_name: str = "gemini",
+        external_recipient: bool = True,
+        dimensions: int = 768,
+        timeout_s: float = 30.0,
+        verify: bool | ssl.SSLContext = True,
+    ) -> None:
+        self.key = key
+        self.proxy = proxy
+        self.proxy_token = proxy_token
+        self.url_template = url_template or self.URL_TEMPLATE
+        self.provider_name = provider_name
+        self.external_recipient = external_recipient
+        self.dimensions = dimensions
+        self.timeout_s = timeout_s
+        self.verify = verify
+
+    def capability(self, model: str) -> EmbeddingCapability:
+        del model
+        return EmbeddingCapability(self.provider_name, self.external_recipient, self.dimensions, 8000)
+
+    async def embed(
+        self, model: str, text: str, *, purpose: str = "memory_search"
+    ) -> tuple[list[float], dict[str, int]]:
+        url = self.url_template.format(model=model)
+        task_type = "RETRIEVAL_QUERY" if purpose == "memory_search" else "RETRIEVAL_DOCUMENT"
+        body: dict[str, Any] = {
+            "model": f"models/{model}",
+            "content": {"parts": [{"text": text}]},
+            "taskType": task_type,
+        }
+        if self.dimensions > 0:
+            body["outputDimensionality"] = self.dimensions
+        headers = {"x-goog-api-key": self.key.reveal(), "content-type": "application/json"}
+        try:
+            async with _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify) as client:
+                resp = await client.post(url, headers=headers, json=body)
+                if resp.status_code in (429, 529):
+                    raise ProviderError("RATE_LIMITED", True)
+                if resp.status_code >= 500:
+                    raise ProviderError("OUTCOME_UNKNOWN", False)
+                if resp.status_code >= 400:
+                    raise ProviderError(f"HTTP_{resp.status_code}", False)
+                data = resp.json()
+        except httpx.TransportError as exc:
+            raise ProviderError("OUTCOME_UNKNOWN", False) from exc
+        values = ((data.get("embedding") or {}).get("values")) or []
+        if not isinstance(values, list) or not values:
+            raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
+        vec = [float(x) for x in values]
+        tokens = max(1, len(text) // 4 + 1)
+        return vec, {"input_tokens": tokens, "output_tokens": 0}

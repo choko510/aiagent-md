@@ -166,6 +166,42 @@ export type ContextPolicyItem = {
   updatedAt: string;
 };
 
+export type SemanticMemoryStatus = {
+  schemaVersion: string;
+  semanticEnabled: boolean;
+  autoSaveEnabled: boolean;
+  availabilityReason: string;
+  profile: string;
+  productionGate: string;
+  pgvectorAvailable: boolean;
+  provider: string;
+  embeddingModelVersion: string;
+  embeddingDimensions: number;
+  consentGranted: boolean;
+  cursor: {
+    status: string;
+    lastIndexedSourceEpoch: number;
+    restoreIncarnation: number;
+    rebuildRequestedAt: string | null;
+    lastRebuiltAt: string | null;
+    lastErrorCode: string | null;
+  } | null;
+  jobs: {
+    pending: number;
+    processing: number;
+    succeeded: number;
+    rejectedStale: number;
+    failed: number;
+    deadLetter: number;
+  };
+  indexedVectorCount: number;
+  latestReceipt: {
+    outcome: string;
+    reasonCode: string | null;
+    recordedAt: string;
+  } | null;
+};
+
 export type GeneratedArtifactFormat = "docx" | "xlsx" | "pptx" | "pdf" | "png" | "svg" | "html";
 
 export type GeneratedArtifactRef = {

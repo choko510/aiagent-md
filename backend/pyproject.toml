@@ -102,7 +102,7 @@ explicit_package_bases = true
 warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
-module = ["deepagents.*", "langgraph.*", "langchain.*", "langchain_core.*", "apscheduler.*", "psycopg_pool.*", "ormsgpack.*"]
+module = ["deepagents.*", "langgraph.*", "langchain.*", "langchain_core.*", "apscheduler.*", "psycopg_pool.*", "ormsgpack.*", "mem0.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

@@ -1,5 +1,11 @@
 import { FormEvent, useEffect, useState } from "react";
-import type { ConsentItem, ContextPolicyItem, MemoryItem, MemoryRevisionItem } from "../api/client";
+import type {
+  ConsentItem,
+  ContextPolicyItem,
+  MemoryItem,
+  MemoryRevisionItem,
+  SemanticMemoryStatus,
+} from "../api/client";
 
 type Props = {
   authenticated: boolean;
@@ -9,6 +15,9 @@ type Props = {
   revisionsByMemory: Record<string, MemoryRevisionItem[]>;
   consents: ConsentItem[];
   contextPolicy: ContextPolicyItem | null;
+  semanticStatus: SemanticMemoryStatus | null;
+  onRefreshSemanticStatus: () => Promise<boolean>;
+  onRequestSemanticReindex: () => Promise<boolean>;
   onRevokeMemory: (memoryId: string) => Promise<boolean>;
   onLoadRevisions: (memoryId: string) => Promise<boolean>;
   onGrantConsent: (recipient: string) => Promise<boolean>;
@@ -30,6 +39,9 @@ export default function MemoryAndPolicyPanel({
   revisionsByMemory,
   consents,
   contextPolicy,
+  semanticStatus,
+  onRefreshSemanticStatus,
+  onRequestSemanticReindex,
   onRevokeMemory,
   onLoadRevisions,
   onGrantConsent,
@@ -116,6 +128,53 @@ export default function MemoryAndPolicyPanel({
             </li>
           ))}
         </ul>
+
+        <h3>Semantic Memory (Mem0 OSS) 状態・再インデックス</h3>
+        <div className="card-subtle" data-testid="semantic-memory-status">
+          <div>
+            Semantic 検索:{" "}
+            <strong>{semanticStatus?.semanticEnabled ? "ON" : "OFF (default-off)"}</strong> ·{" "}
+            {semanticStatus?.availabilityReason ?? "UNLOADED"} · gate={semanticStatus?.productionGate ?? "hard_off"}
+          </div>
+          <div className="muted">
+            Auto-Save: {semanticStatus?.autoSaveEnabled ? "ON" : "OFF (default-off)"} · pgvector:{" "}
+            {semanticStatus?.pgvectorAvailable ? "available" : "unavailable (keyword fallback)"}
+          </div>
+          <div className="muted">
+            Provider/Model: {semanticStatus?.provider ?? "-"} / {semanticStatus?.embeddingModelVersion ?? "-"} · Consent:{" "}
+            {semanticStatus?.consentGranted ? "GRANTED" : "REQUIRED/REVOKED"}
+          </div>
+          {semanticStatus && (
+            <div className="muted">
+              Index: cursor={semanticStatus.cursor?.status ?? "idle"} · vectors={semanticStatus.indexedVectorCount} ·
+              pending={semanticStatus.jobs.pending} · succeeded={semanticStatus.jobs.succeeded} · stale=
+              {semanticStatus.jobs.rejectedStale} · failed={semanticStatus.jobs.failed}
+              {semanticStatus.latestReceipt
+                ? ` · last=${semanticStatus.latestReceipt.outcome}${
+                    semanticStatus.latestReceipt.reasonCode ? `(${semanticStatus.latestReceipt.reasonCode})` : ""
+                  }`
+                : ""}
+            </div>
+          )}
+          <div className="btn-row">
+            <button
+              type="button"
+              disabled={!authenticated || busy}
+              onClick={() => void onRefreshSemanticStatus()}
+              data-testid="semantic-refresh-btn"
+            >
+              状態更新
+            </button>
+            <button
+              type="button"
+              disabled={!authenticated || busy || !semanticStatus?.semanticEnabled}
+              onClick={() => void onRequestSemanticReindex()}
+              data-testid="semantic-reindex-btn"
+            >
+              再インデックス要求
+            </button>
+          </div>
+        </div>
 
         <h3>タスク別 Context Policy {selectedTaskId ? `(${selectedTaskId.slice(0, 8)})` : ""}</h3>
         {!selectedTaskId ? (

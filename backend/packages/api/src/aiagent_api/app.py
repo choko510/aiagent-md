@@ -1095,6 +1095,35 @@ def create_app(
         )
         return {"schemaVersion": "1.0", "taskId": task_id, "recordVersion": str(version)}
 
+    @app.get("/v1/memory/semantic/status")
+    async def get_semantic_memory_status(s: S, taskId: str | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            memory_writer.semantic_index_status,
+            get_db(),
+            s,
+            task_id=taskId,
+        )
+
+    @app.post("/v1/memory/semantic/reindex")
+    async def request_semantic_memory_reindex(request: Request, s: S) -> dict[str, Any]:
+        task_id: str | None = None
+        raw = await request.body()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError("body must be JSON object")
+                if parsed.get("taskId") is not None:
+                    task_id = str(parsed["taskId"])
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, f"invalid reindex request: {exc}") from None
+        return await asyncio.to_thread(
+            memory_writer.request_semantic_reindex,
+            get_db(),
+            s,
+            task_id=task_id,
+        )
+
     @app.get("/v1/tasks/{task_id}/events/stream")
     async def stream_task_events(
         task_id: str,
