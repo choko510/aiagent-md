@@ -141,7 +141,7 @@ def test_t07_t08_pg_memory_worker_auto_processes_and_0048_enforces_epoch_and_con
 
                 # 2) Revoked source_artifact_id at commit time MUST reject & purge cached vector!
                 c.execute(
-                    "UPDATE agent.context_artifacts SET revoked_at=now() WHERE tenant_id=%s AND id=%s",
+                    "UPDATE agent.context_artifacts SET revoked_at=now(), ciphertext=NULL WHERE tenant_id=%s AND id=%s",
                     (t["tenantId"], src.artifact_ref),
                 )
                 job4_id = str(uuid7())
@@ -316,13 +316,25 @@ def test_t13_pg_artifact_reconciliation_rejects_user_idempotency_collision_and_d
         "format": "docx",
         "fileName": "report1.docx",
         "idempotencyKey": shared_user_idem,
-        "plan": {"title": "Report 1", "sections": [{"heading": "S1", "paragraphs": ["Alpha content"]}]},
+        "plan": {
+            "title": "Report 1",
+            "blocks": [
+                {"kind": "heading", "text": "S1", "level": 1},
+                {"kind": "paragraph", "text": "Alpha content"},
+            ],
+        },
     }
     args2 = {
         "format": "docx",
         "fileName": "report2.docx",
         "idempotencyKey": shared_user_idem,
-        "plan": {"title": "Report 2", "sections": [{"heading": "S2", "paragraphs": ["Beta content"]}]},
+        "plan": {
+            "title": "Report 2",
+            "blocks": [
+                {"kind": "heading", "text": "S2", "level": 1},
+                {"kind": "paragraph", "text": "Beta content"},
+            ],
+        },
     }
     intent1 = str(uuid7())
     intent2 = str(uuid7())
