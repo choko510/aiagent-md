@@ -7,6 +7,7 @@ import {
   type BrowserSessionItem,
   type CampaignItem,
   type CapabilityItem,
+  type ConnectorProviderItem,
   type ConsentItem,
   type ContextPolicyItem,
   type DevCycleItem,
@@ -14,32 +15,71 @@ import {
   type DevDesignDecisionItem,
   type DevPrRecordItem,
   type DevProjectItem,
+  type DeviceCapabilitiesItem,
+  type DeviceConsentItem,
+  type DeviceDetailResponse,
+  type DeviceDispatchItem,
+  type DeviceItem,
   type DryRunPreview,
+  type EventDispatchReceiptItem,
+  type EventIngressReceiptItem,
+  type EventSubscriptionItem,
   type FullTaskView,
+  type IntelligenceAnalysisResult,
+  type IntelligenceEntityMapping,
+  type IntelligenceRadarResult,
+  type IntelligenceReliabilityProfile,
+  type IntelligenceStatus,
   type MemoryItem,
   type MemoryRevisionItem,
   type NotificationBinding,
   type NotificationIntentItem,
   type SessionInfo,
   type TaskSummary,
+  type WatchChangeDetail,
+  type WatchChangePreviewResponse,
   type WatchItem,
 } from "./api/client";
+import ArtifactGeneratorPanel from "./components/ArtifactGeneratorPanel";
 import AuthSessionBar from "./components/AuthSessionBar";
 import AutomationAndNotifyPanel from "./components/AutomationAndNotifyPanel";
 import BrowserTakeoverPanel from "./components/BrowserTakeoverPanel";
 import CapabilitiesBanner from "./components/CapabilitiesBanner";
+import ChangeIntelligencePanel from "./components/ChangeIntelligencePanel";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
+import ConnectorPanel from "./components/ConnectorPanel";
 import DevelopmentPanel from "./components/DevelopmentPanel";
+import DeviceControlPanel from "./components/DeviceControlPanel";
+import EventSubscriptionsPanel from "./components/EventSubscriptionsPanel";
+import ExtractionPreviewPanel from "./components/ExtractionPreviewPanel";
+import IntelligencePanel from "./components/IntelligencePanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab = "tasks" | "memory" | "browser" | "automation" | "development";
+type SubTab =
+  | "tasks"
+  | "memory"
+  | "browser"
+  | "automation"
+  | "device"
+  | "extraction"
+  | "artifacts"
+  | "connectors"
+  | "intelligence"
+  | "events"
+  | "development";
 
 const SUB_TABS: Array<[SubTab, string]> = [
   ["tasks", "Tasks・承認"],
   ["memory", "Memory・Policy"],
   ["browser", "Browser Takeover"],
   ["automation", "Automation・通知"],
+  ["device", "Device・実機制御"],
+  ["extraction", "Web抽出"],
+  ["artifacts", "生成ドキュメント・資料"],
+  ["connectors", "Connectors"],
+  ["intelligence", "Intelligence・分析"],
+  ["events", "Event・Webhook"],
   ["development", "Development・自律開発"],
 ];
 
@@ -148,6 +188,9 @@ export default function ConsoleView() {
   const [notifications, setNotifications] = useState<NotificationIntentItem[]>([]);
   const [watchPreview, setWatchPreview] = useState<DryRunPreview | null>(null);
   const [manualPreview, setManualPreview] = useState<DryRunPreview | null>(null);
+  const [changeDetail, setChangeDetail] = useState<WatchChangeDetail | null>(null);
+  const [changePreview, setChangePreview] = useState<WatchChangePreviewResponse | null>(null);
+  const [changeDisabledReason, setChangeDisabledReason] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilityItem[]>([]);
   const [devProjects, setDevProjects] = useState<DevProjectItem[]>([]);
   const [selectedDevProjectId, setSelectedDevProjectId] = useState<string | null>(null);
@@ -156,6 +199,29 @@ export default function ConsoleView() {
   const [devDesigns, setDevDesigns] = useState<DevDesignDecisionItem[]>([]);
   const [devDebugFindings, setDevDebugFindings] = useState<DevDebugFindingItem[]>([]);
   const [devPrRecords, setDevPrRecords] = useState<DevPrRecordItem[]>([]);
+  const [deviceCapabilities, setDeviceCapabilities] = useState<DeviceCapabilitiesItem | null>(null);
+  const [devices, setDevices] = useState<DeviceItem[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedDevice, setSelectedDevice] = useState<DeviceItem | null>(null);
+  const [deviceConsents, setDeviceConsents] = useState<DeviceConsentItem[]>([]);
+  const [deviceDispatches, setDeviceDispatches] = useState<DeviceDispatchItem[]>([]);
+  const [deviceUnknownCount, setDeviceUnknownCount] = useState(0);
+  const [connectorsEnabled, setConnectorsEnabled] = useState(false);
+  const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
+  const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
+  const [intelStatus, setIntelStatus] = useState<IntelligenceStatus | null>(null);
+  const [intelAnalysis, setIntelAnalysis] = useState<IntelligenceAnalysisResult | null>(null);
+  const [intelMappings, setIntelMappings] = useState<IntelligenceEntityMapping[]>([]);
+  const [intelProfiles, setIntelProfiles] = useState<IntelligenceReliabilityProfile[]>([]);
+  const [intelRadar, setIntelRadar] = useState<IntelligenceRadarResult | null>(null);
+  const [eventsEnabled, setEventsEnabled] = useState(false);
+  const [eventsDisabledReason, setEventsDisabledReason] = useState<string | null>(null);
+  const [eventSubs, setEventSubs] = useState<EventSubscriptionItem[]>([]);
+  const [selectedEventSubId, setSelectedEventSubId] = useState<string | null>(null);
+  const [eventIngressReceipts, setEventIngressReceipts] = useState<EventIngressReceiptItem[]>([]);
+  const [eventDispatchReceipts, setEventDispatchReceipts] = useState<EventDispatchReceiptItem[]>([]);
+  const [lastIssuedEventSecret, setLastIssuedEventSecret] = useState<string | null>(null);
+  const [lastEventDryRun, setLastEventDryRun] = useState<string | null>(null);
 
   const csrfRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
@@ -175,7 +241,13 @@ export default function ConsoleView() {
     memory: null,
     browser: null,
     automation: null,
+    extraction: null,
+    connectors: null,
+    events: null,
     development: null,
+    device: null,
+    artifacts: null,
+    intelligence: null,
   });
 
   const clearAllState = useCallback(() => {
@@ -221,6 +293,29 @@ export default function ConsoleView() {
     setDevDesigns([]);
     setDevDebugFindings([]);
     setDevPrRecords([]);
+    setDeviceCapabilities(null);
+    setDevices([]);
+    setSelectedDeviceId(null);
+    setSelectedDevice(null);
+    setDeviceConsents([]);
+    setDeviceDispatches([]);
+    setDeviceUnknownCount(0);
+    setConnectorsEnabled(false);
+    setConnectorsDisabledReason(null);
+    setConnectorProviders([]);
+    setIntelStatus(null);
+    setIntelAnalysis(null);
+    setIntelMappings([]);
+    setIntelProfiles([]);
+    setIntelRadar(null);
+    setEventsEnabled(false);
+    setEventsDisabledReason(null);
+    setEventSubs([]);
+    setSelectedEventSubId(null);
+    setEventIngressReceipts([]);
+    setEventDispatchReceipts([]);
+    setLastIssuedEventSecret(null);
+    setLastEventDryRun(null);
   }, []);
 
   const apiFetch = useMemo(
@@ -265,10 +360,18 @@ export default function ConsoleView() {
       apiFetch<{ capabilities: CapabilityItem[] }>("/v1/step4/capabilities", { signal: ctrl.signal }),
       apiFetch<{ items: DevProjectItem[] }>("/v1/development/projects", { signal: ctrl.signal }),
       apiFetch<{ items: DevCycleItem[] }>("/v1/development/cycles", { signal: ctrl.signal }),
+      apiFetch<{ enabled: boolean; reason?: string; providers: ConnectorProviderItem[] }>("/v1/connectors/providers", {
+        signal: ctrl.signal,
+      }),
+      apiFetch<{ enabled: boolean; reason?: string; subscriptions: EventSubscriptionItem[] }>(
+        "/v1/events/subscriptions",
+        { signal: ctrl.signal },
+      ),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes] = settled;
+    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes] =
+      settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
     if (cRes.status === "fulfilled") setCampaigns(cRes.value.items);
@@ -279,6 +382,16 @@ export default function ConsoleView() {
     if (capRes.status === "fulfilled") setCapabilities(capRes.value.capabilities);
     if (devProjRes.status === "fulfilled") setDevProjects(devProjRes.value.items);
     if (devCycRes.status === "fulfilled") setDevCycles(devCycRes.value.items);
+    if (connRes.status === "fulfilled") {
+      setConnectorsEnabled(Boolean(connRes.value.enabled));
+      setConnectorsDisabledReason(connRes.value.reason ?? null);
+      setConnectorProviders(Array.isArray(connRes.value.providers) ? connRes.value.providers : []);
+    }
+    if (evSubRes.status === "fulfilled") {
+      setEventsEnabled(Boolean(evSubRes.value.enabled));
+      setEventsDisabledReason(evSubRes.value.reason ?? null);
+      setEventSubs(Array.isArray(evSubRes.value.subscriptions) ? evSubRes.value.subscriptions : []);
+    }
 
     const partialFailures = settled
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")
@@ -287,6 +400,32 @@ export default function ConsoleView() {
       setErrorMsg(`一部データ取得に失敗: ${partialFailures.join(", ")}`);
     }
   }, [apiFetch]);
+
+  const loadDeviceDetail = useCallback(
+    async (deviceId: string) => {
+      const detail = await apiFetch<DeviceDetailResponse>(
+        `/v1/devices/${encodeURIComponent(deviceId)}`,
+      );
+      setSelectedDeviceId(detail.device.deviceId);
+      setSelectedDevice(detail.device);
+      setDeviceConsents(detail.consents);
+      setDeviceDispatches(detail.dispatches);
+      setDeviceUnknownCount(detail.unknownCount);
+    },
+    [apiFetch],
+  );
+
+  const refreshDevices = useCallback(async () => {
+    const [capRes, devRes] = await Promise.all([
+      apiFetch<DeviceCapabilitiesItem>("/v1/devices/capabilities"),
+      apiFetch<{ devices: DeviceItem[] }>("/v1/devices"),
+    ]);
+    setDeviceCapabilities(capRes);
+    setDevices(devRes.devices);
+    if (selectedDeviceId) {
+      await loadDeviceDetail(selectedDeviceId);
+    }
+  }, [apiFetch, loadDeviceDetail, selectedDeviceId]);
 
   const loadTaskDetail = useCallback(
     async (taskId: string) => {
@@ -575,6 +714,47 @@ export default function ConsoleView() {
     tabRefs.current[nextTab]?.focus();
   }
 
+  const selectBrowserSession = useCallback(
+    async (sid: string): Promise<boolean> => {
+      const myAuthEpoch = authEpochRef.current;
+      const myBrowserEpoch = browserEpochRef.current + 1;
+      browserEpochRef.current = myBrowserEpoch;
+      browserAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      browserAbortRef.current = ctrl;
+      const isBrowserStale = () =>
+        authEpochRef.current !== myAuthEpoch ||
+        browserEpochRef.current !== myBrowserEpoch ||
+        ctrl.signal.aborted;
+
+      setSelectedSessionId(sid);
+      setObservation(null);
+      setTakeoverResult(null);
+      setBusy(true);
+      setErrorMsg(null);
+      setStatusMsg(null);
+      try {
+        const obs = await apiFetch<BrowserObservation>(`/v1/browser/sessions/${sid}/observation`, {
+          signal: ctrl.signal,
+        });
+        if (isBrowserStale()) return false;
+        setObservation(obs);
+        setStatusMsg("Browser 観測を取得しました。");
+        return true;
+      } catch (err) {
+        if (isBrowserStale()) return false;
+        if (err instanceof DOMException && err.name === "AbortError") return false;
+        setErrorMsg(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
+        return false;
+      } finally {
+        if (browserEpochRef.current === myBrowserEpoch) {
+          setBusy(false);
+        }
+      }
+    },
+    [apiFetch],
+  );
+
   const detailMatchesSelected = Boolean(selectedTaskId && taskDetail && taskDetail.id === selectedTaskId);
 
   return (
@@ -613,7 +793,12 @@ export default function ConsoleView() {
             aria-controls={`tabpanel-${id}`}
             tabIndex={subTab === id ? 0 : -1}
             className={subTab === id ? "subtab subtab-active" : "subtab"}
-            onClick={() => setSubTab(id)}
+            onClick={() => {
+              setSubTab(id);
+              if (id === "device") {
+                void refreshDevices().catch(() => undefined);
+              }
+            }}
             onKeyDown={(e) => handleTabKeyDown(e, idx)}
             data-testid={`tab-${id}`}
           >
@@ -632,6 +817,12 @@ export default function ConsoleView() {
             taskDetail={taskDetail}
             detailMatchesSelected={detailMatchesSelected}
             eventsText={eventsText}
+            browserSessions={sessions}
+            apiFetch={apiFetch}
+            onOpenTakeover={(sid) => {
+              setSubTab("browser");
+              void selectBrowserSession(sid);
+            }}
             onCreateTask={(goal, profile) =>
               runAction("タスクを投入しました。", async () => {
                 const res = await apiFetch<{ taskId: string }>("/v1/tasks", {
@@ -790,43 +981,7 @@ export default function ConsoleView() {
             selectedSessionId={selectedSessionId}
             observation={observation}
             takeoverResult={takeoverResult}
-            onSelectSession={async (sid) => {
-              const myAuthEpoch = authEpochRef.current;
-              const myBrowserEpoch = browserEpochRef.current + 1;
-              browserEpochRef.current = myBrowserEpoch;
-              browserAbortRef.current?.abort();
-              const ctrl = new AbortController();
-              browserAbortRef.current = ctrl;
-              const isBrowserStale = () =>
-                authEpochRef.current !== myAuthEpoch ||
-                browserEpochRef.current !== myBrowserEpoch ||
-                ctrl.signal.aborted;
-
-              setSelectedSessionId(sid);
-              setObservation(null);
-              setTakeoverResult(null);
-              setBusy(true);
-              setErrorMsg(null);
-              setStatusMsg(null);
-              try {
-                const obs = await apiFetch<BrowserObservation>(`/v1/browser/sessions/${sid}/observation`, {
-                  signal: ctrl.signal,
-                });
-                if (isBrowserStale()) return false;
-                setObservation(obs);
-                setStatusMsg("Browser 観測を取得しました。");
-                return true;
-              } catch (err) {
-                if (isBrowserStale()) return false;
-                if (err instanceof DOMException && err.name === "AbortError") return false;
-                setErrorMsg(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
-                return false;
-              } finally {
-                if (browserEpochRef.current === myBrowserEpoch) {
-                  setBusy(false);
-                }
-              }
-            }}
+            onSelectSession={selectBrowserSession}
             onStartTakeover={(sid, reason) => {
               const myAuthEpoch = authEpochRef.current;
               const myBrowserEpoch = browserEpochRef.current;
@@ -887,7 +1042,12 @@ export default function ConsoleView() {
           />
         )}
 
+        {subTab === "extraction" && (
+          <ExtractionPreviewPanel authenticated={Boolean(session?.authenticated)} apiFetch={apiFetch} />
+        )}
+
         {subTab === "automation" && (
+          <>
           <AutomationAndNotifyPanel
             authenticated={Boolean(session?.authenticated)}
             busy={busy}
@@ -1162,6 +1322,187 @@ export default function ConsoleView() {
               })
             }
           />
+          <ChangeIntelligencePanel
+            authenticated={Boolean(session?.authenticated)}
+            busy={busy}
+            watches={watches}
+            detail={changeDetail}
+            preview={changePreview}
+            disabledReason={changeDisabledReason}
+            onLoadDetail={(watchId) =>
+              runAction("Watch 変化詳細を取得しました。", async () => {
+                try {
+                  const res = await apiFetch<WatchChangeDetail>(
+                    `/v1/watches/${encodeURIComponent(watchId)}/changes`,
+                  );
+                  setChangeDisabledReason(null);
+                  setChangeDetail(res);
+                } catch (err) {
+                  if (err instanceof ApiClientError && err.status === 503) {
+                    setChangeDisabledReason(err.code);
+                    setChangeDetail(null);
+                  }
+                  throw err;
+                }
+              })
+            }
+            onPreviewChange={(watchId, payload) =>
+              runAction("Change Preview を実行しました（通知送信なし）。", async () => {
+                try {
+                  const res = await apiFetch<WatchChangePreviewResponse>(
+                    `/v1/watches/${encodeURIComponent(watchId)}/changes/preview`,
+                    { method: "POST", body: JSON.stringify(payload) },
+                  );
+                  setChangeDisabledReason(null);
+                  setChangePreview(res);
+                } catch (err) {
+                  if (err instanceof ApiClientError && err.status === 503) {
+                    setChangeDisabledReason(err.code);
+                  }
+                  throw err;
+                }
+              })
+            }
+            onRebaseline={(watchId, expectedVersion, payload) =>
+              runAction("Baseline を手動再設定しました。", async () => {
+                await apiFetch(`/v1/watches/${encodeURIComponent(watchId)}/changes/rebaseline`, {
+                  method: "POST",
+                  headers: { "If-Match": String(expectedVersion) },
+                  body: JSON.stringify(payload),
+                });
+                const refreshed = await apiFetch<WatchChangeDetail>(
+                  `/v1/watches/${encodeURIComponent(watchId)}/changes`,
+                );
+                setChangeDetail(refreshed);
+                setChangePreview(null);
+              })
+            }
+          />
+          </>
+        )}
+
+        {subTab === "connectors" && (
+          <ConnectorPanel
+            authenticated={Boolean(session)}
+            busy={busy}
+            enabled={connectorsEnabled}
+            disabledReason={connectorsDisabledReason}
+            providers={connectorProviders}
+            onStageProvider={(providerId) =>
+              runAction(`Connector ${providerId} を Stage しました。`, async () => {
+                await apiFetch("/v1/connectors/manifests/stage", {
+                  method: "POST",
+                  body: JSON.stringify({ providerId }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onEnableProvider={(providerId) =>
+              runAction(`Connector ${providerId} を有効化しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/enable`, {
+                  method: "POST",
+                });
+                await refreshWorkspace();
+              })
+            }
+            onDisableProvider={(providerId) =>
+              runAction(`Connector ${providerId} を無効化しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/disable`, {
+                  method: "POST",
+                });
+                await refreshWorkspace();
+              })
+            }
+            onRevokeProvider={(providerId) =>
+              runAction(`Connector ${providerId} の資格情報を失効 (REVOKED) しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/revoke`, {
+                  method: "POST",
+                  body: JSON.stringify({ revokeManifest: false }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onTestProvider={(providerId) =>
+              runAction(`Connector ${providerId} 接続テストを実行しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/test`, {
+                  method: "POST",
+                  body: JSON.stringify({}),
+                });
+                await refreshWorkspace();
+              })
+            }
+          />
+        )}
+
+        {subTab === "events" && (
+          <EventSubscriptionsPanel
+            authenticated={Boolean(session)}
+            busy={busy}
+            enabled={eventsEnabled}
+            disabledReason={eventsDisabledReason}
+            subscriptions={eventSubs}
+            selectedSubId={selectedEventSubId}
+            ingressReceipts={eventIngressReceipts}
+            dispatchReceipts={eventDispatchReceipts}
+            lastIssuedSecret={lastIssuedEventSecret}
+            lastDryRunResult={lastEventDryRun}
+            onSelectSub={(subscriptionId) => {
+              setSelectedEventSubId(subscriptionId);
+              setLastEventDryRun(null);
+              void apiFetch<{ ingress: EventIngressReceiptItem[]; dispatches: EventDispatchReceiptItem[] }>(
+                `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/deliveries`,
+              )
+                .then((res) => {
+                  setEventIngressReceipts(res.ingress);
+                  setEventDispatchReceipts(res.dispatches);
+                })
+                .catch(() => {
+                  setEventIngressReceipts([]);
+                  setEventDispatchReceipts([]);
+                });
+            }}
+            onCreateSub={(payload) =>
+              runAction("Event Subscription を作成しました。", async () => {
+                const res = await apiFetch<{ subscription: EventSubscriptionItem; signingSecret: string | null }>(
+                  "/v1/events/subscriptions",
+                  { method: "POST", body: JSON.stringify(payload) },
+                );
+                setLastIssuedEventSecret(res.signingSecret ?? null);
+                setSelectedEventSubId(res.subscription.subscriptionId);
+                await refreshWorkspace();
+              })
+            }
+            onActionSub={(subscriptionId, action) =>
+              runAction(`Subscription を ${action} しました。`, async () => {
+                if (action === "delete") {
+                  await apiFetch(`/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+                    method: "DELETE",
+                  });
+                } else if (action === "rotate") {
+                  const res = await apiFetch<{ signingSecret: string }>(
+                    `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/rotate-secret`,
+                    { method: "POST", body: JSON.stringify({}) },
+                  );
+                  setLastIssuedEventSecret(res.signingSecret);
+                } else {
+                  await apiFetch(`/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/${action}`, {
+                    method: "POST",
+                  });
+                }
+                await refreshWorkspace();
+              })
+            }
+            onDryRunSub={(subscriptionId, eventType, payloadJson) =>
+              runAction("Dry-Run を評価しました。", async () => {
+                const parsedPayload = JSON.parse(payloadJson) as Record<string, unknown>;
+                const res = await apiFetch<Record<string, unknown>>(
+                  `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/dry-run`,
+                  { method: "POST", body: JSON.stringify({ eventType, payload: parsedPayload }) },
+                );
+                setLastEventDryRun(JSON.stringify(res, null, 2));
+              })
+            }
+          />
         )}
 
         {subTab === "development" && (
@@ -1304,6 +1645,139 @@ export default function ConsoleView() {
                   );
                   setDevPrRecords(res.prRecords);
                 }
+              })
+            }
+          />
+        )}
+        {subTab === "device" && (
+          <DeviceControlPanel
+            capabilities={deviceCapabilities}
+            devices={devices}
+            selectedDeviceId={selectedDeviceId}
+            selectedDevice={selectedDevice}
+            consents={deviceConsents}
+            dispatches={deviceDispatches}
+            unknownCount={deviceUnknownCount}
+            busy={busy}
+            onRefresh={() => runAction("端末状態を更新しました。", refreshDevices)}
+            onSelectDevice={async (deviceId) => {
+              await runAction("端末詳細を読み込みました。", () => loadDeviceDetail(deviceId));
+            }}
+            onStartPairing={async (displayName, origin) => {
+              let created: { pairingId: string; deviceId: string; pairingTokenHex: string } | null = null;
+              await runAction("端末ペアリングを開始しました。", async () => {
+                created = await apiFetch<{
+                  pairingId: string;
+                  deviceId: string;
+                  pairingTokenHex: string;
+                }>("/v1/devices/pair/start", {
+                  method: "POST",
+                  body: JSON.stringify({ displayName, origin }),
+                });
+              });
+              return created;
+            }}
+            onApprovePairing={(pairingId, verificationCode) =>
+              runAction("端末ペアリングを承認しました。", async () => {
+                await apiFetch("/v1/devices/pair/approve", {
+                  method: "POST",
+                  body: JSON.stringify({ pairingId, verificationCode }),
+                });
+                await refreshDevices();
+              })
+            }
+            onUpdateConsent={(deviceId, capabilityKind, granted, targetScope, ttlSeconds) =>
+              runAction("端末同意を更新しました。", async () => {
+                await apiFetch(`/v1/devices/${encodeURIComponent(deviceId)}/consents`, {
+                  method: "POST",
+                  body: JSON.stringify({ capabilityKind, granted, targetScope, ttlSeconds }),
+                });
+                await loadDeviceDetail(deviceId);
+              })
+            }
+            onControlDevice={(deviceId, action) => {
+              const exec = () =>
+                runAction(`Device ${action} を実行しました。`, async () => {
+                  await apiFetch(`/v1/devices/${encodeURIComponent(deviceId)}/${action}`, {
+                    method: "POST",
+                  });
+                  await refreshDevices();
+                });
+              if (action === "emergency-stop" || action === "revoke") {
+                return askConfirmation(
+                  {
+                    title: action === "revoke" ? "端末失効 (Revoke)" : "端末緊急停止 (Emergency Stop)",
+                    summary:
+                      action === "revoke"
+                        ? `端末 ${deviceId.slice(0, 8)} のペアリングと同意を永久失効します。`
+                        : `端末 ${deviceId.slice(0, 8)} を即座に緊急停止し、全同意を停止します。`,
+                    confirmLabel: action === "revoke" ? "失効を実行" : "緊急停止を実行",
+                    danger: true,
+                  },
+                  exec,
+                );
+              }
+              return exec();
+            }}
+          />
+        )}
+        {subTab === "artifacts" && (
+          <ArtifactGeneratorPanel authenticated={Boolean(session?.authenticated)} apiFetch={apiFetch} />
+        )}
+        {subTab === "intelligence" && (
+          <IntelligencePanel
+            status={intelStatus}
+            analysis={intelAnalysis}
+            mappings={intelMappings}
+            reliabilityProfiles={intelProfiles}
+            radarResult={intelRadar}
+            busy={busy}
+            onRefresh={() =>
+              runAction("Intelligence 状態を取得しました。", async () => {
+                const st = await apiFetch<IntelligenceStatus>("/v1/intelligence/status");
+                setIntelStatus(st);
+                if (st.enabled) {
+                  const [mRes, rRes] = await Promise.all([
+                    apiFetch<{ mappings: IntelligenceEntityMapping[] }>("/v1/intelligence/mappings"),
+                    apiFetch<{ profiles: IntelligenceReliabilityProfile[] }>("/v1/intelligence/reliability"),
+                  ]);
+                  setIntelMappings(mRes.mappings);
+                  setIntelProfiles(rRes.profiles);
+                }
+              })
+            }
+            onAnalyze={(payload) =>
+              runAction("Intelligence 分析を完了しました。", async () => {
+                const res = await apiFetch<IntelligenceAnalysisResult>("/v1/intelligence/analyze", {
+                  method: "POST",
+                  body: JSON.stringify(payload),
+                });
+                setIntelAnalysis(res);
+                const [mRes, rRes] = await Promise.all([
+                  apiFetch<{ mappings: IntelligenceEntityMapping[] }>("/v1/intelligence/mappings"),
+                  apiFetch<{ profiles: IntelligenceReliabilityProfile[] }>("/v1/intelligence/reliability"),
+                ]);
+                setIntelMappings(mRes.mappings);
+                setIntelProfiles(rRes.profiles);
+              })
+            }
+            onOverrideMapping={(mappingId, expectedRevision, action, reason, secondConfirmation) =>
+              runAction(`Mapping を ${action} に更新しました。`, async () => {
+                await apiFetch(`/v1/intelligence/mappings/${encodeURIComponent(mappingId)}/override`, {
+                  method: "POST",
+                  body: JSON.stringify({ expectedRevision, action, reason, secondConfirmation }),
+                });
+                const mRes = await apiFetch<{ mappings: IntelligenceEntityMapping[] }>("/v1/intelligence/mappings");
+                setIntelMappings(mRes.mappings);
+              })
+            }
+            onRunRadar={(payload) =>
+              runAction("Opportunity Radar を実行しました。", async () => {
+                const res = await apiFetch<IntelligenceRadarResult>("/v1/intelligence/radar/plan", {
+                  method: "POST",
+                  body: JSON.stringify(payload),
+                });
+                setIntelRadar(res);
               })
             }
           />

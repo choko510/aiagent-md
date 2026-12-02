@@ -352,6 +352,24 @@ class ConnectionService:
         channel._clear_overflow()
         return result
 
+    def device_id_for_identity(
+        self,
+        tenant: str,
+        owner: str,
+        identity_id: uuid.UUID,
+    ) -> uuid.UUID | None:
+        """Resolve the logical device_id bound to an authenticated identity_id inside tenant/owner scope."""
+        with self._pairing._connect() as conn, conn.transaction():
+            self._pairing._scope(conn, tenant, owner)
+            row = conn.execute(
+                "SELECT device_id FROM device_gateway.device_identities WHERE id=%s AND tenant_id=%s AND owner_id=%s",
+                (identity_id, tenant, owner),
+            ).fetchone()
+            if row is None:
+                return None
+            raw = row["device_id"]
+            return raw if isinstance(raw, uuid.UUID) else uuid.UUID(str(raw))
+
     def _heartbeat_unchecked_for_tests(
         self,
         tenant_hint: str,

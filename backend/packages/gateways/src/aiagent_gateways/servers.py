@@ -194,6 +194,13 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     async def list_run_multimodal_artifacts(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         return {"artifacts": await asyncio.to_thread(gw.list_run_multimodal_artifacts, claim_of(body))}
 
+    async def list_run_connectors(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"connectors": await asyncio.to_thread(gw.list_run_connectors, claim_of(body))}
+
+    async def list_run_capabilities(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return {"tools": await asyncio.to_thread(gw.list_run_capabilities, claim_of(body))}
+
     srv.register("tool.submit", submit, {"runtime"})
     srv.register("tool.list_mcp_tools", list_mcp_tools, {"runtime"})
     srv.register("tool.list_run_skills", list_run_skills, {"runtime"})
@@ -208,6 +215,8 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.dev_pr_read", dev_pr_read, {"api"})
     srv.register("tool.preview_debug", preview_debug, {"api"})
     srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
+    srv.register("tool.list_run_connectors", list_run_connectors, {"runtime"})
+    srv.register("tool.list_run_capabilities", list_run_capabilities, {"runtime"})
     return srv
 
 

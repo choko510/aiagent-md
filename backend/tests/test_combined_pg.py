@@ -51,15 +51,17 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v32_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v40_and_role_grants(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_v28_32")
+    env = make_database("aiagent_v28_40")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == [32, 31, 30, 29]
+        assert migrate.down(env.owner, 28) == [40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29]
         upgraded = migrate.up(env.owner)
-        assert upgraded == [29, 30, 31, 32]
-        assert migrate.APP_SCHEMA_VERSION == 32
+        assert upgraded == [29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        assert migrate.down(env.owner, 32) == [40, 39, 38, 37, 36, 35, 34, 33]
+        assert migrate.up(env.owner) == [33, 34, 35, 36, 37, 38, 39, 40]
+        assert migrate.APP_SCHEMA_VERSION == 40
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -70,8 +72,16 @@ def test_combined_upgrade_from_v28_to_v32_and_role_grants(pg: PgEnv) -> None:
                 (30, "mcp_authority"),
                 (31, "skill_lifecycle"),
                 (32, "multimodal_ingestion"),
+                (33, "device_gateway_authority"),
+                (34, "artifact_generation"),
+                (35, "connector_framework"),
+                (36, "intelligence_foundation"),
+                (37, "change_intelligence"),
+                (38, "event_ingestion"),
+                (39, "next_wave_hardening"),
+                (40, "next_wave_r2_hardening"),
             ]
-        # Verify least-privilege role connections succeed against migrated 0029..0032 schema.
+        # Verify least-privilege role connections succeed against migrated 0029..0040 schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
             role_db = env.db(role, max_size=2)
             try:
@@ -525,3 +535,447 @@ def test_combined_cross_feature_gateway_and_scope_isolation_on_pg(
             upstream.server_close()
 
     asyncio.run(_run())
+
+
+def test_combined_next_wave_end_to_end_pg(
+    memory_pg: PgEnv,
+    memory_dbs: dict[str, Database],
+    memory_tenant: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from aiagent_automation.change_intelligence import (
+        ChangePolicy,
+        ChangeSeriesKey,
+        ChangeSnapshot,
+        ChangeVersionConflict,
+        FieldObservation,
+        MoneyValue,
+    )
+    from aiagent_automation.change_store import PostgresChangeStore
+    from aiagent_automation.pg_store import PostgresWatchStore
+    from aiagent_automation.watch import DailyWatch
+    from aiagent_domain import uuid7
+    from aiagent_event_ingestion import (
+        EventIngestionService,
+        PostgresEventIngestionStore,
+        load_secret_ring_from_env,
+        sign_github_body,
+    )
+    from aiagent_gateways.extraction_executor import WebExtractionToolExecutor
+    from aiagent_web_extraction.contracts import WebExtractionError
+    from aiagent_web_extraction.service import OwnerPrincipal, PostgresWebArtifactStore
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_WEB_EXTRACTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_BLOB_ROOT", str(tmp_path / "artgen-blobs"))
+    monkeypatch.setenv("AIAGENT_INTELLIGENCE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_EVENT_INGESTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_CHANGE_INTELLIGENCE_ENABLED", "1")
+
+    tenant_id = memory_tenant["tenantId"]
+    owner_id = memory_tenant["userId"]
+    workspace_id = memory_tenant["workspaceId"]
+
+    ids = commands.submit_task(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), "Combined next-wave PG")
+    claim = control.claim_run(memory_dbs["runtime"], tenant_id, ids["runId"], "w-next-wave")
+
+    other = admin.add_user(memory_pg.owner, tenant_id)
+    other_task = commands.submit_task(
+        memory_dbs["api"], Scope(tenant_id, other["userId"], other["workspaceId"]), "Other owner next-wave PG"
+    )
+    other_claim = control.claim_run(memory_dbs["runtime"], tenant_id, other_task["runId"], "w-other-nw")
+
+    # 1. WEX-01: Cross-process PG persistence & RLS owner isolation.
+    wex_gw = WebExtractionToolExecutor(memory_dbs["tool_gateway"])
+    fetch_ctx = {
+        "tenant_id": claim.tenant_id,
+        "owner_user_id": claim.owner_user_id,
+        "task_id": claim.task_id,
+        "run_id": claim.run_id,
+        "lease_epoch": claim.lease_epoch,
+        "goal_revision": claim.goal_revision,
+        "worker_ref": claim.worker_ref,
+        "restore_incarnation": claim.restore_incarnation,
+    }
+    wex_art_id = wex_gw.record_fetch_response(
+        fetch_ctx,
+        {
+            "finalUrl": "https://example.com/item-pg",
+            "status": 200,
+            "html": '<html><head><title>Widget PG</title></head><body><span class="price">¥1,200</span></body></html>',
+        },
+    )
+    assert wex_art_id is not None
+
+    api_wex_store = PostgresWebArtifactStore(memory_dbs["api"])
+    stored_wex = api_wex_store.get(OwnerPrincipal(tenant_id, owner_id, workspace_id), wex_art_id)
+    assert stored_wex.artifact_id == wex_art_id
+    with pytest.raises(WebExtractionError, match="NOT_FOUND"):
+        api_wex_store.get(OwnerPrincipal(tenant_id, other["userId"], other["workspaceId"]), wex_art_id)
+
+    # 2. INT-01: list_run_capabilities, ModelGateway main allow / subagent deny, ToolGateway dispatch.
+    async def _run_gateway() -> None:
+        wired = executors_from_env(db=memory_dbs["tool_gateway"])
+        assert {"web_extraction", "intelligence", "artifact_gen"}.issubset(wired)
+        tool_gw = ToolGateway(memory_dbs["tool_gateway"], wired)
+        caps = tool_gw.list_run_capabilities(claim)
+        assert sorted(caps) == ["generate_artifact", "intelligence_analyze", "web_extract_artifact"]
+
+        model_gw = ModelGateway(
+            memory_dbs["model_gateway"],
+            {"fake": FakeModelProvider()},
+            {"fake-gateway": [Route("fake", "f")]},
+        )
+        main_req = SealedModelRequest.from_wire(
+            {
+                "claim": claim.to_wire(),
+                "stream": "main",
+                "system": "sys",
+                "model": "fake-gateway",
+                "messages": [{"kind": "user", "content": "hi"}],
+                "tools": ["search", "web_extract_artifact", "intelligence_analyze", "generate_artifact"],
+            }
+        )
+        assert (await model_gw.complete(main_req))["message"]["kind"] == "assistant"
+        for nw_tool in ("web_extract_artifact", "intelligence_analyze", "generate_artifact"):
+            sub_req = SealedModelRequest.from_wire(
+                {
+                    "claim": claim.to_wire(),
+                    "stream": "subagent:researcher",
+                    "system": "sys",
+                    "model": "fake-gateway",
+                    "messages": [{"kind": "user", "content": "hi"}],
+                    "tools": ["search", nw_tool],
+                }
+            )
+            with pytest.raises(RpcError, match="TOOL_SURFACE"):
+                await model_gw.complete(sub_req)
+
+        def _propose(call_id: str, name: str, args: dict[str, Any]) -> None:
+            with memory_dbs["model_gateway"].tx() as c:
+                control.append_head(
+                    c,
+                    claim,
+                    "assistant",
+                    {"kind": "assistant", "content": "", "tool_calls": [{"id": call_id, "name": name, "args": args}]},
+                    writer="test",
+                    request_key=secrets.token_hex(32),
+                )
+
+        wex_args = {
+            "artifactId": wex_art_id,
+            "expectedFields": [
+                {"key": "price", "kind": "money", "selectorKind": "css", "selector": "span.price"},
+            ],
+        }
+        _propose("c-nw-wex", "web_extract_artifact", wex_args)
+        wex_out = await tool_gw.submit(claim, "c-nw-wex", "web_extract_artifact", wex_args)
+        assert wex_out["status"] == "DONE"
+        assert wex_out["result"]["provenanceKind"] == "SERVER_FETCH"
+        assert wex_out["result"]["evidence"] and wex_out["result"]["evidence"][0]["verifiedAcquisition"] is True
+
+        now_iso = datetime.now(UTC).isoformat()
+        intl_args = {
+            "action": "analyze",
+            "entityKind": "product",
+            "records": [
+                {
+                    "source_id": "src-pg-1",
+                    "listing_id": "list-pg-1",
+                    "title": "Widget PG",
+                    "extractor_revision": "v1",
+                    "fetched_at": now_iso,
+                    "currency": "JPY",
+                    "price_minor": 1200,
+                    "evidence_ref": {
+                        "evidence_id": "ev-pg-1",
+                        "source_id": "src-pg-1",
+                        "fetched_at": now_iso,
+                    },
+                }
+            ],
+        }
+        _propose("c-nw-intl", "intelligence_analyze", intl_args)
+        intl_out = await tool_gw.submit(claim, "c-nw-intl", "intelligence_analyze", intl_args)
+        assert intl_out["status"] == "DONE"
+
+        art_args = {
+            "format": "html",
+            "fileName": "next_wave_pg.html",
+            "plan": {
+                "title": "Next Wave PG",
+                "language": "en",
+                "sections": [{"heading": "Summary", "paragraphs": ["Verified PG integration."]}],
+            },
+        }
+        _propose("c-nw-art", "generate_artifact", art_args)
+        art_out = await tool_gw.submit(claim, "c-nw-art", "generate_artifact", art_args)
+        assert art_out["status"] == "CONFIRMED"
+        gen_art_id = art_out["result"]["artifact"]["artifactId"]
+        with memory_dbs["api"].tx(tenant=tenant_id) as c:
+            job_row = c.execute(
+                "SELECT idempotency_key, request_digest FROM agent.generated_artifact_jobs"
+                " WHERE tenant_id=%s AND artifact_id=%s",
+                (tenant_id, gen_art_id),
+            ).fetchone()
+            assert job_row is not None
+            assert str(job_row["idempotency_key"]).startswith("tool:")
+            assert job_row["request_digest"] is not None
+
+        assert other_claim.owner_user_id != claim.owner_user_id
+
+    asyncio.run(_run_gateway())
+
+    # 3. CHG-01: Server provenance requirement, digest conflict 409/412, and cross-owner 404 on PG.
+    now_utc = datetime.now(UTC)
+    watch_id = str(uuid7())
+    PostgresWatchStore(memory_dbs["api"], owner_user_id=owner_id, workspace_id=workspace_id).register(
+        DailyWatch(watch_id, tenant_id, 1, "Asia/Tokyo", 9, 0, now_utc.isoformat(), 5)
+    )
+    chg_store = PostgresChangeStore(memory_dbs["api"])
+    skey = ChangeSeriesKey(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        target_id="target-pg-1",
+        entity_mapping_ref="map-pg-1",
+        locale="ja-JP",
+        region="JP",
+        session_profile="anon",
+        condition="new",
+        currency="JPY",
+        extractor_revision="v1",
+    )
+    snap_ok = ChangeSnapshot(
+        snapshot_id="snap-pg-1",
+        observation_id="obs-pg-1",
+        watch_id=watch_id,
+        watch_definition_revision=1,
+        series_key=skey,
+        status="ok",
+        retrieved_at=now_utc,
+        observed_at=now_utc,
+        fields=(FieldObservation("price", "price", MoneyValue(1200, "JPY")),),
+        provenance="SERVER_OBSERVATION",
+    )
+    first_dec = chg_store.evaluate_and_record(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        workspace_id=workspace_id,
+        watch_id=watch_id,
+        snapshot=snap_ok,
+        policy=ChangePolicy(),
+        now=now_utc,
+    )
+    assert first_dec["baseline"]["version"] == 1
+
+    snap_tampered = ChangeSnapshot(
+        snapshot_id="snap-pg-1",
+        observation_id="obs-pg-1",
+        watch_id=watch_id,
+        watch_definition_revision=1,
+        series_key=skey,
+        status="ok",
+        retrieved_at=now_utc,
+        observed_at=now_utc,
+        fields=(FieldObservation("price", "price", MoneyValue(999, "JPY")),),
+        provenance="SERVER_OBSERVATION",
+    )
+    with pytest.raises(ChangeVersionConflict, match="OBSERVATION_DIGEST_CONFLICT"):
+        chg_store.evaluate_and_record(
+            tenant_id=tenant_id,
+            owner_user_id=owner_id,
+            workspace_id=workspace_id,
+            watch_id=watch_id,
+            snapshot=snap_tampered,
+            policy=ChangePolicy(),
+            now=now_utc,
+        )
+
+    assert chg_store.get_watch_detail(tenant_id=tenant_id, owner_user_id=other["userId"], watch_id=watch_id) is None
+
+    # 4. EVT-02/03: PG replay dedupe, wrong-owner lease fencing, and valid dispatch creating 1 task.
+    evt_store = PostgresEventIngestionStore(
+        memory_dbs["api"],
+        key_ring=load_secret_ring_from_env(profile="test"),
+    )
+    evt_svc = EventIngestionService(evt_store)
+    sub, secret = evt_svc.create_subscription(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        workspace_id=workspace_id,
+        provider="github",
+        provider_stable_identity="octo/pg-repo",
+        event_types=["push"],
+        goal_template="Review PG push update.",
+        now=now_utc,
+    )
+    assert secret is not None
+    evt_svc.transition_status(
+        tenant_id=tenant_id,
+        owner_user_id=owner_id,
+        subscription_id=sub.subscription_id,
+        action="enable",
+        now=now_utc,
+    )
+    gh_body = json.dumps(
+        {
+            "ref": "refs/heads/main",
+            "after": "deadbeef1234",
+            "repository": {"id": 42, "full_name": "octo/pg-repo"},
+            "sender": {"id": 99},
+            "head_commit": {
+                "message": "release pg-v1",
+                "timestamp": now_utc.isoformat(),
+                "url": "https://github.com/octo/pg-repo/commit/deadbeef",
+            },
+        }
+    ).encode("utf-8")
+    sig = sign_github_body(secret, gh_body)
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from aiagent_event_ingestion import EventValidationError
+    from aiagent_gateways.artifact_gen_executor import ArtifactGenToolExecutor
+
+    # M2 / R2-03: Concurrent GitHub webhooks with identical body + distinct delivery IDs deduplicate atomically.
+    barrier = threading.Barrier(2)
+
+    def _concurrent_ingest(delivery_id: str) -> Any:
+        barrier.wait(timeout=5)
+        return evt_svc.ingest_webhook(
+            sub.subscription_ref,
+            raw_body=gh_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "push",
+                "X-GitHub-Delivery": delivery_id,
+                "X-Hub-Signature-256": sig,
+            },
+            now=now_utc,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        conc = list(pool.map(_concurrent_ingest, ["deliv-pg-conc-1", "deliv-pg-conc-2"]))
+    assert sorted(r.status for r in conc) == ["accepted", "duplicate"]
+    assert len({r.receipt.receipt_id for r in conc}) == 1
+
+    # Replay after 24h (>600s) stays persistently deduplicated, and tampered event header fails closed.
+    in_late = evt_svc.ingest_webhook(
+        sub.subscription_ref,
+        raw_body=gh_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "push",
+            "X-GitHub-Delivery": "deliv-pg-late",
+            "X-Hub-Signature-256": sig,
+        },
+        now=now_utc + timedelta(hours=24),
+    )
+    assert in_late.status == "duplicate"
+    assert in_late.receipt.receipt_id == conc[0].receipt.receipt_id
+
+    with pytest.raises(EventValidationError, match="GITHUB_EVENT_PAYLOAD_MISMATCH"):
+        evt_svc.ingest_webhook(
+            sub.subscription_ref,
+            raw_body=gh_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "release",
+                "X-GitHub-Delivery": "deliv-pg-tamper",
+                "X-Hub-Signature-256": sig,
+            },
+            now=now_utc,
+        )
+
+    with memory_dbs["api"].tx(tenant=tenant_id) as c:
+        rec_cnt = c.execute(
+            "SELECT count(*) AS n FROM agent.event_ingress_receipts WHERE tenant_id=%s AND subscription_id=%s",
+            (tenant_id, sub.subscription_id),
+        ).fetchone()
+        assert rec_cnt is not None and int(rec_cnt["n"]) == 1
+
+    leased = evt_store.claim_next_receipt(
+        worker_id="pg-worker-a",
+        lease_seconds=60.0,
+        max_attempts=3,
+        tenant_id=tenant_id,
+        subscription_id=sub.subscription_id,
+    )
+    assert leased is not None
+    assert (
+        evt_store.settle_receipt_tx(
+            leased,
+            expected_lease_epoch=leased.lease_epoch,
+            expected_claim_owner="pg-worker-wrong",
+            now=now_utc,
+        )
+        is None
+    )
+    dispatched = evt_store.settle_receipt_tx(
+        leased,
+        expected_lease_epoch=leased.lease_epoch,
+        expected_claim_owner="pg-worker-a",
+        now=now_utc,
+    )
+    assert dispatched is not None and dispatched.decision == "dispatch" and dispatched.task_id is not None
+    with memory_dbs["api"].tx(tenant=tenant_id) as c:
+        task_row = c.execute(
+            "SELECT id, owner_user_id FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+            (tenant_id, dispatched.task_id),
+        ).fetchone()
+        assert task_row is not None and str(task_row["owner_user_id"]) == owner_id
+
+    # 5. M3 / R2-04: Single-TX publish fence rejects cancel between blob write and DB commit on PG.
+    task2 = commands.submit_task(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), "M3 artgen fence PG")
+    claim2 = control.claim_run(memory_dbs["runtime"], tenant_id, task2["runId"], "w-art-fence")
+    art_exec = ArtifactGenToolExecutor(memory_dbs["tool_gateway"], blob_root=tmp_path / "artgen-fence")
+    svc_art = art_exec._get_service()
+    orig_put_blob = svc_art.blobs.put_blob
+
+    def _cancel_after_blob(principal: Any, artifact_id: str, data: bytes) -> tuple[str, str, int]:
+        res = orig_put_blob(principal, artifact_id, data)
+        commands.cancel(memory_dbs["api"], Scope(tenant_id, owner_id, workspace_id), task2["taskId"])
+        return res
+
+    svc_art.blobs.put_blob = _cancel_after_blob  # type: ignore[method-assign]
+    art_exec.context["eff-m3-fence"] = {
+        "tenant_id": claim2.tenant_id,
+        "owner_user_id": claim2.owner_user_id,
+        "task_id": claim2.task_id,
+        "run_id": claim2.run_id,
+        "lease_epoch": claim2.lease_epoch,
+        "goal_revision": claim2.goal_revision,
+        "worker_ref": claim2.worker_ref,
+        "restore_incarnation": claim2.restore_incarnation,
+    }
+    with pytest.raises(ExecutorFailed, match="CANCELLED"):
+        asyncio.run(
+            art_exec.execute(
+                "eff-m3-fence",
+                {
+                    "format": "html",
+                    "fileName": "fenced_pg.html",
+                    "plan": {
+                        "title": "Fenced",
+                        "language": "en",
+                        "sections": [{"heading": "H", "paragraphs": ["P"]}],
+                    },
+                },
+                None,
+            )
+        )
+    with memory_dbs["api"].tx(tenant=tenant_id) as c:
+        pub_cnt = c.execute(
+            "SELECT count(*) AS n FROM agent.generated_artifacts WHERE tenant_id=%s AND run_id=%s",
+            (tenant_id, claim2.run_id),
+        ).fetchone()
+        assert pub_cnt is not None and int(pub_cnt["n"]) == 0
+        fjob = c.execute(
+            "SELECT status, artifact_id FROM agent.generated_artifact_jobs WHERE tenant_id=%s AND run_id=%s",
+            (tenant_id, claim2.run_id),
+        ).fetchone()
+        assert fjob is not None and fjob["status"] == "cancelled" and fjob["artifact_id"] is None

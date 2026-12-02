@@ -13,6 +13,7 @@ path = "src/lib.rs"
 tauri = { version = "2" }
 serde = { version = "1", features = ["derive"] }
 aiagent-device-core = { path = "../crates/device-core" }
+aiagent-device-drivers = { path = "../crates/device-drivers" }
 
 [dev-dependencies]
 aiagent-device-core = { path = "../crates/device-core", features = ["simulator-recovery"] }

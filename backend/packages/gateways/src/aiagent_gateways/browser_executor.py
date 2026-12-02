@@ -19,7 +19,7 @@ from collections.abc import Coroutine
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from aiagent_browser import (
@@ -29,7 +29,11 @@ from aiagent_browser import (
     BrowserTarget,
     FixtureResponse,
     FormInput,
+    FrameProducerConfig,
+    LiveObservationManager,
+    LiveObserveWorkerPort,
     PlaywrightBrowserWorker,
+    PrivacyGate,
     State,
 )
 from aiagent_browser.contracts import WorkerPort
@@ -317,6 +321,7 @@ class BrowserSessionExecutor:
         storage_key_ring: KeyRing | None = None,
         worker: WorkerPort | None = None,
         require_proxy: bool = False,
+        live_observer: LiveObservationManager | None = None,
     ) -> None:
         self._db = db
         self.proxy = proxy
@@ -324,6 +329,7 @@ class BrowserSessionExecutor:
         self._storage_key_ring = storage_key_ring
         self._worker = worker if worker is not None else PlaywrightBrowserWorker()
         self._fence = PostgresFencePort(db)
+        self._live_observer: LiveObservationManager | None = live_observer
         web_port = _HybridCatalogAndWebPort(
             dict(fixtures or {}),
             self._worker,
@@ -352,12 +358,40 @@ class BrowserSessionExecutor:
             allow_https=allow_https,
             allow_http_web=allow_http_web,
             web_submitter=web_port,
+            live_observer=live_observer,
         )
         # Task-scoped session tracking keyed by (tenant_id, owner_user_id, task_id).
         self._task_sessions: dict[tuple[str, str, str], tuple[str, Authority]] = {}
         self._bg_lock = threading.Lock()
         self._bg_loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
+
+    @property
+    def live_observer(self) -> LiveObservationManager | None:
+        return self._live_observer
+
+    def attach_live_observer(
+        self,
+        *,
+        allowed_origins: frozenset[str] = frozenset(),
+        allow_insecure_http: bool = True,
+        producer_config: FrameProducerConfig | None = None,
+    ) -> LiveObservationManager:
+        """Create and bind a LiveObservationManager running worker calls on this executor's persistent loop."""
+        if not (hasattr(self._worker, "inspect_privacy") and hasattr(self._worker, "capture_frame")):
+            raise BrowserError("LIVE_OBSERVATION_UNSUPPORTED")
+        mgr = LiveObservationManager(
+            worker=cast(LiveObserveWorkerPort, self._worker),
+            privacy_gate=PrivacyGate(
+                allowed_origins=allowed_origins,
+                allow_insecure_http=allow_insecure_http,
+            ),
+            config=producer_config,
+            run_worker_coro=self._on_persistent_loop,
+        )
+        self._live_observer = mgr
+        self._service.attach_live_observer(mgr)
+        return mgr
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._bg_lock:
@@ -398,6 +432,10 @@ class BrowserSessionExecutor:
             self._bg_loop = None
             self._bg_thread = None
         if loop is not None and not loop.is_closed():
+            if self._live_observer is not None:
+                fut_obs = asyncio.run_coroutine_threadsafe(self._live_observer.shutdown(), loop)
+                with contextlib.suppress(Exception):
+                    fut_obs.result(timeout=5.0)
             if hasattr(self._worker, "shutdown"):
                 fut = asyncio.run_coroutine_threadsafe(self._worker.shutdown(), loop)
                 with contextlib.suppress(Exception):

@@ -378,6 +378,51 @@ class ModelGateway:
         ).fetchone()
         return row is not None
 
+    def _connector_tool_allowed(self, c: Any, claim: Claim, workspace_id: str) -> bool:
+        from aiagent_connectors.service import connector_availability_decision
+
+        if not connector_availability_decision(profile=config.profile())[0]:
+            return False
+        c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
+        c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (claim.owner_user_id,))
+        if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+            return False
+        row = c.execute(
+            "SELECT 1 FROM agent.connector_manifests m"
+            " LEFT JOIN agent.connector_connections cc"
+            "   ON cc.tenant_id=m.tenant_id AND cc.owner_user_id=m.owner_user_id"
+            "  AND cc.workspace_id=m.workspace_id AND cc.provider_id=m.provider_id"
+            " WHERE m.tenant_id=%s AND m.owner_user_id=%s AND m.workspace_id=%s"
+            " AND m.stage='published' AND m.tos_approved=true AND m.compliance_expires_at > clock_timestamp()"
+            " AND (cc.enabled IS NULL OR cc.enabled=true)"
+            " AND (cc.status IS NULL OR cc.status <> 'revoked')"
+            " LIMIT 1",
+            (claim.tenant_id, claim.owner_user_id, workspace_id),
+        ).fetchone()
+        return row is not None
+
+    def _next_wave_tool_allowed(self, c: Any, claim: Claim, workspace_id: str, tool_name: str) -> bool:
+        eff_profile = config.profile()
+        if tool_name == "generate_artifact":
+            from aiagent_artifact_generation.contracts import artgen_availability_decision
+
+            if not artgen_availability_decision(profile=eff_profile)[0]:
+                return False
+        elif tool_name == "web_extract_artifact":
+            from aiagent_web_extraction.service import web_extraction_availability_decision
+
+            if not web_extraction_availability_decision(profile=eff_profile)[0]:
+                return False
+        elif tool_name == "intelligence_analyze":
+            from aiagent_intelligence import intelligence_availability_decision
+
+            if not intelligence_availability_decision(profile=eff_profile)[0]:
+                return False
+        else:
+            return False
+        c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
+        return control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id)
+
     def _admit(
         self,
         req: SealedModelRequest,
@@ -439,6 +484,18 @@ class ModelGateway:
                     and self._multimodal_tool_allowed(c, req.claim, str(task["workspace_id"]))
                 ):
                     surface.add("ingest_file_readonly")
+                if (
+                    req.stream == "main"
+                    and "connector_invoke_readonly" in req.tools
+                    and self._connector_tool_allowed(c, req.claim, str(task["workspace_id"]))
+                ):
+                    surface.add("connector_invoke_readonly")
+                if req.stream == "main":
+                    for cap_tool in ("generate_artifact", "web_extract_artifact", "intelligence_analyze"):
+                        if cap_tool in req.tools and self._next_wave_tool_allowed(
+                            c, req.claim, str(task["workspace_id"]), cap_tool
+                        ):
+                            surface.add(cap_tool)
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"

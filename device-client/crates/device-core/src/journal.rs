@@ -746,6 +746,86 @@ impl LocalJournal {
         self.started_here.remove(intent_id);
         Ok(())
     }
+
+    /// Lists journaled operations for UI / audit visibility; any `STARTED` row from a
+    /// previous process is surfaced as `EffectState::Unknown` so it is never auto-retried.
+    pub fn list_effects(&self) -> Result<Vec<(String, EffectState)>, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        verify_effect_integrity(&tx, &self.master_key, &self.scope_hash)?;
+        let mut stmt = tx
+            .prepare("SELECT intent_id, state FROM effects WHERE scope_hash=?1 ORDER BY intent_id")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(params![self.scope_hash])
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let intent_id: String = row.get(0).map_err(|e| e.to_string())?;
+            let raw_state: String = row.get(1).map_err(|e| e.to_string())?;
+            let parsed = EffectState::from_db(&raw_state)?;
+            let effective =
+                if parsed == EffectState::Started && !self.started_here.contains(&intent_id) {
+                    EffectState::Unknown
+                } else {
+                    parsed
+                };
+            out.push((intent_id, effective));
+        }
+        Ok(out)
+    }
+
+    /// Explicit owner confirmation for a prior `UNKNOWN` (or prior-process `STARTED`)
+    /// effect. Never transitions back to `STARTED` and never retries execution.
+    pub fn confirm_unknown_effect(
+        &mut self,
+        intent_id: &str,
+        resolution: EffectState,
+    ) -> Result<(), String> {
+        if !matches!(
+            resolution,
+            EffectState::CompletedLocal | EffectState::Failed
+        ) {
+            return Err("INVALID_UNKNOWN_RESOLUTION".into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        verify_effect_integrity(&tx, &self.master_key, &self.scope_hash)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT state FROM effects WHERE scope_hash=?1 AND intent_id=?2",
+                params![self.scope_hash, intent_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(raw_state) = current else {
+            return Err("UNKNOWN_INTENT_NOT_FOUND".into());
+        };
+        let parsed = EffectState::from_db(&raw_state)?;
+        let is_unresolved = parsed == EffectState::Unknown
+            || (parsed == EffectState::Started && !self.started_here.contains(intent_id));
+        if !is_unresolved {
+            return Err("INTENT_NOT_UNKNOWN".into());
+        }
+        let changed = tx
+            .execute(
+                "UPDATE effects SET state=?3 WHERE scope_hash=?1 AND intent_id=?2 AND state IN ('STARTED','UNKNOWN')",
+                params![self.scope_hash, intent_id, resolution.as_db()],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("UNKNOWN_RESOLUTION_CONFLICT".into());
+        }
+        update_effect_integrity(&tx, &self.master_key, &self.scope_hash)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        restrict_db_companions(&self.db_path)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

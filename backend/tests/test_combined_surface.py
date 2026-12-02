@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
-from aiagent_core import migrate
+from aiagent_core import config, migrate
 from aiagent_domain import tools as domain_tools
 from aiagent_runtime import adapter as runtime_adapter
 from aiagent_runtime.agent import (
@@ -21,7 +23,7 @@ from aiagent_runtime.agent import (
 )
 
 
-def test_migrations_sequential_0001_to_0032() -> None:
+def test_migrations_sequential_0001_to_0040() -> None:
     mig_dir = migrate.default_dir()
     files = sorted(p.name for p in mig_dir.iterdir() if p.is_file())
     ups: dict[int, str] = {}
@@ -35,8 +37,8 @@ def test_migrations_sequential_0001_to_0032() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 32
-    expected = list(range(1, 33))
+    assert migrate.APP_SCHEMA_VERSION == 40
+    expected = list(range(1, 41))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -44,39 +46,150 @@ def test_migrations_sequential_0001_to_0032() -> None:
     assert ups[30] == "mcp_authority"
     assert ups[31] == "skill_lifecycle"
     assert ups[32] == "multimodal_ingestion"
+    assert ups[33] == "device_gateway_authority"
+    assert ups[34] == "artifact_generation"
+    assert ups[35] == "connector_framework"
+    assert ups[36] == "intelligence_foundation"
+    assert ups[37] == "change_intelligence"
+    assert ups[38] == "event_ingestion"
+    assert ups[39] == "next_wave_hardening"
+    assert ups[40] == "next_wave_r2_hardening"
 
 
-def test_combined_flag_off_and_production_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiagent_api.browser_observe_routes import browser_live_observe_enabled
+    from aiagent_api.change_routes import change_intelligence_enabled
     from aiagent_api.skills import skill_lifecycle_enabled
+    from aiagent_artifact_generation.contracts import artgen_availability_decision
+    from aiagent_connectors.service import connector_availability_decision
+    from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
+    from aiagent_gateways.device_executor import device_real_drivers_enabled
     from aiagent_gateways.executors import from_env as executors_from_env
     from aiagent_gateways.mcp_executor import mcp_from_env
+    from aiagent_intelligence import intelligence_availability_decision
     from aiagent_multimodal.limits import mmi_availability_decision
+    from aiagent_web_extraction.service import web_extraction_availability_decision
 
     for var in (
         "AIAGENT_MCP_ENABLED",
         "MCP_ADAPTER_ENABLED",
         "AIAGENT_SKILLS_ENABLED",
         "AIAGENT_MMI_ENABLED",
+        "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
+        "AIAGENT_DEVICE_GATEWAY_ATTESTED",
+        "AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED",
+        "AIAGENT_ARTIFACT_GEN_ENABLED",
+        "AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER",
+        "AIAGENT_CONNECTORS_ENABLED",
+        "AIAGENT_WEB_EXTRACTION_ENABLED",
+        "AIAGENT_WEB_EXTRACTION_ISOLATED_ATTESTED",
+        "AIAGENT_INTELLIGENCE_ENABLED",
+        "AIAGENT_INTELLIGENCE_ALLOW_PRODUCTION",
+        "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
+        "AIAGENT_EVENT_INGESTION_ENABLED",
+        "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
         "AIAGENT_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
 
     assert skill_lifecycle_enabled() is False
+    assert browser_live_observe_enabled() is False
+    assert change_intelligence_enabled() is False
     assert mcp_from_env(None, None) is None
     assert mmi_availability_decision(profile="production") == (False, "MMI_PRODUCTION_DISABLED")
+    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_REAL_DRIVERS_DISABLED")
+    assert artgen_availability_decision(profile="development") == (False, "ARTGEN_DISABLED")
+    assert artgen_availability_decision(profile="production", enabled_env="1") == (False, "ARTGEN_PRODUCTION_DISABLED")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_DISABLED")
+    assert web_extraction_availability_decision(profile="development") == (False, "WEB_EXTRACTION_DISABLED")
+    assert web_extraction_availability_decision(profile="production", enabled=True) == (
+        False,
+        "WEB_EXTRACTION_PRODUCTION_DISABLED",
+    )
+    assert intelligence_availability_decision(profile="development") == (False, "INTELLIGENCE_DISABLED")
+    assert intelligence_availability_decision(profile="production", enabled=True) == (
+        False,
+        "INTELLIGENCE_PRODUCTION_DISABLED",
+    )
+    assert event_ingestion_availability_decision(profile="development") == (False, "EVENT_INGESTION_DISABLED")
+    assert event_ingestion_availability_decision(profile="production", enabled=True) == (
+        False,
+        "EVENT_INGESTION_PRODUCTION_DISABLED",
+    )
 
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
     execs_off = executors_from_env(db=None, sentinel=None)
     assert "mcp" not in execs_off
     assert "skill" not in execs_off
     assert "multimodal" not in execs_off
+    assert "device" not in execs_off
+    assert "web_extraction" not in execs_off
+    assert "artifact_gen" not in execs_off
+    assert "connector" not in execs_off
+    assert "intelligence" not in execs_off
+
+    # Device real drivers are NOT wired into the normal runtime factory even when enabled in development (M1 / R2-02).
+    monkeypatch.setenv("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "1")
+    dev_execs = executors_from_env(db=object(), sentinel=None)  # type: ignore[arg-type]
+    assert "device" not in dev_execs
+    assert "dev_github_pr" in dev_execs
+
+    # Production with valid fixture isolation attestation + vault + proxy + ALL *_ENABLED=1 MUST FAIL CLOSED (M1).
+    att_file = tmp_path / "isolation.json"
+    att_file.write_text(json.dumps({k: True for k in config.REQUIRED_ATTESTATION}), encoding="utf-8")
+    key_file = tmp_path / "connector.keys"
+    key_file.write_text(json.dumps({"active": "v1", "keys": {"v1": "00" * 32}}), encoding="utf-8")
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
+    monkeypatch.setenv("AIAGENT_CONNECTOR_KEYS_FILE", str(key_file))
+    monkeypatch.setenv("AIAGENT_EGRESS_PROXY", "http://127.0.0.1:9999")
+    for k in (
+        "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
+        "AIAGENT_DEVICE_GATEWAY_ATTESTED",
+        "AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED",
+        "AIAGENT_ARTIFACT_GEN_ENABLED",
+        "AIAGENT_ARTIFACT_GEN_ATTESTED_WORKER",
+        "AIAGENT_CONNECTORS_ENABLED",
+        "AIAGENT_WEB_EXTRACTION_ENABLED",
+        "AIAGENT_WEB_EXTRACTION_ISOLATED_ATTESTED",
+        "AIAGENT_INTELLIGENCE_ENABLED",
+        "AIAGENT_INTELLIGENCE_ALLOW_PRODUCTION",
+        "AIAGENT_CHANGE_INTELLIGENCE_ENABLED",
+        "AIAGENT_EVENT_INGESTION_ENABLED",
+        "AIAGENT_EVENT_INGESTION_ALLOW_PRODUCTION",
+    ):
+        monkeypatch.setenv(k, "1")
+    assert connector_availability_decision(profile="production") == (False, "CONNECTORS_PRODUCTION_DISABLED")
+    assert artgen_availability_decision(profile="production") == (False, "ARTGEN_PRODUCTION_DISABLED")
+    assert web_extraction_availability_decision(profile="production") == (False, "WEB_EXTRACTION_PRODUCTION_DISABLED")
+    assert intelligence_availability_decision(profile="production") == (False, "INTELLIGENCE_PRODUCTION_DISABLED")
+    assert change_intelligence_enabled(profile="production") is False
+    assert event_ingestion_availability_decision(profile="production") == (
+        False,
+        "EVENT_INGESTION_PRODUCTION_DISABLED",
+    )
+    assert device_real_drivers_enabled(profile="production") == (False, "DEVICE_PRODUCTION_DISABLED")
+    assert browser_live_observe_enabled() is False
+    prod_execs = executors_from_env(db=object(), sentinel=None)  # type: ignore[arg-type]
+    assert not {"device", "web_extraction", "artifact_gen", "connector", "intelligence"} & set(prod_execs)
+    assert {"mock_search", "http_fetch", "dev_github_pr"}.issubset(prod_execs)
 
     # Default / development baseline graph tool surfaces are preserved intact.
     assert tool_surface(build_graph("default", None)) == {"tools": ["read_file", "search", "send_message", "task"]}
     assert tool_surface(build_graph("development", None)) == {
         "tools": ["dev_github_pr", "read_file", "sandbox_exec", "search", "task"]
     }
-    assert {"dev_github_pr", "skill_read", "ingest_file_readonly"}.issubset(domain_tools.TOOLS)
+    assert {
+        "dev_github_pr",
+        "skill_read",
+        "ingest_file_readonly",
+        "device_inspect_readonly",
+        "device_action",
+        "web_extract_artifact",
+        "generate_artifact",
+        "connector_invoke_readonly",
+        "intelligence_analyze",
+    }.issubset(domain_tools.TOOLS)
 
 
 def test_combined_surface_composes_mcp_skill_and_multimodal_additively(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,6 +317,34 @@ def test_combined_surface_composes_mcp_skill_and_multimodal_additively(monkeypat
     assert "repo-guide@1.0.0" in captured["extra_system_prompt"]
     assert "spec.pdf" in captured["extra_system_prompt"]
     assert "ingest_file_readonly" in captured["extra_system_prompt"]
+
+    # INT-01: When Next-Wave tool flags are enabled, run_segment queries tool.list_run_capabilities additively
+    # (never exposing device_* stubs and preserving flag-off defaults above).
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_WEB_EXTRACTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_INTELLIGENCE_ENABLED", "1")
+
+    class _FakeToolRpcNextWave:
+        async def call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+            del payload
+            if method == "tool.list_mcp_tools":
+                return {"tools": []}
+            if method == "tool.list_run_skills":
+                return {"skills": []}
+            if method == "tool.list_run_multimodal_artifacts":
+                return {"artifacts": []}
+            if method == "tool.list_run_capabilities":
+                return {"tools": ["generate_artifact", "web_extract_artifact", "intelligence_analyze"]}
+            raise AssertionError(f"unexpected rpc method: {method}")
+
+    class _FakeGwNextWave:
+        tool = _FakeToolRpcNextWave()
+
+    rt_nw = runtime_adapter.DeepAgentsRuntime(_FakeDb(), "postgresql://unused", _FakeGwNextWave())  # type: ignore[arg-type]
+    assert asyncio.run(rt_nw.run_segment(_Claim(), "default")).status == "REBUILD"  # type: ignore[arg-type]
+    assert sorted(captured["extra_tools"]) == ["generate_artifact", "intelligence_analyze", "web_extract_artifact"]
+    assert "device_action" not in captured["extra_tools"]
+    assert "device_inspect_readonly" not in captured["extra_tools"]
 
 
 def test_mcp_from_env_rejects_duplicate_and_mismatched_provider_ids(monkeypatch: pytest.MonkeyPatch) -> None:

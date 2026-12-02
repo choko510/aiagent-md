@@ -28,6 +28,7 @@ from .contracts import (
     RedactionPort,
     SessionView,
     State,
+    TabSummary,
     WorkerPort,
     validate_browser_url,
 )
@@ -107,6 +108,7 @@ class BrowserSessionService:
         allow_https: bool = False,
         allow_http_web: bool = False,
         web_submitter: object | None = None,
+        live_observer: Any = None,
     ) -> None:
         if (
             not allowed_fixture_hosts
@@ -127,12 +129,36 @@ class BrowserSessionService:
         self._allow_https = allow_https
         self._allow_http_web = allow_http_web
         self._web_submitter = web_submitter
+        self._live_observer = live_observer
         self._approval = approval
         self._auth_transition = auth_transition
         self._max_sessions_per_task = max_sessions_per_task
         self._max_chars = max_observation_chars
         self._entries: dict[str, _Entry] = {}
         self._create_lock = asyncio.Lock()
+
+    def attach_live_observer(self, live_observer: Any) -> None:
+        """Bind a LiveObservationManager after service construction."""
+        self._live_observer = live_observer
+
+    def _notify_observer_state(
+        self,
+        session_id: str,
+        *,
+        state: State | None = None,
+        mode: str | None = None,
+        session_generation: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if self._live_observer is None:
+            return
+        self._live_observer.update_session_state(
+            session_id,
+            state=state,
+            mode=mode,
+            session_generation=session_generation,
+            reason=reason,
+        )
 
     def _validate_url(self, url: str) -> str:
         return validate_browser_url(
@@ -182,6 +208,13 @@ class BrowserSessionService:
                 await self._worker.start(session_id)
                 await self._fence.check(session_id, authority)
                 entry.state = State.ACTIVE
+                if self._live_observer is not None:
+                    self._live_observer.attach_session(
+                        session_id,
+                        state=entry.state,
+                        mode="AGENT",
+                        session_generation=entry.generation,
+                    )
                 return SessionView(session_id, State.ACTIVE, 1, authority.goal_revision, authority.lease_epoch)
         except BaseException:
             entry.state = State.CLOSED
@@ -268,13 +301,18 @@ class BrowserSessionService:
                 status_str = await self._worker.render(session_id, response.html)
         else:
             status_str = await self._worker.render(session_id, response.html)
+            set_tab_url = getattr(self._worker, "set_tab_url", None)
+            if callable(set_tab_url):
+                await set_tab_url(session_id, current)
         await self._fence.check(session_id, authority)
         entry.current_url = current
         if is_web and status_str in ("NEEDS_LOGIN", "CAPTCHA_CHALLENGE"):
             entry.state = State.NEEDS_LOGIN
             entry.last_challenge = status_str
+            self._notify_observer_state(session_id, state=entry.state, reason=status_str)
         else:
             entry.last_challenge = None
+            self._notify_observer_state(session_id, state=entry.state, reason="NAVIGATED")
         return await self._observe_locked(session_id, authority, entry)
 
     async def navigate_fixture(self, session_id: str, authority: Authority, url: str) -> Observation:
@@ -322,6 +360,7 @@ class BrowserSessionService:
             raise BrowserError("AUTHORITY_MISMATCH")
         await self._authority.authorize(human, "human_takeover", session_id)
         # Fence FIRST to invalidate a pending operation, then wait for local Page mutex.
+        self._notify_observer_state(session_id, state=State.PAUSED, mode="HUMAN", reason="HUMAN_TAKEOVER")
         await self._fence.advance(session_id, current, human, mode="HUMAN")
         async with entry.lock:
             if entry.state not in (State.ACTIVE, State.PAUSED, State.NEEDS_LOGIN):
@@ -334,6 +373,7 @@ class BrowserSessionService:
         async with entry.lock:
             await self._check(session_id, authority, "recover")
             entry.state = State.RECOVERING
+            self._notify_observer_state(session_id, state=State.RECOVERING, reason="BROWSER_CRASHED")
             await self._worker.close(session_id)
 
     async def recover(self, session_id: str, current: Authority, renewed: Authority) -> SessionView:
@@ -360,6 +400,13 @@ class BrowserSessionService:
             await self._fence.check(session_id, renewed)
             entry.generation += 1
             entry.state = State.NEEDS_LOGIN  # Never assume persisted cookies or authenticated state.
+            if self._live_observer is not None:
+                self._live_observer.attach_session(
+                    session_id,
+                    state=entry.state,
+                    mode="AGENT",
+                    session_generation=entry.generation,
+                )
             return SessionView(session_id, entry.state, entry.generation, renewed.goal_revision, renewed.lease_epoch)
 
     async def resume_offline_fixture(self, session_id: str, authority: Authority) -> None:
@@ -369,10 +416,13 @@ class BrowserSessionService:
             if entry.state is not State.NEEDS_LOGIN:
                 raise BrowserError("SESSION_NOT_RECOVERED")
             entry.state = State.ACTIVE  # No real login; offline fixtures ONLY.
+            self._notify_observer_state(session_id, state=entry.state, mode="AGENT", reason="RESUMED")
 
     async def cancel(self, session_id: str, authority: Authority) -> None:
         entry = await self._check(session_id, authority, "cancel")
         # Revoke first: in-flight observations will fail post-action fence.
+        if self._live_observer is not None:
+            self._live_observer.revoke_session(session_id, reason="SESSION_CANCELLED")
         await self._fence.revoke(session_id, authority)
         async with entry.lock:
             entry.state = State.CLOSED
@@ -597,3 +647,33 @@ class BrowserSessionService:
                 entry.generation = db_generation
                 entry.state = State.ACTIVE
                 entry.last_challenge = None
+                if self._live_observer is not None:
+                    self._live_observer.attach_session(
+                        session_id,
+                        state=entry.state,
+                        mode="AGENT",
+                        session_generation=entry.generation,
+                    )
+
+    async def list_tabs(self, session_id: str, authority: Authority) -> list[TabSummary]:
+        entry = await self._check(session_id, authority, "observe")
+        list_fn = getattr(self._worker, "list_tabs", None)
+        if callable(list_fn):
+            tabs: list[TabSummary] = await list_fn(session_id)
+            return tabs
+        return [TabSummary(tab_id="tab-1", title="", safe_origin=None, active=True, page_generation=entry.generation)]
+
+    async def select_tab(self, session_id: str, authority: Authority, tab_id: str) -> TabSummary:
+        entry = await self._operation(session_id, authority, "observe")
+        async with entry.lock:
+            await self._operation(session_id, authority, "observe")
+            if self._live_observer is not None:
+                selected: TabSummary = await self._live_observer.select_tab(session_id, tab_id)
+                return selected
+            select_fn = getattr(self._worker, "select_tab", None)
+            if callable(select_fn):
+                res: TabSummary = await select_fn(session_id, tab_id)
+                return res
+            if tab_id != "tab-1":
+                raise BrowserError("TAB_NOT_FOUND")
+            return TabSummary(tab_id="tab-1", title="", safe_origin=None, active=True, page_generation=entry.generation)

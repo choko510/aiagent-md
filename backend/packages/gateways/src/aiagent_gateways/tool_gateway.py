@@ -562,6 +562,11 @@ class ToolGateway:
                     tool in PROFILE_TOOLS.get(pre_task["profile_code"], ())
                     or (development_git and tool == "git.commit")
                     or mcp_context is not None
+                    or (
+                        stream == "main"
+                        and tool in ("device_inspect_readonly", "device_action")
+                        and "device" in self.executors
+                    )
                 )
             ):
                 needs_bind = True
@@ -631,7 +636,13 @@ class ToolGateway:
                 if cancelled:
                     return self._finish_denied(c, claim, tool_call_id, tool, args, req_sha, spec, "CANCELLED", stream)
                 assert run is not None
+                from aiagent_artifact_generation.contracts import artgen_availability_decision
+                from aiagent_connectors.service import connector_availability_decision
+                from aiagent_intelligence import intelligence_availability_decision
                 from aiagent_multimodal.limits import mmi_availability_decision
+                from aiagent_web_extraction.service import web_extraction_availability_decision
+
+                from .device_executor import device_real_drivers_enabled
 
                 multimodal_main = (
                     stream == "main"
@@ -639,12 +650,49 @@ class ToolGateway:
                     and "multimodal" in self.executors
                     and mmi_availability_decision(profile=config.profile())[0]
                 )
+                device_exec = self.executors.get("device")
+                device_main = (
+                    stream == "main"
+                    and tool in ("device_inspect_readonly", "device_action")
+                    and device_exec is not None
+                    and bool(getattr(device_exec, "dispatcher_wired", False))
+                    and device_real_drivers_enabled(profile=config.profile())[0]
+                )
+                web_extract_main = (
+                    stream == "main"
+                    and tool == "web_extract_artifact"
+                    and "web_extraction" in self.executors
+                    and web_extraction_availability_decision(profile=config.profile())[0]
+                )
+                artgen_main = (
+                    stream == "main"
+                    and tool == "generate_artifact"
+                    and "artifact_gen" in self.executors
+                    and artgen_availability_decision(profile=config.profile())[0]
+                )
+                connector_main = (
+                    stream == "main"
+                    and tool == "connector_invoke_readonly"
+                    and "connector" in self.executors
+                    and connector_availability_decision(profile=config.profile())[0]
+                )
+                intelligence_main = (
+                    stream == "main"
+                    and tool == "intelligence_analyze"
+                    and "intelligence" in self.executors
+                    and intelligence_availability_decision(profile=config.profile())[0]
+                )
                 if (
                     tool not in PROFILE_TOOLS.get(task["profile_code"], ())
                     and not (development_git and tool == "git.commit")
                     and mcp_context is None
                     and not (tool == "skill_read" and stream == "main" and "skill" in self.executors)
                     and not multimodal_main
+                    and not device_main
+                    and not web_extract_main
+                    and not artgen_main
+                    and not connector_main
+                    and not intelligence_main
                 ):
                     return self._finish_denied(
                         c,
@@ -749,10 +797,14 @@ class ToolGateway:
                 self._event(c, claim, "tool.intent_recorded", intent_id, {"tool": tool, "risk": spec.risk_class})
                 if spec.approval_required:
                     apr = uuid7()
-                    if bound_form is not None:
+                    if bound_form is not None and "method" in bound_form:
                         summary = (
                             f"{tool} {bound_form['method']} {bound_form['action']}"
                             f" sha={str(bound_form['payloadDigest'])[:12]}"
+                        )[:200]
+                    elif bound_form is not None and tool in ("device_inspect_readonly", "device_action"):
+                        summary = (
+                            f"{tool} device={bound_form.get('deviceId', '')} op={bound_form.get('operation', '')}"
                         )[:200]
                     else:
                         summary = f"{tool} to={args.get('to', '')}"[:200]
@@ -1318,6 +1370,47 @@ class ToolGateway:
             return []
         result = list_fn(claim)
         return result if isinstance(result, list) else []
+
+    def list_run_connectors(self, claim: Claim) -> list[dict[str, Any]]:
+        """List published read-only connector metadata scoped to this Claim's owner and workspace."""
+        from aiagent_connectors.service import connector_availability_decision
+
+        executor = self.executors.get("connector")
+        list_fn = getattr(executor, "list_run_connectors", None)
+        if not callable(list_fn) or not connector_availability_decision(profile=config.profile())[0]:
+            return []
+        result = list_fn(claim)
+        return result if isinstance(result, list) else []
+
+    def list_run_capabilities(self, claim: Claim) -> list[str]:
+        """Return enabled Next-Wave main-stream tool names admitted for this Claim's active scope."""
+        from aiagent_artifact_generation.contracts import artgen_availability_decision
+        from aiagent_intelligence import intelligence_availability_decision
+        from aiagent_web_extraction.service import web_extraction_availability_decision
+
+        eff_profile = config.profile()
+        with self.db.tx() as c:
+            try:
+                control.check_current(c, claim)
+            except control.ControlError:
+                return []
+            task = c.execute(
+                "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                (claim.tenant_id, claim.task_id, claim.owner_user_id),
+            ).fetchone()
+            if task is None or not control.scope_active(
+                c, claim.tenant_id, claim.owner_user_id, str(task["workspace_id"])
+            ):
+                return []
+
+        tools: list[str] = []
+        if "artifact_gen" in self.executors and artgen_availability_decision(profile=eff_profile)[0]:
+            tools.append("generate_artifact")
+        if "web_extraction" in self.executors and web_extraction_availability_decision(profile=eff_profile)[0]:
+            tools.append("web_extract_artifact")
+        if "intelligence" in self.executors and intelligence_availability_decision(profile=eff_profile)[0]:
+            tools.append("intelligence_analyze")
+        return tools
 
     # ------------------------------------------------------------------ child result admission
     def record_internal(self, claim: Claim, tool_call_id: str, tool: str, content: str) -> dict[str, Any]:
