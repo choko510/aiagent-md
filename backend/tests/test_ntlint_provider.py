@@ -75,7 +75,7 @@ class FixtureAuthority:
         self.used = False
         self.events = []
 
-    async def reserve(self, claim, intent_id, request_sha, body_sha, size):
+    async def reserve(self, claim, intent_id, request_sha, request):
         if (
             self.deny
             or self.used
@@ -85,7 +85,7 @@ class FixtureAuthority:
         ):
             raise NtlintAuthorityDenied("fixture denied")
         self.used = True
-        self.events.append(("reserve", body_sha, size))
+        self.events.append(("reserve", request.sha256, len(request.body)))
         return "reservation"
 
     async def mark_sending(self, reservation_id):
@@ -235,6 +235,37 @@ async def test_one_send_uses_fixed_destination_and_returns_only_sanitized_respon
         with pytest.raises(NtlintProviderDenied):
             await sender.send(claim, "intent", args, digest, body)
         assert len(seen) == 1
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_authority_can_reject_out_of_scope_body_before_credentials_or_egress():
+    claim, args, digest, body = setup_request()
+
+    class ScopeAuthority(FixtureAuthority):
+        async def reserve(self, claim, intent_id, request_sha, request):
+            assert request.body == body
+            assert request.sha256 == hashlib.sha256(body).hexdigest()
+            assert "synthetic private source" not in repr(request)
+            raise NtlintAuthorityDenied("source outside approved scope")
+
+    async def forbidden_credential(_claim):
+        pytest.fail("credential must not be resolved before scope authorization")
+
+    sentinel = FixtureSentinel()
+    server, proxy, seen = await start_proxy()
+    try:
+        sender = NtlintTypesafeSender(
+            proxy_url=proxy,
+            sentinel=sentinel,
+            authority=ScopeAuthority(claim, digest),
+            resolve_credential=forbidden_credential,
+        )
+        with pytest.raises(NtlintProviderDenied, match="NTLINT_AUTHORITY_DENIED"):
+            await sender.send(claim, "intent", args, digest, body)
+        assert not seen and not sentinel.destinations
     finally:
         server.close()
         await server.wait_closed()

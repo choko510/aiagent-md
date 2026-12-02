@@ -80,8 +80,9 @@ class NtlintSendAuthority(Protocol):
     disclosure hash, current Run/lease/snapshot and deadline, and durably
     reserve a provider-guaranteed token and cost upper bound. It must reject
     duplicate or unresolved body digests for the same intent across restarts.
-    It must authenticate the originating Cell and prove the payload stays
+    It must authenticate the originating Cell and prove the request body stays
     inside the approved source scope; validating JSON shape is not that proof.
+    The body is confidential and must not be logged or persisted as plaintext.
     mark_sending fences the request before any bytes may leave; settle records
     the outcome without releasing uncertain spend or downgrading a terminal
     settlement. Estimates are not a valid
@@ -90,7 +91,7 @@ class NtlintSendAuthority(Protocol):
     this module.
     """
 
-    async def reserve(self, claim: Claim, intent_id: str, request_sha: str, body_sha: str, size: int) -> str: ...
+    async def reserve(self, claim: Claim, intent_id: str, request_sha: str, request: NtlintWireRequest) -> str: ...
     async def mark_sending(self, reservation_id: str) -> None: ...
     async def settle(
         self,
@@ -284,9 +285,7 @@ class NtlintTypesafeSender:
         self, claim: Claim, intent_id: str, arguments: dict[str, Any], request_sha: str, request: NtlintWireRequest
     ) -> str:
         try:
-            reservation = await self._authority.reserve(
-                claim, intent_id, request_sha, request.sha256, len(request.body)
-            )
+            reservation = await self._authority.reserve(claim, intent_id, request_sha, request)
         except NtlintAuthorityDenied:
             raise NtlintProviderDenied("NTLINT_AUTHORITY_DENIED") from None
         except Exception:
