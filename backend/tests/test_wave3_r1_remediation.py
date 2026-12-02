@@ -541,6 +541,7 @@ def test_t04_locator_selector_specificity_and_independent_value_binding() -> Non
     html_buy = (
         b"<!doctype html><html><head><title>Acme Widget Shop</title></head><body>"
         b'<div class="other-item">40,000\xe5\x86\x86</div>'
+        b'<div class="model">MPN: W-1</div>'
         b'<div class="item-price">10,000\xe5\x86\x86</div>'
         b'<div class="shipping-fee">\xe9\x80\x81\xe6\x96\x99 500\xe5\x86\x86</div>'
         b'<div class="stock">\xe5\x9c\xa8\xe5\xba\xab\xe3\x81\x82\xe3\x82\x8a</div>'
@@ -581,7 +582,8 @@ def test_t04_locator_selector_specificity_and_independent_value_binding() -> Non
     owner = OwnerPrincipal(TENANT_A, USER_A, WS_A)
     stored_buy = store.put(owner, art_buy)
     html_sell = (
-        b"<!doctype html><html><head><title>Buyback Quote Widget</title></head><body>"
+        b"<!doctype html><html><head><title>Acme Widget Buyback Quote</title></head><body>"
+        b'<div class="model">MPN: W-1</div>'
         b'<div class="item-price">15,000\xe5\x86\x86</div>'
         b'<div class="condition">\xe6\x96\xb0\xe5\x93\x81\xe6\x9c\xaa\xe9\x96\x8b\xe5\xb0\x81 \xe8\xb2\xb7\xe5\x8f\x96\xe6\x9f\xbb\xe5\xae\x9a\xe7\xa2\xba\xe5\xae\x9a</div>'
         b"</body></html>"

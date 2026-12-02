@@ -77,16 +77,29 @@ def _normalize_ev_ref_dict(raw_ev: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _BUYBACK_CUE_RE = re.compile(r"(?i)(?:買取|買い取り|査定|下取り|buyback|trade[\s-]*in|payout|sell\s*(?:to\s*us|back))")
+_NET_PAYOUT_CUE_RE = re.compile(
+    r"(?i)(?:手取|手取り|実質受取|純受取|振込額|振込予定|控除後|手数料控除|net[\s_-]*payout|after[\s_-]*fees|take[\s_-]*home)"
+)
 _BUYBACK_CAP_RE = re.compile(r"(?i)(?:買取上限|最大買取|最大査定|上限価格|上限額|up\s+to\b)")
 _SHIPPING_ONLY_RE = re.compile(r"(?i)(?:送料|postage|shipping\s*(?:fee|cost)?)")
 _OUT_OF_STOCK_RE = re.compile(r"(?i)(?:在庫切れ|売り切れ|品切れ|入荷待ち|out\s*of\s*stock|sold\s*out|unavailable)")
 _IN_STOCK_RE = re.compile(r"(?i)(?:在庫あり|在庫有り|在庫僅少|即納|販売中|in\s*stock|instock|available)")
 _USED_CONDITION_RE = re.compile(
-    r"(?i)(?:中古|訳あり|ジャンク|再生品|pre-?owned|second[\s-]*hand|used|refurbished|junk)"
+    r"(?i)(?:中古|訳あり|ジャンク|再生品|pre-?owned|second[\s-]*hand|\bused\b|refurbished|junk)"
 )
-_CONDITION_CUE_RE = re.compile(
-    r"(?i)(?:新品|未使用|未開封|中古|美品|状態|コンディション|ランク|買取査定|condition|mint|new|used|refurbished|grade|査定)"
-)
+_NEW_CONDITION_RE = re.compile(r"(?i)(?:新品|未使用|未開封|brand[\s-]*new|\bnew\b|\bmint\b)")
+_REFURBISHED_CONDITION_RE = re.compile(r"(?i)(?:再生品|整備済|リファービッシュ|\brefurbished\b|\brenewed\b)")
+_OPEN_BOX_CONDITION_RE = re.compile(r"(?i)(?:(?<!未)開封済|(?<!未)開封品|展示品|\bopen[\s-]*box\b)")
+_ID_SKU_RE = re.compile(r"(?:SKU|JAN|GTIN|EAN|UPC|ASIN|商品コード)\s*[:：#]?\s*([A-Za-z0-9._-]{3,64})", re.IGNORECASE)
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9._/-]+")
+
+
+def _token_present_in_scope(val: str, scope_low: str) -> bool:
+    if _ASCII_TOKEN_RE.fullmatch(val):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(val)}(?![a-z0-9])", scope_low))
+    return val in scope_low
+
+
 _OFFER_CONTAINER_TAGS = frozenset({"article", "section"})
 _OFFER_CLASS_TOKENS = frozenset({"offer", "product", "item", "card", "listing", "buyback-offer"})
 _AD_OR_NOISE_TOKENS = frozenset(
@@ -213,8 +226,7 @@ def _verify_wex_record_claims(
         if parsed_tree is not None
         else parse_html_tree(decoded_html, content_type=stored.artifact.content_type)
     )
-    full_page_text = " ".join(tree.itertext())
-    offer_scope_text, is_multi_offer = _extract_offer_scope_text(tree, matched_node, located_text)
+    offer_scope_text, _is_multi_offer = _extract_offer_scope_text(tree, matched_node, located_text)
 
     # 1. source_id consistency with evidence_ref & artifact origin/url
     rec_sid = str(scoped.get("source_id") or "").strip()
@@ -263,9 +275,13 @@ def _verify_wex_record_claims(
 
     # 3. Price role binding (strictly offer-scoped; upper-bound buyback caps stay USER_PROVIDED)
     role = str(scoped.get("price_role") or "retail_reference")
-    if role in ("buyback_quote", "net_payout"):
+    if role == "buyback_quote":
         role_scope = f"{located_text} {offer_scope_text}"
         if not _BUYBACK_CUE_RE.search(role_scope) or _BUYBACK_CAP_RE.search(role_scope):
+            return False
+    elif role == "net_payout":
+        role_scope = f"{located_text} {offer_scope_text}"
+        if not _NET_PAYOUT_CUE_RE.search(role_scope) or _BUYBACK_CAP_RE.search(role_scope):
             return False
     elif role == "purchase_offer" and _SHIPPING_ONLY_RE.search(located_text):
         return False
@@ -284,52 +300,82 @@ def _verify_wex_record_claims(
 
     # 5. Condition / grading verification binding strictly within offer_scope_text
     claimed_cond = str(scoped.get("condition") or "UNKNOWN").strip().upper()
-    if claimed_cond == "NEW" and _USED_CONDITION_RE.search(offer_scope_text):
+    if claimed_cond == "NEW" and (
+        _USED_CONDITION_RE.search(offer_scope_text) or _OPEN_BOX_CONDITION_RE.search(offer_scope_text)
+    ):
         return False
-    if scoped.get("condition_verified") is True and not _CONDITION_CUE_RE.search(offer_scope_text):
+    if (
+        claimed_cond == "USED"
+        and _NEW_CONDITION_RE.search(offer_scope_text)
+        and not _USED_CONDITION_RE.search(offer_scope_text)
+    ):
         return False
+    if claimed_cond == "REFURBISHED" and not _REFURBISHED_CONDITION_RE.search(offer_scope_text):
+        return False
+    if claimed_cond == "OPEN_BOX" and not _OPEN_BOX_CONDITION_RE.search(offer_scope_text):
+        return False
+    if scoped.get("condition_verified") is True:
+        cond_re_map = {
+            "NEW": _NEW_CONDITION_RE,
+            "USED": _USED_CONDITION_RE,
+            "REFURBISHED": _REFURBISHED_CONDITION_RE,
+            "OPEN_BOX": _OPEN_BOX_CONDITION_RE,
+        }
+        cond_re = cond_re_map.get(claimed_cond)
+        if cond_re is None or not cond_re.search(offer_scope_text):
+            return False
 
-    # 6. Entity / product attributes, title, tax mode, and validity_until binding
+    # 6. Entity / product attributes, title, tax mode, and validity_until binding (never ungrounded)
     scope_low = offer_scope_text.lower()
-    full_low = full_page_text.lower()
-    page_skus = {m.strip().lower() for m in _SKU_RE.findall(full_page_text)}
-    page_models = {m.strip().lower() for m in _MODEL_RE.findall(full_page_text)}
-    scope_skus = {m.strip().lower() for m in _SKU_RE.findall(offer_scope_text)}
+    scope_skus = {m.strip().lower() for m in _SKU_RE.findall(offer_scope_text)} | {
+        m.strip().lower() for m in _ID_SKU_RE.findall(offer_scope_text)
+    }
     scope_models = {m.strip().lower() for m in _MODEL_RE.findall(offer_scope_text)}
-    has_page_ids = bool(page_skus or page_models)
 
     raw_attrs = scoped.get("attributes")
     if isinstance(raw_attrs, Mapping):
-        for attr_key in ("gtin", "jan", "asin", "sku", "mpn", "model", "brand", "capacity"):
-            raw_v = raw_attrs.get(attr_key)
+        for raw_k, raw_v in raw_attrs.items():
             if raw_v is None:
                 continue
+            attr_key = str(raw_k).strip().lower()
+            if attr_key == "tax_included":
+                if raw_v is True:
+                    if _TAX_EXCLUDED_RE.search(located_text) or not _TAX_INCLUDED_RE.search(offer_scope_text):
+                        return False
+                elif raw_v is False:
+                    if _TAX_INCLUDED_RE.search(located_text) or not _TAX_EXCLUDED_RE.search(offer_scope_text):
+                        return False
+                else:
+                    return False
+                continue
+            if isinstance(raw_v, (bool, dict, list, tuple, set)):
+                return False
             val = str(raw_v).strip().lower()
             if not val:
                 continue
-            if attr_key in ("gtin", "jan", "asin", "sku") and scope_skus and val not in scope_skus:
+            if attr_key in ("gtin", "jan", "asin", "sku"):
+                if not scope_skus or val not in scope_skus:
+                    return False
+                continue
+            if attr_key in ("mpn", "model"):
+                if not scope_models or val not in scope_models:
+                    return False
+                continue
+            if not _token_present_in_scope(val, scope_low):
                 return False
-            if attr_key in ("mpn", "model") and scope_models and val not in scope_models:
-                return False
-            if val in full_low and val not in scope_low:
-                return False
-            if (has_page_ids or is_multi_offer) and val not in scope_low:
-                return False
-        if raw_attrs.get("tax_included") is True:
-            if _TAX_EXCLUDED_RE.search(located_text) or not _TAX_INCLUDED_RE.search(offer_scope_text):
-                return False
-        elif raw_attrs.get("tax_included") is False and (
-            _TAX_INCLUDED_RE.search(located_text) or not _TAX_EXCLUDED_RE.search(offer_scope_text)
-        ):
-            return False
 
     title_raw = str(scoped.get("title") or "").strip()
     if title_raw:
-        title_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9-]{2,}", title_raw) if len(tok) >= 2]
-        if is_multi_offer and title_tokens and not any(tok in scope_low for tok in title_tokens):
-            return False
-        if any(tok in full_low and tok not in scope_low for tok in title_tokens):
-            return False
+        ascii_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9-]{2,}", title_raw) if len(tok) >= 2]
+        cjk_tokens = re.findall(r"[\u3040-\u30ff\u3400-\u9fff]{2,}", title_raw)
+        if not ascii_tokens and not cjk_tokens:
+            if title_raw.lower() not in scope_low:
+                return False
+        else:
+            if any(not _token_present_in_scope(tok, scope_low) for tok in ascii_tokens):
+                return False
+            if any(tok not in offer_scope_text for tok in cjk_tokens):
+                return False
 
     vu_raw = scoped.get("valid_until") or ev_dict.get("valid_until")
     if isinstance(vu_raw, str) and vu_raw.strip():

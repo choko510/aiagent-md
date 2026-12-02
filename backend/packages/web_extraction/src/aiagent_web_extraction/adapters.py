@@ -31,10 +31,17 @@ from .extractor import (
     _IN_STOCK_RE,
     _OUT_OF_STOCK_RE,
     _PREORDER_RE,
+    _SHIPPING_KW_RE,
+    _TAX_KW_RE,
+    _TOTAL_KW_RE,
+    _UNIT_KW_RE,
+    _classify_dom_price_role,
     _eval_bounded_elements,
     _extract_json_ld_blocks,
+    _extract_main_text,
     _norm_ws,
     _parse_money_text,
+    _strip_non_content_nodes,
     decode_html_bytes,
     parse_html_tree,
 )
@@ -424,6 +431,8 @@ def resolve_locator_node_against_bytes(
     if selector:
         tree = parse_html_tree(decoded_text, content_type=artifact.content_type)
         if kind == "json_ld":
+            if span_char_bounds is not None:
+                return False, "", None, tree
             blocks, _dups = _extract_json_ld_blocks(tree, DEFAULT_LIMITS, [])
             ptr = selector
             resolved_vals: list[str] = []
@@ -449,6 +458,8 @@ def resolve_locator_node_against_bytes(
             return True, str_hits[0], None, tree
 
         if kind == "meta":
+            if span_char_bounds is not None:
+                return False, "", None, tree
             if selector == "title":
                 nodes = tree.xpath("//head/title | //title")
                 el_hits: list[tuple[Any, str]] = [
@@ -501,8 +512,6 @@ def resolve_locator_node_against_bytes(
                 return False, "", None, tree
             return True, el_hits[0][1], el_hits[0][0], tree
 
-        if matched_text is not None:
-            return True, matched_text, None, tree
         return False, "", None, tree
 
     if matched_text is not None:
@@ -767,18 +776,26 @@ def to_canonical_observation_snapshot(
         declared_encoding=resolved.artifact.encoding,
     )
     parsed_tree = parse_html_tree(decoded_html, content_type=resolved.artifact.content_type)
-    parsed_body_text = _visible_tree_text(parsed_tree)
-    parsed_title_text = _norm_ws(
-        " ".join("".join(n.itertext()) for n in parsed_tree.xpath("//head/title | //title | //h1 | //h2"))
-    )
+    clean_article_tree = _strip_non_content_nodes(parsed_tree)
+    canonical_main_raw, _ = _extract_main_text(clean_article_tree, DEFAULT_LIMITS.max_text_chars)
+    canonical_main_stored = _norm_ws(canonical_main_raw[:1024])
+    canonical_titles = {
+        _norm_ws("".join(n.itertext()))
+        for n in parsed_tree.xpath("//head/title | //title | //h1")
+        if _norm_ws("".join(n.itertext()))
+    }
+    verified_published_at: str | None = None
 
     for f in extract_result.fields:
         loc_verified = False
         located_text = ""
+        matched_node: Any | None = None
         if f.locator is not None:
             loc_dict = f.locator.to_dict()
             loc_dict["url"] = resolved.artifact.base_url
-            loc_verified, located_text = resolve_locator_against_bytes(resolved.artifact, loc_dict)
+            loc_verified, located_text, matched_node, _ = resolve_locator_node_against_bytes(
+                resolved.artifact, loc_dict
+            )
             loc_verified = loc_verified and f.verified
         src_locator = f"{f.locator.kind}:{f.locator.selector}" if f.locator is not None else "unknown"
         conf: Literal["verified_extraction", "estimated", "unknown"] = (
@@ -812,6 +829,20 @@ def to_canonical_observation_snapshot(
                 if (f.condition == "tax_included" and p_cond != "tax_included") or (
                     f.condition == "tax_excluded" and p_cond != "tax_excluded"
                 ):
+                    value_matches_bytes = False
+                if matched_node is not None:
+                    replayed_role = _classify_dom_price_role(matched_node, located_text)
+                elif _SHIPPING_KW_RE.search(located_text):
+                    replayed_role = "shipping_fee"
+                elif _TAX_KW_RE.search(located_text):
+                    replayed_role = "tax"
+                elif _UNIT_KW_RE.search(located_text):
+                    replayed_role = "unit_price"
+                elif _TOTAL_KW_RE.search(located_text):
+                    replayed_role = "total_price"
+                else:
+                    replayed_role = "item_price"
+                if replayed_role != f.role:
                     value_matches_bytes = False
                 if p_cond == "tax_included":
                     replayed_tax_mode = "included"
@@ -923,13 +954,23 @@ def to_canonical_observation_snapshot(
             except ChangeValidationError:
                 pass
 
+        elif (
+            f.role == "published_at"
+            and f.normalized_value
+            and verified_published_at is None
+            and is_server_acq
+            and loc_verified
+            and _text_matches_excerpt(located_text, str(f.normalized_value))
+        ):
+            verified_published_at = str(f.normalized_value)
+
     if (extract_result.title or extract_result.main_text) and "article.main" not in seen_paths:
         main_stored = _norm_ws(extract_result.main_text[:1024])
         title_snippet = _norm_ws(extract_result.title or "")
         body_matched = bool(
             (main_stored or title_snippet)
-            and (not main_stored or main_stored in parsed_body_text)
-            and (not title_snippet or title_snippet in parsed_title_text)
+            and (not main_stored or (canonical_main_stored != "" and main_stored == canonical_main_stored))
+            and (not title_snippet or title_snippet in canonical_titles)
         )
         article_conf: Literal["verified_extraction", "estimated", "unknown"] = (
             "verified_extraction" if (is_server_acq and body_matched) else "unknown"
@@ -967,14 +1008,10 @@ def to_canonical_observation_snapshot(
     observed_dt = (
         retrieved_dt if is_server_acq else parse_utc_iso(extract_result.extracted_at, field_name="extracted_at")
     )
-    pub_raw = next(
-        (str(f.normalized_value) for f in extract_result.fields if f.role == "published_at" and f.normalized_value),
-        None,
-    )
     source_dt: datetime | None = None
-    if pub_raw:
+    if verified_published_at:
         try:
-            source_dt = parse_utc_iso(pub_raw, field_name="published_at")
+            source_dt = parse_utc_iso(verified_published_at, field_name="published_at")
         except ChangeValidationError:
             source_dt = None
 

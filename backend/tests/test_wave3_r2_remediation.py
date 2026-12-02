@@ -492,6 +492,124 @@ def test_r2_b1_evidence_resolver_mixed_offer_isolation_and_integrity() -> None:
     assert ok_sr.provenance == "VERIFIED_ACQUISITION"
     assert ok_sr.upstream_origin_id == "shop-clean.example.test"
 
+    # R3-EVD-01: Single-offer page WITHOUT any SKU/MPN/GTIN rejects made-up attributes, ungrounded title, generic condition cues, and non-net net_payout
+    no_id_html = (
+        "<!doctype html><html><head><title>Widget C</title></head><body>"
+        '<section id="single"><h1>Widget C</h1>'
+        '<div class="price">12,000円</div><div>在庫あり 新品</div></section>'
+        "</body></html>"
+    ).encode()
+    art_no_id = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=no_id_html, base_url="https://shop-noid.example.test/p", provenance_kind="SERVER_FETCH"
+        ),
+    )
+    no_id_base = _rec(
+        art_no_id,
+        "#single .price",
+        "12,000円",
+        source_id="shop_noid",
+        title="Widget C",
+        price_minor=12000,
+        stock_available=True,
+        condition="NEW",
+        condition_verified=True,
+        attributes={},
+    )
+    assert resolver.resolve_record(principal, no_id_base).provenance == "VERIFIED_ACQUISITION"
+    assert (
+        resolver.resolve_record(principal, {**no_id_base, "attributes": {"mpn": "MADE-UP-999"}}).provenance
+        == "USER_PROVIDED"
+    )
+    assert (
+        resolver.resolve_record(principal, {**no_id_base, "attributes": {"gtin": "4900000000000"}}).provenance
+        == "USER_PROVIDED"
+    )
+    assert (
+        resolver.resolve_record(principal, {**no_id_base, "attributes": {"color": "Gold"}}).provenance
+        == "USER_PROVIDED"
+    )
+    assert resolver.resolve_record(principal, {**no_id_base, "title": "Other Product"}).provenance == "USER_PROVIDED"
+    assert (
+        resolver.resolve_record(
+            principal, {**no_id_base, "condition": "REFURBISHED", "condition_verified": True}
+        ).provenance
+        == "USER_PROVIDED"
+    )
+    assert (
+        resolver.resolve_record(
+            principal, {**no_id_base, "condition": "UNKNOWN", "condition_verified": True}
+        ).provenance
+        == "USER_PROVIDED"
+    )
+
+    generic_cond_html = (
+        "<!doctype html><html><head><title>Generic Cond</title></head><body>"
+        '<section class="offer"><h1>Widget G</h1><div class="price">15,000円</div>'
+        '<div class="cond">状態確認済 買取査定確定</div></section>'
+        "</body></html>"
+    ).encode()
+    art_gen = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=generic_cond_html,
+            base_url="https://buyback-gen.example.test/q",
+            provenance_kind="SERVER_FETCH",
+        ),
+    )
+    gen_base = _rec(
+        art_gen,
+        ".offer .price",
+        "15,000円",
+        source_id="buyback_gen",
+        title="Widget G",
+        price_minor=15000,
+        stock_available=None,
+        condition="NEW",
+        condition_verified=True,
+        price_role="buyback_quote",
+        attributes={},
+    )
+    # Generic "状態確認済" without actual 新品 keyword cannot satisfy condition_verified=True for NEW
+    assert resolver.resolve_record(principal, gen_base).provenance == "USER_PROVIDED"
+    # Generic buyback cue cannot promote net_payout
+    assert (
+        resolver.resolve_record(
+            principal, {**gen_base, "condition_verified": False, "price_role": "net_payout"}
+        ).provenance
+        == "USER_PROVIDED"
+    )
+
+    net_payout_html = (
+        "<!doctype html><html><head><title>Net Payout</title></head><body>"
+        '<section class="offer"><h1>Widget N</h1><div class="price">14,500円</div>'
+        '<div class="note">新品 手取り額 (手数料控除後)</div></section>'
+        "</body></html>"
+    ).encode()
+    art_net = store.put(
+        owner,
+        ResponseArtifact.from_bytes(
+            content_bytes=net_payout_html,
+            base_url="https://buyback-net.example.test/n",
+            provenance_kind="SERVER_FETCH",
+        ),
+    )
+    net_rec = _rec(
+        art_net,
+        ".offer .price",
+        "14,500円",
+        source_id="buyback_net",
+        title="Widget N",
+        price_minor=14500,
+        stock_available=None,
+        condition="NEW",
+        condition_verified=True,
+        price_role="net_payout",
+        attributes={},
+    )
+    assert resolver.resolve_record(principal, net_rec).provenance == "VERIFIED_ACQUISITION"
+
 
 # ------------------------------------------------------------------ B2: R2-EVD-02
 def test_r2_b2_canonical_watch_snapshot_replays_stock_tax_article_and_time() -> None:
@@ -591,6 +709,52 @@ def test_r2_b2_canonical_watch_snapshot_replays_stock_tax_article_and_time() -> 
     assert clean_snap.observed_at is not None
     assert clean_snap.observed_at.isoformat() == "2026-12-01T12:00:00+00:00"
 
+    # R3-EVD-02: Price role spoof (unit_price/shipping claimed as total_price/item_price), non-main article, and unverified published_at -> downgraded
+    role_html = (
+        "<!doctype html><html><head><title>Role Watch Page</title>"
+        '<meta name="pubdate" content="2026-11-28T00:00:00+00:00" />'
+        "</head><body>"
+        '<aside id="sidebar-text">Aside non-main promotional blurb</aside>'
+        '<article class="main"><div class="unit-price">単価 400円</div></article>'
+        "</body></html>"
+    ).encode()
+    art_role = ResponseArtifact.from_bytes(
+        content_bytes=role_html,
+        base_url="https://watch.example.test/p/role",
+        provenance_kind="SERVER_FETCH",
+        fetched_at=server_fetched,
+    )
+    stored_role = store.put(owner, art_role)
+    role_ext = SubprocessWebExtractionWorker().execute(ExtractRequest(artifact=stored_role.artifact))
+    unit_fld = next(f for f in role_ext.fields if f.role == "unit_price")
+    pub_fld = next(f for f in role_ext.fields if f.role == "published_at")
+    spoof_role_res = replace(
+        role_ext,
+        main_text="Aside non-main promotional blurb",
+        fields=(
+            replace(unit_fld, role="total_price"),
+            replace(pub_fld, locator=None, verified=False),
+        ),
+    )
+    role_snap = to_canonical_observation_snapshot(
+        extract_result=spoof_role_res,
+        owner=owner,
+        watch_id="w-r3-b2-role",
+        watch_definition_revision=1,
+        series_key=clean_snap.series_key,
+        store=store,
+        artifact_id=stored_role.artifact_id,
+        require_verified_server_artifact=True,
+    )
+    spoofed_price_obs = next(f for f in role_snap.fields if f.kind == "price")
+    assert spoofed_price_obs.status != "valid"
+    assert spoofed_price_obs.value is None
+    assert spoofed_price_obs.confidence == "unknown"
+    spoofed_art_obs = next(f for f in role_snap.fields if f.kind == "article")
+    assert spoofed_art_obs.status != "valid"
+    assert spoofed_art_obs.confidence == "unknown"
+    assert role_snap.source_at is None
+
 
 # ------------------------------------------------------------------ B3: R2-EVD-03
 def test_r2_b3_compound_locator_span_node_binding_and_uniqueness() -> None:
@@ -658,6 +822,67 @@ def test_r2_b3_compound_locator_span_node_binding_and_uniqueness() -> None:
         },
     )
     assert ok_exact is True and "10,000" in txt and node is not None
+
+    # R3-EVD-03: Compound json_ld / meta + byteSpan/charSpan rejected; unambiguous selector-only accepted
+    sem_html = (
+        "<!doctype html><html><head>"
+        '<meta property="og:price:amount" content="22000" />'
+        '<script type="application/ld+json">{"@type":"Product","offers":{"@type":"Offer","price":"22000"}}</script>'
+        "</head><body><p>Body</p></body></html>"
+    )
+    art_sem = ResponseArtifact.from_bytes(
+        content_bytes=sem_html.encode("utf-8"),
+        base_url="https://multi.example.test/sem",
+        provenance_kind="SERVER_FETCH",
+    )
+    c_val = sem_html.index("22000")
+    c_val_end = c_val + len("22000")
+    b_val = len(sem_html[:c_val].encode("utf-8"))
+    b_val_end = len(sem_html[:c_val_end].encode("utf-8"))
+
+    ok_jld_compound, _, _, _ = resolve_locator_node_against_bytes(
+        art_sem,
+        {
+            "kind": "json_ld",
+            "selector": "/offers/price",
+            "charSpan": [c_val, c_val_end],
+            "excerpt": "22000",
+            "sourceDigest": art_sem.source_digest,
+        },
+    )
+    assert ok_jld_compound is False
+    ok_jld_sel, txt_jld, _, _ = resolve_locator_node_against_bytes(
+        art_sem,
+        {
+            "kind": "json_ld",
+            "selector": "/offers/price",
+            "excerpt": "22000",
+            "sourceDigest": art_sem.source_digest,
+        },
+    )
+    assert ok_jld_sel is True and txt_jld == "22000"
+
+    ok_meta_compound, _, _, _ = resolve_locator_node_against_bytes(
+        art_sem,
+        {
+            "kind": "meta",
+            "selector": "meta[property='og:price:amount']",
+            "byteSpan": [b_val, b_val_end],
+            "excerpt": "22000",
+            "sourceDigest": art_sem.source_digest,
+        },
+    )
+    assert ok_meta_compound is False
+    ok_meta_sel, txt_meta, _, _ = resolve_locator_node_against_bytes(
+        art_sem,
+        {
+            "kind": "meta",
+            "selector": "meta[property='og:price:amount']",
+            "excerpt": "22000",
+            "sourceDigest": art_sem.source_digest,
+        },
+    )
+    assert ok_meta_sel is True and txt_meta == "22000"
 
 
 # ------------------------------------------------------------------ C1: R2-MKT-01
