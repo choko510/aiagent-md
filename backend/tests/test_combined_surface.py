@@ -56,6 +56,7 @@ def test_migrations_sequential_0001_to_0041() -> None:
     assert ups[40] == "next_wave_r2_hardening"
     assert ups[41] == "device_live_relay"
     assert ups[42] == "connector_mcp_live"
+    assert ups[43] == "artifact_storage_and_mmi_verification"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

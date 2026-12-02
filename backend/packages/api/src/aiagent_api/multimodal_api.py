@@ -89,7 +89,7 @@ def build_router(
                         strict_linux = os.environ.get("AIAGENT_MMI_STRICT_LINUX_JAIL", "0") == "1"
                         chosen = SubprocessJailParserExecutor(strict_linux=strict_linux)
                 limits = MmiLimits()
-                keyring = load_key_ring_from_env()
+                keyring = load_key_ring_from_env(profile=profile)
                 blobs = QuarantineBlobStore(
                     _root(),
                     max_file_bytes=limits.max_file_bytes,

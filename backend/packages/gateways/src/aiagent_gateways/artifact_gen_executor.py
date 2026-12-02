@@ -61,7 +61,7 @@ class ArtifactGenToolExecutor:
             return self._service
         profile = config.profile()
         limits = GenerationLimits()
-        keyring = load_artgen_key_ring_from_env()
+        keyring = load_artgen_key_ring_from_env(profile=profile)
         root = self._blob_root or _default_blob_root(profile)
         blobs = ArtifactGenBlobStore(
             root,
@@ -78,6 +78,7 @@ class ArtifactGenToolExecutor:
             artgen_blobs=blobs,
             db=self.db,
             mmi_blob_root=mmi_root,
+            mmi_profile=profile,
         )
         self._service = ArtifactGenerationService(
             store=store,
@@ -119,6 +120,15 @@ class ArtifactGenToolExecutor:
 
         principal = Principal(claim.tenant_id, claim.owner_user_id, workspace_id)
 
+        def _pre_commit_fence() -> None:
+            with self.db.tx(tenant=claim.tenant_id) as c:
+                try:
+                    control.check_current(c, claim)
+                except control.ControlError as exc:
+                    raise ArtifactGenError(exc.code, "run fence no longer current", http_status=409) from exc
+                if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+                    raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
+
         def _commit_tx_fence(c: Any) -> None:
             try:
                 control.check_current(c, claim, for_update=True)
@@ -127,18 +137,27 @@ class ArtifactGenToolExecutor:
             if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
                 raise ArtifactGenError("SCOPE_REVOKED", "owner scope revoked", http_status=409)
 
+        raw_idem = args.get("idempotencyKey")
+        eff_idem = (
+            f"tool:{raw_idem.strip()}" if isinstance(raw_idem, str) and raw_idem.strip() else f"tool:{effect_key}"
+        )
         try:
             req = GenerationRequestV1(
                 format=args["format"],
                 fileName=args["fileName"],
                 plan=args["plan"],
                 parentArtifactId=args.get("parentArtifactId"),
-                idempotencyKey=f"tool:{effect_key}",
+                idempotencyKey=eff_idem,
                 taskId=claim.task_id,
                 runId=claim.run_id,
             )
             svc = self._get_service()
-            result = svc.generate(principal, req, commit_tx_fence=_commit_tx_fence)
+            result = svc.generate(
+                principal,
+                req,
+                pre_commit_fence=_pre_commit_fence,
+                commit_tx_fence=_commit_tx_fence,
+            )
         except ArtifactGenError as exc:
             if exc.code == "COMMIT_OUTCOME_UNKNOWN":
                 raise ExecutorUnknown(exc.code) from exc
@@ -147,10 +166,61 @@ class ArtifactGenToolExecutor:
             raise ExecutorFailed(f"ARTGEN_INVALID: {exc}"[:120]) from exc
 
         return {
+            "receipt": f"artgen:{result['artifact']['artifactId']}",
             "artifact": result["artifact"],
             "manifest": result["manifest"],
             "inspection": result["inspection"],
         }
+
+    def _query_sync(self, effect_key: str) -> dict[str, Any] | None:
+        allowed, _reason = artgen_availability_decision(profile=config.profile())
+        if not allowed:
+            return None
+        tenant_id, sep, intent_id = effect_key.partition(":")
+        if not sep or not tenant_id or not intent_id:
+            return None
+        with self.db.tx(tenant=tenant_id) as c:
+            row = c.execute(
+                "SELECT i.safe_arguments_json, t.owner_user_id, t.workspace_id"
+                " FROM agent.tool_intents i"
+                " JOIN agent.tasks t ON t.tenant_id=i.tenant_id AND t.id=i.task_id"
+                " WHERE i.tenant_id=%s AND i.id=%s",
+                (tenant_id, intent_id),
+            ).fetchone()
+            if row is None:
+                return None
+            owner_user_id = str(row["owner_user_id"])
+            workspace_id = str(row["workspace_id"])
+            if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                return None
+            args_json = row.get("safe_arguments_json")
+        principal = Principal(tenant_id, owner_user_id, workspace_id)
+        candidate_keys = [f"tool:{effect_key}"]
+        if isinstance(args_json, dict):
+            raw_idem = args_json.get("idempotencyKey")
+            if isinstance(raw_idem, str) and raw_idem.strip():
+                candidate_keys.insert(0, f"tool:{raw_idem.strip()}")
+        svc = self._get_service()
+        for key in candidate_keys:
+            job = svc.store.get_job_by_idempotency(principal, key)
+            if job is None or job.status != "done" or not job.artifact_id:
+                continue
+            try:
+                details = svc.get_artifact(principal, job.artifact_id)
+                svc.download_artifact(principal, job.artifact_id)
+            except ArtifactGenError:
+                continue
+            art_id = str(details["artifact"]["artifactId"])
+            return {
+                "sent": True,
+                "receipt": f"artgen:{art_id}",
+                "artifactResult": {
+                    "artifact": details["artifact"],
+                    "manifest": details["manifest"],
+                    "inspection": details["inspection"],
+                },
+            }
+        return None
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         del permit
@@ -160,5 +230,5 @@ class ArtifactGenToolExecutor:
         return await asyncio.to_thread(self._execute_sync, effect_key, ctx, args)
 
     async def query(self, effect_key: str, permit: str | None = None) -> dict[str, Any] | None:
-        del effect_key, permit
-        return None
+        del permit
+        return await asyncio.to_thread(self._query_sync, effect_key)
