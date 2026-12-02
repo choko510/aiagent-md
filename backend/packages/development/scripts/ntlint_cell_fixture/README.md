@@ -117,10 +117,10 @@ docker run --rm --read-only --network none --cap-add SYS_ADMIN \
   codex-ntlint-supervisor-fixture python -m pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/test_ntlint_bridge_cell.py
 ```
 
-For the additional sender/Credential Broker/proxy fixture path, make the locked
-backend test dependencies available as a read-only `/opt/testsite` mount, add
-`/opt/testsite:/w/packages/mcp_adapter/src` to `PYTHONPATH`, and set
-`AIAGENT_NTLINT_BRIDGE_FULL=1`. Its authority, permit issuer, Provider and
+For the additional sender/Credential Broker/proxy fixture path, add
+`/w/packages/mcp_adapter/src` to `PYTHONPATH` and set
+`AIAGENT_NTLINT_BRIDGE_FULL=1`. The Supervisor fixture installs its Python
+dependencies at image build time; it is not a production image. Its authority, permit issuer, Provider and
 credential are synthetic. The fixture also runs the bridge through a ticket-bound
 MAC/nonce channel over a local socketpair, with an in-memory one-shot consumer.
 That channel authenticates frames but does not encrypt them. A real cross-VM
