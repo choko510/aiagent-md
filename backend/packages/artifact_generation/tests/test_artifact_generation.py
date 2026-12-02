@@ -847,3 +847,29 @@ def test_w3_legacy_null_digest_conflict_image_hash_binding_deckcraft_and_forbidd
     assert auto_res["artifact"]["renderer"] == "python-pptx"
     assert auto_res["inspection"]["visualQaPerformed"] is False
     assert any("DECKCRAFT" in w for w in auto_res["inspection"]["warnings"])
+
+
+def test_pdf_inspector_decodes_one_byte_subset_tounicode_cmaps() -> None:
+    from aiagent_artifact_generation.inspector import _extract_pdf_text_chunks
+
+    cmap = (
+        b"/CIDInit /ProcSet findresource begin\n"
+        b"begincmap\n"
+        b"1 begincodespacerange\n<00> <7F>\nendcodespacerange\n"
+        b"3 beginbfchar\n<01> <65E5>\n<02> <672C>\n<03> <8A9E>\nendbfchar\n"
+        b"endcmap\n"
+    )
+    content = b"BT\n/F2+0 20 Tf\n(\x01\x02\x03PDF) Tj\nET\n"
+    raw_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /F2+0 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Name /F2+0 /ToUnicode 3 0 R >>\nendobj\n"
+        b"3 0 obj\n<< /Length " + str(len(cmap)).encode("ascii") + b" >>\nstream\n" + cmap + b"endstream\nendobj\n"
+        b"4 0 obj\n<< /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"endstream\nendobj\n%%EOF\n"
+    )
+    chunks = _extract_pdf_text_chunks(raw_pdf)
+    assert "\u65e5\u672c\u8a9ePDF" in "\n".join(chunks)

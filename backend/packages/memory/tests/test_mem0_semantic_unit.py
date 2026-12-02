@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -25,7 +28,49 @@ from aiagent_context import (
     Scope,
     SourceInput,
 )
-from aiagent_gateways.providers import FakeEmbeddingProvider
+
+try:
+    from aiagent_gateways.providers import FakeEmbeddingProvider
+except ModuleNotFoundError:  # isolated ai02-context-memory CI installs context + memory only
+
+    class FakeEmbeddingProvider:  # type: ignore[no-redef]
+        """Deterministic offline embedder mirror when `aiagent_gateways` is omitted."""
+
+        _GROUPS: tuple[tuple[str, ...], ...] = (
+            ("walk", "walking", "stroll", "hike", "hiking", "trail", "scenic", "散歩", "散策", "ハイキング"),
+            ("hotel", "lodging", "inn", "accommodation", "stay", "resort", "ホテル", "宿泊", "宿"),
+            ("quiet", "silent", "peaceful", "calm", "tranquil", "静か", "落ち着いた"),
+        )
+
+        def __init__(self, *, dimensions: int = 64) -> None:
+            self.dimensions = max(8, min(dimensions, 4096))
+            self._synonyms = {t.casefold(): i for i, g in enumerate(self._GROUPS) for t in g}
+
+        def embed_sync(
+            self, model: str, text: str, *, purpose: str = "memory_search"
+        ) -> tuple[list[float], dict[str, int]]:
+            del model, purpose
+            vec = [0.0] * self.dimensions
+            norm_text = text.casefold()
+            for word in re.findall(r"[a-z0-9_]+|[\u3040-\u30ff\u4e00-\u9fff]+", norm_text):
+                cidx = self._synonyms.get(word)
+                if cidx is not None:
+                    b = cidx % self.dimensions
+                    vec[b] += 4.0
+                    vec[(b + 17) % self.dimensions] += 2.0
+                else:
+                    d = hashlib.sha256(f"w:{word}".encode()).digest()
+                    vec[int.from_bytes(d[:4], "big") % self.dimensions] += 1.5 if (d[4] & 1) == 0 else -1.5
+            for i in range(max(0, len(norm_text) - 2)):
+                tri = norm_text[i : i + 3]
+                if not tri.isspace():
+                    d = hashlib.sha256(f"t:{tri}".encode()).digest()
+                    vec[int.from_bytes(d[:4], "big") % self.dimensions] += 0.35 if (d[4] & 1) == 0 else -0.35
+            norm = math.sqrt(sum(v * v for v in vec))
+            vec = [round(v / norm, 8) for v in vec] if norm > 0.0 else [1.0] + [0.0] * (self.dimensions - 1)
+            return vec, {"input_tokens": max(1, len(text) // 4 + 1), "output_tokens": 0}
+
+
 from aiagent_memory import (
     MemoryRecord,
     MemoryRetriever,

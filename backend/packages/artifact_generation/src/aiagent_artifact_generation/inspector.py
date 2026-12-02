@@ -159,39 +159,78 @@ def _decode_pdf_stream(header: bytes, payload: bytes) -> bytes:
     return data
 
 
+def _parse_single_tounicode_cmap(stream_bytes: bytes) -> tuple[int, dict[int, str]]:
+    """Parse one PDF ToUnicode CMap stream into `(code_width_bytes, {code: unicode_str})`."""
+    mapping: dict[int, str] = {}
+    code_width = 0
+    for cs_sec in re.finditer(rb"begincodespacerange(.*?)endcodespacerange", stream_bytes, re.S):
+        for cm in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", cs_sec.group(1)):
+            code_width = max(1, len(cm.group(1)) // 2)
+            break
+        if code_width:
+            break
+    for sec in re.finditer(rb"beginbfchar(.*?)endbfchar", stream_bytes, re.S):
+        for m in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", sec.group(1)):
+            key_hex = m.group(1)
+            if not code_width:
+                code_width = max(1, len(key_hex) // 2)
+            cid = int(key_hex, 16)
+            uni = bytes.fromhex(m.group(2).decode("ascii")).decode("utf-16-be", errors="ignore")
+            mapping[cid] = uni
+    for sec in re.finditer(rb"beginbfrange(.*?)endbfrange", stream_bytes, re.S):
+        for m in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", sec.group(1)):
+            key_hex = m.group(1)
+            if not code_width:
+                code_width = max(1, len(key_hex) // 2)
+            start = int(key_hex, 16)
+            end = int(m.group(2), 16)
+            dst = int(m.group(3), 16)
+            for offset in range(min(end - start + 1, 4096)):
+                mapping[start + offset] = chr(dst + offset)
+    return (code_width or 2), mapping
+
+
 def _parse_tounicode_cmaps(streams: list[bytes]) -> dict[int, str]:
     cmap: dict[int, str] = {}
     for s in streams:
         if b"begincmap" not in s:
             continue
-        for sec in re.finditer(rb"beginbfchar(.*?)endbfchar", s, re.S):
-            for m in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", sec.group(1)):
-                cid = int(m.group(1), 16)
-                uni = bytes.fromhex(m.group(2).decode("ascii")).decode("utf-16-be", errors="ignore")
-                cmap[cid] = uni
-        for sec in re.finditer(rb"beginbfrange(.*?)endbfrange", s, re.S):
-            for m in re.finditer(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", sec.group(1)):
-                start = int(m.group(1), 16)
-                end = int(m.group(2), 16)
-                dst = int(m.group(3), 16)
-                for offset in range(min(end - start + 1, 4096)):
-                    cmap[start + offset] = chr(dst + offset)
+        _width, parsed = _parse_single_tounicode_cmap(s)
+        cmap.update(parsed)
     return cmap
 
 
-def _decode_pdf_text_bytes(raw_bytes: bytes, *, is_cid_font: bool, cmap: dict[int, str]) -> str:
+def _decode_pdf_text_bytes(
+    raw_bytes: bytes,
+    *,
+    is_cid_font: bool,
+    cmap: dict[int, str],
+    code_width: int = 2,
+) -> str:
     if not raw_bytes:
         return ""
-    if cmap and len(raw_bytes) % 2 == 0:
-        mapped = []
-        hit = 0
-        for i in range(0, len(raw_bytes), 2):
-            code = int.from_bytes(raw_bytes[i : i + 2], "big")
-            if code in cmap:
-                mapped.append(cmap[code])
-                hit += 1
-        if hit:
-            return "".join(mapped)
+    if cmap:
+        if code_width == 1:
+            mapped_1b: list[str] = []
+            hit_1b = 0
+            for b in raw_bytes:
+                if b in cmap:
+                    mapped_1b.append(cmap[b])
+                    hit_1b += 1
+                elif 0x20 <= b <= 0x7E:
+                    mapped_1b.append(chr(b))
+            if hit_1b:
+                return "".join(mapped_1b)
+        elif len(raw_bytes) % 2 == 0:
+            mapped = []
+            hit = 0
+            for i in range(0, len(raw_bytes), 2):
+                code = int.from_bytes(raw_bytes[i : i + 2], "big")
+                if code in cmap:
+                    mapped.append(cmap[code])
+                    hit += 1
+            if hit:
+                return "".join(mapped)
     if raw_bytes.startswith(b"\xfe\xff"):
         return raw_bytes[2:].decode("utf-16-be", errors="ignore")
     if is_cid_font and len(raw_bytes) >= 2 and len(raw_bytes) % 2 == 0:
@@ -202,28 +241,66 @@ def _decode_pdf_text_bytes(raw_bytes: bytes, *, is_cid_font: bool, cmap: dict[in
 
 
 def _extract_pdf_text_chunks(raw: bytes) -> list[str]:
+    font_alias_re = rb"(/F\d+(?:\+\d+)?)"
     cid_fonts = {
-        m.group(1) for m in re.finditer(rb"/Name\s*(/F\d+).*?/Encoding\s*/(?:UniJIS-UCS2-H|Identity-H)", raw, re.S)
+        m.group(1) for m in re.finditer(font_alias_re + rb".*?/Encoding\s*/(?:UniJIS-UCS2-H|Identity-H)", raw, re.S)
     }
+    obj_bodies: dict[int, bytes] = {}
+    obj_streams: dict[int, bytes] = {}
     decoded_streams: list[bytes] = []
+    for om in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)endobj", raw, re.S):
+        oid = int(om.group(1))
+        body = om.group(2)
+        obj_bodies[oid] = body
+        sm = re.search(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\n?endstream", body, re.S)
+        if sm is not None:
+            dec = _decode_pdf_stream(sm.group(1), sm.group(2))
+            if dec:
+                obj_streams[oid] = dec
     for m in re.finditer(rb"(<<.*?>>)\s*stream\r?\n(.*?)\r?\n?endstream", raw, re.S):
         decoded = _decode_pdf_stream(m.group(1), m.group(2))
         if decoded:
             decoded_streams.append(decoded)
+
+    font_cmaps: dict[bytes, tuple[int, dict[int, str]]] = {}
+    for body in obj_bodies.values():
+        nm = re.search(rb"/Name\s*" + font_alias_re, body)
+        tum = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", body)
+        if nm and tum:
+            tu_stream = obj_streams.get(int(tum.group(1)))
+            if tu_stream and b"begincmap" in tu_stream:
+                font_cmaps[nm.group(1)] = _parse_single_tounicode_cmap(tu_stream)
+        for fm in re.finditer(font_alias_re + rb"\s+(\d+)\s+0\s+R", body):
+            alias = fm.group(1)
+            if alias in font_cmaps:
+                continue
+            target_body = obj_bodies.get(int(fm.group(2)), b"")
+            if re.search(rb"/Encoding\s*/(?:UniJIS-UCS2-H|Identity-H)", target_body):
+                cid_fonts.add(alias)
+            target_tum = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", target_body)
+            if target_tum:
+                tu_stream = obj_streams.get(int(target_tum.group(1)))
+                if tu_stream and b"begincmap" in tu_stream:
+                    font_cmaps[alias] = _parse_single_tounicode_cmap(tu_stream)
+
     cmap = _parse_tounicode_cmaps(decoded_streams)
     chunks: list[str] = []
     for stream_bytes in decoded_streams:
         if b"BT" not in stream_bytes:
             continue
         is_cid = False
+        active_width = 2
+        active_cmap = cmap
         i = 0
         n = len(stream_bytes)
         while i < n:
             if stream_bytes[i : i + 2] == b"/F":
-                fm = re.match(rb"(/F\d+)\b", stream_bytes[i:])
-                if fm:
-                    is_cid = fm.group(1) in cid_fonts or bool(cid_fonts)
-                    i += len(fm.group(1))
+                font_match = re.match(font_alias_re + rb"(?=[\s/\[\(<>]|$)", stream_bytes[i:])
+                if font_match:
+                    fname = font_match.group(1)
+                    is_cid = fname in cid_fonts or bool(cid_fonts)
+                    active_width, active_cmap = font_cmaps.get(fname, (2, cmap))
+                    i += len(fname)
                     continue
             if stream_bytes[i] == 0x28:  # '('
                 j = i + 1
@@ -246,7 +323,12 @@ def _extract_pdf_text_chunks(raw: bytes) -> list[str]:
                     j += 1
                 tail = stream_bytes[j : j + 12].lstrip()
                 if tail.startswith((b"Tj", b"'", b'"', b"]")):
-                    txt = _decode_pdf_text_bytes(_decode_pdf_literal_bytes(bytes(lit)), is_cid_font=is_cid, cmap=cmap)
+                    txt = _decode_pdf_text_bytes(
+                        _decode_pdf_literal_bytes(bytes(lit)),
+                        is_cid_font=is_cid,
+                        cmap=active_cmap,
+                        code_width=active_width,
+                    )
                     if txt.strip():
                         chunks.append(txt.strip())
                 i = j
@@ -259,7 +341,10 @@ def _extract_pdf_text_chunks(raw: bytes) -> list[str]:
                         if len(hex_body) % 2 == 1:
                             hex_body += b"0"
                         txt = _decode_pdf_text_bytes(
-                            bytes.fromhex(hex_body.decode("ascii")), is_cid_font=is_cid, cmap=cmap
+                            bytes.fromhex(hex_body.decode("ascii")),
+                            is_cid_font=is_cid,
+                            cmap=active_cmap,
+                            code_width=active_width,
                         )
                         if txt.strip():
                             chunks.append(txt.strip())

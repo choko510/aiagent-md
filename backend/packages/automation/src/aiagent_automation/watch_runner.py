@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import socket
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo
-
-from aiagent_core import commands, config, control
-from aiagent_core.db import Database
-from aiagent_core.logging import redact as redact_secrets
 
 from .change_adapters import (
     DefaultObservationProjectionAdapter,
@@ -24,6 +21,32 @@ from .change_adapters import (
 from .change_intelligence import ChangePolicy, ChangeSeriesKey, ChangeSnapshot
 from .change_store import PostgresChangeStore
 from .watch import DailyWatch, local_slot
+
+if TYPE_CHECKING:
+    from aiagent_core.db import Database
+else:
+    Database = Any
+
+_BEARER_OR_KEY_RE = re.compile(r"(?i)\b(?:bearer\s+[A-Za-z0-9._\-]{8,}|(?:sk|ghp|xox[a-z])-[A-Za-z0-9_\-]{8,})")
+
+
+def _core_profile() -> str:
+    try:
+        from aiagent_core import config as core_config
+
+        return core_config.profile()
+    except ModuleNotFoundError:
+        return os.environ.get("AIAGENT_PROFILE", "production").strip().lower() or "production"
+
+
+def _redact_secrets(text: str) -> str:
+    try:
+        from aiagent_core.logging import redact as core_redact
+
+        return core_redact(text)
+    except ModuleNotFoundError:
+        return _BEARER_OR_KEY_RE.sub("[REDACTED]", text)
+
 
 _LOG = logging.getLogger("aiagent.automation.watch_runner")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -45,7 +68,7 @@ def watch_auto_dispatch_availability_decision(
     is_enabled = watch_auto_dispatch_enabled() if enabled is None else enabled
     if not is_enabled:
         return False, "WATCH_AUTO_DISPATCH_DISABLED"
-    eff_profile = (profile if profile is not None else config.profile()).strip().lower()
+    eff_profile = (profile if profile is not None else _core_profile()).strip().lower()
     if eff_profile == "production":
         return False, "WATCH_AUTO_DISPATCH_PRODUCTION_DISABLED"
     return True, "OK"
@@ -129,7 +152,7 @@ class WatchRunner:
         stopped_at: datetime | None = None,
         last_error: str | None = None,
     ) -> None:
-        safe_err = redact_secrets(last_error)[:512] if last_error else None
+        safe_err = _redact_secrets(last_error)[:512] if last_error else None
         try:
             with self._db.tx() as c:
                 c.execute(
@@ -171,7 +194,7 @@ class WatchRunner:
         now: datetime | None = None,
         tenant_ids: Sequence[str] | None = None,
     ) -> WatchTickReport:
-        allowed, reason = watch_auto_dispatch_availability_decision(profile=config.profile())
+        allowed, reason = watch_auto_dispatch_availability_decision(profile=_core_profile())
         if not allowed:
             return WatchTickReport(skipped_reason=reason)
 
@@ -192,7 +215,7 @@ class WatchRunner:
                 t_list = [str(r["id"]) for r in t_rows]
         except Exception as exc:
             self._error_total += 1
-            err_msg = f"{type(exc).__name__}: {redact_secrets(str(exc))[:200]}"
+            err_msg = f"{type(exc).__name__}: {_redact_secrets(str(exc))[:200]}"
             _LOG.warning("watch_runner failed listing tenants: %s", err_msg)
             self._record_health(mode="degraded", last_poll_at=eval_now_fallback, last_error=err_msg)
             return WatchTickReport(errors=(err_msg,), ran_at=eval_now_fallback)
@@ -207,7 +230,7 @@ class WatchRunner:
                 reconciled += r_cnt
             except Exception as exc:
                 self._error_total += 1
-                err_msg = f"tenant={tid}: {type(exc).__name__}: {redact_secrets(str(exc))[:200]}"
+                err_msg = f"tenant={tid}: {type(exc).__name__}: {_redact_secrets(str(exc))[:200]}"
                 _LOG.warning("watch_runner tenant tick failed %s", err_msg)
                 errors.append(err_msg)
 
@@ -229,6 +252,8 @@ class WatchRunner:
         )
 
     def _tick_tenant(self, tenant_id: str, *, now: datetime | None = None) -> tuple[int, int, int, int, int]:
+        from aiagent_core import commands, control
+
         claimed = 0
         tasks_created = 0
         evaluated = 0
