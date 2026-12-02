@@ -107,31 +107,31 @@ def test_t07_t08_pg_memory_worker_auto_processes_and_0048_enforces_epoch_and_con
             assert status["externalBackgroundEmbeddingEnabled"] is False
             assert status["workerWiredInModelGateway"] is True
 
-            # Verify 0048 commit_vector re-verifies source_artifact non-revocation & cur_epoch == target_source_epoch & consent!
+            # Verify 0048 commit_vector re-verifies source_artifact non-revocation, epoch floor & commit-time consent!
             with dbs["owner"].tx(tenant=t["tenantId"]) as c:
-                # Bump source_epoch past job's epoch -> fetch & commit reject mismatch!
-                job2_id = str(uuid7())
-                c.execute(
-                    "INSERT INTO agent.memory_index_jobs"
-                    " (tenant_id, id, owner_user_id, task_id, memory_id, job_kind, target_revision,"
-                    "  target_source_epoch, restore_incarnation, embedding_model_version, status, lease_owner, lease_expires_at)"
-                    " VALUES (%s,%s,%s,%s,%s,'index',1,999,0,'fake:fake-embed:16','processing','w-test',now() + interval '5 minutes')",
-                    (t["tenantId"], job2_id, t["userId"], task_id, mem_id),
+                cur_inc = int(
+                    c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()[
+                        "restore_incarnation"
+                    ]
                 )
-                out_epoch = c.execute(
-                    "SELECT agent.memory_index_commit_vector(%s,%s,'w-test',%s,4,'[1,0,0,0]'::jsonb) AS r",
-                    (t["tenantId"], job2_id, "a" * 64),
-                ).fetchone()["r"]
-                assert out_epoch == "rejected_stale"
+                cur_epoch = int(
+                    c.execute(
+                        "SELECT source_epoch FROM agent.memory_scope_epochs"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND task_id=%s",
+                        (t["tenantId"], t["userId"], task_id),
+                    ).fetchone()["source_epoch"]
+                )
 
-                # Revoked external consent at commit time MUST reject & purge vector!
+                # 1) Revoked/missing external consent at commit time MUST reject & purge vector!
                 job3_id = str(uuid7())
                 c.execute(
                     "INSERT INTO agent.memory_index_jobs"
                     " (tenant_id, id, owner_user_id, task_id, memory_id, job_kind, target_revision,"
-                    "  target_source_epoch, restore_incarnation, embedding_model_version, status, lease_owner, lease_expires_at)"
-                    " VALUES (%s,%s,%s,%s,%s,'index',1,1,0,'openai:text-embedding-3-small:16','processing','w-test',now() + interval '5 minutes')",
-                    (t["tenantId"], job3_id, t["userId"], task_id, mem_id),
+                    "  target_source_epoch, restore_incarnation, embedding_model_version, dedupe_key,"
+                    "  status, lease_owner, lease_expires_at)"
+                    " VALUES (%s,%s,%s,%s,%s,'upsert',1,%s,%s,'openai:text-embedding-3-small:16',%s,"
+                    "  'processing','w-test',now() + interval '5 minutes')",
+                    (t["tenantId"], job3_id, t["userId"], task_id, mem_id, cur_epoch, cur_inc, f"r1-job3-{job3_id}"),
                 )
                 out_consent = c.execute(
                     "SELECT agent.memory_index_commit_vector(%s,%s,'w-test',%s,4,'[1,0,0,0]'::jsonb) AS r",
@@ -139,24 +139,57 @@ def test_t07_t08_pg_memory_worker_auto_processes_and_0048_enforces_epoch_and_con
                 ).fetchone()["r"]
                 assert out_consent == "rejected_stale"
 
-                # Revoked source_artifact_id at commit time MUST also reject & purge vector!
+                # 2) Revoked source_artifact_id at commit time MUST reject & purge cached vector!
                 c.execute(
                     "UPDATE agent.context_artifacts SET revoked_at=now() WHERE tenant_id=%s AND id=%s",
-                    (t["tenantId"], src.artifact_id),
+                    (t["tenantId"], src.artifact_ref),
                 )
                 job4_id = str(uuid7())
                 c.execute(
                     "INSERT INTO agent.memory_index_jobs"
                     " (tenant_id, id, owner_user_id, task_id, memory_id, job_kind, target_revision,"
-                    "  target_source_epoch, restore_incarnation, embedding_model_version, status, lease_owner, lease_expires_at)"
-                    " VALUES (%s,%s,%s,%s,%s,'index',1,1,0,'fake:embed-v1:64','processing','w-test',now() + interval '5 minutes')",
-                    (t["tenantId"], job4_id, t["userId"], task_id, mem_id),
+                    "  target_source_epoch, restore_incarnation, embedding_model_version, dedupe_key,"
+                    "  status, lease_owner, lease_expires_at)"
+                    " VALUES (%s,%s,%s,%s,%s,'upsert',1,%s,%s,'fake:embed-v1:64',%s,"
+                    "  'processing','w-test',now() + interval '5 minutes')",
+                    (t["tenantId"], job4_id, t["userId"], task_id, mem_id, cur_epoch, cur_inc, f"r1-job4-{job4_id}"),
                 )
                 out_src_revoked = c.execute(
                     "SELECT agent.memory_index_commit_vector(%s,%s,'w-test',%s,4,'[1,0,0,0]'::jsonb) AS r",
                     (t["tenantId"], job4_id, "a" * 64),
                 ).fetchone()["r"]
                 assert out_src_revoked == "rejected_stale"
+                vec_left = c.execute(
+                    "SELECT count(*) AS n FROM agent.memory_semantic_vectors WHERE tenant_id=%s AND memory_id=%s",
+                    (t["tenantId"], mem_id),
+                ).fetchone()["n"]
+                assert vec_left == 0
+
+                # 3) Future/mismatched target_source_epoch > cur_epoch MUST reject!
+                job2_id = str(uuid7())
+                c.execute(
+                    "INSERT INTO agent.memory_index_jobs"
+                    " (tenant_id, id, owner_user_id, task_id, memory_id, job_kind, target_revision,"
+                    "  target_source_epoch, restore_incarnation, embedding_model_version, dedupe_key,"
+                    "  status, lease_owner, lease_expires_at)"
+                    " VALUES (%s,%s,%s,%s,%s,'upsert',1,%s,%s,'fake:embed-v1:64',%s,"
+                    "  'processing','w-test',now() + interval '5 minutes')",
+                    (
+                        t["tenantId"],
+                        job2_id,
+                        t["userId"],
+                        task_id,
+                        mem_id,
+                        cur_epoch + 99,
+                        cur_inc,
+                        f"r1-job2-{job2_id}",
+                    ),
+                )
+                out_epoch = c.execute(
+                    "SELECT agent.memory_index_commit_vector(%s,%s,'w-test',%s,4,'[1,0,0,0]'::jsonb) AS r",
+                    (t["tenantId"], job2_id, "a" * 64),
+                ).fetchone()["r"]
+                assert out_epoch == "rejected_stale"
         finally:
             for d in dbs.values():
                 d.close()
@@ -297,18 +330,18 @@ def test_t13_pg_artifact_reconciliation_rejects_user_idempotency_collision_and_d
         for iid, cl, args in ((intent1, claim1, args1), (intent2, claim2, args2)):
             c.execute(
                 "INSERT INTO agent.tool_intents"
-                " (tenant_id, id, task_id, run_id, tool_call_id, tool_name, risk_class, effect_key,"
-                "  args_hash, safe_arguments_json, status_code, approval_required)"
-                " VALUES (%s,%s,%s,%s,%s,'generate_artifact','local_file_write',%s,%s,%s::jsonb,'ADMITTED',false)",
+                " (tenant_id, id, task_id, run_id, tool_key, invocation_key, request_sha256,"
+                "  safe_arguments_json, risk_class, goal_revision, status_code)"
+                " VALUES (%s,%s,%s,%s,'generate_artifact',%s,%s,%s::jsonb,'write_reversible',%s,'UNKNOWN')",
                 (
                     tenant["tenantId"],
                     iid,
                     cl.task_id,
                     cl.run_id,
-                    f"tc-{iid[:8]}",
-                    f"{tenant['tenantId']}:{iid}",
+                    f"inv-{iid[:12]}",
                     "a" * 64,
                     json.dumps(args),
+                    cl.goal_revision,
                 ),
             )
 

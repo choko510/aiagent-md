@@ -171,7 +171,7 @@ class BoundedMemoryIndexer:
             return False
         if material.current_restore_incarnation != job.restore_incarnation:
             return False
-        if material.current_source_epoch != job.target_source_epoch:
+        if material.current_source_epoch < job.target_source_epoch:
             return False
         forbid_secrets(rec.text)
         return True

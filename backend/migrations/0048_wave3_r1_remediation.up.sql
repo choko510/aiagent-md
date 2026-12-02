@@ -1,8 +1,9 @@
 -- 0048_wave3_r1_remediation:
 -- 1. MKT-02: Bind workspace_id into agent.marketplace_egress_nonces ledger.
 -- 2. MEM-02: Tighten agent.memory_index_fetch_ciphertext and agent.memory_index_commit_vector
---    to enforce exact source_epoch equality, source_artifact non-revocation/non-expiry,
---    and commit-time recipient consent re-verification.
+--    to enforce task source_epoch monotonicity (cur_epoch >= target_source_epoch), per-record
+--    non-revocation/expiry, projection & source_artifact non-revocation/non-expiry,
+--    per-memory newer job suppression, and commit-time recipient consent verification.
 -- Keeps migrations 0001..0047 strictly immutable.
 
 ALTER TABLE agent.marketplace_egress_nonces
@@ -51,7 +52,7 @@ BEGIN
   END IF;
   SELECT e.source_epoch INTO cur_epoch FROM agent.memory_scope_epochs e
    WHERE e.tenant_id = p_tenant AND e.owner_user_id = p_owner AND e.task_id = p_task;
-  IF cur_epoch IS NULL OR cur_epoch <> j.target_source_epoch THEN
+  IF cur_epoch IS NULL OR cur_epoch < j.target_source_epoch THEN
     RETURN;
   END IF;
   SELECT mr.*, t.workspace_id INTO m
@@ -172,14 +173,14 @@ BEGIN
   IF NOT m_found OR m_revoked OR m.expires_at <= clock_timestamp()
      OR m.revision <> j.target_revision
      OR cur_inc IS NULL OR cur_inc <> j.restore_incarnation
-     OR cur_epoch IS NULL OR cur_epoch <> j.target_source_epoch
+     OR cur_epoch IS NULL OR cur_epoch < j.target_source_epoch
      OR newer_exists
      OR NOT proj_ok OR NOT src_ok OR NOT consent_ok
      OR NOT agent.memory_restore_ready(p_tenant, j.owner_user_id, j.task_id)
      OR NOT agent.scope_active(p_tenant, j.owner_user_id, m.workspace_id) THEN
     DELETE FROM agent.memory_semantic_vectors v
      WHERE v.tenant_id = p_tenant AND v.memory_id = j.memory_id
-       AND (m_revoked OR NOT m_found OR NOT consent_ok OR v.revision <= j.target_revision);
+       AND (m_revoked OR NOT m_found OR NOT consent_ok OR NOT src_ok OR NOT proj_ok OR v.revision <= j.target_revision);
     UPDATE agent.memory_index_jobs
        SET status = 'rejected_stale', last_error_code = 'STALE_INDEX_JOB',
            lease_owner = NULL, lease_expires_at = NULL, completed_at = now(), updated_at = now()
