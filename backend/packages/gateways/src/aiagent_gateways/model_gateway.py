@@ -25,6 +25,7 @@ from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.memory_tombstones import TombstoneLog
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_domain import sha256_hex, uuid7
 from aiagent_domain.rpcwire import RpcError
 from aiagent_domain.tools import (
@@ -382,6 +383,7 @@ class ModelGateway:
         require_provider_hard_cap: bool = False,
         daily_micro_usd_limit: int | None = None,
         run_micro_usd_limit: int | None = None,
+        governor: ResourceGovernor | None = None,
     ) -> None:
         self.db, self.providers, self.routes = db, providers, routes
         self.consent = consent or set()
@@ -398,6 +400,7 @@ class ModelGateway:
         self._mcp_authority = mcp_authority
         self._device_wired_check = device_wired_check
         self.memory_index_worker: Any = None
+        self.governor = governor
         self.embedding_providers: dict[str, Any] = (
             dict(embedding_providers)
             if embedding_providers is not None
@@ -1240,8 +1243,14 @@ class ModelGateway:
                 return {"compacted": True, "head": str(head), "reused": True}
 
         total_chars = sum(len(json.dumps(r["checkpoint_json"], ensure_ascii=False)) for r in rows)
-        if auto_if_needed and total_chars < max(1, threshold_chars):
-            return {"compacted": False, "reason": "BELOW_THRESHOLD"}
+        below_threshold = auto_if_needed and total_chars < max(1, threshold_chars)
+        if below_threshold:
+            try:
+                has_live_memory = context.memory._call("memory_live_rows", context.scope) is not None
+            except SafeStop:
+                has_live_memory = False
+            if not has_live_memory:
+                return {"compacted": False, "reason": "BELOW_THRESHOLD"}
 
         now_iso = datetime.now(UTC).isoformat()
         sources: list[tuple[SourceInput, SourceClass]] = []
@@ -1291,6 +1300,8 @@ class ModelGateway:
                 recipient=policy.recipient,
                 semantic=semantic_port,
             )
+            if below_threshold and not retrieval.projections:
+                return {"compacted": False, "reason": "BELOW_THRESHOLD"}
             tok_id = tokenizer_for_model(policy.model)
             tok = ModelBoundTokenEstimator()
             req = ContextRequest(
@@ -1354,6 +1365,12 @@ class ModelGateway:
             "tokenizerId": tok_id,
             "tokenizerMode": tok.mode,
             "verifierMode": "LLM_NLI_GATED" if use_llm_nli else "HEURISTIC_NLI",
+            "retrievalMode": (
+                "pgvector_semantic"
+                if (semantic_port is not None and "VECTOR_UNAVAILABLE" not in retrieval.degraded)
+                else "keyword_fallback"
+            ),
+            "degraded": list(retrieval.degraded),
             "reused": False,
         }
 
@@ -1888,97 +1905,114 @@ class ModelGateway:
         _provider_name, model_name, dims, canonical_version, provider = self._resolve_embedding_target(model_version)
         cap = provider.capability(model_name)
         est_tokens = max(1, len(text) // 4 + 1)
-        attempt_id = await asyncio.to_thread(
-            self._admit_embed,
-            claim,
-            purpose=purpose,
-            model_version=canonical_version,
-            provider_name=cap.provider,
-            model_name=model_name,
-            external_recipient=bool(cap.external_recipient),
-            est_tokens=est_tokens,
-            text_sha256=sha256_hex(text),
-        )
+        emb_lease = None
+        if self.governor is not None:
+            try:
+                emb_lease = self.governor.admit(
+                    "embedding",
+                    owner_key=f"{claim.tenant_id}:{claim.owner_user_id}",
+                    task_id=claim.task_id,
+                    run_id=claim.run_id,
+                    lease_epoch=claim.lease_epoch,
+                    deadline_s=deadline_ms / 1000.0,
+                )
+            except ResourceExhaustedError as exc:
+                raise RpcError("RESOURCE_EXHAUSTED", exc.reason) from None
         try:
-            vec, usage = await asyncio.wait_for(
-                provider.embed(model_name, text, purpose=purpose),
-                timeout=deadline_ms / 1000.0,
-            )
-            if not isinstance(vec, list) or len(vec) != dims or not all(math.isfinite(float(x)) for x in vec):
-                raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
-        except TimeoutError:
-            await asyncio.to_thread(
-                self._finish_embed,
+            attempt_id = await asyncio.to_thread(
+                self._admit_embed,
                 claim,
-                attempt_id=attempt_id,
-                est_tokens=est_tokens,
-                provider_name=cap.provider,
-                status="FAILED",
-                usage={},
-                quality="UNKNOWN",
-                reason_code="EMBED_TIMEOUT",
-                model_name=model_name,
+                purpose=purpose,
                 model_version=canonical_version,
-            )
-            raise RpcError("EMBED_TIMEOUT") from None
-        except ProviderError as exc:
-            quality = "UNKNOWN" if exc.code == "OUTCOME_UNKNOWN" else "ESTIMATED"
-            await asyncio.to_thread(
-                self._finish_embed,
-                claim,
-                attempt_id=attempt_id,
-                est_tokens=est_tokens,
                 provider_name=cap.provider,
-                status="FAILED",
-                usage={},
-                quality=quality,
-                reason_code=f"PROVIDER_{exc.code}",
                 model_name=model_name,
-                model_version=canonical_version,
-            )
-            raise RpcError(f"PROVIDER_{exc.code}") from None
-        except BaseException as exc:
-            cancelled = isinstance(exc, asyncio.CancelledError)
-            await asyncio.to_thread(
-                self._finish_embed,
-                claim,
-                attempt_id=attempt_id,
+                external_recipient=bool(cap.external_recipient),
                 est_tokens=est_tokens,
-                provider_name=cap.provider,
-                status="CANCELLED" if cancelled else "FAILED",
-                usage={},
-                quality="UNKNOWN",
-                reason_code="CANCELLED" if cancelled else "EMBED_UNKNOWN",
-                model_name=model_name,
-                model_version=canonical_version,
+                text_sha256=sha256_hex(text),
             )
-            raise
+            try:
+                vec, usage = await asyncio.wait_for(
+                    provider.embed(model_name, text, purpose=purpose),
+                    timeout=deadline_ms / 1000.0,
+                )
+                if not isinstance(vec, list) or len(vec) != dims or not all(math.isfinite(float(x)) for x in vec):
+                    raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
+            except TimeoutError:
+                await asyncio.to_thread(
+                    self._finish_embed,
+                    claim,
+                    attempt_id=attempt_id,
+                    est_tokens=est_tokens,
+                    provider_name=cap.provider,
+                    status="FAILED",
+                    usage={},
+                    quality="UNKNOWN",
+                    reason_code="EMBED_TIMEOUT",
+                    model_name=model_name,
+                    model_version=canonical_version,
+                )
+                raise RpcError("EMBED_TIMEOUT") from None
+            except ProviderError as exc:
+                quality = "UNKNOWN" if exc.code == "OUTCOME_UNKNOWN" else "ESTIMATED"
+                await asyncio.to_thread(
+                    self._finish_embed,
+                    claim,
+                    attempt_id=attempt_id,
+                    est_tokens=est_tokens,
+                    provider_name=cap.provider,
+                    status="FAILED",
+                    usage={},
+                    quality=quality,
+                    reason_code=f"PROVIDER_{exc.code}",
+                    model_name=model_name,
+                    model_version=canonical_version,
+                )
+                raise RpcError(f"PROVIDER_{exc.code}") from None
+            except BaseException as exc:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                await asyncio.to_thread(
+                    self._finish_embed,
+                    claim,
+                    attempt_id=attempt_id,
+                    est_tokens=est_tokens,
+                    provider_name=cap.provider,
+                    status="CANCELLED" if cancelled else "FAILED",
+                    usage={},
+                    quality="UNKNOWN",
+                    reason_code="CANCELLED" if cancelled else "EMBED_UNKNOWN",
+                    model_name=model_name,
+                    model_version=canonical_version,
+                )
+                raise
 
-        clean_vec = [float(x) for x in vec]
-        clean_usage = {
-            "input_tokens": int(usage.get("input_tokens", est_tokens)),
-            "output_tokens": int(usage.get("output_tokens", 0)),
-        }
-        await asyncio.to_thread(
-            self._finish_embed,
-            claim,
-            attempt_id=attempt_id,
-            est_tokens=est_tokens,
-            provider_name=cap.provider,
-            status="COMPLETED",
-            usage=clean_usage,
-            quality="MEASURED",
-            model_name=model_name,
-            model_version=canonical_version,
-        )
-        return {
-            "schemaVersion": "1.0",
-            "embedding": clean_vec,
-            "modelVersion": canonical_version,
-            "dimensions": dims,
-            "provider": cap.provider,
-            "usage": clean_usage,
-        }
+            clean_vec = [float(x) for x in vec]
+            clean_usage = {
+                "input_tokens": int(usage.get("input_tokens", est_tokens)),
+                "output_tokens": int(usage.get("output_tokens", 0)),
+            }
+            await asyncio.to_thread(
+                self._finish_embed,
+                claim,
+                attempt_id=attempt_id,
+                est_tokens=est_tokens,
+                provider_name=cap.provider,
+                status="COMPLETED",
+                usage=clean_usage,
+                quality="MEASURED",
+                model_name=model_name,
+                model_version=canonical_version,
+            )
+            return {
+                "schemaVersion": "1.0",
+                "embedding": clean_vec,
+                "modelVersion": canonical_version,
+                "dimensions": dims,
+                "provider": cap.provider,
+                "usage": clean_usage,
+            }
+        finally:
+            if self.governor is not None and emb_lease is not None:
+                self.governor.release(emb_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
 
     # -------------------------------------------------------------------- read-only catalog & health
     def catalog_snapshot(self, tenant_id: str = "*", *, profile: str | None = None) -> dict[str, Any]:

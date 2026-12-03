@@ -1007,13 +1007,14 @@ def main_model() -> None:
         mcp_authority=mcp_authority,
         embedding_providers=embedding_providers,
         catalog=catalog,
+        governor=gov,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
     mem_worker = None
     if config.semantic_memory_availability_decision(profile=config.profile())[0]:
         from .memory_indexer import MemoryIndexWorker
 
-        mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers)
+        mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers, governor=gov)
         gw.memory_index_worker = mem_worker
     srv = build_model_server(
         db,
