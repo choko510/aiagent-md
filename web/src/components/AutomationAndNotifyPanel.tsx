@@ -42,9 +42,14 @@ type Props = {
     autoDispatchEnabled?: boolean;
     notificationBindingIds?: string[];
     changePolicy?: Record<string, unknown>;
+    catchupPolicy?: "skip" | "latest" | "all_bounded";
+    naturalLanguageSpec?: string;
+    expiresAt?: string;
   }) => Promise<boolean>;
   onDryRunWatch: (watchId: string, target: WatchTarget) => Promise<boolean>;
   onTriggerWatch: (watchId: string, target: WatchTarget) => Promise<boolean>;
+  onPauseWatch?: (watchId: string) => Promise<boolean>;
+  onResumeWatch?: (watchId: string) => Promise<boolean>;
   onDeactivateWatch: (watchId: string) => Promise<boolean>;
   onCreateCampaign: (payload: {
     goalText: string;
@@ -83,6 +88,11 @@ type Props = {
   }) => Promise<boolean>;
   onDispatchNotifications: () => Promise<boolean>;
   onMarkRead: (notificationId: string) => Promise<boolean>;
+  onReconcileNotification?: (
+    notificationId: string,
+    resolution: "mark_delivered" | "mark_failed" | "resend",
+    opts?: { providerReceiptRef?: string; confirmResend?: boolean; dispatch?: boolean },
+  ) => Promise<boolean>;
 };
 
 export default function AutomationAndNotifyPanel({
@@ -99,6 +109,8 @@ export default function AutomationAndNotifyPanel({
   onCreateWatch,
   onDryRunWatch,
   onTriggerWatch,
+  onPauseWatch,
+  onResumeWatch,
   onDeactivateWatch,
   onCreateCampaign,
   onSelectCampaign,
@@ -112,6 +124,7 @@ export default function AutomationAndNotifyPanel({
   onSendManualNotification,
   onDispatchNotifications,
   onMarkRead,
+  onReconcileNotification,
 }: Props) {
   // Watch state
   const [watchTz, setWatchTz] = useState("Asia/Tokyo");
@@ -121,7 +134,11 @@ export default function AutomationAndNotifyPanel({
   const [watchTargetUrl, setWatchTargetUrl] = useState("");
   const [watchProfile, setWatchProfile] = useState<"default" | "browser" | "research" | "sandbox">("default");
   const [watchAutoDispatch, setWatchAutoDispatch] = useState(false);
+  const [watchCatchup, setWatchCatchup] = useState<"skip" | "latest" | "all_bounded">("latest");
+  const [watchNlSpec, setWatchNlSpec] = useState("");
+  const [watchExpiresAt, setWatchExpiresAt] = useState("");
   const [watchBindingSel, setWatchBindingSel] = useState("");
+  const [reconcileReceipt, setReconcileReceipt] = useState<Record<string, string>>({});
 
   // Campaign state
   const [campGoal, setCampGoal] = useState("");
@@ -176,9 +193,14 @@ export default function AutomationAndNotifyPanel({
       profileCode: watchProfile,
       autoDispatchEnabled: watchAutoDispatch,
       notificationBindingIds: bindingIds,
+      catchupPolicy: watchCatchup,
+      ...(watchNlSpec.trim() ? { naturalLanguageSpec: watchNlSpec.trim() } : {}),
+      ...(watchExpiresAt.trim() ? { expiresAt: watchExpiresAt.trim() } : {}),
     });
     if (ok) {
       setWatchTargetUrl("");
+      setWatchNlSpec("");
+      setWatchExpiresAt("");
     }
   }
 
@@ -317,6 +339,31 @@ export default function AutomationAndNotifyPanel({
                 自動ディスパッチ有効
               </label>
             </div>
+            <div className="inline-form">
+              <input
+                type="text"
+                value={watchNlSpec}
+                onChange={(e) => setWatchNlSpec(e.target.value)}
+                placeholder="監視条件メモ / 自然言語条件 (任意)"
+                aria-label="Watch条件メモ"
+              />
+              <select
+                value={watchCatchup}
+                onChange={(e) => setWatchCatchup(e.target.value as typeof watchCatchup)}
+                aria-label="Watch取りこぼし方針"
+              >
+                <option value="latest">catchup: latest</option>
+                <option value="skip">catchup: skip</option>
+                <option value="all_bounded">catchup: all_bounded</option>
+              </select>
+              <input
+                type="text"
+                value={watchExpiresAt}
+                onChange={(e) => setWatchExpiresAt(e.target.value)}
+                placeholder="期限 ISO UTC (任意)"
+                aria-label="Watch期限"
+              />
+            </div>
             <button type="submit" disabled={!authenticated || busy}>
               Watch 作成
             </button>
@@ -357,51 +404,82 @@ export default function AutomationAndNotifyPanel({
           )}
 
           <ul className="compact-list">
-            {watches.map((w) => (
-              <li key={w.watchId} className="row-between" data-testid={`watch-${w.watchId}`}>
-                <div>
+            {watches.map((w) => {
+              const lifecycle = w.lifecycleState ?? (w.active ? "active" : "paused");
+              const condStatus = String((w.sourceConfig?.conditionStatus as string | undefined) ?? "");
+              const catchup = String((w.sourceConfig?.catchupPolicy as string | undefined) ?? "latest");
+              const exp = String((w.sourceConfig?.expiresAt as string | undefined) ?? "");
+              return (
+                <li key={w.watchId} className="row-between" data-testid={`watch-${w.watchId}`}>
                   <div>
-                    {w.watchId.slice(0, 8)} · {w.timezoneId} {String(w.localHour).padStart(2, "0")}:
-                    {String(w.localMinute).padStart(2, "0")} · max={w.maxOccurrences} · active={String(w.active)} ·{" "}
-                    profile={w.profileCode ?? "default"} · auto={String(Boolean(w.autoDispatchEnabled))}
+                    <div>
+                      {w.watchId.slice(0, 8)} · [{lifecycle}] · {w.timezoneId} {String(w.localHour).padStart(2, "0")}:
+                      {String(w.localMinute).padStart(2, "0")} · max={w.maxOccurrences} ·{" "}
+                      profile={w.profileCode ?? "default"} · auto={String(Boolean(w.autoDispatchEnabled))}
+                    </div>
+                    <div className="muted">
+                      次回: {w.nextRunUtc ?? "なし"} · catchup={catchup}
+                      {condStatus ? ` · 条件=${condStatus}` : ""}
+                      {exp ? ` · 期限=${exp}` : ""}
+                      {w.targetUrl ? ` · URL: ${w.targetUrl}` : ""}
+                      {w.notificationBindingIds && w.notificationBindingIds.length > 0
+                        ? ` · bindings=${w.notificationBindingIds.length}件`
+                        : ""}
+                    </div>
                   </div>
-                  <div className="muted">
-                    次回: {w.nextRunUtc ?? "なし"}
-                    {w.targetUrl ? ` · URL: ${w.targetUrl}` : ""}
-                    {w.notificationBindingIds && w.notificationBindingIds.length > 0
-                      ? ` · bindings=${w.notificationBindingIds.length}件`
-                      : ""}
-                  </div>
-                </div>
-                {w.active && (
                   <div className="btn-row">
-                    <button
-                      type="button"
-                      className="secondary-btn"
-                      disabled={!authenticated || busy || !watchTarget}
-                      onClick={() => watchTarget && void onDryRunWatch(w.watchId, watchTarget)}
-                    >
-                      プレビュー (Dry-Run)
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!authenticated || busy || !watchTarget}
-                      onClick={() => watchTarget && void onTriggerWatch(w.watchId, watchTarget)}
-                    >
-                      実際に送信する
-                    </button>
-                    <button
-                      type="button"
-                      className="danger-btn"
-                      disabled={!authenticated || busy}
-                      onClick={() => void onDeactivateWatch(w.watchId)}
-                    >
-                      停止
-                    </button>
+                    {w.active && (
+                      <>
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          disabled={!authenticated || busy || !watchTarget}
+                          onClick={() => watchTarget && void onDryRunWatch(w.watchId, watchTarget)}
+                        >
+                          プレビュー (Dry-Run)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!authenticated || busy || !watchTarget}
+                          onClick={() => watchTarget && void onTriggerWatch(w.watchId, watchTarget)}
+                        >
+                          実際に送信する
+                        </button>
+                        {onPauseWatch && (
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            disabled={!authenticated || busy}
+                            onClick={() => void onPauseWatch(w.watchId)}
+                          >
+                            一時停止
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {!w.active && lifecycle !== "retired" && onResumeWatch && (
+                      <button
+                        type="button"
+                        disabled={!authenticated || busy}
+                        onClick={() => void onResumeWatch(w.watchId)}
+                      >
+                        再開
+                      </button>
+                    )}
+                    {lifecycle !== "retired" && (
+                      <button
+                        type="button"
+                        className="danger-btn"
+                        disabled={!authenticated || busy}
+                        onClick={() => void onDeactivateWatch(w.watchId)}
+                      >
+                        {w.active ? "停止" : "終了"}
+                      </button>
+                    )}
                   </div>
-                )}
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         </div>
 
@@ -740,7 +818,8 @@ export default function AutomationAndNotifyPanel({
                 </div>
                 <div>{n.summaryText}</div>
                 <div className="muted">
-                  source={n.sourceKind}:{n.sourceRef} · observed={n.observedAt}
+                  source={n.sourceKind}:{n.sourceRef} · observed={n.observedAt} · attempts={n.attemptCount}
+                  {n.providerReceiptRef ? ` · receipt=${n.providerReceiptRef}` : ""}
                   {n.lastErrorCode ? ` · err=${n.lastErrorCode}` : ""}
                 </div>
                 {n.evidenceUrls.length > 0 && (
@@ -748,7 +827,52 @@ export default function AutomationAndNotifyPanel({
                 )}
                 {n.status === "DELIVERY_UNKNOWN" && (
                   <div className="banner banner-error">
-                    配送 ACK 欠落のため未確定（UNKNOWN）です。二重送信を防ぐため自動再送されません。
+                    <div>配送 ACK 欠落のため未確定（UNKNOWN）です。二重送信を防ぐため自動再送されません。</div>
+                    {onReconcileNotification && (
+                      <div className="inline-form">
+                        <input
+                          type="text"
+                          value={reconcileReceipt[n.id] ?? ""}
+                          onChange={(e) =>
+                            setReconcileReceipt((prev) => ({ ...prev, [n.id]: e.target.value }))
+                          }
+                          placeholder="確認済み Receipt ID (任意)"
+                          aria-label={`Receipt ${n.id}`}
+                        />
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          disabled={!authenticated || busy || !(reconcileReceipt[n.id] ?? "").trim()}
+                          onClick={() =>
+                            void onReconcileNotification(n.id, "mark_delivered", {
+                              providerReceiptRef: (reconcileReceipt[n.id] ?? "").trim(),
+                            })
+                          }
+                        >
+                          到達確認済みにする
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          disabled={!authenticated || busy}
+                          onClick={() => void onReconcileNotification(n.id, "mark_failed")}
+                        >
+                          未達(FAILED)確定
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!authenticated || busy}
+                          onClick={() =>
+                            void onReconcileNotification(n.id, "resend", {
+                              confirmResend: true,
+                              dispatch: true,
+                            })
+                          }
+                        >
+                          許可して再送
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
                 {n.status === "PROVIDER_ACCEPTED" && (

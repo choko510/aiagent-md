@@ -1717,8 +1717,20 @@ export default function ConsoleView({
                           }),
                       );
                     }}
+                    onPauseWatch={(watchId) =>
+                      runAction("Watch を一時停止しました。", async () => {
+                        await apiFetch(`/v1/watches/${encodeURIComponent(watchId)}/pause`, { method: "POST" });
+                        await refreshWorkspace();
+                      })
+                    }
+                    onResumeWatch={(watchId) =>
+                      runAction("Watch を再開しました。", async () => {
+                        await apiFetch(`/v1/watches/${encodeURIComponent(watchId)}/resume`, { method: "POST" });
+                        await refreshWorkspace();
+                      })
+                    }
                     onDeactivateWatch={(watchId) =>
-                      runAction("Watch を停止しました。", async () => {
+                      runAction("Watch を終了しました。", async () => {
                         await apiFetch(`/v1/watches/${encodeURIComponent(watchId)}`, { method: "DELETE" });
                         await refreshWorkspace();
                       })
@@ -1935,6 +1947,35 @@ export default function ConsoleView({
                         await refreshWorkspace();
                       })
                     }
+                    onReconcileNotification={(notificationId, resolution, opts) => {
+                      const execReconcile = () =>
+                        runAction("通知 UNKNOWN 照合を実行しました。", async () => {
+                          await apiFetch(`/v1/notifications/${encodeURIComponent(notificationId)}/reconcile`, {
+                            method: "POST",
+                            body: JSON.stringify({
+                              resolution,
+                              ...(opts?.providerReceiptRef ? { providerReceiptRef: opts.providerReceiptRef } : {}),
+                              ...(opts?.confirmResend ? { confirmResend: true } : {}),
+                              ...(opts?.dispatch ? { dispatch: true } : {}),
+                            }),
+                          });
+                          await refreshWorkspace();
+                        });
+                      if (resolution === "resend") {
+                        return askConfirmation(
+                          {
+                            title: "DELIVERY_UNKNOWN 通知の再送許可",
+                            summary:
+                              "到達不明 (DELIVERY_UNKNOWN) 状態の通知を明示的に許可して再送します。受信先で既に到達している場合、重複受信となる可能性があります。",
+                            details: [{ label: "Notification ID", value: notificationId }],
+                            warning: "相手先に届いていないことを確認した上で再送してください。",
+                            confirmLabel: "許可して再送する",
+                          },
+                          execReconcile,
+                        );
+                      }
+                      return execReconcile();
+                    }}
                   />
                   <ChangeIntelligencePanel
                     authenticated={Boolean(session?.authenticated)}
@@ -2197,6 +2238,15 @@ export default function ConsoleView({
                         { method: "POST", body: JSON.stringify({ eventType, payload: parsedPayload }) },
                       );
                       setLastEventDryRun(JSON.stringify(res, null, 2));
+                    })
+                  }
+                  onDispatchPendingSub={(subscriptionId) =>
+                    runAction("保留イベントを手動ディスパッチしました。", async () => {
+                      await apiFetch(
+                        `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/dispatch-pending`,
+                        { method: "POST" },
+                      );
+                      await refreshWorkspace();
                     })
                   }
                 />

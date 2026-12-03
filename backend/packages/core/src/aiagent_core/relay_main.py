@@ -23,7 +23,12 @@ logger = logging.getLogger("aiagent.relay")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
-def _build_optional_runners(db: Database, owner: str) -> tuple[Any | None, Any | None]:
+def _build_optional_runners(
+    db: Database,
+    owner: str,
+    *,
+    governor: resources.ResourceGovernor | None = None,
+) -> tuple[Any | None, Any | None]:
     """Lazily construct WatchRunner and EventWorkerSupervisor when feature flags are enabled (non-prod)."""
     prof = config.profile()
     watch_runner: Any | None = None
@@ -37,10 +42,23 @@ def _build_optional_runners(db: Database, owner: str) -> tuple[Any | None, Any |
 
     if prof != "production":
         if os.environ.get("AIAGENT_WATCH_AUTO_DISPATCH_ENABLED", "0").strip().lower() in _TRUTHY:
-            from aiagent_automation.watch_runner import WatchRunner, watch_auto_dispatch_availability_decision
+            from aiagent_automation.watch_runner import (
+                WatchRunner,
+                build_default_watch_collector,
+                watch_auto_dispatch_availability_decision,
+            )
 
             if watch_auto_dispatch_availability_decision(profile=prof)[0]:
-                watch_runner = WatchRunner(db, worker_id=f"watch-runner:{owner}", heartbeat_role="relay")
+                collector, collector_reason = build_default_watch_collector(db)
+                if collector is None:
+                    log(logger, logging.INFO, "watch runner collector unwired", reason=collector_reason)
+                watch_runner = WatchRunner(
+                    db,
+                    worker_id=f"watch-runner:{owner}",
+                    heartbeat_role="relay",
+                    collector=collector,
+                    governor=governor,
+                )
 
         if (
             os.environ.get("AIAGENT_EVENT_INGESTION_ENABLED", "0").strip().lower() in _TRUTHY
@@ -61,6 +79,7 @@ def _build_optional_runners(db: Database, owner: str) -> tuple[Any | None, Any |
                     db=db,
                     worker_id=f"event-relay:{owner}",
                     process_role="relay",
+                    governor=governor,
                 )
     return watch_runner, event_supervisor
 
@@ -79,7 +98,7 @@ async def main_async() -> None:
         check_compatible(c)
     owner = os.environ.get("AIAGENT_WORKER_ID", f"relay:{socket.gethostname()}:{os.getpid()}")
     relay, sched, queue = OutboxRelay(db, owner), Scheduler(db), QueuePort(db)
-    watch_runner, event_supervisor = _build_optional_runners(db, owner)
+    watch_runner, event_supervisor = _build_optional_runners(db, owner, governor=gov)
     life = Lifecycle(
         "relay",
         health_port=config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
@@ -93,6 +112,8 @@ async def main_async() -> None:
     life.checks["database"] = ready
     life.install_signals()
     await life.start_health()
+    if watch_runner is not None:
+        await asyncio.to_thread(watch_runner.mark_started)
     if event_supervisor is not None:
         await asyncio.to_thread(event_supervisor.mark_started)
     interval = max(0.5, min(5.0, float(os.environ.get("AIAGENT_RELAY_INTERVAL_S", "1"))))
