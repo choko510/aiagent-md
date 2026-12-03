@@ -7,9 +7,11 @@ always fail closed with 404. Real device driver execution remains default-OFF un
 `AIAGENT_DEVICE_REAL_DRIVERS_ENABLED=1` and verified in non-production or attested.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import uuid
 from collections.abc import Callable
@@ -199,7 +201,9 @@ def build_device_router(
         wired = device_gateway_wired()
         enabled = bool(flag_ok and wired)
         reason = "ok" if enabled else (flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED")
+        state = "READY_DEV" if enabled else ("UNWIRED" if flag_ok and not wired else "DISABLED")
         return {
+            "state": state,
             "enabled": enabled,
             "reason": reason,
             "realDriversFlagEnabled": flag_ok,
@@ -538,16 +542,59 @@ def build_device_router(
         )
         return updated
 
+    def _best_effort_disconnect_gateway(
+        tenant_id: str, owner_user_id: str, device_id: str, *, reason: str = "DEVICE_STOPPED_OR_REVOKED"
+    ) -> None:
+        endpoint = os.environ.get("AIAGENT_DEVICE_GATEWAY_ENDPOINT", "").strip()
+        if not endpoint:
+            return
+        rpc_sec = config.secret("AIAGENT_API_DEVICE_RPC_KEY", required=False) or config.secret(
+            "AIAGENT_DEVICE_GATEWAY_RPC_KEY", required=False
+        )
+        if rpc_sec is None:
+            return
+        try:
+            rpc_key = bytes.fromhex(rpc_sec.reveal().strip())
+        except ValueError:
+            return
+        if len(rpc_key) < 32:
+            return
+        from aiagent_core.rpc import RpcClient
+
+        async def _send() -> None:
+            client = RpcClient(endpoint, "api", rpc_key, timeout_s=2.0)
+            await client.call(
+                "device.disconnect",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "deviceId": device_id,
+                    "reason": reason,
+                },
+            )
+
+        try:
+            asyncio.get_running_loop()
+            return
+        except RuntimeError:
+            pass
+        try:
+            asyncio.run(_send())
+        except Exception:
+            return
+
     @router.post("/{device_id}/emergency-stop")
     def emergency_stop_device(device_id: str, s: S) -> dict[str, Any]:
         with get_db().tx(tenant=s.tenant_id) as c:
             updated = _stop_or_revoke(c, s, device_id, revoke=False)
+        _best_effort_disconnect_gateway(s.tenant_id, s.user_id, str(updated["device_id"]), reason="EMERGENCY_STOP")
         return {"device": _serialize_device(updated)}
 
     @router.post("/{device_id}/revoke")
     def revoke_device(device_id: str, s: S) -> dict[str, Any]:
         with get_db().tx(tenant=s.tenant_id) as c:
             updated = _stop_or_revoke(c, s, device_id, revoke=True)
+        _best_effort_disconnect_gateway(s.tenant_id, s.user_id, str(updated["device_id"]), reason="REVOKED")
         return {"device": _serialize_device(updated)}
 
     @router.get("/{device_id}/dispatches")

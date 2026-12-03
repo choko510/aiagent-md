@@ -165,6 +165,38 @@ impl DeviceIdentity {
         self.key.verifying_key().to_bytes()
     }
 
+    pub fn os_user_sid(&self) -> &str {
+        &self.binding.os_user_sid
+    }
+
+    pub fn tenant_id(&self) -> &str {
+        &self.binding.tenant_id
+    }
+
+    pub fn owner_user_id(&self) -> &str {
+        &self.binding.owner_user_id
+    }
+
+    pub fn device_identity_id(&self) -> &str {
+        &self.binding.device_identity_id
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.binding.device_id
+    }
+
+    pub fn revocation_generation(&self) -> u64 {
+        self.binding.revocation_generation
+    }
+
+    /// Sign a canonical dispatch receipt payload with the DPAPI-protected Ed25519 key.
+    pub fn sign_receipt_bytes(&self, payload: &[u8]) -> [u8; 64] {
+        let mut msg = Vec::with_capacity(26 + payload.len());
+        msg.extend_from_slice(b"aiagent-device-receipt-v1\0");
+        msg.extend_from_slice(payload);
+        self.key.sign(&msg).to_bytes()
+    }
+
     /// A key-derived pseudonym; this does not attest that the OS user is genuine.
     pub fn local_user_commitment(&self) -> [u8; 32] {
         let mut input = b"aiagent-device-local-user-commitment-v1".to_vec();

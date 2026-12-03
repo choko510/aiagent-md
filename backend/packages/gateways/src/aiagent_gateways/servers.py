@@ -1035,6 +1035,35 @@ def main_model() -> None:
     )
 
 
+async def _browser_idle_cleanup_loop(
+    gw: ToolGateway,
+    gov: resources.ResourceGovernor,
+    stopping: asyncio.Event,
+    *,
+    poll_interval_s: float = 15.0,
+) -> None:
+    """Reclaim idle Chromium processes periodically or immediately under memory pressure/drain."""
+    idle_s = float(max(10, config.env_int("AIAGENT_BROWSER_IDLE_SHUTDOWN_S", 120)))
+    while not stopping.is_set():
+        try:
+            await asyncio.wait_for(stopping.wait(), timeout=poll_interval_s)
+            break
+        except TimeoutError:
+            pass
+        browser_exec = gw.executors.get("browser_fixture")
+        fn = getattr(browser_exec, "shutdown_if_idle", None)
+        if not callable(fn):
+            continue
+        decision = gov.current_decision()
+        effective_idle_s = 0.0 if decision.pressure_level in ("SOFT_PRESSURE", "DRAINING", "EMERGENCY_STOP") else idle_s
+        try:
+            await fn(max_idle_s=effective_idle_s)
+        except TypeError:
+            await fn()
+        except Exception:
+            pass
+
+
 def main_tool() -> None:
     setup("tool_gateway")
     config.require_isolation("tool_gateway")
@@ -1080,12 +1109,17 @@ def main_tool() -> None:
     db = Database(dsn, max_size=resources.db_pool_max_size("tool_gateway", default=8), name="tool_gateway")
     gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel, governor=gov)
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
+
+    async def idle_cleanup_task(stopping: asyncio.Event) -> None:
+        await _browser_idle_cleanup_loop(gw, gov, stopping)
+
     asyncio.run(
         _serve(
             "tool_gateway",
             srv,
             db,
             config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
+            background_tasks=[idle_cleanup_task],
             governor=gov,
             on_close=gw.close,
         )

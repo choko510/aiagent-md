@@ -903,6 +903,7 @@ export type DevPrRecordItem = {
 
 export type DeviceCapabilitiesItem = {
   enabled: boolean;
+  state?: string;
   reason: string;
   profile: string;
   realDriversDefaultOff: boolean;

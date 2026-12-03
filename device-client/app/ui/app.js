@@ -11,6 +11,10 @@ function failClosed(message) {
   byId("perform").disabled = true;
   byId("pause").disabled = true;
   byId("resume").disabled = true;
+  if (byId("disconnect")) byId("disconnect").disabled = true;
+  if (byId("unpair")) byId("unpair").disabled = true;
+  if (byId("save-conn")) byId("save-conn").disabled = true;
+  if (byId("save-policy")) byId("save-policy").disabled = true;
   byId("stop").disabled = true;
   byId("revoke").disabled = true;
 }
@@ -23,7 +27,8 @@ function update(s) {
     JOURNAL_UNAVAILABLE: "● Journal利用不可 · 安全停止中",
   };
   showText(byId("connection"), statusMap[s.connection] ?? s.connection);
-  showText(byId("mode-badge"), s.realDeviceIoEnabled ? "REAL_OPT_IN" : "SIMULATOR");
+  const channel = s.buildChannel ? ` · ${s.buildChannel}` : " · DEVELOPMENT_UNSIGNED";
+  showText(byId("mode-badge"), `${s.realDeviceIoEnabled ? "REAL_OPT_IN" : "SIMULATOR"}${channel}`);
   showText(byId("endpoint"), s.serverEndpoint ?? "未接続");
   showText(byId("device-id"), s.deviceId ?? "-");
   showText(byId("identity-id"), s.deviceIdentityId ?? "-");
@@ -97,6 +102,10 @@ function update(s) {
   byId("perform").disabled = true;
   byId("pause").disabled = s.stopped || s.revoked || s.paused;
   byId("resume").disabled = s.stopped || s.revoked || !s.paused || !s.persisted || unknownCount > 0;
+  if (byId("disconnect")) byId("disconnect").disabled = s.revoked || !s.persisted;
+  if (byId("unpair")) byId("unpair").disabled = s.revoked || !s.persisted;
+  if (byId("save-conn")) byId("save-conn").disabled = s.revoked;
+  if (byId("save-policy")) byId("save-policy").disabled = s.stopped || s.revoked;
   byId("stop").disabled = s.stopped || s.revoked;
   byId("revoke").disabled = s.revoked || !s.persisted;
 }
@@ -131,6 +140,23 @@ async function call(command, extraArgs = {}) {
 
 byId("pause").addEventListener("click", () => call("pause_local"));
 byId("resume").addEventListener("click", () => call("resume_local"));
+byId("disconnect")?.addEventListener("click", () => call("disconnect_local"));
+byId("unpair")?.addEventListener("click", () => call("unpair_local"));
+byId("save-conn")?.addEventListener("click", () =>
+  call("configure_connection", {
+    endpoint: byId("cfg-endpoint")?.value ?? "",
+    caPinSha256: byId("cfg-pin")?.value ?? "",
+  })
+);
+byId("save-policy")?.addEventListener("click", () => {
+  const split = v => (v || "").split(",").map(x => x.trim()).filter(Boolean);
+  call("configure_local_policy", {
+    allowedDesktopApps: split(byId("cfg-apps")?.value),
+    allowedBrowserOrigins: split(byId("cfg-origins")?.value),
+    allowMockBuild: false,
+    allowMockAndroid: false,
+  });
+});
 byId("stop").addEventListener("click", () => call("stop_local"));
 byId("revoke").addEventListener("click", () => call("revoke_local"));
 
