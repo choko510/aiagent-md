@@ -887,6 +887,14 @@ def semantic_index_status(db: Database, scope: Scope, *, task_id: str | None = N
         ).fetchone()
         indexed_count = int(indexed_row["n"]) if indexed_row is not None else 0
 
+        other_cursors = c.execute(
+            f"SELECT DISTINCT embedding_model_version FROM agent.memory_index_cursors"
+            f" WHERE tenant_id=%s AND owner_user_id=%s{task_filter} AND embedding_model_version <> %s"
+            f" ORDER BY embedding_model_version",
+            (*params, model_version),
+        ).fetchall()
+        previous_model_versions = [str(r["embedding_model_version"]) for r in other_cursors]
+
     return {
         "schemaVersion": "1.0",
         "semanticEnabled": sem_enabled,
@@ -895,13 +903,15 @@ def semantic_index_status(db: Database, scope: Scope, *, task_id: str | None = N
         "profile": eff_profile,
         "productionGate": "hard_off" if eff_profile == "production" else "flag_gated",
         "pgvectorAvailable": pgvector_available,
-        "retrievalMode": "pgvector_semantic" if pgvector_available else "keyword_fallback",
+        "retrievalMode": "pgvector_semantic" if (sem_enabled and pgvector_available) else "keyword_fallback",
         "workerWiredInModelGateway": sem_enabled,
         "externalBackgroundEmbeddingEnabled": False,
         "externalBackgroundEmbeddingPolicy": "refused_local_or_fake_only",
         "provider": provider,
         "embeddingModelVersion": model_version,
         "embeddingDimensions": dims,
+        "previousModelVersions": previous_model_versions,
+        "reindexRequired": bool(sem_enabled and previous_model_versions and indexed_count == 0),
         "consentGranted": consent_granted,
         "cursor": (
             {

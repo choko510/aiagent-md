@@ -8,6 +8,7 @@ granted to the Model Gateway role.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -19,6 +20,73 @@ from aiagent_memory.mem0_adapter import VectorHit
 from aiagent_memory.retrieval import MemoryRecord, MemoryRetriever, Retrieval, SemanticCandidatePort
 
 from .context_artifacts import PostgresArtifactStore
+
+_KEYWORD_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "can",
+        "do",
+        "for",
+        "from",
+        "have",
+        "how",
+        "in",
+        "is",
+        "it",
+        "me",
+        "my",
+        "of",
+        "on",
+        "or",
+        "please",
+        "that",
+        "the",
+        "this",
+        "to",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "will",
+        "with",
+        "you",
+        "your",
+    }
+)
+_ASCII_WORD_RE = re.compile(r"[a-z0-9_]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]{2,}")
+
+
+def _keyword_tokens(text: str) -> set[str]:
+    norm = text.casefold()
+    tokens = {tok for tok in _ASCII_WORD_RE.findall(norm) if tok not in _KEYWORD_STOPWORDS}
+    for run in _CJK_RUN_RE.findall(norm):
+        tokens.add(run)
+        if len(run) > 2:
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return tokens
+
+
+def _keyword_match_score(query: str, text: str) -> tuple[bool, int]:
+    q = query.casefold().strip()
+    t = text.casefold()
+    if not q or not t:
+        return False, 0
+    exact = q in t
+    q_tokens = _keyword_tokens(q)
+    if not q_tokens:
+        return exact, 1 if exact else 0
+    overlap = len(q_tokens & _keyword_tokens(t))
+    return exact, overlap
 
 
 class PostgresMemoryRepository:
@@ -106,14 +174,16 @@ class PostgresMemoryRepository:
                 ).fetchall()
         except psycopg.errors.InsufficientPrivilege as exc:
             raise SafeStop("MEMORY_RESTORE_RECONCILIATION_REQUIRED") from exc
-        found: list[str] = []
-        for row in rows:
+        scored: list[tuple[bool, int, int, str]] = []
+        for idx, row in enumerate(rows):
             record = self.get(scope, row["id"])
-            if record is not None and query.casefold() in record.text.casefold():
-                found.append(record.ref)
-                if len(found) >= limit:
-                    break
-        return tuple(found)
+            if record is None:
+                continue
+            exact, overlap = _keyword_match_score(query, record.text)
+            if exact or overlap > 0:
+                scored.append((exact, overlap, -idx, record.ref))
+        scored.sort(key=lambda item: (not item[0], -item[1], -item[2]))
+        return tuple(ref for _, _, _, ref in scored[:limit])
 
     def retention_ok(self, scope: Scope, ref: str, revision: int, observed_at: str) -> bool:
         row = self._row(scope, ref)
