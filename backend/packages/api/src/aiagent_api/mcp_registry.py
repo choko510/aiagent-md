@@ -1253,6 +1253,135 @@ class PostgresMcpRegistryStore:
         except Exception:
             return None
 
+    def has_active_vault_credential(self, tenant_id: str, owner_user_id: str, credential_binding_ref: str) -> bool:
+        if not credential_binding_ref:
+            return False
+        with self.db.tx(tenant_id) as c:
+            c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (owner_user_id,))
+            row = c.execute(
+                "SELECT state, expires_at FROM agent.mcp_credential_refs"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s",
+                (tenant_id, owner_user_id, credential_binding_ref),
+            ).fetchone()
+        if row is None or str(row["state"]) != "ACTIVE":
+            return False
+        exp = row.get("expires_at")
+        if exp is not None:
+            exp_dt = exp if isinstance(exp, datetime) else datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+            if exp_dt.astimezone(UTC) <= datetime.now(UTC):
+                return False
+        return True
+
+    def bind_credential_ref(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        provider_id: str,
+        credential_binding_ref: str,
+        credential_header: str | None = None,
+        request_id: str,
+    ) -> tuple[McpRegisteredProvider, RegistrySnapshot | None]:
+        rec, _ = self.get_provider(tenant_id, owner_user_id, workspace_id, provider_id)
+        if rec.effective_state == "revoked":
+            raise McpRegistryError("PROVIDER_REVOKED", "revoked provider cannot bind credentials", http_status=409)
+        if rec.auth_mode not in ("bearer", "api_key_header"):
+            raise McpRegistryError(
+                "CREDENTIAL_MODE_UNSUPPORTED",
+                "Vault credentials apply only to bearer or api_key_header MCP providers",
+                http_status=422,
+            )
+        manifest_json = dict(rec.manifest_json)
+        if credential_header:
+            manifest_json["credentialHeader"] = credential_header
+        with self.db.tx(tenant_id) as c:
+            upd = c.execute(
+                "UPDATE agent.mcp_registered_providers"
+                " SET credential_binding_ref=%s, manifest_json=%s, record_version=record_version+1,"
+                " updated_at=clock_timestamp()"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s RETURNING *",
+                (credential_binding_ref, Jsonb(manifest_json), tenant_id, owner_user_id, provider_id),
+            ).fetchone()
+            assert upd is not None
+            new_rec = self._from_row(upd)
+            self._audit(
+                c,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                actor_user_id=owner_user_id,
+                provider_id=provider_id,
+                action="credential_bind",
+                record_version=new_rec.record_version,
+                revocation_epoch=new_rec.revocation_epoch,
+                detail={"requestId": request_id, "credentialBindingRef": credential_binding_ref},
+            )
+            return new_rec, self._authority_snapshot(tenant_id, owner_user_id, provider_id)
+
+    def record_runtime_verification(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        provider_id: str,
+        discovered_schema_digest: str,
+        tool_count: int,
+    ) -> None:
+        rec, _ = self.get_provider(tenant_id, owner_user_id, workspace_id, provider_id)
+        if rec.effective_state != "enabled" or rec.generation < 1:
+            return
+        with self.db.tx(tenant_id) as c:
+            self._audit(
+                c,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                actor_user_id=owner_user_id,
+                provider_id=provider_id,
+                action="verify",
+                record_version=rec.record_version,
+                revocation_epoch=rec.revocation_epoch,
+                detail={
+                    "endpointFingerprint": rec.endpoint_fingerprint,
+                    "schemaDigest": rec.schema_digest,
+                    "discoveredSchemaDigest": discovered_schema_digest,
+                    "generation": rec.generation,
+                    "toolCount": tool_count,
+                },
+            )
+
+    def is_runtime_verified(
+        self,
+        tenant_id: str,
+        owner_user_id: str,
+        rec: McpRegisteredProvider,
+        snap: RegistrySnapshot | None,
+    ) -> bool:
+        if rec.effective_state != "enabled" or snap is None or rec.generation < 1:
+            return False
+        with self.db.tx(tenant_id) as c:
+            c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (owner_user_id,))
+            row = c.execute(
+                "SELECT action, revocation_epoch, detail FROM agent.mcp_provider_audit_events"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s"
+                " AND action IN ('verify', 'pin', 'disable', 'revoke', 'upgrade')"
+                " ORDER BY id DESC LIMIT 1",
+                (tenant_id, owner_user_id, rec.provider_id),
+            ).fetchone()
+        if row is None or str(row["action"]) != "verify":
+            return False
+        if int(row["revocation_epoch"]) != rec.revocation_epoch:
+            return False
+        raw_detail = row.get("detail")
+        detail: dict[str, Any] = raw_detail if isinstance(raw_detail, dict) else {}
+        return (
+            str(detail.get("endpointFingerprint") or "") == rec.endpoint_fingerprint
+            and str(detail.get("schemaDigest") or "") == rec.schema_digest
+            and int(detail.get("generation") or 0) == rec.generation
+        )
+
     def list_providers(
         self, tenant_id: str, owner_user_id: str, workspace_id: str
     ) -> list[tuple[McpRegisteredProvider, RegistrySnapshot | None]]:
@@ -1686,6 +1815,14 @@ class PostgresMcpRegistryStore:
             return rec, None
         self.authority.revoke_provider(SnapshotKey(tenant_id, owner_user_id, provider_id))
         with self.db.tx(tenant_id) as c:
+            if rec.credential_binding_ref:
+                c.execute(
+                    "UPDATE agent.mcp_credential_refs SET state='REVOKED', credential_version=credential_version+1,"
+                    " sealed_nonce=NULL, sealed_ciphertext=NULL, revoked_at=COALESCE(revoked_at, clock_timestamp()),"
+                    " updated_at=clock_timestamp()"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s AND state<>'REVOKED'",
+                    (tenant_id, owner_user_id, rec.credential_binding_ref),
+                )
             upd = c.execute(
                 "UPDATE agent.mcp_registered_providers"
                 " SET desired_state='disabled', effective_state='revoked', approval_status='revoked',"
