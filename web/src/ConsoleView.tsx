@@ -2,6 +2,7 @@ import { KeyboardEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef,
 import {
   ApiClientError,
   createClientRequest,
+  makeIdempotencyKey,
   revokeAllObjectUrls,
   type ApprovalRow,
   type BrowserObservation,
@@ -1496,8 +1497,55 @@ export default function ConsoleView({
                           if (!selectedTaskId) return;
                           await apiFetch(`/v1/tasks/${selectedTaskId}/memory/${memoryId}`, { method: "DELETE" });
                           await loadTaskDetail(selectedTaskId);
+                          await loadSubTabSlice("memory", true);
                         }),
                     )
+                  }
+                  onCreateMemory={(payload) =>
+                    runAction("Memory を暗号化保存しました。", async () => {
+                      if (!selectedTaskId) return;
+                      const srcRes = await apiFetch<{ artifactId: string }>(
+                        `/v1/tasks/${selectedTaskId}/memory/source`,
+                        {
+                          method: "POST",
+                          headers: { "Content-Type": "text/plain; charset=utf-8" },
+                          body: payload.text,
+                        },
+                      );
+                      const nowIso = new Date().toISOString();
+                      const expIso = new Date(Date.now() + payload.retentionDays * 86400 * 1000).toISOString();
+                      await apiFetch(`/v1/tasks/${selectedTaskId}/memory`, {
+                        method: "POST",
+                        headers: { "Idempotency-Key": makeIdempotencyKey("mem") },
+                        body: JSON.stringify({
+                          schemaVersion: "1.0",
+                          sourceArtifactRef: srcRes.artifactId,
+                          projectionArtifactRef: srcRes.artifactId,
+                          recipient: payload.recipient,
+                          consentBasis: payload.consentBasis,
+                          observedAt: nowIso,
+                          expiresAt: expIso,
+                        }),
+                      });
+                      await loadTaskDetail(selectedTaskId);
+                      await loadSubTabSlice("memory", true);
+                    })
+                  }
+                  onUpdateMemory={(memoryId, payload) =>
+                    runAction("Memory メタデータを更新しました。", async () => {
+                      if (!selectedTaskId) return;
+                      await apiFetch(`/v1/tasks/${selectedTaskId}/memory/${memoryId}`, {
+                        method: "PATCH",
+                        body: JSON.stringify({
+                          schemaVersion: "1.0",
+                          expectedRevision: String(payload.expectedRevision),
+                          ...(payload.recipient !== undefined ? { recipient: payload.recipient } : {}),
+                          ...(payload.expiresAt !== undefined ? { expiresAt: payload.expiresAt } : {}),
+                        }),
+                      });
+                      await loadTaskDetail(selectedTaskId);
+                      await loadSubTabSlice("memory", true);
+                    })
                   }
                   onLoadRevisions={(memoryId) =>
                     runAction("記憶履歴を取得しました。", async () => {
@@ -1512,12 +1560,14 @@ export default function ConsoleView({
                     runAction(`${recipient} への Memory 送信同意を付与しました。`, async () => {
                       await apiFetch(`/v1/memory/consents/${encodeURIComponent(recipient)}`, { method: "POST" });
                       await refreshWorkspace();
+                      await loadSubTabSlice("memory", true);
                     })
                   }
                   onRevokeConsent={(recipient) =>
                     runAction(`${recipient} への Memory 送信同意を撤回しました。`, async () => {
                       await apiFetch(`/v1/memory/consents/${encodeURIComponent(recipient)}`, { method: "DELETE" });
                       await refreshWorkspace();
+                      await loadSubTabSlice("memory", true);
                     })
                   }
                   onSaveContextPolicy={(payload) =>
