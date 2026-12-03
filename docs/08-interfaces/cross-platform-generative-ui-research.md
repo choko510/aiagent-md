@@ -1,8 +1,8 @@
 # Cross-platform client, declarative UI and AI customization — research & implementation roadmap
 
-> Status: **Draft / research companion / NOT LOCKED / NOT RUN**. 2026-12-03.
+> Status: **Draft / research companion / NOT LOCKED / NOT RUN**. 2026-12-03 (R1 review incorporated).
 > Baseline: main at [b95297613f5d8c107af6285863bcea1ae99b50b1](https://github.com/choko510/aiagent-md/commit/b95297613f5d8c107af6285863bcea1ae99b50b1), Wave 3 merge #147. Wave 4 [#148](https://github.com/choko510/aiagent-md/pull/148) is WIP; [#112](https://github.com/choko510/aiagent-md/pull/112) is independent. Neither is modified or a prerequisite for this document's merge.
-> This is a non-normative companion, outside the original 88 canonical modules. No production code, dependencies, schema migrations, policy, locked contracts or active implementation PRs change. Owner approval and a subsequent ADR are required before replacing React/Tauri or making Rust mandatory.
+> This is a non-normative companion, outside the original 88 canonical modules. No production code, dependencies, schema migrations, policy, locked contracts or active implementation PRs change. The spec-index link is discoverability only; it does not register a canonical/audited companion ID. Owner approval and a subsequent ADR are required before replacing React/Tauri or making Rust mandatory.
 
 ## 0. Product intent and decisions under consideration
 
@@ -105,9 +105,10 @@ Validator -> immutable ValidatedSurface -> component catalog -> renderer
   |             |                           egui native/wasm OR React DOM
   |         Theme snapshot
   |
-AI UI data / tool structured result / local extension / sanitized WASM result
-  |
-Quarantine -> preview -> approval -> content-addressed release -> activation CAS
+Ephemeral reply UI / tool structured result -> validate -> mount (no install)
+Persistent theme/widget -> quarantine -> preview -> user save/enable -> activation CAS
+Executable extension -> quarantine -> isolated build/preview -> approval -> activation CAS
+Sanitized WASM result -> validate -> mount (no authority)
   (optional code build: existing Untrusted Execution VM, not host shell)
 ```
 
@@ -143,6 +144,18 @@ Bindingは事前登録projectionのfield IDまたは限定path。任意式、eva
 
 ActionはUI→hostが検証したintent→既存API。ローカル選択、表示切替、read projection、既存フォームsubmit、Tool Intent提案等を区別。button clickは任意Toolの承認ではない。run/owner/tenant/resource/revision/policy epoch/expiry、idempotencyをhostが束縛し、既存の認可・副作用ledgerを通す。クリック後の権限失効・二重クリック・UNKNOWN effectを扱う。拡張UIから実承認画面を模倣・上書きさせない。trusted shellが常に発行主体、権限、対象、金額等を表示する。
 
+### 4.0 Surface lifecycle and capability boundary (R1)
+
+| Class | Lifetime / consent | Authority |
+|---|---|---|
+| Ephemeral reply UI | message/surface revision; validated on receipt; display needs no installation or approval; expires with view/session, history may retain only authorized presentation data | read only the message's allowed projection by default; local interactions only; other intents require normal host/API authorization |
+| Persistent theme/widget | explicit save and enable of exact candidate digest; draft/preview is inert; disable/remove/update independently | theme has zero data/action capability; widget receives explicit scoped grants |
+| Executable extension | quarantine, isolated build/preview, explicit install and capability grant, then enable; no implicit escalation from ephemeral/persistent UI | approved host imports only; independent execution authorization and revocation |
+
+A reply can propose saving a widget but cannot promote itself; saving/enable consent never approves an external effect. The trusted shell owns input/approval/Stop and the normal Task/Run view, not a generated surface.
+
+Per-extension/surface capability contract (proposal): host-issued identity, tenant/user/workspace, installation/release digest or message/surface identity, explicit projection + field + resource-scope allowlist, action kind + target scope, expiry, policy/revocation epoch. Default deny; theme has none. Effective scope = declared requirements ∩ explicit grants ∩ current user/tenant policy ∩ current context. Resolve data in a broker, return only minimized authorized fields; do not pass the full user projection or arbitrary resource identifiers to the renderer/guest. A pricing widget cannot read chat history merely because its owner can. Resolve dynamic bindings and resource fetches under the same scope, including subscriptions/cached responses; scope or account changes invalidate caches, queued events and in-flight results. Enforce at server/Gateway or Device IPC for authoritative operations, not just in client visibility checks. Re-check on dispatch and result commit; stale or forged identity/release/epoch is rejected. No action or read grant inferred from generated content.
+
 ### 4.1 Streamingと復旧
 
 AIのpartial JSONを直接描画しない。完全なbounded record→parse→schema→semantic→authorization→offscreen/staged state→commit。初版はsnapshot優先。後にpatchを採用するならbaseRevision/nextRevision/digest、sequence、duplicate handling、CAS、全体再検証、schema pin。破損/欠落/順序逆転/未知versionはsnapshot再取得。生成の途中で一部ノードが失敗しても前回確定surfaceを残す。Task SSE cursorとUI revisionは別であり、UI破棄でRun取消はしない。認証切替・revocation時はstale view/queue/actionを破棄。古いLKGが他アカウントのデータを表示しないようowner/tenantを束縛する。
@@ -156,7 +169,8 @@ AIのpartial JSONを直接描画しない。完全なbounded record→parse→sc
 | 一文字列 / data model | 8 KiB / 256 KiB | fallback/truncate with notice |
 | expanded rows / series points | 500 / 1,000 | pagination/downsample |
 | active dynamic surfaces | 16 | defer / bounded LRU |
-| 更新頻度 / queue | 10 Hz per surface / 32 | coalesce/drop non-authoritative presentation only |
+| 更新頻度 / queue | 10 Hz per surface / 32 global queued presentation records | coalesce/drop non-authoritative presentation only |
+| aggregate dynamic update budget | 30 accepted presentation updates/sec across all surfaces (provisional) | fair coalescing, defer offscreen; independent trusted input/Stop path |
 | dynamic UI work | p95 4 ms/frame target | skip/defer; never block trusted controls |
 | texture cache | 32 MiB mobile / 64 MiB desktop | evict with accounting |
 | theme image | 4 MiB compressed / 4 MP decoded | reject before allocation; actual decoder cap |
@@ -183,12 +197,16 @@ Tier 0: Theme JSON（コードなし）。Tier 1: UI widgets/page/dashboard/有�
 生成工程:
 1. 自然言語要求→要件と利用可能catalog/capabilityの提示。必要最小のtierを選択。
 2. modelへschema/安全なfixtureだけ供給。既存Model Gatewayの予算・token上限。出力はdraft artifact。ソース変更や依存installを勝手に行わない。
-3. JSON parse/schema/graph/semantic/security lint、manifest/digest/依存検疫。Tier 2 build/testは既存Untrusted Execution VM内で固定toolchain/lockfile、network deny、署名済み成果物、SBOM/ライセンス確認。生成側は署名秘密を持たない。
+3. JSON parse/schema/graph/semantic/security lint、manifest/digest/依存検疫。Tier 2 build/testは既存Untrusted Execution VM内で固定toolchain/lockfile、network deny、unsigned immutable artifact/digest、SBOM/ライセンス確認。後述のtrusted release serviceで検疫・承認後に署名する。生成側は署名秘密を持たない。
 4. synthetic dataを使う隔離preview。previewはnetwork/write/secret/device/approvalを拒否。エラーだけredactしてAIへ返す。再修正は最大3回の暫定設定・時間/費用制限、失敗後ユーザーへ報告。
 5. diff（外観、機能、権限、依存、宛先、出典、対応環境、必要host version）を表示。ユーザーが明示承認して初めてinstall/activate。
 6. 正常版を残したままactivation CAS。更新でcapability追加やpublisher変更があれば再承認。rollbackは現行policyで再認可し、古いsecret/grantを復活させない。
 7. 実行時のtrap/timeout/過剰リソース/不正actionを記録。隔離停止・quarantine・LKGへ復帰。無効化/revoke/account switchによりqueued workとcapabilityを失効。
 8. export/shareはmanifest、artifact digest、schema、provenance、licenseのみ。会話、token、local storage、private fixture、grantを既定で含めない。共有先の公開承認は生成承認とは別。公開catalogは審査、署名、撤回・失効・report mechanismを所有者と設計。
+
+同期方針（提案）: opt-inで同期するのは検証済みのimmutable release/manifest/digest、明示選択された非秘密のテーマ・ウィジェット設定のみ。端末固有のGPU/IME設定、local paths、device bindings、private storage、credentials/grants、cache、preview fixture、LKG/crash markerは端末内に保持し、他端末で権限や自動有効化を引き継がない。同期受信は再検証・互換性確認・現在policyでの再認可を経て、競合はrevision/CASで解決する。アカウント切替で旧データへのアクセスを遮断する。
+
+署名経路（Tier 2/公開配布時の提案）: untrusted buildはunsigned immutable artifact + digest + build provenance/SBOMを出力するだけ。信頼済みrelease serviceが検疫結果、exact digest、publisher identity、互換性、必要な承認を独立照合し、隔離された署名鍵でrelease manifestに署名する。生成AI/guest/build workerに鍵を渡さない。署名失敗・digest不一致・失効鍵は配布/activate不可。署名は安全性証明ではなく、受信側も再検証する。ローカルdata-only draftに公開署名を強制しない。
 
 状態候補: DRAFT → VALIDATING → REJECTED or PREVIEW_READY → USER_APPROVED → INSTALLED_DISABLED → ACTIVE → DISABLED/QUARANTINED/REVOKED。updateは別candidate、current release pointerをCAS。全操作は既存Marketplace lifecycle/receipt/tenant isolationに対応付けてから契約確定。ローカルのみのテーマdraftは端末内、同期はexplicit opt-in。署名はpublisher/内容の同一性を示すだけで、安全性を保証しない。
 
@@ -225,6 +243,8 @@ Tier 0: Theme JSON（コードなし）。Tier 1: UI widgets/page/dashboard/有�
 | GPU loss/background resume | resource release/recreate、no blocking host calls | native shell restart/fallback Web client |
 | side effect response lost | existing idempotency/ledger/UNKNOWN | never blind retry |
 
+R1 recovery boundary: safe-start flag / reset入口と組込theme・最低限のchat/auth/approval/Stopは、外部theme/extension manifest、asset、動的surface、Marketplaceの初期化に依存しない。起動時にまずtrusted shellを表示し、拡張は後から有界にmountする。起動前にcandidate digestとattempt markerを原子的に保存、candidateの初回正常描画と応答を確認してからmarkerを解消し、失敗時は問題candidateをquarantineしてbuilt-inのみで再起動する。破損した設定や読み込み不能なLKGでもbuilt-inが起動できるようにする。初期版で別プロセス描画は必須にしないが、同一プロセスのOOM/abort/GPU障害からその場で復旧できるとは主張しない。独立Web fallback/再起動とserver/Device Agentの停止経路を残す。反復障害が実測される場合にrenderer/decoderのプロセス分離を評価する。
+
 障害分離の優先順位: (1) untrusted data reject、(2) surface/worker stop、(3) trusted shell with built-in appearance、(4) restart native GUI、(5) independently served React fallback。UI core、Agent backend、Device Agentの寿命を分け、GUIが終了してもserver Runを誤取消しない。Stop機能はtrusted chromeのみで、GUIが完全停止した場合は独立Device Agentの停止経路または既存Webを使えるようにする。LKG pointerのactivation前に検証済みsnapshotを保存し、初回成功frame前に「正常」と認定しない。crash markerとconsecutive countはaccount/plugin digest単位、復帰時はgrant再評価。
 
 ## 9. プラットフォーム・アクセシビリティ
@@ -244,11 +264,11 @@ iOS/AndroidではOSキーボード、CJK preedit/commit、変換候補位置、�
 
 ## 10. Performance evidence plan（すべてNOT RUN）
 
-同機能のReact/Tauri baselineとegui prototype、可能ならFlutter/Dioxus/Slintを比較。Windows x64の実機を第一測定対象。iPhone Safari/iOS native、Android Chrome/native、Windows Edge/Firefoxでも実施。Release build、同一fixture/解像度/DPI/font/renderer/OS、測定tool/version、cold/warmを記録。最低5回でmedian/p95（少数サンプルのp95の限界を明記）、raw resultsを保存。GPU shared/dedicated memoryとCPU memoryを別計上。Windows private bytes/working set、Web browser process attribution、Android PSS、iOS footprintを同じ数値として直接比較しない。
+同機能のReact/Tauri baselineとegui prototype、可能ならFlutter/Dioxus/Slintを比較。Windows x64の実機を第一測定対象。iPhone Safari/iOS native、Android Chrome/native、Windows Edge/Firefoxでも実施。Release build、同一fixture/解像度/DPI/font/renderer/OS、測定tool/version、cold/warmを記録。PoCは同条件で最低5回、median/min/maxとraw resultsを保存。p95は十分な独立サンプル（例: launch各条件100回以上、frameは十分な連続計測と試行別集計）を得た場合だけ算出し、試行数と算出法を明記。GPU shared/dedicated memoryとCPU memoryを別計上。Windows private bytes/working set、Web browser process attribution、Android PSS、iOS footprintを同じ数値として直接比較しない。
 
 | Scenario | Fixture | 測定/暫定目標 |
 |---|---|---|
-| P01 idle basic chat | 100 messages, 1 empty composer | Windows GUI process tree private working set 50–100 MiB目標、baseline比30%以上削減候補、idle CPU p95 <= 1%（測定条件明記） |
+| P01 idle basic chat | 100 messages, 1 empty composer | Windows GUI process tree（GUI本体＋専用renderer/worker、WebView子process含む）のprivate working set 50–100 MiB暫定目標、同じ範囲のbaseline比30%以上削減候補、idle CPU <= 1%候補（十分な測定でp95、条件明記） |
 | P02 cold/warm launch | cached/uncached | time to first interactive; p95 <= 2s cold Windows候補 |
 | P03 long chat | 10k variable messages, visible bounded | p95 frame <=16.7ms on 60Hz reference hardware、scroll anchor |
 | P04 streaming | 50 updates/sec fixture, coalesced | typing latency、render lag、bounded queue |
@@ -263,23 +283,24 @@ iOS/AndroidではOSキーボード、CJK preedit/commit、変換候補位置、�
 
 これらは目標案で、実測保証ではない。メモリ改善が足りない・IME/a11y・機能同等性が達成できないなら、eguiをoptional native clientに留めるかReactを維持する。Rust/UI共通化率だけで採用しない。
 
+P01ではGUI本体、専用子process/worker、GPU専用・共有メモリ、独立Device Agent、Backendを別列で計測。GUI tree合計にDevice Agent/Backend/GPUを混入せず、別途クライアント全体の合計と増分を報告する。Webは共有ブラウザのbaselineとの差分を明記し二重計上を避ける。
+
 ## 11. Implementation roadmap (small PRs, maximum 3 parallel workers)
 
-新しい実装を指示するものではなく依存順の参考。各waveの完了前に次のwaveのコードを開始しない。最大3担当を並列化し、orchestratorがbaseline SHAとinterface freezeを管理する。reviewは最新同一SHA、テスト未実行ならNOT RUN。共通schema所有者を1人に固定し他担当はfixture/adapterで作業。main、#148、#112へ直接push/mergeしない。
+新しい実装を指示するものではなく依存順の参考。以下のUI専用Wave 0–5は既存Backend Wave 4 (#148) の番号とは独立する。各waveの完了前に次のwaveのコードを開始しない。最大3担当を並列化し、orchestratorがbaseline SHAとinterface freezeを管理する。reviewは最新同一SHA、テスト未実行ならNOT RUN。共通schema所有者を1人に固定し他担当はfixture/adapterで作業。main、#148、#112へ直接push/mergeしない。
 
-| Wave | Workstreams (最大3) | Gate / deliverable |
+| Wave | Workstreams (maximum 3) | Gate / deliverable |
 |---|---|---|
-| 0 | A current API/UI inventory+ADR; B egui Windows/Web/Android PoC; C iOS+IME/a11y/ライセンス比較 | 現行機能表、実測、store制約、採用/保留ADR。既存React維持 |
-| 1 | A IR/schema validator; B React adapter + fallback; C egui catalog prototype | shared fixtures、unknown/malformed拒否、UI parity |
-| 2 | A theme package/validator; B theme component tokens; C editor/preview/reset | contrast/protected controls、LKG、theme generation data-only |
-| 3 | A Task/SSE projection integration; B virtualized chat/Markdown; C platform input/a11y | CHATUI tests、reconnect、IME、approval/Stop保護 |
-| 4 | A Studio bounded generation; B marketplace lifecycle/approval; C fault & resource tests | install/activate CAS、user approval、revoke/rollback、preview no effects |
-| 5 | A native desktop worker; B WASM host ABI/limits; C independent adversarial review | fuel/memory/host call limits、process sandbox/egress verification。未対応platform無効 |
-| 6 | A Android/iOS packaging; B Web/desktop optimization; C parity/regression & docs | store/policy、native tests、signed release、React fallback |
-| 7 | A A2UI profile adapter; B AG-UI compatibility; C MCP Apps structured data adapter | versioned conformance; raw HTML viewerは別ADR |
-| 8 | A catalog publication; B extension sharing/update; C security/ops | publisher trust、revoke、license、tenant/export tests |
+| 0 | A egui realistic chat PoC + baseline; B iOS/Android input and accessibility spike; C existing API/UI inventory + A2UI profile mapping | real chat fixture with streaming, variable-height long history, text/code selection/copy, Japanese IME and mobile keyboard; comparable memory/latency and documented native/Web gaps; no mandatory renderer ADR until these pass or an explicit fallback is agreed |
+| 1 | A shared IR/schema/validator; B React adapter + fallback; C egui catalog | freeze catalog/typed intents after A2UI mapping; shared fixtures, malformed input rejection, parity of initial components |
+| 2 | A chat + REST/SSE; B theme/settings; C auth/input/a11y/recovery | usable vertical slice on first target; trusted approvals/Stop, scoped actions, reconnect, built-in safe-start, CJK and basic measurements |
+| 3 | A AI generation/repair; B preview/editor; C persistent widget/Marketplace lifecycle | ephemeral UI works without install; explicit save/enable, capability scope, CAS, revoke/rollback and preview no effects |
+| 4 | A Windows packaging; B iOS/Android; C Web and optimization | per-target parity, platform restrictions, signed release where applicable, independently available React fallback |
+| 5 (optional) | A isolated WASM worker/ABI; B external UI protocol adapters; C catalog sharing/update | capabilities disabled until relevant tests pass; raw MCP HTML remains separate ADR; sharing/identity/signing/withdrawal only when enabled |
 
-実装単位はsmall vertical sliceであり、一括置換を禁止。Phaseごとに実装・テスト・owner合意・failure path・rollout/rollbackを確認。MCP Appsの実HTMLや高度WASMは初期リリースの必須条件ではない。
+Wave 0 includes a minimal representative chat before framework selection, not only a toy renderer. Compare with the existing React/Tauri feature-equivalent baseline. If iOS or CJK/a11y fails, retain React/DOM or platform-native input fallback and keep egui optional; do not block the existing client. A2UI catalog, surface, binding, action and version mapping is reviewed in Wave 0 and frozen in Wave 1; reuse a constrained compatible subset where semantics fit, document divergences and fixtures, never create two competing canonical IRs. Full protocol adapters are optional Wave 5.
+
+Within each wave, the shared contract owner publishes a minimal interface/fixture before dependent renderer tasks consume it; later tasks can start when their actual prerequisites finish, never exceeding 3 concurrent workers. Do not create blanket cross-platform CI gates for a single-platform slice. The first usable client can ship after its applicable Wave 2–4 gates, without WASM, public catalog or full protocol compatibility. No one-shot replacement of React/Tauri.
 
 ## 12. Acceptance traceability (proposed IDs, all NOT RUN)
 
@@ -310,6 +331,20 @@ iOS/AndroidではOSキーボード、CJK preedit/commit、変換候補位置、�
 | CUI-R21 protocol adapters | CUI-T21 | A2UI/AG-UI fixtures, unknown MIME/version, MCP HTML disabled/text fallback |
 | CUI-R22 AI repair budget | CUI-T22 | bounded retries/tokens/time, invalid generation never activates, audit evidence |
 
+### 12.1 Test staging (no blanket early gate)
+
+The 22 proposed acceptance IDs and 12 performance scenarios are retained as traceability, not all mandatory on every PR. A scenario can be NOT APPLICABLE only when its feature is absent/disabled; record NOT RUN otherwise. Do not require new harnesses or production VM/device/store proof to merge this research document.
+
+| Stage | Minimum relevant checks |
+|---|---|
+| Wave 0 PoC | representative chat, CJK/selection/streaming and platform feasibility (T15/T16 relevant subset, P01–P04/P10/P12 subset); compare actual baseline; no production claims |
+| Wave 1–2 working slice | T01–T06, T11, T15–T17, T19–T20 applicable subset; scoped projection denial, global update flood, safe-start with malformed theme, basic chat and memory smoke; T07 for any enabled effect path |
+| Wave 3 feature gates | T07–T10, T14, T19, T22 relevant to enabled generation/install/update/revoke; ephemeral display without install, zero preview effects; no hidden authorization |
+| Wave 4 release per target | applicable P01–P12/T17–T18, real-device UX/IME/a11y, repeated startup/resume and soak, store policy for actual distribution; 24h soak before broad release, not each commit |
+| Optional Wave 5 | T12–T14/T21 plus scoped host calls, independent isolation and signing tests before enabling WASM/adapter/sharing; omit if capability not shipped |
+
+Extend existing tests with small deterministic fixtures and direct negative cases first. Reserve large fuzz campaigns, full device matrix and long soak for release or risk-specific changes; do not substitute passing static checks for actual feature verification. If an effect-capable feature is implemented earlier, its safety gate moves with it.
+
 Fuzz corpus (schema/graph/Markdown/asset header/IPC), property tests (validated graphs always bounded and deterministic, duplicate/replay no state advance), differential Rust/Python/TS schema tests, fault injection, e2e with fake API and real approved staging where needed. No live payment/real external sends in tests. Metrics: schema_reject_reason, surface_fallback, render_ms, node_count, queue_depth, texture_bytes, plugin_fuel/trap/timeout, activation_fail, crash_recovery, action_denied, SSE gap, IME regression, RSS/footprint. Logs omit raw chat, credentials, sensitive data and approval tokens; cardinality bounded. Security events go to existing audit owners.
 
 ## 13. Open decisions / handoff
@@ -325,6 +360,6 @@ Fuzz corpus (schema/graph/Markdown/asset header/IPC), property tests (validated 
 
 ## 14. Evidence ledger and limitations
 
-Evidence classes: SOURCE_READ (retrieved source/document), DOC_READ (public official documentation), SEARCH_EXCERPT (partial source match), PROPOSED (our design), NOT_RUN (no execution). Sections 1–2 distinguish observations from proposals. Upstream links to moving main are accompanied by observed blob/HEAD where obtained; re-fetch at pinned SHA before porting. The public web staging URLs for Chromaforge were unavailable, so main files were obtained via GitHub connector. Serein manifest confirms a patched egui fork; do not assume stock egui achieves identical UI. No upstream build, benchmark, fuzz, security isolation, mobile device or store review was executed. No complete Wave 4 diff audit or full dependency/license audit. This is a research reference and decision framework, not a claim of implementation, complete upstream parity, guaranteed performance, guaranteed sandbox safety, or App Store approval.
+Evidence classes: SOURCE_READ (retrieved source/document), DOC_READ (public official documentation), SEARCH_EXCERPT (partial source match), PROPOSED (our design), NOT_RUN (no execution). Sections 1–2 distinguish observations from proposals. Upstream links to moving main are accompanied by observed blob/HEAD where obtained; re-fetch at pinned SHA before porting. The public web staging URLs for Chromaforge were unavailable, so main files were obtained via GitHub connector. Serein manifest confirms a patched egui fork; do not assume stock egui achieves identical UI. No upstream build, benchmark, fuzz, security isolation, mobile device or store review was executed. No complete Wave 4 diff audit or full dependency/license audit. R1 design corrections P1-01..04 and P2-01..07 are incorporated as proposals, not implemented or verified. This is a research reference and decision framework, not a claim of implementation, complete upstream parity, guaranteed performance, guaranteed sandbox safety, or App Store approval.
 
 Acceptance for this research PR: documentation-only diff, source references and evidence limits explicit, no change to existing canonical contract or implementation. Subsequent PoC decides whether to proceed. The key invariant is that AI-generated presentation cannot acquire authority or render the essential client unrecoverable; the latter requires isolation and recovery tests, not merely JSON.
