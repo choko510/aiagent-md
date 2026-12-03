@@ -62,6 +62,7 @@ from aiagent_api.extraction_routes import build_extraction_router
 from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
 from aiagent_api.multimodal_api import build_router, production_gate
+from aiagent_api.system_status import build_system_status
 
 from .browser_observe_routes import (
     BrowserObserveHub,
@@ -845,6 +846,19 @@ def create_app(
         """Authenticated, secret-free resource governance projection for Console/UI (RES-07 / AI-04)."""
         return governor.projection(role="api")
 
+    @app.get("/v1/system/status")
+    async def system_status(_scope: S) -> dict[str, Any]:
+        """Authenticated, secret-free settings/health projection for Web UI (UX-05)."""
+        dist_path = web_dist_dir or (
+            Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
+        )
+        return await build_system_status(
+            get_db(),
+            governor,
+            model_catalog_provider=model_catalog_provider,
+            web_dist_dir=dist_path,
+        )
+
     @app.post("/v1/tasks", status_code=201)
     async def submit(request: Request, s: S, idempotency_key: Annotated[str | None, Header()] = None) -> dict[str, str]:
         decision = governor.current_decision()
@@ -864,6 +878,7 @@ def create_app(
             cmd.goal,
             profile=cmd.profile,
             model=selected_model,
+            deadline_at=cmd.deadline_at,
             idempotency_key=idempotency_key,
         )
 
@@ -874,31 +889,63 @@ def create_app(
         def q() -> dict[str, Any] | None:
             with get_db().tx(tenant=s.tenant_id) as c:
                 t = c.execute(
-                    "SELECT t.id, t.status_code, t.goal_revision, t.active_run_id, t.record_version, r.status_code AS run_state,"
-                    " r.result_text, r.lease_epoch, r.head_revision, r.attempt_no, r.error_code, r.allowed_models FROM agent.tasks t"
+                    "SELECT t.id, t.status_code, t.profile_code, t.goal_revision, t.active_run_id, t.record_version,"
+                    " t.deadline_at, t.created_at, t.updated_at, r.status_code AS run_state,"
+                    " r.result_text, r.lease_epoch, r.head_revision, r.attempt_no, r.error_code, r.allowed_models,"
+                    " r.token_budget, r.tokens_used, r.max_model_calls, r.model_calls"
+                    " FROM agent.tasks t"
                     " LEFT JOIN agent.runs r ON r.tenant_id=t.tenant_id AND r.id=t.active_run_id"
                     " WHERE t.tenant_id=%s AND t.id=%s AND t.owner_user_id=%s",
                     (s.tenant_id, task_id, s.user_id),
                 ).fetchone()
                 if t is None:
                     return None
+                revs = c.execute(
+                    "SELECT revision, goal_text, created_at FROM agent.task_goal_revisions"
+                    " WHERE tenant_id=%s AND task_id=%s ORDER BY revision ASC",
+                    (s.tenant_id, task_id),
+                ).fetchall()
                 approvals = c.execute(
-                    "SELECT id, tool_key, safe_summary, request_sha256, decision_code, record_version, goal_revision"
-                    " FROM agent.approval_records WHERE tenant_id=%s AND task_id=%s ORDER BY requested_at",
+                    "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code,"
+                    " a.record_version, a.goal_revision, a.expires_at, (a.expires_at < now()) AS expired,"
+                    " a.requested_at, a.decided_at, i.risk_class, i.safe_arguments_json"
+                    " FROM agent.approval_records a"
+                    " LEFT JOIN agent.tool_intents i ON i.tenant_id=a.tenant_id AND i.id=a.tool_intent_id"
+                    " WHERE a.tenant_id=%s AND a.task_id=%s ORDER BY a.requested_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
                 effects = c.execute(
-                    "SELECT tool_key, status_code FROM agent.tool_intents WHERE tenant_id=%s AND task_id=%s"
-                    " ORDER BY created_at",
+                    "SELECT id, tool_key, status_code, risk_class, updated_at"
+                    " FROM agent.tool_intents WHERE tenant_id=%s AND task_id=%s ORDER BY created_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
                 usage = query_task_usage(c, s.tenant_id, task_id, catalog=catalog)
+            goal_revs = [
+                {
+                    "revision": str(rv["revision"]),
+                    "goalText": redact_secrets(str(rv["goal_text"] or "")),
+                    "createdAt": rv["created_at"].isoformat(),
+                }
+                for rv in revs
+            ]
             return {
                 "schemaVersion": "1.0",
                 "id": t["id"],
                 "state": t["status_code"],
+                "profile": t["profile_code"],
                 "goalRevision": str(t["goal_revision"]),
                 "recordVersion": str(t["record_version"]),
+                "deadlineAt": t["deadline_at"].isoformat() if t["deadline_at"] is not None else None,
+                "createdAt": t["created_at"].isoformat(),
+                "updatedAt": t["updated_at"].isoformat(),
+                "goalText": goal_revs[-1]["goalText"] if goal_revs else None,
+                "goalRevisions": goal_revs,
+                "budget": {
+                    "tokenBudget": int(t["token_budget"]) if t["token_budget"] is not None else None,
+                    "tokensUsed": int(t["tokens_used"]) if t["tokens_used"] is not None else None,
+                    "maxModelCalls": int(t["max_model_calls"]) if t["max_model_calls"] is not None else None,
+                    "modelCalls": int(t["model_calls"]) if t["model_calls"] is not None else None,
+                },
                 "run": {
                     "id": t["active_run_id"],
                     "state": t["run_state"],
@@ -913,15 +960,32 @@ def create_app(
                     {
                         "id": a["id"],
                         "tool": a["tool_key"],
-                        "summary": a["safe_summary"],
+                        "summary": redact_secrets(str(a["safe_summary"] or "")),
                         "requestSha256": a["request_sha256"],
                         "decision": a["decision_code"],
                         "recordVersion": str(a["record_version"]),
                         "goalRevision": str(a["goal_revision"]),
+                        "expiresAt": a["expires_at"].isoformat() if a["expires_at"] is not None else None,
+                        "expired": bool(a["expired"]) or a["decision_code"] == "EXPIRED",
+                        "requestedAt": a["requested_at"].isoformat() if a["requested_at"] is not None else None,
+                        "decidedAt": a["decided_at"].isoformat() if a["decided_at"] is not None else None,
+                        "riskClass": a["risk_class"],
+                        "safeArguments": json.loads(
+                            redact_secrets(json.dumps(a["safe_arguments_json"] or {}, ensure_ascii=False))
+                        ),
                     }
                     for a in approvals
                 ],
-                "effects": [{"tool": e["tool_key"], "status": e["status_code"]} for e in effects],
+                "effects": [
+                    {
+                        "id": str(e["id"]),
+                        "tool": e["tool_key"],
+                        "status": e["status_code"],
+                        "riskClass": e["risk_class"],
+                        "updatedAt": e["updated_at"].isoformat() if e["updated_at"] is not None else None,
+                    }
+                    for e in effects
+                ],
                 "usage": usage,
             }
 
@@ -1255,22 +1319,50 @@ def create_app(
         return StreamingResponse(sse(), media_type="text/event-stream")
 
     @app.get("/v1/tasks")
-    async def list_tasks(s: S, limit: int = 50) -> dict[str, Any]:
+    async def list_tasks(
+        s: S,
+        limit: int = 50,
+        offset: int = 0,
+        q: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
         bounded = max(1, min(limit, 200))
+        bounded_offset = max(0, min(offset, 10000))
+        search_q = q.strip() if isinstance(q, str) and q.strip() else None
+        state_filter = state.strip().upper() if isinstance(state, str) and state.strip() else None
 
-        def q() -> list[dict[str, Any]]:
+        def query_tasks() -> dict[str, Any]:
+            where = ["t.tenant_id=%s", "t.owner_user_id=%s"]
+            params: list[Any] = [s.tenant_id, s.user_id]
+            if state_filter:
+                where.append("t.status_code=%s")
+                params.append(state_filter)
+            if search_q:
+                escaped = search_q.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                like_pat = f"%{escaped}%"
+                where.append("(gr.goal_text ILIKE %s ESCAPE '!' OR t.id::text ILIKE %s ESCAPE '!')")
+                params.extend([like_pat, like_pat])
+            where_sql = " AND ".join(where)
             with get_db().tx(tenant=s.tenant_id) as c:
+                total_row = c.execute(
+                    "SELECT count(*) AS cnt FROM agent.tasks t"
+                    " LEFT JOIN agent.task_goal_revisions gr"
+                    "   ON gr.tenant_id=t.tenant_id AND gr.task_id=t.id AND gr.revision=t.goal_revision"
+                    f" WHERE {where_sql}",
+                    tuple(params),
+                ).fetchone()
+                total = int(total_row["cnt"]) if total_row else 0
                 rows = c.execute(
                     "SELECT t.id, t.status_code, t.profile_code, t.goal_revision, t.active_run_id,"
-                    " t.created_at, t.updated_at, r.status_code AS run_state, gr.goal_text"
+                    " t.deadline_at, t.created_at, t.updated_at, r.status_code AS run_state, gr.goal_text"
                     " FROM agent.tasks t"
                     " LEFT JOIN agent.runs r ON r.tenant_id=t.tenant_id AND r.id=t.active_run_id"
                     " LEFT JOIN agent.task_goal_revisions gr"
                     "   ON gr.tenant_id=t.tenant_id AND gr.task_id=t.id AND gr.revision=t.goal_revision"
-                    " WHERE t.tenant_id=%s AND t.owner_user_id=%s ORDER BY t.created_at DESC LIMIT %s",
-                    (s.tenant_id, s.user_id, bounded),
+                    f" WHERE {where_sql} ORDER BY t.created_at DESC LIMIT %s OFFSET %s",
+                    (*params, bounded, bounded_offset),
                 ).fetchall()
-                return [
+                items = [
                     {
                         "id": str(r["id"]),
                         "state": str(r["status_code"]),
@@ -1279,13 +1371,24 @@ def create_app(
                         "goalSummary": " ".join(redact_secrets(str(r["goal_text"] or "")).split())[:160],
                         "activeRunId": str(r["active_run_id"]) if r["active_run_id"] else None,
                         "runState": str(r["run_state"]) if r["run_state"] else None,
+                        "deadlineAt": r["deadline_at"].isoformat() if r["deadline_at"] is not None else None,
                         "createdAt": r["created_at"].isoformat(),
                         "updatedAt": r["updated_at"].isoformat(),
                     }
                     for r in rows
                 ]
+                has_more = (bounded_offset + len(items)) < total
+                return {
+                    "schemaVersion": "1.0",
+                    "items": items,
+                    "total": total,
+                    "limit": bounded,
+                    "offset": bounded_offset,
+                    "hasMore": has_more,
+                    "nextOffset": (bounded_offset + len(items)) if has_more else None,
+                }
 
-        return {"schemaVersion": "1.0", "items": await asyncio.to_thread(q)}
+        return await asyncio.to_thread(query_tasks)
 
     @app.get("/v1/browser/sessions")
     async def list_browser_sessions(s: S, limit: int = 50) -> dict[str, Any]:
