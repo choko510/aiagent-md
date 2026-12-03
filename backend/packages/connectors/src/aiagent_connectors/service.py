@@ -84,17 +84,24 @@ class ConnectorService:
             self.broker = VaultConnectorCredentialBroker(self.store, crypto)
         else:
             self.broker = RefusingConnectorCredentialBroker()
-        self.oauth: OAuthPkceFlowManager | None = (
-            OAuthPkceFlowManager(
-                self.store,
-                crypto,
-                self.broker,
-                client_configs=oauth_clients,
-                allowed_redirect_uris=allowed_redirect_uris,
-            )
-            if crypto is not None
-            else None
-        )
+        self._oauth_disabled_reason: str | None = None
+        if crypto is None:
+            self.oauth: OAuthPkceFlowManager | None = None
+            self._oauth_disabled_reason = "CONNECTOR_VAULT_KEY_MISSING"
+        else:
+            try:
+                self.oauth = OAuthPkceFlowManager(
+                    self.store,
+                    crypto,
+                    self.broker,
+                    client_configs=oauth_clients,
+                    allowed_redirect_uris=allowed_redirect_uris,
+                )
+            except CredentialAccessError as exc:
+                if exc.code != "OAUTH_STATE_KEY_UNAVAILABLE":
+                    raise
+                self.oauth = None
+                self._oauth_disabled_reason = exc.code
         self.registry = registry or ConnectorRegistry(
             self.store,
             list(static_manifests) if static_manifests is not None else BUILTIN_STATIC_MANIFESTS,
@@ -451,7 +458,8 @@ class ConnectorService:
         requested_scopes: Sequence[str],
     ) -> dict[str, Any]:
         if self.oauth is None:
-            raise CredentialAccessError("UNAVAILABLE", "connector vault key unavailable", http_status=503)
+            code = self._oauth_disabled_reason or "UNAVAILABLE"
+            raise CredentialAccessError(code, "connector OAuth/vault key unavailable", http_status=503)
         manifest = self._find_manifest(scope, provider_id)
         return self.oauth.start_authorization(
             scope,
@@ -472,7 +480,8 @@ class ConnectorService:
         exchange_fn: Callable[[str, str, str, str], Awaitable[dict[str, Any]]] | None = None,
     ) -> ConnectionRecord:
         if self.oauth is None:
-            raise CredentialAccessError("UNAVAILABLE", "connector vault key unavailable", http_status=503)
+            err_code = self._oauth_disabled_reason or "UNAVAILABLE"
+            raise CredentialAccessError(err_code, "connector OAuth/vault key unavailable", http_status=503)
         manifest = self._find_manifest(scope, provider_id)
         eff_exchange = exchange_fn
         if eff_exchange is None and permit_issuer is not None and manifest.oauth_config is not None:

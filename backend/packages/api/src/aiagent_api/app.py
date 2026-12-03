@@ -653,6 +653,17 @@ def create_app(
             {"error": "INVALID_REQUEST", "fields": [".".join(map(str, x["loc"])) for x in e.errors()]}, status_code=422
         )
 
+    eff_sentinel = sentinel
+    if eff_sentinel is None:
+        _api_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT")
+        _api_sentinel_key = config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
+        if _api_sentinel_ep and _api_sentinel_key is not None:
+            from aiagent_core.rpc import RpcClient
+            from aiagent_gateways.sentinel_port import RpcSentinel
+
+            eff_sentinel = RpcSentinel(RpcClient(_api_sentinel_ep, "api", bytes.fromhex(_api_sentinel_key.reveal())))
+    eff_egress_proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip() or None
+
     def _skill_registry() -> Any:
         from aiagent_domain.tools import SKILLS_DIR
         from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
@@ -671,25 +682,28 @@ def create_app(
     def _skill_egress_for_scope(s: Scope) -> Any:
         if skill_egress is not None:
             return skill_egress
-        proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
-        if sentinel is None and not proxy:
+        if eff_sentinel is None and not eff_egress_proxy:
             return None
         from .marketplace_routes import SentinelMarketplaceEgress
 
-        return SentinelMarketplaceEgress(sentinel=sentinel, proxy_url=proxy, scope=s)
-
-    if skill_lifecycle_enabled():
-        from .skills import build_skills_router
-
-        app.include_router(
-            build_skills_router(
-                registry_factory=_skill_registry,
-                scope_dep=scope,
-                policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
-                enabled=skill_lifecycle_enabled,
-                egress_factory=_skill_egress_for_scope,
-            )
+        return SentinelMarketplaceEgress(
+            sentinel=eff_sentinel,
+            proxy_url=eff_egress_proxy or "",
+            scope=s,
+            allow_loopback_for_tests=allow_marketplace_loopback_for_tests,
         )
+
+    from .skills import build_skills_router
+
+    app.include_router(
+        build_skills_router(
+            registry_factory=_skill_registry,
+            scope_dep=scope,
+            policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
+            enabled=skill_lifecycle_enabled,
+            egress_factory=_skill_egress_for_scope,
+        )
+    )
 
     async def body_of(request: Request, model: Any) -> Any:
         raw = await request.body()
@@ -2823,26 +2837,20 @@ def create_app(
     from .connector_routes import register_connector_routes
 
     eff_connector_permit_issuer = connector_permit_issuer
-    if eff_connector_permit_issuer is None:
-        if sentinel is not None and hasattr(sentinel, "authorize_connector_control"):
-            from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
+    if (
+        eff_connector_permit_issuer is None
+        and eff_sentinel is not None
+        and hasattr(eff_sentinel, "authorize_connector_control")
+    ):
+        from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
 
-            eff_connector_permit_issuer = SentinelConnectorPermitIssuer(sentinel)
-        else:
-            conn_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT")
-            conn_sentinel_key = config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
-            if conn_sentinel_ep and conn_sentinel_key is not None:
-                from aiagent_core.rpc import RpcClient
-                from aiagent_gateways.sentinel_port import RpcSentinel, SentinelConnectorPermitIssuer
-
-                rpc_cli = RpcClient(conn_sentinel_ep, "api", bytes.fromhex(conn_sentinel_key.reveal()))
-                eff_connector_permit_issuer = SentinelConnectorPermitIssuer(RpcSentinel(rpc_cli))
+        eff_connector_permit_issuer = SentinelConnectorPermitIssuer(eff_sentinel)
 
     register_connector_routes(
         app,
         get_db=get_db,
         scope_dep=scope,
-        egress_proxy=egress_proxy,
+        egress_proxy=eff_egress_proxy,
         connector_service=connector_service,
         connector_transport=connector_transport,
         connector_permit_issuer=eff_connector_permit_issuer,
@@ -2892,8 +2900,8 @@ def create_app(
         app,
         get_db=get_db,
         scope_dep=scope,
-        sentinel=sentinel,
-        egress_proxy=egress_proxy,
+        sentinel=eff_sentinel,
+        egress_proxy=eff_egress_proxy,
         marketplace_transport=marketplace_transport,
         skill_egress=skill_egress,
         skill_registry_factory=_skill_registry,

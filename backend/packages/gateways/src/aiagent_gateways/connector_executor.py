@@ -46,6 +46,7 @@ class ConnectorToolExecutor:
         store: ConnectorStore | None = None,
         static_manifests: tuple[ConnectorManifest, ...] = BUILTIN_STATIC_MANIFESTS,
         sentinel: Any = None,
+        allow_insecure_for_tests: bool = False,
     ) -> None:
         self.db = db
         self.sentinel = sentinel
@@ -56,6 +57,7 @@ class ConnectorToolExecutor:
             crypto=eff_crypto,
             transport=ForwardProxyConnectorTransport(proxy_url=proxy_url),
             static_manifests=static_manifests,
+            allow_insecure_for_tests=allow_insecure_for_tests,
         )
         self.context: dict[str, dict[str, Any]] = {}
 

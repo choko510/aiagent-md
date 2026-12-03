@@ -350,6 +350,8 @@ export default function ConsoleView({
   const [deviceUnknownCount, setDeviceUnknownCount] = useState(0);
   const [connectorsEnabled, setConnectorsEnabled] = useState(false);
   const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
+  const [connectorsVaultConfigured, setConnectorsVaultConfigured] = useState(true);
+  const [connectorsVaultDisabledReason, setConnectorsVaultDisabledReason] = useState<string | null>(null);
   const [connectorsOAuthEnabled, setConnectorsOAuthEnabled] = useState(false);
   const [connectorsOAuthDisabledReason, setConnectorsOAuthDisabledReason] = useState<string | null>(null);
   const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
@@ -498,6 +500,8 @@ export default function ConsoleView({
     setDeviceUnknownCount(0);
     setConnectorsEnabled(false);
     setConnectorsDisabledReason(null);
+    setConnectorsVaultConfigured(true);
+    setConnectorsVaultDisabledReason(null);
     setConnectorsOAuthEnabled(false);
     setConnectorsOAuthDisabledReason(null);
     setConnectorProviders([]);
@@ -593,6 +597,8 @@ export default function ConsoleView({
           if (isStale()) return;
           setConnectorsEnabled(Boolean(connRes.enabled));
           setConnectorsDisabledReason(connRes.reason ?? null);
+          setConnectorsVaultConfigured(connRes.vaultConfigured ?? true);
+          setConnectorsVaultDisabledReason(connRes.vaultDisabledReason ?? null);
           setConnectorsOAuthEnabled(Boolean(connRes.oauthEnabled));
           setConnectorsOAuthDisabledReason(connRes.oauthDisabledReason ?? null);
           setConnectorProviders(Array.isArray(connRes.providers) ? connRes.providers : []);
@@ -1945,6 +1951,8 @@ export default function ConsoleView({
                   busy={busy}
                   enabled={connectorsEnabled}
                   disabledReason={connectorsDisabledReason}
+                  vaultConfigured={connectorsVaultConfigured}
+                  vaultDisabledReason={connectorsVaultDisabledReason}
                   oauthEnabled={connectorsOAuthEnabled}
                   oauthDisabledReason={connectorsOAuthDisabledReason}
                   providers={connectorProviders}

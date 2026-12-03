@@ -50,37 +50,34 @@ class DiscoveryResult:
     server_version: str
 
 
+@dataclass(frozen=True)
+class DescriptorScanResult:
+    descriptors: tuple[ToolDescriptor, ...]
+    pages: int
+    bytes: int
+    protocol_revision: str
+    server_name: str
+    server_version: str
+
+
 class GenerationMarker(Protocol):
     """Monotonic counter bumped by `notifications/tools/list_changed` and provider invalidation."""
 
     def __call__(self) -> int: ...
 
 
-async def discover_tools(
+async def discover_descriptors(
     *,
-    provider: ProviderConfig,
     session: TransportSession,
-    policy: PolicySet,
-    generation: int,
     limits: AdapterLimits,
     generation_marker: GenerationMarker,
     started_at_generation: int | None = None,
-) -> DiscoveryResult:
-    if generation < 1:
-        raise McpError(ErrorCode.BINDING_MISMATCH, "generation_must_be_positive")
-    if not policy.matches_scope(
-        provider_id=provider.provider_id,
-        tenant_id=provider.tenant_id,
-        owner_user_id=provider.owner_user_id,
-    ):
-        raise McpError(ErrorCode.POLICY_DENIED, "policy_scope_mismatch")
-    if policy.revision != provider.policy_revision:
-        raise McpError(ErrorCode.POLICY_DENIED, "policy_revision_mismatch")
+) -> DescriptorScanResult:
+    """Bounded, all-or-nothing paginated `tools/list` returning validated `ToolDescriptor` objects only."""
     start_marker = generation_marker() if started_at_generation is None else started_at_generation
     seen_cursors: set[str] = set()
     seen_names: set[str] = set()
-    pending: list[PendingTool] = []
-    entries: list[ToolEntry] = []
+    descriptors: list[ToolDescriptor] = []
     pages = 0
     total_bytes = 0
     cursor: str | None = None
@@ -106,26 +103,7 @@ async def discover_tools(
             if descriptor.source_name in seen_names:
                 raise McpError(ErrorCode.DUPLICATE_TOOL_NAME, descriptor.source_name[:64])
             seen_names.add(descriptor.source_name)
-            decision = policy.decide(descriptor)
-            if decision.reason in ("provider_mismatch", "scope_mismatch"):
-                # A policy record transplanted across provider/tenant/owner is a configuration
-                # error, not a tool that merely needs review. Fail the scan closed.
-                raise McpError(ErrorCode.POLICY_DENIED, f"policy_{decision.reason}")
-            if decision.policy is None:
-                pending.append(PendingTool(descriptor.source_name, decision.reason))
-                continue
-            entry = build_entry(
-                descriptor=descriptor,
-                provider_id=provider.provider_id,
-                tenant_id=provider.tenant_id,
-                owner_user_id=provider.owner_user_id,
-                risk_class=decision.policy.risk_class,
-                approval_required=decision.policy.approval_required,
-                policy_revision=policy.revision,
-                credential_version=provider.credential_version,
-                generation=generation,
-            )
-            entries.append(entry)
+            descriptors.append(descriptor)
 
         next_cursor = page.next_cursor
         if next_cursor is None:
@@ -139,6 +117,69 @@ async def discover_tools(
 
     if generation_marker() != start_marker:
         raise McpError(ErrorCode.LIST_CHANGED_DURING_DISCOVERY, "tools_list_changed_during_discovery")
+    return DescriptorScanResult(
+        descriptors=tuple(descriptors),
+        pages=pages,
+        bytes=total_bytes,
+        protocol_revision=session.protocol_revision,
+        server_name=session.server_name,
+        server_version=session.server_version,
+    )
+
+
+async def discover_tools(
+    *,
+    provider: ProviderConfig,
+    session: TransportSession,
+    policy: PolicySet,
+    generation: int,
+    limits: AdapterLimits,
+    generation_marker: GenerationMarker,
+    started_at_generation: int | None = None,
+) -> DiscoveryResult:
+    if generation < 1:
+        raise McpError(ErrorCode.BINDING_MISMATCH, "generation_must_be_positive")
+    if not policy.matches_scope(
+        provider_id=provider.provider_id,
+        tenant_id=provider.tenant_id,
+        owner_user_id=provider.owner_user_id,
+    ):
+        raise McpError(ErrorCode.POLICY_DENIED, "policy_scope_mismatch")
+    if policy.revision != provider.policy_revision:
+        raise McpError(ErrorCode.POLICY_DENIED, "policy_revision_mismatch")
+
+    scan = await discover_descriptors(
+        session=session,
+        limits=limits,
+        generation_marker=generation_marker,
+        started_at_generation=started_at_generation,
+    )
+    pending: list[PendingTool] = []
+    entries: list[ToolEntry] = []
+    seen_names: set[str] = set()
+    for descriptor in scan.descriptors:
+        seen_names.add(descriptor.source_name)
+        decision = policy.decide(descriptor)
+        if decision.reason in ("provider_mismatch", "scope_mismatch"):
+            # A policy record transplanted across provider/tenant/owner is a configuration
+            # error, not a tool that merely needs review. Fail the scan closed.
+            raise McpError(ErrorCode.POLICY_DENIED, f"policy_{decision.reason}")
+        if decision.policy is None:
+            pending.append(PendingTool(descriptor.source_name, decision.reason))
+            continue
+        entry = build_entry(
+            descriptor=descriptor,
+            provider_id=provider.provider_id,
+            tenant_id=provider.tenant_id,
+            owner_user_id=provider.owner_user_id,
+            risk_class=decision.policy.risk_class,
+            approval_required=decision.policy.approval_required,
+            policy_revision=policy.revision,
+            credential_version=provider.credential_version,
+            generation=generation,
+        )
+        entries.append(entry)
+
     # Provider-scoped aliases are unique iff the source names are: verify before publishing.
     aliases = [e.alias for e in entries]
     if len(set(aliases)) != len(aliases):
@@ -148,11 +189,11 @@ async def discover_tools(
         entries=tuple(entries),
         pending=tuple(pending),
         missing_allowlisted=missing,
-        pages=pages,
-        bytes=total_bytes,
-        protocol_revision=session.protocol_revision,
-        server_name=session.server_name,
-        server_version=session.server_version,
+        pages=scan.pages,
+        bytes=scan.bytes,
+        protocol_revision=scan.protocol_revision,
+        server_name=scan.server_name,
+        server_version=scan.server_version,
     )
 
 
