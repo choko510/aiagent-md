@@ -20,11 +20,12 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from aiagent_context.models import SafeStop, Scope, forbid_secrets
+from aiagent_context.models import SafeStop, Scope, forbid_secrets, utc_instant
 
 from .retrieval import MemoryRecord, SemanticCandidate
 
@@ -491,6 +492,7 @@ class Mem0SemanticAdapter:
         source_epoch: int,
         restore_incarnation: int | None = None,
         deadline_ms: int = 1500,
+        now: datetime | None = None,
     ) -> str:
         """Index one canonical active MemoryRecord via Mem0 EmbeddingBase + VectorStoreBase (no plaintext stored)."""
         allowed, reason = semantic_memory_availability_decision()
@@ -498,6 +500,8 @@ class Mem0SemanticAdapter:
             raise SafeStop(reason)
         if record.status != "active":
             raise SafeStop("MEMORY_NOT_ACTIVE")
+        if now is not None and utc_instant(record.expires_at) <= now:
+            raise SafeStop("MEMORY_EXPIRED")
         forbid_secrets(record.text)
         embedder = create_mem0_embedder(
             self._embedding_port,

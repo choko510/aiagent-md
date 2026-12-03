@@ -163,6 +163,18 @@ def _apply(
             " updated_at=now() WHERE singleton AND covered_revocation_generation <= %s",
             (last_revocation, last_revocation_head, last_revocation),
         )
+    vec_tbl = c.execute("SELECT to_regclass('agent.memory_semantic_vectors') AS tbl").fetchone()
+    if vec_tbl is not None and vec_tbl["tbl"] is not None:
+        # Purge stale pre-restore incarnation vectors and any vectors whose canonical row is now revoked.
+        c.execute(
+            "DELETE FROM agent.memory_semantic_vectors v"
+            " WHERE v.restore_incarnation < %s"
+            "    OR EXISTS ("
+            "      SELECT 1 FROM agent.memory_records m"
+            "       WHERE m.tenant_id = v.tenant_id AND m.id = v.memory_id AND m.revoked_at IS NOT NULL"
+            "    )",
+            (incarnation,),
+        )
     c.execute(
         "INSERT INTO agent.memory_restore_state(restore_incarnation,external_generation,tombstone_chain_head,"
         " observed_at,reconciled_by) VALUES (%s,%s,%s,%s,%s)"

@@ -392,11 +392,15 @@ export type MemoryItem = {
 
 export type MemoryRevisionItem = {
   revision: number;
+  changeKind?: string;
   recipient: string;
-  observedAt: string;
+  consentBasis?: string;
+  observedAt?: string;
   expiresAt: string;
-  revokedAt: string | null;
-  editedAt: string;
+  revokedAt?: string | null;
+  actorUserId?: string;
+  recordedAt?: string;
+  editedAt?: string;
 };
 
 export type ConsentItem = {
@@ -424,9 +428,15 @@ export type SemanticMemoryStatus = {
   profile: string;
   productionGate: string;
   pgvectorAvailable: boolean;
+  retrievalMode?: string;
+  workerWiredInModelGateway?: boolean;
+  externalBackgroundEmbeddingEnabled?: boolean;
+  externalBackgroundEmbeddingPolicy?: string;
   provider: string;
   embeddingModelVersion: string;
   embeddingDimensions: number;
+  previousModelVersions?: string[];
+  reindexRequired?: boolean;
   consentGranted: boolean;
   cursor: {
     status: string;
