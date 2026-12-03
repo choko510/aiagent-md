@@ -2,25 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import os
 import re
 import socket
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
-from zoneinfo import ZoneInfo
 
 from .change_adapters import (
     DefaultObservationProjectionAdapter,
     ObservationProjectionPort,
     redact_source_url,
 )
-from .change_intelligence import ChangePolicy, ChangeSeriesKey, ChangeSnapshot
+from .change_intelligence import ChangePolicy, ChangeSeriesKey, ChangeSnapshot, parse_utc_iso
 from .change_store import PostgresChangeStore
-from .watch import DailyWatch, local_slot
+from .watch import CATCHUP_POLICIES, DEFAULT_GRACE_SECONDS, MAX_CATCHUP_CAP, DailyWatch, due_watch_slots
 
 if TYPE_CHECKING:
     from aiagent_core.db import Database
@@ -120,6 +121,256 @@ class WatchTickReport:
     ran_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+def _run_coro_sync(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+class WexWatchObservationCollector:
+    """Fetches Watch targetUrl via SSRF-safe HTTP transport and extracts canonical WEX observations."""
+
+    def __init__(
+        self,
+        *,
+        db: Database | None = None,
+        proxy: str | None = None,
+        allow_private_addrs: frozenset[str] = frozenset(),
+        fetch_fn: Callable[[str], Awaitable[Any]] | None = None,
+        artifact_store: Any | None = None,
+        extraction_service: Any | None = None,
+        timeout_s: float = 15.0,
+    ) -> None:
+        self._db = db
+        self._proxy = proxy
+        self._allow_private = allow_private_addrs
+        self._fetch_fn = fetch_fn
+        self._artifact_store = artifact_store
+        self._extraction_service = extraction_service
+        self._timeout_s = max(1.0, min(float(timeout_s), 30.0))
+
+    def _ensure_wex(self) -> tuple[Any, Any]:
+        from aiagent_web_extraction.service import (
+            InMemoryWebArtifactStore,
+            PostgresWebArtifactStore,
+            WebExtractionService,
+            load_web_artifact_key_ring,
+        )
+        from aiagent_web_extraction.worker import SubprocessWebExtractionWorker
+
+        if self._extraction_service is not None:
+            return self._extraction_service, self._extraction_service.store
+
+        store = self._artifact_store
+        if store is None:
+            use_pg = False
+            if self._db is not None and hasattr(self._db, "conn"):
+                try:
+                    with self._db.conn() as c:
+                        row = c.execute(
+                            "SELECT has_table_privilege(current_user, 'agent.web_extraction_artifacts', 'INSERT') AS ok"
+                        ).fetchone()
+                        use_pg = bool(row and row["ok"])
+                except Exception:
+                    use_pg = False
+            if use_pg:
+                store = PostgresWebArtifactStore(
+                    self._db,
+                    key_ring=load_web_artifact_key_ring(profile=_core_profile()),
+                )
+            else:
+                store = InMemoryWebArtifactStore()
+        self._artifact_store = store
+        self._extraction_service = WebExtractionService(store=store, worker=SubprocessWebExtractionWorker())
+        return self._extraction_service, store
+
+    async def _fetch_url(self, target_url: str) -> Any:
+        if self._fetch_fn is not None:
+            return await self._fetch_fn(target_url)
+        from aiagent_gateways.web_fetch import safe_http_get
+
+        return await safe_http_get(
+            target_url,
+            proxy=self._proxy,
+            allow_private_addrs=self._allow_private,
+            timeout_s=self._timeout_s,
+            raise_on_http_error=False,
+        )
+
+    def collect(
+        self,
+        *,
+        tenant_id: str,
+        watch: Mapping[str, Any],
+        slot_iso: str,
+        task_id: str,
+        run_id: str,
+        now: datetime,
+    ) -> Mapping[str, Any] | None:
+        del run_id
+        ok_watch, _ = watch_auto_dispatch_availability_decision(profile=_core_profile())
+        if not ok_watch:
+            return None
+
+        target_url = str(watch.get("target_url") or "").strip()
+        if not target_url:
+            return None
+
+        from aiagent_web_extraction.service import web_extraction_availability_decision
+
+        wex_ok, wex_reason = web_extraction_availability_decision(profile=_core_profile())
+        if not wex_ok:
+            return {
+                "observationId": f"wex-off-{task_id}",
+                "status": "unavailable",
+                "errorCode": wex_reason,
+                "retrievedAt": now.astimezone(UTC).isoformat(),
+                "provenanceKind": "SERVER_FETCH",
+                "taskSucceeded": False,
+            }
+
+        src_cfg = dict(watch.get("source_config_json") or {})
+        spec = dict(watch.get("extraction_spec_json") or {})
+        wid_raw = str(watch.get("watch_id") or "")
+        obs_id = f"obs-{hashlib.sha256(f'{wid_raw}|{slot_iso}|{task_id}'.encode()).hexdigest()[:20]}"
+
+        try:
+            resp = _run_coro_sync(self._fetch_url(target_url))
+        except Exception as exc:
+            err_code = getattr(exc, "code", None) or type(exc).__name__
+            return {
+                "observationId": obs_id,
+                "status": "unavailable",
+                "errorCode": str(err_code)[:64],
+                "retrievedAt": now.astimezone(UTC).isoformat(),
+                "provenanceKind": "SERVER_FETCH",
+                "taskSucceeded": False,
+            }
+
+        status_code = int(getattr(resp, "status", 0))
+        if status_code == 304:
+            return {
+                "observationId": obs_id,
+                "status": "not_modified",
+                "etagHash": str(getattr(resp, "content_sha256", "") or "") or None,
+                "retrievedAt": now.astimezone(UTC).isoformat(),
+                "provenanceKind": "SERVER_FETCH",
+                "taskSucceeded": True,
+            }
+        if status_code in (401, 403):
+            return {
+                "observationId": obs_id,
+                "status": "unauthorized",
+                "errorCode": f"HTTP_{status_code}",
+                "retrievedAt": now.astimezone(UTC).isoformat(),
+                "provenanceKind": "SERVER_FETCH",
+                "taskSucceeded": False,
+            }
+        if status_code < 200 or status_code >= 300:
+            return {
+                "observationId": obs_id,
+                "status": "unavailable",
+                "errorCode": f"HTTP_{status_code}" if status_code else "FETCH_FAILED",
+                "retrievedAt": now.astimezone(UTC).isoformat(),
+                "provenanceKind": "SERVER_FETCH",
+                "taskSucceeded": False,
+            }
+
+        try:
+            from aiagent_web_extraction.adapters import from_http_fetch_response
+            from aiagent_web_extraction.contracts import ExpectedFieldSpec, SelectorQuery
+            from aiagent_web_extraction.service import OwnerPrincipal
+
+            svc, store = self._ensure_wex()
+            principal = OwnerPrincipal(
+                tenant_id=tenant_id,
+                owner_user_id=str(watch["owner_user_id"]),
+                workspace_id=str(watch["workspace_id"]),
+            )
+            req = from_http_fetch_response(resp, provenance_kind="SERVER_FETCH")
+            stored = svc.register_artifact(principal, req.artifact)
+            expected_fields = tuple(
+                ExpectedFieldSpec.from_dict(item)
+                for item in (spec.get("expectedFields") or ())
+                if isinstance(item, dict)
+            )
+            selectors = tuple(
+                SelectorQuery.from_dict(item) for item in (spec.get("selectors") or ()) if isinstance(item, dict)
+            )
+            result = svc.extract_artifact(
+                principal,
+                stored.artifact_id,
+                expected_fields=expected_fields,
+                selectors=selectors,
+                locale_hint=str(src_cfg.get("locale") or "ja-JP"),
+                timezone_hint=str(watch.get("timezone_id") or "UTC"),
+            )
+        except Exception as exc:
+            err_code = getattr(exc, "code", None) or type(exc).__name__
+            return {
+                "observationId": obs_id,
+                "status": "extraction_failed",
+                "errorCode": str(err_code)[:64],
+                "retrievedAt": now.astimezone(UTC).isoformat(),
+                "provenanceKind": "SERVER_FETCH",
+                "taskSucceeded": True,
+            }
+
+        return {
+            "observationId": obs_id,
+            "workspaceId": str(watch["workspace_id"]),
+            "wexExtractResult": result,
+            "wexStoredArtifact": stored,
+            "wexStore": store,
+            "wexArtifactId": stored.artifact_id,
+            "policy": dict(watch.get("change_policy_json") or {}),
+            "targetId": src_cfg.get("targetId") or f"watch:{watch['watch_id']}",
+            "locale": src_cfg.get("locale") or "ja-JP",
+            "region": src_cfg.get("region") or "JP",
+            "currency": src_cfg.get("currency") or "JPY",
+            "condition": src_cfg.get("condition") or "default",
+            "sessionProfile": src_cfg.get("sessionProfile") or "anonymous",
+            "extractorRevision": spec.get("extractorRevision") or "v1",
+            "taskSucceeded": True,
+        }
+
+
+def build_default_watch_collector(db: Database | None = None) -> tuple[WatchObservationCollector | None, str]:
+    """Construct WexWatchObservationCollector only when non-prod flags & fetch/extraction dependencies exist."""
+    prof = _core_profile()
+    ok, reason = watch_auto_dispatch_availability_decision(profile=prof)
+    if not ok:
+        return None, reason
+    try:
+        from aiagent_web_extraction.service import web_extraction_availability_decision
+    except ImportError:
+        return None, "WATCH_OBSERVATION_COLLECTOR_UNWIRED"
+    wex_ok, wex_reason = web_extraction_availability_decision(profile=prof)
+    if not wex_ok:
+        return None, wex_reason
+
+    proxy = os.environ.get("AIAGENT_EGRESS_PROXY", "").strip() or None
+    if proxy and not (
+        os.environ.get("AIAGENT_SENTINEL_ENDPOINT", "").strip()
+        and (
+            os.environ.get("AIAGENT_API_SENTINEL_RPC_KEY", "").strip()
+            or os.environ.get("AIAGENT_API_SENTINEL_RPC_KEY_FILE", "").strip()
+            or os.environ.get("AIAGENT_SENTINEL_CLIENT_KEY", "").strip()
+            or os.environ.get("AIAGENT_SENTINEL_CLIENT_KEY_FILE", "").strip()
+        )
+    ):
+        return None, "WATCH_EGRESS_PERMIT_UNWIRED"
+
+    raw_allow = os.environ.get("AIAGENT_WEB_FETCH_ALLOW_PRIVATE", "")
+    allow_priv = frozenset(part.strip() for part in raw_allow.split(",") if part.strip())
+    return WexWatchObservationCollector(db=db, proxy=proxy, allow_private_addrs=allow_priv), "OK"
+
+
 class WatchRunner:
     """Claims due scheduled Watch slots, creates bounded Tasks, and evaluates server Observations atomically."""
 
@@ -133,6 +384,7 @@ class WatchRunner:
         collector: WatchObservationCollector | None = None,
         batch_size: int = 20,
         heartbeat_role: str = "relay",
+        governor: Any | None = None,
     ) -> None:
         self._db = db
         self.worker_id = worker_id or f"watch-runner:{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -142,8 +394,13 @@ class WatchRunner:
         self.observation_collector_wired: bool = self._collector is not None
         self.batch_size = max(1, min(int(batch_size), 100))
         self.heartbeat_role = heartbeat_role if heartbeat_role in ("api", "relay", "worker", "test") else "relay"
+        self._governor = governor
         self._processed_total = 0
         self._error_total = 0
+
+    def mark_started(self) -> None:
+        mode = "running" if self._collector is not None else "manual_only"
+        self._record_health(mode=mode, last_poll_at=None, stopped_at=None, last_error=None)
 
     def _record_health(
         self,
@@ -200,6 +457,11 @@ class WatchRunner:
             return WatchTickReport(skipped_reason=reason)
 
         eval_now_fallback = (now or datetime.now(UTC)).astimezone(UTC)
+        if self._governor is not None:
+            can_claim, claim_reason = self._governor.can_claim()
+            if not can_claim:
+                self._record_health(mode="degraded", last_poll_at=eval_now_fallback, last_error=claim_reason)
+                return WatchTickReport(skipped_reason=claim_reason, ran_at=eval_now_fallback)
         claimed = 0
         tasks_created = 0
         evaluated = 0
@@ -284,6 +546,22 @@ class WatchRunner:
                 if not control.scope_active(c, tenant_id, owner_id, ws_id):
                     continue
 
+                src_cfg = dict(w.get("source_config_json") or {})
+                lifecycle = str(src_cfg.get("lifecycleState") or "active").strip().lower()
+                if lifecycle in ("paused", "retired"):
+                    continue
+                if src_cfg.get("consentGranted") is False:
+                    continue
+                expires_at: datetime | None = None
+                if src_cfg.get("expiresAt"):
+                    try:
+                        expires_at = parse_utc_iso(str(src_cfg["expiresAt"]), field_name="expiresAt")
+                    except Exception as exc:
+                        _LOG.warning("watch %s invalid expiresAt: %s", wid, type(exc).__name__)
+                        continue
+                    if eval_now > expires_at:
+                        continue
+
                 dw = DailyWatch(
                     watch_id=wid,
                     tenant_id=tenant_id,
@@ -294,17 +572,49 @@ class WatchRunner:
                     start_utc=w["start_utc"].isoformat().replace("+00:00", "Z"),
                     max_occurrences=int(w["max_occurrences"]),
                 )
-                day = eval_now.astimezone(ZoneInfo(dw.timezone_id)).date()
-                slot = local_slot(day, dw)
-                start_dt = w["start_utc"].astimezone(UTC)
-                if slot is None or not (start_dt <= slot <= eval_now):
+                last_row = c.execute(
+                    "SELECT slot_iso FROM agent.automation_watch_slots"
+                    " WHERE tenant_id=%s AND watch_id=%s ORDER BY created_at DESC LIMIT 1",
+                    (tenant_id, wid),
+                ).fetchone()
+                last_slot_dt: datetime | None = None
+                if last_row is not None and last_row.get("slot_iso"):
+                    try:
+                        last_slot_dt = parse_utc_iso(str(last_row["slot_iso"]), field_name="slot_iso")
+                    except Exception:
+                        last_slot_dt = None
+
+                catchup_policy = str(src_cfg.get("catchupPolicy") or "latest")
+                if catchup_policy not in CATCHUP_POLICIES:
+                    catchup_policy = "latest"
+                raw_mc = src_cfg.get("maxCatchup", 1)
+                max_catchup = max(1, min(int(raw_mc) if isinstance(raw_mc, int) else 1, MAX_CATCHUP_CAP))
+                raw_gr = src_cfg.get("graceSeconds", DEFAULT_GRACE_SECONDS)
+                grace_s = max(0, int(raw_gr) if isinstance(raw_gr, int) else DEFAULT_GRACE_SECONDS)
+                raw_iv = src_cfg.get("intervalMinutes")
+                interval_m = int(raw_iv) if isinstance(raw_iv, int) and not isinstance(raw_iv, bool) else None
+
+                due_slots = due_watch_slots(
+                    dw,
+                    eval_now,
+                    catchup_policy=catchup_policy,
+                    max_catchup=max_catchup,
+                    grace_seconds=grace_s,
+                    interval_minutes=interval_m,
+                    expires_at=expires_at,
+                    last_slot=last_slot_dt,
+                )
+                if not due_slots:
                     continue
 
-                # Enforce max 1 active non-terminal Task per watch (WAT-016).
+                # Enforce max 1 active non-terminal Watch Task whose slot is not yet decided (WAT-016).
                 active_task = c.execute(
-                    "SELECT 1 FROM agent.tasks"
-                    " WHERE tenant_id=%s AND trigger_key LIKE %s"
-                    " AND status_code NOT IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED','EXPIRED','BUDGET_EXHAUSTED')"
+                    "SELECT 1 FROM agent.tasks t"
+                    " LEFT JOIN agent.automation_watch_slots s"
+                    "   ON s.tenant_id = t.tenant_id AND s.task_id = t.id"
+                    " WHERE t.tenant_id=%s AND t.trigger_key LIKE %s"
+                    " AND t.status_code NOT IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED','EXPIRED','BUDGET_EXHAUSTED')"
+                    " AND (s.task_id IS NULL OR s.decision_id IS NULL)"
                     " LIMIT 1",
                     (tenant_id, f"watch:{tenant_id}:{wid}:%"),
                 ).fetchone()
@@ -316,89 +626,93 @@ class WatchRunner:
                     (tenant_id, wid),
                 ).fetchone()
                 assert cnt_row is not None
-                if int(cnt_row["n"]) >= dw.max_occurrences:
+                used_occ = int(cnt_row["n"])
+                if used_occ >= dw.max_occurrences:
                     continue
 
-                slot_iso = slot.isoformat()
-                dedupe_key = f"watch:{tenant_id}:{wid}:r{dw.revision}:{slot_iso}"
-                ins = c.execute(
-                    "INSERT INTO agent.automation_watch_slots(tenant_id, watch_id, slot_iso, dedupe_key, status)"
-                    " VALUES (%s,%s,%s,%s,'PENDING') ON CONFLICT DO NOTHING RETURNING slot_iso",
-                    (tenant_id, wid, slot_iso, dedupe_key),
-                ).fetchone()
-                if ins is None:
-                    continue
-                claimed += 1
+                for slot in due_slots:
+                    if used_occ >= dw.max_occurrences:
+                        break
+                    slot_iso = slot.isoformat()
+                    dedupe_key = f"watch:{tenant_id}:{wid}:r{dw.revision}:{slot_iso}"
+                    ins = c.execute(
+                        "INSERT INTO agent.automation_watch_slots(tenant_id, watch_id, slot_iso, dedupe_key, status)"
+                        " VALUES (%s,%s,%s,%s,'PENDING') ON CONFLICT DO NOTHING RETURNING slot_iso",
+                        (tenant_id, wid, slot_iso, dedupe_key),
+                    ).fetchone()
+                    if ins is None:
+                        continue
+                    claimed += 1
+                    used_occ += 1
 
-                # Idempotency check if task already minted for this dedupe_key
-                existing_task = c.execute(
-                    "SELECT id, active_run_id FROM agent.tasks WHERE tenant_id=%s AND trigger_key=%s",
-                    (tenant_id, dedupe_key),
-                ).fetchone()
-                if existing_task is None:
-                    src_cfg = dict(w.get("source_config_json") or {})
-                    prof = str(w.get("profile_code") or "default")
-                    if prof not in _ALLOWED_WATCH_PROFILES:
-                        prof = "default"
-                    goal = build_watch_task_goal(
-                        watch_id=wid,
-                        revision=dw.revision,
-                        slot_iso=slot_iso,
-                        target_url=w.get("target_url"),
-                        source_config=src_cfg,
-                    )
-                    token_budget = int(src_cfg.get("tokenBudget", 4096))
-                    max_model_calls = int(src_cfg.get("maxModelCalls", 2))
-                    max_tool_calls = int(src_cfg.get("maxToolCalls", 4))
-                    created = commands.create_task_tx(
-                        c,
-                        tenant_id=tenant_id,
-                        owner_user_id=owner_id,
-                        workspace_id=ws_id,
-                        goal=goal,
-                        profile=prof,
-                        actor={"type": "service", "id": "watch_runner"},
-                        trigger_key=dedupe_key,
-                        token_budget=max(1, min(token_budget, 200_000)),
-                        max_model_calls=max(1, min(max_model_calls, 20)),
-                        max_tool_calls=max(1, min(max_tool_calls, 30)),
-                    )
-                    task_id = created["taskId"]
-                    run_id: str | None = created["runId"]
-                    tasks_created += 1
-                else:
-                    task_id = str(existing_task["id"])
-                    run_id = str(existing_task["active_run_id"]) if existing_task.get("active_run_id") else None
-
-                c.execute(
-                    "UPDATE agent.automation_watch_slots SET status='SENT', task_id=%s, run_id=%s"
-                    " WHERE tenant_id=%s AND watch_id=%s AND slot_iso=%s",
-                    (task_id, run_id, tenant_id, wid, slot_iso),
-                )
-
-                if self._collector is not None and run_id is not None:
-                    obs_payload = self._collector.collect(
-                        tenant_id=tenant_id,
-                        watch=dict(w),
-                        slot_iso=slot_iso,
-                        task_id=task_id,
-                        run_id=run_id,
-                        now=eval_now,
-                    )
-                    if obs_payload is not None:
-                        res = self.ingest_server_observation_tx(
+                    # Idempotency check if task already minted for this dedupe_key
+                    existing_task = c.execute(
+                        "SELECT id, active_run_id FROM agent.tasks WHERE tenant_id=%s AND trigger_key=%s",
+                        (tenant_id, dedupe_key),
+                    ).fetchone()
+                    if existing_task is None:
+                        prof = str(w.get("profile_code") or "default")
+                        if prof not in _ALLOWED_WATCH_PROFILES:
+                            prof = "default"
+                        goal = build_watch_task_goal(
+                            watch_id=wid,
+                            revision=dw.revision,
+                            slot_iso=slot_iso,
+                            target_url=w.get("target_url"),
+                            source_config=src_cfg,
+                        )
+                        token_budget = int(src_cfg.get("tokenBudget", 4096))
+                        max_model_calls = int(src_cfg.get("maxModelCalls", 2))
+                        max_tool_calls = int(src_cfg.get("maxToolCalls", 4))
+                        created = commands.create_task_tx(
                             c,
                             tenant_id=tenant_id,
-                            watch_id=wid,
-                            payload=obs_payload,
+                            owner_user_id=owner_id,
+                            workspace_id=ws_id,
+                            goal=goal,
+                            profile=prof,
+                            actor={"type": "service", "id": "watch_runner"},
+                            trigger_key=dedupe_key,
+                            token_budget=max(1, min(token_budget, 200_000)),
+                            max_model_calls=max(1, min(max_model_calls, 20)),
+                            max_tool_calls=max(1, min(max_tool_calls, 30)),
+                        )
+                        task_id = created["taskId"]
+                        run_id: str | None = created["runId"]
+                        tasks_created += 1
+                    else:
+                        task_id = str(existing_task["id"])
+                        run_id = str(existing_task["active_run_id"]) if existing_task.get("active_run_id") else None
+
+                    c.execute(
+                        "UPDATE agent.automation_watch_slots SET status='SENT', task_id=%s, run_id=%s"
+                        " WHERE tenant_id=%s AND watch_id=%s AND slot_iso=%s",
+                        (task_id, run_id, tenant_id, wid, slot_iso),
+                    )
+
+                    if self._collector is not None and run_id is not None:
+                        obs_payload = self._collector.collect(
+                            tenant_id=tenant_id,
+                            watch=dict(w),
+                            slot_iso=slot_iso,
                             task_id=task_id,
                             run_id=run_id,
-                            slot_iso=slot_iso,
-                            task_succeeded=bool(obs_payload.get("taskSucceeded", True)),
                             now=eval_now,
                         )
-                        evaluated += 1
-                        notifs += len(res.get("notifications") or ())
+                        if obs_payload is not None:
+                            res = self.ingest_server_observation_tx(
+                                c,
+                                tenant_id=tenant_id,
+                                watch_id=wid,
+                                payload=obs_payload,
+                                task_id=task_id,
+                                run_id=run_id,
+                                slot_iso=slot_iso,
+                                task_succeeded=bool(obs_payload.get("taskSucceeded", True)),
+                                now=eval_now,
+                            )
+                            evaluated += 1
+                            notifs += len(res.get("notifications") or ())
 
             # Reconcile failed/cancelled/expired/budget_exhausted watch tasks whose slot has no decision yet.
             failed_slots = c.execute(
@@ -588,6 +902,8 @@ __all__ = [
     "WatchObservationCollector",
     "WatchRunner",
     "WatchTickReport",
+    "WexWatchObservationCollector",
+    "build_default_watch_collector",
     "build_watch_task_goal",
     "watch_auto_dispatch_availability_decision",
     "watch_auto_dispatch_enabled",
