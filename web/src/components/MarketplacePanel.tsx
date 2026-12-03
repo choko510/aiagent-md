@@ -9,6 +9,7 @@ import {
   type MarketplaceListResponse,
   type MarketplaceStatusResponse,
   type MarketplaceWarning,
+  type McpDiscoverResponse,
   type McpProviderItem,
   type SkillFileEntry,
   type SkillInstallationWire,
@@ -70,7 +71,7 @@ export default function MarketplacePanel({
   const [detailLoading, setDetailLoading] = useState(false);
 
   const [activeJob, setActiveJob] = useState<MarketplaceJob | null>(null);
-  const [asyncStage, setAsyncStage] = useState(true);
+  const [asyncStage] = useState(false);
   const [stagedRelease, setStagedRelease] = useState<SkillReleaseWire | null>(null);
   const [releaseFiles, setReleaseFiles] = useState<SkillFileEntry[]>([]);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
@@ -443,6 +444,32 @@ export default function MarketplacePanel({
     });
   }
 
+  async function discoverMcpEndpointTools() {
+    if (!mcpEndpointUrl.trim()) return;
+    setErrorMsg(null);
+    setActionMsg(null);
+    setActionBusy(true);
+    try {
+      const authForProbe = mcpAuthMode === "bearer" || mcpAuthMode === "api_key_header" ? mcpAuthMode : "none";
+      const res = await apiFetch<McpDiscoverResponse>("/v1/mcp/providers/discover", {
+        method: "POST",
+        body: JSON.stringify({
+          endpointUrl: mcpEndpointUrl.trim(),
+          providerId: mcpProviderId.trim() || "mcp_discovery_probe",
+          authMode: authForProbe,
+        }),
+      });
+      setMcpToolsJson(JSON.stringify(res.tools, null, 2));
+      setActionMsg(
+        `MCP Discovery 完了 (${res.toolCount}件、非信頼データ / 既定 external_irreversible)。内容を確認して登録・承認してください。`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   async function registerMcpDraft() {
     setErrorMsg(null);
     setActionMsg(null);
@@ -643,10 +670,7 @@ export default function MarketplacePanel({
               />
             </div>
             <div className="row-between">
-              <label className="checkbox-inline">
-                <input type="checkbox" checked={asyncStage} onChange={(e) => setAsyncStage(e.target.checked)} />
-                非同期検疫 (202 Accepted)
-              </label>
+              <span className="muted">同期検疫モード (完了まで待機して署名付きダイジェストを取得)</span>
               <button
                 type="button"
                 className="btn-secondary"
@@ -720,6 +744,14 @@ export default function MarketplacePanel({
                 <textarea rows={4} value={mcpToolsJson} onChange={(e) => setMcpToolsJson(e.target.value)} />
               </div>
               <div className="row-gap">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={actionBusy || !mcpEndpointUrl.trim()}
+                  onClick={() => void discoverMcpEndpointTools()}
+                >
+                  Discover Tools (tools/list)
+                </button>
                 <button
                   type="button"
                   className="btn-primary"
@@ -974,10 +1006,6 @@ export default function MarketplacePanel({
                 </dl>
                 {selectedItem.kind === "SKILL" && (
                   <div className="row-gap">
-                    <label className="checkbox-inline">
-                      <input type="checkbox" checked={asyncStage} onChange={(e) => setAsyncStage(e.target.checked)} />
-                      非同期 (202 Accepted)
-                    </label>
                     <button
                       type="button"
                       className="btn-primary"

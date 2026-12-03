@@ -887,6 +887,8 @@ export type ConnectorProviderItem = {
 export type ConnectorProvidersResponse = {
   enabled: boolean;
   reason?: string;
+  vaultConfigured?: boolean;
+  vaultDisabledReason?: string | null;
   oauthEnabled: boolean;
   oauthDisabledReason: string | null;
   providers: ConnectorProviderItem[];
@@ -1258,6 +1260,11 @@ export type McpProviderItem = {
   approvedAt: string | null;
   desiredState: "disabled" | "enabled";
   effectiveState: string;
+  executionReadiness?: string;
+  runtimeConfigured?: boolean;
+  runtimeConfigReason?: string | null;
+  runtimeVerified?: boolean;
+  runtimeExecutable?: boolean;
   installed: boolean;
   enabled: boolean;
   connected: boolean;
@@ -1274,6 +1281,32 @@ export type McpProviderItem = {
   createdAt: string;
   updatedAt: string;
   pinnedTools: McpPinnedToolItem[];
+};
+
+export type McpDiscoveredTool = {
+  name: string;
+  description: string;
+  descriptorRevision: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  riskClass: string;
+  approvalRequired: boolean;
+};
+
+export type McpDiscoverResponse = {
+  untrustedData: true;
+  providerId: string;
+  endpointUrl: string;
+  protocolRevision: string;
+  serverName: string;
+  serverVersion: string;
+  pages: number;
+  bytes: number;
+  toolCount: number;
+  tools: McpDiscoveredTool[];
+  schemaDigest: string;
+  matchesPinnedSchema?: boolean;
+  provider?: McpProviderItem;
 };
 
 export type ApiClient = ReturnType<typeof createClientRequest>;

@@ -219,6 +219,8 @@ export default function ConsoleView({
   const [deviceUnknownCount, setDeviceUnknownCount] = useState(0);
   const [connectorsEnabled, setConnectorsEnabled] = useState(false);
   const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
+  const [connectorsVaultConfigured, setConnectorsVaultConfigured] = useState(true);
+  const [connectorsVaultDisabledReason, setConnectorsVaultDisabledReason] = useState<string | null>(null);
   const [connectorsOAuthEnabled, setConnectorsOAuthEnabled] = useState(false);
   const [connectorsOAuthDisabledReason, setConnectorsOAuthDisabledReason] = useState<string | null>(null);
   const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
@@ -421,6 +423,8 @@ export default function ConsoleView({
     if (connRes.status === "fulfilled") {
       setConnectorsEnabled(Boolean(connRes.value.enabled));
       setConnectorsDisabledReason(connRes.value.reason ?? null);
+      setConnectorsVaultConfigured(connRes.value.vaultConfigured ?? true);
+      setConnectorsVaultDisabledReason(connRes.value.vaultDisabledReason ?? null);
       setConnectorsOAuthEnabled(Boolean(connRes.value.oauthEnabled));
       setConnectorsOAuthDisabledReason(connRes.value.oauthDisabledReason ?? null);
       setConnectorProviders(Array.isArray(connRes.value.providers) ? connRes.value.providers : []);
@@ -1459,6 +1463,8 @@ export default function ConsoleView({
             busy={busy}
             enabled={connectorsEnabled}
             disabledReason={connectorsDisabledReason}
+            vaultConfigured={connectorsVaultConfigured}
+            vaultDisabledReason={connectorsVaultDisabledReason}
             oauthEnabled={connectorsOAuthEnabled}
             oauthDisabledReason={connectorsOAuthDisabledReason}
             providers={connectorProviders}
