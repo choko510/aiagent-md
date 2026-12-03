@@ -546,6 +546,7 @@ export type WatchItem = {
   maxOccurrences: number;
   revision: number;
   active: boolean;
+  lifecycleState?: "active" | "paused" | "retired";
   createdAt: string;
   nextRunUtc?: string | null;
   targetUrl?: string | null;
@@ -555,6 +556,20 @@ export type WatchItem = {
   notificationBindingIds?: string[];
   profileCode?: string;
   autoDispatchEnabled?: boolean;
+};
+
+export type NotificationAttemptItem = {
+  id: string;
+  intentId: string;
+  bindingId: string;
+  attemptNo: number;
+  claimedLeaseEpoch: number;
+  disposition: string;
+  providerReceiptRef: string | null;
+  errorCode: string | null;
+  permitIssuedAt: string | null;
+  startedAt: string;
+  finishedAt: string | null;
 };
 
 export type NotificationBinding = {
@@ -677,10 +692,12 @@ export type WatchChangeDetail = {
   schemaVersion: string;
   autoWatchDispatchWired?: boolean;
   watchDispatchReason?: string;
+  watchDispatchLastError?: string;
   mode?: string;
   watch: {
     watchId: string;
     active: boolean;
+    lifecycleState?: string;
     revision: number;
     timezoneId: string;
     localHour: number;
