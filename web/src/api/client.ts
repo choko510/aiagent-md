@@ -18,8 +18,19 @@ export type TaskSummary = {
   goalSummary?: string;
   activeRunId: string | null;
   runState: string | null;
+  deadlineAt?: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+export type TaskListResponse = {
+  schemaVersion?: string;
+  items: TaskSummary[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  hasMore?: boolean;
+  nextOffset?: number | null;
 };
 
 export type ApprovalRow = {
@@ -30,6 +41,12 @@ export type ApprovalRow = {
   requestSha256: string;
   recordVersion: string;
   goalRevision: string;
+  expiresAt?: string | null;
+  expired?: boolean;
+  requestedAt?: string | null;
+  decidedAt?: string | null;
+  riskClass?: string | null;
+  safeArguments?: Record<string, unknown> | null;
 };
 
 export type ModelAttemptUsageItem = {
@@ -113,8 +130,24 @@ export type ModelCatalogResponse = {
 export type FullTaskView = {
   id: TaskV1["id"];
   state: TaskV1["state"];
+  profile?: string;
   goalRevision: TaskV1["goalRevision"];
   recordVersion: TaskV1["recordVersion"];
+  deadlineAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  goalText?: string | null;
+  goalRevisions?: Array<{
+    revision: string;
+    goalText: string;
+    createdAt: string;
+  }>;
+  budget?: {
+    tokenBudget: number | null;
+    tokensUsed: number | null;
+    maxModelCalls: number | null;
+    modelCalls: number | null;
+  };
   run: {
     id: string | null;
     state: string | null;
@@ -126,8 +159,145 @@ export type FullTaskView = {
     errorCode: string | null;
   };
   approvals: ApprovalRow[];
-  effects: Array<{ tool: string; status: string }>;
+  effects: Array<{
+    id?: string;
+    tool: string;
+    status: string;
+    riskClass?: string | null;
+    updatedAt?: string | null;
+  }>;
   usage?: TaskUsageProjection;
+};
+
+export type ModelHealthProvider = {
+  providerId: string;
+  kind: string;
+  configured?: boolean;
+  enabled?: boolean;
+  status: string;
+  reason?: string | null;
+  circuitBreaker?: string;
+  consecutiveFailures?: number;
+};
+
+export type ModelHealthResponse = {
+  schemaVersion: string;
+  gatewayConnected: boolean;
+  profile: string;
+  mode: string;
+  status: string;
+  reason?: string | null;
+  providers: ModelHealthProvider[];
+};
+
+export type ResourceProjection = {
+  schemaVersion: string;
+  resourceProfile: string;
+  securityProfile: string;
+  pressureLevel: string;
+  draining: boolean;
+  blocked: boolean;
+  blockReason: string | null;
+  recovery: {
+    status: string;
+    action: string | null;
+    retryAfterSeconds: number | null;
+    lastRecycleAt: string | null;
+    recycleCount: number;
+  };
+  memory: {
+    currentBytes: number | null;
+    maxBytes: number | null;
+    usageRatio: number | null;
+    budgetMib: number;
+    source: string;
+    processRssBytes: number | null;
+    processPssBytes: number | null;
+    oomEvents: number | null;
+    oomKillEvents: number | null;
+  };
+  process: {
+    openFds: number | null;
+    fdLimit: number | null;
+    childProcesses: number | null;
+    threads: number | null;
+  };
+  pools: {
+    dbPoolMax: number;
+    checkpointerPoolMax: number;
+  };
+  admission: Record<string, { active: number; limit: number; perOwnerLimit: number; queued: number }>;
+  leakMonitor: {
+    suspected: boolean;
+    reason: string | null;
+    baselineRssBytes: number | null;
+    latestIdleRssBytes: number | null;
+    jobsProcessed: number;
+  };
+  feasibility: {
+    feasible: boolean;
+    requiredMib: number;
+    observedMib: number | null;
+    recommendedProfile: string;
+    action: string;
+    reason: string;
+  };
+};
+
+export type SystemFeatureStatus = {
+  feature: string;
+  envFlag: string;
+  enabled: boolean;
+  state: string;
+  reason: string;
+  productionAllowed: boolean;
+  authorizesExecution: false;
+};
+
+export type SystemStatusResponse = {
+  schemaVersion: string;
+  profile: string;
+  environmentLabel: string;
+  isProduction: boolean;
+  authorizesExecution: false;
+  operatorControlsAvailable: false;
+  schema: {
+    dbReachable: boolean;
+    appSchemaVersion: number;
+    schemaVersion: number | null;
+    minCompatibleWriter: number | null;
+    restoreIncarnation: number | null;
+    dispatchPaused: boolean | null;
+    compatible: boolean;
+    reason: string;
+  };
+  resources: ResourceProjection;
+  models: ModelHealthResponse;
+  features: SystemFeatureStatus[];
+  step4Capabilities: CapabilityItem[];
+  workers: {
+    eventWorkers: Array<{
+      workerId: string;
+      processRole: string;
+      mode: string;
+      lastHeartbeatAt: string | null;
+      lagSeconds: number;
+      pendingCount: number;
+      deadLetterCount: number;
+      processedCount: number;
+      errorCount: number;
+      lastError: string | null;
+    }>;
+    runningCount: number;
+    degradedCount: number;
+    stoppedCount: number;
+  };
+  recoveryHints: Array<{
+    component: string;
+    state: string;
+    reason: string;
+    remediation: string;
+  }>;
 };
 
 export type BrowserSessionItem = {
@@ -1137,11 +1307,13 @@ export type IntelligenceRadarResult = {
 export class ApiClientError extends Error {
   status: number;
   code: string;
+  retryAfterSeconds: number | null;
 
-  constructor(status: number, code: string) {
+  constructor(status: number, code: string, retryAfterSeconds: number | null = null) {
     super(`HTTP ${status}: ${code}`);
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -1385,7 +1557,9 @@ export function createClientRequestWithStatus(
       if (res.status === 401) {
         onUnauthorized();
       }
-      throw new ApiClientError(res.status, extractErrorCode(text, res.status));
+      const retryHdr = res.headers.get("Retry-After");
+      const retryParsed = retryHdr && /^\d+$/.test(retryHdr.trim()) ? Number(retryHdr.trim()) : null;
+      throw new ApiClientError(res.status, extractErrorCode(text, res.status), retryParsed);
     }
     return {
       status: res.status,
@@ -1412,4 +1586,25 @@ export function makeIdempotencyKey(prefix: string): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return `${prefix}-${rand}`.slice(0, 120);
+}
+
+const trackedObjectUrls = new Set<string>();
+
+export function registerObjectUrl(url: string): string {
+  trackedObjectUrls.add(url);
+  return url;
+}
+
+export function revokeObjectUrl(url: string): void {
+  if (trackedObjectUrls.has(url)) {
+    trackedObjectUrls.delete(url);
+    URL.revokeObjectURL(url);
+  }
+}
+
+export function revokeAllObjectUrls(): void {
+  for (const url of trackedObjectUrls) {
+    URL.revokeObjectURL(url);
+  }
+  trackedObjectUrls.clear();
 }
