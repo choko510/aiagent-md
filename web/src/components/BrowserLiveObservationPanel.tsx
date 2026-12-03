@@ -62,6 +62,12 @@ function describeReason(reason: string | null): string | null {
     case "HUMAN_TAKEOVER_ACTIVE":
     case "HUMAN_TAKEOVER":
       return `${reason}（Human Takeover 中のためライブ観測を停止しています）`;
+    case "SLOW_CONSUMER":
+      return `${reason}（受信遅延が上限を超えたためライブ配信を切断しました）`;
+    case "BROWSER_WORKER_SESSION_MISSING":
+      return `${reason}（Browser Worker の対象セッションが終了または再起動されました）`;
+    case "FRAME_TIMEOUT":
+      return `${reason}（フレーム受信がタイムアウトしました）`;
     default:
       return reason;
   }

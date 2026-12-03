@@ -81,11 +81,19 @@ export default function DeviceControlPanel({
   const [emergencyDeviceId, setEmergencyDeviceId] = useState("");
 
   const managementDisabled = capabilities?.managementAvailable === false;
-  const statusLabel = capabilities?.enabled
-    ? `ENABLED (${capabilities.mode ?? "live_relay"})`
-    : capabilities?.realDriversFlagEnabled && !capabilities?.realDriversWired
-      ? "UNWIRED (relay未接続)"
-      : "DISABLED (default-off)";
+  const effectiveState =
+    capabilities?.state ??
+    (capabilities?.enabled
+      ? "READY_DEV"
+      : capabilities?.realDriversFlagEnabled && !capabilities?.realDriversWired
+        ? "UNWIRED"
+        : "DISABLED");
+  const statusLabel =
+    effectiveState === "READY_DEV"
+      ? `READY_DEV (${capabilities?.mode ?? "live_relay"})`
+      : effectiveState === "UNWIRED"
+        ? "UNWIRED (relay未接続)"
+        : "DISABLED (default-off)";
 
   const loadConsentIntoEditor = (c: DeviceConsentItem) => {
     setCapKind(c.capabilityKind);
