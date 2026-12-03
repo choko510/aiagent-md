@@ -532,7 +532,7 @@ def test_w4_bd_t04_slow_consumer_missing_session_and_idle_chromium_cleanup(
 def test_w4_bd_05_device_capabilities_state_alignment_and_disconnect_rpc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from backend.tests.test_device_executor_and_routes import OWNER_A, TENANT_A, _FakeDeviceDb
+    from test_device_executor_and_routes import OWNER_A, TENANT_A, _FakeDeviceDb
 
     db = _FakeDeviceDb()
 
