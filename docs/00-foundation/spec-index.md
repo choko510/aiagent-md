@@ -191,3 +191,7 @@ Start at [DEV README](../16-app-development/README.md) → [DEV-10](../16-app-de
 ## 2026-11-10 Extension Marketplace — audited Companion Spec (COMP-03)
 
 Skills・MCPの検索、ワンクリック導入/無効化/削除/更新、Registry連携、認証、Tool Gateway/マージ済みPR #82との統合境界を [Extension Marketplace](../08-interfaces/extension-marketplace.md) にまとめる。**補足仕様・NOT IMPLEMENTED / NOT TESTED**であり、既存88基礎モジュール数、Owner、Shared契約、PR #82の実装状態を変更しない。
+
+## 2026-12-03 Cross-platform generative UI — research reference (non-normative)
+
+[Cross-platform client, declarative UI and AI customization](../08-interfaces/cross-platform-generative-ui-research.md) は軽量GUI・AI生成テーマ/拡張・共通IRの調査資料（Draft / NOT LOCKED / NOT RUN）。88正本と登録済みCOMPのID・件数・契約を変更せず、新たな採用決定や実装承認ではない。
