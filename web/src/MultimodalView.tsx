@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, createClientRequest, type SessionInfo } from "./api/client";
-import ArtifactGeneratorPanel from "./components/ArtifactGeneratorPanel";
+
+const ArtifactGeneratorPanel = lazy(() => import("./components/ArtifactGeneratorPanel"));
 
 type Capabilities = {
   parserIsolation: "linux_jail" | "subprocess_rlimit" | "unverified" | "in_process_dev" | "unavailable";
@@ -100,8 +101,15 @@ function readableError(error: unknown): string {
   return error instanceof Error ? error.message : "UNKNOWN_ERROR";
 }
 
-export default function MultimodalView() {
-  const [session, setSession] = useState<SessionInfo | null>(null);
+export default function MultimodalView({
+  sharedSession,
+  onSharedSessionChange,
+}: {
+  sharedSession?: SessionInfo | null;
+  onSharedSessionChange?: (next: SessionInfo | null, csrf: string | null) => void;
+} = {}) {
+  const [localSession, setLocalSession] = useState<SessionInfo | null>(null);
+  const session = sharedSession !== undefined ? sharedSession : localSession;
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [artifact, setArtifact] = useState<Artifact | null>(null);
@@ -115,16 +123,32 @@ export default function MultimodalView() {
   const [status, setStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const csrfRef = useRef<string | null>(null);
+  const csrfRef = useRef<string | null>(sharedSession?.csrfToken ?? null);
+  if (sharedSession?.csrfToken) {
+    csrfRef.current = sharedSession.csrfToken;
+  }
 
   const apiFetch = useMemo(
     () =>
       createClientRequest(() => csrfRef.current, () => {
         csrfRef.current = null;
-        setSession(null);
+        setLocalSession(null);
+        onSharedSessionChange?.(null, null);
       }),
-    []
+    [onSharedSessionChange],
   );
+
+  useEffect(() => {
+    if (!session?.authenticated) {
+      setArtifact(null);
+      setJob(null);
+      setContextChunks([]);
+      setAnswer(null);
+      setUploadProgress(null);
+      setAgentTaskId(null);
+      setShowGenerator(false);
+    }
+  }, [session?.authenticated, session?.workspaceId]);
 
   useEffect(() => {
     let active = true;
@@ -132,10 +156,11 @@ export default function MultimodalView() {
       .then((info) => {
         if (!active) return;
         csrfRef.current = info.csrfToken ?? null;
-        setSession(info);
+        setLocalSession(info);
+        onSharedSessionChange?.(info, info.csrfToken ?? null);
       })
       .catch(() => {
-        if (active) setSession({ authenticated: false });
+        if (active) setLocalSession({ authenticated: false });
       });
     void apiFetch<Capabilities>("/v1/multimodal/capabilities")
       .then((value) => {
@@ -147,7 +172,7 @@ export default function MultimodalView() {
     return () => {
       active = false;
     };
-  }, [apiFetch]);
+  }, [apiFetch, onSharedSessionChange]);
 
   const upload = async () => {
     if (!file) return;
@@ -510,16 +535,18 @@ export default function MultimodalView() {
 
       {showGenerator && artifact && (
         <section className="mmi-card">
-          <ArtifactGeneratorPanel
-            authenticated={Boolean(session?.authenticated)}
-            apiFetch={apiFetch}
-            seedImageArtifactId={
-              artifact.format === "png" || artifact.format === "jpeg" || artifact.format === "webp"
-                ? artifact.artifactId
-                : undefined
-            }
-            seedGoalSummary={`MMI Artifact ${artifact.displayName} (${artifact.artifactId}) の検証結果から資料を生成`}
-          />
+          <Suspense fallback={<p className="muted">Artifact Generator を読み込み中...</p>}>
+            <ArtifactGeneratorPanel
+              authenticated={Boolean(session?.authenticated)}
+              apiFetch={apiFetch}
+              seedImageArtifactId={
+                artifact.format === "png" || artifact.format === "jpeg" || artifact.format === "webp"
+                  ? artifact.artifactId
+                  : undefined
+              }
+              seedGoalSummary={`MMI Artifact ${artifact.displayName} (${artifact.artifactId}) の検証結果から資料を生成`}
+            />
+          </Suspense>
         </section>
       )}
     </div>

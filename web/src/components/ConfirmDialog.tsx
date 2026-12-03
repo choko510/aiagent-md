@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 
 export type ConfirmRequest = {
+  requestId?: string;
   title: string;
   summary: string;
   details?: Array<{ label: string; value: string }>;
@@ -32,6 +33,10 @@ export default function ConfirmDialog({ request, busy, onClose }: Props) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!request) return;
@@ -47,9 +52,9 @@ export default function ConfirmDialog({ request, busy, onClose }: Props) {
     }
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !busy) {
+      if (e.key === "Escape" && !busyRef.current) {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key === "Tab") {
@@ -88,7 +93,7 @@ export default function ConfirmDialog({ request, busy, onClose }: Props) {
       document.removeEventListener("focusin", onFocusIn);
       previousFocusRef.current?.focus();
     };
-  }, [request, busy, onClose]);
+  }, [request]);
 
   if (!request) return null;
 
