@@ -15,11 +15,12 @@ from aiagent_development.code_intelligence.projection import (
     ProjectionManifest,
     projection_manifest_digest,
 )
+from aiagent_development.contracts import ProjectScope, RunFence
 from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
 from aiagent_development.workspace_authority import PreparedExecution
 from aiagent_domain import canonical_json, sha256_hex
 from aiagent_gateways.execution_artifacts import ExecutionArtifactError
-from aiagent_gateways.ntlint_artifacts import NtlintArtifactVerifier
+from aiagent_gateways.ntlint_artifacts import NtlintArtifactLoader, NtlintArtifactVerifier
 from aiagent_sandbox.command_authority import command_template_digest
 from aiagent_sandbox.command_receipt import sign_command_receipt
 from aiagent_sandbox.grant import Grant
@@ -181,6 +182,26 @@ def test_signed_report_returns_only_scoped_candidates(report_fixture):
     assert result.status == "REVIEW_REQUIRED" and result.findings[0].file == "test_sample.py"
     assert not hasattr(result.findings[0], "subject")
     assert verifier.verify(claim, prepared.id, artifact()) == "PARTIAL"
+
+
+def test_loader_accepts_promoted_snapshot_revision_but_still_revalidates_head(report_fixture):
+    claim, prepared, _, _, _, _, verifier, _ = report_fixture
+
+    class HeadChecked(Exception):
+        pass
+
+    class Lifecycle:
+        def check_snapshot_target(self, workspace, revision, commit, *, deadline):
+            assert (workspace, revision, commit) == ("workspace", 2, "a" * 40)
+            raise HeadChecked
+
+    scope = ProjectScope("tenant", "owner", "project", "workspace", "org/repo", "feature", "c" * 40, "1")
+    run = RunFence("task", "run", 1, 1, 1, "worker")
+    loader = NtlintArtifactLoader(claim, replace(prepared, revision=2), Lifecycle(), object(), verifier)
+    with pytest.raises(HeadChecked):
+        loader.load_evidence(scope, run, "a" * 40)
+    with pytest.raises(ExecutionArtifactError, match="NTLINT_SCOPE_INVALID"):
+        loader.load_evidence(replace(scope, workspace_revision="2"), run, "a" * 40)
 
 
 def test_tampering_scope_timeout_and_incomplete_fail_closed(report_fixture):

@@ -106,6 +106,12 @@ def build_model_server(
 
 
 def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) -> RpcServer:
+    ntlint_service = getattr(gw, "_ntlint_dry_run_service", None)
+    bind_ntlint_service = getattr(ntlint_service, "bind_gateway", None)
+    if ntlint_service is not None:
+        if not callable(bind_ntlint_service):
+            raise ValueError("ntlint dry-run service binding unavailable")
+        bind_ntlint_service(gw)
     srv = RpcServer("tool_gateway", Endpoint(endpoint), keys)
 
     def claim_of(body: dict[str, Any]) -> Claim:

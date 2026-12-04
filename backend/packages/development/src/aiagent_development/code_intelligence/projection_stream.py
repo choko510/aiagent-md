@@ -113,7 +113,7 @@ class ProjectionEncoder:
         def bounded(data: bytes) -> Iterator[bytes]:
             nonlocal emitted
             for offset in range(0, len(data), _MAX_CHUNK):
-                if time.monotonic() > reader.deadline:
+                if time.monotonic() > reader.deadline or not reader._active():
                     raise ReadError("projection stream deadline exceeded")
                 chunk = data[offset : offset + _MAX_CHUNK]
                 digest.update(chunk)
@@ -130,7 +130,7 @@ class ProjectionEncoder:
                 raise ReadError("projection source digest mismatch")
             yield from bounded(_header(item))
             yield from bounded(data)
-        if time.monotonic() > reader.deadline:
+        if time.monotonic() > reader.deadline or not reader._active():
             raise ReadError("projection stream deadline exceeded")
         if emitted != wire_size:
             raise ReadError("projection stream length mismatch")

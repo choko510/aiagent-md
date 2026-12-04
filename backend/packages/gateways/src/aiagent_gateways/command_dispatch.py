@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -80,6 +81,32 @@ class AuthorizedCommandExecutor:
 
     def destination(self) -> None:
         return None
+
+    def matches_ntlint_dry_run(
+        self,
+        *,
+        claim: control.Claim,
+        snapshot_id: str,
+        recipe_id: str,
+        manifest: ProjectionManifest,
+        receipt: ProjectionStreamReceipt,
+        proof: GitTreeProof,
+        recipe: NtlintDryRunRecipe,
+        lifecycle: ExecutionLifecycle,
+        receipt_key: bytes,
+    ) -> bool:
+        return bool(
+            self._ntlint_dry_run is not None
+            and self._claim == claim
+            and self._snapshot_id == snapshot_id
+            and self._recipe_id == recipe_id
+            and self._lifecycle is lifecycle
+            and self._ntlint_dry_run == recipe
+            and self._manifest == manifest
+            and self._receipt == receipt
+            and self._proof == proof
+            and hmac.compare_digest(self._receipt_key, receipt_key)
+        )
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         ctx, claim = self.context.get(effect_key), self._claim

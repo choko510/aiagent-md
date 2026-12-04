@@ -127,7 +127,7 @@ def register_development_routes(
         except RpcError as exc:
             if exc.code in {"NOT_FOUND", "NTLINT_CYCLE_UNAVAILABLE"}:
                 raise HTTPException(404, detail={"error": "NTLINT_CYCLE_UNAVAILABLE"}) from None
-            if exc.code in {"NTLINT_SNAPSHOT_UNAVAILABLE", "NTLINT_RUNNER_UNAVAILABLE"}:
+            if exc.code.endswith("_UNAVAILABLE"):
                 raise HTTPException(503, detail={"error": exc.code}) from None
             if exc.code == "BAD_REQUEST":
                 raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"}) from None
@@ -139,22 +139,22 @@ def register_development_routes(
 
     def _ntlint_estimate(value: object, *, expected_files: int | None = None) -> dict[str, Any]:
         if not isinstance(value, dict) or value.get("status") not in ("ESTIMATED", "NO_TESTS"):
-            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_INVALID"})
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_STATUS_INVALID"})
         counts = ("tests", "files", "questions", "estimatedInputTokens")
         if any(type(value.get(key)) is not int or not 0 <= value[key] <= 10_000_000 for key in counts):
-            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_INVALID"})
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_COUNT_INVALID"})
         if expected_files is not None and value["files"] != expected_files:
-            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_INVALID"})
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_FILE_COUNT_MISMATCH"})
         if (
             type(value.get("displayedUsd")) is not str
             or re.fullmatch(r"[0-9]{1,8}\.[0-9]{4}", value["displayedUsd"]) is None
         ):
-            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_INVALID"})
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_USD_INVALID"})
         if (
             type(value.get("displayedUsdPerMillion")) is not str
             or re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8})?", value["displayedUsdPerMillion"]) is None
         ):
-            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_INVALID"})
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_RATE_INVALID"})
         return {key: value[key] for key in (*counts, "status", "displayedUsd", "displayedUsdPerMillion")}
 
     def _ntlint_history_item(value: object, *, expected_commit: str) -> dict[str, Any]:

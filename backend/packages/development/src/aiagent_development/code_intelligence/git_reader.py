@@ -13,6 +13,7 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,7 +24,14 @@ _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
 class GitSnapshot:
-    def __init__(self, snapshot: AuthorizedSnapshot, git_executable: Path, limits: Limits | None = None):
+    def __init__(
+        self,
+        snapshot: AuthorizedSnapshot,
+        git_executable: Path,
+        limits: Limits | None = None,
+        *,
+        active: Callable[[], bool] = lambda: True,
+    ):
         limits = limits or Limits()
         identity = snapshot.identity
         if not all((identity.tenant_id, identity.owner_id, identity.binding_id, identity.revision)):
@@ -31,6 +39,9 @@ class GitSnapshot:
         if not _SHA.fullmatch(identity.commit):
             raise ReadError("invalid full commit SHA")
         self.snapshot = snapshot
+        if not callable(active):
+            raise ReadError("snapshot authority unavailable")
+        self._active = active
         self.limits = limits
         self.deadline = time.monotonic() + limits.total_seconds
         self.bytes_read = 0
@@ -105,14 +116,14 @@ class GitSnapshot:
         for parent, dirs, files in os.walk(objects, followlinks=False, onerror=walk_error):
             for name in (*dirs, *files):
                 count += 1
-                if time.monotonic() > self.deadline:
+                if time.monotonic() > self.deadline or not self._active():
                     raise ReadError("metadata inspection timeout")
                 if count > 200000 or (Path(parent) / name).is_symlink():
                     raise ReadError("unsafe or oversized object store")
 
     def _git(self, *args: str) -> bytes:
         remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or not self._active():
             raise ReadError("overall time budget exceeded")
         env = {
             "PATH": os.defpath,
@@ -145,12 +156,26 @@ class GitSnapshot:
 
         thread = threading.Thread(target=consume, daemon=True)
         thread.start()
-        thread.join(min(remaining, self.limits.process_seconds))
+        process_deadline = min(self.deadline, time.monotonic() + self.limits.process_seconds)
+        while thread.is_alive():
+            if not self._active():
+                self._stop(proc)
+                thread.join(timeout=1)
+                raise ReadError("snapshot authority revoked")
+            wait = min(process_deadline - time.monotonic(), self.deadline - time.monotonic())
+            if wait <= 0:
+                self._stop(proc)
+                thread.join(timeout=1)
+                raise ReadError("Git process timeout")
+            thread.join(min(wait, 0.05))
         if thread.is_alive():
             self._stop(proc)
             thread.join(timeout=1)
             raise ReadError("Git process timeout")
         data = chunks[0]
+        if not self._active():
+            self._stop(proc)
+            raise ReadError("snapshot authority revoked")
         if len(data) > self.limits.process_bytes:
             self._stop(proc)
             raise ReadError("Git output limit exceeded")
@@ -159,6 +184,8 @@ class GitSnapshot:
         except subprocess.TimeoutExpired as exc:
             self._stop(proc)
             raise ReadError("Git process timeout") from exc
+        if not self._active():
+            raise ReadError("snapshot authority revoked")
         if status:
             raise ReadError("Git object read failed")
         return data
@@ -179,6 +206,8 @@ class GitSnapshot:
         # Check each child tree before using any path/blob relationship.
         tree_count = 0
         for record in data.split(b"\0"):
+            if not self._active():
+                raise ReadError("snapshot authority revoked")
             if not record:
                 continue
             fields = record.partition(b"\t")[0].split()
@@ -196,6 +225,8 @@ class GitSnapshot:
         issues: list[str] = []
         records = data.split(b"\0")
         for record in records:
+            if not self._active():
+                raise ReadError("snapshot authority revoked")
             if not record:
                 continue
             if len(result) >= self.limits.files:
@@ -229,10 +260,12 @@ class GitSnapshot:
             or entry.size is None
         ):
             raise ReadError("entry is not a readable tracked blob")
-        if time.monotonic() > self.deadline:
+        if time.monotonic() > self.deadline or not self._active():
             raise ReadError("overall time budget exceeded")
         cached = self._blob_cache.get(entry.oid)
         if cached is not None:
+            if not self._active():
+                raise ReadError("snapshot authority revoked")
             if len(cached) != entry.size:
                 raise ReadError("blob size mismatch")
             return cached

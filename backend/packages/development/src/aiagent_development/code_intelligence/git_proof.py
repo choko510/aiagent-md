@@ -107,6 +107,8 @@ def build_git_tree_proof(reader: GitSnapshot) -> GitTreeProof:
     while pending:
         if time.monotonic() > reader.deadline:
             raise ReadError("Git tree proof deadline exceeded")
+        if not reader._active():
+            raise ReadError("Git proof authority revoked")
         oid = pending.pop()
         if oid in found:
             continue
@@ -118,7 +120,7 @@ def build_git_tree_proof(reader: GitSnapshot) -> GitTreeProof:
         if total > _MAX_PROOF_BYTES:
             raise ReadError("Git tree proof budget exceeded")
         found[oid] = data
-        entries = _tree_entries(data, oid_bytes, reader.deadline)
+        entries = _tree_entries(data, oid_bytes, reader.deadline, reader._active)
         entry_count += len(entries)
         if entry_count > _MAX_ENTRIES:
             raise ReadError("Git tree proof entry limit exceeded")

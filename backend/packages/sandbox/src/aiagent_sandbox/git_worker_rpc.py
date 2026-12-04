@@ -14,7 +14,7 @@ import re
 import struct
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,10 +22,11 @@ from typing import Any
 from aiagent_core import config
 from aiagent_core.rpc import Endpoint, RpcServer
 from aiagent_development.git_commit_worker import IsolatedGitCommitWorker
+from aiagent_development.ntlint_limits import MAX_NTLINT_FILES
 from aiagent_domain import canonical_json, is_uuid7
 from aiagent_domain.rpcwire import RpcError
 
-from .binary_transfer import MAX_CHUNK, receive_chunks
+from .binary_transfer import MAX_CHUNK, encode_chunks, receive_chunks
 from .git_operation_journal import GitJournalError, GitOperationJournal
 
 _GRANT_DOMAIN = b"aiagent-git-worker-grant-v1\0"
@@ -51,6 +52,7 @@ _RESULT_DOMAIN = b"aiagent-git-worker-result-v1\0"
 _RECOVERY_DOMAIN = b"aiagent-git-recovery-read-v1\0"
 _RECOVERY_ATTEST_DOMAIN = b"aiagent-git-recovery-observation-v1\0"
 _TRANSFER_DOMAIN = b"aiagent-git-patch-transfer-v1\0"
+_PROJECTION_DOMAIN = b"aiagent-git-source-projection-v1\0"
 _HEX = re.compile(r"[a-f0-9]{64}\Z")
 _OID = re.compile(r"[a-f0-9]{40}\Z")
 _FIELDS = frozenset(
@@ -83,6 +85,50 @@ _FIELDS = frozenset(
         "expires_at",
     }
 )
+_PROJECTION_FIELDS = frozenset(
+    {
+        "version",
+        "operation",
+        "request_sha256",
+        "attempt",
+        "tenant",
+        "owner",
+        "workspace",
+        "task",
+        "run",
+        "goal",
+        "lease",
+        "restore",
+        "worker_ref",
+        "binding",
+        "generation",
+        "branch",
+        "snapshot",
+        "revision",
+        "commit",
+        "tree",
+        "manifest_sha256",
+        "source_sha256",
+        "source_bytes",
+        "selected_paths",
+        "arm",
+        "expires_at",
+    }
+)
+
+
+def git_source_projection_request_sha256(payload: dict[str, Any]) -> str:
+    """Digest the immutable authority and selected paths, excluding lease expiry."""
+    data = {key: value for key, value in payload.items() if key not in {"request_sha256", "expires_at"}}
+    return hashlib.sha256(_PROJECTION_DOMAIN + canonical_json(data).encode("utf-8")).hexdigest()
+
+
+def sign_git_source_projection_grant(key: bytes, payload: dict[str, Any]) -> dict[str, Any]:
+    """Sign a read-only selected-file projection grant with a separate purpose domain."""
+    if len(key) < 32 or set(payload) != _PROJECTION_FIELDS:
+        raise ValueError("invalid Git source projection grant")
+    mac = hmac.new(key, _PROJECTION_DOMAIN + canonical_json(payload).encode("utf-8"), hashlib.sha256).hexdigest()
+    return {"payload": payload, "mac": mac}
 
 
 def sign_git_worker_grant(key: bytes, payload: dict[str, Any]) -> dict[str, Any]:
@@ -232,6 +278,12 @@ class GitWorkerAuthority:
             state["deadline"] = time.monotonic() + self._period
             return True
 
+    def renewed(self, payload: dict[str, Any]) -> bool:
+        """Return true only after the first authenticated Gateway heartbeat."""
+        with self._lock:
+            state = self._matching(payload)
+            return bool(state is not None and state["renewed"])
+
     def cancel(self, payload: dict[str, Any]) -> bool:
         with self._lock:
             state = self._matching(payload)
@@ -292,6 +344,7 @@ class GitWorkerService:
         self._cas_admitter = cas_admitter
         self._sessions: dict[str, _Session] = {}
         self._live: dict[str, _Session] = {}
+        self._projection_live: dict[str, _Session] = {}
 
     def _active(self, session: _Session) -> bool:
         return time.monotonic() < session.deadline and self._authority(session.payload)
@@ -446,7 +499,210 @@ class GitWorkerService:
         ):
             return False
         self._sessions.pop(operation, None)
+        self._projection_live.pop(operation, None)
+        self._live.pop(operation, None)
         return self._authority.cancel(session.payload)
+
+    def begin_source_projection(self, envelope: Any) -> str:
+        """Admit a short-lived, read-only full Python snapshot projection grant."""
+        try:
+            if (
+                config.profile() == "production"
+                or not isinstance(envelope, dict)
+                or set(envelope) != {"payload", "mac"}
+            ):
+                raise ValueError
+            payload, mac = envelope["payload"], envelope["mac"]
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != _PROJECTION_FIELDS
+                or not isinstance(mac, str)
+                or not hmac.compare_digest(mac, sign_git_source_projection_grant(self._grant_key, payload)["mac"])
+                or payload["version"] != 1
+                or not all(
+                    is_uuid7(payload[key])
+                    for key in (
+                        "operation",
+                        "attempt",
+                        "tenant",
+                        "owner",
+                        "workspace",
+                        "task",
+                        "run",
+                        "binding",
+                        "snapshot",
+                    )
+                )
+                or payload["tenant"] != self._tenant
+                or payload["binding"] != self._binding
+                or payload["branch"] != self._branch
+                or type(payload["generation"]) is not int
+                or payload["generation"] < 1
+                or type(payload["goal"]) is not int
+                or payload["goal"] < 1
+                or type(payload["lease"]) is not int
+                or payload["lease"] < 1
+                or type(payload["restore"]) is not int
+                or payload["restore"] < 1
+                or type(payload["revision"]) is not int
+                or payload["revision"] < 1
+                or not isinstance(payload["worker_ref"], str)
+                or not 1 <= len(payload["worker_ref"]) <= 256
+                or not isinstance(payload["commit"], str)
+                or not _OID.fullmatch(payload["commit"])
+                or not isinstance(payload["tree"], str)
+                or not _OID.fullmatch(payload["tree"])
+                or any(
+                    not isinstance(payload[key], str) or not _HEX.fullmatch(payload[key])
+                    for key in ("manifest_sha256", "source_sha256", "request_sha256")
+                )
+                or type(payload["source_bytes"]) is not int
+                or not 1 <= payload["source_bytes"] <= 128 * 1024 * 1024
+                or not isinstance(payload["selected_paths"], list)
+                or not 1 <= len(payload["selected_paths"]) <= MAX_NTLINT_FILES
+                or len(set(payload["selected_paths"])) != len(payload["selected_paths"])
+                or any(
+                    not isinstance(path, str) or not path or path.startswith("-") or len(path) > 1024
+                    for path in payload["selected_paths"]
+                )
+                or payload["arm"] not in ("bare", "file")
+                or type(payload["arm"]) is not str
+                or type(payload["expires_at"]) is not int
+                or not time.time() < payload["expires_at"] <= time.time() + 60
+                or git_source_projection_request_sha256(payload) != payload["request_sha256"]
+                or len(self._projection_live) >= 2
+                or len(self._live) >= 8
+                or payload["operation"] in self._live
+            ):
+                raise ValueError
+            session = _Session(dict(payload), time.monotonic() + payload["expires_at"] - time.time())
+            if isinstance(self._authority, GitWorkerAuthority):
+                if not self._authority.register(payload):
+                    raise ValueError
+            elif not self._active(session):
+                raise ValueError
+            self._projection_live[payload["operation"]] = session
+            self._live[payload["operation"]] = session
+            return str(payload["operation"])
+        except Exception as exc:
+            raise RpcError("GIT_SOURCE_PROJECTION_DENIED") from exc
+
+    def source_projection(self, operation: str) -> Iterator[dict[str, Any]]:
+        """Generate selected-run provenance from the full approved Python snapshot in the isolated worker."""
+        session = self._projection_live.get(operation)
+        if session is None or not self._active(session):
+            raise RpcError("GIT_SOURCE_PROJECTION_EXPIRED")
+        payload = session.payload
+        try:
+            from aiagent_development.code_intelligence.git_proof import build_git_tree_proof
+            from aiagent_development.code_intelligence.git_reader import GitSnapshot
+            from aiagent_development.code_intelligence.models import AuthorizedSnapshot, Identity, Limits
+            from aiagent_development.code_intelligence.projection import prepare_projection, projection_manifest_digest
+            from aiagent_development.code_intelligence.projection_stream import ProjectionEncoder
+            from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
+
+            identity = Identity(
+                payload["tenant"], payload["owner"], payload["binding"], str(payload["revision"]), payload["commit"]
+            )
+            if self._worker.head() != identity.commit or not self._active(session):
+                raise ValueError("source branch changed")
+            remaining = max(0.1, min(20.0, session.deadline - time.monotonic()))
+            reader = GitSnapshot(
+                AuthorizedSnapshot(identity, self._worker._repository),
+                self._worker._git,
+                Limits(files=10000, file_bytes=1024 * 1024, total_bytes=32 * 1024 * 1024, total_seconds=remaining),
+                active=lambda: self._active(session),
+            )
+            if reader.tree != payload["tree"]:
+                raise ValueError("source tree changed")
+            manifest = prepare_projection(reader, identity, reader.tree, policy="python-scip-v1")
+            manifest_sha = projection_manifest_digest(manifest)
+            if manifest_sha != payload["manifest_sha256"]:
+                raise ValueError("source manifest changed")
+            recipe = ntlint_dry_run_recipe(manifest, tuple(payload["selected_paths"]), arm=payload["arm"])
+            proof = build_git_tree_proof(reader)
+            encoder = ProjectionEncoder(reader, manifest, max_wire_bytes=128 * 1024 * 1024)
+
+            manifest_data = canonical_json(
+                {
+                    "identity": {
+                        "tenant_id": identity.tenant_id,
+                        "owner_id": identity.owner_id,
+                        "binding_id": identity.binding_id,
+                        "revision": identity.revision,
+                        "commit": identity.commit,
+                    },
+                    "tree": manifest.tree,
+                    "files": [
+                        {"path": file.path, "blob_id": file.blob_id, "sha256": file.sha256, "size": file.size}
+                        for file in manifest.files
+                    ],
+                    "total_bytes": manifest.total_bytes,
+                    "coverage": str(manifest.coverage),
+                    "issues": list(manifest.issues),
+                    "policy": manifest.policy,
+                }
+            ).encode("utf-8")
+            if len(manifest_data) > 4 * 1024 * 1024 or len(proof.trees) > 10000:
+                raise ValueError("source projection metadata limit")
+            yield {
+                "kind": "projection_header",
+                "manifest_bytes": len(manifest_data),
+                "commit_bytes": len(proof.commit),
+                "tree_count": len(proof.trees),
+                "selected_paths": list(payload["selected_paths"]),
+                "recipe_sha256": recipe.recipe_sha256,
+            }
+
+            def byte_chunks(kind: str, data: bytes, *, oid: str | None = None) -> Iterator[dict[str, Any]]:
+                for sequence, offset in enumerate(range(0, len(data), 48 * 1024)):
+                    if not self._active(session):
+                        raise ValueError("source projection authority expired")
+                    event = {
+                        "kind": kind,
+                        "sequence": sequence,
+                        "data": base64.b64encode(data[offset : offset + 48 * 1024]).decode("ascii"),
+                    }
+                    if oid is not None:
+                        event["oid"] = oid
+                    yield event
+
+            yield from byte_chunks("manifest", manifest_data)
+            yield from byte_chunks("proof_commit", proof.commit)
+            for tree in proof.trees:
+                if not self._active(session):
+                    raise ValueError("source projection authority expired")
+                yield {"kind": "proof_tree_header", "oid": tree.oid, "bytes": len(tree.data)}
+                yield from byte_chunks("proof_tree", tree.data, oid=tree.oid)
+            transfer_key = git_transfer_key(self._transfer_key, operation)
+            transfer_binding = git_transfer_binding(payload)
+            for sequence, frame in enumerate(encode_chunks(transfer_key, transfer_binding, encoder.chunks())):
+                if not self._active(session):
+                    raise ValueError("source projection authority expired")
+                yield {"kind": "source_frame", "sequence": sequence, "data": base64.b64encode(frame).decode("ascii")}
+            receipt = encoder.receipt
+            if receipt is None or not self._active(session):
+                raise ValueError("source projection incomplete")
+            if (
+                receipt.byte_length != payload["source_bytes"]
+                or not hmac.compare_digest(receipt.sha256, payload["source_sha256"])
+                or self._worker.head() != identity.commit
+            ):
+                raise ValueError("source projection snapshot mismatch")
+            yield {
+                "kind": "complete",
+                "receipt": {
+                    "sha256": receipt.sha256,
+                    "byte_length": receipt.byte_length,
+                    "file_count": receipt.file_count,
+                },
+                "__final__": True,
+            }
+        except Exception as exc:
+            raise RpcError("GIT_SOURCE_PROJECTION_UNKNOWN") from exc
+        finally:
+            self._projection_live.pop(operation, None)
+            self._live.pop(operation, None)
 
     def execute(self, operation: str, encoded_end: str) -> dict[str, Any]:
         # A heartbeat alone cannot serialize revocation with the Git ref update.
@@ -657,7 +913,13 @@ class GitWorkerService:
 
 
 def build_git_worker_server(
-    endpoint: str, rpc_key: bytes, service: GitWorkerService, *, allowed_uid: int, enable_test_recovery: bool = False
+    endpoint: str,
+    rpc_key: bytes,
+    service: GitWorkerService,
+    *,
+    allowed_uid: int,
+    enable_test_recovery: bool = False,
+    enable_source_projection: bool = False,
 ) -> RpcServer:
     """Explicit opt-in server, requiring external OS isolation and a live guard."""
     import asyncio
@@ -671,6 +933,8 @@ def build_git_worker_server(
         or rpc_key in (service._grant_key, service._transfer_key, service._result_key)
     ):
         raise ValueError("Git worker unavailable")
+    if enable_source_projection and config.profile() not in ("test", "development"):
+        raise ValueError("Git source projection is not enabled in production")
     server = RpcServer("git_worker", Endpoint(endpoint), {"tool_gateway": rpc_key})
     server.allowed_uids["tool_gateway"] = {allowed_uid}
     lock = asyncio.Lock()
@@ -708,6 +972,79 @@ def build_git_worker_server(
     async def head(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(service.head, body.get("grant"))
 
+    async def source_projection(caller: str, body: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        if not enable_source_projection:
+            raise RpcError("GIT_SOURCE_PROJECTION_UNAVAILABLE")
+        operation = await asyncio.to_thread(service.begin_source_projection, body.get("grant"))
+        iterator = service.source_projection(operation)
+        generator = iter(iterator)
+        pending_advance: asyncio.Task[tuple[bool, dict[str, Any] | None]] | None = None
+        try:
+            yield {"kind": "ready", "operation": operation}
+            session = service._projection_live.get(operation)
+            if session is None or not isinstance(service._authority, GitWorkerAuthority):
+                raise RpcError("GIT_SOURCE_PROJECTION_AUTHORITY_UNAVAILABLE")
+            heartbeat_deadline = min(session.deadline, time.monotonic() + 3)
+            heartbeat_wait = asyncio.Event()
+            while time.monotonic() < heartbeat_deadline and not service._authority.renewed(session.payload):
+                try:
+                    await asyncio.wait_for(
+                        heartbeat_wait.wait(), timeout=min(0.02, heartbeat_deadline - time.monotonic())
+                    )
+                except TimeoutError:
+                    pass
+            if not service._authority.renewed(session.payload):
+                raise RpcError("GIT_SOURCE_PROJECTION_HEARTBEAT_REQUIRED")
+
+            def next_item() -> tuple[bool, dict[str, Any] | None]:
+                try:
+                    return True, next(iterator)
+                except StopIteration:
+                    return False, None
+
+            async def advance() -> tuple[bool, dict[str, Any] | None]:
+                return await asyncio.to_thread(next_item)
+
+            while True:
+                pending_advance = asyncio.create_task(advance())
+                try:
+                    exists, item = await asyncio.shield(pending_advance)
+                except asyncio.CancelledError:
+                    session = service._projection_live.get(operation)
+                    if session is not None:
+                        await asyncio.to_thread(
+                            service.cancel,
+                            operation,
+                            str(session.payload["attempt"]),
+                            str(session.payload["request_sha256"]),
+                        )
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pending_advance), timeout=6)
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    if pending_advance.done():
+                        pending_advance = None
+                if not exists:
+                    break
+                assert item is not None
+                yield item
+        finally:
+            session = service._projection_live.get(operation)
+            if session is not None:
+                await asyncio.to_thread(
+                    service.cancel, operation, str(session.payload["attempt"]), str(session.payload["request_sha256"])
+                )
+            if pending_advance is not None and not pending_advance.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(pending_advance), timeout=6)
+                except Exception:
+                    pass
+            close = getattr(generator, "close", None)
+            if callable(close):
+                await asyncio.to_thread(close)
+
     async def heartbeat(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         operation, attempt, digest = body.get("operation"), body.get("attempt"), body.get("request_sha256")
         if not isinstance(operation, str) or not isinstance(attempt, str) or not isinstance(digest, str):
@@ -729,6 +1066,8 @@ def build_git_worker_server(
             raise ValueError("Git recovery inspection is test-only")
         server.register("git.recovery_inspect", recover_inspect, {"tool_gateway"})
     server.register("git.head", head, {"tool_gateway"})
+    if enable_source_projection:
+        server.register("git.source_projection", source_projection, {"tool_gateway"}, streaming=True)
     server.register("git.heartbeat", heartbeat, {"tool_gateway"})
     server.register("git.cancel", cancel, {"tool_gateway"})
     return server

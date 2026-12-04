@@ -242,10 +242,25 @@ class NtlintArtifactLoader:
         import time
 
         claim, prepared = self._claim, self._prepared
+        # A cycle retains its base revision after commit. Its promoted snapshot
+        # is newer; same-revision is valid only when reviewing the base itself.
+        revision = scope.workspace_revision
+        valid_revision = (
+            revision.isascii()
+            and revision.isdecimal()
+            and 1 <= len(revision) <= 19
+            and str(int(revision)) == revision
+            and int(revision) >= 1
+            and (
+                prepared.revision >= int(revision)
+                if scope.base_sha == target_sha
+                else prepared.revision > int(revision)
+            )
+        )
         if (
             scope.tenant_id != claim.tenant_id
             or scope.owner_user_id != claim.owner_user_id
-            or scope.workspace_revision != str(prepared.revision)
+            or not valid_revision
             or target_sha != prepared.commit
             or (run.task_id, run.run_id, run.goal_revision, run.lease_epoch, run.restore_incarnation, run.worker_ref)
             != (
