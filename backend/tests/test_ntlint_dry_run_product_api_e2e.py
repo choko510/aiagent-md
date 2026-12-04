@@ -274,6 +274,7 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             base = f"/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint"
             candidates = client.get(f"{base}/candidates", headers={"Authorization": f"Bearer {tenant['token']}"})
             assert candidates.status_code == 200 and candidates.json()["files"][0]["path"] == "a.py"
+            assert candidates.json()["approvedArm"] == "bare"
             response = client.post(
                 f"{base}/dry-run",
                 headers={"Authorization": f"Bearer {tenant['token']}"},

@@ -431,11 +431,13 @@ def register_development_routes(
             },
         )
         files = response.get("files")
+        approved_arm = response.get("approvedArm")
         if (
             response.get("status") != "AVAILABLE"
             or response.get("commitSha") != cycle["commitSha"]
             or not isinstance(files, list)
             or len(files) > 10_000
+            or (approved_arm is not None and approved_arm not in ("bare", "file"))
         ):
             raise HTTPException(502, detail={"error": "NTLINT_CANDIDATES_INVALID"})
         from aiagent_development.paths import safe_relative_path
@@ -458,6 +460,7 @@ def register_development_routes(
             "cycleId": cycle_id,
             "commitSha": cycle["commitSha"],
             "files": clean,
+            **({"approvedArm": approved_arm} if approved_arm is not None else {}),
         }
 
     @app.get("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/history")

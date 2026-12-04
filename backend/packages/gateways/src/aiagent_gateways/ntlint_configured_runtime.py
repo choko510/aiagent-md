@@ -235,7 +235,12 @@ class ConfiguredNtlintRuntime:
         finally:
             self._source_lock.release()
         return NtlintDryRunProjection(
-            bundle.manifest, bundle.receipt, bundle.proof, bundle.chunks, bundle.selected_paths
+            bundle.manifest,
+            bundle.receipt,
+            bundle.proof,
+            bundle.chunks,
+            bundle.selected_paths,
+            "bare" if recipe.argv[-3] == "bare" else "file",
         )
 
     def projection(self, scope: dict[str, Any]) -> NtlintDryRunProjection:

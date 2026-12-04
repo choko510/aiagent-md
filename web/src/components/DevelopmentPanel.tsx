@@ -76,6 +76,7 @@ export default function DevelopmentPanel({
   const [semanticFiles, setSemanticFiles] = useState<NtlintDryRunFile[]>([]);
   const [semanticSelected, setSemanticSelected] = useState<string[]>([]);
   const [semanticArm, setSemanticArm] = useState<"bare" | "file">("bare");
+  const [semanticApprovedArm, setSemanticApprovedArm] = useState<"bare" | "file" | null>(null);
   const [semanticHistory, setSemanticHistory] = useState<NtlintDryRunHistoryItem[]>([]);
   const [semanticResult, setSemanticResult] = useState<NtlintDryRunResult | null>(null);
   const [semanticResultScope, setSemanticResultScope] = useState("");
@@ -93,6 +94,7 @@ export default function DevelopmentPanel({
     if (!selectedProjectId || !selectedCycleId) {
       setSemanticFiles([]);
       setSemanticSelected([]);
+      setSemanticApprovedArm(null);
       setSemanticHistory([]);
       setSemanticResult(null);
       setSemanticResultScope("");
@@ -106,7 +108,7 @@ export default function DevelopmentPanel({
     setSemanticState("loading");
     setSemanticMessage("");
     Promise.all([
-      apiFetch<{ status: string; commitSha: string; files: NtlintDryRunFile[] }>(`${base}/candidates`),
+      apiFetch<{ status: string; commitSha: string; files: NtlintDryRunFile[]; approvedArm?: "bare" | "file" }>(`${base}/candidates`),
       apiFetch<{ status: string; items: NtlintDryRunHistoryItem[] }>(`${base}/history`),
     ])
       .then(([candidateResponse, historyResponse]) => {
@@ -115,7 +117,9 @@ export default function DevelopmentPanel({
           throw new Error("RunnerUnavailable");
         }
         setSemanticFiles(candidateResponse.files);
-        setSemanticSelected([]);
+        setSemanticSelected(candidateResponse.files.map((file) => file.path).slice(0, 55));
+        setSemanticApprovedArm(candidateResponse.approvedArm ?? null);
+        if (candidateResponse.approvedArm) setSemanticArm(candidateResponse.approvedArm);
         setSemanticHistory(historyResponse.items ?? []);
         setSemanticState("ready");
         setSemanticLoadedScope(scopeKey);
@@ -203,6 +207,7 @@ export default function DevelopmentPanel({
           <>
             <fieldset disabled={semanticState === "running" || semanticState !== "ready"} className="stack-form">
               <legend>対象テストファイル (最大55)</legend>
+              {semanticApprovedArm && <p>実行には事前承認されたファイル全件と arm の一致が必要です。</p>}
               {semanticFiles.length === 0 ? <p>対象ファイルがありません。</p> : semanticFiles.map((file) => (
                 <label className="field-label" key={file.path}>
                   <input
@@ -218,12 +223,12 @@ export default function DevelopmentPanel({
               <label className="field-label">
                 将来の送信 arm
                 <select value={semanticArm} onChange={(event) => setSemanticArm(event.target.value as "bare" | "file")}>
-                  <option value="bare">bare: テスト本文を送信</option>
-                  <option value="file">file: テスト本文を送信 (実装文脈も開示対象となる場合があります)</option>
+                  <option value="bare" disabled={semanticApprovedArm === "file"}>bare: テスト本文を送信</option>
+                  <option value="file" disabled={semanticApprovedArm === "bare"}>file: テスト本文を送信 (実装文脈も開示対象となる場合があります)</option>
                 </select>
               </label>
               <p>この dry-run は上記 arm の検出数を測るだけで、Provider へは接続しません。実スキャンは別の認可・開示手順が必要です。</p>
-              <button type="button" disabled={!semanticSelected.length || busy || semanticState === "running"} onClick={() => void handleNtlintDryRun()}>
+              <button type="button" disabled={!semanticSelected.length || busy || semanticState === "running" || (semanticApprovedArm !== null && semanticSelected.length !== semanticFiles.length)} onClick={() => void handleNtlintDryRun()}>
                 {semanticState === "running" ? "実行中…" : "dry-run を実行"}
               </button>
             </fieldset>

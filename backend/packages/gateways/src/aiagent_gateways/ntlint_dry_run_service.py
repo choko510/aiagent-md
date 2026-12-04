@@ -51,6 +51,7 @@ class NtlintDryRunProjection:
     proof: GitTreeProof = field(repr=False)
     chunks: tuple[bytes, ...] = field(repr=False)
     allowed_paths: tuple[str, ...] | None = None
+    allowed_arm: Literal["bare", "file"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +231,7 @@ class NtlintDryRunServiceAdapter:
             "commitSha": scope["commitSha"],
             "files": files,
             "maxFilesPerRun": MAX_NTLINT_FILES,
+            **({"approvedArm": projection.allowed_arm} if projection.allowed_arm is not None else {}),
         }
 
     async def run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]:
