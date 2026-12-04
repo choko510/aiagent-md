@@ -765,7 +765,14 @@ def main_tool() -> None:
         },
     )
     db = Database(dsn, max_size=8, name="tool_gateway")
-    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel)
+    from .ntlint_configured_runtime import configured_ntlint_runtime
+    from .ntlint_dry_run_service import NtlintDryRunServiceAdapter
+
+    ntlint_runtime = configured_ntlint_runtime(db)
+    ntlint_service = NtlintDryRunServiceAdapter(ntlint_runtime) if ntlint_runtime is not None else None
+    gw = ToolGateway(
+        db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel, ntlint_dry_run_service=ntlint_service
+    )
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
     asyncio.run(_serve("tool_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
 

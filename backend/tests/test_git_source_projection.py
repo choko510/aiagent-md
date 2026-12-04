@@ -42,11 +42,6 @@ def test_projection_producer_rehydrates_snapshot_and_uses_isolated_worker(dbs, r
         "WHERE tenant_id=%s AND id=%s RETURNING id",
         (claim.tenant_id, binding_id),
     )
-    dbs["owner"].one(
-        "UPDATE agent.repository_bindings SET approved_branch='feat/source',generation=generation+1 "
-        "WHERE tenant_id=%s AND id=%s RETURNING id",
-        (claim.tenant_id, binding_id),
-    )
     snapshot = register_verified_snapshot(
         dbs["tool_gateway"],
         claim,

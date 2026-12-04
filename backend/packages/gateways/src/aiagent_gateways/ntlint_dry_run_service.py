@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -49,6 +50,7 @@ class NtlintDryRunProjection:
     receipt: ProjectionStreamReceipt
     proof: GitTreeProof = field(repr=False)
     chunks: tuple[bytes, ...] = field(repr=False)
+    allowed_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +91,7 @@ class NtlintDryRunRuntimeProvider(Protocol):
         self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
     ) -> NtlintDryRunExecution | None: ...
 
-    def history(self, scope: dict[str, Any]) -> tuple[NtlintDryRunHistoryRef, ...] | None: ...
+    def history(self, scope: dict[str, Any]) -> dict[str, Any] | None: ...
 
 
 class NtlintDryRunServiceAdapter:
@@ -98,6 +100,7 @@ class NtlintDryRunServiceAdapter:
     def __init__(self, runtime: NtlintDryRunRuntimeProvider | None) -> None:
         self._runtime = runtime
         self._gateway: Any | None = None
+        self._run_lock = threading.Lock()
 
     def bind_gateway(self, gateway: Any) -> None:
         """Bind once after ToolGateway construction so dispatch re-enters its ledger."""
@@ -219,7 +222,8 @@ class NtlintDryRunServiceAdapter:
         files = [
             {"path": item.path, "language": _LANGUAGE[suffix]}
             for item in projection.manifest.files
-            if (suffix := PurePosixPath(item.path).suffix.lower()) in _LANGUAGE
+            if (projection.allowed_paths is None or item.path in projection.allowed_paths)
+            and (suffix := PurePosixPath(item.path).suffix.lower()) in _LANGUAGE
         ]
         return {
             "status": "AVAILABLE",
@@ -229,6 +233,14 @@ class NtlintDryRunServiceAdapter:
         }
 
     async def run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]:
+        if not self._run_lock.acquire(blocking=False):
+            raise RpcError("NTLINT_RUNNER_BUSY")
+        try:
+            return await self._run(scope, paths, arm)
+        finally:
+            self._run_lock.release()
+
+    async def _run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]:
         if self._runtime is None or self._gateway is None:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
         try:
@@ -240,11 +252,10 @@ class NtlintDryRunServiceAdapter:
         if arm not in ("bare", "file"):
             raise RpcError("BAD_REQUEST")
         chosen_arm: Literal["bare", "file"] = "bare" if arm == "bare" else "file"
-        projection = await self._call(self._runtime.projection, scope)
         execution = await self._call(self._runtime.execution, scope, paths, chosen_arm)
-        if projection is None or execution is None:
+        if execution is None:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
-        self._validate_projection(scope, projection)
+        self._validate_projection(scope, execution.projection)
         self._validate_execution(scope, execution, paths, chosen_arm)
         args = {"argv": list(execution.recipe.argv), "cwdRelative": "."}
         executor = self._authorized_executor(execution)

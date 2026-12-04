@@ -215,6 +215,7 @@ class ToolGateway:
                 "branch": raw_scope.get("branch"),
                 "commitSha": str(snapshot["commit_sha"]),
                 "snapshotId": str(snapshot["id"]),
+                "bindingId": binding_id,
                 "workspaceRevision": str(snapshot["workspace_revision"]),
                 "manifestSha256": str(snapshot["manifest_sha256"]).strip(),
                 "sourceSha256": str(snapshot["source_sha256"]).strip(),

@@ -81,6 +81,46 @@ fixed dry-run command examines only the selected files. The dry-run sends no
 source to an external Provider, and the full-projection completeness check
 remains required.
 
+## Configured development path
+
+The Development API/UI can use the actual dry-run in an explicitly provisioned
+`development` profile. The current implementation supports one operator-bound
+Python repository/branch per source worker and only paths in an existing,
+operator-approved fixed dry-run proposal for the active Run. It does not create
+approvals or a Run on the user's behalf. A missing, expired, revoked or
+mismatched binding, proposal, recipe or worker is reported as unavailable.
+
+Run `python -m aiagent_sandbox.ntlint_source_worker` **inside an isolated
+execution Cell**, never in the trusted control process. Set
+`AIAGENT_NTLINT_ISOLATED_WORKER=1`, `AIAGENT_NTLINT_GIT_REPOSITORY`,
+`AIAGENT_NTLINT_GIT_EXECUTABLE`, `AIAGENT_NTLINT_GIT_JOURNAL`,
+`AIAGENT_NTLINT_GIT_BRANCH`, `AIAGENT_NTLINT_GIT_TENANT`,
+`AIAGENT_NTLINT_GIT_BINDING`, `AIAGENT_NTLINT_GIT_WORKER_ID`,
+`AIAGENT_NTLINT_GATEWAY_UID`, and `AIAGENT_NTLINT_GIT_WORKER_ENDPOINT`.
+The journal is a private, pre-created directory; the endpoint is a private Unix
+socket accessible to the configured Gateway UID. Supply distinct hex keys via
+`AIAGENT_NTLINT_GIT_RPC_KEY_FILE`, `AIAGENT_NTLINT_GIT_GRANT_KEY_FILE`,
+`AIAGENT_NTLINT_GIT_TRANSFER_KEY_FILE`, `AIAGENT_NTLINT_GIT_RESULT_KEY_FILE`,
+and `AIAGENT_NTLINT_GIT_JOURNAL_KEY_FILE`.
+
+For the Tool Gateway, set `AIAGENT_NTLINT_DRY_RUN_ENABLED=1`, the same worker
+endpoint and matching RPC/grant/transfer key files, the existing
+`AIAGENT_SANDBOX_ENDPOINT`, `AIAGENT_SANDBOX_RPC_KEY_FILE`,
+`AIAGENT_SANDBOX_SOURCE_TICKET_KEY_FILE`, `AIAGENT_SANDBOX_GRANT_KEY_FILE`,
+`AIAGENT_SANDBOX_CAPTURE_KEY_FILE`, `AIAGENT_NTLINT_CAPTURE_ROOT`,
+`AIAGENT_NTLINT_TOOLCHAIN_SHA256`, and `AIAGENT_NTLINT_IMAGE_DIGEST`. Keys
+must be distinct; the capture root must be a pre-created private directory.
+Enable `AIAGENT_SANDBOX_NTLINT_DRY_RUN=enabled` on the existing Supervisor.
+Then select the project and committed cycle in Development, select the approved
+test files, and run dry-run. The history reader currently requires the original
+Run lease to remain current; it is not a durable post-Run history service.
+
+These Unix-socket development components require external isolation; a shared
+kernel setup is **development only**, not production VM attestation. Live
+Provider scanning remains unavailable. The API fixture uses a synthetic Git
+repository, test keys and a test-only peer-UID override; it is not a production
+isolation or real Provider test.
+
 ## Offline CLI/JSONL compatibility
 
 After building `codex-ntlint-offline-fixture`, run from `backend` on Linux/WSL:

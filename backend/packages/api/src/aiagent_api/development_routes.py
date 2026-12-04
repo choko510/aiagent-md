@@ -131,6 +131,8 @@ def register_development_routes(
                 raise HTTPException(503, detail={"error": exc.code}) from None
             if exc.code == "BAD_REQUEST":
                 raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"}) from None
+            if exc.code == "NTLINT_RUNNER_BUSY":
+                raise HTTPException(429, detail={"error": exc.code}) from None
             raise HTTPException(502, detail={"error": "NTLINT_GATEWAY_ERROR", "code": exc.code}) from None
         except HTTPException:
             raise
@@ -476,6 +478,8 @@ def register_development_routes(
             },
         )
         items = response.get("items")
+        if response.get("status") == "UNAVAILABLE":
+            raise HTTPException(503, detail={"error": "NTLINT_HISTORY_UNAVAILABLE"})
         if response.get("commitSha") != cycle["commitSha"] or not isinstance(items, list) or len(items) > 50:
             raise HTTPException(502, detail={"error": "NTLINT_HISTORY_INVALID"})
         return {
