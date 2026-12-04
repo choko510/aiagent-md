@@ -14,10 +14,12 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 DRIVER_AUTHORITY_DOMAIN = b"aiagent-device-driver-authority-v1\0"
+DEVICE_RECEIPT_DOMAIN = b"aiagent-device-receipt-v1\0"
 MAX_GRANT_TTL_MS = 120_000
 MAX_PERMIT_TTL_MS = 15_000
 
@@ -33,6 +35,22 @@ class DeviceOutcomeUnknown(Exception):
 class DeviceChannelSender(Protocol):
     async def send_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]: ...
     async def query_receipt(self, tool_intent_id: str) -> dict[str, Any] | None: ...
+
+
+class DeviceDispatcher(Protocol):
+    async def dispatch_to_device(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        device_id: str,
+        envelope: dict[str, Any],
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]: ...
+
+    async def lookup_receipt(
+        self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
+    ) -> dict[str, Any] | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +237,7 @@ class ActiveDeviceRegistry:
 
     def __init__(self) -> None:
         self._channels: dict[tuple[str, str, str], DeviceChannelSender] = {}
-        self._receipts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._receipts: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     async def register(self, tenant_id: str, owner_user_id: str, device_id: str, sender: DeviceChannelSender) -> None:
@@ -238,15 +256,27 @@ class ActiveDeviceRegistry:
         async with self._lock:
             return self._channels.get((tenant_id, owner_user_id, device_id))
 
-    async def record_receipt(self, tenant_id: str, tool_intent_id: str, receipt: dict[str, Any]) -> None:
+    async def record_receipt(
+        self,
+        tenant_id: str,
+        tool_intent_id: str,
+        receipt: dict[str, Any],
+        *,
+        owner_user_id: str | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        eff_owner = str(owner_user_id or receipt.get("ownerUserId") or "")
+        eff_device = str(device_id or receipt.get("deviceId") or "")
+        if not eff_owner or not eff_device:
+            return
         async with self._lock:
-            self._receipts[(tenant_id, tool_intent_id)] = dict(receipt)
+            self._receipts[(tenant_id, eff_owner, eff_device, tool_intent_id)] = dict(receipt)
 
     async def lookup_receipt(
         self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
     ) -> dict[str, Any] | None:
         async with self._lock:
-            cached = self._receipts.get((tenant_id, tool_intent_id))
+            cached = self._receipts.get((tenant_id, owner_user_id, device_id, tool_intent_id))
             if cached is not None:
                 return dict(cached)
             chan = self._channels.get((tenant_id, owner_user_id, device_id))
@@ -298,14 +328,191 @@ class ActiveDeviceRegistry:
         ):
             raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
         if intent_id:
+            entry: dict[str, Any] = {
+                "sent": True,
+                "status": "COMPLETED",
+                "receipt": receipt,
+                "ownerUserId": owner_user_id,
+                "deviceId": device_id,
+                "toolIntentId": intent_id,
+                "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
+            }
+            if isinstance(res.get("receiptPayload"), str):
+                entry["receiptPayload"] = res["receiptPayload"]
+            if isinstance(res.get("receiptSignatureHex"), str):
+                entry["receiptSignatureHex"] = res["receiptSignatureHex"]
             await self.record_receipt(
                 tenant_id,
                 intent_id,
-                {
-                    "sent": True,
-                    "receipt": receipt,
-                    "deviceId": device_id,
-                    "dispatchId": expected_dispatch_id or str(res.get("dispatchId") or ""),
-                },
+                entry,
+                owner_user_id=owner_user_id,
+                device_id=device_id,
             )
         return res
+
+
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k}")
+            out[k] = v
+        return out
+
+    def _invalid_const(tok: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {tok}")
+
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_const)
+
+
+def verify_device_signed_receipt(
+    public_key_bytes: bytes,
+    res: dict[str, Any],
+    *,
+    expected_tenant_id: str,
+    expected_owner_user_id: str,
+    expected_device_id: str,
+    expected_tool_intent_id: str,
+    expected_dispatch_id: str,
+    expected_operation: str | None = None,
+    expected_args_sha256: str | None = None,
+) -> None:
+    """Verify Ed25519 signature and strict payload binding on a device dispatch receipt."""
+    if not isinstance(public_key_bytes, (bytes, bytearray, memoryview)) or len(public_key_bytes) != 32:
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_KEY_MISSING")
+    if "publicKey" in res or "publicKeyHex" in res:
+        raise DeviceOutcomeUnknown("SELF_ASSERTED_DEVICE_KEY_REJECTED")
+    payload_raw = res.get("receiptPayload")
+    sig_hex = res.get("receiptSignatureHex")
+    if not isinstance(payload_raw, str) or not isinstance(sig_hex, str) or len(sig_hex) != 128:
+        raise DeviceOutcomeUnknown("MISSING_SIGNED_DEVICE_RECEIPT")
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+        key = Ed25519PublicKey.from_public_bytes(bytes(public_key_bytes))
+        key.verify(sig_bytes, DEVICE_RECEIPT_DOMAIN + payload_raw.encode("utf-8"))
+        parsed = _strict_json_loads(payload_raw)
+    except (ValueError, InvalidSignature, RecursionError) as exc:
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_SIGNATURE_INVALID") from exc
+    if not isinstance(parsed, dict) or parsed.get("version") != "1.0":
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+    if (
+        parsed.get("tenantId") != expected_tenant_id
+        or parsed.get("ownerUserId") != expected_owner_user_id
+        or parsed.get("deviceId") != expected_device_id
+        or parsed.get("toolIntentId") != expected_tool_intent_id
+        or parsed.get("dispatchId") != expected_dispatch_id
+        or parsed.get("status") != "COMPLETED"
+        or parsed.get("receipt") != res.get("receipt")
+    ):
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+    if expected_operation is not None and (
+        not isinstance(parsed.get("operation"), str) or parsed["operation"] != expected_operation
+    ):
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+    if expected_args_sha256 is not None and (
+        not isinstance(parsed.get("argsSha256"), str) or parsed["argsSha256"] != expected_args_sha256
+    ):
+        raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+
+
+class RpcDeviceDispatcher:
+    """Cross-process HMAC RPC dispatcher talking to `backend/device_gateway/relay_rpc.py`."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        rpc_key: bytes,
+        *,
+        caller: str = "tool_gateway",
+        timeout_s: float = 20.0,
+    ) -> None:
+        if not endpoint or not isinstance(endpoint, str):
+            raise ValueError("device gateway endpoint required")
+        if not isinstance(rpc_key, bytes) or len(rpc_key) < 32:
+            raise ValueError("device gateway RPC key must be at least 32 bytes")
+        self._endpoint = endpoint
+        self._rpc_key = rpc_key
+        self._caller = caller
+        self._timeout_s = timeout_s
+
+    async def dispatch_to_device(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        device_id: str,
+        envelope: dict[str, Any],
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        from aiagent_core.rpc import RpcClient
+        from aiagent_domain.rpcwire import RpcAuthError, RpcError
+
+        client = RpcClient(
+            self._endpoint,
+            self._caller,
+            self._rpc_key,
+            timeout_s=max(self._timeout_s, timeout_s + 5.0),
+        )
+        try:
+            rpc_res = await client.call(
+                "device.dispatch",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "deviceId": device_id,
+                    "envelope": envelope,
+                    "timeoutS": timeout_s,
+                },
+            )
+        except ConnectionRefusedError as exc:
+            raise DeviceDispatchError("DEVICE_GATEWAY_UNAVAILABLE") from exc
+        except (RpcError, RpcAuthError, OSError, EOFError, TimeoutError) as exc:
+            raise DeviceOutcomeUnknown(f"DEVICE_RELAY_RPC_LOST: {type(exc).__name__}") from exc
+
+        outcome = rpc_res.get("outcome")
+        if outcome == "REJECTED_PRE_SEND":
+            raise DeviceDispatchError(str(rpc_res.get("error") or "DEVICE_REJECTED_PRE_SEND"))
+        if outcome != "COMPLETED":
+            raise DeviceOutcomeUnknown(str(rpc_res.get("error") or "DEVICE_OUTCOME_UNKNOWN"))
+        res = rpc_res.get("response")
+        if not isinstance(res, dict) or res.get("status") != "COMPLETED":
+            raise DeviceOutcomeUnknown("INVALID_DEVICE_RECEIPT")
+        if "publicKey" in res or "publicKeyHex" in res:
+            raise DeviceOutcomeUnknown("SELF_ASSERTED_DEVICE_KEY_REJECTED")
+        receipt = res.get("receipt")
+        if not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 120:
+            raise DeviceOutcomeUnknown("MISSING_VALID_DEVICE_RECEIPT")
+        intent_id = str(envelope.get("toolIntentId") or "")
+        expected_dispatch_id = str(envelope.get("dispatchId") or "")
+        if res.get("toolIntentId") is not None and str(res.get("toolIntentId")) != intent_id:
+            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+        if (
+            res.get("dispatchId") is not None
+            and expected_dispatch_id
+            and str(res.get("dispatchId")) != expected_dispatch_id
+        ):
+            raise DeviceOutcomeUnknown("DEVICE_RECEIPT_MISMATCH")
+        return res
+
+    async def lookup_receipt(
+        self, tenant_id: str, owner_user_id: str, device_id: str, tool_intent_id: str
+    ) -> dict[str, Any] | None:
+        from aiagent_core.rpc import RpcClient
+        from aiagent_domain.rpcwire import RpcAuthError, RpcError
+
+        client = RpcClient(self._endpoint, self._caller, self._rpc_key, timeout_s=min(self._timeout_s, 10.0))
+        try:
+            res = await client.call(
+                "device.lookup_receipt",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "deviceId": device_id,
+                    "toolIntentId": tool_intent_id,
+                },
+            )
+        except (RpcError, RpcAuthError, OSError, EOFError, TimeoutError):
+            return None
+        rec = res.get("receipt")
+        return dict(rec) if isinstance(rec, dict) else None

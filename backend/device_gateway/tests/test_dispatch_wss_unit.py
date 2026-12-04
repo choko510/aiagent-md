@@ -33,6 +33,19 @@ def test_decode_dispatch_frame_validation() -> None:
             json.dumps({"version": "1.2", "kind": "DISPATCH_RESULT", "dispatchId": "bad\nid", "status": "COMPLETED"})
         )
 
+    with pytest.raises(InvalidFrame):
+        decode_dispatch_frame(
+            json.dumps(
+                {
+                    "version": "1.2",
+                    "kind": "DISPATCH_RESULT",
+                    "dispatchId": "d-2",
+                    "status": "COMPLETED",
+                    "publicKey": "a" * 64,
+                }
+            )
+        )
+
 
 def test_wss_channel_abort_transitions_pending_dispatch() -> None:
     class _FakeSocket:

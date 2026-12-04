@@ -11,10 +11,23 @@ Parser stack decision (2026-11):
 
 from __future__ import annotations
 
+PARSER_NAME = "aiagent-web-extraction"
+PARSER_VERSION = "1.0.0"
+
+from .adapters import (  # noqa: E402
+    CanonicalObservationPort,
+    resolve_locator_against_bytes,
+    resolve_locator_node_against_bytes,
+    to_canonical_observation_snapshot,
+    verify_locator_against_bytes,
+)
+
 __all__ = [
     "PARSER_NAME",
     "PARSER_VERSION",
+    "CanonicalObservationPort",
+    "resolve_locator_against_bytes",
+    "resolve_locator_node_against_bytes",
+    "to_canonical_observation_snapshot",
+    "verify_locator_against_bytes",
 ]
-
-PARSER_NAME = "aiagent-web-extraction"
-PARSER_VERSION = "1.0.0"

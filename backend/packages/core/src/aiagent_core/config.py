@@ -121,3 +121,54 @@ def require_isolation(component: str) -> None:
     require_production_safety(
         component, {f"isolation attestation: {k}": att.get(k) is True for k in REQUIRED_ATTESTATION}
     )
+
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def semantic_memory_availability_decision(
+    *,
+    profile: str | None = None,
+    enabled: bool | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed gate for Mem0 semantic memory: default-off and hard-off in production."""
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
+    if enabled is None:
+        enabled = os.environ.get("AIAGENT_MEMORY_SEMANTIC_ENABLED", "0").strip().lower() in _TRUTHY
+    if not enabled:
+        return False, "MEMORY_SEMANTIC_DISABLED"
+    if eff_profile == "production":
+        return False, "MEMORY_SEMANTIC_PRODUCTION_DISABLED"
+    return True, "OK"
+
+
+def semantic_autosave_availability_decision(
+    *,
+    profile: str | None = None,
+    enabled: bool | None = None,
+) -> tuple[bool, str]:
+    """Auto-save for semantic memory is default-off and hard-off in production."""
+    sem_ok, sem_reason = semantic_memory_availability_decision(profile=profile)
+    if not sem_ok:
+        return False, sem_reason
+    if enabled is None:
+        enabled = os.environ.get("AIAGENT_MEMORY_AUTOSAVE_ENABLED", "0").strip().lower() in _TRUTHY
+    if not enabled:
+        return False, "MEMORY_AUTOSAVE_DISABLED"
+    return True, "OK"
+
+
+def configured_embedding_provider_and_model() -> tuple[str, str, int]:
+    """Return (provider, model_version, dimensions) without importing mem0 or touching secrets."""
+    provider = os.environ.get("AIAGENT_MEMORY_EMBEDDING_PROVIDER", "fake").strip().lower() or "fake"
+    model = os.environ.get("AIAGENT_MEMORY_EMBEDDING_MODEL", "").strip()
+    if not model:
+        model = (
+            "embed-v1"
+            if provider == "fake"
+            else ("text-embedding-3-small" if provider == "openai" else "text-embedding-004")
+        )
+    dims_raw = os.environ.get("AIAGENT_MEMORY_EMBEDDING_DIMS", "").strip()
+    dims = int(dims_raw) if dims_raw.isdigit() and int(dims_raw) > 0 else (64 if provider == "fake" else 1536)
+    version = f"{provider}:{model}:{dims}"
+    return provider, version[:128], dims

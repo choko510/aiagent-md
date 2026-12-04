@@ -177,3 +177,127 @@ async def test_gateway_executor_requires_enabled_and_admission_context(monkeypat
     }
     with pytest.raises(ExecutorFailed, match="ARTGEN_DISABLED"):
         await ex.execute("ek1", {"format": "html", "fileName": "a.html", "plan": {}}, None)
+
+
+@pytest.mark.asyncio
+async def test_api_capabilities_and_gateway_reconcile_lost_ack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    from typing import Any
+
+    from aiagent_artifact_generation.contracts import GenerationLimits
+    from aiagent_artifact_generation.service import ArtifactGenerationService
+    from aiagent_artifact_generation.store import (
+        ArtifactGenBlobStore,
+        InMemoryAdmittedImageResolver,
+    )
+    from aiagent_artifact_generation.worker import SubprocessArtifactWorker
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ALLOW_IN_DEV", "1")
+    client = _make_test_app(tmp_path, profile="development")
+    cap = client.get("/v1/artifacts/generated/capabilities")
+    assert cap.status_code == 200
+    body = cap.json()
+    assert body["enabled"] is True
+    assert body["visualQaPerformed"] is False
+    assert body["metadataEncryptionSupported"] is True
+    assert body["deckBackends"]["active"] == "python-pptx"
+
+    # Gateway executor Lost ACK reconciliation via query().
+    tenant_id = "01940000-0000-7000-8000-000000000001"
+    owner_id = "01940000-0000-7000-8000-000000000101"
+    workspace_id = "01940000-0000-7000-8000-000000000201"
+    intent_id = "01940000-0000-7000-8000-000000000999"
+
+    class _FakeCursor:
+        def __init__(self, args_json: dict[str, Any]) -> None:
+            self._args_json = args_json
+            self._row: dict[str, Any] | None = None
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+            del params
+            if "FROM agent.tasks" in sql:
+                self._row = {"workspace_id": workspace_id}
+            elif "FROM agent.tool_intents" in sql:
+                self._row = {
+                    "safe_arguments_json": self._args_json,
+                    "task_id": "01940000-0000-7000-8000-000000000301",
+                    "run_id": "01940000-0000-7000-8000-000000000401",
+                    "owner_user_id": owner_id,
+                    "workspace_id": workspace_id,
+                }
+            else:
+                self._row = {"ok": 1}
+            return self
+
+        def fetchone(self) -> dict[str, Any] | None:
+            return self._row
+
+    class _FakeDb:
+        def __init__(self, args_json: dict[str, Any]) -> None:
+            self._args_json = args_json
+
+        @contextmanager
+        def tx(self, tenant: str | None = None):  # type: ignore[no-untyped-def]
+            del tenant
+            yield _FakeCursor(self._args_json)
+
+    monkeypatch.setattr("aiagent_core.control.check_current", lambda *a, **k: None)
+    monkeypatch.setattr("aiagent_core.control.scope_active", lambda *a, **k: True)
+
+    store = InMemoryArtifactGenStore()
+    blobs = ArtifactGenBlobStore(tmp_path / "gw_blobs", max_file_bytes=GenerationLimits().max_output_bytes)
+    svc = ArtifactGenerationService(
+        store=store, blobs=blobs, worker=SubprocessArtifactWorker(), image_resolver=InMemoryAdmittedImageResolver()
+    )
+    args = {
+        "format": "html",
+        "fileName": "reconcile.html",
+        "plan": {"title": "Reconcile OK", "sections": [{"heading": "H", "paragraphs": ["Body"]}]},
+        "idempotencyKey": "gw-reconcile-1",
+    }
+    fake_db = _FakeDb(args)
+    ex = ArtifactGenToolExecutor(db=fake_db, service=svc)  # type: ignore[arg-type]
+    effect_key = f"{tenant_id}:{intent_id}"
+    ex.context[effect_key] = {
+        "tenant_id": tenant_id,
+        "owner_user_id": owner_id,
+        "task_id": "01940000-0000-7000-8000-000000000301",
+        "run_id": "01940000-0000-7000-8000-000000000401",
+        "lease_epoch": 1,
+        "goal_revision": 1,
+        "worker_ref": "w1",
+        "restore_incarnation": 0,
+    }
+    res = await ex.execute(effect_key, args, None)
+    assert res["receipt"].startswith("artgen:")
+
+    # Simulate Lost ACK where gateway must reconcile via query(effect_key) without re-running worker.
+    queried = await ex.query(effect_key, None)
+    assert queried is not None
+    assert queried["sent"] is True
+    assert queried["receipt"] == res["receipt"]
+    assert set(queried["artifactResult"]) == {"artifact", "manifest", "inspection"}
+    assert queried["artifactResult"]["artifact"]["artifactId"] == res["artifact"]["artifactId"]
+
+    # Stopped / paused / fenced Run must not publish or leave blobs behind.
+    from aiagent_core import control
+
+    monkeypatch.setattr(
+        "aiagent_core.control.check_current",
+        lambda *a, **k: (_ for _ in ()).throw(control.ControlError("CANCELLED", "run stopped")),
+    )
+    stopped_key = f"{tenant_id}:stopped"
+    ex.context[stopped_key] = dict(ex.context[effect_key])
+    with pytest.raises(ExecutorFailed, match="CONTROL"):
+        await ex.execute(
+            stopped_key,
+            {
+                "format": "html",
+                "fileName": "stopped.html",
+                "plan": {"title": "Stopped", "sections": [{"heading": "H", "paragraphs": ["No"]}]},
+                "idempotencyKey": "gw-stopped-1",
+            },
+            None,
+        )

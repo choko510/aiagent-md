@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import type { BrowserObservation, BrowserSessionItem } from "../api/client";
+import BrowserLiveObservationPanel from "./BrowserLiveObservationPanel";
 
 type Props = {
   authenticated: boolean;
@@ -8,6 +9,7 @@ type Props = {
   selectedSessionId: string | null;
   observation: BrowserObservation | null;
   takeoverResult: { authStatus?: string; authenticated?: boolean; observation?: string } | null;
+  apiFetch?: <T>(path: string, init?: RequestInit) => Promise<T>;
   onSelectSession: (sessionId: string) => Promise<boolean>;
   onStartTakeover: (sessionId: string, reason: string) => Promise<boolean>;
   onAuthenticate: (
@@ -31,6 +33,7 @@ export default function BrowserTakeoverPanel({
   selectedSessionId,
   observation,
   takeoverResult,
+  apiFetch,
   onSelectSession,
   onStartTakeover,
   onAuthenticate,
@@ -108,6 +111,17 @@ export default function BrowserTakeoverPanel({
             </p>
             <pre className="event-log">{observation.observation || "(観測テキストなし)"}</pre>
           </div>
+        )}
+
+        {activeSession && apiFetch && (
+          <BrowserLiveObservationPanel
+            authenticated={authenticated}
+            taskId={activeSession.taskId}
+            sessions={sessions}
+            preferredSessionId={activeSession.id}
+            showTakeoverButton={false}
+            apiFetch={apiFetch}
+          />
         )}
       </div>
 

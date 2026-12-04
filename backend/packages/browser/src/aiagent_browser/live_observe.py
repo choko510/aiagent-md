@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
@@ -28,6 +29,28 @@ from .contracts import (
 )
 
 T = TypeVar("T")
+
+
+def browser_live_observe_availability_decision(*, profile: str | None = None) -> tuple[bool, str]:
+    """Default-off feature gate for Browser Live Observation; hard-off in production until worker relay is attested."""
+    raw = os.environ.get("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return False, "BROWSER_LIVE_OBSERVE_DISABLED"
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    if eff_profile == "production":
+        return False, "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED"
+    return True, "OK"
+
+
+def browser_live_observe_enabled(*, profile: str | None = None) -> bool:
+    """Default-off feature flag for Browser Live Observation."""
+    return browser_live_observe_availability_decision(profile=profile)[0]
+
+
+def allowed_observe_origins_from_env() -> frozenset[str]:
+    raw = os.environ.get("AIAGENT_BROWSER_LIVE_OBSERVE_ALLOWED_ORIGINS", "")
+    return frozenset(item.strip() for item in raw.split(",") if item.strip())
+
 
 _SENSITIVE_URL_RE = re.compile(
     r"(?:^|[/_\-?&=.])"
@@ -227,6 +250,19 @@ class ViewerSubscription:
     queue: deque[ObserveEvent] = field(default_factory=deque)
     max_queue_size: int = 2
     wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    wakeup_loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
+
+    def _wake(self) -> None:
+        loop = self.wakeup_loop
+        if loop is not None and not loop.is_closed():
+            try:
+                cur_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_loop = None
+            if cur_loop is not loop:
+                loop.call_soon_threadsafe(self.wakeup.set)
+                return
+        self.wakeup.set()
 
     def push_frame(self, event: ObserveEvent) -> None:
         if self.closed or self.paused:
@@ -237,7 +273,7 @@ class ViewerSubscription:
                 self.queue.popleft()
                 self.frames_dropped += 1
         self.queue.append(event)
-        self.wakeup.set()
+        self._wake()
 
     def push_status_and_wipe(self, event: ObserveEvent) -> None:
         if self.closed:
@@ -246,7 +282,7 @@ class ViewerSubscription:
             self.frames_dropped += sum(1 for item in self.queue if item.kind == "frame")
             self.queue.clear()
         self.queue.append(event)
-        self.wakeup.set()
+        self._wake()
 
 
 @dataclass(slots=True)
@@ -340,6 +376,36 @@ class LiveObservationManager:
         sess = self._sessions.get(session_id)
         return sess is not None and not sess.revoked
 
+    def knows_session(self, session_id: str) -> bool:
+        return session_id in self._sessions
+
+    def session_info(self, session_id: str) -> dict[str, Any] | None:
+        """Safe metadata-only state for status/RPC inspection (no raw URLs or cookies)."""
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            return None
+        return {
+            "sessionId": sess.session_id,
+            "hasSession": not sess.revoked,
+            "revoked": sess.revoked,
+            "revocationCounter": sess.revocation_counter,
+            "activeTabId": sess.active_tab_id,
+            "sessionGeneration": sess.session_generation,
+            "pageGeneration": sess.page_generation,
+            "state": sess.state.value,
+            "mode": sess.mode,
+            "privacyState": sess.privacy_state,
+            "lastBlockReason": sess.last_block_reason,
+            "activeViewers": len(sess.viewers),
+            "config": {
+                "fps": self._config.fps,
+                "maxFps": self._config.max_fps,
+                "imageFormat": self._config.image_format,
+                "maxQueueSize": self._config.max_queue_size,
+                "maxViewersPerSession": self._config.max_viewers_per_session,
+            },
+        }
+
     def _clear_cached_frames(
         self,
         sess: _ObservedSession,
@@ -424,6 +490,9 @@ class LiveObservationManager:
             )
 
     def _signal_wakeup(self, viewer: ViewerSubscription, sess: _ObservedSession | None = None) -> None:
+        if viewer.wakeup_loop is not None:
+            viewer._wake()
+            return
         task = sess.task if sess is not None else None
         if task is not None and not task.done():
             task_loop = task.get_loop()
@@ -542,7 +611,7 @@ class LiveObservationManager:
         if sub is not None:
             sub.closed = True
             sub.queue.clear()
-            sub.wakeup.set()
+            sub._wake()
         self._ensure_producer_running(sess)
 
     def pause_viewer(self, subscription_id: str) -> None:
@@ -581,6 +650,8 @@ class LiveObservationManager:
         sub = self.get_viewer(subscription_id)
         if sub is None:
             return None
+        with contextlib.suppress(RuntimeError):
+            sub.wakeup_loop = asyncio.get_running_loop()
         if sub.queue:
             evt = sub.queue.popleft()
             if not sub.queue:

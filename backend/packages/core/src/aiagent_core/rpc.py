@@ -166,14 +166,15 @@ class RpcServer:
                 if m.streaming:
                     agen = m.handler(caller, body)
                     assert hasattr(agen, "__aiter__")
-                    async for item in agen:  # type: ignore[union-attr]
-                        frame = (
-                            {"type": "chunk", "data": item}
-                            if item.get("__final__") is None
-                            else {"type": "result", "data": {k: v for k, v in item.items() if k != "__final__"}}
-                        )
-                        writer.write(encode_frame(sign_response(key, nonce, frame)))
-                        await writer.drain()
+                    async with contextlib.aclosing(agen):  # type: ignore[type-var]
+                        async for item in agen:  # type: ignore[union-attr]
+                            frame = (
+                                {"type": "chunk", "data": item}
+                                if item.get("__final__") is None
+                                else {"type": "result", "data": {k: v for k, v in item.items() if k != "__final__"}}
+                            )
+                            writer.write(encode_frame(sign_response(key, nonce, frame)))
+                            await writer.drain()
                 else:
                     res = await m.handler(caller, body)  # type: ignore[misc]
                     writer.write(encode_frame(sign_response(key, nonce, {"type": "result", "data": res})))

@@ -31,7 +31,18 @@ from .renderers import render_plan
 
 _MAX_STDOUT_BYTES = 1 * 1024 * 1024
 _MAX_STDERR_BYTES = 16 * 1024
-_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "FONTCONFIG_PATH")
+_ENV_ALLOWLIST = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "SYSTEMROOT",
+    "WINDIR",
+    "FONTCONFIG_PATH",
+    "AIAGENT_ARTIFACT_GEN_CJK_FONT_PATH",
+    "AIAGENT_DECKCRAFT_MCP_BIN",
+    "AIAGENT_DECKCRAFT_MCP_SHA256",
+    "AIAGENT_DECKCRAFT_ISOLATED",
+)
 
 
 @dataclass(frozen=True, slots=True)

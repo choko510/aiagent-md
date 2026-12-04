@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -21,6 +22,7 @@ from .contracts import (
     sanitize_filename,
     validate_plan,
 )
+from .storage_port import ScopedArtifactReadPort
 from .store import (
     AdmittedImageResolver,
     ArtifactGenBlobStore,
@@ -34,8 +36,13 @@ from .store import (
 from .worker import ArtifactWorker, SubprocessArtifactWorker
 
 
-def artifact_ref_dict(rec: GeneratedArtifactRecord) -> dict[str, Any]:
+def artifact_ref_dict(
+    rec: GeneratedArtifactRecord,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build safe public ArtifactRef without exposing storage keys or filesystem paths."""
+    eff_manifest = manifest if manifest is not None else rec.manifest
     return {
         "artifactId": rec.id,
         "versionGroupId": rec.version_group_id,
@@ -50,13 +57,15 @@ def artifact_ref_dict(rec: GeneratedArtifactRecord) -> dict[str, Any]:
         "rendererVersion": rec.renderer_version,
         "fontStatus": rec.font_status,
         "status": rec.status,
-        "metadataEncrypted": False,
-        "warnings": list(rec.manifest.get("warnings") or []),
-        "formulasEvaluated": bool(rec.manifest.get("formulasEvaluated", False)),
+        "metadataEncrypted": rec.metadata_encrypted,
+        "keyVersion": rec.key_version,
+        "warnings": list(eff_manifest.get("warnings") or []),
+        "formulasEvaluated": bool(eff_manifest.get("formulasEvaluated", False)),
         "taskId": rec.task_id,
         "runId": rec.run_id,
         "createdAt": rec.created_at,
         "expiresAt": rec.expires_at,
+        "retentionExpiresAt": rec.retention_expires_at or rec.expires_at,
         "revokedAt": rec.revoked_at,
         "downloadUrl": f"/v1/artifacts/generated/{rec.id}/download",
         "inspectUrl": f"/v1/artifacts/generated/{rec.id}",
@@ -88,6 +97,17 @@ class ArtifactGenerationService:
         self.limits = limits or GenerationLimits()
         self.retention_days = retention_days
         self.isolation_note = isolation_note
+        self.read_port = ScopedArtifactReadPort(artgen_store=store, artgen_blobs=blobs)
+
+    def _unseal_record(
+        self, principal: Principal, rec: GeneratedArtifactRecord
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        if not rec.metadata_encrypted and "__enc__" not in rec.manifest:
+            return rec.manifest, rec.inspection, rec.plan
+        manifest = self.blobs.unseal_json(principal, rec.id, rec.content_sha256, rec.manifest, purpose="manifest")
+        inspection = self.blobs.unseal_json(principal, rec.id, rec.content_sha256, rec.inspection, purpose="inspection")
+        plan = self.blobs.unseal_json(principal, rec.id, rec.content_sha256, rec.plan, purpose="plan")
+        return manifest, inspection, plan
 
     def _require_live_artifact(self, principal: Principal, artifact_id: str) -> GeneratedArtifactRecord:
         safe_id = assert_safe_artifact_id(artifact_id, field_name="artifactId")
@@ -96,9 +116,59 @@ class ArtifactGenerationService:
             raise ArtifactGenError("ARTIFACT_NOT_FOUND", "artifact not found", http_status=404)
         if rec.status == "revoked" or rec.revoked_at is not None:
             raise ArtifactGenError("ARTIFACT_REVOKED", "artifact has been revoked", http_status=410)
-        if rec.expires_at <= utc_now_iso():
+        now_iso = utc_now_iso()
+        if rec.expires_at <= now_iso or (rec.retention_expires_at is not None and rec.retention_expires_at <= now_iso):
             raise ArtifactGenError("ARTIFACT_EXPIRED", "artifact retention expired", http_status=410)
         return rec
+
+    def compute_request_digest(
+        self,
+        principal: Principal,
+        request: GenerationRequestV1,
+        *,
+        require_live_inputs: bool = True,
+    ) -> tuple[Any, dict[str, bytes], dict[str, str], GeneratedArtifactRecord | None, str]:
+        """Validate request/plan and compute canonical SHA-256 request_digest bound to parent and images."""
+        typed_plan = validate_plan(request.format, request.plan)
+
+        parent_rec: GeneratedArtifactRecord | None = None
+        if request.parentArtifactId is not None:
+            parent_rec = self.store.get_artifact(principal, request.parentArtifactId)
+            if parent_rec is None:
+                raise ArtifactGenError("PARENT_NOT_FOUND", "parent artifact not found", http_status=404)
+            if require_live_inputs:
+                if parent_rec.status == "revoked" or parent_rec.revoked_at is not None:
+                    raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
+                if parent_rec.expires_at <= utc_now_iso():
+                    raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
+            if parent_rec.format != request.format:
+                raise ArtifactGenError("INVALID_REQUEST", "revision format must match parent artifact format")
+
+        image_ids = extract_referenced_image_ids(typed_plan)
+        images: dict[str, bytes] = {}
+        image_hashes: dict[str, str] = {}
+        for img_id in image_ids:
+            img_bytes = self.image_resolver.resolve_image_bytes(principal, img_id)
+            if len(img_bytes) > self.limits.max_image_bytes:
+                raise ArtifactGenError(
+                    "MAX_INPUT", f"embedded image exceeds max_image_bytes: {img_id}", http_status=413
+                )
+            images[img_id] = img_bytes
+            image_hashes[img_id] = hashlib.sha256(img_bytes).hexdigest()
+
+        req_digest = sha256_hex(
+            canonical_json(
+                {
+                    "format": request.format,
+                    "fileName": request.fileName,
+                    "parentArtifactId": request.parentArtifactId,
+                    "parentSha256": parent_rec.content_sha256 if parent_rec is not None else None,
+                    "imageHashes": image_hashes,
+                    "plan": typed_plan.model_dump(mode="json"),
+                }
+            )
+        )
+        return typed_plan, images, image_hashes, parent_rec, req_digest
 
     def generate(
         self,
@@ -109,39 +179,7 @@ class ArtifactGenerationService:
         pre_commit_fence: Callable[[], None] | None = None,
         commit_tx_fence: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
-        typed_plan = validate_plan(request.format, request.plan)
-        req_digest = sha256_hex(
-            canonical_json(
-                {
-                    "format": request.format,
-                    "fileName": request.fileName,
-                    "parentArtifactId": request.parentArtifactId,
-                    "plan": typed_plan.model_dump(mode="json"),
-                }
-            )
-        )
-
-        parent_rec: GeneratedArtifactRecord | None = None
-        if request.parentArtifactId is not None:
-            parent_rec = self.store.get_artifact(principal, request.parentArtifactId)
-            if parent_rec is None:
-                raise ArtifactGenError("PARENT_NOT_FOUND", "parent artifact not found", http_status=404)
-            if parent_rec.status == "revoked" or parent_rec.revoked_at is not None:
-                raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
-            if parent_rec.expires_at <= utc_now_iso():
-                raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
-            if parent_rec.format != request.format:
-                raise ArtifactGenError("INVALID_REQUEST", "revision format must match parent artifact format")
-
-        image_ids = extract_referenced_image_ids(typed_plan)
-        images: dict[str, bytes] = {}
-        for img_id in image_ids:
-            img_bytes = self.image_resolver.resolve_image_bytes(principal, img_id)
-            if len(img_bytes) > self.limits.max_image_bytes:
-                raise ArtifactGenError(
-                    "MAX_INPUT", f"embedded image exceeds max_image_bytes: {img_id}", http_status=413
-                )
-            images[img_id] = img_bytes
+        typed_plan, images, image_hashes, parent_rec, req_digest = self.compute_request_digest(principal, request)
 
         new_job_id = str(uuid7())
         job, created = self.store.create_job(
@@ -157,12 +195,13 @@ class ArtifactGenerationService:
         if not created:
             if job.status == "done" and job.artifact_id is not None:
                 existing_art = self._require_live_artifact(principal, job.artifact_id)
+                manifest, inspection, _ = self._unseal_record(principal, existing_art)
                 return {
                     "jobId": job.id,
                     "status": "done",
-                    "artifact": artifact_ref_dict(existing_art),
-                    "manifest": existing_art.manifest,
-                    "inspection": existing_art.inspection,
+                    "artifact": artifact_ref_dict(existing_art, manifest=manifest),
+                    "manifest": manifest,
+                    "inspection": inspection,
                 }
             if job.status == "running":
                 raise ArtifactGenError(
@@ -215,6 +254,19 @@ class ArtifactGenerationService:
                 self.store.finish_job_failed(principal, job_id, status="cancelled", error_code="FENCE_REJECTED")
                 raise ArtifactGenError("FENCE_REJECTED", f"pre-commit fence rejected: {exc}", http_status=409) from exc
 
+        # Re-verify referenced images did not expire/revoke/mutate during worker execution.
+        for img_id, expected_img_sha in image_hashes.items():
+            try:
+                fresh_bytes = self.image_resolver.resolve_image_bytes(principal, img_id)
+            except ArtifactGenError as exc:
+                self.store.finish_job_failed(principal, job_id, status="failed", error_code=exc.code)
+                raise
+            if hashlib.sha256(fresh_bytes).hexdigest() != expected_img_sha:
+                self.store.finish_job_failed(principal, job_id, status="failed", error_code="VERIFICATION_FAILED")
+                raise ArtifactGenError(
+                    "VERIFICATION_FAILED", f"embedded image digest changed before commit: {img_id}", http_status=409
+                )
+
         artifact_id = str(uuid7())
         version_group_id = parent_rec.version_group_id if parent_rec is not None else artifact_id
         version_number = None if parent_rec is not None else 1
@@ -222,6 +274,24 @@ class ArtifactGenerationService:
         storage_key, sha256_hex_val, byte_len = self.blobs.put_blob(principal, artifact_id, worker_res.content)
         manifest_dict = worker_res.manifest.to_dict()
         inspection_dict = worker_res.inspection.to_dict()
+        plan_dict = typed_plan.model_dump(mode="json")
+        if self.blobs.encrypted_at_rest:
+            stored_manifest = self.blobs.seal_json(
+                principal, artifact_id, sha256_hex_val, manifest_dict, purpose="manifest"
+            )
+            stored_inspection = self.blobs.seal_json(
+                principal, artifact_id, sha256_hex_val, inspection_dict, purpose="inspection"
+            )
+            stored_plan = self.blobs.seal_json(principal, artifact_id, sha256_hex_val, plan_dict, purpose="plan")
+            metadata_encrypted = True
+            key_version = self.blobs.active_key_id
+        else:
+            stored_manifest = manifest_dict
+            stored_inspection = inspection_dict
+            stored_plan = plan_dict
+            metadata_encrypted = False
+            key_version = None
+        expires_at = utc_future_iso(self.retention_days)
         try:
             rec = self.store.commit_artifact(
                 principal,
@@ -239,13 +309,18 @@ class ArtifactGenerationService:
                 renderer=worker_res.manifest.renderer,
                 renderer_version=worker_res.manifest.renderer_version,
                 font_status=worker_res.manifest.font_status,
-                manifest=manifest_dict,
-                inspection=inspection_dict,
-                plan=typed_plan.model_dump(mode="json"),
-                expires_at=utc_future_iso(self.retention_days),
+                manifest=stored_manifest,
+                inspection=stored_inspection,
+                plan=stored_plan,
+                expires_at=expires_at,
                 task_id=request.taskId,
                 run_id=request.runId,
                 tx_fence=commit_tx_fence,
+                metadata_encrypted=metadata_encrypted,
+                key_version=key_version,
+                retention_expires_at=expires_at,
+                source_parent_sha256=parent_rec.content_sha256 if parent_rec is not None else None,
+                image_deps_sha256=image_hashes,
             )
         except Exception as commit_exc:
             checked_job = None
@@ -262,12 +337,13 @@ class ArtifactGenerationService:
                 and checked_job.artifact_id is not None
             ):
                 live_art = self._require_live_artifact(principal, checked_job.artifact_id)
+                live_m, live_i, _ = self._unseal_record(principal, live_art)
                 return {
                     "jobId": job_id,
                     "status": "done",
-                    "artifact": artifact_ref_dict(live_art),
-                    "manifest": live_art.manifest,
-                    "inspection": live_art.inspection,
+                    "artifact": artifact_ref_dict(live_art, manifest=live_m),
+                    "manifest": live_m,
+                    "inspection": live_i,
                 }
             if (
                 isinstance(commit_exc, ArtifactGenError)
@@ -278,7 +354,19 @@ class ArtifactGenerationService:
                 self.blobs.delete_blob(principal, storage_key)
                 fail_status = (
                     "cancelled"
-                    if commit_exc.code in {"CANCELLED", "FENCED", "SCOPE_REVOKED", "GOAL_STALE", "PAUSED"}
+                    if commit_exc.code
+                    in {
+                        "CANCELLED",
+                        "CANCELLING",
+                        "FENCED",
+                        "STALE_GOAL",
+                        "TERMINAL",
+                        "NOT_CLAIMABLE",
+                        "RESTORE_FENCED",
+                        "SCOPE_REVOKED",
+                        "GOAL_STALE",
+                        "PAUSED",
+                    }
                     else "failed"
                 )
                 self.store.finish_job_failed(principal, job_id, status=fail_status, error_code=commit_exc.code)
@@ -294,9 +382,9 @@ class ArtifactGenerationService:
         return {
             "jobId": job_id,
             "status": "done",
-            "artifact": artifact_ref_dict(rec),
-            "manifest": rec.manifest,
-            "inspection": rec.inspection,
+            "artifact": artifact_ref_dict(rec, manifest=manifest_dict),
+            "manifest": manifest_dict,
+            "inspection": inspection_dict,
         }
 
     def revise(
@@ -317,7 +405,8 @@ class ArtifactGenerationService:
         if parent.expires_at <= utc_now_iso():
             raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
 
-        revised_plan = apply_partial_revision(parent.format, parent.plan, revision)
+        _, _, parent_plan = self._unseal_record(principal, parent)
+        revised_plan = apply_partial_revision(parent.format, parent_plan, revision)
         next_file_name = (
             sanitize_filename(revision.fileName, parent.format) if revision.fileName is not None else parent.file_name
         )
@@ -338,19 +427,25 @@ class ArtifactGenerationService:
     def list_artifacts(self, principal: Principal, *, limit: int = 50) -> list[dict[str, Any]]:
         now_iso = utc_now_iso()
         items = [r for r in self.store.list_artifacts(principal, limit=limit) if r.expires_at > now_iso]
-        return [artifact_ref_dict(r) for r in items]
+        out: list[dict[str, Any]] = []
+        for r in items:
+            m, _, _ = self._unseal_record(principal, r)
+            out.append(artifact_ref_dict(r, manifest=m))
+        return out
 
     def get_artifact(self, principal: Principal, artifact_id: str) -> dict[str, Any]:
         rec = self._require_live_artifact(principal, artifact_id)
-        versions = [
-            artifact_ref_dict(v)
-            for v in self.store.list_versions(principal, rec.version_group_id)
-            if v.status != "revoked"
-        ]
+        manifest, inspection, _ = self._unseal_record(principal, rec)
+        versions = []
+        for v in self.store.list_versions(principal, rec.version_group_id):
+            if v.status == "revoked":
+                continue
+            vm, _, _ = self._unseal_record(principal, v)
+            versions.append(artifact_ref_dict(v, manifest=vm))
         return {
-            "artifact": artifact_ref_dict(rec),
-            "manifest": rec.manifest,
-            "inspection": rec.inspection,
+            "artifact": artifact_ref_dict(rec, manifest=manifest),
+            "manifest": manifest,
+            "inspection": inspection,
             "versions": versions,
         }
 
@@ -362,10 +457,12 @@ class ArtifactGenerationService:
         preview_mode: str = "auto",
     ) -> dict[str, Any]:
         rec = self._require_live_artifact(principal, artifact_id)
-        inspection = dict(rec.inspection)
+        manifest, raw_inspection, _ = self._unseal_record(principal, rec)
+        inspection = dict(raw_inspection)
+        art_ref = artifact_ref_dict(rec, manifest=manifest)
         if preview_mode == "visual" and not inspection.get("visualPreviewAvailable", False):
             return {
-                "artifact": artifact_ref_dict(rec),
+                "artifact": art_ref,
                 "inspection": inspection,
                 "preview": {
                     "available": False,
@@ -386,7 +483,7 @@ class ArtifactGenerationService:
         elif inspection.get("structuredPreview") is not None:
             preview["structured"] = inspection["structuredPreview"]
         return {
-            "artifact": artifact_ref_dict(rec),
+            "artifact": art_ref,
             "inspection": inspection,
             "preview": preview,
         }
@@ -402,7 +499,14 @@ class ArtifactGenerationService:
         if rec is None:
             raise ArtifactGenError("ARTIFACT_NOT_FOUND", "artifact not found", http_status=404)
         self.blobs.delete_blob(principal, rec.storage_key)
-        return {"artifact": artifact_ref_dict(rec)}
+        manifest, _, _ = self._unseal_record(principal, rec)
+        return {"artifact": artifact_ref_dict(rec, manifest=manifest)}
+
+    def purge_expired(self, principal: Principal) -> int:
+        return self.read_port.purge_expired_artgen(principal)
+
+    def gc_orphan_blobs(self, tenant_id: str | None = None, *, grace_seconds: int = 3600) -> int:
+        return self.read_port.gc_orphan_artgen_blobs(tenant_id, grace_seconds=grace_seconds)
 
     def get_job(self, principal: Principal, job_id: str) -> dict[str, Any]:
         safe_id = assert_safe_artifact_id(job_id, field_name="jobId")

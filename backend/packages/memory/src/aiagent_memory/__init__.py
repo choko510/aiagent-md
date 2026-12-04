@@ -1,4 +1,4 @@
-"""AI-02 read-only, ACL/consent/retention-gated memory projection."""
+"""AI-02 read-only, ACL/consent/retention-gated memory projection + optional Mem0 semantic adapter."""
 
 from .retrieval import (
     MemoryRecord,
@@ -8,6 +8,8 @@ from .retrieval import (
     MockRetention,
     MockSources,
     Retrieval,
+    SemanticCandidate,
+    SemanticCandidatePort,
 )
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
     "MockRetention",
     "MockSources",
     "Retrieval",
+    "SemanticCandidate",
+    "SemanticCandidatePort",
 ]

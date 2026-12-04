@@ -15,8 +15,9 @@ from .contracts import (
     validate_plan,
 )
 from .inspector import inspect_artifact
-from .renderers import DeckCraftSlotRenderer, DeckRenderer, PythonPptxDeckRenderer
+from .renderers import DeckCraftSlotRenderer, DeckRenderer, PythonPptxDeckRenderer, deck_backend_status
 from .service import ArtifactGenerationService, artifact_ref_dict
+from .storage_port import BackupInventoryReport, ScopedArtifactReadPort, ScopedArtifactRef, VerifiedLocator
 from .store import (
     AdmittedImageResolver,
     ArtifactGenBlobStore,
@@ -42,6 +43,7 @@ __all__ = [
     "ArtifactGenerationService",
     "ArtifactManifestV1",
     "ArtifactWorker",
+    "BackupInventoryReport",
     "CompositeAdmittedImageResolver",
     "DeckCraftSlotRenderer",
     "DeckRenderer",
@@ -56,10 +58,14 @@ __all__ = [
     "Principal",
     "PythonPptxDeckRenderer",
     "RevisionRequestV1",
+    "ScopedArtifactReadPort",
+    "ScopedArtifactRef",
     "SubprocessArtifactWorker",
+    "VerifiedLocator",
     "WorkerResult",
     "artgen_availability_decision",
     "artifact_ref_dict",
+    "deck_backend_status",
     "inspect_artifact",
     "load_artgen_key_ring_from_env",
     "sanitize_filename",

@@ -347,14 +347,15 @@ def _compile_selector(kind: Literal["css", "xpath"], selector: str, limits: Extr
         raise WebExtractionError("SELECTOR_INVALID", f"selector compile error: {type(exc).__name__}") from exc
 
 
-def _eval_bounded_selector(
+def _eval_bounded_elements(
     tree: lxml_html.HtmlElement,
     kind: Literal["css", "xpath"],
     selector: str,
     limits: ExtractionLimits,
     *,
     attribute: str | None = None,
-) -> list[tuple[str, str]]:
+) -> list[tuple[lxml_html.HtmlElement | None, str, str]]:
+    """Evaluate a bounded CSS or XPath selector and return `(element_or_None, normalized_text, hint)`."""
     compiled = _compile_selector(kind, selector, limits)
     start = time.monotonic()
     try:
@@ -368,7 +369,7 @@ def _eval_bounded_selector(
     if not isinstance(raw_matches, list):
         raw_matches = [raw_matches]
 
-    out: list[tuple[str, str]] = []
+    out: list[tuple[lxml_html.HtmlElement | None, str, str]] = []
     for item in raw_matches[: limits.max_selector_results]:
         if isinstance(item, lxml_html.HtmlElement):
             if attribute and attribute != "text":
@@ -376,17 +377,28 @@ def _eval_bounded_selector(
             else:
                 val = _norm_ws("".join(item.itertext()))
             if val:
-                out.append((val, _node_css_hint(item)))
+                out.append((item, val, _node_css_hint(item)))
         elif isinstance(item, (str, bytes)):
             txt = item.decode("utf-8", "replace") if isinstance(item, bytes) else item
             txt = _norm_ws(txt)
             if txt:
-                out.append((txt, selector))
+                out.append((None, txt, selector))
         elif item is not None:
             txt = _norm_ws(str(item))
             if txt:
-                out.append((txt, selector))
+                out.append((None, txt, selector))
     return out
+
+
+def _eval_bounded_selector(
+    tree: lxml_html.HtmlElement,
+    kind: Literal["css", "xpath"],
+    selector: str,
+    limits: ExtractionLimits,
+    *,
+    attribute: str | None = None,
+) -> list[tuple[str, str]]:
+    return [(val, hint) for _, val, hint in _eval_bounded_elements(tree, kind, selector, limits, attribute=attribute)]
 
 
 def _parse_money_text(raw: str) -> tuple[str | None, str | None, str | None, str | None]:

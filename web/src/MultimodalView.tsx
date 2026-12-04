@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, createClientRequest, type SessionInfo } from "./api/client";
+import ArtifactGeneratorPanel from "./components/ArtifactGeneratorPanel";
 
 type Capabilities = {
   parserIsolation: "linux_jail" | "subprocess_rlimit" | "unverified" | "in_process_dev" | "unavailable";
@@ -16,6 +17,14 @@ type Artifact = {
   sha256: string;
   byteLength: number;
   quarantineState: string;
+  metadataEncrypted?: boolean;
+  keyVersion?: string | null;
+};
+
+type ContextChunk = {
+  chunkId?: string;
+  text: string;
+  locator?: Record<string, unknown> | null;
 };
 
 type Citation = {
@@ -35,6 +44,13 @@ type Job = {
   status: string;
   attempts: number;
   errorCode: string | null;
+  verificationVersion?: string | null;
+  verificationSummary?: {
+    anchored?: number;
+    unverified?: number;
+    contradicted?: number;
+    warnings?: string[];
+  } | null;
   outcome?: {
     status: string;
     warnings?: string[];
@@ -42,6 +58,13 @@ type Job = {
     candidates?: Citation[];
   };
   citations?: Citation[];
+};
+
+type UploadProgress = {
+  sentBytes: number;
+  totalBytes: number;
+  chunkIndex: number;
+  totalChunks: number;
 };
 
 type Answer = {
@@ -83,8 +106,12 @@ export default function MultimodalView() {
   const [file, setFile] = useState<File | null>(null);
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [job, setJob] = useState<Job | null>(null);
+  const [contextChunks, setContextChunks] = useState<ContextChunk[]>([]);
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [question, setQuestion] = useState("What is the price?");
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+  const [agentTaskId, setAgentTaskId] = useState<string | null>(null);
+  const [showGenerator, setShowGenerator] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -128,7 +155,10 @@ export default function MultimodalView() {
     setError(null);
     setArtifact(null);
     setJob(null);
+    setContextChunks([]);
     setAnswer(null);
+    setAgentTaskId(null);
+    setUploadProgress(null);
     try {
       if (file.size === 0 || file.size > MAX_BYTES) {
         throw new Error("FILE_SIZE_REQUIRES_1_BYTE_TO_20_MIB");
@@ -147,9 +177,11 @@ export default function MultimodalView() {
           idempotencyKey: `web-${digest.slice(0, 32)}`,
         }),
       });
+      const totalChunks = Math.ceil(file.size / CHUNK);
       for (let offset = 0, index = 0; offset < file.size; offset += CHUNK, index += 1) {
-        const part = bytes.slice(offset, Math.min(offset + CHUNK, file.size));
-        setStatus(`Sending chunk ${index + 1} of ${Math.ceil(file.size / CHUNK)}…`);
+        const end = Math.min(offset + CHUNK, file.size);
+        const part = bytes.slice(offset, end);
+        setStatus(`Sending chunk ${index + 1} of ${totalChunks}…`);
         await apiFetch(`/v1/multimodal/uploads/${started.uploadId}/chunks/${index}`, {
           method: "PUT",
           headers: {
@@ -157,6 +189,12 @@ export default function MultimodalView() {
             "X-Chunk-Sha256": hex(await crypto.subtle.digest("SHA-256", part)),
           },
           body: part,
+        });
+        setUploadProgress({
+          sentBytes: end,
+          totalBytes: file.size,
+          chunkIndex: index + 1,
+          totalChunks,
         });
       }
       setStatus("Completing integrity checks…");
@@ -180,6 +218,12 @@ export default function MultimodalView() {
         body: "{}",
       });
       setJob(ran);
+      if (ran.status === "succeeded") {
+        const ctxRes = await apiFetch<{ chunks?: ContextChunk[] }>(
+          `/v1/multimodal/artifacts/${completed.artifactId}/context?limit=6`
+        );
+        setContextChunks(ctxRes.chunks ?? []);
+      }
       const coverage = ran.outcome?.status;
       setStatus(
         ran.status === "succeeded" && coverage === "complete"
@@ -191,6 +235,47 @@ export default function MultimodalView() {
     } catch (caught) {
       setError(readableError(caught));
       setStatus("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeArtifact = async () => {
+    if (!artifact) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiFetch(`/v1/multimodal/artifacts/${artifact.artifactId}`, { method: "DELETE" });
+      setArtifact(null);
+      setJob(null);
+      setContextChunks([]);
+      setAnswer(null);
+      setUploadProgress(null);
+      setStatus("Artifact revoked and purged from view.");
+    } catch (caught) {
+      setError(readableError(caught));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitAgentTask = async () => {
+    if (!artifact) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const goal = [
+        `query_multimodal_artifact で artifactId=${artifact.artifactId} (${artifact.displayName}, format=${artifact.format}) を参照し、根拠付きで要約してください。`,
+        "必要に応じて generate_artifact でレポートを作成してください。",
+      ].join("\n");
+      const created = await apiFetch<{ taskId: string }>("/v1/tasks", {
+        method: "POST",
+        body: JSON.stringify({ schemaVersion: "1.0", goal, profile: "research" }),
+      });
+      setAgentTaskId(created.taskId);
+      setStatus(`Agent Task created: ${created.taskId}`);
+    } catch (caught) {
+      setError(readableError(caught));
     } finally {
       setBusy(false);
     }
@@ -237,6 +322,15 @@ export default function MultimodalView() {
         <button type="button" disabled={!file || busy || !session?.authenticated} onClick={() => void upload()}>
           {busy ? "Working…" : "Ingest and verify"}
         </button>
+        {uploadProgress && (
+          <div style={{ marginTop: 8 }}>
+            <progress value={uploadProgress.sentBytes} max={uploadProgress.totalBytes} style={{ width: "100%" }} />
+            <p className="mmi-hint">
+              Uploaded {uploadProgress.sentBytes} / {uploadProgress.totalBytes} bytes (chunk {uploadProgress.chunkIndex} /{" "}
+              {uploadProgress.totalChunks})
+            </p>
+          </div>
+        )}
         {!session?.authenticated && <p className="mmi-warn">Sign in from the Control Console before uploading.</p>}
         {status && <p role="status" className="mmi-status">{status}</p>}
         {error && <p role="alert" className="error">Error: {error}</p>}
@@ -291,9 +385,45 @@ export default function MultimodalView() {
             <dd>{artifact.byteLength}</dd>
             <dt>Quarantine</dt>
             <dd>{artifact.quarantineState}</dd>
-            {job && <><dt>Job</dt><dd>{job.status} · attempts {job.attempts}</dd></>}
+            {typeof artifact.metadataEncrypted === "boolean" && (
+              <>
+                <dt>Metadata encryption</dt>
+                <dd>{artifact.metadataEncrypted ? artifact.keyVersion ?? "aes-256-gcm" : "disabled"}</dd>
+              </>
+            )}
+            {job && (
+              <>
+                <dt>Job</dt>
+                <dd>
+                  {job.status} · attempts {job.attempts}
+                  {job.verificationVersion ? ` · verifier v${job.verificationVersion}` : ""}
+                </dd>
+              </>
+            )}
+            {job?.verificationSummary && (
+              <>
+                <dt>Verification summary</dt>
+                <dd>
+                  anchored {job.verificationSummary.anchored ?? 0} · unverified{" "}
+                  {job.verificationSummary.unverified ?? 0} · contradicted{" "}
+                  {job.verificationSummary.contradicted ?? 0}
+                </dd>
+              </>
+            )}
             {job?.errorCode && <><dt>Error</dt><dd>{job.errorCode}</dd></>}
           </dl>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+            <button type="button" disabled={busy} onClick={() => void submitAgentTask()}>
+              Send to Agent Task
+            </button>
+            <button type="button" disabled={busy} onClick={() => setShowGenerator((prev) => !prev)}>
+              {showGenerator ? "Hide Artifact Generator" : "Generate Artifact from this Upload"}
+            </button>
+            <button type="button" disabled={busy} onClick={() => void revokeArtifact()}>
+              Delete / Revoke Artifact
+            </button>
+          </div>
+          {agentTaskId && <p className="mmi-status">Agent Task ID: <code>{agentTaskId}</code></p>}
           {job?.outcome?.warnings?.length ? (
             <p className="mmi-warn">Warnings: {job.outcome.warnings.join(", ")}</p>
           ) : null}
@@ -332,6 +462,19 @@ export default function MultimodalView() {
         </section>
       )}
 
+      {contextChunks.length > 0 && (
+        <section className="mmi-card">
+          <h2>3b. Grounded preview chunks (untrusted source excerpts)</h2>
+          <ul>
+            {contextChunks.map((chunk, index) => (
+              <li key={chunk.chunkId ?? `chunk-${index}`}>
+                <strong>{locatorLabel(chunk.locator)}</strong>: {chunk.text.slice(0, 220)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {job?.status === "succeeded" && artifact && (
         <section className="mmi-card">
           <h2>4. Ask from grounded context</h2>
@@ -362,6 +505,21 @@ export default function MultimodalView() {
               </ul>
             </div>
           )}
+        </section>
+      )}
+
+      {showGenerator && artifact && (
+        <section className="mmi-card">
+          <ArtifactGeneratorPanel
+            authenticated={Boolean(session?.authenticated)}
+            apiFetch={apiFetch}
+            seedImageArtifactId={
+              artifact.format === "png" || artifact.format === "jpeg" || artifact.format === "webp"
+                ? artifact.artifactId
+                : undefined
+            }
+            seedGoalSummary={`MMI Artifact ${artifact.displayName} (${artifact.artifactId}) の検証結果から資料を生成`}
+          />
         </section>
       )}
     </div>

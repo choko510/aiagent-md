@@ -6,6 +6,7 @@ and strictly isolated from Human Takeover / Tool Approval / CDP authority.
 """
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -13,21 +14,30 @@ import json
 import os
 import secrets
 import struct
+import threading
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from aiagent_browser import (
+    CapturedFrame,
     FrameProducerConfig,
     LiveObservationManager,
     ObserveEvent,
     PrivacyGate,
+    allowed_observe_origins_from_env,
+    browser_live_observe_availability_decision,
+    browser_live_observe_enabled,
 )
+from aiagent_core import config
+from aiagent_core.rpc import RpcClient
 from aiagent_domain import is_uuid7, uuid7
 from aiagent_domain.canonical import canonical_json, sha256_bytes, sha256_hex
+from aiagent_domain.rpcwire import RpcError
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -47,27 +57,6 @@ _TERMINAL_RUN_STATES = frozenset(
         "BUDGET_EXHAUSTED",
     }
 )
-
-
-def browser_live_observe_availability_decision(*, profile: str | None = None) -> tuple[bool, str]:
-    """Default-off feature gate for Browser Live Observation; hard-off in production until worker relay is wired."""
-    raw = os.environ.get("AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED", "").strip().lower()
-    if raw not in ("1", "true", "yes", "on"):
-        return False, "BROWSER_LIVE_OBSERVE_DISABLED"
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
-    if eff_profile == "production":
-        return False, "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED"
-    return True, "OK"
-
-
-def browser_live_observe_enabled(*, profile: str | None = None) -> bool:
-    """Default-off feature flag for Browser Live Observation."""
-    return browser_live_observe_availability_decision(profile=profile)[0]
-
-
-def allowed_observe_origins_from_env() -> frozenset[str]:
-    raw = os.environ.get("AIAGENT_BROWSER_LIVE_OBSERVE_ALLOWED_ORIGINS", "")
-    return frozenset(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _hash_ticket(raw_ticket: str) -> str:
@@ -271,6 +260,7 @@ class ObserveTicketRecord:
     expires_at_iso: str
     fps: float
     image_format: Literal["jpeg", "webp"]
+    ticket_used: bool = False
     revoked: bool = False
     ended: bool = False
     revoked_reason: str | None = None
@@ -312,35 +302,39 @@ class ObserveTicketRegistry:
         self._max_viewers = max_viewers_per_session
         self._by_sub: dict[str, ObserveTicketRecord] = {}
         self._idempotency: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+        self._lock = threading.Lock()
 
     def prune_expired(self) -> None:
         now = time.time()
-        for sub_id, rec in list(self._by_sub.items()):
-            if rec.ended or now >= rec.expires_at_epoch:
-                rec.ended = True
-                self._by_sub.pop(sub_id, None)
+        with self._lock:
+            for sub_id, rec in list(self._by_sub.items()):
+                if rec.ended or now >= rec.expires_at_epoch:
+                    rec.ended = True
+                    self._by_sub.pop(sub_id, None)
 
     def active_count_for_session(self, session_id: str) -> int:
         now = time.time()
-        return sum(
-            1
-            for rec in self._by_sub.values()
-            if rec.session_id == session_id and not rec.revoked and not rec.ended and now < rec.expires_at_epoch
-        )
+        with self._lock:
+            return sum(
+                1
+                for rec in self._by_sub.values()
+                if rec.session_id == session_id and not rec.revoked and not rec.ended and now < rec.expires_at_epoch
+            )
 
     def lookup_idempotency(
         self, tenant_id: str, user_id: str, session_id: str, idem_key: str, payload_sha: str
     ) -> ObserveTicketRecord | None:
-        entry = self._idempotency.get((tenant_id, user_id, session_id, idem_key))
-        if entry is None:
-            return None
-        saved_sha, sub_id = entry
-        if saved_sha != payload_sha:
-            raise HTTPException(409, detail={"error": "IDEMPOTENCY_KEY_REUSED"})
-        rec = self._by_sub.get(sub_id)
-        if rec is None or rec.ended or rec.revoked or time.time() >= rec.expires_at_epoch:
-            return None
-        return rec
+        with self._lock:
+            entry = self._idempotency.get((tenant_id, user_id, session_id, idem_key))
+            if entry is None:
+                return None
+            saved_sha, sub_id = entry
+            if saved_sha != payload_sha:
+                raise HTTPException(409, detail={"error": "IDEMPOTENCY_KEY_REUSED"})
+            rec = self._by_sub.get(sub_id)
+            if rec is None or rec.ended or rec.revoked or rec.ticket_used or time.time() >= rec.expires_at_epoch:
+                return None
+            return rec
 
     def mint(
         self,
@@ -355,87 +349,629 @@ class ObserveTicketRegistry:
         payload_sha: str | None = None,
     ) -> tuple[ObserveTicketRecord, str]:
         self.prune_expired()
-        if self.active_count_for_session(snap.session_id) >= self._max_viewers:
-            raise HTTPException(429, detail={"error": "OBSERVATION_CAPACITY_EXCEEDED"})
-        sub_id = uuid7()
-        raw_ticket = secrets.token_hex(32)
-        now = time.time()
-        exp = now + self._ttl
-        exp_iso = datetime.fromtimestamp(exp, tz=UTC).isoformat()
-        rec = ObserveTicketRecord(
-            subscription_id=sub_id,
-            ticket_hash=_hash_ticket(raw_ticket),
-            tenant_id=snap.tenant_id,
-            owner_user_id=snap.owner_user_id,
-            workspace_id=snap.workspace_id,
-            task_id=snap.task_id,
-            run_id=snap.run_id,
-            session_id=snap.session_id,
-            tab_id=tab_id,
-            session_generation=snap.session_generation,
-            page_generation=page_generation,
-            lease_epoch=snap.lease_epoch,
-            restore_incarnation=snap.restore_incarnation,
-            revocation_counter=revocation_counter,
-            expires_at_epoch=exp,
-            expires_at_iso=exp_iso,
-            fps=fps,
-            image_format=image_format,
-        )
-        self._by_sub[sub_id] = rec
-        if idem_key and payload_sha:
-            self._idempotency[(snap.tenant_id, snap.owner_user_id, snap.session_id, idem_key)] = (payload_sha, sub_id)
-        return rec, raw_ticket
+        with self._lock:
+            now = time.time()
+            active = sum(
+                1
+                for r in self._by_sub.values()
+                if r.session_id == snap.session_id and not r.revoked and not r.ended and now < r.expires_at_epoch
+            )
+            if active >= self._max_viewers:
+                raise HTTPException(429, detail={"error": "OBSERVATION_CAPACITY_EXCEEDED"})
+            sub_id = uuid7()
+            raw_ticket = secrets.token_hex(32)
+            exp = now + self._ttl
+            exp_iso = datetime.fromtimestamp(exp, tz=UTC).isoformat()
+            rec = ObserveTicketRecord(
+                subscription_id=sub_id,
+                ticket_hash=_hash_ticket(raw_ticket),
+                tenant_id=snap.tenant_id,
+                owner_user_id=snap.owner_user_id,
+                workspace_id=snap.workspace_id,
+                task_id=snap.task_id,
+                run_id=snap.run_id,
+                session_id=snap.session_id,
+                tab_id=tab_id,
+                session_generation=snap.session_generation,
+                page_generation=page_generation,
+                lease_epoch=snap.lease_epoch,
+                restore_incarnation=snap.restore_incarnation,
+                revocation_counter=revocation_counter,
+                expires_at_epoch=exp,
+                expires_at_iso=exp_iso,
+                fps=fps,
+                image_format=image_format,
+            )
+            self._by_sub[sub_id] = rec
+            if idem_key and payload_sha:
+                self._idempotency[(snap.tenant_id, snap.owner_user_id, snap.session_id, idem_key)] = (
+                    payload_sha,
+                    sub_id,
+                )
+            return rec, raw_ticket
 
     def rotate_ticket(self, rec: ObserveTicketRecord) -> str:
-        raw_ticket = secrets.token_hex(32)
-        rec.ticket_hash = _hash_ticket(raw_ticket)
-        return raw_ticket
+        with self._lock:
+            raw_ticket = secrets.token_hex(32)
+            rec.ticket_hash = _hash_ticket(raw_ticket)
+            rec.ticket_used = False
+            return raw_ticket
 
     def get_for_owner(self, subscription_id: str, tenant_id: str, user_id: str) -> ObserveTicketRecord | None:
-        rec = self._by_sub.get(subscription_id)
-        if rec is None or rec.tenant_id != tenant_id or rec.owner_user_id != user_id:
-            return None
-        return rec
+        with self._lock:
+            rec = self._by_sub.get(subscription_id)
+            if rec is None or rec.tenant_id != tenant_id or rec.owner_user_id != user_id:
+                return None
+            return rec
 
     def verify_ws_ticket(self, session_id: str, subscription_id: str, raw_ticket: str) -> ObserveTicketRecord | None:
-        rec = self._by_sub.get(subscription_id)
-        if rec is None or rec.session_id != session_id:
-            return None
-        if rec.revoked or rec.ended or time.time() >= rec.expires_at_epoch:
-            return None
-        cand = _hash_ticket(raw_ticket)
-        if not hmac.compare_digest(rec.ticket_hash, cand):
-            return None
-        return rec
+        """Verify and atomically consume a single-use short-lived WebSocket viewer ticket."""
+        with self._lock:
+            rec = self._by_sub.get(subscription_id)
+            if rec is None or rec.session_id != session_id:
+                return None
+            if rec.revoked or rec.ended or rec.ticket_used or time.time() >= rec.expires_at_epoch:
+                return None
+            cand = _hash_ticket(raw_ticket)
+            if not hmac.compare_digest(rec.ticket_hash, cand):
+                return None
+            rec.ticket_used = True
+            return rec
 
     def revoke(self, subscription_id: str, *, reason: str = "VIEWER_CLOSED") -> ObserveTicketRecord | None:
-        rec = self._by_sub.get(subscription_id)
-        if rec is None:
+        with self._lock:
+            rec = self._by_sub.get(subscription_id)
+            if rec is None:
+                return None
+            rec.revoked = True
+            rec.ended = True
+            rec.revoked_reason = reason
+            return rec
+
+    def revoke_session(self, session_id: str, *, reason: str = "SESSION_REVOKED") -> None:
+        with self._lock:
+            for rec in self._by_sub.values():
+                if rec.session_id == session_id and not rec.ended:
+                    rec.revoked = True
+                    rec.ended = True
+                    rec.revoked_reason = reason
+
+
+@dataclass(slots=True)
+class RelayViewerState:
+    """Volatile per-viewer bounded queue on the API side when relaying over RPC from ToolGateway."""
+
+    subscription_id: str
+    session_id: str
+    tenant_id: str
+    owner_user_id: str
+    tab_id: str
+    fps: float
+    image_format: Literal["jpeg", "webp"]
+    paused: bool = False
+    closed: bool = False
+    frames_sent: int = 0
+    bytes_sent: int = 0
+    frames_dropped: int = 0
+    last_frame_at: str | None = None
+    queue: deque[ObserveEvent] = field(default_factory=deque)
+    max_queue_size: int = 2
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    stream_task: asyncio.Task[None] | None = None
+
+    def push_frame(self, event: ObserveEvent) -> None:
+        if self.closed or self.paused:
+            return
+        while len(self.queue) >= self.max_queue_size:
+            self.queue.popleft()
+            self.frames_dropped += 1
+        self.queue.append(event)
+        self.wakeup.set()
+
+    def push_status_and_wipe(self, event: ObserveEvent) -> None:
+        if self.closed:
+            return
+        if event.wipe_frame:
+            self.frames_dropped += sum(1 for item in self.queue if item.kind == "frame")
+            self.queue.clear()
+        self.queue.append(event)
+        self.wakeup.set()
+
+
+def _parse_rpc_event(data: dict[str, Any]) -> ObserveEvent | None:
+    kind = data.get("kind")
+    if kind == "frame":
+        raw_frame = data.get("frame")
+        if not isinstance(raw_frame, dict):
             return None
-        rec.revoked = True
-        rec.ended = True
-        rec.revoked_reason = reason
-        return rec
+        b64 = raw_frame.get("dataB64")
+        if not isinstance(b64, str):
+            return None
+        try:
+            raw_bytes = base64.b64decode(b64.encode("ascii"), validate=True)
+        except Exception:
+            return None
+        frame = CapturedFrame(
+            session_id=str(raw_frame["sessionId"]),
+            tab_id=str(raw_frame["tabId"]),
+            frame_seq=int(raw_frame["frameSeq"]),
+            captured_at=str(raw_frame["capturedAt"]),
+            width=int(raw_frame["width"]),
+            height=int(raw_frame["height"]),
+            mime_type="image/webp" if raw_frame.get("mimeType") == "image/webp" else "image/jpeg",
+            session_generation=int(raw_frame["sessionGeneration"]),
+            page_generation=int(raw_frame["pageGeneration"]),
+            privacy_state="ALLOW",
+            safe_origin=raw_frame.get("safeOrigin"),
+            data=raw_bytes,
+        )
+        return ObserveEvent(
+            kind="frame",
+            state="LIVE",
+            tab_id=str(data["tabId"]),
+            session_generation=int(data["sessionGeneration"]),
+            page_generation=int(data["pageGeneration"]),
+            timestamp=str(data["timestamp"]),
+            safe_origin=data.get("safeOrigin"),
+            wipe_frame=False,
+            frame=frame,
+        )
+    if kind == "status":
+        return ObserveEvent(
+            kind="status",
+            state=data["state"],
+            tab_id=str(data["tabId"]),
+            session_generation=int(data["sessionGeneration"]),
+            page_generation=int(data["pageGeneration"]),
+            timestamp=str(data["timestamp"]),
+            reason=data.get("reason"),
+            safe_origin=data.get("safeOrigin"),
+            wipe_frame=bool(data.get("wipeFrame", False)),
+            frame=None,
+        )
+    return None
+
+
+class RpcLiveObservationRelay:
+    """Cross-process Live Observation relay speaking authenticated RPC to ToolGateway (or in-process ToolGateway)."""
+
+    def __init__(
+        self,
+        client: RpcClient | None = None,
+        *,
+        tool_gateway: Any = None,
+        default_config: FrameProducerConfig | None = None,
+    ) -> None:
+        if client is None and tool_gateway is None:
+            raise ValueError("RpcLiveObservationRelay requires client or tool_gateway")
+        self._client = client
+        self._tool_gateway = tool_gateway
+        self._config = default_config or FrameProducerConfig()
+        self._viewers: dict[str, RelayViewerState] = {}
+        self._rev_cache: dict[str, int] = {}
+
+    @property
+    def config(self) -> FrameProducerConfig:
+        return self._config
+
+    async def _call(self, method: str, body: dict[str, Any]) -> dict[str, Any]:
+        if self._client is not None:
+            return await self._client.call(method, body)
+        gw = self._tool_gateway
+        assert gw is not None
+        if method == "browser.observe.status":
+            res: dict[str, Any] = await gw.browser_observe_status(
+                tenant_id=body["tenantId"], owner_user_id=body["ownerUserId"], session_id=body["sessionId"]
+            )
+            return res
+        if method == "browser.observe.list_tabs":
+            res = await gw.browser_observe_list_tabs(
+                tenant_id=body["tenantId"], owner_user_id=body["ownerUserId"], session_id=body["sessionId"]
+            )
+            return res
+        if method == "browser.observe.select_tab":
+            res = await gw.browser_observe_select_tab(
+                tenant_id=body["tenantId"],
+                owner_user_id=body["ownerUserId"],
+                session_id=body["sessionId"],
+                tab_id=body["tabId"],
+            )
+            return res
+        if method == "browser.observe.revoke":
+            res = await gw.browser_observe_revoke(
+                tenant_id=body["tenantId"],
+                owner_user_id=body["ownerUserId"],
+                session_id=body["sessionId"],
+                reason=str(body.get("reason") or "REVOKED"),
+            )
+            return res
+        if method == "browser.observe.reattach":
+            res = await gw.browser_observe_reattach(
+                tenant_id=body["tenantId"],
+                owner_user_id=body["ownerUserId"],
+                session_id=body["sessionId"],
+                session_generation=int(body["sessionGeneration"]),
+            )
+            return res
+        raise RpcError("FORBIDDEN_METHOD")
+
+    async def _stream_subscribe(self, body: dict[str, Any]) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+        if self._client is not None:
+            async for kind, data in self._client.stream("browser.observe.subscribe", body):
+                yield kind, data
+            return
+        gw = self._tool_gateway
+        assert gw is not None
+        agen = gw.browser_observe_subscribe(
+            tenant_id=body["tenantId"],
+            owner_user_id=body["ownerUserId"],
+            session_id=body["sessionId"],
+            subscription_id=body["subscriptionId"],
+            tab_id=body.get("tabId"),
+            fps=body.get("fps"),
+            image_format=body.get("imageFormat"),
+        )
+        async with contextlib.aclosing(agen):
+            async for item in agen:
+                if item.get("__final__") is not None:
+                    yield "result", {k: v for k, v in item.items() if k != "__final__"}
+                else:
+                    yield "chunk", item
+
+    async def get_status(self, session_id: str, *, tenant_id: str, owner_user_id: str) -> dict[str, Any]:
+        try:
+            res = await self._call(
+                "browser.observe.status",
+                {"tenantId": tenant_id, "ownerUserId": owner_user_id, "sessionId": session_id},
+            )
+        except RpcError as exc:
+            reason = exc.message or exc.code or "LIVE_PRODUCER_UNAVAILABLE"
+            return {"available": False, "hasSession": False, "reason": reason, "tabs": []}
+        except Exception:
+            return {"available": False, "hasSession": False, "reason": "LIVE_PRODUCER_UNAVAILABLE", "tabs": []}
+        if isinstance(res.get("revocationCounter"), int):
+            self._rev_cache[session_id] = int(res["revocationCounter"])
+        return res
+
+    async def revocation_counter_for(self, session_id: str, *, tenant_id: str, owner_user_id: str) -> int | None:
+        st = await self.get_status(session_id, tenant_id=tenant_id, owner_user_id=owner_user_id)
+        if not st.get("hasSession"):
+            return None
+        rc = st.get("revocationCounter")
+        return int(rc) if isinstance(rc, int) else None
+
+    def cached_revocation_counter_for(self, session_id: str) -> int | None:
+        return self._rev_cache.get(session_id)
+
+    async def list_tabs(self, session_id: str, *, tenant_id: str, owner_user_id: str) -> list[dict[str, Any]]:
+        res = await self._call(
+            "browser.observe.list_tabs",
+            {"tenantId": tenant_id, "ownerUserId": owner_user_id, "sessionId": session_id},
+        )
+        raw_tabs = res.get("tabs")
+        return list(raw_tabs) if isinstance(raw_tabs, list) else []
+
+    async def select_tab(self, session_id: str, tab_id: str, *, tenant_id: str, owner_user_id: str) -> dict[str, Any]:
+        try:
+            res = await self._call(
+                "browser.observe.select_tab",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "sessionId": session_id,
+                    "tabId": tab_id,
+                },
+            )
+        except RpcError as exc:
+            if exc.code == "TAB_NOT_FOUND":
+                raise HTTPException(404, detail={"error": "TAB_NOT_FOUND"}) from None
+            if exc.code in ("SESSION_NOT_ACTIVE", "SESSION_NOT_FOUND"):
+                raise HTTPException(
+                    409, detail={"error": "OBSERVATION_ADMISSION_CONFLICT", "reason": exc.code}
+                ) from None
+            raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"}) from None
+        for viewer in list(self._viewers.values()):
+            if viewer.session_id == session_id and not viewer.closed:
+                viewer.tab_id = str(res["tabId"])
+                viewer.push_status_and_wipe(
+                    ObserveEvent(
+                        kind="status",
+                        state="CONNECTING",
+                        tab_id=viewer.tab_id,
+                        session_generation=1,
+                        page_generation=int(res["pageGeneration"]),
+                        timestamp=datetime.now(UTC).isoformat(),
+                        reason="TAB_SWITCHED",
+                        safe_origin=res.get("safeOrigin"),
+                        wipe_frame=True,
+                    )
+                )
+        return res
+
+    def register_subscription(self, rec: ObserveTicketRecord) -> RelayViewerState:
+        viewer = RelayViewerState(
+            subscription_id=rec.subscription_id,
+            session_id=rec.session_id,
+            tenant_id=rec.tenant_id,
+            owner_user_id=rec.owner_user_id,
+            tab_id=rec.tab_id,
+            fps=rec.fps,
+            image_format=rec.image_format,
+            max_queue_size=self._config.max_queue_size,
+        )
+        self._viewers[rec.subscription_id] = viewer
+        return viewer
+
+    def get_viewer(self, subscription_id: str) -> RelayViewerState | None:
+        return self._viewers.get(subscription_id)
+
+    def start_stream(self, subscription_id: str) -> None:
+        viewer = self._viewers.get(subscription_id)
+        if viewer is None or viewer.closed or viewer.paused:
+            return
+        if viewer.stream_task is not None and not viewer.stream_task.done():
+            return
+        viewer.stream_task = asyncio.create_task(self._pump_stream(viewer))
+
+    async def _pump_stream(self, viewer: RelayViewerState) -> None:
+        body: dict[str, Any] = {
+            "tenantId": viewer.tenant_id,
+            "ownerUserId": viewer.owner_user_id,
+            "sessionId": viewer.session_id,
+            "subscriptionId": viewer.subscription_id,
+            "tabId": viewer.tab_id,
+            "fps": viewer.fps,
+            "imageFormat": viewer.image_format,
+        }
+        try:
+            agen = self._stream_subscribe(body)
+            async with contextlib.aclosing(agen):
+                async for kind, data in agen:
+                    if viewer.closed or viewer.paused:
+                        return
+                    if kind != "chunk":
+                        continue
+                    msg_kind = data.get("kind")
+                    if msg_kind == "heartbeat":
+                        continue
+                    if msg_kind == "subscribed":
+                        if isinstance(data.get("revocationCounter"), int):
+                            self._rev_cache[viewer.session_id] = int(data["revocationCounter"])
+                        continue
+                    evt = _parse_rpc_event(data)
+                    if evt is None:
+                        continue
+                    if evt.kind == "frame":
+                        viewer.push_frame(evt)
+                    else:
+                        viewer.push_status_and_wipe(evt)
+                        if evt.state == "ENDED":
+                            viewer.closed = True
+                            return
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            if not viewer.closed and not viewer.paused:
+                viewer.push_status_and_wipe(
+                    ObserveEvent(
+                        kind="status",
+                        state="DISCONNECTED",
+                        tab_id=viewer.tab_id,
+                        session_generation=0,
+                        page_generation=0,
+                        timestamp=datetime.now(UTC).isoformat(),
+                        reason="RELAY_DISCONNECTED",
+                        wipe_frame=True,
+                    )
+                )
+
+    async def pause_viewer(self, subscription_id: str) -> None:
+        viewer = self._viewers.get(subscription_id)
+        if viewer is None:
+            return
+        viewer.paused = True
+        viewer.queue.clear()
+        task = viewer.stream_task
+        viewer.stream_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+    async def resume_viewer(self, subscription_id: str) -> None:
+        viewer = self._viewers.get(subscription_id)
+        if viewer is None or viewer.closed:
+            return
+        viewer.paused = False
+        self.start_stream(subscription_id)
+
+    async def unsubscribe(self, subscription_id: str) -> None:
+        viewer = self._viewers.pop(subscription_id, None)
+        if viewer is None:
+            return
+        viewer.closed = True
+        viewer.queue.clear()
+        viewer.wakeup.set()
+        task = viewer.stream_task
+        viewer.stream_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+    async def pop_event(self, subscription_id: str, *, wait_seconds: float = 0.5) -> ObserveEvent | None:
+        viewer = self._viewers.get(subscription_id)
+        if viewer is None:
+            return None
+        if viewer.queue:
+            evt = viewer.queue.popleft()
+            if not viewer.queue:
+                viewer.wakeup.clear()
+            return evt
+        if viewer.closed:
+            return None
+        viewer.wakeup.clear()
+        if viewer.queue:
+            return viewer.queue.popleft()
+        try:
+            await asyncio.wait_for(viewer.wakeup.wait(), timeout=wait_seconds)
+        except TimeoutError:
+            return None
+        if viewer.queue:
+            evt = viewer.queue.popleft()
+            if not viewer.queue:
+                viewer.wakeup.clear()
+            return evt
+        return None
+
+    async def revoke_session(
+        self,
+        session_id: str,
+        *,
+        reason: str = "REVOKED",
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> None:
+        self._rev_cache[session_id] = self._rev_cache.get(session_id, 0) + 1
+        eff_tenant = tenant_id
+        eff_owner = owner_user_id
+        tasks_to_cancel: list[asyncio.Task[None]] = []
+        for viewer in list(self._viewers.values()):
+            if viewer.session_id == session_id:
+                eff_tenant = eff_tenant or viewer.tenant_id
+                eff_owner = eff_owner or viewer.owner_user_id
+                viewer.push_status_and_wipe(
+                    ObserveEvent(
+                        kind="status",
+                        state="ENDED",
+                        tab_id=viewer.tab_id,
+                        session_generation=0,
+                        page_generation=0,
+                        timestamp=datetime.now(UTC).isoformat(),
+                        reason=reason,
+                        wipe_frame=True,
+                    )
+                )
+                viewer.closed = True
+                viewer.wakeup.set()
+                if viewer.stream_task is not None and not viewer.stream_task.done():
+                    viewer.stream_task.cancel()
+                    tasks_to_cancel.append(viewer.stream_task)
+                    viewer.stream_task = None
+        for t in tasks_to_cancel:
+            with contextlib.suppress(BaseException):
+                await t
+        if eff_tenant and eff_owner:
+            with contextlib.suppress(Exception):
+                res = await self._call(
+                    "browser.observe.revoke",
+                    {
+                        "tenantId": eff_tenant,
+                        "ownerUserId": eff_owner,
+                        "sessionId": session_id,
+                        "reason": reason,
+                    },
+                )
+                if isinstance(res.get("revocationCounter"), int):
+                    self._rev_cache[session_id] = int(res["revocationCounter"])
+
+    async def reattach_session(
+        self,
+        session_id: str,
+        *,
+        session_generation: int,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> None:
+        if not tenant_id or not owner_user_id:
+            return
+        with contextlib.suppress(Exception):
+            res = await self._call(
+                "browser.observe.reattach",
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "sessionId": session_id,
+                    "sessionGeneration": session_generation,
+                },
+            )
+            if isinstance(res.get("revocationCounter"), int):
+                self._rev_cache[session_id] = int(res["revocationCounter"])
 
 
 class BrowserObserveHub:
-    """Combines LiveObservationManager and ObserveTicketRegistry for API + Worker coordination."""
+    """Combines LiveObservationManager / RpcLiveObservationRelay and ObserveTicketRegistry for API + Worker."""
 
     def __init__(
         self,
         *,
         manager: LiveObservationManager | None = None,
+        relay: RpcLiveObservationRelay | None = None,
         tickets: ObserveTicketRegistry | None = None,
         admission_lookup: AdmissionLookupFn | None = None,
         require_ws_origin: bool = False,
         auth_check_interval_s: float = 0.4,
     ) -> None:
         self.manager = manager
+        self.relay = relay
         self.tickets = tickets or ObserveTicketRegistry()
         self.admission_lookup = admission_lookup
         self.require_ws_origin = require_ws_origin
         self.auth_check_interval_s = auth_check_interval_s
+
+    @property
+    def has_backend(self) -> bool:
+        return self.manager is not None or self.relay is not None
+
+    async def revoke_session(
+        self,
+        session_id: str,
+        *,
+        reason: str = "REVOKED",
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> None:
+        self.tickets.revoke_session(session_id, reason=reason)
+        if self.manager is not None:
+            self.manager.revoke_session(session_id, reason=reason)
+        if self.relay is not None:
+            await self.relay.revoke_session(
+                session_id,
+                reason=reason,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+            )
+
+    async def reattach_session(
+        self,
+        session_id: str,
+        *,
+        session_generation: int,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> None:
+        if self.manager is not None:
+            from aiagent_browser import State as BrowserState
+
+            self.manager.attach_session(
+                session_id,
+                state=BrowserState.ACTIVE,
+                mode="AGENT",
+                session_generation=session_generation,
+            )
+        if self.relay is not None:
+            await self.relay.reattach_session(
+                session_id,
+                session_generation=session_generation,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+            )
+
+    async def unsubscribe(self, subscription_id: str) -> None:
+        if self.manager is not None:
+            self.manager.unsubscribe(subscription_id)
+        if self.relay is not None:
+            await self.relay.unsubscribe(subscription_id)
 
 
 class _StrictModel(BaseModel):
@@ -468,14 +1004,25 @@ def build_browser_observe_router(
     router = APIRouter(tags=["browser-live-observation"])
     lookup_admission: AdmissionLookupFn = hub.admission_lookup or pg_admission_lookup(get_db)
 
+    def _is_available() -> tuple[bool, str]:
+        env_profile = os.environ.get("AIAGENT_PROFILE", "").strip().lower()
+        if profile == "production" or env_profile == "production":
+            return False, "BROWSER_LIVE_OBSERVE_PRODUCTION_DISABLED"
+        if enabled is not browser_live_observe_enabled:
+            if not enabled():
+                return False, "BROWSER_LIVE_OBSERVE_DISABLED"
+            return True, "OK"
+        return browser_live_observe_availability_decision(profile=profile)
+
     def _require_enabled() -> None:
-        if profile == "production" or not enabled():
+        avail, _ = _is_available()
+        if not avail:
             raise HTTPException(503, detail={"error": "LIVE_OBSERVATION_UNAVAILABLE"})
 
-    def _require_manager() -> LiveObservationManager:
-        if hub.manager is None:
+    def _require_backend() -> tuple[LiveObservationManager | None, RpcLiveObservationRelay | None]:
+        if hub.manager is None and hub.relay is None:
             raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
-        return hub.manager
+        return hub.manager, hub.relay
 
     def _scope_ids(scope: Any) -> tuple[str, str, str]:
         return str(scope.tenant_id), str(scope.user_id), str(scope.workspace_id)
@@ -495,8 +1042,10 @@ def build_browser_observe_router(
         block_reason = snap.admission_block_reason()
         tabs_payload: list[dict[str, Any]] = []
         active_tab_id = "tab-1"
-        mgr = hub.manager
+        available = False
+        mgr, relay = hub.manager, hub.relay
         if mgr is not None and mgr.has_session(session_id):
+            available = block_reason is None
             with contextlib.suppress(Exception):
                 tabs = await mgr.list_tabs(session_id)
                 tabs_payload = [
@@ -513,6 +1062,21 @@ def build_browser_observe_router(
                     if t.active:
                         active_tab_id = t.tab_id
                         break
+        elif relay is not None:
+            st = await relay.get_status(session_id, tenant_id=tenant_id, owner_user_id=user_id)
+            if st.get("hasSession"):
+                available = block_reason is None
+                raw_tabs = st.get("tabs")
+                if isinstance(raw_tabs, list):
+                    tabs_payload = list(raw_tabs)
+                if isinstance(st.get("activeTabId"), str):
+                    active_tab_id = st["activeTabId"]
+                for tab_item in tabs_payload:
+                    if tab_item.get("active") and isinstance(tab_item.get("tabId"), str):
+                        active_tab_id = tab_item["tabId"]
+                        break
+            elif block_reason is None:
+                block_reason = str(st.get("reason") or "LIVE_PRODUCER_UNAVAILABLE")
         elif block_reason is None:
             block_reason = "BROWSER_WORKER_OBSERVE_UNWIRED"
         return {
@@ -520,7 +1084,7 @@ def build_browser_observe_router(
             "sessionId": snap.session_id,
             "taskId": snap.task_id,
             "runId": snap.run_id,
-            "observationAvailable": block_reason is None and mgr is not None and mgr.has_session(session_id),
+            "observationAvailable": available,
             "blockReason": block_reason,
             "state": snap.state,
             "mode": snap.mode,
@@ -565,28 +1129,68 @@ def build_browser_observe_router(
         if block_reason is not None:
             raise HTTPException(409, detail={"error": "OBSERVATION_ADMISSION_CONFLICT", "reason": block_reason})
 
-        mgr = _require_manager()
-        if not mgr.has_session(session_id):
-            raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
-
-        tabs = await mgr.list_tabs(session_id)
-        if not tabs:
-            raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
-        target_tab = next(
-            (t for t in tabs if (req_model.tab_id is None and t.active) or t.tab_id == req_model.tab_id), None
-        )
-        if target_tab is None:
-            raise HTTPException(404, detail={"error": "TAB_NOT_FOUND"})
-        if req_model.tab_id is not None and not target_tab.active:
-            target_tab = await mgr.select_tab(session_id, req_model.tab_id)
-
-        rev_counter = mgr.revocation_counter_for(session_id)
-        if rev_counter is None:
-            raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
-
-        chosen_fps = min(float(req_model.fps or mgr.config.fps), mgr.config.max_fps)
-        chosen_fmt: Literal["jpeg", "webp"] = req_model.format or mgr.config.image_format
+        mgr, relay = _require_backend()
         payload_sha = sha256_hex(canonical_json(parsed_body))
+
+        if mgr is not None:
+            if not mgr.has_session(session_id):
+                raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
+            tabs = await mgr.list_tabs(session_id)
+            if not tabs:
+                raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
+            target_tab = next(
+                (t for t in tabs if (req_model.tab_id is None and t.active) or t.tab_id == req_model.tab_id), None
+            )
+            if target_tab is None:
+                raise HTTPException(404, detail={"error": "TAB_NOT_FOUND"})
+            if req_model.tab_id is not None and not target_tab.active:
+                target_tab = await mgr.select_tab(session_id, req_model.tab_id)
+            rev_counter = mgr.revocation_counter_for(session_id)
+            if rev_counter is None:
+                raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
+            chosen_fps = min(float(req_model.fps or mgr.config.fps), mgr.config.max_fps)
+            chosen_fmt: Literal["jpeg", "webp"] = req_model.format or mgr.config.image_format
+            target_tab_id = target_tab.tab_id
+            target_page_gen = target_tab.page_generation
+        else:
+            assert relay is not None
+            st = await relay.get_status(session_id, tenant_id=tenant_id, owner_user_id=user_id)
+            if not st.get("hasSession"):
+                raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
+            raw_tabs = st.get("tabs")
+            if not isinstance(raw_tabs, list) or not raw_tabs:
+                raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
+            target_tab_dict = next(
+                (
+                    t
+                    for t in raw_tabs
+                    if (req_model.tab_id is None and t.get("active")) or t.get("tabId") == req_model.tab_id
+                ),
+                None,
+            )
+            if target_tab_dict is None:
+                raise HTTPException(404, detail={"error": "TAB_NOT_FOUND"})
+            if req_model.tab_id is not None and not target_tab_dict.get("active"):
+                target_tab_dict = await relay.select_tab(
+                    session_id, req_model.tab_id, tenant_id=tenant_id, owner_user_id=user_id
+                )
+            raw_rev = st.get("revocationCounter")
+            if not isinstance(raw_rev, int):
+                raise HTTPException(503, detail={"error": "LIVE_PRODUCER_UNAVAILABLE"})
+            rev_counter = raw_rev
+            raw_cfg = st.get("config")
+            cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+            max_fps = float(cfg.get("maxFps", relay.config.max_fps))
+            default_fps = float(cfg.get("fps", relay.config.fps))
+            max_viewers = int(cfg.get("maxViewersPerSession", relay.config.max_viewers_per_session))
+            if int(st.get("activeViewers", 0)) >= max_viewers:
+                raise HTTPException(429, detail={"error": "OBSERVATION_CAPACITY_EXCEEDED"})
+            chosen_fps = min(float(req_model.fps or default_fps), max_fps)
+            default_fmt_raw = cfg.get("imageFormat", relay.config.image_format)
+            default_fmt: Literal["jpeg", "webp"] = "webp" if default_fmt_raw == "webp" else "jpeg"
+            chosen_fmt = req_model.format or default_fmt
+            target_tab_id = str(target_tab_dict["tabId"])
+            target_page_gen = int(target_tab_dict["pageGeneration"])
 
         if idempotency_key:
             if len(idempotency_key) > 128:
@@ -611,8 +1215,8 @@ def build_browser_observe_router(
 
         rec, raw_ticket = hub.tickets.mint(
             snap,
-            tab_id=target_tab.tab_id,
-            page_generation=target_tab.page_generation,
+            tab_id=target_tab_id,
+            page_generation=target_page_gen,
             revocation_counter=rev_counter,
             fps=chosen_fps,
             image_format=chosen_fmt,
@@ -620,13 +1224,17 @@ def build_browser_observe_router(
             payload_sha=payload_sha,
         )
         try:
-            mgr.subscribe(
-                session_id,
-                rec.subscription_id,
-                tab_id=target_tab.tab_id,
-                fps=chosen_fps,
-                image_format=chosen_fmt,
-            )
+            if mgr is not None:
+                mgr.subscribe(
+                    session_id,
+                    rec.subscription_id,
+                    tab_id=target_tab_id,
+                    fps=chosen_fps,
+                    image_format=chosen_fmt,
+                )
+            else:
+                assert relay is not None
+                relay.register_subscription(rec)
         except Exception:
             hub.tickets.revoke(rec.subscription_id, reason="SUBSCRIBE_FAILED")
             raise HTTPException(429, detail={"error": "OBSERVATION_CAPACITY_EXCEEDED"}) from None
@@ -664,10 +1272,15 @@ def build_browser_observe_router(
         snap = await lookup_admission(tenant_id, user_id, session_id)
         if snap is None:
             raise HTTPException(404)
-        mgr = _require_manager()
-        rev_counter = mgr.revocation_counter_for(session_id)
+        mgr, relay = _require_backend()
+        if mgr is not None:
+            rev_counter = mgr.revocation_counter_for(session_id)
+            viewer: Any = mgr.get_viewer(subscription_id)
+        else:
+            assert relay is not None
+            rev_counter = await relay.revocation_counter_for(session_id, tenant_id=tenant_id, owner_user_id=user_id)
+            viewer = relay.get_viewer(subscription_id)
         mismatch = rec.matches_admission(snap, rev_counter)
-        viewer = mgr.get_viewer(subscription_id)
         state_str = "ENDED" if mismatch else ("PAUSED" if viewer and viewer.paused else "LIVE")
         return {
             "schemaVersion": "1.0",
@@ -709,23 +1322,41 @@ def build_browser_observe_router(
         snap = await lookup_admission(tenant_id, user_id, session_id)
         if snap is None:
             raise HTTPException(404)
-        mgr = _require_manager()
-        mismatch = rec.matches_admission(snap, mgr.revocation_counter_for(session_id))
+        mgr, relay = _require_backend()
+        if mgr is not None:
+            mismatch = rec.matches_admission(snap, mgr.revocation_counter_for(session_id))
+            if mismatch is not None:
+                raise HTTPException(409, detail={"error": "OBSERVATION_ADMISSION_CONFLICT", "reason": mismatch})
+            tabs = await mgr.list_tabs(session_id)
+            if not any(t.tab_id == req_model.tab_id for t in tabs):
+                raise HTTPException(404, detail={"error": "TAB_NOT_FOUND"})
+            selected = await mgr.select_tab(session_id, req_model.tab_id)
+            rec.tab_id = selected.tab_id
+            rec.page_generation = selected.page_generation
+            return {
+                "schemaVersion": "1.0",
+                "subscriptionId": subscription_id,
+                "sessionId": session_id,
+                "tabId": selected.tab_id,
+                "safeOrigin": selected.safe_origin,
+                "pageGeneration": selected.page_generation,
+                "observeOnly": True,
+            }
+        assert relay is not None
+        rev_counter = await relay.revocation_counter_for(session_id, tenant_id=tenant_id, owner_user_id=user_id)
+        mismatch = rec.matches_admission(snap, rev_counter)
         if mismatch is not None:
             raise HTTPException(409, detail={"error": "OBSERVATION_ADMISSION_CONFLICT", "reason": mismatch})
-        tabs = await mgr.list_tabs(session_id)
-        if not any(t.tab_id == req_model.tab_id for t in tabs):
-            raise HTTPException(404, detail={"error": "TAB_NOT_FOUND"})
-        selected = await mgr.select_tab(session_id, req_model.tab_id)
-        rec.tab_id = selected.tab_id
-        rec.page_generation = selected.page_generation
+        selected_dict = await relay.select_tab(session_id, req_model.tab_id, tenant_id=tenant_id, owner_user_id=user_id)
+        rec.tab_id = str(selected_dict["tabId"])
+        rec.page_generation = int(selected_dict["pageGeneration"])
         return {
             "schemaVersion": "1.0",
             "subscriptionId": subscription_id,
             "sessionId": session_id,
-            "tabId": selected.tab_id,
-            "safeOrigin": selected.safe_origin,
-            "pageGeneration": selected.page_generation,
+            "tabId": rec.tab_id,
+            "safeOrigin": selected_dict.get("safeOrigin"),
+            "pageGeneration": rec.page_generation,
             "observeOnly": True,
         }
 
@@ -745,8 +1376,7 @@ def build_browser_observe_router(
         if rec is None or rec.session_id != session_id:
             raise HTTPException(404)
         hub.tickets.revoke(subscription_id, reason="VIEWER_CLOSED")
-        if hub.manager is not None:
-            hub.manager.unsubscribe(subscription_id)
+        await hub.unsubscribe(subscription_id)
         return {
             "schemaVersion": "1.0",
             "subscriptionId": subscription_id,
@@ -757,7 +1387,8 @@ def build_browser_observe_router(
 
     @router.websocket("/v1/browser/sessions/{session_id}/observations/{subscription_id}/frames")
     async def stream_observation_frames(websocket: WebSocket, session_id: str, subscription_id: str) -> None:
-        if not enabled() or hub.manager is None:
+        avail, _ = _is_available()
+        if not avail or (hub.manager is None and hub.relay is None):
             await websocket.close(code=1013, reason="LIVE_OBSERVATION_UNAVAILABLE")
             return
         if not is_uuid7(session_id) or not is_uuid7(subscription_id):
@@ -796,17 +1427,24 @@ def build_browser_observe_router(
                 await websocket.close(code=1008, reason="SESSION_MISMATCH")
                 return
 
-        mgr = hub.manager
+        mgr, relay = hub.manager, hub.relay
         snap = await lookup_admission(rec.tenant_id, rec.owner_user_id, session_id)
         if snap is None:
             await websocket.close(code=1008, reason="NOT_FOUND")
             return
-        mismatch = rec.matches_admission(snap, mgr.revocation_counter_for(session_id))
+        if mgr is not None:
+            rev_counter: int | None = mgr.revocation_counter_for(session_id)
+            viewer: Any = mgr.get_viewer(subscription_id)
+        else:
+            assert relay is not None
+            rev_counter = await relay.revocation_counter_for(
+                session_id, tenant_id=rec.tenant_id, owner_user_id=rec.owner_user_id
+            )
+            viewer = relay.get_viewer(subscription_id)
+        mismatch = rec.matches_admission(snap, rev_counter)
         if mismatch is not None:
             await websocket.close(code=1008, reason=mismatch[:100])
             return
-
-        viewer = mgr.get_viewer(subscription_id)
         if viewer is None or viewer.closed:
             await websocket.close(code=1008, reason="SUBSCRIPTION_CLOSED")
             return
@@ -815,6 +1453,9 @@ def build_browser_observe_router(
             await websocket.accept(subprotocol=_OBSERVE_SUBPROTOCOL)
         else:
             await websocket.accept()
+
+        if relay is not None:
+            relay.start_stream(subscription_id)
 
         await websocket.send_json(
             {
@@ -873,7 +1514,10 @@ def build_browser_observe_router(
                         await _reject_input()
                         return
                     if action == "pause":
-                        mgr.pause_viewer(subscription_id)
+                        if mgr is not None:
+                            mgr.pause_viewer(subscription_id)
+                        elif relay is not None:
+                            await relay.pause_viewer(subscription_id)
                         await websocket.send_json(
                             {
                                 "type": "status",
@@ -887,7 +1531,10 @@ def build_browser_observe_router(
                             }
                         )
                     elif action == "resume":
-                        mgr.resume_viewer(subscription_id)
+                        if mgr is not None:
+                            mgr.resume_viewer(subscription_id)
+                        elif relay is not None:
+                            await relay.resume_viewer(subscription_id)
                         await websocket.send_json(
                             {
                                 "type": "status",
@@ -913,6 +1560,16 @@ def build_browser_observe_router(
                 close_reason = "STREAM_ERROR"
                 stop_event.set()
 
+        async def _current_rev(*, live_rpc: bool) -> int | None:
+            if mgr is not None:
+                return mgr.revocation_counter_for(session_id)
+            assert relay is not None
+            if live_rpc:
+                return await relay.revocation_counter_for(
+                    session_id, tenant_id=rec.tenant_id, owner_user_id=rec.owner_user_id
+                )
+            return relay.cached_revocation_counter_for(session_id)
+
         async def _writer() -> None:
             nonlocal close_reason
             last_auth_check = 0.0
@@ -926,38 +1583,55 @@ def build_browser_observe_router(
                             close_reason = "SESSION_NOT_FOUND"
                             await _send_terminal_and_close("ENDED", close_reason, wipe=True)
                             return
-                        cur_mismatch = rec.matches_admission(cur_snap, mgr.revocation_counter_for(session_id))
+                        cur_mismatch = rec.matches_admission(cur_snap, await _current_rev(live_rpc=True))
                         if cur_mismatch is not None:
                             close_reason = cur_mismatch
                             await _send_terminal_and_close("ENDED", cur_mismatch, wipe=True)
                             return
 
-                    evt = await mgr.pop_event(subscription_id, wait_seconds=min(0.25, hub.auth_check_interval_s))
+                    wait_s = min(0.25, hub.auth_check_interval_s)
+                    if mgr is not None:
+                        evt = await mgr.pop_event(subscription_id, wait_seconds=wait_s)
+                    else:
+                        assert relay is not None
+                        evt = await relay.pop_event(subscription_id, wait_seconds=wait_s)
                     if evt is None:
                         if viewer.closed:
                             await asyncio.sleep(0.01)
                         continue
                     if evt.kind == "status":
+                        if (
+                            evt.state == "CONNECTING"
+                            and evt.session_generation == rec.session_generation
+                            and evt.tab_id == rec.tab_id
+                            and evt.page_generation > rec.page_generation
+                        ):
+                            rec.page_generation = evt.page_generation
                         await websocket.send_json(_encode_status_payload(subscription_id, session_id, evt))
-                        if evt.state == "ENDED":
-                            close_reason = evt.reason or "ENDED"
+                        if evt.state in ("ENDED", "DISCONNECTED"):
+                            close_reason = evt.reason or evt.state
                             with contextlib.suppress(Exception):
-                                await websocket.close(code=1000, reason=close_reason[:100])
+                                await websocket.close(
+                                    code=1000 if evt.state == "ENDED" else 1013,
+                                    reason=close_reason[:100],
+                                )
                             stop_event.set()
                             return
                         continue
 
-                    # Linearized final pre-send gate: re-verify admission & revocation immediately before sending bytes.
+                    # Linearized final pre-send gate: re-verify live admission & revocation immediately before sending bytes.
                     cur_snap = await lookup_admission(rec.tenant_id, rec.owner_user_id, session_id)
                     if cur_snap is None:
                         await _send_terminal_and_close("ENDED", "SESSION_NOT_FOUND", wipe=True)
                         return
-                    cur_mismatch = rec.matches_admission(cur_snap, mgr.revocation_counter_for(session_id))
+                    cur_mismatch = rec.matches_admission(cur_snap, await _current_rev(live_rpc=True))
                     if cur_mismatch is not None:
                         await _send_terminal_and_close("ENDED", cur_mismatch, wipe=True)
                         return
                     if (
-                        evt.frame is None
+                        viewer.closed
+                        or stop_event.is_set()
+                        or evt.frame is None
                         or evt.frame.session_generation != rec.session_generation
                         or evt.frame.tab_id != rec.tab_id
                         or evt.frame.page_generation != rec.page_generation
@@ -965,6 +1639,8 @@ def build_browser_observe_router(
                     ):
                         continue
                     payload = _encode_binary_frame(subscription_id, evt)
+                    if viewer.closed or stop_event.is_set():
+                        return
                     await websocket.send_bytes(payload)
                     viewer.frames_sent += 1
                     viewer.bytes_sent += len(payload)
@@ -1003,35 +1679,50 @@ def build_browser_observe_router(
             with contextlib.suppress(BaseException):
                 await asyncio.gather(reader_task, writer_task, return_exceptions=True)
             hub.tickets.revoke(subscription_id, reason=close_reason)
-            mgr.unsubscribe(subscription_id)
+            await hub.unsubscribe(subscription_id)
 
     return router
 
 
 def build_default_observe_hub(tool_gateway: Any = None, *, profile: str = "production") -> BrowserObserveHub:
-    """Resolve LiveObservationManager from an injected ToolGateway browser executor if present."""
+    """Resolve in-process LiveObservationManager or cross-process RpcLiveObservationRelay when enabled."""
     mgr: LiveObservationManager | None = None
-    if tool_gateway is not None:
-        executors = getattr(tool_gateway, "_executors", None) or getattr(tool_gateway, "executors", None)
-        if isinstance(executors, dict):
-            for ex in executors.values():
-                live_obs = getattr(ex, "live_observer", None)
-                if live_obs is not None:
-                    mgr = live_obs
-                    break
-                if hasattr(ex, "attach_live_observer") and hasattr(ex, "_worker"):
-                    origins = allowed_observe_origins_from_env()
-                    try:
-                        mgr = ex.attach_live_observer(
-                            allowed_origins=origins,
-                            allow_insecure_http=(profile != "production"),
-                            producer_config=FrameProducerConfig(),
-                        )
+    relay: RpcLiveObservationRelay | None = None
+    if browser_live_observe_availability_decision(profile=profile)[0]:
+        if tool_gateway is not None:
+            executors = getattr(tool_gateway, "_executors", None) or getattr(tool_gateway, "executors", None)
+            if isinstance(executors, dict):
+                for ex in executors.values():
+                    live_obs = getattr(ex, "live_observer", None)
+                    if live_obs is not None:
+                        mgr = live_obs
                         break
-                    except Exception:
-                        mgr = None
+                    if hasattr(ex, "attach_live_observer") and hasattr(ex, "_worker"):
+                        origins = allowed_observe_origins_from_env()
+                        try:
+                            mgr = ex.attach_live_observer(
+                                allowed_origins=origins,
+                                allow_insecure_http=(profile != "production"),
+                                producer_config=FrameProducerConfig(),
+                            )
+                            break
+                        except Exception:
+                            mgr = None
+            if mgr is None and hasattr(tool_gateway, "browser_observe_status"):
+                relay = RpcLiveObservationRelay(tool_gateway=tool_gateway)
+        if mgr is None and relay is None:
+            endpoint = (os.environ.get("AIAGENT_TOOL_GATEWAY_ENDPOINT") or "").strip()
+            rpc_key = config.secret("AIAGENT_API_TOOL_RPC_KEY", required=False)
+            if endpoint and rpc_key is not None:
+                try:
+                    key_bytes = bytes.fromhex(rpc_key.reveal().strip())
+                except ValueError:
+                    key_bytes = b""
+                if len(key_bytes) >= 32:
+                    relay = RpcLiveObservationRelay(client=RpcClient(endpoint, "api", key_bytes))
     return BrowserObserveHub(
         manager=mgr,
+        relay=relay,
         tickets=ObserveTicketRegistry(),
         require_ws_origin=(profile == "production"),
     )
@@ -1044,7 +1735,10 @@ __all__ = [
     "ObserveTicketRecord",
     "ObserveTicketRegistry",
     "PrivacyGate",
+    "RelayViewerState",
+    "RpcLiveObservationRelay",
     "allowed_observe_origins_from_env",
+    "browser_live_observe_availability_decision",
     "browser_live_observe_enabled",
     "build_browser_observe_router",
     "build_default_observe_hub",

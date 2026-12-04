@@ -1,11 +1,28 @@
 import { FormEvent, useState } from "react";
-import type { EventDispatchReceiptItem, EventIngressReceiptItem, EventSubscriptionItem } from "../api/client";
+import type {
+  EventDispatchReceiptItem,
+  EventIngressReceiptItem,
+  EventQueueStats,
+  EventSubscriptionItem,
+  EventWorkerHealth,
+} from "../api/client";
+
+const WORKER_STATUS_LABELS: Record<string, string> = {
+  running: "稼働中 (running)",
+  manual_only: "手動ディスパッチのみ (manual_only)",
+  stopped: "停止中 (stopped)",
+  degraded: "縮退・エラーあり (degraded)",
+};
 
 type Props = {
   authenticated: boolean;
   busy: boolean;
   enabled: boolean;
   disabledReason: string | null;
+  dispatchMode?: string;
+  workerHealth?: EventWorkerHealth | null;
+  stats?: EventQueueStats | null;
+  selectedSubStats?: EventQueueStats | null;
   subscriptions: EventSubscriptionItem[];
   selectedSubId: string | null;
   ingressReceipts: EventIngressReceiptItem[];
@@ -28,6 +45,10 @@ export default function EventSubscriptionsPanel({
   busy,
   enabled,
   disabledReason,
+  dispatchMode,
+  workerHealth,
+  stats,
+  selectedSubStats,
   subscriptions,
   selectedSubId,
   ingressReceipts,
@@ -48,6 +69,16 @@ export default function EventSubscriptionsPanel({
   );
   const [dryRunEventType, setDryRunEventType] = useState("push");
 
+  const selectedSub = subscriptions.find((s) => s.subscriptionId === selectedSubId) ?? null;
+  const effectiveStatus = workerHealth?.status ?? "stopped";
+  const effectiveStats = stats ?? {
+    pendingCount: workerHealth?.pendingCount ?? 0,
+    retryCount: workerHealth?.retryCount ?? 0,
+    deadLetterCount: workerHealth?.deadLetterCount ?? 0,
+    duplicateCount: workerHealth?.duplicateCount ?? 0,
+    lagSeconds: workerHealth?.lagSeconds ?? 0,
+  };
+
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
     if (!identity.trim() || !goalTemplate.trim()) return;
@@ -67,6 +98,25 @@ export default function EventSubscriptionsPanel({
     <div className="console-grid" data-testid="event-subscriptions-panel">
       <div className="panel">
         <h2>Event-driven Subscriptions (AI-08)</h2>
+        <div className="preview-box" data-testid="event-worker-health">
+          <div>
+            <strong>Worker 状態:</strong>{" "}
+            <span className={effectiveStatus === "running" ? "badge badge-ok" : effectiveStatus === "degraded" ? "badge badge-warn" : "badge badge-info"}>
+              {WORKER_STATUS_LABELS[effectiveStatus] ?? effectiveStatus}
+            </span>
+            {dispatchMode ? ` · mode=${dispatchMode}` : ""}
+            {workerHealth?.workerId && workerHealth.workerId !== "none" ? ` · worker=${workerHealth.workerId}` : ""}
+          </div>
+          <div className="muted">
+            lag={effectiveStats.lagSeconds}s · pending={effectiveStats.pendingCount} · retry={effectiveStats.retryCount} ·{" "}
+            DLQ={effectiveStats.deadLetterCount} · duplicate={effectiveStats.duplicateCount}
+            {workerHealth ? ` · processed=${workerHealth.processedCount} · errors=${workerHealth.errorCount}` : ""}
+          </div>
+          <div className="muted">
+            最終ポーリング: {workerHealth?.lastPollAt ?? "未実行"} · 最終エラー:{" "}
+            {workerHealth?.lastError ?? "なし"}
+          </div>
+        </div>
         {!enabled && (
           <p className="muted" role="status">
             Event Ingestion は既定 OFF です ({disabledReason ?? "EVENT_INGESTION_DISABLED"})。有効化には{" "}
@@ -153,20 +203,60 @@ export default function EventSubscriptionsPanel({
           <p className="muted">左の一覧から購読を選択してください。</p>
         ) : (
           <div className="detail-stack">
+            {selectedSub && (
+              <div className="preview-box" data-testid="event-sub-detail">
+                <div>
+                  <strong>[{selectedSub.status}]</strong> {selectedSub.provider}:{selectedSub.providerStableIdentity} (rev{" "}
+                  {selectedSub.revision} / gen {selectedSub.generation} / eligibility={selectedSub.eligibilityState})
+                </div>
+                <div className="muted">
+                  最終受信: {selectedSub.lastDeliveryAt ?? "-"} · 最終ディスパッチ: {selectedSub.lastDispatchAt ?? "-"} ·{" "}
+                  エラー: {selectedSub.lastErrorCode ?? "なし"}
+                </div>
+                {selectedSubStats && (
+                  <div className="muted">
+                    購読キュー: lag={selectedSubStats.lagSeconds}s · pending={selectedSubStats.pendingCount} ·{" "}
+                    retry={selectedSubStats.retryCount} · DLQ={selectedSubStats.deadLetterCount} ·{" "}
+                    duplicate={selectedSubStats.duplicateCount}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="button-row">
-              <button type="button" disabled={!enabled || busy} onClick={() => void onActionSub(selectedSubId, "enable")}>
+              <button
+                type="button"
+                disabled={!enabled || busy || selectedSub?.status === "revoked" || selectedSub?.status === "enabled"}
+                onClick={() => void onActionSub(selectedSubId, "enable")}
+              >
                 有効化 (enable)
               </button>
-              <button type="button" disabled={!enabled || busy} onClick={() => void onActionSub(selectedSubId, "pause")}>
-                一時停止 (pause)
+              <button
+                type="button"
+                disabled={!enabled || busy || selectedSub?.status === "revoked" || selectedSub?.status === "paused"}
+                onClick={() => void onActionSub(selectedSubId, "pause")}
+              >
+                停止 (pause)
               </button>
-              <button type="button" disabled={!enabled || busy} onClick={() => void onActionSub(selectedSubId, "resume")}>
+              <button
+                type="button"
+                disabled={!enabled || busy || selectedSub?.status === "revoked" || selectedSub?.status !== "paused"}
+                onClick={() => void onActionSub(selectedSubId, "resume")}
+              >
                 再開 (resume)
               </button>
-              <button type="button" disabled={!enabled || busy} onClick={() => void onActionSub(selectedSubId, "rotate")}>
+              <button
+                type="button"
+                disabled={!enabled || busy || selectedSub?.status === "revoked"}
+                onClick={() => void onActionSub(selectedSubId, "rotate")}
+              >
                 署名鍵ローテート
               </button>
-              <button type="button" disabled={!enabled || busy} onClick={() => void onActionSub(selectedSubId, "delete")}>
+              <button
+                type="button"
+                className="danger-btn"
+                disabled={!enabled || busy || selectedSub?.status === "revoked"}
+                onClick={() => void onActionSub(selectedSubId, "delete")}
+              >
                 失効 (revoke)
               </button>
             </div>

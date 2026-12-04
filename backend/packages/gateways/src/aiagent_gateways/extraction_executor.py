@@ -9,6 +9,7 @@ from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_web_extraction.adapters import (
+    from_browser_snapshot,
     from_http_fetch_response,
     to_evidence_records,
     to_observation_records,
@@ -22,6 +23,7 @@ from aiagent_web_extraction.service import (
     OwnerPrincipal,
     PostgresWebArtifactStore,
     WebExtractionService,
+    load_web_artifact_key_ring,
     web_extraction_availability_decision,
 )
 
@@ -41,7 +43,12 @@ class WebExtractionToolExecutor:
         if service is not None:
             self.service = service
         elif db is not None:
-            self.service = WebExtractionService(store=PostgresWebArtifactStore(db))
+            self.service = WebExtractionService(
+                store=PostgresWebArtifactStore(
+                    db,
+                    key_ring=load_web_artifact_key_ring(profile=config.profile()),
+                )
+            )
         else:
             self.service = WebExtractionService()
         self.context: dict[str, dict[str, Any]] = {}
@@ -60,38 +67,62 @@ class WebExtractionToolExecutor:
             workspace_id = str(ctx.get("workspace_id") or f"ws:{tenant_id}")
             return OwnerPrincipal(tenant_id, owner_user_id, workspace_id), None
 
-        claim = Claim(
-            tenant_id=tenant_id,
-            owner_user_id=owner_user_id,
-            task_id=task_id,
-            run_id=str(ctx["run_id"]),
-            lease_epoch=int(ctx["lease_epoch"]),
-            goal_revision=int(ctx["goal_revision"]),
-            worker_ref=str(ctx["worker_ref"]),
-            restore_incarnation=int(ctx["restore_incarnation"]),
-        )
-        with self.db.tx(tenant=claim.tenant_id) as c:
-            try:
-                control.check_current(c, claim, for_update=for_update)
-            except control.ControlError as exc:
-                raise ExecutorFailed(exc.code) from exc
+        claim: Claim | None = None
+        if {"run_id", "lease_epoch", "goal_revision", "worker_ref", "restore_incarnation"}.issubset(ctx):
+            claim = Claim(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                task_id=task_id,
+                run_id=str(ctx["run_id"]),
+                lease_epoch=int(ctx["lease_epoch"]),
+                goal_revision=int(ctx["goal_revision"]),
+                worker_ref=str(ctx["worker_ref"]),
+                restore_incarnation=int(ctx["restore_incarnation"]),
+            )
+        with self.db.tx(tenant=tenant_id) as c:
+            if claim is not None:
+                try:
+                    control.check_current(c, claim, for_update=for_update)
+                except control.ControlError as exc:
+                    raise ExecutorFailed(exc.code) from exc
             task = c.execute(
                 "SELECT workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
-                (claim.tenant_id, claim.task_id, claim.owner_user_id),
+                (tenant_id, task_id, owner_user_id),
             ).fetchone()
             if task is None:
                 raise ExecutorFailed("SCOPE_REVOKED")
             workspace_id = str(task["workspace_id"])
-            if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
+            if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
                 raise ExecutorFailed("SCOPE_REVOKED")
-        return OwnerPrincipal(claim.tenant_id, claim.owner_user_id, workspace_id), claim
+        return OwnerPrincipal(tenant_id, owner_user_id, workspace_id), claim
 
     def record_fetch_response(self, ctx: dict[str, Any], response: Any) -> str | None:
-        """Persist an immutable HTTP fetch response as an owner-scoped artifact for offline extraction."""
+        """Persist an immutable HTTP fetch response as an owner-scoped SERVER_FETCH artifact."""
         if not ctx or not {"tenant_id", "owner_user_id", "task_id"}.issubset(ctx):
             return None
         principal, _ = self._resolve_principal(ctx, for_update=False)
         req = from_http_fetch_response(response, provenance_kind="SERVER_FETCH")
+        stored = self.service.register_artifact(principal, req.artifact)
+        return stored.artifact_id
+
+    def record_browser_snapshot(
+        self,
+        ctx: dict[str, Any],
+        snapshot: Any,
+        *,
+        base_url: str | None = None,
+        html_bytes: bytes | None = None,
+    ) -> str | None:
+        """Persist an immutable browser snapshot as an owner-scoped SERVER_BROWSER artifact."""
+        if not ctx or not {"tenant_id", "owner_user_id", "task_id"}.issubset(ctx):
+            return None
+        principal, _ = self._resolve_principal(ctx, for_update=False)
+        req = from_browser_snapshot(
+            snapshot,
+            base_url=base_url,
+            html_bytes=html_bytes,
+            provenance_kind="SERVER_BROWSER",
+        )
         stored = self.service.register_artifact(principal, req.artifact)
         return stored.artifact_id
 

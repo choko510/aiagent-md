@@ -17,9 +17,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from aiagent_core import config
+from aiagent_core.audit import record_audit
 from aiagent_core.commands import Scope
 from aiagent_domain import uuid7
-from aiagent_gateways.device_executor import device_real_drivers_enabled
+from aiagent_gateways.device_executor import device_gateway_wired, device_real_drivers_enabled
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -187,24 +188,32 @@ def build_device_router(
     router = APIRouter(prefix="/v1/devices", tags=["devices"])
     S = Annotated[Scope, Depends(auth_scope)]
 
+    def _require_non_production_management() -> None:
+        if config.profile() == "production":
+            raise HTTPException(503, detail={"error": "DEVICE_MANAGEMENT_DISABLED_IN_PRODUCTION"})
+
     @router.get("/capabilities")
     def device_capabilities(_: S) -> dict[str, Any]:
         prof = config.profile()
         flag_ok, flag_reason = device_real_drivers_enabled(profile=prof)
+        wired = device_gateway_wired()
+        enabled = bool(flag_ok and wired)
+        reason = "ok" if enabled else (flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED")
         return {
-            "enabled": False,
-            "reason": flag_reason if not flag_ok else "DEVICE_REAL_DRIVERS_UNWIRED",
+            "enabled": enabled,
+            "reason": reason,
             "realDriversFlagEnabled": flag_ok,
             "managementAvailable": prof != "production",
             "profile": prof,
             "realDriversDefaultOff": True,
-            "realDriversWired": False,
-            "mode": "foundation_disabled",
+            "realDriversWired": bool(wired and prof != "production"),
+            "mode": "live_relay" if enabled else "foundation_disabled",
             "productionReady": False,
         }
 
     @router.get("")
     def list_devices(s: S) -> dict[str, Any]:
+        _require_non_production_management()
         with get_db().tx(tenant=s.tenant_id) as c:
             rows = c.execute(
                 "SELECT id, device_id, display_name, origin, device_claim_epoch, connection_generation,"
@@ -218,6 +227,7 @@ def build_device_router(
 
     @router.post("/pair/start")
     def start_pairing(body: PairStartRequest, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         pairing_id = uuid7()
         identity_id = uuid7()
         device_id = body.deviceId or uuid7()
@@ -255,6 +265,7 @@ def build_device_router(
 
     @router.post("/pair/attach")
     def attach_pairing(body: PairAttachRequest, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         token_digest = hashlib.sha256(bytes.fromhex(body.pairingTokenHex)).digest()
         pub_bytes = bytes.fromhex(body.publicKeyHex)
         binding_bytes = bytes.fromhex(body.bindingDigestHex)
@@ -283,6 +294,7 @@ def build_device_router(
 
     @router.post("/pair/approve")
     def approve_pairing(body: PairApproveRequest, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         candidate_digest = hashlib.sha256(body.verificationCode.encode("utf-8")).digest()
         with get_db().tx(tenant=s.tenant_id) as c:
             row = c.execute(
@@ -359,6 +371,7 @@ def build_device_router(
 
     @router.get("/{device_id}")
     def get_device(device_id: str, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         with get_db().tx(tenant=s.tenant_id) as c:
             dev = _require_owned_device(c, s, device_id)
             consents = c.execute(
@@ -386,6 +399,7 @@ def build_device_router(
 
     @router.post("/{device_id}/consents")
     def update_consent(device_id: str, body: ConsentUpdateRequest, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         encoded_scope = json.dumps(body.targetScope, separators=(",", ":"))
         if len(encoded_scope.encode("utf-8")) > 16384:
             raise HTTPException(422, detail={"error": "CONSENT_SCOPE_TOO_LARGE"})
@@ -440,6 +454,7 @@ def build_device_router(
 
     @router.post("/{device_id}/pause")
     def pause_device(device_id: str, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         with get_db().tx(tenant=s.tenant_id) as c:
             dev = _require_owned_device(c, s, device_id, for_update=True)
             c.execute(
@@ -453,6 +468,7 @@ def build_device_router(
 
     @router.post("/{device_id}/resume")
     def resume_device(device_id: str, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         with get_db().tx(tenant=s.tenant_id) as c:
             dev = _require_owned_device(c, s, device_id, for_update=True)
             if dev["revoked"] or dev["emergency_stopped"]:
@@ -470,7 +486,7 @@ def build_device_router(
         dev = _require_owned_device(c, s, device_id, for_update=True)
         c.execute(
             "UPDATE agent.device_identities"
-            " SET emergency_stopped=true, paused=true,"
+            " SET emergency_stopped=true, paused=true, online=false,"
             "     revoked=(revoked OR %s),"
             "     revocation_generation=revocation_generation + 1,"
             "     device_claim_epoch=device_claim_epoch + 1,"
@@ -482,6 +498,16 @@ def build_device_router(
             "UPDATE agent.device_consents SET granted=false, revoked_at=now(), updated_at=now()"
             " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s AND granted=true",
             (s.tenant_id, s.user_id, dev["device_id"]),
+        )
+        c.execute(
+            "UPDATE agent.device_connection_sessions SET valid=false, updated_at=now()"
+            " WHERE tenant_id=%s AND identity_id=%s AND valid=true",
+            (s.tenant_id, dev["id"]),
+        )
+        c.execute(
+            "UPDATE agent.device_connection_challenges SET used=true"
+            " WHERE tenant_id=%s AND identity_id=%s AND used=false",
+            (s.tenant_id, dev["id"]),
         )
         # Never guess whether an already-DISPATCHED action ran: mark PERMITTED as REVOKED,
         # and move in-flight DISPATCHED actions to UNKNOWN so they cannot be auto-retried.
@@ -495,7 +521,22 @@ def build_device_router(
             " WHERE tenant_id=%s AND owner_user_id=%s AND device_id=%s AND status='DISPATCHED'",
             (s.tenant_id, s.user_id, dev["device_id"]),
         )
-        return _require_owned_device(c, s, device_id)
+        updated = _require_owned_device(c, s, device_id)
+        record_audit(
+            c,
+            tenant_id=s.tenant_id,
+            action_code="DEVICE_REVOKED" if revoke else "DEVICE_EMERGENCY_STOPPED",
+            target_type="device",
+            subject_ref=s.user_id,
+            target_ref=str(dev["device_id"]),
+            detail={
+                "workspaceId": s.workspace_id,
+                "revocationGeneration": int(updated["revocation_generation"]),
+                "deviceClaimEpoch": int(updated["device_claim_epoch"]),
+                "profile": config.profile(),
+            },
+        )
+        return updated
 
     @router.post("/{device_id}/emergency-stop")
     def emergency_stop_device(device_id: str, s: S) -> dict[str, Any]:
@@ -511,6 +552,7 @@ def build_device_router(
 
     @router.get("/{device_id}/dispatches")
     def list_dispatches(device_id: str, s: S) -> dict[str, Any]:
+        _require_non_production_management()
         with get_db().tx(tenant=s.tenant_id) as c:
             dev = _require_owned_device(c, s, device_id)
             rows = c.execute(

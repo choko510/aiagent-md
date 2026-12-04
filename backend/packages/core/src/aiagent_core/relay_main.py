@@ -8,6 +8,7 @@ import contextlib
 import logging
 import os
 import socket
+from typing import Any
 
 from . import config
 from .db import Database
@@ -19,6 +20,43 @@ from .scheduler import Scheduler
 from .service import Lifecycle
 
 logger = logging.getLogger("aiagent.relay")
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _build_optional_runners(db: Database, owner: str) -> tuple[Any | None, Any | None]:
+    """Lazily construct WatchRunner and EventWorkerSupervisor when feature flags are enabled (non-prod)."""
+    prof = config.profile()
+    watch_runner: Any | None = None
+    event_supervisor: Any | None = None
+
+    if prof != "production":
+        if os.environ.get("AIAGENT_WATCH_AUTO_DISPATCH_ENABLED", "0").strip().lower() in _TRUTHY:
+            from aiagent_automation.watch_runner import WatchRunner, watch_auto_dispatch_availability_decision
+
+            if watch_auto_dispatch_availability_decision(profile=prof)[0]:
+                watch_runner = WatchRunner(db, worker_id=f"watch-runner:{owner}", heartbeat_role="relay")
+
+        if (
+            os.environ.get("AIAGENT_EVENT_INGESTION_ENABLED", "0").strip().lower() in _TRUTHY
+            and os.environ.get("AIAGENT_EVENT_INGESTION_AUTO_WORKER", "0").strip().lower() in _TRUTHY
+        ):
+            from aiagent_event_ingestion import (
+                EventWorkerSupervisor,
+                PostgresEventIngestionStore,
+                load_secret_ring_from_env,
+            )
+            from aiagent_event_ingestion.contracts import event_ingestion_availability_decision
+
+            if event_ingestion_availability_decision(profile=prof)[0]:
+                ring = load_secret_ring_from_env(profile=prof)
+                store = PostgresEventIngestionStore(db, key_ring=ring)
+                event_supervisor = EventWorkerSupervisor(
+                    store,
+                    db=db,
+                    worker_id=f"event-relay:{owner}",
+                    process_role="relay",
+                )
+    return watch_runner, event_supervisor
 
 
 async def main_async() -> None:
@@ -29,6 +67,7 @@ async def main_async() -> None:
         check_compatible(c)
     owner = os.environ.get("AIAGENT_WORKER_ID", f"relay:{socket.gethostname()}:{os.getpid()}")
     relay, sched, queue = OutboxRelay(db, owner), Scheduler(db), QueuePort(db)
+    watch_runner, event_supervisor = _build_optional_runners(db, owner)
     life = Lifecycle(
         "relay",
         health_port=config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
@@ -41,20 +80,56 @@ async def main_async() -> None:
     life.checks["database"] = ready
     life.install_signals()
     await life.start_health()
+    if event_supervisor is not None:
+        await asyncio.to_thread(event_supervisor.mark_started)
     interval = max(0.5, min(5.0, float(os.environ.get("AIAGENT_RELAY_INTERVAL_S", "1"))))
-    while not life.stopping.is_set():
-        try:
-            fired = await asyncio.to_thread(sched.tick)
-            sent = await asyncio.to_thread(relay.run_once)
-            dead = await asyncio.to_thread(queue.dead_letter_exhausted, "run")
-            if fired or sent or dead:
-                log(logger, logging.INFO, "relay tick", fired=len(fired), dispatched=sent, dead_lettered=dead)
-        except Exception as e:  # DB outage: keep the process, report not-ready, retry (JQ-T13)
-            log(logger, logging.WARNING, "relay tick failed", exc=type(e).__name__)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(life.stopping.wait(), timeout=interval)
-    await life.close()
-    db.close()
+    try:
+        while not life.stopping.is_set():
+            try:
+                fired = await asyncio.to_thread(sched.tick)
+                sent = await asyncio.to_thread(relay.run_once)
+                dead = await asyncio.to_thread(queue.dead_letter_exhausted, "run")
+                watch_report = await asyncio.to_thread(watch_runner.tick_once) if watch_runner is not None else None
+                event_report = (
+                    await asyncio.to_thread(event_supervisor.run_poll_cycle) if event_supervisor is not None else None
+                )
+                if fired or sent or dead:
+                    log(logger, logging.INFO, "relay tick", fired=len(fired), dispatched=sent, dead_lettered=dead)
+                if watch_report is not None and (
+                    watch_report.slots_claimed or watch_report.observations_evaluated or watch_report.errors
+                ):
+                    log(
+                        logger,
+                        logging.WARNING if watch_report.errors else logging.INFO,
+                        "relay watch tick",
+                        claimed=watch_report.slots_claimed,
+                        tasks=watch_report.tasks_created,
+                        evaluated=watch_report.observations_evaluated,
+                        notifications=watch_report.notifications_enqueued,
+                        errors=len(watch_report.errors),
+                    )
+                if event_report is not None and (event_report.get("processed") or event_report.get("errors")):
+                    log(
+                        logger,
+                        logging.WARNING if event_report.get("errors") else logging.INFO,
+                        "relay event tick",
+                        processed=event_report.get("processed", 0),
+                        errors=len(event_report.get("errors") or ()),
+                    )
+            except Exception as e:  # DB outage: keep the process, report not-ready, retry (JQ-T13)
+                log(logger, logging.WARNING, "relay tick failed", exc=type(e).__name__)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(life.stopping.wait(), timeout=interval)
+    finally:
+        if event_supervisor is not None:
+            event_supervisor.request_stop()
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(event_supervisor.mark_stopped)
+        if watch_runner is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(watch_runner.mark_stopped)
+        await life.close()
+        db.close()
 
 
 if __name__ == "__main__":

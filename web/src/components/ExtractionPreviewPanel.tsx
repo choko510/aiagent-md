@@ -11,6 +11,34 @@ type Props = {
   apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
 };
 
+type FieldDiff = {
+  key: string;
+  prevValue: string;
+  currValue: string;
+  prevState: string;
+  currState: string;
+};
+
+function computeFieldDiffs(prev: WebExtractionResult | null, curr: WebExtractionResult | null): FieldDiff[] {
+  if (!prev || !curr) return [];
+  const prevMap = new Map(prev.fields.map((f) => [`${f.fieldKey}:${f.role}:${f.sourceLayer}`, f]));
+  const currMap = new Map(curr.fields.map((f) => [`${f.fieldKey}:${f.role}:${f.sourceLayer}`, f]));
+  const allKeys = new Set([...prevMap.keys(), ...currMap.keys()]);
+  const diffs: FieldDiff[] = [];
+  for (const k of allKeys) {
+    const p = prevMap.get(k);
+    const c = currMap.get(k);
+    const pv = p ? (p.normalizedValue === null ? "UNKNOWN" : String(p.normalizedValue)) : "(absent)";
+    const cv = c ? (c.normalizedValue === null ? "UNKNOWN" : String(c.normalizedValue)) : "(absent)";
+    const ps = p ? p.valueState : "absent";
+    const cs = c ? c.valueState : "absent";
+    if (pv !== cv || ps !== cs) {
+      diffs.push({ key: k, prevValue: pv, currValue: cv, prevState: ps, currState: cs });
+    }
+  }
+  return diffs;
+}
+
 export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Props) {
   const [caps, setCaps] = useState<WebExtractionCapabilities | null>(null);
   const [artifacts, setArtifacts] = useState<WebExtractionArtifact[]>([]);
@@ -22,6 +50,7 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
   );
   const [selectorKind, setSelectorKind] = useState<"css" | "xpath">("css");
   const [selectorExpr, setSelectorExpr] = useState("");
+  const [previousResult, setPreviousResult] = useState<WebExtractionResult | null>(null);
   const [result, setResult] = useState<WebExtractionResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -86,6 +115,9 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
           body: JSON.stringify({ selectors }),
         },
       );
+      if (result) {
+        setPreviousResult(result);
+      }
       setResult(res);
     } catch (err) {
       setErrMsg(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
@@ -94,6 +126,8 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
     }
   }
 
+  const diffs = computeFieldDiffs(previousResult, result);
+
   return (
     <div className="console-grid" data-testid="extraction-preview-panel">
       <div className="panel">
@@ -101,7 +135,8 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
         {caps && (
           <p className="muted">
             状態: <strong>{caps.enabled ? "有効" : `無効 (${caps.reason})`}</strong> · 隔離:{" "}
-            <code>{caps.isolation}</code> · {caps.parserName}@{caps.parserVersion}
+            <code>{caps.isolation}</code> · {caps.parserName}@{caps.parserVersion} · retentionGc=
+            {String(caps.retentionGcWired ?? false)} · encryptedAtRest={String(caps.encryptionConfigured ?? false)}
           </p>
         )}
         {errMsg && <div className="banner banner-error">{errMsg}</div>}
@@ -143,7 +178,9 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
                 className={selectedArtifactId === a.artifactId ? "chip chip-active" : "chip"}
                 onClick={() => setSelectedArtifactId(a.artifactId)}
               >
-                {a.artifactId.slice(0, 8)} · HTTP {a.statusCode} · {a.sourceDigest.slice(0, 12)} · {a.baseUrl}
+                {a.artifactId.slice(0, 8)} · {a.provenanceKind ?? a.sourceKind} · HTTP {a.statusCode} ·{" "}
+                {a.sourceDigest.slice(0, 12)} · fetched={a.fetchedAt} · {a.baseUrl}
+                {a.expiresAt ? ` · exp=${a.expiresAt}` : ""}
               </button>
             </li>
           ))}
@@ -182,9 +219,19 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
         ) : (
           <div className="detail-stack">
             <div className="banner banner-info">
-              untrustedData={String(result.untrustedData)} · status={result.status} · digest=
-              <code>{result.sourceDigest.slice(0, 16)}</code> · encoding={result.encodingUsed}
+              untrustedData={String(result.untrustedData)} · provenance={result.provenanceKind ?? "USER_PROVIDED"} ·
+              status={result.status} · digest=<code>{result.sourceDigest.slice(0, 16)}</code> · encoding=
+              {result.encodingUsed}
             </div>
+            <p className="muted">
+              出典URL: <code>{result.baseUrl}</code> · 収集時刻 (fetchedAt): <code>{result.fetchedAt}</code> · 抽出時刻
+              (extractedAt): <code>{result.extractedAt}</code>
+            </p>
+            {(result.provenanceKind ?? "USER_PROVIDED") === "USER_PROVIDED" && (
+              <div className="banner banner-error">
+                未検証ソース (USER_PROVIDED): サーバー取得証明がないため、一次証拠・確定利益には昇格されません。
+              </div>
+            )}
             {result.promptInjectionSignals.length > 0 && (
               <div className="banner banner-error">
                 Prompt Injection 兆候をデータとして隔離検知: {result.promptInjectionSignals.join(", ")}
@@ -192,25 +239,65 @@ export default function ExtractionPreviewPanel({ authenticated, apiFetch }: Prop
             )}
             {result.contradictions.length > 0 && (
               <div className="banner banner-error">
-                矛盾検知 ({result.contradictions.length}件):{" "}
-                {result.contradictions.map((c) => `${c.role} (${c.reason})`).join(", ")}
+                矛盾・レイヤー差分検知 ({result.contradictions.length}件):{" "}
+                {result.contradictions
+                  .map(
+                    (c) =>
+                      `${c.role} (${c.reason}: ${c.entries
+                        .map((e) => `${e.sourceLayer}=${e.normalizedValue ?? "UNKNOWN"}`)
+                        .join(" vs ")})`,
+                  )
+                  .join(" | ")}
               </div>
             )}
-            {result.warnings.length > 0 && (
-              <p className="muted">Warnings: {result.warnings.join(", ")}</p>
+            {diffs.length > 0 && (
+              <div>
+                <h3>前回抽出との差分 (Diff: {diffs.length}件)</h3>
+                <ul className="compact-list">
+                  {diffs.map((d) => (
+                    <li key={d.key}>
+                      <code>{d.key}</code>: {d.prevValue} ({d.prevState}) → <strong>{d.currValue}</strong> (
+                      {d.currState})
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
+            {result.warnings.length > 0 && <p className="muted">Warnings: {result.warnings.join(", ")}</p>}
             <h3>抽出フィールド ({result.fields.length})</h3>
             <ul className="compact-list">
               {result.fields.map((f, idx) => (
                 <li key={`${f.fieldKey}-${f.sourceLayer}-${idx}`}>
                   <strong>{f.fieldKey}</strong> [{f.role}] · state=<code>{f.valueState}</code> · val=
-                  <code>{f.normalizedValue === null ? "unknown" : String(f.normalizedValue)}</code>
+                  <code>{f.normalizedValue === null ? "UNKNOWN" : String(f.normalizedValue)}</code>
                   {f.currency ? ` ${f.currency}` : ""} · layer={f.sourceLayer} · verified=
                   <strong>{String(f.verified)}</strong>
-                  {f.locator ? ` · locator=${f.locator.kind}:${f.locator.selector}` : ""}
+                  {f.unknownReason ? ` · unknownReason=${f.unknownReason}` : ""}
+                  {f.locator
+                    ? ` · locator=${f.locator.kind}:${f.locator.selector} byteSpan=${
+                        f.locator.byteSpan ? f.locator.byteSpan.join("..") : "none"
+                      }`
+                    : " · locator=UNVERIFIED"}
                 </li>
               ))}
             </ul>
+            {result.evidence && result.evidence.length > 0 && (
+              <div>
+                <h3>Evidence 引用・ロケーション ({result.evidence.length})</h3>
+                <ul className="compact-list">
+                  {result.evidence.map((ev, idx) => (
+                    <li key={`${ev.fieldKey}-${ev.sourceLayer}-ev-${idx}`}>
+                      <code>{ev.fieldKey}</code> [{ev.verification}] · url=<code>{ev.baseUrl}</code> · fetchedAt=
+                      <code>{ev.fetchedAt}</code> · acqVerified={String(ev.verifiedAcquisition)} · locVerified=
+                      {String(ev.verifiedLocator)}
+                      {ev.locator ? ` · selector=${ev.locator.kind}:${ev.locator.selector}` : ""}
+                      {ev.rawExcerpt ? ` · excerpt="${ev.rawExcerpt.slice(0, 80)}"` : ""}
+                      {ev.unknownReason ? ` · unknown=${ev.unknownReason}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {result.tables.length > 0 && (
               <div>
                 <h3>Tables ({result.tables.length})</h3>

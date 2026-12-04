@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
+from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
 from aiagent_multimodal.context import grounded_answer, retrieve
 from aiagent_multimodal.contracts import MmiCandidate
 from aiagent_multimodal.errors import MmiError
-from aiagent_multimodal.limits import mmi_availability_decision
+from aiagent_multimodal.limits import MmiLimits, mmi_availability_decision
 from aiagent_multimodal.parsers.base import Document
 from aiagent_multimodal.pipeline import citations_from_outcome
 from aiagent_multimodal.store import PostgresStore, Principal, _now
@@ -109,10 +113,31 @@ class MultimodalToolExecutor:
             or job.outcome is None
         ):
             raise ExecutorFailed("POLICY_DENIED")
-        prov = job.outcome.get("provenance") if isinstance(job.outcome, dict) else None
+        raw_outcome = job.outcome
+        raw_document = job.document
+        if (
+            job.metadata_encrypted
+            or (isinstance(raw_outcome, dict) and "__enc__" in raw_outcome)
+            or (isinstance(raw_document, dict) and "__enc__" in raw_document)
+        ):
+            keyring = load_key_ring_from_env(profile=config.profile())
+            blob_root = Path(
+                os.environ.get("AIAGENT_MMI_BLOB_ROOT", "").strip() or (Path(tempfile.gettempdir()) / "aiagent-mmi")
+            )
+            blobs = QuarantineBlobStore(
+                blob_root,
+                max_file_bytes=MmiLimits().max_file_bytes,
+                encryption_keys=keyring[0] if keyring is not None else None,
+                active_key_id=keyring[1] if keyring is not None else None,
+            )
+            if isinstance(raw_outcome, dict) and ("__enc__" in raw_outcome or job.metadata_encrypted):
+                raw_outcome = blobs.unseal_json(principal.tenant_id, job.id, raw_outcome, purpose="outcome")
+            if isinstance(raw_document, dict) and ("__enc__" in raw_document or job.metadata_encrypted):
+                raw_document = blobs.unseal_json(principal.tenant_id, job.id, raw_document, purpose="document")
+        prov = raw_outcome.get("provenance") if isinstance(raw_outcome, dict) else None
         if config.profile() == "production" and (not isinstance(prov, dict) or prov.get("profile") != "production"):
             raise ExecutorFailed("MMI_PRODUCTION_DISABLED")
-        document = Document.from_dict(job.document)
+        document = Document.from_dict(raw_document)
         question = args.get("question")
         query = str(args.get("query") or question or "")
         limit = int(args.get("limit", 6))
@@ -124,11 +149,11 @@ class MultimodalToolExecutor:
             "chunks": [chunk.to_dict() for chunk in retrieve(document, query, limit=limit)],
         }
         if isinstance(question, str) and question.strip():
-            candidates = [MmiCandidate.from_dict(c) for c in job.outcome.get("candidates", [])]
+            candidates = [MmiCandidate.from_dict(c) for c in raw_outcome.get("candidates", [])]
             out["grounded"] = grounded_answer(question, candidates, document=document)
         else:
             out["citations"] = citations_from_outcome(
-                job.outcome,
+                raw_outcome,
                 fmt=artifact.detected_format,
                 artifact_id=artifact.id,
                 sha=artifact.content_sha256,

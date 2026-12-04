@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,9 +21,11 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import ArtifactFormat, ArtifactGenError
+from .storage_port import ScopedArtifactReadPort
 
 _KEY_RE: Final = re.compile(r"^[0-9a-f-]{36}/[0-9a-f-]{36}\.bin$")
 _MAGIC: Final = b"ARTGEN1\x00"
+_META_ENC_TAG: Final = "artgen-meta-v1"
 
 
 def utc_now_iso() -> str:
@@ -66,6 +70,11 @@ class GeneratedArtifactRecord:
     created_at: str
     expires_at: str
     revoked_at: str | None = None
+    metadata_encrypted: bool = False
+    key_version: str | None = None
+    retention_expires_at: str | None = None
+    source_parent_sha256: str | None = None
+    image_deps_sha256: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,9 +96,50 @@ class GenerationJobRecord:
     request_digest: str | None = None
 
 
-def load_artgen_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
-    """Load AES-256 keyring from AIAGENT_ARTIFACT_GEN_KEYS or AIAGENT_ARTIFACT_GEN_KEY."""
-    raw_json = os.environ.get("AIAGENT_ARTIFACT_GEN_KEYS", "").strip()
+def _read_secret_value(name: str, *, profile: str | None) -> str:
+    try:
+        from aiagent_core import config as core_config
+
+        if os.environ.get(f"{name}_FILE"):
+            sec = core_config.secret(name, required=False)
+            return sec.reveal() if sec is not None else ""
+        eff_profile = (profile if profile is not None else core_config.profile()).strip().lower()
+        file_path = os.environ.get(f"{name}_FILE", "").strip()
+        if eff_profile == "production":
+            if not file_path and os.environ.get(name, "").strip():
+                raise ArtifactGenError(
+                    "POLICY_DENIED", f"{name} must be provided via {name}_FILE in production", http_status=503
+                )
+            sec = core_config.secret(name, required=False)
+            return sec.reveal() if sec is not None else ""
+        if file_path or os.environ.get("AIAGENT_PROFILE") is not None:
+            sec = core_config.secret(name, required=False)
+            return sec.reveal() if sec is not None else ""
+        return os.environ.get(name, "").strip()
+    except ImportError:
+        file_path = os.environ.get(f"{name}_FILE", "").strip()
+        if file_path:
+            try:
+                val = Path(file_path).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise ArtifactGenError("POLICY_DENIED", f"cannot read secret file for {name}", http_status=503) from exc
+            if not val:
+                raise ArtifactGenError("POLICY_DENIED", f"secret file for {name} is empty", http_status=503) from None
+            return val
+        eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip()
+        inline = os.environ.get(name, "").strip()
+        if inline and eff_profile == "production":
+            raise ArtifactGenError(
+                "POLICY_DENIED", f"{name} must be provided via {name}_FILE in production", http_status=503
+            ) from None
+        return inline
+    except Exception as exc:
+        raise ArtifactGenError("POLICY_DENIED", f"invalid secret configuration for {name}", http_status=503) from exc
+
+
+def load_artgen_key_ring_from_env(*, profile: str | None = None) -> tuple[dict[str, bytes], str] | None:
+    """Load AES-256 keyring from `<NAME>_FILE` or non-production env (`AIAGENT_ARTIFACT_GEN_KEYS` / `_KEY`)."""
+    raw_json = _read_secret_value("AIAGENT_ARTIFACT_GEN_KEYS", profile=profile)
     if raw_json:
         try:
             doc = json.loads(raw_json)
@@ -97,10 +147,10 @@ def load_artgen_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
             keys = {str(k): bytes.fromhex(str(v)) for k, v in dict(doc["keys"]).items()}
         except (ValueError, KeyError, TypeError) as exc:
             raise ArtifactGenError("POLICY_DENIED", "invalid artifact generation keyring", http_status=503) from exc
-        if active not in keys or any(len(v) != 32 for v in keys.values()):
+        if active not in keys or any(len(v) != 32 or not k or len(k.encode("utf-8")) > 64 for k, v in keys.items()):
             raise ArtifactGenError("POLICY_DENIED", "invalid artifact generation keyring sizes", http_status=503)
         return keys, active
-    single = os.environ.get("AIAGENT_ARTIFACT_GEN_KEY", "").strip()
+    single = _read_secret_value("AIAGENT_ARTIFACT_GEN_KEY", profile=profile)
     if single:
         try:
             key = bytes.fromhex(single)
@@ -108,7 +158,10 @@ def load_artgen_key_ring_from_env() -> tuple[dict[str, bytes], str] | None:
             raise ArtifactGenError("POLICY_DENIED", "invalid artifact generation key", http_status=503) from exc
         if len(key) != 32:
             raise ArtifactGenError("POLICY_DENIED", "invalid artifact generation key length", http_status=503)
-        return {"v1": key}, "v1"
+        version = os.environ.get("AIAGENT_ARTIFACT_GEN_KEY_VERSION", "v1").strip() or "v1"
+        if len(version.encode("utf-8")) > 64:
+            raise ArtifactGenError("POLICY_DENIED", "invalid artifact generation key version", http_status=503)
+        return {version: key}, version
     return None
 
 
@@ -147,6 +200,69 @@ class ArtifactGenBlobStore:
     @property
     def encrypted_at_rest(self) -> bool:
         return self._keys is not None
+
+    @property
+    def active_key_id(self) -> str | None:
+        return self._active_key_id
+
+    @staticmethod
+    def _meta_aad(tenant_id: str, owner_user_id: str, artifact_id: str, sha256_hex: str, purpose: str) -> bytes:
+        return f"artgen-meta-v1|{tenant_id}|{owner_user_id}|{artifact_id}|{sha256_hex}|{purpose}".encode()
+
+    def seal_json(
+        self,
+        principal: Principal,
+        artifact_id: str,
+        sha256_hex: str,
+        payload: dict[str, Any],
+        *,
+        purpose: str,
+    ) -> dict[str, Any]:
+        if self._keys is None or self._active_key_id is None:
+            return payload
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        nonce = os.urandom(12)
+        aad = self._meta_aad(principal.tenant_id, principal.owner_user_id, artifact_id, sha256_hex, purpose)
+        ct = AESGCM(self._keys[self._active_key_id]).encrypt(nonce, raw, aad)
+        return {
+            "__enc__": _META_ENC_TAG,
+            "kid": self._active_key_id,
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ct": base64.b64encode(ct).decode("ascii"),
+        }
+
+    def unseal_json(
+        self,
+        principal: Principal,
+        artifact_id: str,
+        sha256_hex: str,
+        payload: dict[str, Any],
+        *,
+        purpose: str,
+    ) -> dict[str, Any]:
+        if payload.get("__enc__") != _META_ENC_TAG:
+            return payload
+        if self._keys is None:
+            raise ArtifactGenError(
+                "STORAGE_UNAVAILABLE", "encryption key ring required for encrypted metadata", http_status=503
+            )
+        kid = str(payload.get("kid") or "")
+        key = self._keys.get(kid)
+        if key is None:
+            raise ArtifactGenError("STORAGE_UNAVAILABLE", "metadata encryption key unavailable", http_status=503)
+        try:
+            nonce = base64.b64decode(str(payload.get("nonce") or ""), validate=True)
+            ct = base64.b64decode(str(payload.get("ct") or ""), validate=True)
+            aad = self._meta_aad(principal.tenant_id, principal.owner_user_id, artifact_id, sha256_hex, purpose)
+            raw = AESGCM(key).decrypt(nonce, ct, aad)
+            decoded = json.loads(raw.decode("utf-8"))
+        except (ValueError, InvalidTag, UnicodeDecodeError) as exc:
+            raise ArtifactGenError(
+                "VERIFICATION_FAILED", "metadata ciphertext authentication failed", http_status=500
+            ) from exc
+        if not isinstance(decoded, dict):
+            raise ArtifactGenError("VERIFICATION_FAILED", "decrypted metadata payload is invalid", http_status=500)
+        return decoded
 
     @staticmethod
     def _chmod(path: Path, mode: int) -> None:
@@ -254,6 +370,69 @@ class ArtifactGenBlobStore:
         target = self._validate_storage_key(principal.tenant_id, storage_key)
         target.unlink(missing_ok=True)
 
+    def blob_exists(self, principal: Principal, storage_key: str) -> bool:
+        target = self._validate_storage_key(principal.tenant_id, storage_key)
+        return target.is_file() and not target.is_symlink()
+
+    def rotate_blob_key(
+        self,
+        principal: Principal,
+        artifact_id: str,
+        storage_key: str,
+        expected_sha256: str,
+    ) -> str | None:
+        """Re-seal an existing blob with active_key_id after verifying tag and SHA-256."""
+        if self._keys is None or self._active_key_id is None:
+            return None
+        target = self._validate_storage_key(principal.tenant_id, storage_key)
+        plain = self.read_blob(principal, artifact_id, storage_key, expected_sha256)
+        sealed = self._seal(
+            plain, aad=self._aad(principal.tenant_id, principal.owner_user_id, artifact_id, expected_sha256)
+        )
+        tmp = target.parent / f".rotate-{artifact_id}.{uuid4().hex}.tmp"
+        try:
+            with tmp.open("wb") as fh:
+                fh.write(sealed)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+            self._chmod(target, 0o600)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return self._active_key_id
+
+    def gc_orphan_blobs(
+        self,
+        *,
+        referenced_storage_keys: set[str],
+        active_tenant_ids: set[str] | None = None,
+        grace_seconds: int = 3600,
+    ) -> int:
+        """Remove unreferenced blobs only after DB check confirms no artifact or running/unknown job owns them."""
+        cutoff = time.time() - max(0, grace_seconds)
+        skip_tenants = active_tenant_ids or set()
+        removed = 0
+        for tenant_dir in self._blobs.iterdir():
+            if not tenant_dir.is_dir():
+                continue
+            tenant_id = tenant_dir.name
+            if tenant_id in skip_tenants or not is_uuid7(tenant_id):
+                continue
+            for blob_path in tenant_dir.iterdir():
+                if not blob_path.is_file() or blob_path.is_symlink() or not blob_path.name.endswith(".bin"):
+                    continue
+                storage_key = f"{tenant_id}/{blob_path.name}"
+                if not _KEY_RE.fullmatch(storage_key) or storage_key in referenced_storage_keys:
+                    continue
+                try:
+                    if blob_path.stat().st_mtime <= cutoff:
+                        blob_path.unlink(missing_ok=True)
+                        if not blob_path.exists():
+                            removed += 1
+                except OSError:
+                    continue
+        return removed
+
 
 class ArtifactGenStore(Protocol):
     def create_job(
@@ -303,6 +482,11 @@ class ArtifactGenStore(Protocol):
         task_id: str | None,
         run_id: str | None,
         tx_fence: Callable[[Any], None] | None = None,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        retention_expires_at: str | None = None,
+        source_parent_sha256: str | None = None,
+        image_deps_sha256: dict[str, str] | None = None,
     ) -> GeneratedArtifactRecord: ...
 
     def get_artifact(self, p: Principal, artifact_id: str) -> GeneratedArtifactRecord | None: ...
@@ -318,6 +502,10 @@ class ArtifactGenStore(Protocol):
     def next_version_number(self, p: Principal, version_group_id: str) -> int: ...
 
     def revoke_artifact(self, p: Principal, artifact_id: str) -> GeneratedArtifactRecord | None: ...
+
+    def purge_expired(self, p: Principal) -> tuple[str, ...]: ...
+
+    def referenced_storage_keys(self, *, tenant_id: str | None = None) -> tuple[set[str], set[str]]: ...
 
 
 class InMemoryArtifactGenStore:
@@ -363,14 +551,13 @@ class InMemoryArtifactGenStore:
                 existing_id = self._idem.get((p.tenant_id, p.owner_user_id, idempotency_key))
                 if existing_id is not None:
                     raw_existing = self._jobs.get((p.tenant_id, existing_id))
+                    # Legacy NULL digest where equality cannot be proven -> 409 conflict.
                     if (
                         raw_existing is None
                         or raw_existing.workspace_id != p.workspace_id
-                        or (
-                            raw_existing.request_digest is not None
-                            and request_digest is not None
-                            and raw_existing.request_digest != request_digest
-                        )
+                        or raw_existing.request_digest is None
+                        or request_digest is None
+                        or raw_existing.request_digest != request_digest
                     ):
                         raise ArtifactGenError(
                             "IDEMPOTENCY_KEY_CONFLICT",
@@ -465,6 +652,11 @@ class InMemoryArtifactGenStore:
         task_id: str | None,
         run_id: str | None,
         tx_fence: Callable[[Any], None] | None = None,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        retention_expires_at: str | None = None,
+        source_parent_sha256: str | None = None,
+        image_deps_sha256: dict[str, str] | None = None,
     ) -> GeneratedArtifactRecord:
         now = utc_now_iso()
         with self._lock:
@@ -479,6 +671,16 @@ class InMemoryArtifactGenStore:
                     f"cannot commit artifact for job status={job.status}",
                     http_status=409,
                 )
+            if parent_artifact_id is not None:
+                parent_row = self._owned_art(p, self._artifacts.get((p.tenant_id, parent_artifact_id)))
+                if parent_row is None:
+                    raise ArtifactGenError("PARENT_NOT_FOUND", "parent artifact not found", http_status=404)
+                if parent_row.status == "revoked" or parent_row.revoked_at is not None:
+                    raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
+                if parent_row.expires_at <= now:
+                    raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
+                if source_parent_sha256 is not None and parent_row.content_sha256 != source_parent_sha256:
+                    raise ArtifactGenError("VERIFICATION_FAILED", "parent artifact digest changed", http_status=409)
             eff_version = (
                 version_number
                 if version_number is not None
@@ -518,6 +720,11 @@ class InMemoryArtifactGenStore:
                 created_at=now,
                 expires_at=expires_at,
                 revoked_at=None,
+                metadata_encrypted=metadata_encrypted,
+                key_version=key_version,
+                retention_expires_at=retention_expires_at or expires_at,
+                source_parent_sha256=source_parent_sha256,
+                image_deps_sha256=dict(image_deps_sha256) if image_deps_sha256 else None,
             )
             self._artifacts[(p.tenant_id, artifact_id)] = rec
             self._jobs[(p.tenant_id, job_id)] = GenerationJobRecord(
@@ -610,9 +817,71 @@ class InMemoryArtifactGenStore:
                 created_at=rec.created_at,
                 expires_at=rec.expires_at,
                 revoked_at=rec.revoked_at or now,
+                metadata_encrypted=rec.metadata_encrypted,
+                key_version=rec.key_version,
+                retention_expires_at=rec.retention_expires_at,
+                source_parent_sha256=rec.source_parent_sha256,
+                image_deps_sha256=rec.image_deps_sha256,
             )
             self._artifacts[(p.tenant_id, artifact_id)] = revoked
             return revoked
+
+    def purge_expired(self, p: Principal) -> tuple[str, ...]:
+        now = utc_now_iso()
+        purged: list[str] = []
+        with self._lock:
+            for key, rec in list(self._artifacts.items()):
+                if self._owned_art(p, rec) is None:
+                    continue
+                eff_ret = rec.retention_expires_at or rec.expires_at
+                if rec.expires_at <= now or eff_ret <= now or rec.status == "revoked":
+                    if rec.status != "revoked":
+                        self._artifacts[key] = GeneratedArtifactRecord(
+                            id=rec.id,
+                            tenant_id=rec.tenant_id,
+                            owner_user_id=rec.owner_user_id,
+                            workspace_id=rec.workspace_id,
+                            task_id=rec.task_id,
+                            run_id=rec.run_id,
+                            version_group_id=rec.version_group_id,
+                            version_number=rec.version_number,
+                            parent_artifact_id=rec.parent_artifact_id,
+                            format=rec.format,
+                            mime_type=rec.mime_type,
+                            file_name=rec.file_name,
+                            byte_length=rec.byte_length,
+                            content_sha256=rec.content_sha256,
+                            storage_key=rec.storage_key,
+                            renderer=rec.renderer,
+                            renderer_version=rec.renderer_version,
+                            font_status=rec.font_status,
+                            status="revoked",
+                            manifest=rec.manifest,
+                            inspection=rec.inspection,
+                            plan=rec.plan,
+                            created_at=rec.created_at,
+                            expires_at=rec.expires_at,
+                            revoked_at=rec.revoked_at or now,
+                            metadata_encrypted=rec.metadata_encrypted,
+                            key_version=rec.key_version,
+                            retention_expires_at=rec.retention_expires_at,
+                            source_parent_sha256=rec.source_parent_sha256,
+                            image_deps_sha256=rec.image_deps_sha256,
+                        )
+                    purged.append(rec.storage_key)
+        return tuple(purged)
+
+    def referenced_storage_keys(self, *, tenant_id: str | None = None) -> tuple[set[str], set[str]]:
+        with self._lock:
+            keys = {
+                rec.storage_key for rec in self._artifacts.values() if tenant_id is None or rec.tenant_id == tenant_id
+            }
+            active_tenants = {
+                job.tenant_id
+                for job in self._jobs.values()
+                if job.status == "running" and (tenant_id is None or job.tenant_id == tenant_id)
+            }
+            return keys, active_tenants
 
 
 def _iso(val: Any) -> str:
@@ -648,6 +917,15 @@ def _row_to_artifact(row: dict[str, Any]) -> GeneratedArtifactRecord:
         created_at=_iso(row["created_at"]),
         expires_at=_iso(row["expires_at"]),
         revoked_at=_iso(row["revoked_at"]) if row.get("revoked_at") is not None else None,
+        metadata_encrypted=bool(row.get("metadata_encrypted", False)),
+        key_version=str(row["key_version"]) if row.get("key_version") is not None else None,
+        retention_expires_at=(
+            _iso(row["retention_expires_at"]) if row.get("retention_expires_at") is not None else None
+        ),
+        source_parent_sha256=(
+            str(row["source_parent_sha256"]).strip() if row.get("source_parent_sha256") is not None else None
+        ),
+        image_deps_sha256=dict(row["image_deps_sha256"]) if row.get("image_deps_sha256") is not None else None,
     )
 
 
@@ -690,6 +968,7 @@ class PostgresArtifactGenStore:
         run_id: str | None,
         request_digest: str | None = None,
     ) -> tuple[GenerationJobRecord, bool]:
+        conflict = False
         with self._db.tx(tenant=p.tenant_id) as c:
             if idempotency_key is not None:
                 row = c.execute(
@@ -718,39 +997,55 @@ class PostgresArtifactGenStore:
                     " WHERE tenant_id=%s AND owner_user_id=%s AND idempotency_key=%s",
                     (p.tenant_id, p.owner_user_id, idempotency_key),
                 ).fetchone()
-                if existing is None or str(existing["workspace_id"]) != p.workspace_id:
+                if existing is None:
                     raise ArtifactGenError(
                         "IDEMPOTENCY_KEY_CONFLICT",
                         "idempotency key bound to different workspace or payload",
                         http_status=409,
                     )
                 ex_dig = str(existing["request_digest"]).strip() if existing.get("request_digest") is not None else None
-                if ex_dig is not None and request_digest is not None and ex_dig != request_digest:
-                    raise ArtifactGenError(
-                        "IDEMPOTENCY_KEY_CONFLICT",
-                        "idempotency key bound to different workspace or payload",
-                        http_status=409,
+                # Legacy NULL digest where equality cannot be proven -> 409 conflict.
+                if (
+                    str(existing["workspace_id"]) != p.workspace_id
+                    or ex_dig is None
+                    or request_digest is None
+                    or ex_dig != request_digest
+                ):
+                    c.execute(
+                        "UPDATE agent.generated_artifact_jobs"
+                        " SET idempotency_conflict_count = idempotency_conflict_count + 1, last_conflict_at = now()"
+                        " WHERE tenant_id=%s AND id=%s",
+                        (p.tenant_id, existing["id"]),
                     )
-                return _row_to_job(existing), False
-
-            row = c.execute(
-                "INSERT INTO agent.generated_artifact_jobs"
-                " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, idempotency_key, request_digest, format, parent_artifact_id, status)"
-                " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,'running')"
-                " RETURNING *",
-                (
-                    p.tenant_id,
-                    job_id,
-                    p.owner_user_id,
-                    p.workspace_id,
-                    task_id,
-                    run_id,
-                    request_digest,
-                    fmt,
-                    parent_artifact_id,
-                ),
-            ).fetchone()
-            return _row_to_job(row), True
+                    conflict = True
+                else:
+                    return _row_to_job(existing), False
+            else:
+                row = c.execute(
+                    "INSERT INTO agent.generated_artifact_jobs"
+                    " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, idempotency_key, request_digest, format, parent_artifact_id, status)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,'running')"
+                    " RETURNING *",
+                    (
+                        p.tenant_id,
+                        job_id,
+                        p.owner_user_id,
+                        p.workspace_id,
+                        task_id,
+                        run_id,
+                        request_digest,
+                        fmt,
+                        parent_artifact_id,
+                    ),
+                ).fetchone()
+                return _row_to_job(row), True
+        if conflict:
+            raise ArtifactGenError(
+                "IDEMPOTENCY_KEY_CONFLICT",
+                "idempotency key bound to different workspace or payload",
+                http_status=409,
+            )
+        raise ArtifactGenError("IDEMPOTENCY_KEY_CONFLICT", "idempotency key conflict", http_status=409)
 
     def finish_job_failed(
         self,
@@ -810,6 +1105,11 @@ class PostgresArtifactGenStore:
         task_id: str | None,
         run_id: str | None,
         tx_fence: Callable[[Any], None] | None = None,
+        metadata_encrypted: bool = False,
+        key_version: str | None = None,
+        retention_expires_at: str | None = None,
+        source_parent_sha256: str | None = None,
+        image_deps_sha256: dict[str, str] | None = None,
     ) -> GeneratedArtifactRecord:
         from aiagent_core import control
         from psycopg.types.json import Jsonb
@@ -833,6 +1133,24 @@ class PostgresArtifactGenStore:
                     f"cannot commit artifact for job status={job_row['status']}",
                     http_status=409,
                 )
+            if parent_artifact_id is not None:
+                parent_row = c.execute(
+                    "SELECT status, revoked_at, expires_at, content_sha256 FROM agent.generated_artifacts"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    " FOR SHARE",
+                    (p.tenant_id, parent_artifact_id, p.owner_user_id, p.workspace_id),
+                ).fetchone()
+                if parent_row is None:
+                    raise ArtifactGenError("PARENT_NOT_FOUND", "parent artifact not found", http_status=404)
+                if str(parent_row["status"]) == "revoked" or parent_row["revoked_at"] is not None:
+                    raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
+                if _iso(parent_row["expires_at"]) <= utc_now_iso():
+                    raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
+                if (
+                    source_parent_sha256 is not None
+                    and str(parent_row["content_sha256"]).strip() != source_parent_sha256
+                ):
+                    raise ArtifactGenError("VERIFICATION_FAILED", "parent artifact digest changed", http_status=409)
 
             eff_version = version_number
             if eff_version is None:
@@ -851,8 +1169,9 @@ class PostgresArtifactGenStore:
                 "INSERT INTO agent.generated_artifacts"
                 " (tenant_id, id, owner_user_id, workspace_id, task_id, run_id, version_group_id, version_number,"
                 "  parent_artifact_id, format, mime_type, file_name, byte_length, content_sha256, storage_key,"
-                "  renderer, renderer_version, font_status, status, manifest_json, inspection_json, plan_json, expires_at)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'verified',%s,%s,%s,%s)"
+                "  renderer, renderer_version, font_status, status, manifest_json, inspection_json, plan_json, expires_at,"
+                "  metadata_encrypted, key_version, retention_expires_at, source_parent_sha256, image_deps_sha256)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'verified',%s,%s,%s,%s,%s,%s,%s,%s,%s)"
                 " RETURNING *",
                 (
                     p.tenant_id,
@@ -877,6 +1196,11 @@ class PostgresArtifactGenStore:
                     Jsonb(inspection),
                     Jsonb(plan),
                     expires_at,
+                    metadata_encrypted,
+                    key_version,
+                    retention_expires_at or expires_at,
+                    source_parent_sha256,
+                    Jsonb(image_deps_sha256 or {}),
                 ),
             ).fetchone()
             upd = c.execute(
@@ -958,6 +1282,35 @@ class PostgresArtifactGenStore:
             ).fetchone()
             return _row_to_artifact(row) if row is not None else None
 
+    def purge_expired(self, p: Principal) -> tuple[str, ...]:
+        with self._db.tx(tenant=p.tenant_id) as c:
+            rows = c.execute(
+                "UPDATE agent.generated_artifacts"
+                " SET status='revoked', revoked_at=coalesce(revoked_at, clock_timestamp())"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                " AND (expires_at <= clock_timestamp() OR coalesce(retention_expires_at, expires_at) <= clock_timestamp() OR status='revoked')"
+                " RETURNING storage_key",
+                (p.tenant_id, p.owner_user_id, p.workspace_id),
+            ).fetchall()
+            return tuple(str(r["storage_key"]) for r in rows)
+
+    def referenced_storage_keys(self, *, tenant_id: str | None = None) -> tuple[set[str], set[str]]:
+        if tenant_id is None:
+            raise ArtifactGenError("INVALID_REQUEST", "tenant_id is required for PG storage reference lookup")
+        with self._db.tx(tenant=tenant_id) as c:
+            art_rows = c.execute(
+                "SELECT storage_key FROM agent.generated_artifacts WHERE tenant_id=%s",
+                (tenant_id,),
+            ).fetchall()
+            job_rows = c.execute(
+                "SELECT DISTINCT tenant_id FROM agent.generated_artifact_jobs WHERE tenant_id=%s AND status='running'",
+                (tenant_id,),
+            ).fetchall()
+            return (
+                {str(r["storage_key"]) for r in art_rows},
+                {str(r["tenant_id"]) for r in job_rows},
+            )
+
 
 class AdmittedImageResolver(Protocol):
     def resolve_image_bytes(self, principal: Principal, artifact_id: str) -> bytes: ...
@@ -982,7 +1335,7 @@ class InMemoryAdmittedImageResolver:
 
 
 class CompositeAdmittedImageResolver:
-    """Resolves owner-scoped image bytes from generated artifacts (and optionally admitted MMI artifacts)."""
+    """Resolves owner-scoped image bytes via ScopedArtifactReadPort."""
 
     def __init__(
         self,
@@ -991,55 +1344,16 @@ class CompositeAdmittedImageResolver:
         artgen_blobs: ArtifactGenBlobStore,
         db: Any = None,
         mmi_blob_root: Path | None = None,
+        mmi_profile: str | None = None,
     ) -> None:
-        self._artgen_store = artgen_store
-        self._artgen_blobs = artgen_blobs
-        self._db = db
-        self._mmi_blob_root = mmi_blob_root
+        self._port = ScopedArtifactReadPort(
+            artgen_store=artgen_store,
+            artgen_blobs=artgen_blobs,
+            db=db,
+            mmi_blob_root=mmi_blob_root,
+            mmi_profile=mmi_profile,
+        )
 
     def resolve_image_bytes(self, principal: Principal, artifact_id: str) -> bytes:
-        # 1. Check owner-scoped generated PNG artifacts first.
-        rec = self._artgen_store.get_artifact(principal, artifact_id)
-        if rec is not None:
-            now_iso = utc_now_iso()
-            if rec.status == "revoked" or rec.expires_at <= now_iso or rec.format != "png":
-                raise ArtifactGenError(
-                    "IMAGE_NOT_FOUND", f"admitted image artifact unavailable: {artifact_id}", http_status=404
-                )
-            return self._artgen_blobs.read_blob(principal, rec.id, rec.storage_key, rec.content_sha256)
-
-        # 2. Check owner-scoped admitted MMI image artifacts if DB + MMI blob root are available.
-        if self._db is not None and self._mmi_blob_root is not None:
-            try:
-                from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
-                from aiagent_multimodal.store import PostgresStore as MmiPostgresStore
-                from aiagent_multimodal.store import Principal as MmiPrincipal
-
-                mmi_p = MmiPrincipal(principal.tenant_id, principal.owner_user_id, principal.workspace_id)
-                mmi_art = MmiPostgresStore(self._db).get_artifact(mmi_p, artifact_id)
-                if (
-                    mmi_art is not None
-                    and mmi_art.quarantine_state == "admitted"
-                    and mmi_art.expires_at > utc_now_iso()
-                    and mmi_art.detected_format in {"png", "jpeg", "webp"}
-                ):
-                    keyring = load_key_ring_from_env()
-                    qstore = QuarantineBlobStore(
-                        self._mmi_blob_root,
-                        max_file_bytes=20 * 1024 * 1024,
-                        encryption_keys=keyring[0] if keyring is not None else None,
-                        active_key_id=keyring[1] if keyring is not None else None,
-                    )
-                    return qstore.read(
-                        mmi_art.storage_key,
-                        mmi_art.content_sha256,
-                        mmi_art.byte_length,
-                    )
-            except ArtifactGenError:
-                raise
-            except Exception as exc:
-                raise ArtifactGenError(
-                    "IMAGE_NOT_FOUND", f"admitted image artifact unavailable: {artifact_id}", http_status=404
-                ) from exc
-
-        raise ArtifactGenError("IMAGE_NOT_FOUND", f"admitted image artifact not found: {artifact_id}", http_status=404)
+        _, data = self._port.read_image_bytes(principal, artifact_id)
+        return data

@@ -204,6 +204,11 @@ class WatchRegistration:
     local_minute: int = 0
     start_utc: str = "2026-01-01T00:00:00Z"
     max_occurrences: int = 5
+    target_url: str | None = None
+    profile_code: str = "default"
+    auto_dispatch_enabled: bool = False
+    notification_binding_ids: tuple[str, ...] = ()
+    change_policy: dict[str, Any] | None = None
 
 
 class OutboxSink(Protocol):
@@ -556,6 +561,11 @@ class InMemoryChangeStore:
                     "localHour": w.local_hour,
                     "localMinute": w.local_minute,
                     "nextRunUtc": next_run.isoformat() if next_run else None,
+                    "targetUrl": w.target_url,
+                    "profileCode": w.profile_code,
+                    "autoDispatchEnabled": w.auto_dispatch_enabled,
+                    "notificationBindingIds": list(w.notification_binding_ids),
+                    "changePolicy": dict(w.change_policy or {}),
                 },
                 "series": series,
                 "latestDecision": history[0].to_wire() if history else None,
@@ -575,7 +585,9 @@ class PostgresChangeStore:
     def _load_watch_tx(self, c: Any, tenant_id: str, owner_user_id: str, watch_id: str) -> dict[str, Any]:
         row = c.execute(
             "SELECT watch_id, owner_user_id, workspace_id, revision, max_occurrences,"
-            " timezone_id, local_hour, local_minute, start_utc, active"
+            " timezone_id, local_hour, local_minute, start_utc, active,"
+            " target_url, source_config_json, extraction_spec_json, change_policy_json,"
+            " notification_binding_ids_json, profile_code, auto_dispatch_enabled"
             " FROM agent.automation_watches"
             " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s FOR UPDATE",
             (tenant_id, watch_id, owner_user_id),
@@ -868,12 +880,22 @@ class PostgresChangeStore:
         if decision.should_notify and decision.semantic_event_key and not rebaseline:
             target_bindings = list(binding_ids)
             if not target_bindings and all_consented_bindings:
-                brows = c.execute(
-                    "SELECT id FROM agent.notification_bindings"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-                    " AND consent_granted=true AND opted_out_at IS NULL AND revoked_at IS NULL",
-                    (tenant_id, owner_user_id, workspace_id),
-                ).fetchall()
+                priv_row = c.execute(
+                    "SELECT has_table_privilege(current_user, 'agent.notification_bindings', 'SELECT') AS direct_priv"
+                ).fetchone()
+                direct_priv = bool(priv_row["direct_priv"]) if priv_row is not None else True
+                if direct_priv:
+                    brows = c.execute(
+                        "SELECT id FROM agent.notification_bindings"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " AND consent_granted=true AND opted_out_at IS NULL AND revoked_at IS NULL",
+                        (tenant_id, owner_user_id, workspace_id),
+                    ).fetchall()
+                else:
+                    brows = c.execute(
+                        "SELECT id FROM agent.list_consented_notification_binding_ids(%s,%s,%s)",
+                        (tenant_id, owner_user_id, workspace_id),
+                    ).fetchall()
                 target_bindings = [str(b["id"]) for b in brows]
             if target_bindings:
                 title, summary, urls = format_change_notification(watch_id, decision, snapshot=snapshot)
@@ -945,13 +967,16 @@ class PostgresChangeStore:
     ) -> dict[str, Any] | None:
         from aiagent_core.notifications import _format_intent_row
 
+        from .change_adapters import redact_source_url
         from .watch import DailyWatch, next_daily
 
         bounded = max(1, min(limit, 100))
         eval_now = now or datetime.now(UTC)
         with self._db.tx(tenant=tenant_id) as c:
             wrow = c.execute(
-                "SELECT watch_id, timezone_id, local_hour, local_minute, start_utc, max_occurrences, revision, active"
+                "SELECT watch_id, timezone_id, local_hour, local_minute, start_utc, max_occurrences, revision, active,"
+                " target_url, source_config_json, extraction_spec_json, change_policy_json,"
+                " notification_binding_ids_json, profile_code, auto_dispatch_enabled"
                 " FROM agent.automation_watches"
                 " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s",
                 (tenant_id, watch_id, owner_user_id),
@@ -1025,6 +1050,13 @@ class PostgresChangeStore:
                     "localHour": int(wrow.get("local_hour", 9)),
                     "localMinute": int(wrow.get("local_minute", 0)),
                     "nextRunUtc": next_run.isoformat() if next_run else None,
+                    "targetUrl": redact_source_url(wrow.get("target_url")),
+                    "sourceConfig": dict(wrow.get("source_config_json") or {}),
+                    "extractionSpec": dict(wrow.get("extraction_spec_json") or {}),
+                    "changePolicy": dict(wrow.get("change_policy_json") or {}),
+                    "notificationBindingIds": [str(x) for x in (wrow.get("notification_binding_ids_json") or [])],
+                    "profileCode": str(wrow.get("profile_code") or "default"),
+                    "autoDispatchEnabled": bool(wrow.get("auto_dispatch_enabled", False)),
                 },
                 "series": series,
                 "latestDecision": history[0] if history else None,

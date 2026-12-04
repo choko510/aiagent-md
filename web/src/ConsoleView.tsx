@@ -7,7 +7,10 @@ import {
   type BrowserSessionItem,
   type CampaignItem,
   type CapabilityItem,
+  type ConnectorOAuthStartResult,
   type ConnectorProviderItem,
+  type ConnectorProvidersResponse,
+  type ConnectorTestResult,
   type ConsentItem,
   type ContextPolicyItem,
   type DevCycleItem,
@@ -23,7 +26,9 @@ import {
   type DryRunPreview,
   type EventDispatchReceiptItem,
   type EventIngressReceiptItem,
+  type EventQueueStats,
   type EventSubscriptionItem,
+  type EventWorkerHealth,
   type FullTaskView,
   type IntelligenceAnalysisResult,
   type IntelligenceEntityMapping,
@@ -34,6 +39,7 @@ import {
   type MemoryRevisionItem,
   type NotificationBinding,
   type NotificationIntentItem,
+  type SemanticMemoryStatus,
   type SessionInfo,
   type TaskSummary,
   type WatchChangeDetail,
@@ -56,7 +62,7 @@ import IntelligencePanel from "./components/IntelligencePanel";
 import MemoryAndPolicyPanel from "./components/MemoryAndPolicyPanel";
 import TaskWorkspace from "./components/TaskWorkspace";
 
-type SubTab =
+export type SubTab =
   | "tasks"
   | "memory"
   | "browser"
@@ -153,8 +159,12 @@ function consumeSseFrames(
   return added;
 }
 
-export default function ConsoleView() {
-  const [subTab, setSubTab] = useState<SubTab>("tasks");
+export default function ConsoleView({
+  requestedSubTab,
+}: {
+  requestedSubTab?: { tab: SubTab; seq: number } | null;
+} = {}) {
+  const [subTab, setSubTab] = useState<SubTab>(requestedSubTab?.tab ?? "tasks");
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -179,6 +189,7 @@ export default function ConsoleView() {
   const [revisionsByMemory, setRevisionsByMemory] = useState<Record<string, MemoryRevisionItem[]>>({});
   const [consents, setConsents] = useState<ConsentItem[]>([]);
   const [contextPolicy, setContextPolicy] = useState<ContextPolicyItem | null>(null);
+  const [semanticStatus, setSemanticStatus] = useState<SemanticMemoryStatus | null>(null);
 
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
@@ -208,7 +219,15 @@ export default function ConsoleView() {
   const [deviceUnknownCount, setDeviceUnknownCount] = useState(0);
   const [connectorsEnabled, setConnectorsEnabled] = useState(false);
   const [connectorsDisabledReason, setConnectorsDisabledReason] = useState<string | null>(null);
+  const [connectorsOAuthEnabled, setConnectorsOAuthEnabled] = useState(false);
+  const [connectorsOAuthDisabledReason, setConnectorsOAuthDisabledReason] = useState<string | null>(null);
   const [connectorProviders, setConnectorProviders] = useState<ConnectorProviderItem[]>([]);
+  const [connectorOAuthStarts, setConnectorOAuthStarts] = useState<
+    Record<string, ConnectorOAuthStartResult>
+  >({});
+  const [connectorTestResults, setConnectorTestResults] = useState<
+    Record<string, ConnectorTestResult>
+  >({});
   const [intelStatus, setIntelStatus] = useState<IntelligenceStatus | null>(null);
   const [intelAnalysis, setIntelAnalysis] = useState<IntelligenceAnalysisResult | null>(null);
   const [intelMappings, setIntelMappings] = useState<IntelligenceEntityMapping[]>([]);
@@ -216,8 +235,12 @@ export default function ConsoleView() {
   const [intelRadar, setIntelRadar] = useState<IntelligenceRadarResult | null>(null);
   const [eventsEnabled, setEventsEnabled] = useState(false);
   const [eventsDisabledReason, setEventsDisabledReason] = useState<string | null>(null);
+  const [eventDispatchMode, setEventDispatchMode] = useState<string>("manual_dispatch_only");
+  const [eventWorkerHealth, setEventWorkerHealth] = useState<EventWorkerHealth | null>(null);
+  const [eventStats, setEventStats] = useState<EventQueueStats | null>(null);
   const [eventSubs, setEventSubs] = useState<EventSubscriptionItem[]>([]);
   const [selectedEventSubId, setSelectedEventSubId] = useState<string | null>(null);
+  const [selectedEventSubStats, setSelectedEventSubStats] = useState<EventQueueStats | null>(null);
   const [eventIngressReceipts, setEventIngressReceipts] = useState<EventIngressReceiptItem[]>([]);
   const [eventDispatchReceipts, setEventDispatchReceipts] = useState<EventDispatchReceiptItem[]>([]);
   const [lastIssuedEventSecret, setLastIssuedEventSecret] = useState<string | null>(null);
@@ -277,6 +300,7 @@ export default function ConsoleView() {
     setRevisionsByMemory({});
     setConsents([]);
     setContextPolicy(null);
+    setSemanticStatus(null);
     setCampaigns([]);
     setSelectedCampaignId(null);
     setCampaignEventsText("");
@@ -310,8 +334,12 @@ export default function ConsoleView() {
     setIntelRadar(null);
     setEventsEnabled(false);
     setEventsDisabledReason(null);
+    setEventDispatchMode("manual_dispatch_only");
+    setEventWorkerHealth(null);
+    setEventStats(null);
     setEventSubs([]);
     setSelectedEventSubId(null);
+    setSelectedEventSubStats(null);
     setEventIngressReceipts([]);
     setEventDispatchReceipts([]);
     setLastIssuedEventSecret(null);
@@ -360,17 +388,25 @@ export default function ConsoleView() {
       apiFetch<{ capabilities: CapabilityItem[] }>("/v1/step4/capabilities", { signal: ctrl.signal }),
       apiFetch<{ items: DevProjectItem[] }>("/v1/development/projects", { signal: ctrl.signal }),
       apiFetch<{ items: DevCycleItem[] }>("/v1/development/cycles", { signal: ctrl.signal }),
-      apiFetch<{ enabled: boolean; reason?: string; providers: ConnectorProviderItem[] }>("/v1/connectors/providers", {
+      apiFetch<ConnectorProvidersResponse>("/v1/connectors/providers", {
         signal: ctrl.signal,
       }),
-      apiFetch<{ enabled: boolean; reason?: string; subscriptions: EventSubscriptionItem[] }>(
+      apiFetch<{
+        enabled: boolean;
+        reason?: string;
+        dispatchMode?: string;
+        workerHealth?: EventWorkerHealth;
+        stats?: EventQueueStats;
+        subscriptions: EventSubscriptionItem[];
+      }>(
         "/v1/events/subscriptions",
         { signal: ctrl.signal },
       ),
+      apiFetch<SemanticMemoryStatus>("/v1/memory/semantic/status", { signal: ctrl.signal }),
     ]);
     if (isStale()) return;
 
-    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes] =
+    const [tRes, bRes, cRes, wRes, conRes, bindRes, notRes, capRes, devProjRes, devCycRes, connRes, evSubRes, semRes] =
       settled;
     if (tRes.status === "fulfilled") setTasks(tRes.value.items);
     if (bRes.status === "fulfilled") setSessions(bRes.value.items);
@@ -385,12 +421,20 @@ export default function ConsoleView() {
     if (connRes.status === "fulfilled") {
       setConnectorsEnabled(Boolean(connRes.value.enabled));
       setConnectorsDisabledReason(connRes.value.reason ?? null);
+      setConnectorsOAuthEnabled(Boolean(connRes.value.oauthEnabled));
+      setConnectorsOAuthDisabledReason(connRes.value.oauthDisabledReason ?? null);
       setConnectorProviders(Array.isArray(connRes.value.providers) ? connRes.value.providers : []);
     }
     if (evSubRes.status === "fulfilled") {
       setEventsEnabled(Boolean(evSubRes.value.enabled));
       setEventsDisabledReason(evSubRes.value.reason ?? null);
+      setEventDispatchMode(evSubRes.value.dispatchMode ?? "manual_dispatch_only");
+      setEventWorkerHealth(evSubRes.value.workerHealth ?? null);
+      setEventStats(evSubRes.value.stats ?? null);
       setEventSubs(Array.isArray(evSubRes.value.subscriptions) ? evSubRes.value.subscriptions : []);
+    }
+    if (semRes.status === "fulfilled") {
+      setSemanticStatus(semRes.value);
     }
 
     const partialFailures = settled
@@ -416,11 +460,13 @@ export default function ConsoleView() {
   );
 
   const refreshDevices = useCallback(async () => {
-    const [capRes, devRes] = await Promise.all([
-      apiFetch<DeviceCapabilitiesItem>("/v1/devices/capabilities"),
-      apiFetch<{ devices: DeviceItem[] }>("/v1/devices"),
-    ]);
+    const capRes = await apiFetch<DeviceCapabilitiesItem>("/v1/devices/capabilities");
     setDeviceCapabilities(capRes);
+    if (capRes.managementAvailable === false) {
+      setDevices([]);
+      return;
+    }
+    const devRes = await apiFetch<{ devices: DeviceItem[] }>("/v1/devices");
     setDevices(devRes.devices);
     if (selectedDeviceId) {
       await loadDeviceDetail(selectedDeviceId);
@@ -548,6 +594,12 @@ export default function ConsoleView() {
     },
     [apiFetch, loadTaskMetadata],
   );
+
+  useEffect(() => {
+    if (requestedSubTab) {
+      setSubTab(requestedSubTab.tab);
+    }
+  }, [requestedSubTab]);
 
   // Restore HttpOnly cookie session transparently across page reloads
   useEffect(() => {
@@ -921,6 +973,25 @@ export default function ConsoleView() {
             revisionsByMemory={revisionsByMemory}
             consents={consents}
             contextPolicy={contextPolicy}
+            semanticStatus={semanticStatus}
+            onRefreshSemanticStatus={() =>
+              runAction("Semantic Memory 状態を取得しました。", async () => {
+                const query = selectedTaskId ? `?taskId=${encodeURIComponent(selectedTaskId)}` : "";
+                const st = await apiFetch<SemanticMemoryStatus>(`/v1/memory/semantic/status${query}`);
+                setSemanticStatus(st);
+              })
+            }
+            onRequestSemanticReindex={() =>
+              runAction("Semantic Reindex をキューに追加しました。", async () => {
+                await apiFetch("/v1/memory/semantic/reindex", {
+                  method: "POST",
+                  body: JSON.stringify(selectedTaskId ? { taskId: selectedTaskId } : {}),
+                });
+                const query = selectedTaskId ? `?taskId=${encodeURIComponent(selectedTaskId)}` : "";
+                const st = await apiFetch<SemanticMemoryStatus>(`/v1/memory/semantic/status${query}`);
+                setSemanticStatus(st);
+              })
+            }
             onRevokeMemory={(memoryId) =>
               askConfirmation(
                 {
@@ -981,6 +1052,7 @@ export default function ConsoleView() {
             selectedSessionId={selectedSessionId}
             observation={observation}
             takeoverResult={takeoverResult}
+            apiFetch={apiFetch}
             onSelectSession={selectBrowserSession}
             onStartTakeover={(sid, reason) => {
               const myAuthEpoch = authEpochRef.current;
@@ -1387,12 +1459,43 @@ export default function ConsoleView() {
             busy={busy}
             enabled={connectorsEnabled}
             disabledReason={connectorsDisabledReason}
+            oauthEnabled={connectorsOAuthEnabled}
+            oauthDisabledReason={connectorsOAuthDisabledReason}
             providers={connectorProviders}
+            oauthStartByProvider={connectorOAuthStarts}
+            testResultByProvider={connectorTestResults}
             onStageProvider={(providerId) =>
               runAction(`Connector ${providerId} を Stage しました。`, async () => {
                 await apiFetch("/v1/connectors/manifests/stage", {
                   method: "POST",
                   body: JSON.stringify({ providerId }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onReviewProvider={(providerId, version, expectedDigest, approved, tosApproved) =>
+              runAction(`Connector ${providerId} を Review しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/review`, {
+                  method: "POST",
+                  body: JSON.stringify({ version, expectedDigest, approved, tosApproved }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onActivateProvider={(providerId, version, expectedDigest, expectedRevision) =>
+              runAction(`Connector ${providerId} を Activate しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/activate`, {
+                  method: "POST",
+                  body: JSON.stringify({ version, expectedDigest, expectedRevision }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onPublishProvider={(providerId, version, expectedDigest, expectedRevision) =>
+              runAction(`Connector ${providerId} を Publish しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/publish`, {
+                  method: "POST",
+                  body: JSON.stringify({ version, expectedDigest, expectedRevision }),
                 });
                 await refreshWorkspace();
               })
@@ -1422,11 +1525,51 @@ export default function ConsoleView() {
                 await refreshWorkspace();
               })
             }
-            onTestProvider={(providerId) =>
+            onTestProvider={(providerId, operationId) =>
               runAction(`Connector ${providerId} 接続テストを実行しました。`, async () => {
-                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/test`, {
+                const res = await apiFetch<ConnectorTestResult>(
+                  `/v1/connectors/providers/${encodeURIComponent(providerId)}/test`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify(operationId ? { operationId } : {}),
+                  },
+                );
+                setConnectorTestResults((prev) => ({ ...prev, [providerId]: res }));
+                await refreshWorkspace();
+              })
+            }
+            onStartOAuth={(providerId, redirectUri, requestedScopes) =>
+              runAction(`Connector ${providerId} OAuth PKCE を開始しました。`, async () => {
+                const res = await apiFetch<ConnectorOAuthStartResult>(
+                  `/v1/connectors/providers/${encodeURIComponent(providerId)}/oauth/start`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify({ redirectUri, requestedScopes }),
+                  },
+                );
+                setConnectorOAuthStarts((prev) => ({ ...prev, [providerId]: res }));
+              })
+            }
+            onCompleteOAuth={(providerId, state, code, redirectUri) =>
+              runAction(`Connector ${providerId} OAuth 認証を完了しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/oauth/callback`, {
                   method: "POST",
-                  body: JSON.stringify({}),
+                  body: JSON.stringify({ state, code, redirectUri }),
+                });
+                await refreshWorkspace();
+              })
+            }
+            onBindApiKey={(providerId, apiKey, headerName, headerPrefix, grantedScopes) =>
+              runAction(`Connector ${providerId} API キーを Vault に保存しました。`, async () => {
+                await apiFetch(`/v1/connectors/providers/${encodeURIComponent(providerId)}/credentials`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    credentialType: "api_key",
+                    apiKey,
+                    headerName,
+                    headerPrefix,
+                    grantedScopes,
+                  }),
                 });
                 await refreshWorkspace();
               })
@@ -1440,6 +1583,10 @@ export default function ConsoleView() {
             busy={busy}
             enabled={eventsEnabled}
             disabledReason={eventsDisabledReason}
+            dispatchMode={eventDispatchMode}
+            workerHealth={eventWorkerHealth}
+            stats={eventStats}
+            selectedSubStats={selectedEventSubStats}
             subscriptions={eventSubs}
             selectedSubId={selectedEventSubId}
             ingressReceipts={eventIngressReceipts}
@@ -1449,16 +1596,22 @@ export default function ConsoleView() {
             onSelectSub={(subscriptionId) => {
               setSelectedEventSubId(subscriptionId);
               setLastEventDryRun(null);
-              void apiFetch<{ ingress: EventIngressReceiptItem[]; dispatches: EventDispatchReceiptItem[] }>(
+              void apiFetch<{
+                ingress: EventIngressReceiptItem[];
+                dispatches: EventDispatchReceiptItem[];
+                stats?: EventQueueStats;
+              }>(
                 `/v1/events/subscriptions/${encodeURIComponent(subscriptionId)}/deliveries`,
               )
                 .then((res) => {
                   setEventIngressReceipts(res.ingress);
                   setEventDispatchReceipts(res.dispatches);
+                  setSelectedEventSubStats(res.stats ?? null);
                 })
                 .catch(() => {
                   setEventIngressReceipts([]);
                   setEventDispatchReceipts([]);
+                  setSelectedEventSubStats(null);
                 });
             }}
             onCreateSub={(payload) =>
