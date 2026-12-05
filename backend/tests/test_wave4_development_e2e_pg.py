@@ -177,6 +177,7 @@ class _LocalSubprocessCell(SandboxExecutionPort):
             stderr=proc.stderr,
             source_commit_sha=request.target_commit_sha,
             test_id=request.test_id,
+            snapshot_revision=request.snapshot_revision,
             receipt_ref=f"cell-receipt:{receipt[:16]}",
         )
 
