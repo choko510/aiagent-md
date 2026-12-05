@@ -39,6 +39,7 @@ type Props = {
   ) => Promise<boolean>;
   onReconcilePr: (prRecordId: string) => Promise<boolean>;
   onGuardianCheckPr: (prRecordId: string) => Promise<boolean>;
+  onStopCycle?: (cycleId: string) => Promise<boolean>;
 };
 
 export default function DevelopmentPanel({
@@ -57,6 +58,7 @@ export default function DevelopmentPanel({
   onDecideDemo,
   onReconcilePr,
   onGuardianCheckPr,
+  onStopCycle,
 }: Props) {
   const [name, setName] = useState("");
   const [repository, setRepository] = useState("");
@@ -217,9 +219,63 @@ export default function DevelopmentPanel({
               <code>{activeCycle.commitSha ? activeCycle.commitSha.slice(0, 12) : "未コミット"}</code>
             </p>
             <p className="muted">
-              Repo: {activeCycle.repository} / Branch: {activeCycle.branch} / Tests: {activeCycle.tests.length} /
-              Reviews: {activeCycle.reviews.length}
+              Repo: {activeCycle.repository} / Branch: {activeCycle.branch} / Base:{" "}
+              <code>{activeCycle.baseSha.slice(0, 12)}</code> / Tests: {activeCycle.tests.length} / Reviews:{" "}
+              {activeCycle.reviews.length}
             </p>
+            {onStopCycle &&
+              activeCycle.phase !== "BLOCKED" &&
+              activeCycle.phase !== "UNKNOWN_EXTERNAL_EFFECT" && (
+                <div className="action-row" style={{ marginBottom: "8px" }}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    data-testid="dev-stop-cycle-btn"
+                    onClick={() => void onStopCycle(activeCycle.id)}
+                  >
+                    サイクルを安全停止 (BLOCKED)
+                  </button>
+                </div>
+              )}
+
+            <section className="sub-section" data-testid="dev-tests-reviews">
+              <h4>実装差分・テスト・3-Role 独立レビュー (DEV-03 / DEV-05 / DEV-08)</h4>
+              <p className="muted">
+                Push Receipt: <code>{activeCycle.pushReceipt ?? "未承認/未実行"}</code> | PR Receipt:{" "}
+                <code>{activeCycle.prReceipt ?? "未作成"}</code>
+              </p>
+              {activeCycle.tests.length === 0 ? (
+                <p className="muted">署名付きテスト証跡はまだありません。</p>
+              ) : (
+                <ul className="item-list">
+                  {activeCycle.tests.map((t, idx) => (
+                    <li key={`test-${idx}`}>
+                      <strong>{String(t.test_id ?? t.testId ?? `test-${idx + 1}`)}</strong> — exit:{" "}
+                      <code>{String(t.exit_code ?? t.exitCode ?? "?")}</code> | SHA:{" "}
+                      <code>{String(t.source_commit_sha ?? t.sourceCommitSha ?? "").slice(0, 12) || "-"}</code> |
+                      Receipt: <code>{String(t.receipt_ref ?? t.receiptRef ?? "-")}</code>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {activeCycle.reviews.length === 0 ? (
+                <p className="muted">独立レビュー結果 (functional / security / ui-e2e) はまだありません。</p>
+              ) : (
+                <ul className="item-list">
+                  {activeCycle.reviews.map((r, idx) => {
+                    const findings = Array.isArray(r.findings) ? r.findings : [];
+                    return (
+                      <li key={`rev-${idx}`}>
+                        <strong>{String(r.reviewer_role ?? r.reviewerRole ?? "reviewer")}</strong> —{" "}
+                        <code>{r.passed ? "PASS" : "FAIL"}</code> | Target SHA:{" "}
+                        <code>{String(r.target_sha ?? r.targetSha ?? "").slice(0, 12) || "-"}</code> | Findings:{" "}
+                        {findings.length}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
 
             <section className="sub-section" data-testid="dev-design-picker">
               <h4>Design Picker &amp; Demo 承認 (DEV-03)</h4>

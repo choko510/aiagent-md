@@ -2398,6 +2398,31 @@ export default function ConsoleView({
                       }
                     })
                   }
+                  onStopCycle={(cycleId) =>
+                    askConfirmation(
+                      {
+                        title: "開発サイクルの安全停止",
+                        summary: `開発サイクル ${cycleId} を停止 (BLOCKED) します。`,
+                        details: [{ label: "Cycle", value: cycleId }],
+                        warning: "未確定の外部効果 (UNKNOWN) がある場合は停止できず、照合 (Reconcile) が必要です。",
+                        confirmLabel: "停止を確定",
+                        danger: true,
+                      },
+                      () =>
+                        runAction("開発サイクルを停止しました。", async () => {
+                          const stopped = await apiFetch<{ cycle: DevCycleItem }>(
+                            `/v1/development/cycles/${encodeURIComponent(cycleId)}/stop`,
+                            {
+                              method: "POST",
+                              body: JSON.stringify({ reason: "USER_STOP_REQUESTED" }),
+                            },
+                          );
+                          setDevCycles((prev) =>
+                            prev.map((item) => (item.id === cycleId ? stopped.cycle : item)),
+                          );
+                        }),
+                    )
+                  }
                 />
               )}
 

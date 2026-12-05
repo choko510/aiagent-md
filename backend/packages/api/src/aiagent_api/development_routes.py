@@ -354,7 +354,59 @@ def register_development_routes(
             cycle_id=cycle_id,
             workspace_id=s.workspace_id,
         )
-        return {"schemaVersion": "1.0", "cycle": cycle, "designDecisions": designs, "debugFindings": findings}
+        raw_reviews = cycle.get("reviews")
+        reviews: list[Any] = raw_reviews if isinstance(raw_reviews, list) else []
+        commit_sha = cycle.get("commitSha")
+        pinned = [r for r in reviews if isinstance(r, dict) and r.get("target_sha") == commit_sha]
+        roles = sorted({str(r.get("reviewer_role")) for r in pinned if r.get("reviewer_role")})
+        open_p0_p1 = sum(
+            1
+            for r in pinned
+            for f in (r.get("findings") or [])
+            if isinstance(f, dict) and f.get("severity") in ("P0", "P1") and f.get("status") in ("OPEN", "UNVERIFIED")
+        )
+        branch_name = str(cycle.get("branch") or "")
+        push_preflight = (
+            {
+                "repository": cycle.get("repository"),
+                "branch": branch_name,
+                "baseSha": cycle.get("baseSha"),
+                "headSha": commit_sha,
+                "protectedBranch": branch_name in ("main", "master"),
+                "approvalRequired": True,
+            }
+            if commit_sha
+            else None
+        )
+        return {
+            "schemaVersion": "1.0",
+            "cycle": cycle,
+            "designDecisions": designs,
+            "debugFindings": findings,
+            "reviewSummary": {
+                "allThreeRolesPresent": set(roles) == {"functional", "security", "ui-e2e"},
+                "roles": roles,
+                "openP0P1Count": open_p0_p1,
+            },
+            "pushPreflight": push_preflight,
+        }
+
+    @app.post("/v1/development/cycles/{cycle_id}/stop")
+    async def stop_dev_cycle(cycle_id: str, request: Request, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
+        body = await _parse_json_obj(request)
+        reason = str(body.get("reason") or "USER_STOP_REQUESTED")
+        try:
+            stopped = await asyncio.to_thread(
+                _store().stop_cycle,
+                tenant_id=s.tenant_id,
+                owner_user_id=s.user_id,
+                cycle_id=cycle_id,
+                workspace_id=s.workspace_id,
+                reason=reason,
+            )
+        except DevelopmentError as exc:
+            _raise_dev_http(exc)
+        return {"schemaVersion": "1.0", "cycle": stopped}
 
     @app.get("/v1/development/cycles/{cycle_id}/reviews")
     async def get_dev_cycle_reviews(cycle_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
