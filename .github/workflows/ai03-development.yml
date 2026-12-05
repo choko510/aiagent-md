@@ -1,8 +1,15 @@
 name: AI-03 development isolated contracts
 on:
+  # Runtime regressions are exercised by backend integration on every package PR.
+  # Retain isolated installs for package metadata/harness changes and on main.
   pull_request:
     paths:
-      - 'backend/packages/development/**'
+      - 'backend/packages/development/pyproject.toml'
+      - 'backend/packages/development/**/requirements*.txt'
+      - 'backend/packages/development/**/uv.lock'
+      - 'backend/packages/development/**/conftest.py'
+      - 'backend/packages/development/scripts/**'
+      - 'backend/packages/development/action.yml'
       - '.github/workflows/ai03-development.yml'
   push:
     branches: [main]
@@ -12,6 +19,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ai03-development-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   contracts:
     runs-on: ubuntu-24.04

@@ -1,8 +1,15 @@
 name: AI-04 Automation isolated Mock
 on:
+  # Runtime regressions are exercised by backend integration on every package PR.
+  # Retain isolated installs for package metadata/harness changes and on main.
   pull_request:
     paths:
-      - 'backend/packages/automation/**'
+      - 'backend/packages/automation/pyproject.toml'
+      - 'backend/packages/automation/**/requirements*.txt'
+      - 'backend/packages/automation/**/uv.lock'
+      - 'backend/packages/automation/**/conftest.py'
+      - 'backend/packages/automation/scripts/**'
+      - 'backend/packages/automation/action.yml'
       - '.github/workflows/ai04-automation.yml'
   push:
     branches: [main]
@@ -12,6 +19,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ai04-automation-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   bounded-campaign:
     runs-on: ubuntu-24.04

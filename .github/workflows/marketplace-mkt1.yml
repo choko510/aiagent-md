@@ -3,12 +3,14 @@ on:
   pull_request:
     paths:
       - "backend/marketplace/**"
-      - "web/**"
       - ".github/workflows/marketplace-mkt1.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+concurrency:
+  group: marketplace-mkt1-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   backend:
@@ -30,6 +32,7 @@ jobs:
           uv run --project backend/marketplace --locked --extra test python -m pytest backend/marketplace/tests -q
 
   web:
+    if: github.event_name == 'workflow_dispatch'
     name: Marketplace UI TypeScript build
     runs-on: ubuntu-latest
     defaults:

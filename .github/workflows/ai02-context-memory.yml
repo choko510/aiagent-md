@@ -1,9 +1,21 @@
 name: AI-02 Context and Memory (isolated mocks)
 on:
+  # Runtime regressions are exercised by backend integration on every package PR.
+  # Retain isolated installs for package metadata/harness changes and on main.
   pull_request:
     paths:
-      - 'backend/packages/context/**'
-      - 'backend/packages/memory/**'
+      - 'backend/packages/context/pyproject.toml'
+      - 'backend/packages/context/**/requirements*.txt'
+      - 'backend/packages/context/**/uv.lock'
+      - 'backend/packages/context/**/conftest.py'
+      - 'backend/packages/context/scripts/**'
+      - 'backend/packages/context/action.yml'
+      - 'backend/packages/memory/pyproject.toml'
+      - 'backend/packages/memory/**/requirements*.txt'
+      - 'backend/packages/memory/**/uv.lock'
+      - 'backend/packages/memory/**/conftest.py'
+      - 'backend/packages/memory/scripts/**'
+      - 'backend/packages/memory/action.yml'
       - '.github/workflows/ai02-context-memory.yml'
   push:
     branches: [main]
