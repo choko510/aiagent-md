@@ -506,6 +506,17 @@ export type GeneratedArtifactCapabilities = {
   encryptedAtRest: boolean;
   keyVersion?: string | null;
   isolation: string;
+  roundTripEditSupported?: boolean;
+  reviseModes?: string[];
+  resourceGoverned?: boolean;
+  formatCapabilities?: Record<
+    string,
+    {
+      mimeType: string;
+      planRegenerationSupported: boolean;
+      roundTripEditSupported: boolean;
+    }
+  >;
 };
 
 export type GeneratedArtifactPreviewResponse = {

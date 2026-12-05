@@ -8,6 +8,11 @@ type Capabilities = {
   externalVision: boolean;
   localOcr: string;
   encryptedAtRest?: boolean;
+  supportedFormats?: string[];
+  unsupportedFormats?: string[];
+  ocrVerificationPolicy?: string;
+  formulaEvaluationPolicy?: string;
+  resourceGoverned?: boolean;
   note: string;
 };
 
@@ -375,6 +380,30 @@ export default function MultimodalView({
               <>
                 <dt>At-rest encryption</dt>
                 <dd>{capabilities.encryptedAtRest ? "aes-256-gcm" : "disabled"}</dd>
+              </>
+            )}
+            {capabilities.supportedFormats && capabilities.supportedFormats.length > 0 && (
+              <>
+                <dt>Supported parser formats</dt>
+                <dd>{capabilities.supportedFormats.join(", ")}</dd>
+              </>
+            )}
+            {capabilities.unsupportedFormats && capabilities.unsupportedFormats.length > 0 && (
+              <>
+                <dt>Unsupported formats (rejected)</dt>
+                <dd>{capabilities.unsupportedFormats.join(", ")} (HTML uses Web Extraction)</dd>
+              </>
+            )}
+            {capabilities.ocrVerificationPolicy && (
+              <>
+                <dt>OCR verification</dt>
+                <dd>{capabilities.ocrVerificationPolicy}</dd>
+              </>
+            )}
+            {capabilities.formulaEvaluationPolicy && (
+              <>
+                <dt>Formula evaluation</dt>
+                <dd>{capabilities.formulaEvaluationPolicy}</dd>
               </>
             )}
           </dl>
