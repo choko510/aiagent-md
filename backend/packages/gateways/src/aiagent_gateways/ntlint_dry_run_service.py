@@ -220,11 +220,18 @@ class NtlintDryRunServiceAdapter:
         if projection is None:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
         self._validate_projection(scope, projection)
+        available = {item.path for item in projection.manifest.files}
+        ordered_paths = (
+            projection.allowed_paths
+            if projection.allowed_paths is not None
+            else tuple(item.path for item in projection.manifest.files)
+        )
+        if len(set(ordered_paths)) != len(ordered_paths) or not set(ordered_paths) <= available:
+            raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
         files = [
-            {"path": item.path, "language": _LANGUAGE[suffix]}
-            for item in projection.manifest.files
-            if (projection.allowed_paths is None or item.path in projection.allowed_paths)
-            and (suffix := PurePosixPath(item.path).suffix.lower()) in _LANGUAGE
+            {"path": path, "language": _LANGUAGE[suffix]}
+            for path in ordered_paths
+            if (suffix := PurePosixPath(path).suffix.lower()) in _LANGUAGE
         ]
         return {
             "status": "AVAILABLE",

@@ -4,9 +4,17 @@ import asyncio
 
 import pytest
 from aiagent_core.config import ConfigError
+from aiagent_development.code_intelligence.git_proof import GitTreeProof
+from aiagent_development.code_intelligence.models import Coverage, Identity
+from aiagent_development.code_intelligence.projection import (
+    ProjectionFile,
+    ProjectionManifest,
+    projection_manifest_digest,
+)
+from aiagent_development.code_intelligence.projection_stream import ProjectionStreamReceipt
 from aiagent_domain.rpcwire import RpcError
 from aiagent_gateways.ntlint_configured_runtime import configured_ntlint_runtime
-from aiagent_gateways.ntlint_dry_run_service import NtlintDryRunServiceAdapter
+from aiagent_gateways.ntlint_dry_run_service import NtlintDryRunProjection, NtlintDryRunServiceAdapter
 from aiagent_sandbox.ntlint_source_worker import serve_configured_worker
 
 
@@ -42,3 +50,33 @@ async def test_dry_run_service_rejects_concurrent_execution(monkeypatch):
         await service.run({}, ("a.py",), "bare")
     release.set()
     assert await first == {"status": "done"}
+
+
+@pytest.mark.asyncio
+async def test_candidates_preserve_approved_recipe_order():
+    identity = Identity("tenant", "owner", "binding", "1", "a" * 40)
+    files = (
+        ProjectionFile("a_test.py", "b" * 40, "c" * 64, 1),
+        ProjectionFile("z_test.py", "d" * 40, "e" * 64, 1),
+    )
+    manifest = ProjectionManifest(identity, "f" * 40, files, 2, Coverage.PARTIAL, ())
+    receipt = ProjectionStreamReceipt("1" * 64, 100, 2)
+    projection = NtlintDryRunProjection(
+        manifest, receipt, GitTreeProof(b"commit", ()), (b"synthetic",), ("z_test.py", "a_test.py"), "bare"
+    )
+
+    class Runtime:
+        def projection(self, _scope):
+            return projection
+
+    scope = {
+        "tenantId": "tenant",
+        "ownerUserId": "owner",
+        "commitSha": "a" * 40,
+        "workspaceRevision": "1",
+        "manifestSha256": projection_manifest_digest(manifest),
+        "sourceSha256": receipt.sha256,
+        "sourceBytes": receipt.byte_length,
+    }
+    result = await NtlintDryRunServiceAdapter(Runtime()).candidates(scope)
+    assert [item["path"] for item in result["files"]] == ["z_test.py", "a_test.py"]
