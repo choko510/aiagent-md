@@ -31,6 +31,7 @@ INTEGRATION_ONLY = {
     "aiagent_development.factory",
     "aiagent_development.github_egress",
     "aiagent_development.pg_store",
+    "aiagent_development.store",  # Phase 7 PostgreSQL persistence and review attestation
     "aiagent_development.workspace_authority",
     "aiagent_development.code_intelligence.scip_decode_worker",
 }
@@ -99,3 +100,22 @@ if __name__ == "__main__":
     for group in groups:
         for target in TARGETS[group]:
             run(target)
+            # Explicitly exercise production adapters in the locked workspace.
+            # The SCIP executable worker is tested by its own subprocess fixtures;
+            # importing it in this process would set process-wide resource limits.
+            prefix = "aiagent_" + target + "."
+            adapters = sorted(
+                name for name in INTEGRATION_ONLY
+                if name.startswith(prefix) and not name.endswith(".scip_decode_worker")
+            )
+            if adapters:
+                subprocess.run(
+                    [sys.executable, "-I", "-c",
+                     "import importlib, sys; "
+                     "[importlib.import_module(name) for name in sys.argv[1:]]",
+                     *adapters],
+                    cwd=ROOT / "backend",
+                    check=True,
+                    timeout=120,
+                )
+                print(f"Workspace adapter import smoke passed: {target}", flush=True)
