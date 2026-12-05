@@ -540,18 +540,34 @@ def test_mod_t02_fail_closed_zero_send_gates(
         monkeypatch.setenv("AIAGENT_MEMORY_EMBEDDING_PROVIDER", "openai")
         monkeypatch.setenv("AIAGENT_MEMORY_EMBEDDING_MODEL", "text-embedding-3-small")
         monkeypatch.setenv("AIAGENT_MEMORY_EMBEDDING_DIMS", "1536")
+        from datetime import UTC, datetime
+
+        from aiagent_domain import uuid7
+
+        tomb_log = memory_tombstones.TombstoneLog(tmp_path / "tomb.jsonl", integrity_key=b"t" * 32)
+        tomb_log.initialize()
+        tomb_log.append(
+            kind="created",
+            tenant_id=scope.tenant_id,
+            owner_id=scope.user_id,
+            task_id=uuid7(),
+            memory_id=uuid7(),
+            revision=1,
+            recorded_at=datetime.now(UTC).isoformat(),
+        )
+        tomb_gen, tomb_head, _ = tomb_log.verify()
         with dbs["owner"].tx() as c:
             sc = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
             if sc is not None and int(sc["restore_incarnation"]) > 1:
                 c.execute(
                     "INSERT INTO agent.memory_restore_state(restore_incarnation, external_generation,"
-                    " tombstone_chain_head, observed_at, reconciled_by) VALUES (%s, 1, repeat('0', 64), now(), 'test')"
-                    " ON CONFLICT (restore_incarnation) DO NOTHING",
-                    (int(sc["restore_incarnation"]),),
+                    " tombstone_chain_head, observed_at, reconciled_by) VALUES (%s, %s, %s, now(), 'test')"
+                    " ON CONFLICT (restore_incarnation) DO UPDATE"
+                    " SET external_generation=EXCLUDED.external_generation,"
+                    "     tombstone_chain_head=EXCLUDED.tombstone_chain_head",
+                    (int(sc["restore_incarnation"]), tomb_gen, tomb_head),
                 )
         memory_writer.grant_memory_consent(dbs["api"], scope, recipient="openai")
-        tomb_log = memory_tombstones.TombstoneLog(tmp_path / "tomb.jsonl", integrity_key=b"t" * 32)
-        tomb_log.initialize()
         gw_emb = ModelGateway(
             dbs["model_gateway"],
             {"openai": oa},

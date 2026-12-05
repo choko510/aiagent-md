@@ -102,11 +102,11 @@ def test_res_t01_20_tasks_vertical_and_resources_projection(
 ) -> None:
     del res_pg
     monkeypatch.setenv("AIAGENT_RESOURCE_PROFILE", "development-core-2g")
-    cg_root, proc_cg = _write_cg(tmp_path, current=256 * 1024 * 1024, limit=2048 * 1024 * 1024)
+    cg_root, proc_root, proc_cg = _write_cg(tmp_path, pct=0.15, total_bytes=2048 * 1024 * 1024)
     gov = ResourceGovernor(
         RESOURCE_PROFILES["development-core-2g"],
         snapshot_provider=lambda: collect_resource_snapshot(
-            role="runtime", cgroup_root=cg_root, proc_cgroup_path=proc_cg
+            role="runtime", cgroup_root=cg_root, proc_root=proc_root, proc_cgroup_path=proc_cg
         ),
     )
     app = create_app(res_dbs["api"], resource_governor=gov)

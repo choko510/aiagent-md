@@ -461,16 +461,24 @@ def test_con_t01_normal_startup_oauth_readonly_agent_disconnect_and_denials(
             assert out_ok["result"]["items"][0]["full_name"] == "acme/demo"
             assert "oauth-access-secret-1" not in json.dumps(out_ok)
 
-            # Negative: refresh CAS conflict (stale expected_version rejected)
-            with pytest.raises(Exception):
-                asyncio.run(
-                    svc.broker.single_flight_refresh(
-                        scope_a,
-                        cred_ref,
-                        expected_version=99,
-                        refresh_fn=lambda _rt: asyncio.sleep(0, result=RefreshResult(ok=True, access_token="x")),
-                    )
+            # Negative: refresh CAS conflict (stale expected_version must not run refresh_fn or rotate version)
+            stale_refresh_calls = 0
+
+            async def _stale_refresh(_rt: str) -> RefreshResult:
+                nonlocal stale_refresh_calls
+                stale_refresh_calls += 1
+                return RefreshResult(ok=True, access_token="x")
+
+            stale_res = asyncio.run(
+                svc.broker.single_flight_refresh(
+                    scope_a,
+                    cred_ref,
+                    expected_version=99,
+                    refresh_fn=_stale_refresh,
                 )
+            )
+            assert stale_refresh_calls == 0
+            assert stale_res.version != 99
 
             # 5. Disconnect & Revoke -> Agent re-invocation denied + no refresh resurrection
             assert client.post("/v1/connectors/providers/gh_oauth_fixture/disable", headers=hdr_a).status_code == 200

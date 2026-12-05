@@ -1457,9 +1457,48 @@ def register_marketplace_routes(
         }
 
     # ------------------------------------------------------------------ MCP Provider Registry (/v1/mcp/providers)
+    def _mcp_vault_summary(rec: Any, s: Scope) -> dict[str, Any] | None:
+        if (
+            rec.auth_mode == "none"
+            or not rec.credential_binding_ref
+            or get_db is None
+            or config.profile() == "production"
+            or mcp_vault_crypto_from_env() is None
+        ):
+            return None
+        try:
+            with get_db().tx(tenant=str(s.tenant_id)) as c:
+                row = c.execute(
+                    "SELECT state, expires_at FROM agent.mcp_credential_refs"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s"
+                    " AND provider_id=%s AND auth_mode=%s AND credential_version=%s",
+                    (
+                        str(s.tenant_id),
+                        str(s.user_id),
+                        str(rec.credential_binding_ref),
+                        str(rec.provider_id),
+                        str(rec.auth_mode),
+                        int(rec.credential_version),
+                    ),
+                ).fetchone()
+        except Exception:
+            return None
+        if row is None or str(row["state"]) != "ACTIVE":
+            return None
+        from datetime import UTC, datetime
+
+        exp = row.get("expires_at")
+        if exp is not None:
+            exp_utc = exp if exp.tzinfo is not None else exp.replace(tzinfo=UTC)
+            if exp_utc <= datetime.now(UTC):
+                return None
+        return {"connected": True, "authState": "connected"}
+
     def _wire_provider(rec: Any, snap: Any, s: Scope) -> dict[str, Any]:
         summaries = read_connector_summaries(connector_status_provider, s)
         cs = summaries.get(rec.connector_provider_id or rec.provider_id)
+        if cs is None:
+            cs = _mcp_vault_summary(rec, s)
         rt_cfg, rt_ver = _mcp_runtime_flags(_mcp_store(), rec, snap, s)
         return dict(
             rec.to_wire(

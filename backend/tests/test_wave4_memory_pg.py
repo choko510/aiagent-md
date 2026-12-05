@@ -128,17 +128,18 @@ def test_mem_t01_t03_explicit_save_index_and_separate_run_context_retrieval(
         expected_mode = "pgvector_semantic" if st_json["pgvectorAvailable"] else "keyword_fallback"
         assert st_json["retrievalMode"] == expected_mode
 
-        # Separate Run (steer) with short multi-word goal retrieves Memory even under default threshold.
-        steer = api.post(
-            f"/v1/tasks/{task_id}/steer",
+        # Separate conversation/Run with short multi-word goal retrieves Memory even under default threshold.
+        task2_id = submit(api, t, "Suggest a scenic walking route")
+        pol2 = api.put(
+            f"/v1/tasks/{task2_id}/context-policy",
             headers=auth(t),
-            json={"schemaVersion": "1.0", "goal": "Suggest a scenic walking route", "expectedGoalRevision": "1"},
+            json={"schemaVersion": "1.0", "recipient": "fake", "model": "fake-gateway", "enabled": True},
         )
-        assert steer.status_code == 200, steer.text
-        run2_id = state(api, t, task_id)["run"]["id"]
+        assert pol2.status_code == 200, pol2.text
+        run2_id = state(api, t, task2_id)["run"]["id"]
 
         res2 = memory_stack.drive()
-        st2 = state(api, t, task_id)
+        st2 = state(api, t, task2_id)
         assert st2["state"] == "SUCCEEDED", [r.stderr[-800:] for r in res2]
 
         with memory_dbs["owner"].conn() as c:
