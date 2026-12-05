@@ -833,6 +833,70 @@ class PostgresDevStore:
                 ).fetchone()
         return self._cycle_summary(dict(row)) if row is not None else None
 
+    def stop_cycle(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        cycle_id: str,
+        workspace_id: str | None = None,
+        reason: str = "USER_STOP_REQUESTED",
+    ) -> dict[str, Any]:
+        clean_reason = redact_dev_text(reason.strip() or "USER_STOP_REQUESTED", limit=160)
+        with self._db.tx(tenant=tenant_id) as c:
+            if workspace_id is not None:
+                row = c.execute(
+                    "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                    " created_at, updated_at FROM agent.dev_cycles"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s FOR UPDATE",
+                    (tenant_id, cycle_id, owner_user_id, workspace_id),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                    " created_at, updated_at FROM agent.dev_cycles"
+                    " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s FOR UPDATE",
+                    (tenant_id, cycle_id, owner_user_id),
+                ).fetchone()
+            if row is None:
+                raise ScopeDenied("development cycle not found")
+            current_phase = str(row["phase"])
+            if current_phase == "UNKNOWN_EXTERNAL_EFFECT":
+                raise StateConflict("cannot stop cycle while external effect is UNKNOWN; reconcile first")
+            if current_phase == "BLOCKED":
+                return self._cycle_summary(dict(row))
+            cj = dict(row["cycle_json"]) if isinstance(row.get("cycle_json"), dict) else {}
+            cj["phase"] = "BLOCKED"
+            cj["stop_reason"] = clean_reason
+            new_ver = int(row["version"]) + 1
+            updated = c.execute(
+                "UPDATE agent.dev_cycles SET phase='BLOCKED', version=%s, cycle_json=%s, updated_at=now()"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s"
+                " RETURNING id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json,"
+                " created_at, updated_at",
+                (new_ver, Jsonb(cj), tenant_id, cycle_id, owner_user_id),
+            ).fetchone()
+            assert updated is not None
+            append_event(
+                c,
+                tenant_id=tenant_id,
+                aggregate_type="task",
+                aggregate_id=str(row["task_id"]),
+                kind="dev.cycle_stopped",
+                payload={
+                    "cycleId": cycle_id,
+                    "projectId": str(row["project_id"]),
+                    "previousPhase": current_phase,
+                    "phase": "BLOCKED",
+                    "reason": clean_reason,
+                },
+                actor={"type": "user", "id": owner_user_id},
+                owner_user_id=owner_user_id,
+                task_id=str(row["task_id"]),
+                run_id=str(row["run_id"]),
+            )
+            return self._cycle_summary(dict(updated))
+
     @staticmethod
     def _cycle_summary(row: dict[str, Any]) -> dict[str, Any]:
         cj = dict(row["cycle_json"]) if isinstance(row.get("cycle_json"), dict) else {}

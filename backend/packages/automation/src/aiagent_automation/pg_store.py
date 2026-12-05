@@ -100,11 +100,13 @@ class PostgresQueueDispatch(QueueDispatch):
         owner_user_id: str,
         workspace_id: str,
         profile: str = "default",
+        resource_governor: Any | None = None,
     ) -> None:
         self._db = db
         self._owner_user_id = owner_user_id
         self._workspace_id = workspace_id
         self._profile = profile
+        self._resource_governor = resource_governor
         self.created_runs: list[dict[str, str]] = []
 
     def request_run(
@@ -116,6 +118,12 @@ class PostgresQueueDispatch(QueueDispatch):
         dedupe_key: str,
         control_version: int,
     ) -> bool:
+        if self._resource_governor is not None:
+            can_claim = getattr(self._resource_governor, "can_claim", None)
+            if callable(can_claim):
+                allowed, _reason = can_claim()
+                if not allowed:
+                    return False
         with self._db.tx(tenant=tenant_id) as c:
             row = c.execute(
                 "SELECT state, control_version, campaign_json FROM agent.automation_campaigns"
@@ -126,7 +134,7 @@ class PostgresQueueDispatch(QueueDispatch):
                 return False
             camp = Campaign.from_wire(dict(row["campaign_json"]))
             cycle = next((cy for cy in camp.cycles if cy.cycle_id == cycle_id), None)
-            if cycle is None:
+            if cycle is None or cycle.parked:
                 return False
             existing = c.execute(
                 "SELECT id FROM agent.tasks WHERE tenant_id=%s AND trigger_key=%s",
