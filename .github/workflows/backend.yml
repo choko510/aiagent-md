@@ -177,9 +177,14 @@ jobs:
           AIAGENT_MEMORY_SEMANTIC_ENABLED: '0'
         run: |
           uv sync --locked --python 3.12
-          uv run --locked --python 3.12 python -m compileall -q packages
-          uv run --locked --python 3.12 python -I -c 'import importlib; from pathlib import Path; [importlib.import_module(p.parent.name) for p in sorted(Path("packages").glob("*/src/*/__init__.py"))]; import aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main'
+          uv run --locked --python 3.12 python -I ../.github/ci/compat_smoke.py
           uv run --locked --python 3.12 pytest -q -rA -p no:cacheprovider tests/test_contracts.py
+      - name: Exercise compatibility smoke on the full Python 3.12 matrix
+        if: matrix.python == '3.12' && matrix.suite == 'core'
+        env:
+          AIAGENT_PROFILE: test
+          AIAGENT_MEMORY_SEMANTIC_ENABLED: '0'
+        run: uv run --locked --python 3.12 python -I ../.github/ci/compat_smoke.py
 
   runtime-faults:
     needs: scope
