@@ -8,6 +8,7 @@ Security invariants:
 - Coexists cleanly alongside existing MCP (`/v1/mcp/...`) and Skill (`/v1/skills...`) surfaces.
 """
 
+import hashlib
 import json
 import threading
 import time
@@ -23,7 +24,11 @@ from aiagent_connectors.contracts import (
     canonical_request_digest,
     redact_connector_text,
 )
-from aiagent_connectors.credentials import CredentialVaultCrypto, SecretMaterial
+from aiagent_connectors.credentials import (
+    CredentialVaultCrypto,
+    SecretMaterial,
+    load_oauth_client_configs_from_env,
+)
 from aiagent_connectors.dispatcher import ConnectorEgressTransport, ForwardProxyConnectorTransport, PermitIssuer
 from aiagent_connectors.service import ConnectorService, connector_availability_decision
 from aiagent_connectors.store import PostgresConnectorStore
@@ -97,11 +102,15 @@ def register_connector_routes(
             if svc is None:
                 crypto = CredentialVaultCrypto.from_env(allow_ephemeral_test_key=(config.profile() == "test"))
                 transport = connector_transport or ForwardProxyConnectorTransport(proxy_url=egress_proxy)
+                oauth_clients, allowed_redirect_uris = load_oauth_client_configs_from_env()
                 svc = ConnectorService(
                     store=PostgresConnectorStore(get_db()),
                     crypto=crypto,
                     transport=transport,
                     static_manifests=static_manifests,
+                    oauth_clients=oauth_clients,
+                    allowed_redirect_uris=allowed_redirect_uris,
+                    allow_insecure_for_tests=(config.profile() == "test"),
                 )
                 holder["svc"] = svc
             return svc
@@ -124,16 +133,26 @@ def register_connector_routes(
             return {
                 "enabled": False,
                 "reason": reason,
+                "vaultConfigured": False,
+                "vaultDisabledReason": reason,
                 "oauthEnabled": oauth_enabled,
                 "oauthDisabledReason": oauth_reason,
                 "providers": [],
             }
+        svc = _service()
+        vault_configured = svc.crypto is not None
+        vault_reason = None if vault_configured else "CONNECTOR_VAULT_KEY_MISSING"
+        if oauth_enabled and svc.oauth is None:
+            oauth_enabled = False
+            oauth_reason = getattr(svc, "_oauth_disabled_reason", None) or vault_reason or "OAUTH_UNAVAILABLE"
         try:
-            items = _service().list_providers(conn_scope)
+            items = svc.list_providers(conn_scope)
         except ConnectorError as exc:
             _raise_connector_http(exc)
         return {
             "enabled": True,
+            "vaultConfigured": vault_configured,
+            "vaultDisabledReason": vault_reason,
             "oauthEnabled": oauth_enabled,
             "oauthDisabledReason": oauth_reason,
             "providers": items,
@@ -312,11 +331,24 @@ def register_connector_routes(
             raise HTTPException(503, detail={"error": "AUTH_UNAVAILABLE", "reason": "PERMIT_ISSUER_UNWIRED"})
         conn_scope = _scope_from_api(s)
         body = await _read_json_obj(request)
+        oauth_err = str(body.get("error") or "").strip()
+        state_val = str(body.get("state") or "")
+        if oauth_err:
+            if state_val:
+                state_sha = hashlib.sha256(state_val.encode("utf-8")).hexdigest()
+                svc.store.consume_oauth_state(conn_scope, provider_id=provider_id, state_token_sha256=state_sha)
+            raise HTTPException(
+                400,
+                detail={
+                    "error": "OAUTH_EXTERNAL_DENIED",
+                    "detail": redact_connector_text(oauth_err)[:128],
+                },
+            )
         try:
             conn = await svc.complete_oauth(
                 conn_scope,
                 provider_id=provider_id,
-                state=str(body.get("state") or ""),
+                state=state_val,
                 code=str(body.get("code") or ""),
                 redirect_uri=str(body.get("redirectUri") or ""),
                 permit_issuer=_bind_permit_issuer(connector_permit_issuer, conn_scope, provider_id, "oauth_exchange"),

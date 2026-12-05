@@ -327,6 +327,9 @@ class SdkStreamableHttpTransport:
         except McpError:
             await _close_quietly(stack)
             raise
+        except asyncio.CancelledError as exc:
+            await _close_open_on_cancel(stack, exc)
+            raise
         except ExceptionGroup as group:
             await _close_quietly(stack)
             raise _map_transport_exception(group, context="open") from group
@@ -357,6 +360,30 @@ async def _close_after_failure(stack: AsyncExitStack) -> None:
         while current.cancelling():
             current.uncancel()
     await _close_quietly(stack)
+
+
+async def _close_open_on_cancel(stack: AsyncExitStack, exc: asyncio.CancelledError) -> None:
+    """Close `stack` in the owning task on cancellation and surface any inner TaskGroup failure."""
+    current = asyncio.current_task()
+    cancelling_count = 0
+    if current is not None:
+        cancelling_count = current.cancelling()
+        while current.cancelling():
+            current.uncancel()
+    try:
+        await stack.aclose()
+    except McpError:
+        raise
+    except BaseExceptionGroup as group:
+        non_cancel = [e for e in group.exceptions if not isinstance(e, asyncio.CancelledError)]
+        if non_cancel:
+            raise _map_transport_exception(group, context="open") from group
+    except Exception as close_exc:
+        raise _map_transport_exception(close_exc, context="open") from close_exc
+    if current is not None:
+        for _ in range(cancelling_count):
+            current.cancel()
+    raise exc
 
 
 async def _close_quietly(stack: AsyncExitStack) -> None:

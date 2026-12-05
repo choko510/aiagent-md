@@ -14,7 +14,7 @@ import sys
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import Any
 
-from aiagent_core import config, memory_tombstones
+from aiagent_core import config, memory_tombstones, resources
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.logging import register_secret, setup
@@ -29,6 +29,7 @@ from .executors import from_env as executors_from_env
 from .model_gateway import ModelGateway, SealedModelRequest
 from .providers import (
     AnthropicProvider,
+    Capability,
     FakeEmbeddingProvider,
     FakeModelProvider,
     GeminiEmbeddingProvider,
@@ -36,7 +37,7 @@ from .providers import (
     OpenAIEmbeddingProvider,
     OpenAIProvider,
 )
-from .router import Route
+from .router import ModelCatalog, ModelCatalogEntry, ProviderMetadata, Route, RouteRates
 from .sentinel_port import RpcSentinel
 from .tool_gateway import ToolGateway
 
@@ -129,6 +130,44 @@ def build_model_server(
         )
 
     srv.register("model.embed", embed, {"runtime", "api"})
+
+    async def model_catalog(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        tenant_id = str(body.get("tenantId") or "*").strip() or "*"
+        return gw.catalog_snapshot(tenant_id=tenant_id)
+
+    srv.register("model.catalog", model_catalog, {"api", "runtime"})
+
+    async def model_health(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller, body
+        return gw.health_snapshot()
+
+    srv.register("model.health", model_health, {"api", "ops"})
+
+    async def model_probe(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        provider_id = str(body.get("providerId") or "").strip()
+        if not provider_id:
+            raise RpcError("BAD_REQUEST", "providerId")
+        mode = str(body.get("mode") or "passive").strip()
+        if mode not in ("passive", "models_api", "inference"):
+            raise RpcError("BAD_REQUEST", "mode")
+        model_id = body.get("modelId")
+        allow_paid = bool(body.get("allowPaidProbe", False))
+        return await gw.probe_provider(
+            provider_id,
+            mode=mode,  # type: ignore[arg-type]
+            model_id=str(model_id) if model_id is not None else None,
+            allow_paid_probe=allow_paid,
+        )
+
+    srv.register("model.probe", model_probe, {"api", "ops"})
+
+    async def embed_info(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller, body
+        return gw.embedding_info()
+
+    srv.register("model.embed_info", embed_info, {"api", "runtime"})
 
     if ingest is not None:
         srv.register("memory.artifact.put", ingest_handler(ingest), {"api"}, streaming=False)
@@ -363,8 +402,16 @@ async def _serve(
     health_port: int | None,
     *,
     background_tasks: Sequence[Callable[[asyncio.Event], Coroutine[Any, Any, None]]] | None = None,
+    governor: resources.ResourceGovernor | None = None,
+    on_close: Callable[[], Any] | None = None,
+    extra_checks: dict[str, Callable[[], Coroutine[Any, Any, tuple[bool, str]]]] | None = None,
 ) -> None:
-    life = Lifecycle(name, health_port=health_port, health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"))
+    life = Lifecycle(
+        name,
+        health_port=health_port,
+        health_host=os.environ.get("AIAGENT_HEALTH_HOST", "127.0.0.1"),
+        governor=governor,
+    )
 
     async def db_ready() -> tuple[bool, str]:
         def check() -> tuple[bool, str]:
@@ -375,6 +422,9 @@ async def _serve(
         return await asyncio.to_thread(check)
 
     life.checks["database"] = db_ready
+    if extra_checks:
+        for check_name, check_fn in extra_checks.items():
+            life.checks[check_name] = check_fn
     life.install_signals()
     await srv.start()
     await life.start_health()
@@ -390,6 +440,13 @@ async def _serve(
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
     await srv.close(grace_s=float(os.environ.get("AIAGENT_DRAIN_S", "20")))
+    if on_close is not None:
+        try:
+            res = on_close()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
     await life.close()
     db.close()
 
@@ -437,14 +494,107 @@ def load_browser_key_ring() -> KeyRing:
     return load_key_ring()
 
 
-def load_model_config_from_env() -> tuple[dict[str, Any], dict[str, list[Route]], list[str]]:
-    import json
+def _parse_rate_spec(rspec: dict[str, Any]) -> RouteRates:
+    raw_in = rspec.get("input_micro_usd_per_1m", rspec.get("inputMicroUsdPer1M"))
+    raw_out = rspec.get("output_micro_usd_per_1m", rspec.get("outputMicroUsdPer1M"))
+    if raw_in is None or raw_out is None:
+        raise ValueError("input/output micro-USD rates are required")
+    return RouteRates(
+        input_micro_usd_per_1m=int(raw_in),
+        output_micro_usd_per_1m=int(raw_out),
+        currency=str(rspec.get("currency") or "USD"),
+        cached_input_micro_usd_per_1m=(
+            int(rspec["cached_input_micro_usd_per_1m"])
+            if rspec.get("cached_input_micro_usd_per_1m") is not None
+            else (int(rspec["cachedInputMicroUsdPer1M"]) if rspec.get("cachedInputMicroUsdPer1M") is not None else None)
+        ),
+        reasoning_micro_usd_per_1m=(
+            int(rspec["reasoning_micro_usd_per_1m"])
+            if rspec.get("reasoning_micro_usd_per_1m") is not None
+            else (int(rspec["reasoningMicroUsdPer1M"]) if rspec.get("reasoningMicroUsdPer1M") is not None else None)
+        ),
+        observed_at=(
+            str(rspec.get("observed_at") or rspec.get("observedAt"))
+            if (rspec.get("observed_at") or rspec.get("observedAt"))
+            else None
+        ),
+        source=str(rspec["source"]) if rspec.get("source") else None,
+    )
+
+
+def _parse_capability_override(raw: dict[str, Any], *, provider: str, external_recipient: bool) -> Capability:
+    return Capability(
+        tools=bool(raw.get("tools", True)),
+        streaming=bool(raw.get("streaming", True)),
+        max_context_chars=int(raw.get("maxContextChars", raw.get("max_context_chars", 400_000))),
+        provider=provider,
+        external_recipient=external_recipient,
+        output_limit_param=str(raw.get("outputLimitParam", raw.get("output_limit_param", "max_tokens"))),
+        text=bool(raw.get("text", True)),
+        structured_output=bool(raw.get("structuredOutput", raw.get("structured_output", False))),
+        image=bool(raw.get("image", False)),
+        reasoning=bool(raw.get("reasoning", False)),
+        embedding=bool(raw.get("embedding", False)),
+        max_context_tokens=(
+            int(raw["maxContextTokens"])
+            if raw.get("maxContextTokens") is not None
+            else (int(raw["max_context_tokens"]) if raw.get("max_context_tokens") is not None else None)
+        ),
+        max_output_tokens=int(raw.get("maxOutputTokens", raw.get("max_output_tokens", 4096))),
+        thinking_param=(
+            str(raw.get("thinkingParam") or raw.get("thinking_param"))
+            if (raw.get("thinkingParam") or raw.get("thinking_param"))
+            else None
+        ),
+        verified=bool(raw.get("verified", False)),
+        verification_status=str(raw.get("verificationStatus", raw.get("verification_status", "STATIC_CONFIGURED"))),
+    )
+
+
+def _provider_meta(
+    pid: str,
+    kind: str,
+    prov: Any,
+    *,
+    enabled: bool = True,
+    revision: str = "1",
+) -> ProviderMetadata:
+    from urllib.parse import urlsplit
+
+    raw_url = getattr(prov, "url", None) or getattr(prov, "url_template", None) or ""
+    parts = urlsplit(str(raw_url)) if raw_url else None
+    return ProviderMetadata(
+        provider_id=pid,
+        kind=kind,
+        endpoint_host=(parts.hostname or "local") if parts else "local",
+        endpoint_scheme=(parts.scheme or "local") if parts else "local",
+        external_recipient=bool(getattr(prov, "external_recipient", pid != "fake")),
+        enabled=enabled,
+        has_credential=getattr(prov, "key", None) is not None or pid == "fake",
+        proxy_configured=bool(getattr(prov, "proxy", None)),
+        revision=revision,
+        supports_models_api=callable(getattr(prov, "list_models", None)),
+    )
+
+
+def load_model_registry_from_env() -> tuple[
+    dict[str, Any], dict[str, list[Route]], list[str], dict[str, RouteRates], ModelCatalog
+]:
+    from pathlib import Path
 
     providers: dict[str, Any] = {"fake": FakeModelProvider()}
     routes: dict[str, list[Route]] = {"fake-gateway": [Route("fake", "fake-1")]}
+    route_rates: dict[str, RouteRates] = {}
+    secrets: list[str] = []
+    providers_meta: dict[str, ProviderMetadata] = {
+        "fake": _provider_meta("fake", "fake", providers["fake"]),
+    }
+    models_meta: dict[str, ModelCatalogEntry] = {
+        "fake-gateway": ModelCatalogEntry(logical_model="fake-gateway", enabled=True, revision="1"),
+    }
     proxy_url = os.environ.get("AIAGENT_EGRESS_PROXY_MODEL")
     proxy_token = config.secret("AIAGENT_EGRESS_MODEL_TOKEN", required=False)
-    secrets: list[str] = []
+    catalog_revision = os.environ.get("AIAGENT_MODEL_CATALOG_REVISION", "1").strip() or "1"
 
     def require_model_proxy(label: str) -> None:
         if config.profile() == "production" and not proxy_url:
@@ -455,79 +605,254 @@ def load_model_config_from_env() -> tuple[dict[str, Any], dict[str, list[Route]]
         register_secret(anth.reveal())
         secrets.append(anth.reveal())
         require_model_proxy("anthropic")
-        providers["anthropic"] = AnthropicProvider(
-            anth,
-            proxy_url,
-            proxy_token=proxy_token,
-            url=os.environ.get("AIAGENT_ANTHROPIC_URL"),  # provider-compatible local test server only
-            timeout_s=float(os.environ.get("AIAGENT_ANTHROPIC_TIMEOUT_S", "120")),
-        )
-        routes["claude-sonnet-5-5"] = [Route("anthropic", "claude-sonnet-5-5"), Route("anthropic", "claude-haiku-5-5")]
+        try:
+            providers["anthropic"] = AnthropicProvider(
+                anth,
+                proxy_url,
+                proxy_token=proxy_token,
+                url=os.environ.get("AIAGENT_ANTHROPIC_URL"),  # provider-compatible local test server only
+                timeout_s=float(os.environ.get("AIAGENT_ANTHROPIC_TIMEOUT_S", "120")),
+            )
+        except ValueError as exc:
+            raise config.ConfigError(f"invalid anthropic provider configuration: {exc}") from exc
+        providers_meta["anthropic"] = _provider_meta("anthropic", "anthropic", providers["anthropic"])
+        anth_models_raw = os.environ.get("AIAGENT_ANTHROPIC_MODELS", "").strip()
+        if anth_models_raw:
+            for m in [x.strip() for x in anth_models_raw.split(",") if x.strip()]:
+                routes[m] = [Route("anthropic", m)]
+                models_meta[m] = ModelCatalogEntry(logical_model=m, enabled=True, revision="1")
+        else:
+            routes["claude-sonnet-5-5"] = [
+                Route("anthropic", "claude-sonnet-5-5"),
+                Route("anthropic", "claude-haiku-5-5"),
+            ]
+            models_meta["claude-sonnet-5-5"] = ModelCatalogEntry(
+                logical_model="claude-sonnet-5-5", enabled=True, revision="1"
+            )
 
     openai_key = config.secret("AIAGENT_OPENAI_API_KEY", required=False)
     if openai_key is not None:
         register_secret(openai_key.reveal())
         secrets.append(openai_key.reveal())
         require_model_proxy("openai")
-        providers["openai"] = OpenAIProvider(
-            openai_key,
-            proxy_url,
-            proxy_token=proxy_token,
-            url=os.environ.get("AIAGENT_OPENAI_URL"),
-            timeout_s=float(os.environ.get("AIAGENT_OPENAI_TIMEOUT_S", "120")),
-        )
+        try:
+            providers["openai"] = OpenAIProvider(
+                openai_key,
+                proxy_url,
+                proxy_token=proxy_token,
+                url=os.environ.get("AIAGENT_OPENAI_URL"),
+                timeout_s=float(os.environ.get("AIAGENT_OPENAI_TIMEOUT_S", "120")),
+            )
+        except ValueError as exc:
+            raise config.ConfigError(f"invalid openai provider configuration: {exc}") from exc
+        providers_meta["openai"] = _provider_meta("openai", "openai", providers["openai"])
         for m in [
             x.strip() for x in os.environ.get("AIAGENT_OPENAI_MODELS", "gpt-4o,gpt-4o-mini").split(",") if x.strip()
         ]:
             routes[m] = [Route("openai", m)]
+            models_meta[m] = ModelCatalogEntry(logical_model=m, enabled=True, revision="1")
 
     compat_url = os.environ.get("AIAGENT_OPENAI_COMPAT_URL")
     if compat_url:
-        from urllib.parse import urlsplit
-
+        compat_id = os.environ.get("AIAGENT_OPENAI_COMPAT_PROVIDER_ID", "openai_compat").strip() or "openai_compat"
         compat_key = config.secret("AIAGENT_OPENAI_COMPAT_API_KEY", required=False)
         if compat_key is not None:
             register_secret(compat_key.reveal())
             secrets.append(compat_key.reveal())
         compat_external = os.environ.get("AIAGENT_OPENAI_COMPAT_EXTERNAL", "1") != "0"
-        if not compat_external:
-            compat_host = (urlsplit(compat_url).hostname or "").lower()
-            if compat_host not in ("127.0.0.1", "::1", "localhost"):
-                raise config.ConfigError("AIAGENT_OPENAI_COMPAT_EXTERNAL=0 is restricted to local loopback endpoints")
-        else:
-            require_model_proxy("openai_compat")
-        providers["openai_compat"] = OpenAIProvider(
-            compat_key,
-            proxy_url if compat_external else None,
-            proxy_token=proxy_token if compat_external else None,
-            url=compat_url,
-            provider_name="openai_compat",
-            external_recipient=compat_external,
-            timeout_s=float(os.environ.get("AIAGENT_OPENAI_COMPAT_TIMEOUT_S", "120")),
-        )
+        if compat_external:
+            require_model_proxy(compat_id)
+        compat_headers: dict[str, str] | None = None
+        raw_hdrs = os.environ.get("AIAGENT_OPENAI_COMPAT_HEADERS_JSON", "").strip()
+        if raw_hdrs:
+            try:
+                parsed_hdrs = json.loads(raw_hdrs)
+                if not isinstance(parsed_hdrs, dict):
+                    raise ValueError("must be object")
+                compat_headers = {str(k): str(v) for k, v in parsed_hdrs.items()}
+            except ValueError as exc:
+                raise config.ConfigError("invalid AIAGENT_OPENAI_COMPAT_HEADERS_JSON") from exc
+        try:
+            providers[compat_id] = OpenAIProvider(
+                compat_key,
+                proxy_url if compat_external else None,
+                proxy_token=proxy_token if compat_external else None,
+                url=compat_url,
+                provider_name=compat_id,
+                external_recipient=compat_external,
+                timeout_s=float(os.environ.get("AIAGENT_OPENAI_COMPAT_TIMEOUT_S", "120")),
+                extra_headers=compat_headers,
+            )
+        except ValueError as exc:
+            raise config.ConfigError(f"AIAGENT_OPENAI_COMPAT invalid: {exc}") from exc
+        providers_meta[compat_id] = _provider_meta(compat_id, "openai_compat", providers[compat_id])
         for m in [
             x.strip() for x in os.environ.get("AIAGENT_OPENAI_COMPAT_MODELS", "local-llm").split(",") if x.strip()
         ]:
-            routes[m] = [Route("openai_compat", m)]
+            routes[m] = [Route(compat_id, m)]
+            models_meta[m] = ModelCatalogEntry(logical_model=m, enabled=True, revision="1")
 
     gemini_key = config.secret("AIAGENT_GEMINI_API_KEY", required=False)
     if gemini_key is not None:
         register_secret(gemini_key.reveal())
         secrets.append(gemini_key.reveal())
         require_model_proxy("gemini")
-        providers["gemini"] = GeminiProvider(
-            gemini_key,
-            proxy_url,
-            proxy_token=proxy_token,
-            url_template=os.environ.get("AIAGENT_GEMINI_URL_TEMPLATE"),
-            timeout_s=float(os.environ.get("AIAGENT_GEMINI_TIMEOUT_S", "120")),
-        )
+        try:
+            providers["gemini"] = GeminiProvider(
+                gemini_key,
+                proxy_url,
+                proxy_token=proxy_token,
+                url_template=os.environ.get("AIAGENT_GEMINI_URL_TEMPLATE"),
+                timeout_s=float(os.environ.get("AIAGENT_GEMINI_TIMEOUT_S", "120")),
+            )
+        except ValueError as exc:
+            raise config.ConfigError(f"invalid gemini provider configuration: {exc}") from exc
+        providers_meta["gemini"] = _provider_meta("gemini", "gemini", providers["gemini"])
         for m in [
             x.strip()
             for x in os.environ.get("AIAGENT_GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-pro").split(",")
             if x.strip()
         ]:
             routes[m] = [Route("gemini", m)]
+            models_meta[m] = ModelCatalogEntry(logical_model=m, enabled=True, revision="1")
+
+    # Optional structured operator catalog (file or JSON env; never carries inline secrets).
+    raw_catalog = os.environ.get("AIAGENT_MODEL_CATALOG_JSON", "").strip()
+    catalog_file = os.environ.get("AIAGENT_MODEL_CATALOG_FILE", "").strip()
+    if catalog_file:
+        try:
+            raw_catalog = Path(catalog_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise config.ConfigError(f"cannot read AIAGENT_MODEL_CATALOG_FILE: {exc}") from exc
+    if raw_catalog:
+        try:
+            cat_doc = json.loads(raw_catalog)
+            if not isinstance(cat_doc, dict):
+                raise ValueError("catalog must be a JSON object")
+        except ValueError as exc:
+            raise config.ConfigError(f"invalid model catalog JSON: {exc}") from exc
+        if cat_doc.get("revision") is not None:
+            catalog_revision = str(cat_doc["revision"])
+        for pid, pspec in (cat_doc.get("providers") or {}).items():
+            if not isinstance(pspec, dict):
+                raise config.ConfigError(f"invalid provider spec for {pid}")
+            if "apiKey" in pspec or "api_key" in pspec or "secret" in pspec:
+                raise config.ConfigError("inline API keys are forbidden in model catalog; use apiKeySecretName")
+            p_enabled = bool(pspec.get("enabled", True))
+            p_rev = str(pspec.get("revision", "1"))
+            kind = str(pspec.get("kind") or pid)
+            ext = bool(pspec.get("externalRecipient", pspec.get("external_recipient", kind != "fake")))
+            secret_name = pspec.get("apiKeySecretName") or pspec.get("api_key_secret_name")
+            p_key = config.secret(str(secret_name), required=False) if secret_name else None
+            if p_key is not None:
+                register_secret(p_key.reveal())
+                secrets.append(p_key.reveal())
+            if ext and p_enabled:
+                require_model_proxy(pid)
+            endpoint = pspec.get("endpoint")
+            timeout_s = float(pspec.get("timeoutS", 120.0))
+            max_ctx_chars = int(pspec.get("maxContextChars", 400_000))
+            max_out_tokens = int(pspec.get("maxOutputTokens", 4096))
+            try:
+                if kind == "fake":
+                    prov_obj: Any = FakeModelProvider()
+                elif kind == "anthropic":
+                    if p_key is None:
+                        raise config.ConfigError(f"provider {pid}: anthropic requires apiKeySecretName")
+                    prov_obj = AnthropicProvider(
+                        p_key,
+                        proxy_url if ext else None,
+                        proxy_token=proxy_token if ext else None,
+                        url=str(endpoint) if endpoint else None,
+                        provider_name=pid,
+                        external_recipient=ext,
+                        max_context_chars=max_ctx_chars,
+                        max_output_tokens=max_out_tokens,
+                        timeout_s=timeout_s,
+                    )
+                elif kind == "gemini":
+                    if p_key is None:
+                        raise config.ConfigError(f"provider {pid}: gemini requires apiKeySecretName")
+                    prov_obj = GeminiProvider(
+                        p_key,
+                        proxy_url if ext else None,
+                        proxy_token=proxy_token if ext else None,
+                        url_template=str(endpoint) if endpoint else None,
+                        provider_name=pid,
+                        external_recipient=ext,
+                        max_context_chars=max_ctx_chars,
+                        max_output_tokens=max_out_tokens,
+                        timeout_s=timeout_s,
+                    )
+                elif kind in ("openai", "openai_compat"):
+                    prov_obj = OpenAIProvider(
+                        p_key,
+                        proxy_url if ext else None,
+                        proxy_token=proxy_token if ext else None,
+                        url=str(endpoint) if endpoint else None,
+                        provider_name=pid,
+                        external_recipient=ext,
+                        max_context_chars=max_ctx_chars,
+                        max_output_tokens=max_out_tokens,
+                        timeout_s=timeout_s,
+                        include_usage=bool(pspec.get("includeUsage", True)),
+                        extra_headers=pspec.get("extraHeaders"),
+                        supports_tools=bool(pspec.get("supportsTools", True)),
+                    )
+                else:
+                    raise config.ConfigError(f"unsupported provider kind {kind!r}")
+            except ValueError as exc:
+                raise config.ConfigError(f"invalid provider {pid}: {exc}") from exc
+            if p_enabled:
+                providers[pid] = prov_obj
+            providers_meta[pid] = _provider_meta(pid, kind, prov_obj, enabled=p_enabled, revision=p_rev)
+
+        for mk, mspec in (cat_doc.get("models") or {}).items():
+            if not isinstance(mspec, dict):
+                raise config.ConfigError(f"invalid model spec for {mk}")
+            m_enabled = bool(mspec.get("enabled", True))
+            m_rev = str(mspec.get("revision", "1"))
+            models_meta[str(mk)] = ModelCatalogEntry(
+                logical_model=str(mk),
+                enabled=m_enabled,
+                revision=m_rev,
+                require_known_rate=bool(mspec.get("requireKnownRate", False)),
+                require_provider_hard_cap=bool(mspec.get("requireProviderHardCap", False)),
+            )
+            if isinstance(mspec.get("rate"), dict):
+                try:
+                    route_rates[str(mk)] = _parse_rate_spec(mspec["rate"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise config.ConfigError(f"invalid rate for model {mk}: {exc}") from exc
+            route_items = mspec.get("routes")
+            if isinstance(route_items, list) and route_items:
+                built_routes: list[Route] = []
+                for it in route_items:
+                    if not isinstance(it, dict):
+                        raise config.ConfigError(f"invalid route item for {mk}")
+                    rp = str(it["provider"])
+                    rm = str(it["model"])
+                    cap_ovr = None
+                    if isinstance(it.get("capabilities"), dict):
+                        p_obj = providers.get(rp)
+                        ext_rec = (
+                            bool(getattr(p_obj, "external_recipient", rp != "fake")) if p_obj is not None else True
+                        )
+                        cap_ovr = _parse_capability_override(
+                            it["capabilities"], provider=rp, external_recipient=ext_rec
+                        )
+                    built_routes.append(
+                        Route(
+                            provider=rp,
+                            provider_model=rm,
+                            weight=int(it.get("weight", 1)),
+                            revision=str(it.get("revision", m_rev)),
+                            enabled=bool(it.get("enabled", True)),
+                            capability_override=cap_ovr,
+                            provider_hard_cap_verified=bool(it.get("providerHardCapVerified", False)),
+                        )
+                    )
+                routes[str(mk)] = built_routes
 
     custom_routes_raw = os.environ.get("AIAGENT_MODEL_ROUTES_JSON")
     if custom_routes_raw:
@@ -539,10 +864,41 @@ def load_model_config_from_env() -> tuple[dict[str, Any], dict[str, list[Route]]
                 if not isinstance(items, list) or not items:
                     raise ValueError(f"invalid route list for {model_key}")
                 routes[str(model_key)] = [
-                    Route(str(it["provider"]), str(it["model"]), int(it.get("weight", 1))) for it in items
+                    Route(
+                        str(it["provider"]),
+                        str(it["model"]),
+                        int(it.get("weight", 1)),
+                        revision=str(it.get("revision", "1")),
+                        enabled=bool(it.get("enabled", True)),
+                        provider_hard_cap_verified=bool(it.get("providerHardCapVerified", False)),
+                    )
+                    for it in items
                 ]
+                models_meta.setdefault(
+                    str(model_key),
+                    ModelCatalogEntry(logical_model=str(model_key), enabled=True, revision="1"),
+                )
         except (ValueError, KeyError, TypeError) as exc:
             raise config.ConfigError("invalid AIAGENT_MODEL_ROUTES_JSON") from exc
+
+    raw_rates = os.environ.get("AIAGENT_MODEL_RATES_JSON")
+    if raw_rates:
+        try:
+            parsed_rates = json.loads(raw_rates)
+            if not isinstance(parsed_rates, dict):
+                raise ValueError("AIAGENT_MODEL_RATES_JSON must be a JSON object")
+            for mk, rspec in parsed_rates.items():
+                if isinstance(rspec, dict):
+                    route_rates[str(mk)] = _parse_rate_spec(rspec)
+        except Exception as exc:
+            raise config.ConfigError(f"invalid AIAGENT_MODEL_RATES_JSON: {exc}") from exc
+
+    catalog = ModelCatalog(revision=catalog_revision, providers_meta=providers_meta, models_meta=models_meta)
+    return providers, routes, secrets, route_rates, catalog
+
+
+def load_model_config_from_env() -> tuple[dict[str, Any], dict[str, list[Route]], list[str]]:
+    providers, routes, secrets, _, _ = load_model_registry_from_env()
     return providers, routes, secrets
 
 
@@ -566,6 +922,22 @@ def load_embedding_providers_from_env() -> dict[str, Any]:
             timeout_s=float(os.environ.get("AIAGENT_OPENAI_TIMEOUT_S", "30")),
         )
 
+    compat_embed_url = os.environ.get("AIAGENT_OPENAI_COMPAT_EMBED_URL")
+    if compat_embed_url:
+        compat_key = config.secret("AIAGENT_OPENAI_COMPAT_API_KEY", required=False)
+        compat_external = os.environ.get("AIAGENT_OPENAI_COMPAT_EXTERNAL", "1") != "0"
+        if not compat_external or config.profile() != "production" or proxy_url:
+            emb["openai_compat"] = OpenAIEmbeddingProvider(
+                compat_key,
+                proxy_url if compat_external else None,
+                proxy_token=proxy_token if compat_external else None,
+                url=compat_embed_url,
+                provider_name="openai_compat",
+                external_recipient=compat_external,
+                dimensions=cfg_dims,
+                timeout_s=float(os.environ.get("AIAGENT_OPENAI_COMPAT_TIMEOUT_S", "30")),
+            )
+
     gemini_key = config.secret("AIAGENT_GEMINI_API_KEY", required=False)
     if gemini_key is not None and (config.profile() != "production" or proxy_url):
         emb["gemini"] = GeminiEmbeddingProvider(
@@ -579,14 +951,34 @@ def load_embedding_providers_from_env() -> dict[str, Any]:
     return emb
 
 
+def build_providers_ready_check(
+    providers: dict[str, Any],
+    routes: dict[str, Any],
+    *,
+    profile: str | None = None,
+) -> Callable[[], Coroutine[Any, Any, tuple[bool, str]]]:
+    """Secret-free readiness check for Model Gateway provider/route configuration."""
+
+    async def providers_ready() -> tuple[bool, str]:
+        prof = profile if profile is not None else config.profile()
+        if not providers:
+            return False, "no_providers_configured"
+        if prof == "production" and set(providers.keys()) <= {"fake"}:
+            return False, "no_real_provider_configured"
+        if not routes:
+            return False, "no_routes_configured"
+        return True, "ok"
+
+    return providers_ready
+
+
 def main_model() -> None:
     setup("model_gateway")
     config.require_isolation("model_gateway")
     keys = parse_keys(config.secret("AIAGENT_MODEL_GATEWAY_RPC_KEYS").reveal())  # type: ignore[union-attr]
     dsn = config.secret("AIAGENT_MODEL_GATEWAY_DSN").reveal()  # type: ignore[union-attr]
-    import json
 
-    providers, routes, secrets = load_model_config_from_env()
+    providers, routes, secrets, route_rates, catalog = load_model_registry_from_env()
 
     if config.profile() == "production" and providers.keys() == {"fake"}:
         print(
@@ -599,7 +991,9 @@ def main_model() -> None:
     consent = {
         (a, b) for x in os.environ.get("AIAGENT_MODEL_CONSENT", "").split(",") if ":" in x for a, b in [x.split(":", 1)]
     }
-    db = Database(dsn, max_size=8, name="model_gateway")
+    resources.enforce_startup_feasibility("model_gateway")
+    gov = resources.ResourceGovernor()
+    db = Database(dsn, max_size=resources.db_pool_max_size("model_gateway", default=8), name="model_gateway")
     ring = load_key_ring()
     for key in ring.keys.values():
         register_secret(key.hex())
@@ -613,23 +1007,6 @@ def main_model() -> None:
     except (memory_tombstones.TombstoneError, config.ConfigError) as exc:
         if config.profile() == "production":
             print(f"model_gateway: Memory egress disabled: {type(exc).__name__}", file=sys.stderr)
-    route_rates: dict[str, Any] = {}
-    raw_rates = os.environ.get("AIAGENT_MODEL_RATES_JSON")
-    if raw_rates:
-        from .router import RouteRates
-
-        try:
-            parsed_rates = json.loads(raw_rates)
-            if not isinstance(parsed_rates, dict):
-                raise ValueError("AIAGENT_MODEL_RATES_JSON must be a JSON object")
-            for mk, rspec in parsed_rates.items():
-                if isinstance(rspec, dict):
-                    route_rates[str(mk)] = RouteRates(
-                        input_micro_usd_per_1m=int(rspec["input_micro_usd_per_1m"]),
-                        output_micro_usd_per_1m=int(rspec["output_micro_usd_per_1m"]),
-                    )
-        except Exception as exc:
-            raise config.ConfigError(f"invalid AIAGENT_MODEL_RATES_JSON: {exc}") from exc
     mcp_authority = None
     if os.environ.get("AIAGENT_MCP_ENABLED", "").strip() == "1":
         from aiagent_mcp_adapter.config import adapter_enabled
@@ -654,13 +1031,15 @@ def main_model() -> None:
         route_rates=route_rates,
         mcp_authority=mcp_authority,
         embedding_providers=embedding_providers,
+        catalog=catalog,
+        governor=gov,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
     mem_worker = None
     if config.semantic_memory_availability_decision(profile=config.profile())[0]:
         from .memory_indexer import MemoryIndexWorker
 
-        mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers)
+        mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers, governor=gov)
         gw.memory_index_worker = mem_worker
     srv = build_model_server(
         db,
@@ -676,8 +1055,40 @@ def main_model() -> None:
             db,
             config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
             background_tasks=[mem_worker.run_loop] if mem_worker is not None else None,
+            governor=gov,
+            on_close=gw.close,
+            extra_checks={"providers": build_providers_ready_check(providers, routes)},
         )
     )
+
+
+async def _browser_idle_cleanup_loop(
+    gw: ToolGateway,
+    gov: resources.ResourceGovernor,
+    stopping: asyncio.Event,
+    *,
+    poll_interval_s: float = 15.0,
+) -> None:
+    """Reclaim idle Chromium processes periodically or immediately under memory pressure/drain."""
+    idle_s = float(max(10, config.env_int("AIAGENT_BROWSER_IDLE_SHUTDOWN_S", 120)))
+    while not stopping.is_set():
+        try:
+            await asyncio.wait_for(stopping.wait(), timeout=poll_interval_s)
+            break
+        except TimeoutError:
+            pass
+        browser_exec = gw.executors.get("browser_fixture")
+        fn = getattr(browser_exec, "shutdown_if_idle", None)
+        if not callable(fn):
+            continue
+        decision = gov.current_decision()
+        effective_idle_s = 0.0 if decision.pressure_level in ("SOFT_PRESSURE", "DRAINING", "EMERGENCY_STOP") else idle_s
+        try:
+            await fn(max_idle_s=effective_idle_s)
+        except TypeError:
+            await fn()
+        except Exception:
+            pass
 
 
 def main_tool() -> None:
@@ -720,10 +1131,26 @@ def main_tool() -> None:
             "browser storage key ring configured": browser_ring_ok,
         },
     )
-    db = Database(dsn, max_size=8, name="tool_gateway")
-    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel)
+    resources.enforce_startup_feasibility("tool_gateway")
+    gov = resources.ResourceGovernor()
+    db = Database(dsn, max_size=resources.db_pool_max_size("tool_gateway", default=8), name="tool_gateway")
+    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel, governor=gov)
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
-    asyncio.run(_serve("tool_gateway", srv, db, config.env_int("AIAGENT_HEALTH_PORT", 0) or None))
+
+    async def idle_cleanup_task(stopping: asyncio.Event) -> None:
+        await _browser_idle_cleanup_loop(gw, gov, stopping)
+
+    asyncio.run(
+        _serve(
+            "tool_gateway",
+            srv,
+            db,
+            config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
+            background_tasks=[idle_cleanup_task],
+            governor=gov,
+            on_close=gw.close,
+        )
+    )
 
 
 if __name__ == "__main__":

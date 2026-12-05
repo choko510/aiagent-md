@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,7 +212,7 @@ class MultiReviewerRunner:
             c = self._workflow.review(scope, cycle_id, spec.evaluator(c))
         return c
 
-    def run_bounded_factory(
+    def run_bounded_factory(  # noqa: PLR0911
         self,
         *,
         cycle_id: str,
@@ -225,10 +226,40 @@ class MultiReviewerRunner:
         test_requests: Callable[[Cycle], tuple[ExecutionRequest, ...]],
         repair_patch: Callable[[Cycle], PatchArtifact] | None = None,
         max_repairs: int = 1,
+        max_cost_micro_usd: int | None = None,
+        cost_tracker: Callable[[], int] | None = None,
+        deadline_monotonic: float | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        stop_requested: Callable[[], bool] | None = None,
+        resource_governor: Any | None = None,
+        block_on_exhausted: bool = False,
     ) -> Cycle:
+        if max_repairs < 0:
+            raise InvalidEvidence("max_repairs must be non-negative")
+        if max_cost_micro_usd is not None and max_cost_micro_usd < 1:
+            raise InvalidEvidence("max_cost_micro_usd must be positive")
+
+        def _guard_reason() -> str | None:
+            if stop_requested is not None and stop_requested():
+                return "STOP_REQUESTED"
+            if deadline_monotonic is not None and monotonic_clock() >= deadline_monotonic:
+                return "DEADLINE_EXCEEDED"
+            if max_cost_micro_usd is not None and cost_tracker is not None and cost_tracker() >= max_cost_micro_usd:
+                return "BUDGET_EXCEEDED"
+            if resource_governor is not None:
+                can_claim = getattr(resource_governor, "can_claim", None)
+                if callable(can_claim):
+                    allowed, reason = can_claim()
+                    if not allowed:
+                        return f"RESOURCE_PRESSURE:{reason}"
+            return None
+
         c = self._workflow.create(cycle_id, scope, run, change_request_ref)
         c = self._workflow.plan(scope, cycle_id, plan)
         for attempt in range(max_repairs + 1):
+            reason = _guard_reason()
+            if reason is not None:
+                return self._workflow.block(scope, cycle_id, reason=reason)
             for req in build_requests(c):
                 c = self._workflow.execute(scope, cycle_id, req)
             patch = build_patch(c) if attempt == 0 or repair_patch is None else repair_patch(c)
@@ -239,12 +270,20 @@ class MultiReviewerRunner:
                 message=f"cycle {cycle_id} round {c.round_number}",
                 intent_ref=f"commit:{cycle_id}:r{c.round_number}",
             )
+            reason = _guard_reason()
+            if reason is not None:
+                return self._workflow.block(scope, cycle_id, reason=reason)
             for req in test_requests(c):
                 c = self._workflow.execute(scope, cycle_id, req)
             c = self.run_review_round(scope, cycle_id)
             if c.phase == Phase.CODE_READY:
                 return c
             if attempt >= max_repairs:
+                if block_on_exhausted:
+                    return self._workflow.block(scope, cycle_id, reason="REPAIR_BUDGET_EXHAUSTED")
                 return c
+            reason = _guard_reason()
+            if reason is not None:
+                return self._workflow.block(scope, cycle_id, reason=reason)
             c = self._workflow.start_repair_round(scope, cycle_id)
         return c

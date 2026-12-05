@@ -557,10 +557,19 @@ def to_observation_records(
 ) -> list[dict[str, Any]]:
     """Emit AI-01 (`ObservationV1`) / AI-07 watch-compatible normalized records."""
     acq = _acquisition_status(result)
-    published_at = next(
-        (str(f.normalized_value) for f in result.fields if f.role == "published_at" and f.normalized_value),
-        None,
-    )
+    pub_values = [
+        str(f.normalized_value).strip()
+        for f in result.fields
+        if f.role == "published_at" and f.normalized_value and str(f.normalized_value).strip()
+    ]
+    published_at: str | None = None
+    if pub_values:
+        norm_instants: set[str] = set()
+        for pv in pub_values:
+            dt = _parse_utc(pv)
+            norm_instants.add(dt.astimezone(UTC).isoformat() if dt is not None else pv)
+        if len(norm_instants) == 1:
+            published_at = pub_values[0]
     valid_until = next(
         (str(f.normalized_value) for f in result.fields if f.role == "valid_until" and f.normalized_value),
         None,
@@ -695,20 +704,21 @@ _PUBLISHED_META_KEYS: frozenset[str] = frozenset(
         "publish_date",
         "published_time",
         "datepublished",
-        "date",
         "dc.date.issued",
         "dcterms.issued",
-        "datecreated",
+        "parsely-pub-date",
+        "citation_publication_date",
     }
 )
-_PUBLISHED_JSON_LD_KEYS: frozenset[str] = frozenset({"datePublished", "dateCreated", "publishedAt"})
+_PUBLISHED_JSON_LD_KEYS: frozenset[str] = frozenset({"datePublished", "publishedAt"})
 _PUBLISHED_TIME_CUE_RE = re.compile(
     r"(?i)(?:datepublished|published[\s_-]*(?:at|time|date)?|pubdate|publish[\s_-]*(?:date|time)|"
-    r"datecreated|release[\s_-]*date|公開日|公開日時|掲載日|発売日|投稿日)"
+    r"公開日|公開日時|掲載日|投稿日|発行日)"
 )
 _NON_PUBLISHED_TIME_RE = re.compile(
-    r"(?i)(?:updated|modified|datemodified|last[\s_-]*mod|valid[\s_-]*(?:until|from|through)|"
-    r"expir|fetched|retrieved|extracted|更新|最終更新|変更日|有効期限|取得日)"
+    r"(?i)(?:datecreated|created[\s_-]*(?:at|time|date)?|release[\s_-]*date|"
+    r"updated|modified|datemodified|last[\s_-]*mod|valid[\s_-]*(?:until|from|through)|"
+    r"expir|fetched|retrieved|extracted|作成日|発売日|更新|最終更新|変更日|有効期限|取得日)"
 )
 
 
@@ -845,7 +855,8 @@ def to_canonical_observation_snapshot(
         for n in parsed_tree.xpath("//head/title | //title | //h1")
         if _norm_ws("".join(n.itertext()))
     }
-    verified_published_at: str | None = None
+    verified_published_candidates: list[datetime] = []
+    published_at_ambiguous = False
 
     for f in extract_result.fields:
         loc_verified = False
@@ -1019,13 +1030,17 @@ def to_canonical_observation_snapshot(
         elif (
             f.role == "published_at"
             and f.normalized_value
-            and verified_published_at is None
             and is_server_acq
             and loc_verified
             and _text_matches_excerpt(located_text, str(f.normalized_value))
             and _verify_published_at_semantics(f.field_key, loc_dict, matched_node, located_text)
         ):
-            verified_published_at = str(f.normalized_value)
+            try:
+                parsed_pub = parse_utc_iso(str(f.normalized_value), field_name="published_at").astimezone(UTC)
+            except ChangeValidationError:
+                published_at_ambiguous = True
+            else:
+                verified_published_candidates.append(parsed_pub)
 
     if (extract_result.title or extract_result.main_text) and "article.main" not in seen_paths:
         main_stored = _norm_ws(extract_result.main_text[:1024])
@@ -1072,11 +1087,10 @@ def to_canonical_observation_snapshot(
         retrieved_dt if is_server_acq else parse_utc_iso(extract_result.extracted_at, field_name="extracted_at")
     )
     source_dt: datetime | None = None
-    if verified_published_at:
-        try:
-            source_dt = parse_utc_iso(verified_published_at, field_name="published_at")
-        except ChangeValidationError:
-            source_dt = None
+    if not published_at_ambiguous and verified_published_candidates:
+        distinct_instants = {dt.astimezone(UTC) for dt in verified_published_candidates}
+        if len(distinct_instants) == 1:
+            source_dt = next(iter(distinct_instants))
 
     return ChangeSnapshot(
         snapshot_id=snapshot_id or uuid7(),

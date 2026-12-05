@@ -3,6 +3,7 @@ import {
   type ApiClient,
   ApiClientError,
   makeIdempotencyKey,
+  type McpDiscoverResponse,
   type McpProviderItem,
   type SkillInstallationWire,
   type SkillReceiptWire,
@@ -40,6 +41,8 @@ export default function InstalledExtensionsPanel({
   const [upgradeToolsJson, setUpgradeToolsJson] = useState("");
   const [pinTarget, setPinTarget] = useState<McpProviderItem | null>(null);
   const [pinToolsJson, setPinToolsJson] = useState("");
+  const [mcpSecrets, setMcpSecrets] = useState<Record<string, string>>({});
+  const [mcpHeaders, setMcpHeaders] = useState<Record<string, string>>({});
 
   const refresh = useCallback(async () => {
     if (!authenticated) return;
@@ -65,7 +68,7 @@ export default function InstalledExtensionsPanel({
       );
       setReleaseMap(rels);
     } catch (err) {
-      if (!(err instanceof ApiClientError && err.status === 503)) {
+      if (!(err instanceof ApiClientError && (err.status === 503 || err.status === 404))) {
         errs.push(err instanceof ApiClientError ? `Skills: ${err.code}` : String(err));
       }
       setInstallations([]);
@@ -398,6 +401,54 @@ export default function InstalledExtensionsPanel({
     }
   }
 
+  async function discoverAndVerifyMcp(p: McpProviderItem) {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<McpDiscoverResponse>(
+        `/v1/mcp/providers/${encodeURIComponent(p.providerId)}/discover`,
+        { method: "POST" },
+      );
+      if (p.approvalStatus === "approved" && !p.pinnedTools.length) {
+        setPinTarget(p);
+        setPinToolsJson(JSON.stringify(res.tools, null, 2));
+      }
+      setActionMsg(
+        `${p.providerId}: Discovery 完了 (${res.toolCount}件) / pinnedSchema一致=${String(res.matchesPinnedSchema)}`,
+      );
+      await refresh();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function bindMcpSecret(p: McpProviderItem) {
+    const rawSecret = (mcpSecrets[p.providerId] ?? "").trim();
+    if (!rawSecret) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const hdr = (mcpHeaders[p.providerId] ?? "").trim();
+      await apiFetch(`/v1/mcp/providers/${encodeURIComponent(p.providerId)}/credentials`, {
+        method: "POST",
+        headers: { "Idempotency-Key": makeIdempotencyKey("mcp-cred") },
+        body: JSON.stringify({
+          secret: rawSecret,
+          headerName: hdr || undefined,
+        }),
+      });
+      setMcpSecrets((prev) => ({ ...prev, [p.providerId]: "" }));
+      setActionMsg(`${p.providerId} の資格情報を Vault に暗号化保存しました。有効化を実行してください。`);
+      await refresh();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function submitMcpUpgrade() {
     if (!upgradeTarget) return;
     setBusy(true);
@@ -593,6 +644,11 @@ export default function InstalledExtensionsPanel({
                         {p.installed ? "installed" : "revoked"}
                       </span>{" "}
                       <span className={p.enabled ? "badge ok" : "badge warn"}>{p.effectiveState}</span>{" "}
+                      {p.executionReadiness && (
+                        <span className={p.executionReadiness === "ready" ? "badge ok" : "badge warn"}>
+                          readiness:{p.executionReadiness}
+                        </span>
+                      )}{" "}
                       <span className={p.connected ? "badge ok" : "badge warn"}>
                         {p.connected ? "connected" : p.authState}
                       </span>
@@ -650,6 +706,16 @@ export default function InstalledExtensionsPanel({
                           onClick={() => void mcpAction(p, "enable")}
                         >
                           有効化
+                        </button>
+                      )}
+                      {p.installed && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={busy}
+                          onClick={() => void discoverAndVerifyMcp(p)}
+                        >
+                          Discover / Verify
                         </button>
                       )}
                       {p.enabled && (
@@ -716,6 +782,38 @@ export default function InstalledExtensionsPanel({
                     <div className="muted">
                       Pinned Tools: {p.pinnedTools.map((t) => `${t.alias} [${t.riskClass}]`).join(", ")}
                     </div>
+                  )}
+                  {(p.authMode === "bearer" || p.authMode === "api_key_header") && p.installed && (
+                    <form
+                      className="inline-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void bindMcpSecret(p);
+                      }}
+                    >
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        placeholder={`MCP ${p.authMode} secret (Vault暗号化保存)`}
+                        value={mcpSecrets[p.providerId] ?? ""}
+                        onChange={(e) =>
+                          setMcpSecrets((prev) => ({ ...prev, [p.providerId]: e.target.value }))
+                        }
+                      />
+                      {p.authMode === "api_key_header" && (
+                        <input
+                          type="text"
+                          placeholder="Header (e.g. X-Api-Key)"
+                          value={mcpHeaders[p.providerId] ?? "X-Api-Key"}
+                          onChange={(e) =>
+                            setMcpHeaders((prev) => ({ ...prev, [p.providerId]: e.target.value }))
+                          }
+                        />
+                      )}
+                      <button type="submit" disabled={busy || !(mcpSecrets[p.providerId] ?? "").trim()}>
+                        Bind MCP Secret (Vault)
+                      </button>
+                    </form>
                   )}
                 </li>
               ))}

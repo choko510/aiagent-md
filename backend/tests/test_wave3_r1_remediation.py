@@ -93,8 +93,8 @@ def test_t01_device_tool_surface_alignment_across_runtime_model_and_tool_gateway
     class _MinConn:
         def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _MinResult:
             del params
-            if "SELECT profile_code, workspace_id FROM agent.tasks" in sql:
-                return _MinResult({"profile_code": "development", "workspace_id": WS_A})
+            if "SELECT profile_code, workspace_id" in sql and "FROM agent.tasks" in sql:
+                return _MinResult({"profile_code": "development", "workspace_id": WS_A, "expired": False})
             if "SELECT workspace_id FROM agent.tasks" in sql:
                 return _MinResult({"workspace_id": WS_A})
             return _MinResult(None)

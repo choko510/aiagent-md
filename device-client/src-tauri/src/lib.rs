@@ -54,6 +54,7 @@ struct UiJournalEntry {
 #[serde(rename_all = "camelCase")]
 struct UiSnapshot {
     mode: &'static str,
+    build_channel: &'static str,
     connection: &'static str,
     phase: &'static str,
     server_endpoint: String,
@@ -87,6 +88,7 @@ struct UiSessionBootstrap {
 struct UiState {
     scope: Scope,
     server_endpoint: String,
+    ca_pin_sha256: Option<String>,
     journal_path: PathBuf,
     phase: ConnectionPhase,
     policy: LocalPolicy,
@@ -186,6 +188,7 @@ impl UiState {
             Err(err) => Self {
                 scope: simulator_scope(),
                 server_endpoint: "未接続".into(),
+                ca_pin_sha256: None,
                 journal_path: PathBuf::new(),
                 phase: ConnectionPhase::Unpaired,
                 policy: LocalPolicy::default(),
@@ -233,6 +236,7 @@ impl UiState {
                 Self {
                     scope,
                     server_endpoint: "未接続".into(),
+                    ca_pin_sha256: None,
                     journal_path: path.to_path_buf(),
                     phase: if rec.revoked {
                         ConnectionPhase::Revoked
@@ -262,6 +266,7 @@ impl UiState {
                 Self {
                     scope,
                     server_endpoint: "未接続".into(),
+                    ca_pin_sha256: None,
                     journal_path: path.to_path_buf(),
                     phase: ConnectionPhase::Unpaired,
                     policy,
@@ -431,6 +436,112 @@ impl UiState {
         self.persist_control()
     }
 
+    fn configure_connection(
+        &mut self,
+        endpoint: String,
+        ca_pin_sha256: String,
+    ) -> Result<(), String> {
+        if self.revoked || self.init_error.is_some() {
+            return Err("DEVICE_REVOKED_OR_UNAVAILABLE".into());
+        }
+        let ep = endpoint.trim().to_string();
+        if !ep.starts_with("wss://")
+            || ep.len() <= "wss://".len()
+            || ep.chars().any(char::is_whitespace)
+        {
+            return Err("INVALID_WSS_ENDPOINT".into());
+        }
+        let pin = ca_pin_sha256.trim().to_ascii_lowercase();
+        let parsed_pin = if pin.is_empty() {
+            None
+        } else if pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(pin)
+        } else {
+            return Err("INVALID_CA_PIN_SHA256".into());
+        };
+        self.server_endpoint = ep.clone();
+        self.ca_pin_sha256 = parsed_pin;
+        self.audit
+            .push(format!("DEV_CONNECTION_CONFIGURED: endpoint={ep}"));
+        self.persist_control()
+    }
+
+    fn configure_local_policy(
+        &mut self,
+        allowed_desktop_apps: Vec<String>,
+        allowed_browser_origins: Vec<String>,
+        allow_mock_build: bool,
+        allow_mock_android: bool,
+    ) -> Result<(), String> {
+        if self.stopped || self.revoked || self.init_error.is_some() {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        let mut next_policy = LocalPolicy::default();
+        for app in allowed_desktop_apps {
+            let trimmed = app.trim();
+            if !trimmed.is_empty() {
+                next_policy.allow_desktop(trimmed).map_err(str::to_string)?;
+            }
+        }
+        for origin in allowed_browser_origins {
+            let trimmed = origin.trim();
+            if !trimmed.is_empty() {
+                next_policy
+                    .allow_browser_origin(trimmed)
+                    .map_err(str::to_string)?;
+            }
+        }
+        next_policy.allow_mock_build = allow_mock_build;
+        next_policy.allow_mock_android = allow_mock_android;
+        self.policy = next_policy;
+        self.audit.push(format!(
+            "LOCAL_POLICY_UPDATED: apps={} origins={} build={} android={}",
+            self.policy.desktop_apps.len(),
+            self.policy.browser_origins.len(),
+            self.policy.allow_mock_build,
+            self.policy.allow_mock_android
+        ));
+        self.persist_control()
+    }
+
+    fn disconnect_local(&mut self) -> Result<(), String> {
+        if self.init_error.is_some() {
+            return Err("JOURNAL_UNAVAILABLE".into());
+        }
+        self.agent = None;
+        self.pending_admitted = None;
+        self.paused = true;
+        if !self.revoked {
+            self.phase = if self.server_endpoint == "未接続" {
+                ConnectionPhase::Unpaired
+            } else {
+                ConnectionPhase::PairedOffline
+            };
+        }
+        self.audit
+            .push("LOCAL_DISCONNECT: 開発用セッション切断".into());
+        self.persist_control()
+    }
+
+    fn unpair_local(&mut self) -> Result<(), String> {
+        if self.init_error.is_some() {
+            return Err("JOURNAL_UNAVAILABLE".into());
+        }
+        self.agent = None;
+        self.pending_admitted = None;
+        self.target_windows.clear();
+        self.grant_expires_at_ms = None;
+        self.server_endpoint = "未接続".into();
+        self.ca_pin_sha256 = None;
+        self.paused = true;
+        if !self.revoked {
+            self.phase = ConnectionPhase::Unpaired;
+        }
+        self.audit
+            .push("LOCAL_UNPAIR: デバイスペアリング解除".into());
+        self.persist_control()
+    }
+
     fn pair_cloud(
         &mut self,
         config: CloudPairingConfig,
@@ -552,6 +663,7 @@ impl UiState {
             .count();
         UiSnapshot {
             mode: "LOCAL_MOCK_ONLY",
+            build_channel: "DEVELOPMENT_UNSIGNED",
             connection: if self.revoked {
                 "REVOKED"
             } else if self.init_error.is_some() {
@@ -768,6 +880,65 @@ fn perform_local_action(
     Ok(guard.snapshot())
 }
 
+#[tauri::command]
+fn configure_connection(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+    endpoint: String,
+    ca_pin_sha256: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.configure_connection(endpoint, ca_pin_sha256)?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn configure_local_policy(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+    allowed_desktop_apps: Vec<String>,
+    allowed_browser_origins: Vec<String>,
+    allow_mock_build: bool,
+    allow_mock_android: bool,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.configure_local_policy(
+        allowed_desktop_apps,
+        allowed_browser_origins,
+        allow_mock_build,
+        allow_mock_android,
+    )?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn disconnect_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.disconnect_local()?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn unpair_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.unpair_local()?;
+    Ok(guard.snapshot())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(Mutex::new(UiState::open_default()))
@@ -780,6 +951,10 @@ pub fn run() {
             revoke_local,
             confirm_unknown_intent,
             recover_legacy_stop,
+            configure_connection,
+            configure_local_policy,
+            disconnect_local,
+            unpair_local,
             pair_cloud,
             perform_local_action
         ])
@@ -1032,5 +1207,67 @@ mod tests {
                 .unwrap_err(),
             "CANNOT_RECOVER_REVOKED_DEVICE"
         );
+    }
+
+    #[test]
+    fn dev_connection_policy_disconnect_and_unpair_maintain_fail_closed_guarantees() {
+        let dir = TempDir::new();
+        let mut state = UiState::open_in(&dir.path().join("journal.db"));
+        let initial = state.snapshot();
+        assert_eq!(initial.build_channel, "DEVELOPMENT_UNSIGNED");
+
+        assert_eq!(
+            state
+                .configure_connection("http://insecure.local".into(), String::new())
+                .unwrap_err(),
+            "INVALID_WSS_ENDPOINT"
+        );
+        state
+            .configure_connection("wss://dev-gateway.local:8443/ws".into(), "a".repeat(64))
+            .unwrap();
+        let configured = state.snapshot();
+        assert_eq!(
+            configured.server_endpoint,
+            "wss://dev-gateway.local:8443/ws"
+        );
+        assert!(!configured.cloud_authorized);
+        assert!(!configured.real_device_io_enabled);
+
+        assert!(state
+            .configure_local_policy(
+                vec!["notepad.exe".into()],
+                vec!["javascript:alert(1)".into()],
+                false,
+                false,
+            )
+            .is_err());
+        state
+            .configure_local_policy(
+                vec!["notepad.exe".into()],
+                vec!["https://app.example".into()],
+                true,
+                false,
+            )
+            .unwrap();
+        let with_policy = state.snapshot();
+        assert_eq!(
+            with_policy.active_permissions.allowed_desktop_apps,
+            vec!["notepad.exe".to_string()]
+        );
+        assert_eq!(
+            with_policy.active_permissions.allowed_browser_origins,
+            vec!["https://app.example".to_string()]
+        );
+
+        state.disconnect_local().unwrap();
+        let disconnected = state.snapshot();
+        assert_eq!(disconnected.phase, "PAIRED_OFFLINE");
+        assert!(disconnected.paused);
+
+        state.unpair_local().unwrap();
+        let unpaired = state.snapshot();
+        assert_eq!(unpaired.phase, "UNPAIRED");
+        assert_eq!(unpaired.server_endpoint, "未接続");
+        assert!(!unpaired.cloud_authorized);
     }
 }

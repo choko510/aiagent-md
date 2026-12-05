@@ -147,7 +147,7 @@ def _query_watch_runner_status(get_db: Callable[[], Database]) -> dict[str, Any]
             }
         with db.conn() as c:
             row = c.execute(
-                "SELECT mode, (last_heartbeat_at >= now() - interval '30 seconds') AS fresh"
+                "SELECT mode, last_error, (last_heartbeat_at >= now() - interval '30 seconds') AS fresh"
                 " FROM agent.event_worker_health"
                 " WHERE worker_id LIKE 'watch-runner:%%'"
                 " ORDER BY last_heartbeat_at DESC LIMIT 1"
@@ -169,11 +169,15 @@ def _query_watch_runner_status(get_db: Callable[[], Database]) -> dict[str, Any]
                     "observationCollectorWired": False,
                 }
             if m == "degraded":
+                from aiagent_core.logging import redact as redact_secrets
+
+                err_val = redact_secrets(str(row["last_error"]))[:128] if row.get("last_error") else None
                 return {
                     "autoWired": False,
                     "reason": "WATCH_RUNNER_DEGRADED",
                     "schedulerRunning": True,
                     "observationCollectorWired": False,
+                    "lastError": err_val,
                 }
         return {
             "autoWired": False,
@@ -224,6 +228,7 @@ def build_change_router(
                 "reason": str(res.get("reason") or "WATCH_RUNNER_NOT_WIRED"),
                 "schedulerRunning": bool(res.get("schedulerRunning", False)),
                 "observationCollectorWired": bool(res.get("observationCollectorWired", False)),
+                "lastError": res.get("lastError"),
             }
         if isinstance(res, tuple):
             flag = bool(res[0])
@@ -264,6 +269,8 @@ def build_change_router(
         out["observationCollectorWired"] = bool(wiring["observationCollectorWired"])
         out["autoWatchDispatchWired"] = wired
         out["watchDispatchReason"] = str(wiring["reason"])
+        if wiring.get("lastError"):
+            out["watchDispatchLastError"] = str(wiring["lastError"])
         out["mode"] = "auto_watch_dispatch" if wired else "preview_and_rebaseline_only"
         return out
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import ConfirmDialog, { type ConfirmRequest } from "./ConfirmDialog";
 import {
   ApiClientError,
   type GeneratedArtifactCapabilities,
@@ -135,6 +136,7 @@ export default function ArtifactGeneratorPanel({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmReq, setConfirmReq] = useState<ConfirmRequest | null>(null);
 
   useEffect(() => {
     if (seedImageArtifactId) {
@@ -282,7 +284,7 @@ export default function ArtifactGeneratorPanel({
     }
   };
 
-  const handleRevisePptxSlide = async () => {
+  const executeRevisePptxSlide = async (confirmOverwrite: boolean) => {
     if (!selected) return;
     setBusy(true);
     setError(null);
@@ -295,6 +297,10 @@ export default function ArtifactGeneratorPanel({
           method: "POST",
           body: JSON.stringify({
             schemaVersion: "1.0",
+            editMode: "plan_regeneration",
+            expectedParentSha256: selected.artifact.sha256,
+            requireOverwriteApproval: true,
+            confirmOverwrite,
             instruction: reviseNote.trim() || undefined,
             slideUpdates: [
               {
@@ -320,10 +326,26 @@ export default function ArtifactGeneratorPanel({
       setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
     } finally {
       setBusy(false);
+      setConfirmReq(null);
     }
   };
 
-  const handleRevisePlan = async () => {
+  const handleRevisePptxSlide = () => {
+    if (!selected) return;
+    setConfirmReq({
+      requestId: `revise-slide-${selected.artifact.artifactId}-${Date.now()}`,
+      title: "同名ファイルでのPlan再生成を確認",
+      summary: `親Artifact (${selected.artifact.fileName}, SHA-256: ${selected.artifact.sha256.slice(0, 12)}…) から新版を再生成します。`,
+      details: [
+        { label: "方式", value: "plan_regeneration (バイナリ直接編集ではありません)" },
+        { label: "対象スライド", value: `#${slideNum}` },
+      ],
+      confirmLabel: "承認して再生成",
+      onConfirm: () => executeRevisePptxSlide(true),
+    });
+  };
+
+  const executeRevisePlan = async (confirmOverwrite: boolean) => {
     if (!selected) return;
     setBusy(true);
     setError(null);
@@ -337,6 +359,10 @@ export default function ArtifactGeneratorPanel({
           method: "POST",
           body: JSON.stringify({
             schemaVersion: "1.0",
+            editMode: "plan_regeneration",
+            expectedParentSha256: selected.artifact.sha256,
+            requireOverwriteApproval: true,
+            confirmOverwrite,
             fileName: reviseFileName.trim() || undefined,
             instruction: reviseNote.trim() || undefined,
             plan: parsed,
@@ -354,7 +380,28 @@ export default function ArtifactGeneratorPanel({
       setError(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
     } finally {
       setBusy(false);
+      setConfirmReq(null);
     }
+  };
+
+  const handleRevisePlan = () => {
+    if (!selected) return;
+    const nextName = reviseFileName.trim() || selected.artifact.fileName;
+    if (nextName === selected.artifact.fileName) {
+      setConfirmReq({
+        requestId: `revise-plan-${selected.artifact.artifactId}-${Date.now()}`,
+        title: "同名ファイルでのPlan再生成を確認",
+        summary: `親Artifact (${selected.artifact.fileName}, SHA-256: ${selected.artifact.sha256.slice(0, 12)}…) と同じファイル名で新版をPlan再生成します。`,
+        details: [
+          { label: "方式", value: "plan_regeneration (round-trip直接編集未対応)" },
+          { label: "出力ファイル名", value: nextName },
+        ],
+        confirmLabel: "承認して再生成",
+        onConfirm: () => executeRevisePlan(true),
+      });
+      return;
+    }
+    void executeRevisePlan(false);
   };
 
   const handleRevoke = async (artifactId: string) => {
@@ -632,6 +679,7 @@ export default function ArtifactGeneratorPanel({
           </div>
         </div>
       )}
+      <ConfirmDialog request={confirmReq} busy={busy} onClose={() => setConfirmReq(null)} />
     </div>
   );
 }

@@ -15,6 +15,7 @@ import json
 import os
 import ssl
 import threading
+import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from hashlib import sha256
@@ -198,6 +199,16 @@ class _HybridCatalogAndWebPort:
         self._require_proxy = require_proxy
         self._last_fetched: dict[str, tuple[str, int, str, bool]] = {}
 
+    @staticmethod
+    def _bounded_put(mapping: dict[Any, Any], key: Any, value: Any, *, max_entries: int = 256) -> None:
+        if key in mapping:
+            mapping[key] = value
+            return
+        while len(mapping) >= max_entries:
+            oldest = next(iter(mapping))
+            mapping.pop(oldest, None)
+        mapping[key] = value
+
     def pop_last_fetched(self, session_id: str) -> tuple[str, int, str, bool] | None:
         return self._last_fetched.pop(session_id, None)
 
@@ -279,7 +290,7 @@ class _HybridCatalogAndWebPort:
             resp = self._catalog.get(url, FixtureResponse(404))
         else:
             resp = await self._do_web_request(session_id, url)
-        self._last_fetched[session_id] = (url, resp.status, resp.html, resp.truncated)
+        self._bounded_put(self._last_fetched, session_id, (url, resp.status, resp.html, resp.truncated))
         return resp
 
     async def submit_form(
@@ -292,7 +303,7 @@ class _HybridCatalogAndWebPort:
             q = f"{parts.query}&{encoded}" if (parts.query and encoded) else (encoded or parts.query)
             target_url = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", q, ""))
             resp = await self._do_web_request(session_id, target_url, method="GET")
-            self._last_fetched[session_id] = (target_url, resp.status, resp.html, resp.truncated)
+            self._bounded_put(self._last_fetched, session_id, (target_url, resp.status, resp.html, resp.truncated))
             return resp
         body = urlencode(fields).encode("utf-8")
         resp = await self._do_web_request(
@@ -302,7 +313,7 @@ class _HybridCatalogAndWebPort:
             request_body=body,
             content_type="application/x-www-form-urlencoded",
         )
-        self._last_fetched[session_id] = (url, resp.status, resp.html, resp.truncated)
+        self._bounded_put(self._last_fetched, session_id, (url, resp.status, resp.html, resp.truncated))
         return resp
 
 
@@ -319,6 +330,8 @@ def _storage_aad(authority: Authority, session_id: str) -> bytes:
 
 class BrowserSessionExecutor:
     """Browser executor enforcing PostgresFencePort + ApprovalPort + PlaywrightBrowserWorker + encrypted storageState."""
+
+    _bounded_put = staticmethod(_HybridCatalogAndWebPort._bounded_put)
 
     def __init__(
         self,
@@ -380,6 +393,7 @@ class BrowserSessionExecutor:
         )
         # Task-scoped session tracking keyed by (tenant_id, owner_user_id, task_id).
         self._task_sessions: dict[tuple[str, str, str], tuple[str, Authority]] = {}
+        self._last_activity_mono: float = time.monotonic()
         self._bg_lock = threading.Lock()
         self._bg_loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
@@ -444,6 +458,16 @@ class BrowserSessionExecutor:
             mgr = self._live_observer
             if mgr is None:
                 return {"available": False, "hasSession": False, "reason": "LIVE_PRODUCER_UNAVAILABLE", "tabs": []}
+            worker_pages = getattr(self._worker, "_pages", None)
+            if isinstance(worker_pages, dict) and session_id not in worker_pages:
+                if mgr.knows_session(session_id):
+                    mgr.revoke_session(session_id, reason="BROWSER_WORKER_SESSION_MISSING")
+                return {
+                    "available": False,
+                    "hasSession": False,
+                    "reason": "BROWSER_WORKER_SESSION_MISSING",
+                    "tabs": [],
+                }
             info = mgr.session_info(session_id)
             if info is None or not info.get("hasSession"):
                 return {
@@ -709,6 +733,35 @@ class BrowserSessionExecutor:
             loop.call_soon_threadsafe(loop.stop)
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
+        self._web_port._last_fetched.clear()
+        self._task_sessions.clear()
+        active_map = self.context.get("__active_effect_key__")
+        self.context.clear()
+        if isinstance(active_map, dict):
+            active_map.clear()
+        self.context["__active_effect_key__"] = {}
+
+    def touch_activity(self) -> None:
+        self._last_activity_mono = time.monotonic()
+
+    async def shutdown_if_idle(self, *, max_idle_s: float = 0.0) -> bool:
+        """Shut down the browser process when no active sessions or live viewers exist."""
+        # Prune closed entries so terminated sessions never pin the browser process alive.
+        for sid in [k for k, entry in self._service._entries.items() if entry.state is State.CLOSED]:
+            self._service._entries.pop(sid, None)
+        if any(entry.state is not State.CLOSED for entry in self._service._entries.values()):
+            return False
+        if self._live_observer is not None:
+            for sid in list(self._live_observer._sessions):
+                info = self._live_observer.session_info(sid)
+                if info is not None and int(info.get("activeViewers") or 0) > 0:
+                    return False
+        if max_idle_s > 0.0 and (time.monotonic() - self._last_activity_mono) < max_idle_s:
+            return False
+        fn = getattr(self._worker, "shutdown_if_idle", None)
+        if not callable(fn):
+            return False
+        return bool(await self._on_persistent_loop(fn()))
 
     def destination(self) -> Destination | None:
         return None
@@ -875,6 +928,7 @@ class BrowserSessionExecutor:
         db_gen = int(status_row["generation"])
         if (
             status_row["state"] == "ACTIVE"
+            and status_row.get("mode", "AGENT") == "AGENT"
             and db_gen > svc_gen
             and svc_state in (State.PAUSED, State.NEEDS_LOGIN, State.ACTIVE)
         ):
@@ -884,6 +938,13 @@ class BrowserSessionExecutor:
                 if enc is not None:
                     raw_plain = self._decrypt_storage(enc, authority, session_id)
                     await self._worker.restore_storage_state(session_id, json.loads(raw_plain))  # type: ignore[attr-defined]
+                    if self._live_observer is not None:
+                        self._live_observer.attach_session(
+                            session_id,
+                            state=State.ACTIVE,
+                            mode="AGENT",
+                            session_generation=db_gen,
+                        )
 
     def _encrypt_storage(
         self, state_dict: dict[str, Any], authority: Authority, session_id: str
@@ -967,7 +1028,11 @@ class BrowserSessionExecutor:
         return self.artifact_sink(ctx, snap)
 
     async def execute(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
-        return await self._on_persistent_loop(self._execute_on_loop(effect_key, args, permit))
+        self.touch_activity()
+        try:
+            return await self._on_persistent_loop(self._execute_on_loop(effect_key, args, permit))
+        finally:
+            self.touch_activity()
 
     async def _execute_on_loop(self, effect_key: str, args: dict[str, Any], permit: str | None) -> dict[str, Any]:
         ctx = self.context.get(effect_key)

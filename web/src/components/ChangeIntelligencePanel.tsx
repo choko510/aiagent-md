@@ -173,13 +173,14 @@ export default function ChangeIntelligencePanel({
           <div className="preview-box" data-testid="change-watch-detail">
             <div>
               <strong>Watch:</strong> {detail.watch.watchId} (rev {detail.watch.revision},{" "}
-              {detail.watch.active ? "稼働中" : "停止中"}) / 次回実行:{" "}
+              {detail.watch.lifecycleState ?? (detail.watch.active ? "稼働中" : "停止中")}) / 次回実行:{" "}
               {detail.watch.nextRunUtc ?? "なし"}
             </div>
             <div className="muted">
               配信配線: {detail.autoWatchDispatchWired ? "自動Watch稼働中" : "プレビュー/再設定のみ"} (
               {detail.mode ?? "preview_and_rebaseline_only"}
-              {detail.watchDispatchReason ? ` / ${detail.watchDispatchReason}` : ""})
+              {detail.watchDispatchReason ? ` / ${detail.watchDispatchReason}` : ""}
+              {detail.watchDispatchLastError ? ` / ${detail.watchDispatchLastError}` : ""})
               {" · "}profile={detail.watch.profileCode ?? "default"}
               {" · "}autoDispatch={String(Boolean(detail.watch.autoDispatchEnabled))}
               {detail.watch.targetUrl ? ` · URL=${detail.watch.targetUrl}` : ""}
@@ -190,7 +191,7 @@ export default function ChangeIntelligencePanel({
             <div>
               <strong>最終成功観測:</strong>{" "}
               {detail.lastSuccessfulObservation
-                ? `${detail.lastSuccessfulObservation.observedAt ?? detail.lastSuccessfulObservation.evaluatedAt} (${detail.lastSuccessfulObservation.outcome})`
+                ? `${detail.lastSuccessfulObservation.observedAt ?? detail.lastSuccessfulObservation.evaluatedAt} (${detail.lastSuccessfulObservation.outcome}) / 公開時刻=${detail.lastSuccessfulObservation.sourceAt ?? "不明"}`
                 : "未観測"}
             </div>
             <div>

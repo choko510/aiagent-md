@@ -877,6 +877,23 @@ class DefaultObservationProjectionAdapter:
         observed_at = parse_utc_iso(str(raw_obs), field_name="observedAt") if raw_obs else retrieved_at
         raw_src = merged.get("publishedAt") or first.get("publishedAt") or merged.get("sourceAt")
         source_at = parse_utc_iso(str(raw_src), field_name="sourceAt") if raw_src else None
+        if source_at is None and eff_prov == "SERVER_OBSERVATION":
+            pub_candidates: list[datetime] = []
+            for rec in records:
+                if (
+                    str(rec.get("role") or "").strip().lower() == "published_at"
+                    and str(rec.get("valueState") or "").strip().lower() in ("ok", "valid")
+                    and rec.get("value") is not None
+                    and bool(rec.get("verifiedLocator", False))
+                    and bool(rec.get("verifiedAcquisition", False))
+                ):
+                    try:
+                        pub_candidates.append(parse_utc_iso(str(rec["value"]), field_name="published_at"))
+                    except ChangeValidationError:
+                        pass
+            distinct_pubs = {dt.isoformat() for dt in pub_candidates}
+            if len(distinct_pubs) == 1:
+                source_at = pub_candidates[0]
         source_url = redact_source_url(
             str(merged.get("sourceUrlSanitized") or first.get("sourceUrlSanitized") or merged.get("sourceUrl") or "")
         )
@@ -940,13 +957,32 @@ class DefaultObservationProjectionAdapter:
             if value_state not in ("ok", "valid") or raw_val is None:
                 err_reason = err_reason or str(rec.get("unknownReason") or "WEX_FIELD_UNKNOWN")
                 continue
-            if role in ("price", "amount") or field_key.startswith("price"):
+            if role in ("price", "amount", "total_price", "item_price", "unit_price") or field_key.startswith("price"):
                 curr = str(rec.get("currency") or series_key.currency).upper()
+                cond_raw = str(rec.get("condition") or "").strip().lower()
+                raw_tm = rec.get("taxMode")
+                if raw_tm in ("included", "excluded", "unknown"):
+                    tax_mode: TaxMode = raw_tm
+                elif cond_raw == "tax_excluded":
+                    tax_mode = "excluded"
+                elif cond_raw == "tax_unknown":
+                    tax_mode = "unknown"
+                else:
+                    tax_mode = "included"
+                p_role = (
+                    role
+                    if role in ("total_price", "item_price", "unit_price")
+                    else (str(rec["priceRole"]).strip() if rec.get("priceRole") else None)
+                )
+                raw_qty = rec.get("quantity")
+                qty = int(raw_qty) if isinstance(raw_qty, int) and not isinstance(raw_qty, bool) else None
                 try:
-                    money = parse_money_value(raw_val, curr, tax_mode="included")
+                    money = parse_money_value(raw_val, curr, tax_mode=tax_mode, price_role=p_role, quantity=qty)
                     fields.append(
                         FieldObservation(
-                            field_path="price.current" if field_key in ("price", "amount") else field_key,
+                            field_path="price.current"
+                            if field_key in ("price", "amount", "total_price", "item_price", "unit_price")
+                            else field_key,
                             kind="price",
                             value=money,
                             status="valid",

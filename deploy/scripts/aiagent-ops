@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 "$HERE/aiagent-ops.py" "$@"
+elif command -v python >/dev/null 2>&1; then
+  exec python "$HERE/aiagent-ops.py" "$@"
+else
+  echo "aiagent-ops: python3 is required" >&2
+  exit 2
+fi

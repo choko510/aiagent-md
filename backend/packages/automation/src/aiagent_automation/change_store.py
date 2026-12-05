@@ -968,7 +968,7 @@ class PostgresChangeStore:
         from aiagent_core.notifications import _format_intent_row
 
         from .change_adapters import redact_source_url
-        from .watch import DailyWatch, next_daily
+        from .watch import DailyWatch, next_watch_run
 
         bounded = max(1, min(limit, 100))
         eval_now = now or datetime.now(UTC)
@@ -984,6 +984,13 @@ class PostgresChangeStore:
             if wrow is None:
                 return None
 
+            src_cfg = dict(wrow.get("source_config_json") or {})
+            lifecycle = str(src_cfg.get("lifecycleState") or ("active" if bool(wrow["active"]) else "paused"))
+            exp_dt = (
+                parse_utc_iso(str(src_cfg["expiresAt"]), field_name="expiresAt") if src_cfg.get("expiresAt") else None
+            )
+            iv_raw = src_cfg.get("intervalMinutes")
+            iv_m = int(iv_raw) if isinstance(iv_raw, int) and not isinstance(iv_raw, bool) else None
             dw = DailyWatch(
                 watch_id=str(wrow["watch_id"]),
                 tenant_id=tenant_id,
@@ -994,7 +1001,9 @@ class PostgresChangeStore:
                 start_utc=wrow["start_utc"].isoformat().replace("+00:00", "Z"),
                 max_occurrences=int(wrow["max_occurrences"]),
             )
-            next_run = next_daily(dw, eval_now) if bool(wrow["active"]) else None
+            next_run = (
+                next_watch_run(dw, eval_now, interval_minutes=iv_m, expires_at=exp_dt) if bool(wrow["active"]) else None
+            )
 
             brows = c.execute(
                 "SELECT * FROM agent.watch_change_baselines"
@@ -1045,13 +1054,14 @@ class PostgresChangeStore:
                 "watch": {
                     "watchId": str(wrow["watch_id"]),
                     "active": bool(wrow["active"]),
+                    "lifecycleState": lifecycle,
                     "revision": int(wrow["revision"]),
                     "timezoneId": str(wrow.get("timezone_id") or "UTC"),
                     "localHour": int(wrow.get("local_hour", 9)),
                     "localMinute": int(wrow.get("local_minute", 0)),
                     "nextRunUtc": next_run.isoformat() if next_run else None,
                     "targetUrl": redact_source_url(wrow.get("target_url")),
-                    "sourceConfig": dict(wrow.get("source_config_json") or {}),
+                    "sourceConfig": src_cfg,
                     "extractionSpec": dict(wrow.get("extraction_spec_json") or {}),
                     "changePolicy": dict(wrow.get("change_policy_json") or {}),
                     "notificationBindingIds": [str(x) for x in (wrow.get("notification_binding_ids_json") or [])],

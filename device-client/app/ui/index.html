@@ -23,7 +23,7 @@
           <h1>デバイスの管理</h1>
           <p class="sub">ローカルPCへの操作は、Cloud承認・StartPermit・ローカル同意が揃うまで開始されません。</p>
         </div>
-        <span id="mode-badge" class="mode">SIMULATOR</span>
+        <span id="mode-badge" class="mode">SIMULATOR · DEVELOPMENT_UNSIGNED</span>
       </header>
 
       <section class="hero card">
@@ -45,8 +45,20 @@
           <button id="perform" disabled title="未接続かつ未承認のため操作できません">デバイス操作（無効）</button>
           <button id="pause" class="secondary" disabled>一時停止 (Pause)</button>
           <button id="resume" class="secondary" disabled>再開 (Resume)</button>
+          <button id="disconnect" class="secondary" disabled>切断 (Disconnect)</button>
+          <button id="unpair" class="secondary" disabled>ペアリング解除 (Unpair)</button>
           <button id="stop" class="danger" disabled>ローカル緊急停止</button>
           <button id="revoke" class="secondary" disabled>端末を恒久無効化</button>
+        </div>
+        <div class="actions">
+          <input id="cfg-endpoint" type="text" placeholder="wss://gateway.local:8443/ws" aria-label="接続先WSSエンドポイント" />
+          <input id="cfg-pin" type="text" placeholder="CA Pin SHA-256 (64 hex, 任意)" aria-label="CA Pin SHA-256" />
+          <button id="save-conn" class="secondary" disabled>接続設定を保存</button>
+        </div>
+        <div class="actions">
+          <input id="cfg-apps" type="text" placeholder="許可アプリ (例: notepad.exe)" aria-label="許可デスクトップアプリ" />
+          <input id="cfg-origins" type="text" placeholder="許可Origin (例: https://app.example)" aria-label="許可ブラウザOrigin" />
+          <button id="save-policy" class="secondary" disabled>ローカル許可リスト保存</button>
         </div>
       </section>
 

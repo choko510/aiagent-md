@@ -701,6 +701,164 @@ def mark_notification_read(db: Database, *, tenant_id: str, user_id: str, notifi
         return _format_intent_row(upd)
 
 
+def list_notification_attempts(
+    db: Database,
+    *,
+    tenant_id: str,
+    user_id: str,
+    notification_id: str,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Return owner-scoped delivery attempts for a notification (never exposes send_token or secrets)."""
+    bounded = max(1, min(limit, 50))
+    with db.tx(tenant=tenant_id) as c:
+        parent = c.execute(
+            "SELECT 1 FROM agent.notification_intents WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+            (tenant_id, notification_id, user_id),
+        ).fetchone()
+        if parent is None:
+            raise NotificationError("NOTIFICATION_NOT_FOUND", http_status=404)
+        rows = c.execute(
+            "SELECT id, intent_id, binding_id, attempt_no, claimed_lease_epoch, disposition,"
+            " provider_receipt_ref, error_code, permit_issued_at, started_at, finished_at"
+            " FROM agent.notification_attempts"
+            " WHERE tenant_id=%s AND intent_id=%s ORDER BY attempt_no DESC LIMIT %s",
+            (tenant_id, notification_id, bounded),
+        ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "intentId": str(r["intent_id"]),
+                "bindingId": str(r["binding_id"]),
+                "attemptNo": int(r["attempt_no"]),
+                "claimedLeaseEpoch": int(r["claimed_lease_epoch"]),
+                "disposition": str(r["disposition"]),
+                "providerReceiptRef": r["provider_receipt_ref"],
+                "errorCode": r["error_code"],
+                "permitIssuedAt": r["permit_issued_at"].isoformat() if r["permit_issued_at"] else None,
+                "startedAt": r["started_at"].isoformat(),
+                "finishedAt": r["finished_at"].isoformat() if r["finished_at"] else None,
+            }
+            for r in rows
+        ]
+
+
+def reconcile_unknown_notification(
+    db: Database,
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str,
+    notification_id: str,
+    resolution: str,
+    provider_receipt_ref: str | None = None,
+    error_code: str | None = None,
+    confirm_resend: bool = False,
+    approval_id: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile a DELIVERY_UNKNOWN (or FAILED resend) notification without blind auto-retry (AUT-06)."""
+    if resolution not in ("mark_delivered", "mark_failed", "resend"):
+        raise NotificationError("INVALID_RECONCILE_RESOLUTION", http_status=422)
+
+    with db.tx(tenant=tenant_id) as c:
+        row = c.execute(
+            "SELECT * FROM agent.notification_intents"
+            " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s FOR UPDATE",
+            (tenant_id, notification_id, user_id, workspace_id),
+        ).fetchone()
+        if row is None:
+            raise NotificationError("NOTIFICATION_NOT_FOUND", http_status=404)
+        st = str(row["status"])
+        if resolution in ("mark_delivered", "mark_failed") and st != "DELIVERY_UNKNOWN":
+            raise NotificationError("NOTIFICATION_NOT_UNKNOWN", http_status=409)
+        if resolution == "resend" and st not in ("DELIVERY_UNKNOWN", "FAILED"):
+            raise NotificationError("NOTIFICATION_NOT_RESENDABLE", http_status=409)
+
+        if resolution == "mark_delivered":
+            clean_ref = str(provider_receipt_ref or "").strip()[:128]
+            if not clean_ref:
+                raise NotificationError("PROVIDER_RECEIPT_REQUIRED", http_status=422)
+            upd = c.execute(
+                "UPDATE agent.notification_intents"
+                " SET status='PROVIDER_ACCEPTED', provider_receipt_ref=%s, delivered_at=COALESCE(delivered_at, now()),"
+                " last_error_code=NULL, lease_until=NULL, updated_at=now()"
+                " WHERE tenant_id=%s AND id=%s RETURNING *",
+                (clean_ref, tenant_id, notification_id),
+            ).fetchone()
+            c.execute(
+                "UPDATE agent.notification_attempts"
+                " SET disposition='PROVIDER_ACCEPTED', provider_receipt_ref=%s, error_code=NULL, finished_at=COALESCE(finished_at, now())"
+                " WHERE tenant_id=%s AND intent_id=%s AND attempt_no=%s AND disposition='UNKNOWN'",
+                (clean_ref, tenant_id, notification_id, int(row["attempt_count"])),
+            )
+            assert upd is not None
+            return _format_intent_row(upd)
+
+        if resolution == "mark_failed":
+            clean_err = str(error_code or "RECONCILED_NOT_DELIVERED").strip()[:64]
+            upd = c.execute(
+                "UPDATE agent.notification_intents"
+                " SET status='FAILED', last_error_code=%s, lease_until=NULL, updated_at=now()"
+                " WHERE tenant_id=%s AND id=%s RETURNING *",
+                (clean_err, tenant_id, notification_id),
+            ).fetchone()
+            assert upd is not None
+            return _format_intent_row(upd)
+
+        # resolution == "resend": requires explicit owner permission + active consent/scope + current incarnation.
+        if not confirm_resend:
+            raise NotificationError("RESEND_PERMISSION_REQUIRED", http_status=403)
+        inc_row = c.execute("SELECT restore_incarnation FROM agent.schema_control").fetchone()
+        assert inc_row is not None
+        if int(row["restore_incarnation"]) != int(inc_row["restore_incarnation"]):
+            raise NotificationError("RESTORE_STALE", http_status=409)
+        if approval_id is not None:
+            app_row = c.execute(
+                "SELECT decision_code, (expires_at > now()) AS valid_exp"
+                " FROM agent.approval_records"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s",
+                (tenant_id, approval_id, user_id),
+            ).fetchone()
+            if app_row is None or str(app_row["decision_code"]) != "APPROVED" or not bool(app_row["valid_exp"]):
+                raise NotificationError("RESEND_APPROVAL_INVALID", http_status=403)
+        if not control.scope_active(c, tenant_id, user_id, workspace_id):
+            raise NotificationError("SCOPE_REVOKED", http_status=403)
+        b = c.execute(
+            "SELECT binding_version, consent_granted, consent_version, opted_out_at, revoked_at"
+            " FROM agent.notification_bindings"
+            " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND workspace_id=%s FOR SHARE",
+            (tenant_id, str(row["binding_id"]), user_id, workspace_id),
+        ).fetchone()
+        if b is None or not bool(b["consent_granted"]) or b["opted_out_at"] is not None or b["revoked_at"] is not None:
+            raise NotificationError("NOTIFICATION_CONSENT_REQUIRED", http_status=403)
+
+        upd = c.execute(
+            "UPDATE agent.notification_intents"
+            " SET status='QUEUED', binding_version=%s, consent_version=%s, last_error_code=NULL,"
+            " lease_until=NULL, not_before_at=now(), next_attempt_at=now(), updated_at=now()"
+            " WHERE tenant_id=%s AND id=%s RETURNING *",
+            (int(b["binding_version"]), int(b["consent_version"]), tenant_id, notification_id),
+        ).fetchone()
+        assert upd is not None
+        events.append_event(
+            c,
+            tenant_id=tenant_id,
+            aggregate_type="notification",
+            aggregate_id=notification_id,
+            kind="notification.queued",
+            payload={
+                "intentId": notification_id,
+                "bindingId": str(row["binding_id"]),
+                "status": "QUEUED",
+                "reconciledResend": True,
+            },
+            actor={"type": "user", "id": user_id},
+            owner_user_id=user_id,
+            correlation_id=notification_id,
+        )
+        return _format_intent_row(upd)
+
+
 def preview_notification_dry_run(
     db: Database,
     *,
@@ -865,6 +1023,7 @@ class NotificationDeliveryWorker:
         allow_private_addrs: frozenset[str] = frozenset(),
         resolver: Callable[[str, int], Awaitable[list[str]]] | None = None,
         verify_ssl: Any = True,
+        governor: Any | None = None,
     ) -> None:
         self._db = db
         self._keyring = keyring
@@ -875,6 +1034,7 @@ class NotificationDeliveryWorker:
         self._allow_private = allow_private_addrs
         self._resolver = resolver
         self._verify_ssl = verify_ssl
+        self._governor = governor
 
     def recover_abandoned(
         self,
@@ -1607,6 +1767,11 @@ class NotificationDeliveryWorker:
         counts: dict[str, int] = {"recoveredUnknown": recovered, "claimed": 0}
         if intent_ids is not None and len(intent_ids) == 0:
             return counts
+        if self._governor is not None:
+            can_claim, _ = self._governor.can_claim()
+            if not can_claim:
+                counts["pressureBlocked"] = 1
+                return counts
         bounded = max(1, min(batch, 100))
         for _ in range(bounded):
             claims = await asyncio.to_thread(

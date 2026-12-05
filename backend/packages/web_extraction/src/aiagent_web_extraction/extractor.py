@@ -288,7 +288,10 @@ def _build_locator(
     source_digest: str,
 ) -> EvidenceLocator:
     bounded_excerpt = excerpt[:300]
-    char_span, byte_span = _find_span(decoded_text, raw_bytes, encoding_used, bounded_excerpt)
+    if kind in ("json_ld", "meta"):
+        char_span, byte_span = None, None
+    else:
+        char_span, byte_span = _find_span(decoded_text, raw_bytes, encoding_used, bounded_excerpt)
     return EvidenceLocator(
         kind=kind,
         selector=selector[:500],
@@ -804,7 +807,19 @@ def _extract_meta_tags(
             role = "description"
         elif low == "author":
             role = "author"
-        elif low in ("article:published_time", "og:published_time", "pubdate", "date"):
+        elif low in (
+            "article:published_time",
+            "og:published_time",
+            "pubdate",
+            "publishdate",
+            "publish_date",
+            "published_time",
+            "datepublished",
+            "dc.date.issued",
+            "dcterms.issued",
+            "parsely-pub-date",
+            "citation_publication_date",
+        ):
             role = "published_at"
         elif low in ("article:modified_time", "og:updated_time"):
             role = "updated_at"
