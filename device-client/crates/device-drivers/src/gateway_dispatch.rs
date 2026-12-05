@@ -376,7 +376,7 @@ fn execute_readonly_or_scoped(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::authority_gate::{

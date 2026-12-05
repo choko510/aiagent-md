@@ -33,7 +33,11 @@ from aiagent_core.service import Lifecycle
 from aiagent_gateways.browser_executor import BrowserSessionExecutor
 from aiagent_gateways.tool_gateway import ToolGateway
 
-from tools.measure_resources import measure_baseline  # type: ignore[import-not-found]
+_BACKEND_ROOT = str(Path(__file__).resolve().parents[1])
+if _BACKEND_ROOT not in sys.path:
+    sys.path.insert(0, _BACKEND_ROOT)
+
+from tools.measure_resources import measure_baseline  # noqa: E402  # type: ignore[import-not-found]
 
 
 def _write_cgroup_v2_fixture(

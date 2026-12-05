@@ -404,6 +404,7 @@ async def _serve(
     background_tasks: Sequence[Callable[[asyncio.Event], Coroutine[Any, Any, None]]] | None = None,
     governor: resources.ResourceGovernor | None = None,
     on_close: Callable[[], Any] | None = None,
+    extra_checks: dict[str, Callable[[], Coroutine[Any, Any, tuple[bool, str]]]] | None = None,
 ) -> None:
     life = Lifecycle(
         name,
@@ -421,6 +422,9 @@ async def _serve(
         return await asyncio.to_thread(check)
 
     life.checks["database"] = db_ready
+    if extra_checks:
+        for check_name, check_fn in extra_checks.items():
+            life.checks[check_name] = check_fn
     life.install_signals()
     await srv.start()
     await life.start_health()
@@ -947,6 +951,27 @@ def load_embedding_providers_from_env() -> dict[str, Any]:
     return emb
 
 
+def build_providers_ready_check(
+    providers: dict[str, Any],
+    routes: dict[str, Any],
+    *,
+    profile: str | None = None,
+) -> Callable[[], Coroutine[Any, Any, tuple[bool, str]]]:
+    """Secret-free readiness check for Model Gateway provider/route configuration."""
+
+    async def providers_ready() -> tuple[bool, str]:
+        prof = profile if profile is not None else config.profile()
+        if not providers:
+            return False, "no_providers_configured"
+        if prof == "production" and set(providers.keys()) <= {"fake"}:
+            return False, "no_real_provider_configured"
+        if not routes:
+            return False, "no_routes_configured"
+        return True, "ok"
+
+    return providers_ready
+
+
 def main_model() -> None:
     setup("model_gateway")
     config.require_isolation("model_gateway")
@@ -1032,6 +1057,7 @@ def main_model() -> None:
             background_tasks=[mem_worker.run_loop] if mem_worker is not None else None,
             governor=gov,
             on_close=gw.close,
+            extra_checks={"providers": build_providers_ready_check(providers, routes)},
         )
     )
 
