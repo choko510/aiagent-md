@@ -107,8 +107,7 @@ class _LocalGitAuthority(GitProviderPort):
         return CommitEvidence(
             commit_sha=new_sha,
             parent_sha=expected_head_sha,
-            tree_sha=_git(self._repo, "rev-parse", f"{new_sha}^{{tree}}"),
-            branch=scope.branch,
+            artifact_ref=patch.artifact_ref,
             diff_sha256=patch.diff_sha256,
             receipt_ref=f"git-receipt:{new_sha[:12]}",
         )
@@ -179,6 +178,8 @@ class _LocalSubprocessCell(SandboxExecutionPort):
             test_id=request.test_id,
             snapshot_revision=request.snapshot_revision,
             receipt_ref=f"cell-receipt:{receipt[:16]}",
+            timed_out=False,
+            truncated=False,
         )
 
 
@@ -272,7 +273,8 @@ class _AutonomousDevModelProvider(FakeModelProvider):
             diff = str(req.get("diff") or "")
             tests = list(req.get("tests") or [])
             findings: list[dict[str, Any]] = []
-            if role == "security" and "eval(" in diff:
+            added = [ln for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+            if role == "security" and any("eval(" in ln for ln in added):
                 findings.append(
                     {
                         "finding_id": "mgw-sec-eval",

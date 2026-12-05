@@ -548,7 +548,8 @@ def run_autonomous_development_task(
                 toolchain_digest=tc_digest,
                 intent_ref=f"build:{c.cycle_id}:r{c.round_number}",
                 target_commit_sha=sha,
-                snapshot_revision=int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1,
+                snapshot_revision=(int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1)
+                + max(0, c.round_number - 1),
             ),
         )
 
@@ -566,7 +567,8 @@ def run_autonomous_development_task(
                 intent_ref=f"test:{c.cycle_id}:r{c.round_number}:{tid}",
                 test_id=tid,
                 target_commit_sha=sha,
-                snapshot_revision=int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1,
+                snapshot_revision=(int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1)
+                + max(1, c.round_number),
             )
             for tid in req_test_tuple
         )

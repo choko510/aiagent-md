@@ -353,34 +353,37 @@ def register_development_routes(
         except DevelopmentError as exc:
             _raise_dev_http(exc)
         outcome = dispatch_res.outcome
+        cycle_id = outcome.cycle.cycle_id
+        commit_sha = outcome.cycle.commit.commit_sha if outcome.cycle.commit is not None else None
         cycle_view = await asyncio.to_thread(
             st.get_cycle,
             tenant_id=s.tenant_id,
             owner_user_id=s.user_id,
-            cycle_id=outcome.cycle_id,
+            cycle_id=cycle_id,
             workspace_id=s.workspace_id,
         )
+        pf = outcome.preflight
         preflight = (
             {
-                "repository": outcome.push_preflight.repository,
-                "branch": outcome.push_preflight.branch,
-                "baseSha": outcome.push_preflight.base_sha,
-                "headSha": outcome.push_preflight.head_sha,
-                "protectedBranch": outcome.push_preflight.protected_branch,
-                "approvalRequired": outcome.push_preflight.requires_explicit_approval,
-                "githubMode": outcome.push_preflight.github_mode,
+                "repository": pf.repository,
+                "branch": pf.branch,
+                "baseSha": pf.base_sha,
+                "headSha": pf.head_sha,
+                "protectedBranch": pf.branch in ("main", "master"),
+                "approvalRequired": pf.approval_required,
+                "githubMode": pf.credential_mode,
             }
-            if outcome.push_preflight is not None
+            if pf is not None
             else None
         )
         return {
             "schemaVersion": "1.0",
             "taskId": dispatch_res.task_id,
             "runId": dispatch_res.run_id,
-            "cycleId": outcome.cycle_id,
-            "phase": outcome.phase,
-            "status": outcome.status,
-            "commitSha": outcome.commit_sha,
+            "cycleId": cycle_id,
+            "phase": str(outcome.cycle.phase),
+            "status": outcome.final_status,
+            "commitSha": commit_sha,
             "cycle": cycle_view,
             "pushPreflight": preflight,
             "events": [
