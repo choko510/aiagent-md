@@ -251,9 +251,13 @@ from aiagent_gateways.context_artifacts import PostgresArtifactStore
 claim = control.Claim.from_wire(json.loads(os.environ['TEST_ARTIFACT_CLAIM']))
 record = RawArtifact(**json.loads(os.environ['TEST_ARTIFACT_RECORD']))
 scope = Scope(claim.tenant_id, claim.owner_user_id, claim.task_id, claim.run_id)
-store = PostgresArtifactStore(Database(os.environ['TEST_ARTIFACT_DSN']), claim, b'k'*32,
-                              expires_at=datetime.now(UTC)+timedelta(days=1))
-assert store.get_raw(scope, record) == b'persisted'
+db = Database(os.environ['TEST_ARTIFACT_DSN'], max_size=1)
+try:
+    store = PostgresArtifactStore(db, claim, b'k'*32,
+                                  expires_at=datetime.now(UTC)+timedelta(days=1))
+    assert store.get_raw(scope, record) == b'persisted'
+finally:
+    db.close()
 """
     env = dict(
         os.environ,
