@@ -423,26 +423,28 @@ jobs:
           docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml \
             run --rm --no-deps --entrypoint python migrate -m aiagent_core.admin memory-tombstone-init
           # CI-only readiness polling: identical health commands and start periods.
-          # 2s * 30 retries preserves the previous 10s * 6 failure budget.
-          # Do not alter the checked-in production or development topology.
+          # API and edge override the inherited healthcheck in the base YAML,
+          # so they have Docker defaults (30s * 3 retries) and no start_period.
+          # Do not set start_interval there: Docker requires a nonzero start_period.
+          # Preserve the nominal failure budgets (90s and 60s respectively).
           health_override="$(mktemp)"
           trap 'rm -f "$health_override"' EXIT
           cat > "$health_override" <<'YAML'
           services:
             api:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, retries: 45}
             edge:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, retries: 45}
             relay:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
             runtime:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
             model-gateway:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
             tool-gateway:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
             sentinel:
-              healthcheck: {interval: 2s, start_interval: 1s, retries: 30}
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
           YAML
           docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml -f "$health_override" up -d --wait
           cd backend && AIAGENT_COMPOSE_PROJECT=aiagentdev uv run pytest -q -rA -p no:cacheprovider tests/test_compose_isolation.py
