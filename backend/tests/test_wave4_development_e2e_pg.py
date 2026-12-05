@@ -86,6 +86,7 @@ class _LocalGitAuthority(GitProviderPort):
         self._repo = repo_root
         self._db_owner = db_owner
         self._binding_id: str | None = None
+        self._binding_generation: int = 0
 
     def head(self, scope: ProjectScope) -> str:
         del scope
@@ -141,6 +142,7 @@ class _LocalGitAuthority(GitProviderPort):
         with self._db_owner.tx(tenant=scope.tenant_id) as c:
             if self._binding_id is None:
                 self._binding_id = uuid7()
+                self._binding_generation = 1
                 c.execute(
                     "INSERT INTO agent.repository_bindings(tenant_id, id, owner_user_id, workspace_id,"
                     " repository_ref, approved_branch, approved_commit, workspace_revision, generation, approval_ref)"
@@ -157,8 +159,11 @@ class _LocalGitAuthority(GitProviderPort):
                     ),
                 )
             else:
+                self._binding_generation += 1
                 c.execute(
-                    "UPDATE agent.repository_bindings SET approved_commit=%s WHERE tenant_id=%s AND id=%s",
+                    "UPDATE agent.repository_bindings"
+                    " SET approved_commit=%s, workspace_revision=workspace_revision+1, generation=generation+1"
+                    " WHERE tenant_id=%s AND id=%s",
                     (expected_head_sha, scope.tenant_id, self._binding_id),
                 )
             plan_row = c.execute(
@@ -171,13 +176,14 @@ class _LocalGitAuthority(GitProviderPort):
             c.execute(
                 "INSERT INTO agent.git_patch_artifacts(tenant_id, id, owner_user_id, workspace_id, binding_id,"
                 " binding_generation, cycle_id, task_id, run_id, parent_sha, diff_sha256, paths, byte_length,"
-                " key_id, nonce, ciphertext) VALUES (%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,16,'k1',%s,%s)",
+                " key_id, nonce, ciphertext) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,16,'k1',%s,%s)",
                 (
                     scope.tenant_id,
                     patch.artifact_ref,
                     scope.owner_user_id,
                     scope.workspace_id,
                     self._binding_id,
+                    self._binding_generation,
                     cycle_id,
                     patch.run.task_id,
                     patch.run.run_id,
@@ -232,7 +238,7 @@ class _LocalGitAuthority(GitProviderPort):
             c.execute(
                 "INSERT INTO agent.git_operations(tenant_id, id, intent_id, attempt_id, effect_key, binding_id,"
                 " binding_generation, patch_id, branch, parent_sha, patch_sha256, cycle_id, plan_ref,"
-                " request_sha256, state) VALUES (%s,%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s,'RECEIPT_PERSISTED')",
+                " request_sha256, state) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'RECEIPT_PERSISTED')",
                 (
                     scope.tenant_id,
                     op_id,
@@ -240,6 +246,7 @@ class _LocalGitAuthority(GitProviderPort):
                     attempt_id,
                     effect_key,
                     self._binding_id,
+                    self._binding_generation,
                     patch.artifact_ref,
                     scope.branch,
                     expected_head_sha,
