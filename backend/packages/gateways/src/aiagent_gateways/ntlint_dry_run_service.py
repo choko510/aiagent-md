@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,7 +23,11 @@ from aiagent_development.code_intelligence.projection import ProjectionManifest,
 from aiagent_development.code_intelligence.projection_stream import ProjectionStreamReceipt
 from aiagent_development.ntlint_dry_run import NtlintDryRunEstimate
 from aiagent_development.ntlint_limits import MAX_NTLINT_FILES
-from aiagent_development.ntlint_recipe import NtlintDryRunRecipe, ntlint_dry_run_recipe
+from aiagent_development.ntlint_recipe import (
+    NtlintDryRunRecipe,
+    ntlint_dry_run_recipe,
+    ntlint_dry_run_recipe_for_snapshot,
+)
 from aiagent_development.paths import safe_relative_path
 from aiagent_domain import is_uuid7
 from aiagent_domain.rpcwire import RpcError
@@ -41,6 +46,7 @@ _LANGUAGE = {
     ".rs": "rust",
     ".go": "go",
 }
+_LOGGER = logging.getLogger("aiagent.ntlint_dry_run")
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +90,17 @@ class NtlintDryRunHistoryRef:
     receipt_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedNtlintProposal:
+    """A fixed approved proposal resolved for the existing Tool Gateway submit."""
+
+    scope: dict[str, Any] = field(repr=False)
+    execution: NtlintDryRunExecution = field(repr=False)
+    executor: AuthorizedCommandExecutor = field(repr=False)
+    paths: tuple[str, ...]
+    arm: Literal["bare", "file"]
+
+
 class NtlintDryRunRuntimeProvider(Protocol):
     """Server-owned resolver; never implement this from an API request payload."""
 
@@ -91,6 +108,10 @@ class NtlintDryRunRuntimeProvider(Protocol):
 
     def execution(
         self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
+    ) -> NtlintDryRunExecution | None: ...
+
+    def execution_for_proposal(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"], tool_call_id: str
     ) -> NtlintDryRunExecution | None: ...
 
     def history(self, scope: dict[str, Any]) -> dict[str, Any] | None: ...
@@ -136,6 +157,11 @@ class NtlintDryRunServiceAdapter:
             raise
         except Exception:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE") from None
+
+    @staticmethod
+    def is_ntlint_dry_run_proposal(args: dict[str, Any]) -> bool:
+        """Recognize only the complete pinned offline CLI argv shape."""
+        return NtlintDryRunServiceAdapter._proposal_paths(args) is not None
 
     @staticmethod
     def _validate_projection(scope: dict[str, Any], projection: NtlintDryRunProjection) -> None:
@@ -225,6 +251,96 @@ class NtlintDryRunServiceAdapter:
         ):
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
         return executor
+
+    @staticmethod
+    def _proposal_paths(args: dict[str, Any]) -> tuple[tuple[str, ...], Literal["bare", "file"]] | None:
+        if set(args) != {"argv", "cwdRelative"} or args.get("cwdRelative") != ".":
+            return None
+        argv = args.get("argv")
+        if not isinstance(argv, list) or any(type(item) is not str for item in argv) or len(argv) < 10:
+            return None
+        arm = argv[-3]
+        if arm not in ("bare", "file"):
+            return None
+        paths = tuple(argv[4:-5])
+        try:
+            expected = ntlint_dry_run_recipe_for_snapshot("0" * 64, paths, arm=arm)
+        except Exception:
+            return None
+        if expected.argv != tuple(argv):
+            return None
+        return paths, arm
+
+    async def prepare_committed_proposal(
+        self, claim: Claim, scope: dict[str, Any], tool_call_id: str, args: dict[str, Any]
+    ) -> PreparedNtlintProposal | None:
+        """Prepare only an exact, freshly submitted, operator-approved proposal."""
+        runtime, gateway = self._runtime, self._gateway
+        if runtime is None or gateway is None:
+            return None
+        parsed = self._proposal_paths(args)
+        resolver = getattr(runtime, "execution_for_proposal", None)
+        if parsed is None or not callable(resolver):
+            return None
+        paths, arm = parsed
+        execution = await self._call(resolver, scope, paths, arm, tool_call_id)
+        if execution is None:
+            return None
+        if not isinstance(execution, NtlintDryRunExecution):
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+        self._validate_projection(scope, execution.projection)
+        self._validate_execution(scope, execution, paths, arm)
+        if execution.claim != claim:
+            raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE")
+        return PreparedNtlintProposal(scope, execution, self._authorized_executor(execution), paths, arm)
+
+    async def record_committed_proposal(self, prepared: PreparedNtlintProposal, outcome: dict[str, Any]) -> None:
+        """Store the sanitized summary after the normal Tool Gateway ledger confirms execution."""
+        if outcome.get("status") != "CONFIRMED":
+            return
+        result = outcome.get("result")
+        if not isinstance(result, dict) or set(result) != {
+            "toolAttemptId",
+            "executionId",
+            "receiptId",
+            "bodySha256",
+            "kind",
+            "testId",
+        }:
+            _LOGGER.warning("confirmed ntlint proposal did not include a canonical command receipt")
+            return
+        if (
+            result.get("kind") != "static-check"
+            or result.get("testId") is not None
+            or any(not isinstance(result.get(key), str) or not result[key] for key in ("executionId", "receiptId"))
+            or not isinstance(result.get("bodySha256"), str)
+        ):
+            _LOGGER.warning("confirmed ntlint proposal receipt did not match its fixed command")
+            return
+        execution = prepared.execution
+        try:
+            estimate, digest = NtlintDryRunReceiptReader(
+                execution.lifecycle, execution.receipt_key, execution.recipe
+            ).read(result["executionId"], result["receiptId"])
+            if digest != result["bodySha256"]:
+                raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+            writer = getattr(self._runtime, "record_history", None)
+            if callable(writer):
+                await self._call(
+                    writer,
+                    prepared.scope,
+                    execution,
+                    result["executionId"],
+                    result["receiptId"],
+                    result["bodySha256"],
+                    prepared.paths,
+                    prepared.arm,
+                    estimate,
+                )
+        except Exception:
+            # The standard command intent is already CONFIRMED. A summary-store
+            # failure must not make the executed command appear retryable.
+            _LOGGER.warning("ntlint estimate history was not recorded")
 
     async def candidates(self, scope: dict[str, Any]) -> dict[str, Any]:
         if self._runtime is None:

@@ -82,7 +82,11 @@ class ConfiguredNtlintRuntime:
         self._source_lock = threading.Lock()
 
     def _proposal(
-        self, scope: dict[str, Any], paths: tuple[str, ...] | None = None, arm: str | None = None
+        self,
+        scope: dict[str, Any],
+        paths: tuple[str, ...] | None = None,
+        arm: str | None = None,
+        tool_call_id: str | None = None,
     ) -> tuple[Claim, str, NtlintDryRunRecipe]:
         if config.profile() == "production":
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
@@ -141,6 +145,7 @@ class ConfiguredNtlintRuntime:
                         not isinstance(call, dict)
                         or call.get("name") != "sandbox_exec"
                         or type(call.get("id")) is not str
+                        or (tool_call_id is not None and call["id"] != tool_call_id)
                     ):
                         continue
                     args = call.get("args")
@@ -248,10 +253,14 @@ class ConfiguredNtlintRuntime:
         claim, _, recipe = self._proposal(scope)
         return self._source(scope, claim, recipe)
 
-    def execution(
-        self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
+    def _execution(
+        self,
+        scope: dict[str, Any],
+        paths: tuple[str, ...],
+        arm: Literal["bare", "file"],
+        tool_call_id: str | None = None,
     ) -> NtlintDryRunExecution:
-        claim, _, recipe = self._proposal(scope, paths, arm)
+        claim, _, recipe = self._proposal(scope, paths, arm, tool_call_id)
         projection = self._source(scope, claim, recipe)
         settings = self._settings
         recipe_id, verified_recipe = find_operator_approved_ntlint_dry_run(
@@ -280,6 +289,26 @@ class ConfiguredNtlintRuntime:
             settings.grant_key,
             settings.private_parent,
         )
+
+    def execution(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
+    ) -> NtlintDryRunExecution:
+        return self._execution(scope, paths, arm)
+
+    def execution_for_proposal(
+        self,
+        scope: dict[str, Any],
+        paths: tuple[str, ...],
+        arm: Literal["bare", "file"],
+        tool_call_id: str,
+    ) -> NtlintDryRunExecution | None:
+        """Resolve a freshly submitted exact proposal through existing Run authority."""
+        try:
+            return self._execution(scope, paths, arm, tool_call_id)
+        except RpcError as exc:
+            if exc.code == "NTLINT_RECIPE_UNAVAILABLE":
+                return None
+            raise
 
     def history(self, scope: dict[str, Any]) -> dict[str, Any]:
         required = (

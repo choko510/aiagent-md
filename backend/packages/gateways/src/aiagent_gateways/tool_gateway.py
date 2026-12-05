@@ -222,6 +222,32 @@ class ToolGateway:
                 "sourceBytes": int(snapshot["source_bytes"]),
             }
 
+    def _ntlint_scope_for_claim(self, claim: Claim) -> dict[str, Any] | None:
+        """Resolve the sole current Development cycle attached to this canonical Run."""
+        with self.db.tx(tenant=claim.tenant_id) as c:
+            try:
+                current = control.check_current(c, claim)
+            except control.ControlError as exc:
+                raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE") from exc
+            workspace_id = str(current["workspace_id"])
+            cycles = c.execute(
+                "SELECT id,project_id FROM agent.dev_cycles WHERE tenant_id=%s AND owner_user_id=%s "
+                "AND workspace_id=%s AND task_id=%s AND run_id=%s "
+                "AND phase IN ('COMMITTED','REVIEWING','CODE_READY') ORDER BY id LIMIT 2",
+                (claim.tenant_id, claim.owner_user_id, workspace_id, claim.task_id, claim.run_id),
+            ).fetchall()
+        if not cycles:
+            return None
+        if len(cycles) != 1:
+            raise RpcError("NTLINT_CYCLE_UNAVAILABLE")
+        return self._ntlint_cycle_scope(
+            tenant_id=claim.tenant_id,
+            owner_user_id=claim.owner_user_id,
+            workspace_id=workspace_id,
+            project_id=str(cycles[0]["project_id"]),
+            cycle_id=str(cycles[0]["id"]),
+        )
+
     async def ntlint_dry_run_candidates(
         self, *, tenant_id: str, owner_user_id: str, workspace_id: str, project_id: str, cycle_id: str
     ) -> dict[str, Any]:
@@ -742,6 +768,50 @@ class ToolGateway:
             return self._deny(claim, tool_call_id, tool, "unknown tool", stream)
         if not Draft202012Validator(spec.parameters).is_valid(args):
             return await asyncio.to_thread(self._deny, claim, tool_call_id, tool, "schema", stream)
+        if tool == "sandbox_exec":
+            service = self._ntlint_dry_run_service
+            recognize = getattr(service, "is_ntlint_dry_run_proposal", None) if service is not None else None
+            prepare = getattr(service, "prepare_committed_proposal", None) if service is not None else None
+            # API initiated dry-runs already install an executor override after
+            # preparing the same committed proposal; do not resolve source twice.
+            if (
+                self._sandbox_executor_override.get() is None
+                and callable(recognize)
+                and callable(prepare)
+                and recognize(args)
+            ):
+                try:
+                    scope = await asyncio.to_thread(self._ntlint_scope_for_claim, claim)
+                except RpcError:
+                    try:
+                        return await asyncio.to_thread(
+                            self._deny, claim, tool_call_id, tool, "NTLINT_RUNNER_UNAVAILABLE", stream
+                        )
+                    except control.ControlError:
+                        return outcome("DENIED", {"error": "NTLINT_RUNNER_UNAVAILABLE"})
+                if scope is not None:
+                    try:
+                        prepared = await prepare(claim, scope, tool_call_id, args)
+                    except RpcError:
+                        try:
+                            return await asyncio.to_thread(
+                                self._deny, claim, tool_call_id, tool, "NTLINT_RUNNER_UNAVAILABLE", stream
+                            )
+                        except control.ControlError:
+                            return outcome("DENIED", {"error": "NTLINT_RUNNER_UNAVAILABLE"})
+                    if prepared is None:
+                        return await asyncio.to_thread(
+                            self._deny, claim, tool_call_id, tool, "NTLINT_RECIPE_UNAVAILABLE", stream
+                        )
+                    token = self._sandbox_executor_override.set(prepared.executor)
+                    try:
+                        result = await asyncio.to_thread(self._submit_sync, claim, tool_call_id, tool, args, stream)
+                    finally:
+                        self._sandbox_executor_override.reset(token)
+                    recorder = getattr(service, "record_committed_proposal", None)
+                    if callable(recorder):
+                        await recorder(prepared, result)
+                    return result
         return await asyncio.to_thread(self._submit_sync, claim, tool_call_id, tool, args, stream)
 
     async def submit_mcp(

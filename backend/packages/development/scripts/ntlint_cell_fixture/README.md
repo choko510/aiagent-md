@@ -124,6 +124,13 @@ current owner, workspace, plan, snapshot, recipe, toolchain and image before
 execution. The Development UI remains unavailable until that proposal and the
 isolated source worker/runtime are configured.
 
+With that configuration, agent-first and UI-first runs use the same committed
+proposal and ordinary Tool Gateway submit ledger. An agent proposal matching an
+active approved recipe is routed through the configured `AuthorizedCommandExecutor`;
+the UI can also submit the same proposal first, after which the agent receives
+the committed result on replay. Both orders create one command intent and one
+signed receipt. A missing approval or stale scope returns a denied tool result.
+
 Run `python -m aiagent_sandbox.ntlint_source_worker` **inside an isolated
 execution Cell**, never in the trusted control process. Set
 `AIAGENT_NTLINT_ISOLATED_WORKER=1`, `AIAGENT_NTLINT_GIT_REPOSITORY`,
@@ -242,10 +249,12 @@ test dependencies, setting `AIAGENT_NTLINT_CELL_ARTIFACT_E2E=1`,
 `AIAGENT_NTLINT_ARTIFACT_E2E=1`, and `AIAGENT_NTLINT_BRIDGE_FIXTURE=1`.
 The test uses canonical DB execution/session fencing and authenticated Source
 Broker transfer of a synthetic Git projection, then signs the actual Supervisor
-result with a test key. Scan registration is enabled only by an explicit
-test-profile fixture setting; the default Broker rejects it. The sender,
-approvals and reviewers are synthetic. This is not real Provider egress or a
-production VM.
+result with a test key. The pinned CLI request passes through the existing
+`NtlintTypesafeSender` adapter to a loopback-only forward-proxy mock; its
+credential, authority reservation, Sentinel permit and reviewer decisions are
+synthetic. Scan registration is enabled only by an explicit test-profile
+fixture setting; the default Broker rejects it. No real Provider request or
+external egress is involved, and this is not a production VM.
 
 ## Test-only Cell bridge
 

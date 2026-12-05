@@ -40,9 +40,9 @@ pytestmark = [pytest.mark.pg, pytest.mark.skipif(os.name != "posix", reason="req
 
 
 def _supervised_mock_scan(
-    lifecycle, prepared, ticket, token, grant, binding, descriptor, manifest, receipt, proof, wire
+    lifecycle, prepared, ticket, token, grant, binding, descriptor, manifest, receipt, proof, wire, claim, arguments
 ):
-    """Run the pinned CLI in a disposable Supervisor with a synthetic sender."""
+    """Run the pinned CLI through the Provider adapter and a local mock proxy."""
     import asyncio
     import socket
     from concurrent.futures import ThreadPoolExecutor
@@ -52,11 +52,16 @@ def _supervised_mock_scan(
     from aiagent_gateways.execution_watch import pulse_source_authority
     from aiagent_gateways.ntlint_bridge import serve_ntlint_bridge
     from aiagent_gateways.ntlint_channel_dispatch import serve_execution_ntlint_channel
+    from aiagent_gateways.ntlint_provider import NtlintCredentialResolver, NtlintTypesafeSender
     from aiagent_gateways.source_transfer import register_issued_source, register_source, send_source
+    from aiagent_mcp_adapter.config import ProviderConfig
+    from aiagent_mcp_adapter.credentials import StaticCredentialBroker
+    from aiagent_mcp_adapter.transport import Credential
     from aiagent_sandbox.ntlint_channel import NtlintChannelClient, NtlintChannelContext
     from aiagent_sandbox.projected_output import projected_output
     from aiagent_sandbox.source_rpc import SourceAuthority, SourceSessions
     from aiagent_sandbox.supervisor import Limits, Supervisor, serve
+    from test_ntlint_provider import FixtureAuthority, FixtureSentinel, start_proxy
 
     with tempfile.TemporaryDirectory(prefix="ntlint-artifact-cell-", dir="/tmp") as directory:
         root = Path(directory)
@@ -82,6 +87,30 @@ def _supervised_mock_scan(
                 with projected_output(output, grant, cell_uid=20001, cell_gid=20001) as output_fd:
 
                     async def execute_cell():
+                        proxy_server, proxy_url, proxy_seen = await start_proxy()
+                        provider = ProviderConfig(
+                            provider_id="typesafe",
+                            tenant_id=claim.tenant_id,
+                            owner_user_id=claim.owner_user_id,
+                            display_name="local ntlint fixture",
+                            endpoint="https://api.typesafe.ai/v1/systemone",
+                            enabled=True,
+                            auth_mode="bearer",
+                            credential_binding_ref="fixture-only",
+                            credential_version=1,
+                        )
+                        resolver = NtlintCredentialResolver(
+                            StaticCredentialBroker(
+                                {"typesafe": Credential("Authorization", "synthetic-key", version=1)}
+                            ),
+                            provider,
+                        )
+                        sender = NtlintTypesafeSender(
+                            proxy_url=proxy_url,
+                            sentinel=FixtureSentinel(),
+                            authority=FixtureAuthority(claim, arguments["request_sha256"]),
+                            resolve_credential=resolver,
+                        )
                         parent, child = socket.socketpair()
                         parent.setblocking(False)
                         bridge_reader, bridge_writer = await asyncio.open_connection(sock=parent)
@@ -96,9 +125,13 @@ def _supervised_mock_scan(
                         context = NtlintChannelContext.from_ticket(b"t" * 32, ticket)
 
                         async def send(body):
-                            request = json.loads(body)
-                            answers = {key: {"type": "noul", "noul": 0.99} for key in request["questions"]}
-                            return json.dumps({"answers": answers, "usage": {"input_tokens": 100, "output_tokens": 0}})
+                            return await sender.send(
+                                claim,
+                                "intent",
+                                arguments["request"],
+                                arguments["request_sha256"],
+                                body,
+                            )
 
                         remote = asyncio.create_task(
                             serve_execution_ntlint_channel(
@@ -151,6 +184,11 @@ def _supervised_mock_scan(
                         await asyncio.wait_for(bridge, 5)
                         await client.close()
                         await asyncio.wait_for(remote, 5)
+                        assert len(proxy_seen) == 1
+                        assert proxy_seen[0][0] == "POST https://api.typesafe.ai/v1/systemone HTTP/1.1"
+                        assert proxy_seen[0][1]["authorization"] == "Bearer synthetic-key"
+                        proxy_server.close()
+                        await proxy_server.wait_closed()
                         return result
 
                     results.append(await execute_cell())
@@ -293,6 +331,29 @@ def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
             "complete": True,
         }
         if os.environ.get("AIAGENT_NTLINT_CELL_ARTIFACT_E2E") == "1":
+            from aiagent_development.ntlint_disclosure import disclosure_request, disclosure_request_sha256
+
+            scope = ProjectScope(
+                claim.tenant_id,
+                claim.owner_user_id,
+                "project",
+                snapshot.workspace_id,
+                "fixture/repo",
+                "feature",
+                snapshot.commit,
+                str(snapshot.revision),
+            )
+            request = disclosure_request(
+                scope,
+                manifest,
+                recipe,
+                snapshot_id=prepared.snapshot_id,
+                max_input_tokens=1000,
+                max_cost_micro_usd=1000,
+                wall_ms=20_000,
+                toolchain_sha256=prepared.toolchain_sha256,
+                image_digest=prepared.image_digest,
+            )
             result = _supervised_mock_scan(
                 lifecycle,
                 prepared,
@@ -305,6 +366,8 @@ def test_ntlint_report_is_encrypted_fenced_and_scoped(dbs, request, tmp_path):
                 source_receipt,
                 git_proof,
                 wire,
+                claim,
+                {"request": request, "request_sha256": disclosure_request_sha256(request)},
             )
             output = result["stdout"]
         elif os.environ.get("AIAGENT_NTLINT_ARTIFACT_E2E") == "1":

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -37,8 +38,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("dispatch_order", ["ui-first", "agent-first"])
 def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
-    dbs, pg, request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dbs, pg, request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatch_order: str
 ) -> None:
     monkeypatch.setenv("AIAGENT_PROFILE", "test")
     monkeypatch.setenv("AIAGENT_NTLINT_ARTIFACT_E2E", "1")
@@ -130,6 +132,14 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
     assert created
     args = preview.args
     tool_call_id = uuid7()
+    unapproved_args = dict(args)
+    unapproved_recipe = __import__(
+        "aiagent_development.ntlint_recipe", fromlist=["ntlint_dry_run_recipe_for_snapshot"]
+    ).ntlint_dry_run_recipe_for_snapshot(preview.manifest_sha256, ("a.py",), arm="file")
+    unapproved_args["argv"] = list(unapproved_recipe.argv)
+    unapproved_call_id = uuid7()
+    wrong_owner_call_id = uuid7()
+    assert len({tool_call_id, unapproved_call_id, wrong_owner_call_id}) == 3
     with dbs["model_gateway"].tx(tenant=claim.tenant_id) as connection:
         control.append_head(
             connection,
@@ -138,7 +148,11 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             {
                 "kind": "assistant",
                 "content": "",
-                "tool_calls": [{"id": tool_call_id, "name": "sandbox_exec", "args": args}],
+                "tool_calls": [
+                    {"id": tool_call_id, "name": "sandbox_exec", "args": args},
+                    {"id": unapproved_call_id, "name": "sandbox_exec", "args": unapproved_args},
+                    {"id": wrong_owner_call_id, "name": "sandbox_exec", "args": unapproved_args},
+                ],
             },
             writer="test",
             request_key=hashlib.sha256(tool_call_id.encode()).hexdigest(),
@@ -188,6 +202,20 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
     service = NtlintDryRunServiceAdapter(runtime)
     gateway = ToolGateway(dbs["tool_gateway"], {}, ntlint_dry_run_service=service)
     service.bind_gateway(gateway)
+    wrong_owner = replace(claim, owner_user_id=uuid7())
+    denied_other_owner = asyncio.run(gateway.submit(wrong_owner, wrong_owner_call_id, "sandbox_exec", unapproved_args))
+    assert denied_other_owner["status"] == "DENIED"
+    denied_unapproved = asyncio.run(gateway.submit(claim, unapproved_call_id, "sandbox_exec", unapproved_args))
+    assert denied_unapproved["status"] == "DENIED"
+    with dbs["model_gateway"].conn() as connection:
+        assert control.find_tool(connection, claim.tenant_id, claim.run_id, tool_call_id) is None
+    assert (
+        dbs["owner"].one(
+            "SELECT count(*) AS count FROM agent.execution_instances WHERE tenant_id=%s AND run_id=%s",
+            (claim.tenant_id, claim.run_id),
+        )["count"]
+        == 0
+    )
     supervisor = Supervisor(
         root / "cells",
         grant_key,
@@ -248,6 +276,10 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
     thread = threading.Thread(target=serve_fixture, daemon=True)
     thread.start()
     assert server_ready.wait(5)
+    if dispatch_order == "agent-first":
+        normal_submit = asyncio.run(gateway.submit(claim, tool_call_id, "sandbox_exec", args))
+        assert normal_submit["status"] == "CONFIRMED", normal_submit
+        assert normal_submit["result"]["kind"] == "static-check"
     from aiagent_api.app import create_app
 
     try:
@@ -256,12 +288,35 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             candidates = client.get(f"{base}/candidates", headers={"Authorization": f"Bearer {tenant['token']}"})
             assert candidates.status_code == 200 and candidates.json()["files"][0]["path"] == "a.py"
             assert candidates.json()["approvedArm"] == "bare"
+            history_before_ui_run = client.get(
+                f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"}
+            )
+            assert history_before_ui_run.status_code == 200
+            assert len(history_before_ui_run.json()["items"]) == (1 if dispatch_order == "agent-first" else 0)
             response = client.post(
                 f"{base}/dry-run",
                 headers={"Authorization": f"Bearer {tenant['token']}"},
                 json={"paths": ["a.py"], "arm": "bare"},
             )
             assert response.status_code == 200, response.text
+            if dispatch_order == "ui-first":
+                normal_submit = asyncio.run(gateway.submit(claim, tool_call_id, "sandbox_exec", args))
+                assert normal_submit["status"] == "CONFIRMED"
+                assert normal_submit["result"]["executionId"] == response.json()["executionId"]
+            expired_call_id = uuid7()
+            with dbs["model_gateway"].tx(tenant=claim.tenant_id) as connection:
+                control.append_head(
+                    connection,
+                    claim,
+                    "assistant",
+                    {
+                        "kind": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": expired_call_id, "name": "sandbox_exec", "args": args}],
+                    },
+                    writer="test",
+                    request_key=hashlib.sha256(expired_call_id.encode()).hexdigest(),
+                )
             history = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
             assert history.status_code == 200 and len(history.json()["items"]) == 1
             finished = dbs["owner"].one(
@@ -273,6 +328,15 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
                 "UPDATE agent.runs SET lease_expires_at=clock_timestamp()-interval '1 second' "
                 "WHERE tenant_id=%s AND id=%s RETURNING id",
                 (claim.tenant_id, claim.run_id),
+            )
+            denied_expired = asyncio.run(gateway.submit(claim, expired_call_id, "sandbox_exec", args))
+            assert denied_expired["status"] == "DENIED"
+            assert (
+                dbs["owner"].one(
+                    "SELECT count(*) AS count FROM agent.execution_instances WHERE tenant_id=%s AND run_id=%s",
+                    (claim.tenant_id, claim.run_id),
+                )["count"]
+                == 1
             )
             history_after_lease = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
             assert history_after_lease.status_code == 200
