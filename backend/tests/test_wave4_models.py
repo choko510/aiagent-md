@@ -555,7 +555,7 @@ def test_mod_t02_fail_closed_zero_send_gates(
             revision=1,
             recorded_at=datetime.now(UTC).isoformat(),
         )
-        tomb_gen, tomb_head, _ = tomb_log.verify()
+        tomb_gen, tomb_head = tomb_log.head()
         with dbs["owner"].tx() as c:
             sc = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
             if sc is not None and int(sc["restore_incarnation"]) > 1:

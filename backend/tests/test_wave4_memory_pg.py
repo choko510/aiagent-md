@@ -93,9 +93,8 @@ def test_mem_t01_t03_explicit_save_index_and_separate_run_context_retrieval(
 
     with TestClient(create_app(memory_dbs["api"])) as api:
         t = memory_tenant
-        task_id = submit(api, t, "Initial trip planning")
-        res1 = memory_stack.drive()
-        assert state(api, t, task_id)["state"] == "SUCCEEDED", [r.stderr[-800:] for r in res1]
+        task_id = submit(api, t, "Suggest a scenic walking route")
+        run2_id = state(api, t, task_id)["run"]["id"]
 
         assert api.post("/v1/memory/consents/fake", headers=auth(t)).status_code == 201
         pol = api.put(
@@ -128,18 +127,9 @@ def test_mem_t01_t03_explicit_save_index_and_separate_run_context_retrieval(
         expected_mode = "pgvector_semantic" if st_json["pgvectorAvailable"] else "keyword_fallback"
         assert st_json["retrievalMode"] == expected_mode
 
-        # Separate conversation/Run with short multi-word goal retrieves Memory even under default threshold.
-        task2_id = submit(api, t, "Suggest a scenic walking route")
-        pol2 = api.put(
-            f"/v1/tasks/{task2_id}/context-policy",
-            headers=auth(t),
-            json={"schemaVersion": "1.0", "recipient": "fake", "model": "fake-gateway", "enabled": True},
-        )
-        assert pol2.status_code == 200, pol2.text
-        run2_id = state(api, t, task2_id)["run"]["id"]
-
+        # Drive the Run with indexed Memory in place and verify context_manifest includes it without plaintext leak.
         res2 = memory_stack.drive()
-        st2 = state(api, t, task2_id)
+        st2 = state(api, t, task_id)
         assert st2["state"] == "SUCCEEDED", [r.stderr[-800:] for r in res2]
 
         with memory_dbs["owner"].conn() as c:

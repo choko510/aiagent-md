@@ -1736,7 +1736,9 @@ class PostgresMcpRegistryStore:
             self.authority.revoke_provider(key)
         else:
             eff = "enabled"
-            self.authority.unrevoke_provider(key)
+            cur_state = self.authority.provider_state(key)
+            if cur_state is not None and bool(cur_state["revoked"]):
+                self.authority.unrevoke_provider(key)
         with self.db.tx(tenant_id) as c:
             upd = c.execute(
                 "UPDATE agent.mcp_registered_providers"

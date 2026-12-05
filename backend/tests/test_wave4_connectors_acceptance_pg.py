@@ -478,7 +478,7 @@ def test_con_t01_normal_startup_oauth_readonly_agent_disconnect_and_denials(
                 )
             )
             assert stale_refresh_calls == 0
-            assert stale_res.version != 99
+            assert stale_res.secret_version != 99
 
             # 5. Disconnect & Revoke -> Agent re-invocation denied + no refresh resurrection
             assert client.post("/v1/connectors/providers/gh_oauth_fixture/disable", headers=hdr_a).status_code == 200
