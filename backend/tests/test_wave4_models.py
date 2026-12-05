@@ -540,6 +540,15 @@ def test_mod_t02_fail_closed_zero_send_gates(
         monkeypatch.setenv("AIAGENT_MEMORY_EMBEDDING_PROVIDER", "openai")
         monkeypatch.setenv("AIAGENT_MEMORY_EMBEDDING_MODEL", "text-embedding-3-small")
         monkeypatch.setenv("AIAGENT_MEMORY_EMBEDDING_DIMS", "1536")
+        with dbs["owner"].tx() as c:
+            sc = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
+            if sc is not None and int(sc["restore_incarnation"]) > 1:
+                c.execute(
+                    "INSERT INTO agent.memory_restore_state(restore_incarnation, external_generation,"
+                    " tombstone_chain_head, observed_at, reconciled_by) VALUES (%s, 1, repeat('0', 64), now(), 'test')"
+                    " ON CONFLICT (restore_incarnation) DO NOTHING",
+                    (int(sc["restore_incarnation"]),),
+                )
         memory_writer.grant_memory_consent(dbs["api"], scope, recipient="openai")
         tomb_log = memory_tombstones.TombstoneLog(tmp_path / "tomb.jsonl", integrity_key=b"t" * 32)
         tomb_log.initialize()

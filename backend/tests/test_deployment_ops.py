@@ -522,6 +522,7 @@ def test_dep_t04_status_reports_stopped_dependencies_unwired_features_and_missin
     # Without KVM, production doctor reports error safely without executing host changes.
     monkeypatch.setattr(ops.platform, "system", lambda: "Linux")
     monkeypatch.setattr(ops, "_read_cpu_virtualization", lambda: (False, "missing"))
+    monkeypatch.setattr(ops, "_kvm_device_exists", lambda: False)
     doc = ops.doctor(
         ops.DeployPaths.from_repo(REPO_ROOT, secrets_dir=tmp_path / "sec", isolation_file=tmp_path / "missing.json"),
         profile="production",

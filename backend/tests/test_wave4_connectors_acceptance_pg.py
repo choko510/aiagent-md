@@ -223,7 +223,7 @@ def test_con_t01_normal_startup_oauth_readonly_agent_disconnect_and_denials(
         json.dumps(
             {
                 "destinations": {
-                    "gh-fixture": {
+                    "connector-api": {
                         "scheme": "https",
                         "host": "127.0.0.1",
                         "port": up_port,
@@ -646,7 +646,15 @@ def test_con_t02_https_mcp_discovery_pin_dynamic_runtime_and_revoke(
         monkeypatch.setenv("AIAGENT_API_SENTINEL_RPC_KEY", api_sentinel_key.hex())
         monkeypatch.setenv("AIAGENT_EGRESS_PROXY", f"http://127.0.0.1:{proxy_port}")
 
-        app = create_app(dbs["api"], allow_marketplace_loopback_for_tests=True)
+        from aiagent_api.mcp_registry import PostgresMcpRegistryStore
+        from aiagent_gateways.mcp_authority import PostgresMcpAuthority
+
+        mcp_store = PostgresMcpRegistryStore(
+            dbs["api"],
+            authority=PostgresMcpAuthority(dbs["tool_gateway"], require_core_run=True),
+            allow_loopback_for_tests=True,
+        )
+        app = create_app(dbs["api"], mcp_registry_store=mcp_store, allow_marketplace_loopback_for_tests=True)
         tok = tenant["token"]
         hdr = {"Authorization": f"Bearer {tok}"}
         endpoint_url = f"https://127.0.0.1:{up_port}/mcp"
@@ -1121,6 +1129,9 @@ def test_con_t04_off_zero_network_production_hard_off_and_nihongo_integrity(
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
 
+    with dbs["owner"].conn() as c:
+        jobs_before = int(c.execute("SELECT count(*) AS n FROM agent.marketplace_jobs").fetchone()["n"])
+
     # Zero network / zero jobs when off
     wired_off = executors_from_env(db=dbs["tool_gateway"], sentinel=None)
     assert "connector" not in wired_off
@@ -1146,7 +1157,7 @@ def test_con_t04_off_zero_network_production_hard_off_and_nihongo_integrity(
         assert sk_off.json()["detail"]["error"] == "SKILLS_DISABLED"
 
     with dbs["owner"].conn() as c:
-        assert c.execute("SELECT count(*) AS n FROM agent.marketplace_jobs").fetchone()["n"] == 0
+        assert int(c.execute("SELECT count(*) AS n FROM agent.marketplace_jobs").fetchone()["n"]) == jobs_before
 
     # Production hard-off remains enforced even if flags are set
     monkeypatch.setenv("AIAGENT_PROFILE", "production")

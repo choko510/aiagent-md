@@ -576,6 +576,10 @@ def _check_port_available(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) != 0
 
 
+def _kvm_device_exists() -> bool:
+    return Path("/dev/kvm").exists()
+
+
 def _read_cpu_virtualization() -> tuple[bool, str]:
     cpuinfo = Path("/proc/cpuinfo")
     if not cpuinfo.is_file():
@@ -641,7 +645,7 @@ def doctor(
             virt_detail,
             "Enable Intel VT-x / AMD-V in BIOS/UEFI.",
         )
-        kvm_exists = Path("/dev/kvm").exists()
+        kvm_exists = _kvm_device_exists()
         add(
             "kvm_device",
             kvm_exists,

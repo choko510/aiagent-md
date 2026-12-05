@@ -67,8 +67,8 @@ def _save_memory_via_api(
             "projectionArtifactRef": art_id,
             "recipient": recipient,
             "consentBasis": "user_explicit",
-            "observedAt": now.isoformat().replace("+00:00", "Z"),
-            "expiresAt": (now + timedelta(days=5)).isoformat().replace("+00:00", "Z"),
+            "observedAt": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "expiresAt": (now + timedelta(days=5)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         },
     )
     assert r2.status_code == 201, r2.text
