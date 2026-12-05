@@ -106,7 +106,7 @@ def test_res_t01_20_tasks_vertical_and_resources_projection(
     gov = ResourceGovernor(
         RESOURCE_PROFILES["development-core-2g"],
         snapshot_provider=lambda: collect_resource_snapshot(
-            cgroup_root=cg_root, proc_root=proc_root, proc_cgroup_path=proc_cg
+            cgroup_root=cg_root, proc_root=proc_root, proc_self_cgroup=proc_cg
         ),
     )
     app = create_app(res_dbs["api"], resource_governor=gov)

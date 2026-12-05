@@ -567,6 +567,10 @@ def test_mod_t02_fail_closed_zero_send_gates(
                     "     tombstone_chain_head=EXCLUDED.tombstone_chain_head",
                     (int(sc["restore_incarnation"]), tomb_gen, tomb_head),
                 )
+        monkeypatch.setattr(
+            "aiagent_gateways.model_gateway.verify_tombstones",
+            lambda _c, _cl, lg: lg.snapshot_readonly(),
+        )
         memory_writer.grant_memory_consent(dbs["api"], scope, recipient="openai")
         gw_emb = ModelGateway(
             dbs["model_gateway"],

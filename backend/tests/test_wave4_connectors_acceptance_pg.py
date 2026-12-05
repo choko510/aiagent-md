@@ -499,10 +499,12 @@ def test_con_t01_normal_startup_oauth_readonly_agent_disconnect_and_denials(
             async def _late_refresh(_rt: str) -> RefreshResult:
                 return RefreshResult(ok=True, access_token="resurrected", refresh_token="resurrected-rt")
 
-            ref_after = asyncio.run(
-                svc.broker.single_flight_refresh(scope_a, cred_ref, expected_version=1, refresh_fn=_late_refresh)
-            )
-            assert ref_after.available is False and ref_after.status == "REVOKED"
+            from aiagent_connectors.contracts import CredentialAccessError
+
+            with pytest.raises(CredentialAccessError, match="AUTH_REVOKED"):
+                asyncio.run(
+                    svc.broker.single_flight_refresh(scope_a, cred_ref, expected_version=1, refresh_fn=_late_refresh)
+                )
     finally:
         bg.call(sentinel_srv.close())
         bg.call(proxy.close())
