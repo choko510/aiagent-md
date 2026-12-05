@@ -239,10 +239,11 @@ class PostgresCycleStore(CycleStorePort):
     def create(self, cycle: Cycle) -> None:
         payload = _serialize_cycle(cycle)
         with self._db.tx(tenant=cycle.scope.tenant_id) as c:
-            c.execute(
+            cur = c.execute(
                 "INSERT INTO agent.dev_cycles(tenant_id, id, owner_user_id, project_id, workspace_id,"
                 " task_id, run_id, version, phase, cycle_json)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (tenant_id, id) DO NOTHING",
                 (
                     cycle.scope.tenant_id,
                     cycle.cycle_id,
@@ -256,6 +257,28 @@ class PostgresCycleStore(CycleStorePort):
                     Jsonb(payload),
                 ),
             )
+            if cur.rowcount == 1:
+                return
+            # Atomically bind an API-queued REQUESTED placeholder owned by the same Task/Run.
+            bound = c.execute(
+                "UPDATE agent.dev_cycles SET cycle_json=%s, updated_at=now()"
+                " WHERE tenant_id=%s AND id=%s AND owner_user_id=%s AND project_id=%s"
+                " AND workspace_id=%s AND task_id=%s AND run_id=%s"
+                " AND version=0 AND phase='REQUESTED'"
+                " AND coalesce((cycle_json->'dispatch'->>'queued')::boolean, false) = true",
+                (
+                    Jsonb(payload),
+                    cycle.scope.tenant_id,
+                    cycle.cycle_id,
+                    cycle.scope.owner_user_id,
+                    cycle.scope.project_id,
+                    cycle.scope.workspace_id,
+                    cycle.run.task_id,
+                    cycle.run.run_id,
+                ),
+            )
+            if bound.rowcount != 1:
+                raise StateConflict(f"duplicate cycle {cycle.cycle_id}")
 
     def load(self, scope: ProjectScope, cycle_id: str) -> Cycle:
         with self._db.tx(tenant=scope.tenant_id) as c:

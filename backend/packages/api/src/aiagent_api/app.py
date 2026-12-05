@@ -484,7 +484,6 @@ def create_app(
     allow_marketplace_loopback_for_tests: bool = False,
     resource_governor: ResourceGovernor | None = None,
     model_catalog_provider: Any = None,
-    dev_cycle_dispatcher: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
@@ -3030,7 +3029,6 @@ def create_app(
         dev_github_client=dev_github_client,
         dev_debug_probe_fn=dev_debug_probe_fn,
         tool_gateway=tool_gateway,
-        dev_cycle_dispatcher=dev_cycle_dispatcher,
     )
     register_event_routes(
         app,

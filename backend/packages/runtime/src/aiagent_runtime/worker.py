@@ -298,7 +298,30 @@ class RuntimeWorker:
                 return  # gateways refuse the stale fence at the next admission
 
 
-def build_from_env() -> tuple[RuntimeWorker, Database, DeepAgentsRuntime]:
+def _build_dev_runner(
+    db: Database,
+    gws: Gateways,
+    *,
+    model: str,
+    governor: ResourceGovernor,
+    boundary_factory: Any = None,
+) -> Any:
+    if config.profile() == "production":
+        return None
+    try:
+        from aiagent_development.model_driver import build_development_runner_from_env
+    except ImportError:
+        return None
+    return build_development_runner_from_env(
+        db,
+        gws,
+        model=model,
+        governor=governor,
+        boundary_factory=boundary_factory,
+    )
+
+
+def build_from_env(*, dev_boundary_factory: Any = None) -> tuple[RuntimeWorker, Database, DeepAgentsRuntime]:
     gov = ResourceGovernor()
     keys = {k: bytes.fromhex(config.require_secret(f"AIAGENT_RUNTIME_{k.upper()}_RPC_KEY")) for k in ("model", "tool")}
     gws = Gateways(
@@ -310,13 +333,22 @@ def build_from_env() -> tuple[RuntimeWorker, Database, DeepAgentsRuntime]:
         max_size=resources.db_pool_max_size("runtime", default=16),
         name="runtime",
     )
+    default_model = os.environ.get("AIAGENT_MODEL", "fake-gateway")
+    dev_runner = _build_dev_runner(
+        db,
+        gws,
+        model=default_model,
+        governor=gov,
+        boundary_factory=dev_boundary_factory,
+    )
     rt = DeepAgentsRuntime(
         db,
         config.require_secret("AIAGENT_CHECKPOINTER_DSN"),
         gws,
-        model=os.environ.get("AIAGENT_MODEL", "fake-gateway"),
+        model=default_model,
         max_input_tokens=config.env_int("AIAGENT_MAX_INPUT_TOKENS", 100_000),
         checkpointer_max_size=resources.db_pool_max_size("checkpointer", default=8),
+        dev_runner=dev_runner,
     )
     w = RuntimeWorker(
         db,

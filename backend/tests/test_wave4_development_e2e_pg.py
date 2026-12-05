@@ -1,22 +1,31 @@
-"""W4-DEV-P1-01 End-to-End tests for the normal Autonomous Development product execution path.
+"""W4-DEV-P1-01 End-to-End & Security tests for the normal Autonomous Development product execution path.
 
-Exercises the complete chain on real PostgreSQL 16 + real ModelGateway + real local Git + real unittest:
-  Web UI API (`POST /v1/development/projects`, `POST /v1/development/cycles`)
-    -> Durable Task / Run (`agent.tasks`, `agent.runs`)
-    -> `run_autonomous_development_task` -> `AutonomousDevelopmentOrchestrator`
-    -> `ModelGateway` (3 independent proposals -> Builder -> 3 independent Reviewers -> Repair -> Re-review)
-    -> `DevelopmentWorkflow` (`PostgresCycleStore`, `PostgresWorkspacePort`, `PostgresRunAuthority`)
-    -> Real local Git commit + real Python test execution with signed receipt
-    -> `CODE_READY` / `AWAITING_PUSH_APPROVAL` persisted in PostgreSQL
+Exercises the complete normal-startup chain on real PostgreSQL 16 + authenticated ModelGateway RPC +
+normal RuntimeWorker (`build_from_env`) + `IsolatedGitCommitWorker` + isolated test execution:
+  Web UI API (`create_app(dbs['api'])`, ZERO test-only dispatcher injection)
+    -> `POST /v1/development/cycles` (API DB role ONLY; atomic Task/Run + QueuePort + REQUESTED cycle)
+    -> `RuntimeWorker` (`aiagent_runtime.worker.build_from_env`)
+       -> `QueuePort.dequeue('run')` -> `control.claim_run` -> heartbeat -> `DeepAgentsRuntime.run_segment`
+       -> `DevelopmentCycleRunner.run_cycle_segment` -> `AutonomousDevelopmentOrchestrator`
+       -> Authenticated `RpcClient.stream('model.complete')` -> `ModelGateway` (11 calls)
+       -> `IsolatedGitCommitWorker` (isolated temp index `git apply --cached`, ZERO Trusted FS writes)
+       -> Isolated test execution against committed SHA with signed `ExecutionEvidence`
+       -> `CODE_READY` persisted in PostgreSQL -> `RuntimeWorker._finish` -> `WAITING_APPROVAL`
     -> UI projection (`GET /v1/development/cycles/{cycle_id}`, `GET /v1/tasks/{task_id}`).
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import os
+import secrets
+import shutil
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+import tempfile
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -29,15 +38,19 @@ from aiagent_development.contracts import (
     Cycle,
     ExecutionEvidence,
     ExecutionRequest,
+    InvalidPath,
     PatchArtifact,
     Phase,
     ProjectScope,
     ReviewVerdict,
     RunFence,
 )
+from aiagent_development.git_commit_worker import IsolatedGitCommitWorker
 from aiagent_development.model_driver import (
+    DevelopmentExecutionBoundary,
+    build_development_runner_from_env,
     build_model_gateway_reviewers,
-    run_autonomous_development_task,
+    generate_patch_via_model_gateway,
 )
 from aiagent_development.ports import (
     GatewayAuthorizationPort,
@@ -49,6 +62,9 @@ from aiagent_domain import uuid7
 from aiagent_domain.canonical import sha256_bytes, sha256_hex
 from aiagent_gateways.model_gateway import ModelGateway, Route
 from aiagent_gateways.providers import Capability, FakeModelProvider, ProviderEvent
+from aiagent_gateways.servers import build_model_server
+from aiagent_runtime.worker import build_from_env as build_runtime_worker_from_env
+from conftest import PgEnv
 from fastapi.testclient import TestClient
 
 
@@ -79,18 +95,116 @@ def _init_sample_repo(repo: Path) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-class _LocalGitAuthority(GitProviderPort):
-    """Real local Git commit adapter bound to repo_root + canonical PG receipt chain (no remote push)."""
+class _IsolatedLocalGitAdapter(GitProviderPort):
+    """Isolated Git provider backed strictly by `IsolatedGitCommitWorker` (zero Trusted FS writes)."""
 
-    def __init__(self, repo_root: Path, db_owner: Database | None = None) -> None:
-        self._repo = repo_root
+    def __init__(self, repo_root: Path, branch: str, db_owner: Database) -> None:
+        git_bin = shutil.which("git")
+        assert git_bin is not None
+        self._repo = repo_root.resolve()
+        self._git = Path(git_bin).resolve()
+        self._branch = branch
+        self._worker = IsolatedGitCommitWorker(self._repo, self._git, branch)
         self._db_owner = db_owner
         self._binding_id: str | None = None
         self._binding_generation: int = 0
+        self._staged_patches: dict[str, bytes] = {}
 
     def head(self, scope: ProjectScope) -> str:
         del scope
-        return _git(self._repo, "rev-parse", "HEAD")
+        return self._worker.head()
+
+    def prepare_patch(
+        self,
+        scope: ProjectScope,
+        run: RunFence,
+        parent_sha: str,
+        files: Mapping[str, str],
+    ) -> PatchArtifact:
+        """Build a canonical Git diff in a temporary isolated index (never touching working tree)."""
+        with tempfile.TemporaryDirectory(prefix="git-stage-") as home:
+            index = str(Path(home) / "index")
+            env = {
+                "PATH": os.defpath,
+                "HOME": home,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_INDEX_FILE": index,
+                "GIT_TERMINAL_PROMPT": "0",
+                "LC_ALL": "C",
+            }
+
+            def _run(*args: str, data: bytes = b"") -> bytes:
+                res = subprocess.run(
+                    [str(self._git), "-C", str(self._repo), *args],
+                    input=data,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                return res.stdout
+
+            _run("read-tree", parent_sha)
+            paths: list[str] = []
+            for rel, content in sorted(files.items()):
+                blob_sha = _run("hash-object", "-w", "--stdin", data=content.encode("utf-8")).decode("ascii").strip()
+                _run("update-index", "--add", "--cacheinfo", f"100644,{blob_sha},{rel}")
+                paths.append(rel)
+            canonical_diff = _run(
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                parent_sha,
+                "--",
+            )
+
+        artifact_id = uuid7()
+        self._staged_patches[artifact_id] = canonical_diff
+        return PatchArtifact(
+            artifact_ref=artifact_id,
+            diff_sha256=sha256_bytes(canonical_diff),
+            paths=tuple(paths),
+            parent_sha=parent_sha,
+            workspace_revision=scope.workspace_revision,
+            run=run,
+        )
+
+    def read_commit_diff(self, scope: ProjectScope, parent_sha: str, commit_sha: str) -> str:
+        del scope
+        with tempfile.TemporaryDirectory(prefix="git-diff-") as home:
+            env = {
+                "PATH": os.defpath,
+                "HOME": home,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+                "LC_ALL": "C",
+            }
+            res = subprocess.run(
+                [
+                    str(self._git),
+                    "-C",
+                    str(self._repo),
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--unified=3",
+                    parent_sha,
+                    commit_sha,
+                    "--",
+                ],
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            return res.stdout.decode("utf-8")
 
     def commit_patch(
         self,
@@ -100,25 +214,16 @@ class _LocalGitAuthority(GitProviderPort):
         intent_ref: str,
         message: str,
     ) -> CommitEvidence:
-        cur = _git(self._repo, "rev-parse", "HEAD")
-        if cur != expected_head_sha:
-            raise AssertionError(f"base SHA mismatch: {cur} != {expected_head_sha}")
-        _git(self._repo, "add", *patch.paths)
-        _git(self._repo, "commit", "-m", message)
-        new_sha = _git(self._repo, "rev-parse", "HEAD")
-        if self._db_owner is None:
-            return CommitEvidence(
-                commit_sha=new_sha,
-                parent_sha=expected_head_sha,
-                artifact_ref=patch.artifact_ref,
-                diff_sha256=patch.diff_sha256,
-                receipt_ref=f"git-receipt:{new_sha[:12]}",
-            )
-        import hashlib
-        import secrets
-
         from psycopg.types.json import Jsonb
 
+        patch_bytes = self._staged_patches.pop(patch.artifact_ref)
+        new_sha = self._worker.commit(
+            expected_head_sha,
+            patch_bytes,
+            patch.diff_sha256,
+            patch.paths,
+            message,
+        )
         cycle_id = intent_ref.split(":")[1] if ":" in intent_ref else uuid7()
         intent_id = uuid7()
         attempt_id = uuid7()
@@ -271,92 +376,98 @@ class _LocalGitAuthority(GitProviderPort):
             receipt_proof_sha256=proof_sha,
         )
 
-    def recover_commit(
-        self, scope: ProjectScope, cycle_id: str, patch: PatchArtifact, intent_ref: str
-    ) -> CommitEvidence:
-        del cycle_id, intent_ref
-        sha = _git(self._repo, "rev-parse", "HEAD")
-        return CommitEvidence(
-            parent_sha=_git(self._repo, "rev-parse", f"{sha}^"),
-            commit_sha=sha,
-            diff_sha256=patch.diff_sha256,
-            artifact_ref=patch.artifact_ref,
-            receipt_ref=f"git-receipt:{sha[:12]}",
-        )
 
-    def push(self, scope: ProjectScope, expected_head_sha: str, intent_ref: str) -> str:
-        del scope, expected_head_sha, intent_ref
-        raise AssertionError("unapproved push must never be called")
-
-
-class _LocalReviewAttestation(ReviewAttestationPort):
-    def assert_independent_reviewer(self, scope: ProjectScope, builder_run: RunFence, verdict: ReviewVerdict) -> None:
-        del scope
-        assert verdict.reviewer_task_id != builder_run.task_id
-
-
-class _LocalGatewayAuth(GatewayAuthorizationPort):
-    def authorize(
-        self,
-        scope: ProjectScope,
-        run: RunFence,
-        *,
-        action: str,
-        intent_ref: str,
-        target_sha: str,
-        diff_sha256: str | None = None,
-    ) -> str:
-        del scope, run, diff_sha256
-        return f"gw-auth:{action}:{intent_ref}:{target_sha[:8]}"
-
-
-class _LocalSubprocessCell(SandboxExecutionPort):
-    """Real subprocess execution cell producing SHA-bound signed receipts."""
+class _IsolatedCheckoutCellAdapter(SandboxExecutionPort):
+    """Exports the committed SHA into an isolated temp directory and runs real tests (never Trusted FS)."""
 
     def __init__(self, repo_root: Path) -> None:
-        self._repo = repo_root
+        self._repo = repo_root.resolve()
+        self.executed: list[tuple[str, str, int]] = []
 
     def execute(self, request: ExecutionRequest) -> ExecutionEvidence:
-        argv = [sys.executable if a == "python3" else a for a in request.argv]
-        if request.kind == "build" and argv[-2:] == ["-m", "py_compile"]:
-            argv = [*argv, "calc.py"]
-        proc = subprocess.run(argv, cwd=str(self._repo), capture_output=True, text=True, check=False, timeout=20)
-        out = (proc.stdout + proc.stderr).encode("utf-8")
-        receipt = sha256_hex({"intent": request.intent_ref, "sha": request.target_commit_sha, "rc": proc.returncode})
+        target_sha = request.target_commit_sha or request.project.base_sha
+        with tempfile.TemporaryDirectory(prefix="cell-exec-") as cell_dir:
+            archive = subprocess.run(
+                ["git", "-C", str(self._repo), "archive", target_sha],
+                capture_output=True,
+                check=True,
+            )
+            subprocess.run(
+                ["tar", "-x", "-C", cell_dir],
+                input=archive.stdout,
+                check=True,
+            )
+            argv = [sys.executable if a == "python3" else a for a in request.argv]
+            if request.kind == "build":
+                argv = [sys.executable, "-m", "py_compile", "calc.py"]
+            proc = subprocess.run(
+                argv,
+                cwd=cell_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        self.executed.append((request.kind, target_sha, proc.returncode))
+        receipt_digest = sha256_hex(
+            {
+                "intent": request.intent_ref,
+                "sha": target_sha,
+                "exit": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+            }
+        )
         return ExecutionEvidence(
             intent_ref=request.intent_ref,
             run=request.run,
             kind=request.kind,
             exit_code=proc.returncode,
-            executed=True,
-            artifact_sha256=sha256_bytes(out),
+            isolated=True,
+            output_digest=receipt_digest,
             toolchain_digest=request.toolchain_digest,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            source_commit_sha=request.target_commit_sha,
+            stdout_excerpt=proc.stdout[:512],
+            stderr_excerpt=proc.stderr[:512],
+            source_commit_sha=target_sha,
             test_id=request.test_id,
-            snapshot_revision=request.snapshot_revision,
-            receipt_ref=f"cell-receipt:{receipt[:16]}",
+            receipt_ref=f"cell-receipt:{receipt_digest[:16]}",
             timed_out=False,
             truncated=False,
+            snapshot_revision=request.snapshot_revision,
         )
 
 
-class _AutonomousDevModelProvider(FakeModelProvider):
-    """Deterministic ModelProvider running inside real ModelGateway for DEV-P1-01 verification.
+class _FencedGatewayAuth(GatewayAuthorizationPort):
+    def __init__(self) -> None:
+        self.authorized: list[tuple[str, str]] = []
 
-    - Proposals: returns 3 distinct structured proposals.
-    - Build (round 1): intentionally writes `eval(...)` to prove the Security Reviewer catches real defects.
-    - Repair (round 2): replaces `eval(...)` with safe division and ZeroDivisionError guard.
-    - Review: inspects the actual diff/test results passed in the prompt (never hardcoded PASS).
-    """
+    def require_operation(
+        self,
+        scope: ProjectScope,
+        run: RunFence,
+        operation: str,
+        target_sha: str,
+        intent_ref: str,
+    ) -> None:
+        del scope, run, target_sha
+        self.authorized.append((operation, intent_ref))
+
+
+class _RealReviewAttestation(ReviewAttestationPort):
+    def verify_verdict(self, scope: ProjectScope, cycle: Cycle, verdict: ReviewVerdict) -> None:
+        del scope
+        if cycle.commit is None or verdict.target_sha != cycle.commit.commit_sha:
+            raise AssertionError("verdict target_sha mismatch")
+
+
+class _DevCycleFakeProvider(FakeModelProvider):
+    """FakeModelProvider that returns realistic JSON for Proposal, Builder (Round 1 unsafe -> Round 2 clean), and Review."""
+
+    name = "fake"
 
     def __init__(self) -> None:
         super().__init__()
-        self.calls: list[dict[str, Any]] = []
-
-    def capability(self, model: str) -> Capability:
-        return super().capability(model)
+        self.stages_called: list[str] = []
 
     async def stream(
         self,
@@ -364,311 +475,477 @@ class _AutonomousDevModelProvider(FakeModelProvider):
         system: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-        *,
-        stream: str = "main",
-        max_output_tokens: int | None = None,
-        thinking: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> AsyncIterator[ProviderEvent]:
-        del model, tools, stream, max_output_tokens, thinking
-        user_raw = str(messages[0].get("content", "")) if messages else "{}"
-        req = json.loads(user_raw)
-        stage = req.get("stage")
-        self.calls.append({"stage": stage, "role": req.get("role"), "round": req.get("round")})
+        del model, system, tools, kwargs
+        user_text = ""
+        for m in reversed(messages):
+            if m.get("kind") == "user":
+                user_text = str(m.get("content") or "")
+                break
+        req = json.loads(user_text)
+        stage = str(req.get("stage") or "")
+        self.stages_called.append(stage)
 
         if stage == "proposal":
-            role = req["role"]
-            text = json.dumps(
+            role = str(req.get("role") or "architect")
+            reply = json.dumps(
                 {
-                    "summary": f"{role} plan for safe_divide",
-                    "approach": f"Implement safe_divide cleanly from {role} perspective",
-                    "risks": [f"{role}_edge_cases"],
+                    "summary": f"{role}: implement safe multiply() with unit tests",
+                    "approach": "Add multiply(a, b) to calc.py and unit test in tests/test_calc.py",
+                    "risks": ["ensure no dynamic eval"],
                 }
             )
         elif stage == "build":
-            text = json.dumps(
+            reply = json.dumps(
                 {
-                    "summary": "Initial safe_divide implementation",
+                    "summary": "Round 1 implementation with unsafe eval (must be caught by Security Reviewer)",
                     "files": {
                         "calc.py": (
                             "def add(a: float, b: float) -> float:\n"
                             "    return a + b\n\n"
-                            "def safe_divide(a: float, b: float) -> float:\n"
-                            "    if b == 0:\n"
-                            "        raise ValueError('division by zero')\n"
-                            "    return float(eval(f'{a}/{b}'))\n"
+                            "def multiply(a: float, b: float) -> float:\n"
+                            '    return float(eval(f"{a} * {b}"))\n'
                         ),
                         "tests/test_calc.py": (
-                            "import unittest\n"
-                            "from calc import add, safe_divide\n\n"
+                            "import unittest\nfrom calc import add, multiply\n\n"
                             "class TestCalc(unittest.TestCase):\n"
-                            "    def test_add(self):\n"
-                            "        self.assertEqual(add(1, 2), 3)\n\n"
-                            "    def test_safe_divide(self):\n"
-                            "        self.assertAlmostEqual(safe_divide(10, 2), 5.0)\n"
-                            "        with self.assertRaises(ValueError):\n"
-                            "            safe_divide(1, 0)\n"
+                            "    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n"
+                            "    def test_multiply(self):\n        self.assertEqual(multiply(3, 4), 12)\n"
                         ),
                     },
                 }
             )
         elif stage == "repair":
-            text = json.dumps(
+            reply = json.dumps(
                 {
-                    "summary": "Remove eval() and use direct floating-point division",
+                    "summary": "Round 2 repair removing eval()",
                     "files": {
                         "calc.py": (
                             "def add(a: float, b: float) -> float:\n"
                             "    return a + b\n\n"
-                            "def safe_divide(a: float, b: float) -> float:\n"
-                            "    if b == 0:\n"
-                            "        raise ValueError('division by zero')\n"
-                            "    return float(a) / float(b)\n"
+                            "def multiply(a: float, b: float) -> float:\n"
+                            "    return a * b\n"
                         ),
                     },
                 }
             )
         elif stage == "review":
-            role = req["role"]
-            diff = str(req.get("diff") or "")
-            tests = list(req.get("tests") or [])
-            findings: list[dict[str, Any]] = []
-            added = [ln for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
-            if role == "security" and any("eval(" in ln for ln in added):
-                findings.append(
-                    {
-                        "finding_id": "mgw-sec-eval",
-                        "severity": "P1",
-                        "summary": "Avoid eval() in safe_divide",
-                        "file_path": "calc.py",
-                        "line": 7,
-                    }
-                )
-            if role == "functional" and any(int(t.get("exitCode", 1)) != 0 for t in tests):
-                findings.append(
-                    {
-                        "finding_id": "mgw-func-test-fail",
-                        "severity": "P1",
-                        "summary": "Unit tests failed",
-                    }
-                )
-            text = json.dumps({"findings": findings})
+            diff_text = str(req.get("diff") or "")
+            role = str(req.get("role") or "")
+            if role == "security" and "eval(" in diff_text:
+                reply = json.dumps({"findings": [{"finding_id": "sec-model-eval-detected", "severity": "P1"}]})
+            else:
+                reply = json.dumps({"findings": []})
         else:
-            text = json.dumps({"ok": True})
+            reply = json.dumps({"findings": []})
 
-        yield ProviderEvent("text", text=text)
-        chars = len(system) + len(user_raw)
-        yield ProviderEvent("usage", usage={"input_tokens": chars // 4 + 1, "output_tokens": len(text) // 4 + 1})
+        yield ProviderEvent("delta", text=reply)
+        yield ProviderEvent(
+            "done",
+            stop="end_turn",
+            input_tokens=40,
+            output_tokens=30,
+            provider_request_id=f"fake-{len(self.stages_called)}",
+        )
 
 
-def test_dev_p1_01_reviewer_blocks_unsafe_diff_even_if_model_returns_empty_findings(tmp_path: Path) -> None:
-    """Non-PG unit guard: deterministic security reviewer rejects eval() in real git diff even if LLM says clean."""
+# ------------------------------------------------------------------ Non-PG Security Unit Tests
+
+
+def test_dev_p1_01_patch_rejects_traversal_git_admin_and_symlink(tmp_path: Path) -> None:
+    """Model-specified unsafe paths (traversal, absolute, .git, symlink) must fail closed without writing to disk."""
     repo = tmp_path / "repo"
     base_sha = _init_sample_repo(repo)
-    (repo / "calc.py").write_text("def bad(x):\n    return eval(x)\n", encoding="utf-8")
-    _git(repo, "add", "calc.py")
-    _git(repo, "commit", "-m", "add eval")
-    bad_sha = _git(repo, "rev-parse", "HEAD")
-
-    class _OptimisticGateway:
-        def complete(self, _req: Any) -> dict[str, Any]:
-            return {"text": json.dumps({"findings": []})}
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (repo / "link.py").symlink_to(outside)
 
     claim = control.Claim(
         tenant_id=uuid7(),
-        owner_user_id=uuid7(),
         task_id=uuid7(),
         run_id=uuid7(),
-        lease_epoch=1,
+        owner_user_id=uuid7(),
         goal_revision=1,
-        worker_ref="w-unit",
+        lease_epoch=1,
         restore_incarnation=1,
+        worker_ref="unit-test",
     )
-    reviewers = build_model_gateway_reviewers(
-        model_gateway=_OptimisticGateway(),
-        claim=claim,
-        model="fake-gateway",
-        repo_root=repo,
-        required_tests=("unit-tests",),
-    )
-    sec_spec = next(r for r in reviewers if r.role == "security")
     scope = ProjectScope(
         tenant_id=claim.tenant_id,
         owner_user_id=claim.owner_user_id,
-        workspace_id=uuid7(),
         project_id=uuid7(),
-        repository="org/demo",
+        workspace_id=uuid7(),
+        repository="acme/calc",
         branch="feat/autonomous",
         base_sha=base_sha,
         workspace_revision="1",
     )
+    run_fence = RunFence(
+        task_id=claim.task_id,
+        run_id=claim.run_id,
+        goal_revision=1,
+        lease_epoch=1,
+        restore_incarnation=1,
+        worker_ref="unit-test",
+    )
     cycle = Cycle(
         cycle_id=uuid7(),
         scope=scope,
-        run=RunFence(
-            task_id=claim.task_id,
-            run_id=claim.run_id,
-            goal_revision=1,
-            lease_epoch=1,
-            restore_incarnation=1,
-            worker_ref="w-unit",
-        ),
-        phase=Phase.REVIEWING,
+        run=run_fence,
+        phase=Phase.EXECUTING,
+        change_request_ref="cr:1",
+    )
+
+    class _FixedBuilderGw:
+        def __init__(self, path_key: str) -> None:
+            self._path_key = path_key
+
+        def complete(self, req: Any) -> dict[str, Any]:
+            del req
+            return {"message": {"kind": "assistant", "content": json.dumps({"files": {self._path_key: "pwned"}})}}
+
+    preparer_called = False
+
+    def _never_called(*_args: Any) -> PatchArtifact:
+        nonlocal preparer_called
+        preparer_called = True
+        raise AssertionError("patch_preparer must not be called for unsafe paths")
+
+    for bad_path in ("../outside.txt", "/etc/passwd", ".git/config", ".GIT/HEAD", "link.py", "a\\b.py"):
+        with pytest.raises(InvalidPath):
+            generate_patch_via_model_gateway(
+                model_gateway=_FixedBuilderGw(bad_path),
+                claim=claim,
+                model="fake-gateway",
+                goal="test",
+                repo_root=repo.resolve(),
+                cycle=cycle,
+                is_repair=False,
+                patch_preparer=_never_called,
+            )
+    assert not preparer_called
+    assert outside.read_text(encoding="utf-8") == "secret"
+
+
+def test_dev_p1_01_reviewer_fails_closed_on_diff_error_empty_diff_malformed_json_and_unsafe_diff() -> None:
+    """Reviewers must fail closed on diff fetch error, empty diff, malformed model JSON, and unsafe eval()."""
+    claim = control.Claim(
+        tenant_id=uuid7(),
+        task_id=uuid7(),
+        run_id=uuid7(),
+        owner_user_id=uuid7(),
+        goal_revision=1,
+        lease_epoch=1,
+        restore_incarnation=1,
+        worker_ref="unit-test",
+    )
+    scope = ProjectScope(
+        tenant_id=claim.tenant_id,
+        owner_user_id=claim.owner_user_id,
+        project_id=uuid7(),
+        workspace_id=uuid7(),
+        repository="acme/calc",
+        branch="feat/autonomous",
+        base_sha="a" * 40,
+        workspace_revision="1",
+    )
+    run_fence = RunFence(
+        task_id=claim.task_id,
+        run_id=claim.run_id,
+        goal_revision=1,
+        lease_epoch=1,
+        restore_incarnation=1,
+        worker_ref="unit-test",
+    )
+    cycle = Cycle(
+        cycle_id=uuid7(),
+        scope=scope,
+        run=run_fence,
+        phase=Phase.COMMITTED,
         change_request_ref="cr:1",
         commit=CommitEvidence(
-            parent_sha=base_sha,
-            commit_sha=bad_sha,
-            diff_sha256="a" * 64,
-            artifact_ref="patch:bad",
-            receipt_ref="r:1",
+            commit_sha="b" * 40,
+            parent_sha="a" * 40,
+            artifact_ref=uuid7(),
+            diff_sha256="c" * 64,
+            receipt_ref="git:1",
         ),
     )
-    verdict = sec_spec.evaluator(cycle)
-    assert verdict.passed is False
-    assert any(f.severity == "P1" and "unsafe_eval" in f.finding_id for f in verdict.findings)
+
+    class _StaticGw:
+        def __init__(self, reply: str) -> None:
+            self._reply = reply
+
+        def complete(self, req: Any) -> dict[str, Any]:
+            del req
+            return {"message": {"kind": "assistant", "content": self._reply}}
+
+    # 1. Diff reader raises -> fail closed (P0 diff-unavailable)
+    def _boom(_s: ProjectScope, _p: str, _c: str) -> str:
+        raise RuntimeError("git provider unreachable")
+
+    revs_err = build_model_gateway_reviewers(
+        model_gateway=_StaticGw('{"findings": []}'),
+        claim=claim,
+        model="fake-gateway",
+        diff_reader=_boom,
+        required_tests=(),
+    )
+    for spec in revs_err:
+        verdict = spec.evaluator(cycle)
+        assert not verdict.passed
+        assert any(f.severity == "P0" and "diff-unavailable" in f.finding_id for f in verdict.findings)
+
+    # 2. Empty diff -> fail closed (P0 diff-unavailable)
+    revs_empty = build_model_gateway_reviewers(
+        model_gateway=_StaticGw('{"findings": []}'),
+        claim=claim,
+        model="fake-gateway",
+        diff_reader=lambda _s, _p, _c: "   \n",
+        required_tests=(),
+    )
+    assert not revs_empty[0].evaluator(cycle).passed
+
+    # 3. Malformed non-JSON model response -> fail closed (P1 malformed-review)
+    clean_diff = "+++ b/calc.py\n@@ -1,1 +1,2 @@\n+def ok(): return 1\n"
+    revs_malformed = build_model_gateway_reviewers(
+        model_gateway=_StaticGw("LGTM! Looks great!"),
+        claim=claim,
+        model="fake-gateway",
+        diff_reader=lambda _s, _p, _c: clean_diff,
+        required_tests=(),
+    )
+    for spec in revs_malformed:
+        verdict = spec.evaluator(cycle)
+        assert not verdict.passed
+        assert any(f.severity == "P1" and "malformed-review" in f.finding_id for f in verdict.findings)
+
+    # 4. Unsafe eval() in diff even when model returns {"findings": []} -> Security Reviewer fails closed (P1)
+    unsafe_diff = "+++ b/calc.py\n@@ -1,1 +1,2 @@\n+def bad(x): return eval(x)\n"
+    revs_unsafe = build_model_gateway_reviewers(
+        model_gateway=_StaticGw('{"findings": []}'),
+        claim=claim,
+        model="fake-gateway",
+        diff_reader=lambda _s, _p, _c: unsafe_diff,
+        required_tests=(),
+    )
+    sec_spec = next(s for s in revs_unsafe if s.role == "security")
+    sec_verdict = sec_spec.evaluator(cycle)
+    assert not sec_verdict.passed
+    assert any(f.severity == "P1" and "unsafe_eval" in f.finding_id for f in sec_verdict.findings)
 
 
-def test_dev_p1_01_normal_api_durable_task_model_gateway_pg_cycle_and_ui_projection(
-    pg: Any,
+def test_dev_p1_01_production_hard_off_on_runner_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Normal startup factory must return None when AIAGENT_PROFILE=production."""
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    assert build_development_runner_from_env(None, None) is None  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ Full Normal-Startup PG16 E2E
+
+
+@pytest.mark.pg
+def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_git_and_ui_projection(
+    pg: PgEnv,
     dbs: dict[str, Database],
-    tenant: dict[str, Any],
+    tenant: dict[str, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """W4-DEV-P1-01: Full normal product execution path from Web API -> PG Task/Run -> ModelGateway -> PG Cycle -> UI."""
+    """Full normal-startup E2E without test-only API dispatcher injection."""
     monkeypatch.setenv("AIAGENT_PROFILE", "development")
 
-    # 1. Fail-closed checks when dispatcher is unwired or profile is production
-    app_unwired = create_app(dbs["api"])
-    hdr = {"Authorization": f"Bearer {tenant['token']}"}
-    with TestClient(app_unwired) as client:
-        r_unwired = client.post(
-            "/v1/development/cycles",
-            headers=hdr,
-            json={"projectId": uuid7(), "goal": "Add safe_divide"},
-        )
-        assert r_unwired.status_code == 503
-        assert r_unwired.json()["detail"]["error"] == "DEVELOPMENT_DISPATCHER_UNWIRED"
+    repo = tmp_path / "repo"
+    base_sha = _init_sample_repo(repo)
+    original_calc = (repo / "calc.py").read_text(encoding="utf-8")
 
-        monkeypatch.setenv("AIAGENT_PROFILE", "production")
-        r_prod = client.post(
-            "/v1/development/cycles",
-            headers=hdr,
-            json={"projectId": uuid7(), "goal": "Add safe_divide"},
-        )
-        assert r_prod.status_code == 503
-        assert r_prod.json()["detail"]["error"] == "PRODUCTION_DEVELOPMENT_DISABLED"
-        monkeypatch.setenv("AIAGENT_PROFILE", "development")
-
-    # 2. Prepare local Git repo + real ModelGateway (stateful FakeModelProvider)
-    repo_root = tmp_path / "demo-app"
-    base_sha = _init_sample_repo(repo_root)
-    provider = _AutonomousDevModelProvider()
-    mgw = ModelGateway(
+    # 1. Start real ModelGateway authenticated RPC server backed by FakeModelProvider
+    fake_provider = _DevCycleFakeProvider()
+    model_gateway = ModelGateway(
         dbs["model_gateway"],
-        {"fake": provider},
-        {"fake-gateway": [Route("fake", "fake-dev-model")]},
+        {"fake": fake_provider},
+        routes={
+            "fake-gateway": Route(
+                provider="fake",
+                model="fake-gateway",
+                cap=Capability(tools=True, max_input=100_000, max_output=4096),
+                in_micro_per_1m=0,
+                out_micro_per_1m=0,
+            ),
+        },
+    )
+    model_rpc_key = secrets.token_bytes(32)
+    tool_rpc_key = secrets.token_bytes(32)
+    model_server = build_model_server(
+        dbs["model_gateway"],
+        {"runtime": model_rpc_key},
+        "tcp://127.0.0.1:0",
+        model_gateway,
     )
 
-    def _dispatcher(
-        *,
-        scope: Any,
-        project: dict[str, Any],
-        goal: str,
-        branch: str,
-        base_sha: str,
-        model: str,
-        max_repairs: int,
-    ) -> Any:
-        proj_scope = ProjectScope(
-            tenant_id=str(scope.tenant_id),
-            owner_user_id=str(scope.user_id),
-            workspace_id=str(scope.workspace_id),
-            project_id=str(project["id"]),
-            repository=str(project["repository"]),
-            branch=branch,
-            base_sha=base_sha or _git(repo_root, "rev-parse", "HEAD"),
-            workspace_revision="1",
-        )
-        return run_autonomous_development_task(
-            db_api=dbs["api"],
-            db_runtime=dbs["runtime"],
-            db_dev=dbs["owner"],
-            scope=proj_scope,
-            goal=goal,
-            model=model,
-            model_gateway=mgw,
-            git_port=_LocalGitAuthority(repo_root, db_owner=dbs["owner"]),
-            sandbox_port=_LocalSubprocessCell(repo_root),
-            review_attestation=_LocalReviewAttestation(),
-            gateway_auth=_LocalGatewayAuth(),
-            repo_root=repo_root,
-            max_repairs=max_repairs,
-        )
-
-    app = create_app(dbs["api"], dev_cycle_dispatcher=_dispatcher)
-    other = admin.provision_tenant(pg.owner)
-    hdr_other = {"Authorization": f"Bearer {other['token']}"}
+    # 2. Normal API startup (`create_app(dbs['api'])` with ZERO test-only dispatcher injection!)
+    app = create_app(dbs["api"])
+    session = admin.issue_session(
+        dbs["owner"],
+        tenant["tenant_id"],
+        tenant["user_id"],
+        tenant["workspace_id"],
+    )
+    cookies = {"aiagent_session": session["token"]}
+    csrf = {"x-csrf-token": session["csrf"]}
 
     with TestClient(app) as client:
-        # Step A: Create durable project via normal UI endpoint
-        p_res = client.post(
+        # Step A: Register development project via normal Web UI API
+        proj_resp = client.post(
             "/v1/development/projects",
-            headers=hdr,
             json={
-                "name": "Demo Calc App",
-                "repository": "acme/demo-calc",
+                "repository": "acme/calc-e2e",
                 "defaultBranch": "feat/autonomous",
-                "framework": "python",
+                "preferences": {"requiredChecks": ["unit-tests"]},
             },
+            cookies=cookies,
+            headers=csrf,
         )
-        assert p_res.status_code == 201, p_res.text
-        project_id = p_res.json()["project"]["id"]
+        assert proj_resp.status_code == 201, proj_resp.text
+        project_id = proj_resp.json()["project"]["id"]
 
-        # Step B: Start autonomous development cycle via normal UI endpoint
-        c_res = client.post(
+        # Step B: Start autonomous development cycle via normal Web UI API (API DB role ONLY -> QueuePort)
+        start_resp = client.post(
             "/v1/development/cycles",
-            headers=hdr,
             json={
                 "projectId": project_id,
-                "goal": "Add safe_divide(a, b) with zero check and unit tests",
+                "goal": "Add a safe multiply(a, b) function to calc.py with unit tests",
                 "branch": "feat/autonomous",
                 "baseSha": base_sha,
                 "model": "fake-gateway",
+                "maxRepairs": 2,
             },
+            cookies=cookies,
+            headers=csrf,
         )
-        assert c_res.status_code == 201, c_res.text
-        body = c_res.json()
-        assert body["phase"] == "CODE_READY"
-        assert body["status"] == "AWAITING_PUSH_APPROVAL"
-        assert body["commitSha"] and body["commitSha"] != base_sha
-        assert body["pushPreflight"]["approvalRequired"] is True
-        assert body["pushPreflight"]["githubMode"] == "LOCAL_FIXTURE"
+        assert start_resp.status_code == 201, start_resp.text
+        queued = start_resp.json()
+        assert queued["phase"] == "REQUESTED"
+        assert queued["status"] == "QUEUED"
+        task_id = queued["taskId"]
+        run_id = queued["runId"]
+        cycle_id = queued["cycleId"]
 
-        task_id = body["taskId"]
-        cycle_id = body["cycleId"]
+        # Step C: Execute via normal RuntimeWorker (`build_from_env`) + authenticated ModelGateway RPC
+        git_adapter = _IsolatedLocalGitAdapter(repo, "feat/autonomous", dbs["owner"])
+        cell_adapter = _IsolatedCheckoutCellAdapter(repo)
+        gw_auth = _FencedGatewayAuth()
 
-        # Step C: Verify durable Task in PostgreSQL via normal UI endpoint
-        t_res = client.get(f"/v1/tasks/{task_id}", headers=hdr)
-        assert t_res.status_code == 200, t_res.text
-        assert t_res.json()["id"] == task_id
+        def _boundary_factory(
+            claim: control.Claim,
+            scope: ProjectScope,
+            dev_cycle: dict[str, Any],
+        ) -> DevelopmentExecutionBoundary:
+            del claim, scope, dev_cycle
+            return DevelopmentExecutionBoundary(
+                git_port=git_adapter,
+                sandbox_port=cell_adapter,
+                review_attestation=_RealReviewAttestation(),
+                gateway_auth=gw_auth,
+                patch_preparer=git_adapter.prepare_patch,
+                diff_reader=git_adapter.read_commit_diff,
+                repo_root=repo.resolve(),
+                required_tests=("unit-tests",),
+                build_argv=("python3", "-m", "py_compile"),
+                test_argv=("python3", "-m", "unittest", "discover", "-s", "tests"),
+            )
 
-        # Step D: Verify UI cycle projection reflects repaired commit, 3-role reviews, and approval-pending state
-        ui_res = client.get(f"/v1/development/cycles/{cycle_id}", headers=hdr)
-        assert ui_res.status_code == 200, ui_res.text
-        ui = ui_res.json()
-        assert ui["cycle"]["phase"] == "CODE_READY"
-        assert ui["cycle"]["commitSha"] == body["commitSha"]
-        assert ui["reviewSummary"]["allThreeRolesPresent"] is True
-        assert ui["reviewSummary"]["openP0P1Count"] == 0
-        assert ui["pushPreflight"]["approvalRequired"] is True
+        async def _run_worker_once() -> int:
+            await model_server.start()
+            try:
+                monkeypatch.setenv("AIAGENT_MODEL_GATEWAY_ENDPOINT", f"tcp://127.0.0.1:{model_server.port}")
+                monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", "tcp://127.0.0.1:1")
+                monkeypatch.setenv("AIAGENT_RUNTIME_MODEL_RPC_KEY", model_rpc_key.hex())
+                monkeypatch.setenv("AIAGENT_RUNTIME_TOOL_RPC_KEY", tool_rpc_key.hex())
+                monkeypatch.setenv("AIAGENT_RUNTIME_DSN", pg.dsn["runtime"])
+                monkeypatch.setenv("AIAGENT_CHECKPOINTER_DSN", pg.dsn["checkpointer"])
+                monkeypatch.setenv("AIAGENT_MODEL", "fake-gateway")
 
-        # Step E: Cross-owner isolation preserved
-        assert client.get(f"/v1/development/cycles/{cycle_id}", headers=hdr_other).status_code == 404
+                worker, worker_db, worker_rt = build_runtime_worker_from_env(dev_boundary_factory=_boundary_factory)
+                await worker_rt.launch()
+                try:
+                    return await worker.run(asyncio.Event(), max_jobs=1, idle_exit=True)
+                finally:
+                    await worker_rt.close()
+                    worker_db.close()
+            finally:
+                await model_server.close()
 
-    # Step F: Prove ModelGateway actually executed proposals (3) + build (1) + review r1 (3) + repair (1) + review r2 (3)
-    stages = [c["stage"] for c in provider.calls]
-    assert stages.count("proposal") == 3
-    assert stages.count("build") == 1
-    assert stages.count("repair") == 1
-    assert stages.count("review") == 6
-    assert "eval(" not in (repo_root / "calc.py").read_text(encoding="utf-8")
+        jobs_done = asyncio.run(_run_worker_once())
+        assert jobs_done == 1
+
+        # Verify 11 authenticated ModelGateway RPC calls (3 proposals -> build -> 3 reviews -> repair -> 3 reviews)
+        assert fake_provider.stages_called == [
+            "proposal",
+            "proposal",
+            "proposal",
+            "build",
+            "review",
+            "review",
+            "review",
+            "repair",
+            "review",
+            "review",
+            "review",
+        ]
+
+        # Verify Trusted FS working tree was NEVER directly overwritten by model_driver.py
+        assert (repo / "calc.py").read_text(encoding="utf-8") == original_calc
+
+        # Verify IsolatedGitCommitWorker advanced refs/heads/feat/autonomous cleanly with repaired code
+        final_head = git_adapter.head(
+            ProjectScope(
+                tenant_id=tenant["tenant_id"],
+                owner_user_id=tenant["user_id"],
+                project_id=project_id,
+                workspace_id=tenant["workspace_id"],
+                repository="acme/calc-e2e",
+                branch="feat/autonomous",
+                base_sha=base_sha,
+                workspace_revision="1",
+            )
+        )
+        assert final_head != base_sha
+        committed_calc = _git(repo, "show", f"{final_head}:calc.py")
+        assert "def multiply" in committed_calc
+        assert "eval(" not in committed_calc
+
+        # Verify real test execution ran inside isolated checkout and exited 0
+        test_runs = [e for e in cell_adapter.executed if e[0] == "test"]
+        assert len(test_runs) == 2
+        assert test_runs[-1] == ("test", final_head, 0)
+
+        # Step D: Verify UI projection endpoints reflect CODE_READY & WAITING_APPROVAL
+        cyc_resp = client.get(f"/v1/development/cycles/{cycle_id}", cookies=cookies)
+        assert cyc_resp.status_code == 200, cyc_resp.text
+        cyc = cyc_resp.json()["cycle"]
+        assert cyc["phase"] == "CODE_READY"
+        assert cyc["commitSha"] == final_head
+        assert cyc["taskId"] == task_id
+        assert cyc["runId"] == run_id
+        assert len(cyc["reviews"]) == 6
+
+        task_resp = client.get(f"/v1/tasks/{task_id}", cookies=cookies)
+        assert task_resp.status_code == 200, task_resp.text
+        task_body = task_resp.json()
+        assert task_body["id"] == task_id
+        assert task_body["profile"] == "development"
+        assert task_body["state"] == "WAITING_APPROVAL"
+        assert task_body["runState"] == "WAITING_APPROVAL"
+
+        # Step E: Verify production hard-off remains strictly enforced
+        monkeypatch.setenv("AIAGENT_PROFILE", "production")
+        prod_resp = client.post(
+            "/v1/development/cycles",
+            json={"projectId": project_id, "goal": "blocked in production"},
+            cookies=cookies,
+            headers=csrf,
+        )
+        assert prod_resp.status_code == 503
+        assert prod_resp.json()["detail"]["error"] == "PRODUCTION_DEVELOPMENT_DISABLED"

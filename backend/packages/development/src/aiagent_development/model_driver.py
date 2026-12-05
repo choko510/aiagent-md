@@ -1,13 +1,15 @@
-"""Canonical ModelGateway + PostgresCycleStore + AutonomousDevelopmentOrchestrator execution driver.
+"""Canonical ModelGateway + RuntimeWorker + AutonomousDevelopmentOrchestrator execution driver.
 
-Bridges the normal product execution path:
-  Web UI / Natural Language Task
-    -> Durable Task / Run (agent.tasks, agent.runs)
-    -> AutonomousDevelopmentOrchestrator
-    -> ModelGateway (3 independent proposals, Builder, Repair, 3 independent Reviewers)
-    -> DevelopmentWorkflow (PostgresCycleStore, PostgresWorkspacePort, PostgresRunAuthority)
-    -> Execution Cell (ToolGatewaySandboxAdapter / SandboxExecutionPort) & GitProviderPort
-    -> CODE_READY / AWAITING_PUSH_APPROVAL persisted in PostgreSQL for UI projection.
+Security boundaries enforced here:
+  - Trusted API / Runtime NEVER executes model-generated code (no subprocess).
+  - Trusted API / Runtime NEVER writes model-specified paths to the trusted filesystem.
+  - All candidate patch paths are validated via `safe_relative_path` and `validate_manifest_paths`
+    (rejecting traversal, absolute paths, symlinks, `.git`, and nested collisions) before staging
+    inside the isolated Git Provider / Cell boundary.
+  - Reviewers inspect canonical diffs through an authorized `diff_reader` port (never raw git
+    subprocess in Trusted Runtime) and fail closed on diff-fetch errors, empty diffs, or malformed
+    model responses.
+  - `production` profile is hard-off at every entry point.
 """
 
 from __future__ import annotations
@@ -15,28 +17,29 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shutil
-import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from aiagent_core import commands, config, control
+from aiagent_core import config, control
 from aiagent_core.db import Database
-from aiagent_domain import uuid7
-from aiagent_domain.canonical import sha256_bytes, sha256_hex
+from aiagent_domain.canonical import sha256_hex
 
 from .contracts import (
     Cycle,
+    EffectUnknown,
     ExecutionRequest,
+    InvalidPath,
     PatchArtifact,
+    Phase,
     ProjectScope,
     ReviewFinding,
     ReviewVerdict,
     RunFence,
     ScopeDenied,
+    StaleReference,
 )
 from .factory import ReviewerCheckSpec
 from .orchestrator import (
@@ -45,6 +48,7 @@ from .orchestrator import (
     DevelopmentRunOutcome,
     ProposalRecord,
 )
+from .paths import safe_relative_path, validate_manifest_paths
 from .pg_store import PostgresCycleStore, PostgresRunAuthority, PostgresWorkspacePort
 from .ports import (
     GatewayAuthorizationPort,
@@ -69,14 +73,28 @@ _MODEL_CALL_PROPOSAL_ROLES: tuple[tuple[str, str], ...] = (
 
 _REVIEW_ROLES: tuple[str, ...] = ("functional", "security", "ui-e2e")
 
+PatchPreparer = Callable[[ProjectScope, RunFence, str, Mapping[str, str]], PatchArtifact]
+DiffReader = Callable[[ProjectScope, str, str], str]
+
 
 @dataclass(frozen=True, slots=True)
-class AutonomousTaskDispatchResult:
-    """Result of executing an autonomous development task through the canonical product path."""
+class DevelopmentExecutionBoundary:
+    """Authorized Execution Cell + Isolated Git Provider boundary for a single claimed Run."""
 
-    task_id: str
-    run_id: str
-    outcome: DevelopmentRunOutcome
+    git_port: GitProviderPort
+    sandbox_port: SandboxExecutionPort
+    review_attestation: ReviewAttestationPort
+    gateway_auth: GatewayAuthorizationPort
+    patch_preparer: PatchPreparer
+    diff_reader: DiffReader
+    repo_root: Path
+    required_tests: tuple[str, ...] = ("unit-tests",)
+    build_argv: tuple[str, ...] = ("python3", "-m", "py_compile")
+    test_argv: tuple[str, ...] = ("python3", "-m", "unittest", "discover", "-s", "tests")
+    toolchain_digest: str | None = None
+
+
+BoundaryFactory = Callable[[control.Claim, ProjectScope, dict[str, Any]], DevelopmentExecutionBoundary]
 
 
 def _invoke_model_gateway_sync(
@@ -88,9 +106,7 @@ def _invoke_model_gateway_sync(
     user_prompt: str,
     stream: str = "main",
 ) -> str:
-    """Invoke ModelGateway.complete(SealedModelRequest) synchronously from a worker thread."""
-    from aiagent_gateways.model_gateway import SealedModelRequest  # noqa: PLC0415
-
+    """Invoke ModelGateway via authenticated RPC (`model.complete` stream) or in-process `complete`."""
     wire_payload: dict[str, Any] = {
         "claim": claim.to_wire(),
         "stream": stream,
@@ -98,17 +114,25 @@ def _invoke_model_gateway_sync(
         "model": model,
         "messages": [{"kind": "user", "content": user_prompt}],
         "tools": [],
+        "streamDeltas": False,
     }
-    req = SealedModelRequest.from_wire(wire_payload)
 
     async def _call() -> dict[str, Any]:
+        if hasattr(model_gateway, "stream"):
+            final_result: dict[str, Any] | None = None
+            async for kind, data in model_gateway.stream("model.complete", wire_payload):
+                if kind == "result" and isinstance(data, dict):
+                    final_result = data
+            if final_result is None:
+                raise RuntimeError("MODEL_GATEWAY_EMPTY_STREAM")
+            return dict(final_result)
         if hasattr(model_gateway, "complete"):
+            from aiagent_gateways.model_gateway import SealedModelRequest  # noqa: PLC0415
+
+            req = SealedModelRequest.from_wire(wire_payload)
             res = model_gateway.complete(req)
             if asyncio.iscoroutine(res):
                 return dict(await res)
-            return dict(res)
-        if hasattr(model_gateway, "call"):
-            res = await model_gateway.call("model.complete", wire_payload)
             return dict(res)
         raise RuntimeError("MODEL_GATEWAY_UNWIRED")
 
@@ -126,7 +150,7 @@ def _invoke_model_gateway_sync(
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
-    """Best-effort strict JSON object extraction from a model response."""
+    """Strict JSON object extraction from a model response."""
     stripped = raw.strip()
     if stripped.startswith("```"):
         stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", stripped)
@@ -147,21 +171,6 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             return None
     return None
-
-
-def _read_git_show_diff(repo_root: Path, commit_sha: str) -> str:
-    """Read the real committed diff for `commit_sha` (never trusting self-reported summaries)."""
-    git_bin = shutil.which("git")
-    if not git_bin:
-        return ""
-    proc = subprocess.run(  # noqa: S603
-        [git_bin, "-C", str(repo_root), "show", "--no-ext-diff", "--unified=3", "--format=", commit_sha],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
-    return proc.stdout if proc.returncode == 0 else ""
 
 
 def _added_lines_from_diff(diff_text: str) -> list[tuple[str, int, str]]:
@@ -205,9 +214,13 @@ def generate_proposals_via_model_gateway(
                 ensure_ascii=False,
             ),
         )
-        obj = _extract_json_object(raw) or {}
-        summary = str(obj.get("summary") or raw.strip()[:240] or f"{role} proposal for {goal}")
-        approach = str(obj.get("approach") or summary)
+        obj = _extract_json_object(raw)
+        if obj is None:
+            raise ValueError(f"PROPOSAL_MALFORMED_JSON:{role}")
+        summary = str(obj.get("summary") or "").strip()
+        approach = str(obj.get("approach") or "").strip()
+        if not summary or not approach:
+            raise ValueError(f"PROPOSAL_INCOMPLETE:{role}")
         raw_risks = obj.get("risks")
         risks = (
             tuple(str(r) for r in raw_risks if str(r).strip()) if isinstance(raw_risks, list) else ("review_required",)
@@ -216,9 +229,9 @@ def generate_proposals_via_model_gateway(
             ProposalRecord(
                 proposal_id=f"proposal-{idx}-{role}",
                 author_role=role,
-                summary=summary,
-                approach=approach,
-                risks=risks,
+                summary=summary[:240],
+                approach=approach[:512],
+                risks=risks or ("review_required",),
             )
         )
     return (records[0], records[1], records[2])
@@ -233,8 +246,12 @@ def generate_patch_via_model_gateway(
     repo_root: Path,
     cycle: Cycle,
     is_repair: bool,
+    patch_preparer: PatchPreparer,
 ) -> PatchArtifact:
-    """Invoke ModelGateway as Builder/Repairer and materialize a real PatchArtifact against `repo_root`."""
+    """Invoke ModelGateway as Builder/Repairer and stage the patch ONLY through `patch_preparer`.
+
+    Never writes model-specified paths directly to the Trusted filesystem.
+    """
     open_findings: list[dict[str, Any]] = []
     if is_repair and cycle.commit is not None:
         for rev in cycle.reviews:
@@ -271,31 +288,21 @@ def generate_patch_via_model_gateway(
     if obj is None or not isinstance(obj.get("files"), dict) or not obj["files"]:
         raise ValueError("BUILDER_PATCH_EMPTY_OR_INVALID_JSON")
 
-    changed_files: list[str] = []
-    canonical_parts: list[str] = []
-    resolved_root = repo_root.resolve()
-    for rel_path, content in sorted(obj["files"].items()):
-        rel = str(rel_path).replace("\\", "/").lstrip("/")
-        if not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
-            raise ScopeDenied(f"unsafe patch path: {rel_path}")
-        dest = (resolved_root / rel).resolve()
-        if not str(dest).startswith(str(resolved_root)):
-            raise ScopeDenied(f"patch escapes repository root: {rel_path}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(content), encoding="utf-8")
-        changed_files.append(rel)
-        canonical_parts.append(f"--- {rel}\n{content}\n")
+    validated_files: dict[str, str] = {}
+    candidate_paths: list[str] = []
+    for raw_path, content in sorted(obj["files"].items()):
+        if not isinstance(raw_path, str) or not isinstance(content, str):
+            raise InvalidPath("patch file path and content must be strings")
+        # Fail closed on traversal, absolute paths, backslashes, NUL/control chars, or `.git` segments.
+        clean_path = safe_relative_path(raw_path)
+        candidate_paths.append(clean_path)
+        validated_files[clean_path] = content
 
-    diff_bytes = "".join(canonical_parts).encode("utf-8")
+    # Preflight manifest check against repo_root (rejects symlinks, nested file/dir collisions, etc.).
+    validate_manifest_paths(repo_root, tuple(candidate_paths))
+
     parent_sha = cycle.commit.commit_sha if cycle.commit is not None else cycle.scope.base_sha
-    return PatchArtifact(
-        artifact_ref=uuid7(),
-        diff_sha256=sha256_bytes(diff_bytes),
-        paths=tuple(changed_files),
-        parent_sha=parent_sha,
-        workspace_revision=cycle.scope.workspace_revision,
-        run=cycle.run,
-    )
+    return patch_preparer(cycle.scope, cycle.run, parent_sha, validated_files)
 
 
 def build_model_gateway_reviewers(
@@ -303,10 +310,17 @@ def build_model_gateway_reviewers(
     model_gateway: Any,
     claim: control.Claim,
     model: str,
-    repo_root: Path,
+    diff_reader: DiffReader,
     required_tests: Sequence[str],
 ) -> tuple[ReviewerCheckSpec, ...]:
-    """Build 3 independent Reviewers backed by ModelGateway + real git diff + real test evidence."""
+    """Build 3 independent Reviewers backed by ModelGateway + authorized diff_reader + test evidence.
+
+    Fail-closed guarantees:
+      - Missing commit, diff_reader error, or empty diff -> P0 OPEN finding (`passed=False`).
+      - Malformed or non-JSON model response (or missing `findings` list) -> P1 OPEN finding (`passed=False`).
+      - Missing/failed/timed-out/truncated required tests -> P1 OPEN finding (`passed=False`).
+      - Unsafe dynamic execution patterns in added diff lines -> P1 OPEN finding (`passed=False`).
+    """
     specs: list[ReviewerCheckSpec] = []
     req_set = set(required_tests)
 
@@ -314,7 +328,7 @@ def build_model_gateway_reviewers(
         reviewer_task_id = f"rev-{role}-{claim.task_id[:12]}"
 
         def _make_evaluator(rev_role: str, rev_tid: str) -> Callable[[Cycle], ReviewVerdict]:
-            def _evaluate(cycle: Cycle) -> ReviewVerdict:
+            def _evaluate(cycle: Cycle) -> ReviewVerdict:  # noqa: PLR0912
                 commit_sha = cycle.commit.commit_sha if cycle.commit is not None else cycle.scope.base_sha
                 if cycle.commit is None:
                     return ReviewVerdict(
@@ -331,15 +345,38 @@ def build_model_gateway_reviewers(
                             ),
                         ),
                     )
-                diff_text = _read_git_show_diff(repo_root, commit_sha)
+                try:
+                    diff_text = diff_reader(cycle.scope, cycle.commit.parent_sha, commit_sha)
+                except Exception:  # noqa: BLE001
+                    diff_text = ""
+                if not isinstance(diff_text, str) or not diff_text.strip():
+                    return ReviewVerdict(
+                        reviewer_task_id=rev_tid,
+                        reviewer_role=rev_role,
+                        target_sha=commit_sha,
+                        passed=False,
+                        evidence_ref=f"review:{rev_role}:diff-unavailable",
+                        findings=(
+                            ReviewFinding(
+                                finding_id=f"{rev_role}-diff-unavailable-{commit_sha[:8]}",
+                                severity="P0",
+                                status="OPEN",
+                            ),
+                        ),
+                    )
+
                 tests_for_sha = [t for t in cycle.tests if t.source_commit_sha == commit_sha]
                 findings: list[ReviewFinding] = []
 
                 # Deterministic non-bypassable ground-truth checks per role:
                 if rev_role == "functional":
-                    passed_ids = {t.test_id for t in tests_for_sha if t.exit_code == 0 and t.test_id}
+                    passed_ids = {
+                        t.test_id
+                        for t in tests_for_sha
+                        if t.exit_code == 0 and not t.timed_out and not t.truncated and t.test_id
+                    }
                     missing = sorted(req_set - passed_ids)
-                    failed = [t for t in tests_for_sha if t.exit_code != 0]
+                    failed = [t for t in tests_for_sha if t.exit_code != 0 or t.timed_out or t.truncated]
                     if missing:
                         findings.append(
                             ReviewFinding(
@@ -394,19 +431,36 @@ def build_model_gateway_reviewers(
                         ensure_ascii=False,
                     ),
                 )
-                obj = _extract_json_object(raw) or {}
-                existing_ids = {f.finding_id for f in findings}
-                for idx, item in enumerate(obj.get("findings") or []):
-                    if not isinstance(item, dict):
-                        continue
-                    sev = str(item.get("severity") or "P2").upper()
-                    if sev not in ("P0", "P1", "P2", "P3"):
-                        sev = "P2"
-                    fid = str(item.get("finding_id") or f"{rev_role}-mgw-{commit_sha[:8]}-{idx}")
-                    if fid in existing_ids:
-                        continue
-                    existing_ids.add(fid)
-                    findings.append(ReviewFinding(finding_id=fid, severity=sev, status="OPEN"))
+                obj = _extract_json_object(raw)
+                if obj is None or not isinstance(obj.get("findings"), list):
+                    findings.append(
+                        ReviewFinding(
+                            finding_id=f"{rev_role}-malformed-review-{commit_sha[:8]}",
+                            severity="P1",
+                            status="OPEN",
+                        )
+                    )
+                else:
+                    existing_ids = {f.finding_id for f in findings}
+                    for idx, item in enumerate(obj["findings"]):
+                        if not isinstance(item, dict):
+                            findings.append(
+                                ReviewFinding(
+                                    finding_id=f"{rev_role}-malformed-finding-{commit_sha[:8]}-{idx}",
+                                    severity="P1",
+                                    status="OPEN",
+                                )
+                            )
+                            continue
+                        sev = str(item.get("severity") or "P2").upper()
+                        if sev not in ("P0", "P1", "P2", "P3"):
+                            sev = "P2"
+                        fid = str(item.get("finding_id") or f"{rev_role}-mgw-{commit_sha[:8]}-{idx}")
+                        if fid in existing_ids:
+                            continue
+                        existing_ids.add(fid)
+                        findings.append(ReviewFinding(finding_id=fid, severity=sev, status="OPEN"))
+
                 has_blocking = any(f.severity in ("P0", "P1") and f.status in ("OPEN", "UNVERIFIED") for f in findings)
                 return ReviewVerdict(
                     reviewer_task_id=rev_tid,
@@ -429,178 +483,292 @@ def build_model_gateway_reviewers(
     return tuple(specs)
 
 
-def run_autonomous_development_task(
-    *,
-    db_api: Database,
-    db_runtime: Database,
-    db_dev: Database,
-    scope: ProjectScope,
-    goal: str,
-    model: str,
-    model_gateway: Any,
-    git_port: GitProviderPort,
-    sandbox_port: SandboxExecutionPort,
-    review_attestation: ReviewAttestationPort,
-    gateway_auth: GatewayAuthorizationPort,
-    repo_root: Path,
-    required_tests: Sequence[str] = ("unit-tests",),
-    build_argv: Sequence[str] = ("python3", "-m", "py_compile"),
-    test_argv: Sequence[str] = ("python3", "-m", "unittest", "discover", "-s", "tests"),
-    toolchain_digest: str | None = None,
-    max_repairs: int = 2,
-    max_cost_micro_usd: int = 500_000,
-    deadline_seconds: int = 900,
-    resource_governor: Any | None = None,
-    worker_ref: str = "dev-orchestrator-worker",
-    cycle_id: str | None = None,
-    claim_override: control.Claim | None = None,
-    sandbox_port_factory: Callable[[control.Claim], SandboxExecutionPort] | None = None,
-) -> AutonomousTaskDispatchResult:
-    """Execute the full normal Autonomous Development path over durable PG Task/Run, ModelGateway, and Cell."""
-    if config.profile() == "production":
-        raise ScopeDenied("PRODUCTION_DEVELOPMENT_DISABLED")
+def _run_stop_requested(db: Database, claim: control.Claim, cycle_id: str) -> bool:
+    """Check canonical Run cancel/pause flags and dev_cycles BLOCKED state."""
+    with db.conn() as c:
+        run_row = c.execute(
+            "SELECT cancel_requested, pause_requested, status_code FROM agent.runs WHERE tenant_id=%s AND id=%s",
+            (claim.tenant_id, claim.run_id),
+        ).fetchone()
+        if run_row is None:
+            return True
+        if (
+            bool(run_row["cancel_requested"])
+            or bool(run_row["pause_requested"])
+            or str(run_row["status_code"]) in control.TERMINAL
+        ):
+            return True
+        cyc_row = c.execute(
+            "SELECT phase FROM agent.dev_cycles WHERE tenant_id=%s AND id=%s",
+            (claim.tenant_id, cycle_id),
+        ).fetchone()
+        if cyc_row is not None and str(cyc_row["phase"]) == str(Phase.BLOCKED):
+            return True
+    return False
 
-    if claim_override is not None:
-        claim = claim_override
-        task_id = claim.task_id
-        run_id = claim.run_id
-    else:
-        submitted = commands.submit_task(
-            db_api,
-            commands.Scope(scope.tenant_id, scope.owner_user_id, scope.workspace_id),
-            goal,
+
+class DevelopmentCycleRunner:
+    """RuntimeWorker-owned executor for `profile_code='development'` queued cycles.
+
+    Runs inside `RuntimeWorker.handle(job)` -> `DeepAgentsRuntime.run_segment(claim, 'development')`,
+    reusing Runtime's single-owner Claim, lease, heartbeat, ResourceGovernor, cancel/pause, and
+    settlement pipeline without duplicating Run execution or exposing Runtime/Owner DB credentials
+    to the API process.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        gateways: Any,
+        *,
+        model: str = "fake-gateway",
+        governor: Any | None = None,
+        boundary_factory: BoundaryFactory | None = None,
+    ) -> None:
+        self._db = db
+        self._gateways = gateways
+        self._model = model
+        self._governor = governor
+        self._boundary_factory = boundary_factory
+
+    def _execute_sync(self, claim: control.Claim, dev_cycle: dict[str, Any]) -> DevelopmentRunOutcome:
+        if config.profile() == "production":
+            raise ScopeDenied("PRODUCTION_DEVELOPMENT_DISABLED")
+        if self._boundary_factory is None:
+            raise ScopeDenied("DEVELOPMENT_EXECUTION_BOUNDARY_UNAVAILABLE")
+
+        cycle_id = str(dev_cycle["id"])
+        cycle_json = dict(dev_cycle.get("cycle_json") or {})
+        dispatch = dict(cycle_json.get("dispatch") or {})
+        raw_scope = dict(cycle_json.get("scope") or {})
+
+        project_id = str(dev_cycle["project_id"])
+        workspace_id = str(dev_cycle["workspace_id"])
+        repository = str(raw_scope.get("repository") or dispatch.get("repository") or "")
+        branch = str(raw_scope.get("branch") or dispatch.get("branch") or "feat/autonomous")
+        goal = str(dispatch.get("goal") or "").strip()
+        model = str(dispatch.get("model") or self._model).strip() or self._model
+        max_repairs = int(dispatch.get("max_repairs", 2))
+        max_cost_micro_usd = int(dispatch.get("max_cost_micro_usd", 500_000))
+        deadline_seconds = int(dispatch.get("deadline_seconds", 900))
+        requested_base_sha = str(raw_scope.get("base_sha") or dispatch.get("base_sha") or "").strip()
+
+        if not goal or not repository:
+            raise ScopeDenied("DEVELOPMENT_CYCLE_METADATA_INCOMPLETE")
+
+        prelim_scope = ProjectScope(
+            tenant_id=claim.tenant_id,
+            owner_user_id=claim.owner_user_id,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            repository=repository,
+            branch=branch,
+            base_sha=requested_base_sha or ("0" * 40),
+            workspace_revision="1",
+        )
+        boundary = self._boundary_factory(claim, prelim_scope, dev_cycle)
+        live_base_sha = boundary.git_port.head(prelim_scope)
+        if requested_base_sha and requested_base_sha != live_base_sha:
+            raise StaleReference("branch HEAD moved before cycle start")
+
+        scope = ProjectScope(
+            tenant_id=claim.tenant_id,
+            owner_user_id=claim.owner_user_id,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            repository=repository,
+            branch=branch,
+            base_sha=live_base_sha,
+            workspace_revision="1",
+        )
+        run_fence = RunFence(
+            task_id=claim.task_id,
+            run_id=claim.run_id,
+            goal_revision=claim.goal_revision,
+            lease_epoch=claim.lease_epoch,
+            restore_incarnation=claim.restore_incarnation,
+            worker_ref=claim.worker_ref,
+        )
+
+        workflow = DevelopmentWorkflow(
+            runs=PostgresRunAuthority(self._db),
+            reviewers=boundary.review_attestation,
+            workspaces=PostgresWorkspacePort(self._db),
+            gateway=boundary.gateway_auth,
+            sandbox=boundary.sandbox_port,
+            git=boundary.git_port,
+            store=PostgresCycleStore(self._db),
+        )
+        model_gw = getattr(self._gateways, "model", self._gateways)
+        reviewers = build_model_gateway_reviewers(
+            model_gateway=model_gw,
+            claim=claim,
             model=model,
+            diff_reader=boundary.diff_reader,
+            required_tests=boundary.required_tests,
         )
-        task_id = str(submitted["taskId"])
-        run_id = str(submitted["runId"])
-        claim = control.claim_run(db_runtime, scope.tenant_id, run_id, worker_ref)
-
-    run_fence = RunFence(
-        task_id=claim.task_id,
-        run_id=claim.run_id,
-        goal_revision=claim.goal_revision,
-        lease_epoch=claim.lease_epoch,
-        restore_incarnation=claim.restore_incarnation,
-        worker_ref=claim.worker_ref,
-    )
-    eff_sandbox = sandbox_port_factory(claim) if sandbox_port_factory is not None else sandbox_port
-
-    workflow = DevelopmentWorkflow(
-        runs=PostgresRunAuthority(db_dev),
-        reviewers=review_attestation,
-        workspaces=PostgresWorkspacePort(db_dev),
-        gateway=gateway_auth,
-        sandbox=eff_sandbox,
-        git=git_port,
-        store=PostgresCycleStore(db_dev),
-    )
-    reviewers = build_model_gateway_reviewers(
-        model_gateway=model_gateway,
-        claim=claim,
-        model=model,
-        repo_root=repo_root,
-        required_tests=required_tests,
-    )
-    orchestrator = AutonomousDevelopmentOrchestrator(
-        workflow=workflow,
-        reviewer_specs=reviewers,
-        resource_governor=resource_governor,
-    )
-
-    proposals = generate_proposals_via_model_gateway(
-        model_gateway=model_gateway,
-        claim=claim,
-        model=model,
-        goal=goal,
-        repository=scope.repository,
-        branch=scope.branch,
-    )
-
-    eff_cycle_id = cycle_id or uuid7()
-    deadline_utc = (datetime.now(UTC) + timedelta(seconds=max(30, deadline_seconds))).isoformat().replace("+00:00", "Z")
-    run_cfg = DevelopmentRunConfig(
-        project_id=scope.project_id,
-        workspace_id=scope.workspace_id,
-        repository=scope.repository,
-        branch=scope.branch,
-        base_sha=scope.base_sha,
-        goal=goal,
-        max_cost_micro_usd=max_cost_micro_usd,
-        deadline_utc=deadline_utc,
-        max_repairs=max_repairs,
-    )
-    req_test_tuple = tuple(required_tests)
-    build_cmd = tuple(build_argv)
-    test_cmd = tuple(test_argv)
-    tc_digest = toolchain_digest or sha256_hex({"build": list(build_cmd), "test": list(test_cmd)})
-
-    def _build_requests(c: Cycle) -> tuple[ExecutionRequest, ...]:
-        sha = c.commit.commit_sha if c.commit is not None else scope.base_sha
-        plan_ref = c.plan.plan_ref if c.plan is not None else f"plan:{c.cycle_id}"
-        return (
-            ExecutionRequest(
-                project=scope,
-                run=run_fence,
-                plan_ref=plan_ref,
-                kind="build",
-                argv=build_cmd,
-                toolchain_digest=tc_digest,
-                intent_ref=f"build:{c.cycle_id}:r{c.round_number}",
-                target_commit_sha=sha,
-                snapshot_revision=(int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1)
-                + max(0, c.round_number - 1),
-            ),
+        orchestrator = AutonomousDevelopmentOrchestrator(
+            workflow=workflow,
+            reviewer_specs=reviewers,
+            resource_governor=self._governor,
+        )
+        proposals = generate_proposals_via_model_gateway(
+            model_gateway=model_gw,
+            claim=claim,
+            model=model,
+            goal=goal,
+            repository=scope.repository,
+            branch=scope.branch,
         )
 
-    def _test_requests(c: Cycle) -> tuple[ExecutionRequest, ...]:
-        sha = c.commit.commit_sha if c.commit is not None else scope.base_sha
-        plan_ref = c.plan.plan_ref if c.plan is not None else f"plan:{c.cycle_id}"
-        return tuple(
-            ExecutionRequest(
-                project=scope,
-                run=run_fence,
-                plan_ref=plan_ref,
-                kind="test",
-                argv=test_cmd,
-                toolchain_digest=tc_digest,
-                intent_ref=f"test:{c.cycle_id}:r{c.round_number}:{tid}",
-                test_id=tid,
-                target_commit_sha=sha,
-                snapshot_revision=(int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1)
-                + max(1, c.round_number),
+        deadline_utc = (
+            (datetime.now(UTC) + timedelta(seconds=max(30, deadline_seconds))).isoformat().replace("+00:00", "Z")
+        )
+        run_cfg = DevelopmentRunConfig(
+            project_id=scope.project_id,
+            workspace_id=scope.workspace_id,
+            repository=scope.repository,
+            branch=scope.branch,
+            base_sha=scope.base_sha,
+            goal=goal,
+            max_cost_micro_usd=max_cost_micro_usd,
+            deadline_utc=deadline_utc,
+            max_repairs=max_repairs,
+        )
+        req_tests = tuple(boundary.required_tests)
+        build_cmd = tuple(boundary.build_argv)
+        test_cmd = tuple(boundary.test_argv)
+        tc_digest = boundary.toolchain_digest or sha256_hex({"build": list(build_cmd), "test": list(test_cmd)})
+
+        def _build_requests(c: Cycle) -> tuple[ExecutionRequest, ...]:
+            sha = c.commit.commit_sha if c.commit is not None else scope.base_sha
+            plan_ref = c.plan.plan_ref if c.plan is not None else f"plan:{c.cycle_id}"
+            return (
+                ExecutionRequest(
+                    project=scope,
+                    run=run_fence,
+                    plan_ref=plan_ref,
+                    kind="build",
+                    argv=build_cmd,
+                    toolchain_digest=tc_digest,
+                    intent_ref=f"build:{c.cycle_id}:r{c.round_number}",
+                    target_commit_sha=sha,
+                    snapshot_revision=1 + max(0, c.round_number - 1),
+                ),
             )
-            for tid in req_test_tuple
+
+        def _test_requests(c: Cycle) -> tuple[ExecutionRequest, ...]:
+            sha = c.commit.commit_sha if c.commit is not None else scope.base_sha
+            plan_ref = c.plan.plan_ref if c.plan is not None else f"plan:{c.cycle_id}"
+            return tuple(
+                ExecutionRequest(
+                    project=scope,
+                    run=run_fence,
+                    plan_ref=plan_ref,
+                    kind="test",
+                    argv=test_cmd,
+                    toolchain_digest=tc_digest,
+                    intent_ref=f"test:{c.cycle_id}:r{c.round_number}:{tid}",
+                    test_id=tid,
+                    target_commit_sha=sha,
+                    snapshot_revision=1 + max(1, c.round_number),
+                )
+                for tid in req_tests
+            )
+
+        return orchestrator.run_cycle(
+            cycle_id=cycle_id,
+            config_spec=run_cfg,
+            scope=scope,
+            run=run_fence,
+            change_request_ref=str(
+                cycle_json.get("change_request_ref") or f"task:{claim.task_id}:{sha256_hex(goal)[:12]}"
+            ),
+            proposals=proposals,
+            selected_strategy=f"synthesized:{proposals[0].author_role}+{proposals[2].author_role}",
+            required_tests=req_tests,
+            repo_root=boundary.repo_root,
+            build_requests=_build_requests,
+            build_patch=lambda c: generate_patch_via_model_gateway(
+                model_gateway=model_gw,
+                claim=claim,
+                model=model,
+                goal=goal,
+                repo_root=boundary.repo_root,
+                cycle=c,
+                is_repair=False,
+                patch_preparer=boundary.patch_preparer,
+            ),
+            test_requests=_test_requests,
+            repair_patch=lambda c: generate_patch_via_model_gateway(
+                model_gateway=model_gw,
+                claim=claim,
+                model=model,
+                goal=goal,
+                repo_root=boundary.repo_root,
+                cycle=c,
+                is_repair=True,
+                patch_preparer=boundary.patch_preparer,
+            ),
+            stop_requested=lambda: _run_stop_requested(self._db, claim, cycle_id),
         )
 
-    outcome = orchestrator.run_cycle(
-        cycle_id=eff_cycle_id,
-        config_spec=run_cfg,
-        scope=scope,
-        run=run_fence,
-        change_request_ref=f"task:{task_id}:{sha256_hex(goal)[:12]}",
-        proposals=proposals,
-        selected_strategy=f"synthesized:{proposals[0].author_role}+{proposals[2].author_role}",
-        required_tests=req_test_tuple,
-        repo_root=repo_root,
-        build_requests=_build_requests,
-        build_patch=lambda c: generate_patch_via_model_gateway(
-            model_gateway=model_gateway,
-            claim=claim,
-            model=model,
-            goal=goal,
-            repo_root=repo_root,
-            cycle=c,
-            is_repair=False,
-        ),
-        test_requests=_test_requests,
-        repair_patch=lambda c: generate_patch_via_model_gateway(
-            model_gateway=model_gateway,
-            claim=claim,
-            model=model,
-            goal=goal,
-            repo_root=repo_root,
-            cycle=c,
-            is_repair=True,
-        ),
+    async def run_cycle_segment(self, claim: control.Claim, dev_cycle: dict[str, Any]) -> Any:  # noqa: PLR0911, PLR0912
+        """Execute a claimed development cycle inside RuntimeWorker and return a SegmentOutcome."""
+        from aiagent_runtime.adapter import SegmentOutcome  # noqa: PLC0415
+
+        if config.profile() == "production":
+            return SegmentOutcome("CANCELLED", detail="PRODUCTION_DEVELOPMENT_DISABLED")
+        try:
+            outcome = await asyncio.to_thread(self._execute_sync, claim, dev_cycle)
+        except EffectUnknown as exc:
+            return SegmentOutcome("UNKNOWN_EFFECT", detail=str(exc)[:60] or "DEVELOPMENT_EFFECT_UNKNOWN")
+        except StaleReference as exc:
+            return SegmentOutcome("STALEGOAL", detail=str(exc)[:60] or "STALE_REFERENCE")
+        except ScopeDenied as exc:
+            return SegmentOutcome("REVOKED", detail=str(exc)[:60] or "SCOPE_DENIED")
+        except control.Cancelled:
+            return SegmentOutcome("CANCELLED", detail="CANCELLED")
+        except control.Paused:
+            return SegmentOutcome("PAUSED", detail="PAUSED")
+        except control.FencedOut:
+            return SegmentOutcome("FENCEDOUT", detail="FENCED")
+        except control.StaleGoal:
+            return SegmentOutcome("STALEGOAL", detail="STALE_GOAL")
+        except Exception as exc:  # noqa: BLE001
+            return SegmentOutcome("ERROR", detail=f"{type(exc).__name__}:{str(exc)[:40]}")
+
+        if outcome.cycle.phase == Phase.CODE_READY:
+            sha = outcome.cycle.commit.commit_sha if outcome.cycle.commit is not None else ""
+            return SegmentOutcome("AWAITING_APPROVAL", text=f"CODE_READY:{sha}")
+        if outcome.final_status == "STOPPED":
+            return SegmentOutcome("CANCELLED", detail="STOP_REQUESTED")
+        if outcome.final_status == "BUDGET_EXHAUSTED":
+            return SegmentOutcome("BUDGET", detail="BUDGET_EXHAUSTED")
+        if outcome.cycle.phase == Phase.UNKNOWN_EXTERNAL_EFFECT:
+            return SegmentOutcome("UNKNOWN_EFFECT", detail="UNKNOWN_EXTERNAL_EFFECT")
+        return SegmentOutcome("FINAL", text=f"{outcome.cycle.phase}:{outcome.final_status}")
+
+
+def build_development_runner_from_env(
+    db: Database,
+    gateways: Any,
+    *,
+    model: str = "fake-gateway",
+    governor: Any | None = None,
+    boundary_factory: BoundaryFactory | None = None,
+) -> DevelopmentCycleRunner | None:
+    """Normal startup factory for RuntimeWorker's DevelopmentCycleRunner.
+
+    Returns None in `production` (hard-off). Never falls back to untrusted subprocesses or
+    fixture credentials when an authorized Execution Cell / Git Provider boundary is absent.
+    """
+    if config.profile() == "production":
+        return None
+    return DevelopmentCycleRunner(
+        db,
+        gateways,
+        model=model,
+        governor=governor,
+        boundary_factory=boundary_factory,
     )
-    return AutonomousTaskDispatchResult(task_id=task_id, run_id=run_id, outcome=outcome)
