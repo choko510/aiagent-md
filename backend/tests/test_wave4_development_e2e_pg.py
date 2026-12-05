@@ -143,18 +143,29 @@ class _LocalGitAuthority(GitProviderPort):
                 self._binding_id = uuid7()
                 c.execute(
                     "INSERT INTO agent.repository_bindings(tenant_id, id, owner_user_id, workspace_id,"
-                    " repository_ref, approved_commit, workspace_revision, generation, approval_ref)"
-                    " VALUES (%s,%s,%s,%s,%s,%s,%s,1,'dev-e2e-approval')",
+                    " repository_ref, approved_branch, approved_commit, workspace_revision, generation, approval_ref)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,1,'dev-e2e-approval')",
                     (
                         scope.tenant_id,
                         self._binding_id,
                         scope.owner_user_id,
                         scope.workspace_id,
                         scope.repository,
+                        scope.branch,
                         expected_head_sha,
                         int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1,
                     ),
                 )
+            else:
+                c.execute(
+                    "UPDATE agent.repository_bindings SET approved_commit=%s WHERE tenant_id=%s AND id=%s",
+                    (expected_head_sha, scope.tenant_id, self._binding_id),
+                )
+            plan_row = c.execute(
+                "SELECT cycle_json->'plan'->>'plan_ref' AS plan_ref FROM agent.dev_cycles WHERE tenant_id=%s AND id=%s",
+                (scope.tenant_id, cycle_id),
+            ).fetchone()
+            plan_ref = str(plan_row["plan_ref"]) if plan_row and plan_row["plan_ref"] else "plan:e2e"
             nonce = secrets.token_bytes(12)
             ct = secrets.token_bytes(32)
             c.execute(
@@ -198,6 +209,22 @@ class _LocalGitAuthority(GitProviderPort):
                 (scope.tenant_id, attempt_id, intent_id, patch.run.worker_ref, patch.run.lease_epoch),
             )
             c.execute(
+                "INSERT INTO agent.approval_records(tenant_id, id, tool_intent_id, task_id, run_id, owner_user_id,"
+                " tool_key, request_sha256, goal_revision, safe_summary, decision_code, expires_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,'git.commit',%s,%s,'dev e2e git commit','APPROVED',"
+                " now() + interval '10 minutes')",
+                (
+                    scope.tenant_id,
+                    uuid7(),
+                    intent_id,
+                    patch.run.task_id,
+                    patch.run.run_id,
+                    scope.owner_user_id,
+                    req_sha,
+                    patch.run.goal_revision,
+                ),
+            )
+            c.execute(
                 "INSERT INTO agent.side_effect_records(tenant_id, id, tool_intent_id, effect_key, request_sha256,"
                 " outcome_code, attempt_fence, external_receipt_ref) VALUES (%s,%s,%s,%s,%s,'CONFIRMED',1,%s)",
                 (scope.tenant_id, uuid7(), intent_id, effect_key, req_sha, receipt_ref),
@@ -205,7 +232,7 @@ class _LocalGitAuthority(GitProviderPort):
             c.execute(
                 "INSERT INTO agent.git_operations(tenant_id, id, intent_id, attempt_id, effect_key, binding_id,"
                 " binding_generation, patch_id, branch, parent_sha, patch_sha256, cycle_id, plan_ref,"
-                " request_sha256, state) VALUES (%s,%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,'plan:e2e',%s,'RECEIPT_PERSISTED')",
+                " request_sha256, state) VALUES (%s,%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s,'RECEIPT_PERSISTED')",
                 (
                     scope.tenant_id,
                     op_id,
@@ -218,6 +245,7 @@ class _LocalGitAuthority(GitProviderPort):
                     expected_head_sha,
                     patch.diff_sha256,
                     cycle_id,
+                    plan_ref,
                     req_sha,
                 ),
             )
