@@ -287,10 +287,9 @@ def generate_patch_via_model_gateway(
         canonical_parts.append(f"--- {rel}\n{content}\n")
 
     diff_bytes = "".join(canonical_parts).encode("utf-8")
-    tag = "repair" if is_repair else "build"
     parent_sha = cycle.commit.commit_sha if cycle.commit is not None else cycle.scope.base_sha
     return PatchArtifact(
-        artifact_ref=f"patch:{cycle.cycle_id}:{tag}:r{cycle.round_number}",
+        artifact_ref=uuid7(),
         diff_sha256=sha256_bytes(diff_bytes),
         paths=tuple(changed_files),
         parent_sha=parent_sha,

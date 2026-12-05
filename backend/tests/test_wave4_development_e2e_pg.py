@@ -80,10 +80,12 @@ def _init_sample_repo(repo: Path) -> str:
 
 
 class _LocalGitAuthority(GitProviderPort):
-    """Real local Git commit adapter bound to repo_root (no remote push)."""
+    """Real local Git commit adapter bound to repo_root + canonical PG receipt chain (no remote push)."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, db_owner: Database | None = None) -> None:
         self._repo = repo_root
+        self._db_owner = db_owner
+        self._binding_id: str | None = None
 
     def head(self, scope: ProjectScope) -> str:
         del scope
@@ -97,19 +99,141 @@ class _LocalGitAuthority(GitProviderPort):
         intent_ref: str,
         message: str,
     ) -> CommitEvidence:
-        del intent_ref
         cur = _git(self._repo, "rev-parse", "HEAD")
         if cur != expected_head_sha:
             raise AssertionError(f"base SHA mismatch: {cur} != {expected_head_sha}")
         _git(self._repo, "add", *patch.paths)
         _git(self._repo, "commit", "-m", message)
         new_sha = _git(self._repo, "rev-parse", "HEAD")
+        if self._db_owner is None:
+            return CommitEvidence(
+                commit_sha=new_sha,
+                parent_sha=expected_head_sha,
+                artifact_ref=patch.artifact_ref,
+                diff_sha256=patch.diff_sha256,
+                receipt_ref=f"git-receipt:{new_sha[:12]}",
+            )
+        import hashlib
+        import secrets
+
+        from psycopg.types.json import Jsonb
+
+        cycle_id = intent_ref.split(":")[1] if ":" in intent_ref else uuid7()
+        intent_id = uuid7()
+        attempt_id = uuid7()
+        op_id = uuid7()
+        receipt_id = uuid7()
+        effect_key = f"git-commit:{cycle_id}:{patch.artifact_ref}"
+        req_sha = sha256_hex({"intent": intent_ref, "patch": patch.artifact_ref, "sha": new_sha})
+        body_bytes = json.dumps(
+            {
+                "commit": new_sha,
+                "parent": expected_head_sha,
+                "patch_id": patch.artifact_ref,
+                "patch_sha256": patch.diff_sha256,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        proof_bytes = secrets.token_bytes(64)
+        body_sha = hashlib.sha256(body_bytes).hexdigest()
+        proof_sha = hashlib.sha256(proof_bytes).hexdigest()
+        receipt_ref = f"git:{receipt_id}"
+        with self._db_owner.tx(tenant=scope.tenant_id) as c:
+            if self._binding_id is None:
+                self._binding_id = uuid7()
+                c.execute(
+                    "INSERT INTO agent.repository_bindings(tenant_id, id, owner_user_id, workspace_id,"
+                    " repository_ref, approved_commit, workspace_revision, generation, approval_ref)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,1,'dev-e2e-approval')",
+                    (
+                        scope.tenant_id,
+                        self._binding_id,
+                        scope.owner_user_id,
+                        scope.workspace_id,
+                        scope.repository,
+                        expected_head_sha,
+                        int(scope.workspace_revision) if scope.workspace_revision.isdecimal() else 1,
+                    ),
+                )
+            nonce = secrets.token_bytes(12)
+            ct = secrets.token_bytes(32)
+            c.execute(
+                "INSERT INTO agent.git_patch_artifacts(tenant_id, id, owner_user_id, workspace_id, binding_id,"
+                " binding_generation, cycle_id, task_id, run_id, parent_sha, diff_sha256, paths, byte_length,"
+                " key_id, nonce, ciphertext) VALUES (%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,16,'k1',%s,%s)",
+                (
+                    scope.tenant_id,
+                    patch.artifact_ref,
+                    scope.owner_user_id,
+                    scope.workspace_id,
+                    self._binding_id,
+                    cycle_id,
+                    patch.run.task_id,
+                    patch.run.run_id,
+                    expected_head_sha,
+                    patch.diff_sha256,
+                    list(patch.paths),
+                    nonce,
+                    ct,
+                ),
+            )
+            c.execute(
+                "INSERT INTO agent.tool_intents(tenant_id, id, task_id, run_id, tool_key, invocation_key,"
+                " request_sha256, safe_arguments_json, risk_class, goal_revision, status_code, stream)"
+                " VALUES (%s,%s,%s,%s,'git.commit',%s,%s,%s,'external_irreversible',%s,'CONFIRMED','main')",
+                (
+                    scope.tenant_id,
+                    intent_id,
+                    patch.run.task_id,
+                    patch.run.run_id,
+                    intent_ref,
+                    req_sha,
+                    Jsonb({"patchId": patch.artifact_ref}),
+                    patch.run.goal_revision,
+                ),
+            )
+            c.execute(
+                "INSERT INTO agent.tool_attempts(tenant_id, id, tool_intent_id, attempt_no, fence_token,"
+                " worker_ref, run_lease_epoch, status_code) VALUES (%s,%s,%s,1,1,%s,%s,'CONFIRMED')",
+                (scope.tenant_id, attempt_id, intent_id, patch.run.worker_ref, patch.run.lease_epoch),
+            )
+            c.execute(
+                "INSERT INTO agent.side_effect_records(tenant_id, id, tool_intent_id, effect_key, request_sha256,"
+                " outcome_code, attempt_fence, external_receipt_ref) VALUES (%s,%s,%s,%s,%s,'CONFIRMED',1,%s)",
+                (scope.tenant_id, uuid7(), intent_id, effect_key, req_sha, receipt_ref),
+            )
+            c.execute(
+                "INSERT INTO agent.git_operations(tenant_id, id, intent_id, attempt_id, effect_key, binding_id,"
+                " binding_generation, patch_id, branch, parent_sha, patch_sha256, cycle_id, plan_ref,"
+                " request_sha256, state) VALUES (%s,%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,'plan:e2e',%s,'RECEIPT_PERSISTED')",
+                (
+                    scope.tenant_id,
+                    op_id,
+                    intent_id,
+                    attempt_id,
+                    effect_key,
+                    self._binding_id,
+                    patch.artifact_ref,
+                    scope.branch,
+                    expected_head_sha,
+                    patch.diff_sha256,
+                    cycle_id,
+                    req_sha,
+                ),
+            )
+            c.execute(
+                "INSERT INTO agent.git_operation_receipts(tenant_id, operation_id, receipt_id, body, proof,"
+                " body_sha256, proof_sha256) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (scope.tenant_id, op_id, receipt_id, body_bytes, proof_bytes, body_sha, proof_sha),
+            )
         return CommitEvidence(
             commit_sha=new_sha,
             parent_sha=expected_head_sha,
             artifact_ref=patch.artifact_ref,
             diff_sha256=patch.diff_sha256,
-            receipt_ref=f"git-receipt:{new_sha[:12]}",
+            receipt_ref=receipt_ref,
+            receipt_body_sha256=body_sha,
+            receipt_proof_sha256=proof_sha,
         )
 
     def recover_commit(
@@ -438,7 +562,7 @@ def test_dev_p1_01_normal_api_durable_task_model_gateway_pg_cycle_and_ui_project
             goal=goal,
             model=model,
             model_gateway=mgw,
-            git_port=_LocalGitAuthority(repo_root),
+            git_port=_LocalGitAuthority(repo_root, db_owner=dbs["owner"]),
             sandbox_port=_LocalSubprocessCell(repo_root),
             review_attestation=_LocalReviewAttestation(),
             gateway_auth=_LocalGatewayAuth(),
