@@ -7,4 +7,5 @@ cargo fmt --all -- --check
 # requires separate GTK/WebKit dependencies and is not a native GUI test.
 cargo clippy -p aiagent-device-core -p aiagent-device-drivers -p aiagent-device-transport --all-targets --locked -- -D warnings
 cargo test -p aiagent-device-core -p aiagent-device-drivers -p aiagent-device-transport --locked
-cargo check -p aiagent-device-core -p aiagent-device-drivers -p aiagent-device-transport --locked
+# Clippy checks all targets and cargo test builds the same package set;
+# a separate cargo check with identical features and lockfile adds no target coverage.
