@@ -7,5 +7,6 @@ COPY --from=ntlint /usr/local/lib/aiagent-ntlint /usr/local/lib/aiagent-ntlint
 # when its Provider is synthetic. Install their runtime dependencies at build
 # time; the fixture itself runs with networking disabled.
 RUN python -m pip install --no-cache-dir 'psycopg[binary]==3.3.8' 'psycopg-pool==3.3.3' \
-    'cryptography==50.0.2' 'httpx==0.28.1' 'apscheduler>=3.11,<4' 'tzdata>=2025.2' \
+    'cryptography==50.0.2' 'fastapi==0.162.2' 'httpx==0.28.1' 'httpx2==2.16.0' 'mcp==2.3.0' \
+    'apscheduler>=3.11,<4' 'tzdata>=2025.2' 'uv==0.12.3' \
     'pytest-asyncio==1.4.1.post1'

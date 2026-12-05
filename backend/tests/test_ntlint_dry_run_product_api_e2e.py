@@ -11,29 +11,24 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 from aiagent_core import control
-from aiagent_development.code_intelligence.indexer_recipe import approved_recipe_digest
 from aiagent_development.contracts import CommitEvidence, Cycle, Phase, ProjectScope, TaskPlan
 from aiagent_development.git_commit_worker import IsolatedGitCommitWorker
-from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
 from aiagent_development.pg_store import PostgresCycleStore
 from aiagent_development.store import PostgresDevStore
-from aiagent_domain import is_uuid7, sha256_hex, uuid7
+from aiagent_domain import is_uuid7, uuid7
 from aiagent_gateways.ntlint_configured_runtime import configured_ntlint_runtime
 from aiagent_gateways.ntlint_dry_run_service import NtlintDryRunServiceAdapter
 from aiagent_gateways.tool_gateway import ToolGateway
-from aiagent_sandbox.command_authority import command_template_digest
 from aiagent_sandbox.command_execution import command_registration_factory
 from aiagent_sandbox.git_operation_journal import GitOperationJournal
 from aiagent_sandbox.git_worker_rpc import GitWorkerAuthority, GitWorkerService, build_git_worker_server
 from aiagent_sandbox.source_rpc import SourceSessions
 from aiagent_sandbox.supervisor import Limits, Supervisor, serve
 from fastapi.testclient import TestClient
-from psycopg.types.json import Jsonb
 from test_verified_workspace_pg import verified_setup as _verified_setup  # noqa: F401
 
 pytestmark = pytest.mark.skipif(
@@ -111,43 +106,29 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
         commit=CommitEvidence("d" * 40, snapshot.commit, "e" * 64, "patch-artifact", "commit-receipt"),
     )
     PostgresCycleStore(dbs["tool_gateway"]).create(cycle)
-    recipe = ntlint_dry_run_recipe(manifest, ("a.py",), arm="bare")
-    args = {"argv": list(recipe.argv), "cwdRelative": "."}
-    request_sha = sha256_hex({"tool": "sandbox_exec", "args": args})
-    descriptor = {"kind": "static-check", "test_id": None, **args}
-    template_sha = command_template_digest(descriptor)
+    from aiagent_gateways.ntlint_operator_approval import (
+        preview_ntlint_dry_run_approval,
+        record_ntlint_dry_run_approval,
+    )
+
     toolchain = __import__(
         "aiagent_development.ntlint_toolchain", fromlist=["measure_ntlint_toolchain"]
     ).measure_ntlint_toolchain()
     image = "sha256:" + "c" * 64
-    recipe_id = uuid7()
-    dbs["owner"].one(
-        "INSERT INTO agent.execution_recipe_approvals(tenant_id,id,cycle_id,goal_revision,plan_sha256,plan_json,kind,test_id,"
-        "request_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,approval_ref)"
-        " VALUES (%s,%s,%s,%s,%s,%s,'static-check',NULL,%s,%s,%s,%s,%s,%s) RETURNING id",
-        (
-            claim.tenant_id,
-            recipe_id,
-            cycle_id,
-            claim.goal_revision,
-            sha256_hex(asdict(plan)),
-            Jsonb(asdict(plan)),
-            request_sha,
-            template_sha,
-            approved_recipe_digest(
-                kind="static-check",
-                test_id=None,
-                plan_sha256=sha256_hex(asdict(plan)),
-                request_sha256=request_sha,
-                template_sha256=template_sha,
-                toolchain_sha256=toolchain,
-                image_digest=image,
-            ),
-            toolchain,
-            image,
-            "operator-fixture",
-        ),
+    preview = preview_ntlint_dry_run_approval(
+        dbs["ops"],
+        tenant_id=claim.tenant_id,
+        cycle_id=cycle_id,
+        paths=("a.py",),
+        arm="bare",
+        toolchain_sha256=toolchain,
+        image_digest=image,
     )
+    recipe_id, created = record_ntlint_dry_run_approval(
+        dbs["ops"], preview, operator="test-operator", approval_ref="fixture-approval"
+    )
+    assert created
+    args = preview.args
     tool_call_id = uuid7()
     with dbs["model_gateway"].tx(tenant=claim.tenant_id) as connection:
         control.append_head(
@@ -283,6 +264,25 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             assert response.status_code == 200, response.text
             history = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
             assert history.status_code == 200 and len(history.json()["items"]) == 1
+            finished = dbs["owner"].one(
+                "SELECT state FROM agent.execution_instances WHERE tenant_id=%s AND id=%s",
+                (claim.tenant_id, response.json()["executionId"]),
+            )
+            assert finished["state"] == "FINISHED"
+            dbs["owner"].one(
+                "UPDATE agent.runs SET lease_expires_at=clock_timestamp()-interval '1 second' "
+                "WHERE tenant_id=%s AND id=%s RETURNING id",
+                (claim.tenant_id, claim.run_id),
+            )
+            history_after_lease = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
+            assert history_after_lease.status_code == 200
+            assert history_after_lease.json()["items"] == history.json()["items"]
+            dbs["owner"].one(
+                "UPDATE agent.execution_instances SET state='REVOKED' WHERE tenant_id=%s AND id=%s RETURNING id",
+                (claim.tenant_id, response.json()["executionId"]),
+            )
+            revoked_history = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
+            assert revoked_history.status_code == 200 and revoked_history.json()["items"] == []
         result = response.json()
         assert result["status"] == "ESTIMATED" and result["commitSha"] == snapshot.commit
         assert result["paths"] == ["a.py"] and result["estimate"]["tests"] == 1
@@ -297,7 +297,7 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             "SELECT state FROM agent.execution_instances WHERE tenant_id=%s AND id=%s",
             (claim.tenant_id, result["executionId"]),
         )
-        assert execution["state"] == "FINISHED"
+        assert execution["state"] == "REVOKED"
     finally:
         server_stop.set()
         thread.join(timeout=5)

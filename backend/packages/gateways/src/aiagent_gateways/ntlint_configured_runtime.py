@@ -21,12 +21,13 @@ from aiagent_core.db import Database
 from aiagent_core.logging import register_secret
 from aiagent_development.code_intelligence.indexer_recipe import approved_recipe_digest
 from aiagent_development.contracts import InvalidEvidence
+from aiagent_development.ntlint_dry_run import NtlintDryRunEstimate
 from aiagent_development.ntlint_recipe import NTLINT_VERSION, NtlintDryRunRecipe, validate_ntlint_dry_run_recipe
-from aiagent_domain import sha256_hex
+from aiagent_domain import is_uuid7, sha256_hex
 from aiagent_domain.rpcwire import RpcError
 from aiagent_sandbox.command_authority import command_template_digest
+from psycopg.types.json import Jsonb
 
-from .command_receipt_reader import NtlintDryRunReceiptReader
 from .development_authorization import find_operator_approved_ntlint_dry_run
 from .execution_capture_proof import HmacCaptureVerifier
 from .execution_lifecycle import ExecutionLifecycle
@@ -281,50 +282,137 @@ class ConfiguredNtlintRuntime:
         )
 
     def history(self, scope: dict[str, Any]) -> dict[str, Any]:
-        claim, call_id, recipe = self._proposal(scope)
-        with self._db.tx(tenant=claim.tenant_id) as c:
-            control.check_current(c, claim)
-            row = c.execute(
-                "SELECT status_code,result_json FROM agent.tool_intents WHERE tenant_id=%s AND run_id=%s "
-                "AND invocation_key=%s AND tool_key='sandbox_exec'",
-                (claim.tenant_id, claim.run_id, call_id),
-            ).fetchone()
-        if row is None or row["status_code"] != "CONFIRMED":
-            return {"status": "AVAILABLE", "items": []}
-        result = row["result_json"]
-        if (
-            not isinstance(result, dict)
-            or not isinstance(result.get("executionId"), str)
-            or not isinstance(result.get("receiptId"), str)
-        ):
-            raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
-        lifecycle = ExecutionLifecycle(self._db, claim, HmacCaptureVerifier(self._db, self._settings.receipt_key))
-        estimate, digest = NtlintDryRunReceiptReader(lifecycle, self._settings.receipt_key, recipe).read(
-            result["executionId"], result["receiptId"]
+        required = (
+            "tenantId",
+            "ownerUserId",
+            "workspaceId",
+            "projectId",
+            "cycleId",
+            "snapshotId",
+            "manifestSha256",
+            "commitSha",
         )
-        if digest != result.get("bodySha256"):
-            raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
-        return {
-            "status": "AVAILABLE",
-            "items": [
+        if any(not isinstance(scope.get(key), str) or not scope[key] for key in required):
+            raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+        with self._db.tx(tenant=str(scope["tenantId"])) as c:
+            c.execute("SELECT set_config('statement_timeout', '2000ms', true)")
+            rows = c.execute(
+                "SELECT * FROM agent.ntlint_dry_run_history_list(%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    scope["tenantId"],
+                    scope["ownerUserId"],
+                    scope["workspaceId"],
+                    scope["projectId"],
+                    scope["cycleId"],
+                    scope["snapshotId"],
+                    scope["manifestSha256"],
+                    scope["commitSha"],
+                ),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            paths = row["paths_json"]
+            if (
+                not isinstance(paths, list)
+                or not 1 <= len(paths) <= 55
+                or any(type(path) is not str for path in paths)
+                or not is_uuid7(str(row["execution_id"]))
+                or not is_uuid7(str(row["receipt_id"]))
+            ):
+                raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+            items.append(
                 {
-                    "status": estimate.status,
-                    "commitSha": scope["commitSha"],
-                    "paths": list(recipe.argv[4:-5]),
-                    "executionId": result["executionId"],
-                    "receiptId": result["receiptId"],
+                    "status": row["status"],
+                    "commitSha": row["commit_sha"],
+                    "paths": paths,
+                    "executionId": str(row["execution_id"]),
+                    "receiptId": str(row["receipt_id"]),
+                    "createdAt": row["created_at"],
                     "estimate": {
-                        "status": estimate.status,
-                        "tests": estimate.tests,
-                        "files": estimate.files,
-                        "questions": estimate.questions,
-                        "estimatedInputTokens": estimate.estimated_input_tokens,
-                        "displayedUsd": estimate.displayed_usd,
-                        "displayedUsdPerMillion": estimate.displayed_usd_per_million,
+                        "status": row["status"],
+                        "tests": row["tests"],
+                        "files": row["files"],
+                        "questions": row["questions"],
+                        "estimatedInputTokens": row["estimated_input_tokens"],
+                        "displayedUsd": row["displayed_usd"],
+                        "displayedUsdPerMillion": row["displayed_usd_per_million"],
                     },
                 }
-            ],
-        }
+            )
+        return {"status": "AVAILABLE", "items": items}
+
+    def record_history(
+        self,
+        scope: dict[str, Any],
+        execution: NtlintDryRunExecution,
+        execution_id: str,
+        receipt_id: str,
+        body_sha256: str,
+        paths: tuple[str, ...],
+        arm: Literal["bare", "file"],
+        estimate: NtlintDryRunEstimate,
+    ) -> None:
+        required = (
+            "tenantId",
+            "ownerUserId",
+            "workspaceId",
+            "projectId",
+            "cycleId",
+            "snapshotId",
+            "manifestSha256",
+            "commitSha",
+        )
+        if (
+            any(not isinstance(scope.get(key), str) or not scope[key] for key in required)
+            or not isinstance(estimate, NtlintDryRunEstimate)
+            or not is_uuid7(execution_id)
+            or not is_uuid7(receipt_id)
+            or re.fullmatch(r"[a-f0-9]{64}", body_sha256) is None
+            or not 1 <= len(paths) <= 55
+            or len(set(paths)) != len(paths)
+            or arm not in ("bare", "file")
+        ):
+            raise RpcError("NTLINT_HISTORY_INVALID")
+        claim = execution.claim
+        if (
+            claim.tenant_id != scope["tenantId"]
+            or claim.owner_user_id != scope["ownerUserId"]
+            or claim.task_id != scope.get("taskId")
+            or claim.run_id != scope.get("runId")
+            or execution.snapshot_id != scope["snapshotId"]
+            or execution.recipe.manifest_sha256 != scope["manifestSha256"]
+            or tuple(execution.recipe.argv[4:-5]) != paths
+            or execution.recipe.argv[-3] != arm
+        ):
+            raise RpcError("NTLINT_HISTORY_SCOPE_UNAVAILABLE")
+        with self._db.tx(tenant=str(scope["tenantId"])) as c:
+            c.execute("SELECT set_config('statement_timeout', '2000ms', true)")
+            c.execute(
+                "SELECT agent.ntlint_dry_run_history_record(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    scope["tenantId"],
+                    scope["ownerUserId"],
+                    scope["workspaceId"],
+                    scope["projectId"],
+                    scope["cycleId"],
+                    execution.snapshot_id,
+                    scope["manifestSha256"],
+                    scope["commitSha"],
+                    execution.recipe_id,
+                    execution_id,
+                    receipt_id,
+                    body_sha256,
+                    arm,
+                    Jsonb(list(paths)),
+                    estimate.status,
+                    estimate.tests,
+                    estimate.files,
+                    estimate.questions,
+                    estimate.estimated_input_tokens,
+                    estimate.displayed_usd,
+                    estimate.displayed_usd_per_million,
+                ),
+            )
 
 
 def configured_ntlint_runtime(db: Database) -> ConfiguredNtlintRuntime | None:

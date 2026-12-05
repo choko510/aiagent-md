@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 import pytest
 from aiagent_core import control
-from aiagent_development.code_intelligence.indexer_recipe import approved_recipe_digest
-from aiagent_development.contracts import ScopeDenied, TaskPlan
+from aiagent_development.contracts import ScopeDenied
 from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe
-from aiagent_domain import sha256_hex, uuid7
 from aiagent_gateways.development_authorization import find_operator_approved_ntlint_dry_run
-from aiagent_sandbox.command_authority import command_template_digest
-from psycopg.types.json import Jsonb
+from aiagent_gateways.ntlint_operator_approval import (
+    preview_ntlint_dry_run_approval,
+    record_ntlint_dry_run_approval,
+)
+from psycopg.errors import InsufficientPrivilege
 from test_ntlint_dry_run_gateway import _committed_cycle
 from test_verified_workspace_pg import verified_setup as _verified_setup  # noqa: F401
 
@@ -23,23 +24,8 @@ def test_dry_run_recipe_lookup_requires_an_existing_exact_operator_approval(dbs,
     setup = request.getfixturevalue("_verified_setup")
     claim, project_id, cycle_id, snapshot = _committed_cycle(dbs, setup)
     _, _, manifest, _, _, _, _ = setup
-    plan = TaskPlan("plan", "change", ("unit",), claim.goal_revision)
     recipe = ntlint_dry_run_recipe(manifest, ("a.py",), arm="bare")
-    descriptor = {"kind": "static-check", "test_id": None, "argv": list(recipe.argv), "cwdRelative": "."}
-    request_sha = sha256_hex({"tool": "sandbox_exec", "args": {"argv": list(recipe.argv), "cwdRelative": "."}})
-    template_sha = command_template_digest(descriptor)
-    toolchain_sha, image_digest, recipe_id = "a" * 64, "sha256:" + "b" * 64, uuid7()
-    plan_json = asdict(plan)
-    plan_sha = sha256_hex(plan_json)
-    approval_sha = approved_recipe_digest(
-        kind="static-check",
-        test_id=None,
-        plan_sha256=plan_sha,
-        request_sha256=request_sha,
-        template_sha256=template_sha,
-        toolchain_sha256=toolchain_sha,
-        image_digest=image_digest,
-    )
+    toolchain_sha, image_digest = "a" * 64, "sha256:" + "b" * 64
     with pytest.raises(ScopeDenied, match="operator-approved"):
         find_operator_approved_ntlint_dry_run(
             dbs["tool_gateway"],
@@ -53,25 +39,28 @@ def test_dry_run_recipe_lookup_requires_an_existing_exact_operator_approval(dbs,
             image_digest=image_digest,
         )
 
-    dbs["owner"].one(
-        "INSERT INTO agent.execution_recipe_approvals(tenant_id,id,cycle_id,goal_revision,plan_sha256,plan_json,"
-        "kind,test_id,request_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,approval_ref)"
-        " VALUES (%s,%s,%s,%s,%s,%s,'static-check',NULL,%s,%s,%s,%s,%s,%s) RETURNING id",
-        (
-            claim.tenant_id,
-            recipe_id,
-            cycle_id,
-            claim.goal_revision,
-            plan_sha,
-            Jsonb(plan_json),
-            request_sha,
-            template_sha,
-            approval_sha,
-            toolchain_sha,
-            image_digest,
-            "operator-fixture",
-        ),
+    with pytest.raises(InsufficientPrivilege):
+        dbs["api"].one(
+            "INSERT INTO agent.execution_recipe_approvals(tenant_id) VALUES (%s) RETURNING tenant_id",
+            (claim.tenant_id,),
+        )
+    preview = preview_ntlint_dry_run_approval(
+        dbs["ops"],
+        tenant_id=claim.tenant_id,
+        cycle_id=cycle_id,
+        paths=("a.py",),
+        arm="bare",
+        toolchain_sha256=toolchain_sha,
+        image_digest=image_digest,
     )
+    recipe_id, created = record_ntlint_dry_run_approval(
+        dbs["ops"], preview, operator="fixture-operator", approval_ref="fixture-approval"
+    )
+    assert created
+    same_recipe_id, created_again = record_ntlint_dry_run_approval(
+        dbs["ops"], preview, operator="fixture-operator", approval_ref="fixture-approval"
+    )
+    assert same_recipe_id == recipe_id and not created_again
     # The cycle retains its parent SHA after a commit; the approved current
     # snapshot and the cycle's commit, not that parent, identify the target.
     dbs["owner"].one(

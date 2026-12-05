@@ -10,7 +10,11 @@ from aiagent_domain.tools import TOOLS
 from aiagent_development.code_intelligence.models import Coverage, Identity
 from aiagent_development.code_intelligence.projection import ProjectionFile, ProjectionManifest
 from aiagent_development.contracts import InvalidEvidence
-from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe, validate_ntlint_dry_run_recipe
+from aiagent_development.ntlint_recipe import (
+    ntlint_dry_run_recipe,
+    ntlint_dry_run_recipe_for_snapshot,
+    validate_ntlint_dry_run_recipe,
+)
 from aiagent_development.ntlint_scan_recipe import ntlint_scan_recipe
 
 
@@ -41,6 +45,19 @@ def test_recipe_is_offline_and_commits_to_scope(manifest: ProjectionManifest) ->
     ):
         with pytest.raises(InvalidEvidence):
             validate_ntlint_dry_run_recipe(forged)
+
+
+def test_operator_recipe_constructor_is_fixed_and_bound_to_snapshot_digest() -> None:
+    recipe = ntlint_dry_run_recipe_for_snapshot("f" * 64, ("tests/test_example.py",), arm="bare")
+    validate_ntlint_dry_run_recipe(recipe)
+    assert recipe.argv[3:] == ("check", "tests/test_example.py", "--dry-run", "--arm", "bare", "--cache", "none")
+    assert recipe.manifest_sha256 == "f" * 64
+    assert (
+        recipe.recipe_sha256
+        != ntlint_dry_run_recipe_for_snapshot("e" * 64, ("tests/test_example.py",), arm="bare").recipe_sha256
+    )
+    with pytest.raises(InvalidEvidence):
+        ntlint_dry_run_recipe_for_snapshot("f" * 64, ("../private.py",), arm="bare")
 
 
 @pytest.mark.parametrize(

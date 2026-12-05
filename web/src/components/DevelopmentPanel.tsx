@@ -78,11 +78,13 @@ export default function DevelopmentPanel({
   const [semanticArm, setSemanticArm] = useState<"bare" | "file">("bare");
   const [semanticApprovedArm, setSemanticApprovedArm] = useState<"bare" | "file" | null>(null);
   const [semanticHistory, setSemanticHistory] = useState<NtlintDryRunHistoryItem[]>([]);
+  const [semanticHistoryUnavailable, setSemanticHistoryUnavailable] = useState(false);
   const [semanticResult, setSemanticResult] = useState<NtlintDryRunResult | null>(null);
   const [semanticResultScope, setSemanticResultScope] = useState("");
   const [semanticLoadedScope, setSemanticLoadedScope] = useState("");
   const [semanticState, setSemanticState] = useState<"idle" | "loading" | "ready" | "running" | "unavailable" | "error">("idle");
   const [semanticMessage, setSemanticMessage] = useState("");
+  const [semanticRefresh, setSemanticRefresh] = useState(0);
   const semanticGeneration = useRef(0);
 
   const activeCycle = cycles.find((c) => c.id === selectedCycleId) ?? null;
@@ -96,6 +98,7 @@ export default function DevelopmentPanel({
       setSemanticSelected([]);
       setSemanticApprovedArm(null);
       setSemanticHistory([]);
+      setSemanticHistoryUnavailable(false);
       setSemanticResult(null);
       setSemanticResultScope("");
       setSemanticLoadedScope("");
@@ -107,12 +110,20 @@ export default function DevelopmentPanel({
     const base = `/v1/development/projects/${encodeURIComponent(selectedProjectId)}/cycles/${encodeURIComponent(selectedCycleId)}/ntlint`;
     setSemanticState("loading");
     setSemanticMessage("");
-    Promise.all([
+    setSemanticHistory([]);
+    setSemanticHistoryUnavailable(false);
+    Promise.allSettled([
       apiFetch<{ status: string; commitSha: string; files: NtlintDryRunFile[]; approvedArm?: "bare" | "file" }>(`${base}/candidates`),
       apiFetch<{ status: string; items: NtlintDryRunHistoryItem[] }>(`${base}/history`),
     ])
-      .then(([candidateResponse, historyResponse]) => {
+      .then(([candidateResult, historyResult]) => {
         if (!current || semanticGeneration.current !== generation) return;
+        const historyResponse = historyResult.status === "fulfilled" ? historyResult.value : null;
+        setSemanticHistory(historyResponse?.items ?? []);
+        setSemanticHistoryUnavailable(historyResponse === null);
+        setSemanticLoadedScope(scopeKey);
+        if (candidateResult.status === "rejected") throw candidateResult.reason;
+        const candidateResponse = candidateResult.value;
         if (candidateResponse.status !== "AVAILABLE" || !Array.isArray(candidateResponse.files)) {
           throw new Error("RunnerUnavailable");
         }
@@ -120,9 +131,8 @@ export default function DevelopmentPanel({
         setSemanticSelected(candidateResponse.files.map((file) => file.path).slice(0, 55));
         setSemanticApprovedArm(candidateResponse.approvedArm ?? null);
         if (candidateResponse.approvedArm) setSemanticArm(candidateResponse.approvedArm);
-        setSemanticHistory(historyResponse.items ?? []);
+        if (!historyResponse) setSemanticMessage("実行履歴を読み込めませんでした。dry-run は実行できます。");
         setSemanticState("ready");
-        setSemanticLoadedScope(scopeKey);
       })
       .catch((error: unknown) => {
         if (!current || semanticGeneration.current !== generation) return;
@@ -137,7 +147,7 @@ export default function DevelopmentPanel({
         setSemanticLoadedScope(scopeKey);
       });
     return () => { current = false; };
-  }, [apiFetch, selectedProjectId, selectedCycleId]);
+  }, [apiFetch, selectedProjectId, selectedCycleId, semanticRefresh]);
 
   async function handleNtlintDryRun() {
     if (!selectedProjectId || !selectedCycleId || !semanticSelected.length || semanticState !== "ready") return;
@@ -160,9 +170,15 @@ export default function DevelopmentPanel({
       setSemanticState("ready");
       try {
         const history = await apiFetch<{ status: string; items: NtlintDryRunHistoryItem[] }>(`${base}/history`);
-        if (generation === semanticGeneration.current) setSemanticHistory(history.items ?? []);
+        if (generation === semanticGeneration.current) {
+          setSemanticHistory(history.items ?? []);
+          setSemanticHistoryUnavailable(false);
+        }
       } catch {
-        if (generation === semanticGeneration.current) setSemanticMessage("dry-run は完了しましたが、履歴の再取得に失敗しました。");
+        if (generation === semanticGeneration.current) {
+          setSemanticHistoryUnavailable(true);
+          setSemanticMessage("dry-run は完了しましたが、履歴の再取得に失敗しました。");
+        }
       }
     } catch (error) {
       if (generation !== semanticGeneration.current) return;
@@ -202,7 +218,10 @@ export default function DevelopmentPanel({
         ) : semanticLoadedScope !== `${selectedProjectId}:${selectedCycleId}` || semanticState === "loading" ? (
           <p role="status">対象ファイルと実行履歴を確認しています…</p>
         ) : semanticState === "unavailable" || semanticState === "error" ? (
-          <p role="status">{semanticMessage || "dry-run は利用できません。"}</p>
+          <div>
+            <p role="status">{semanticMessage || "dry-run は利用できません。"}</p>
+            <button type="button" onClick={() => setSemanticRefresh((current) => current + 1)}>再読み込み</button>
+          </div>
         ) : (
           <>
             <fieldset disabled={semanticState === "running" || semanticState !== "ready"} className="stack-form">
@@ -247,7 +266,7 @@ export default function DevelopmentPanel({
         )}
         <details>
           <summary>dry-run 履歴 ({semanticLoadedScope === `${selectedProjectId}:${selectedCycleId}` ? semanticHistory.length : 0})</summary>
-          {semanticLoadedScope !== `${selectedProjectId}:${selectedCycleId}` || semanticHistory.length === 0 ? <p>履歴はありません。</p> : (
+          {semanticLoadedScope === `${selectedProjectId}:${selectedCycleId}` && semanticHistoryUnavailable ? <p>履歴を取得できません。</p> : semanticLoadedScope !== `${selectedProjectId}:${selectedCycleId}` || semanticHistory.length === 0 ? <p>履歴はありません。</p> : (
             <ul>
               {semanticHistory.map((item) => (
                 <li key={item.executionId}>

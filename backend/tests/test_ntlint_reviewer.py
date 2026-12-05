@@ -144,7 +144,17 @@ def test_bounded_development_workflow_loads_ntlint_after_required_tests(tmp_path
     run = RunFence("builder", "run", 1, 1, 1)
     authority = MockAuthority(scope, run)
     git_port = MockGitProvider(scope, authority)
-    store, sandbox = MemoryCycleStore(), MockSandbox()
+    workflow_order = []
+
+    class TrackingSandbox(MockSandbox):
+        def execute(self, request):
+            evidence = super().execute(request)
+            if request.intent_ref == "required-unit-test":
+                assert evidence.executed and evidence.exit_code == 0 and evidence.test_id == "unit"
+                workflow_order.append("required-test-execution-complete")
+            return evidence
+
+    store, sandbox = MemoryCycleStore(), TrackingSandbox()
     sandbox.source_sha = base
     workflow = DevelopmentWorkflow(
         runs=authority,
@@ -159,6 +169,7 @@ def test_bounded_development_workflow_loads_ntlint_after_required_tests(tmp_path
 
     def loader(loaded_scope, loaded_run, target_sha):
         assert loaded_scope == scope and loaded_run == run
+        workflow_order.append("ntlint-artifact")
         loader_calls.append(target_sha)
         return replace(sample_report(), source_sha=target_sha)
 
@@ -258,3 +269,4 @@ def test_bounded_development_workflow_loads_ntlint_after_required_tests(tmp_path
     assert adaptive_observed[0].semantic_status == ("UNAVAILABLE" if adaptive_fails else "COMPLETE")
     assert adaptive_observed[0].mandatory_status == "SKIPPED" and not adaptive_observed[0].overall_passed
     assert report_observed == [(role, result.commit.commit_sha) for role in ("functional", "security", "ui-e2e")]
+    assert workflow_order.index("required-test-execution-complete") < workflow_order.index("ntlint-artifact")

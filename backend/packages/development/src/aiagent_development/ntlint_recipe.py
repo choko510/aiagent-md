@@ -112,6 +112,36 @@ def ntlint_dry_run_recipe(
         or any(path not in files or files[path].size > _MAX_FILE_BYTES for path in selected)
     ):
         raise InvalidEvidence("ntlint dry-run path outside projection or limit")
+    return ntlint_dry_run_recipe_for_snapshot(projection_manifest_digest(manifest), selected, arm=arm)
+
+
+def ntlint_dry_run_recipe_for_snapshot(
+    manifest_sha256: str, paths: tuple[str, ...], *, arm: Literal["bare", "file"]
+) -> NtlintDryRunRecipe:
+    """Build the fixed offline command from a pinned manifest digest and paths.
+
+    This data constructor does not prove that the files belong to the snapshot.
+    The authenticated Source Broker must perform that check immediately before
+    execution. It exists for operator pre-approval, before a Run has emitted the
+    matching immutable tool proposal.
+    """
+    if (
+        not isinstance(manifest_sha256, str)
+        or len(manifest_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
+        or not isinstance(paths, tuple)
+        or not 1 <= len(paths) <= MAX_NTLINT_FILES
+        or arm not in ("bare", "file")
+    ):
+        raise InvalidEvidence("invalid ntlint dry-run scope")
+    try:
+        selected = tuple(safe_relative_path(path) for path in paths)
+    except (InvalidPath, TypeError) as exc:
+        raise InvalidEvidence("invalid ntlint dry-run path") from exc
+    if len(set(selected)) != len(selected) or any(
+        path.startswith("-") or PurePosixPath(path).suffix not in _EXTENSIONS for path in selected
+    ):
+        raise InvalidEvidence("invalid ntlint dry-run path")
     # Arguments are separate argv entries. No shell and no runtime package fetch.
     argv = (_NODE, "--openssl-config=/dev/null", _CLI, "check", *selected, "--dry-run", "--arm", arm, "--cache", "none")
     try:
@@ -122,8 +152,9 @@ def ntlint_dry_run_recipe(
             raise InvalidEvidence("ntlint dry-run argv limit exceeded")
     except UnicodeEncodeError as exc:
         raise InvalidEvidence("invalid ntlint dry-run path encoding") from exc
-    manifest_sha = projection_manifest_digest(manifest)
     recipe_sha = sha256_hex(
-        {"version": "ntlint-dry-run-v1", "tool_version": NTLINT_VERSION, "argv": argv, "manifest": manifest_sha}
+        {"version": "ntlint-dry-run-v1", "tool_version": NTLINT_VERSION, "argv": argv, "manifest": manifest_sha256}
     )
-    return NtlintDryRunRecipe(argv, manifest_sha, recipe_sha)
+    recipe = NtlintDryRunRecipe(argv, manifest_sha256, recipe_sha)
+    validate_ntlint_dry_run_recipe(recipe)
+    return recipe

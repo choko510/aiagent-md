@@ -90,6 +90,40 @@ operator-approved fixed dry-run proposal for the active Run. It does not create
 approvals or a Run on the user's behalf. A missing, expired, revoked or
 mismatched binding, proposal, recipe or worker is reported as unavailable.
 
+### Preparing one development dry-run approval
+
+`sandbox_exec` dispatches immediately after its Run proposal is recorded. An
+operator therefore approves the fixed command before the agent proposes it.
+Run the helper from `backend` with the dedicated `aiagent_ops` DSN (file-backed
+in a deployed environment). It validates the active Cycle, plan, current
+snapshot and Run lease, then displays the exact paths, arm, commit, image,
+toolchain digest and offline argv. Type `APPROVE` at the prompt to record one
+immutable recipe approval. It only accepts the fixed `noul-testlint 0.1.1`
+`--dry-run` command; this approval does not authorize a Provider scan.
+
+```sh
+AIAGENT_PROFILE=development \
+AIAGENT_OPS_DSN_FILE=/run/secrets/ops_dsn \
+AIAGENT_OPERATOR=alice \
+uv run --locked python -m aiagent_gateways.ntlint_operator_approval \
+  --tenant-id "$TENANT_ID" \
+  --cycle-id "$CYCLE_ID" \
+  --path tests/test_api.py \
+  --arm bare \
+  --toolchain-sha256 "$AIAGENT_NTLINT_TOOLCHAIN_SHA256" \
+  --image-digest "$AIAGENT_NTLINT_IMAGE_DIGEST" \
+  --approval-ref DEV-1234
+```
+
+The `AIAGENT_OPERATOR` label and `--approval-ref` must identify the human
+approval record used by the operator. Use one `--path` per selected test and
+approve the complete intended list in order. The subsequent active Run must
+produce a fresh `sandbox_exec` proposal with exactly those argv and the same
+arm; the API never synthesizes a proposal. The Tool Gateway revalidates the
+current owner, workspace, plan, snapshot, recipe, toolchain and image before
+execution. The Development UI remains unavailable until that proposal and the
+isolated source worker/runtime are configured.
+
 Run `python -m aiagent_sandbox.ntlint_source_worker` **inside an isolated
 execution Cell**, never in the trusted control process. Set
 `AIAGENT_NTLINT_ISOLATED_WORKER=1`, `AIAGENT_NTLINT_GIT_REPOSITORY`,
@@ -112,14 +146,59 @@ endpoint and matching RPC/grant/transfer key files, the existing
 must be distinct; the capture root must be a pre-created private directory.
 Enable `AIAGENT_SANDBOX_NTLINT_DRY_RUN=enabled` on the existing Supervisor.
 Then select the project and committed cycle in Development, select the approved
-test files, and run dry-run. The history reader currently requires the original
-Run lease to remain current; it is not a durable post-Run history service.
+test files, and run dry-run. A successful run writes only a sanitized estimate,
+selected paths, commit/snapshot identity and receipt references to the dedicated
+`agent.ntlint_dry_run_history` index. The UI can list this summary after the Run
+lease expires. Source and receipt bodies stay in their existing stores behind
+their lease checks. History is returned only while the owner/workspace/project/
+cycle and current snapshot binding still match; revoked executions or recipes
+are hidden. Migration `0050` adds this index and its scoped read/write functions.
 
 These Unix-socket development components require external isolation; a shared
 kernel setup is **development only**, not production VM attestation. Live
 Provider scanning remains unavailable. The API fixture uses a synthetic Git
 repository, test keys and a test-only peer-UID override; it is not a production
 isolation or real Provider test.
+
+To run the Product API → fixed CLI → signed receipt → history path, use a
+disposable PostgreSQL cluster reachable from Docker. From the repository root
+on Linux/WSL, first build the offline and Supervisor fixture images as shown
+above, then run:
+
+```sh
+docker run --rm -i --read-only --network bridge --cap-add SYS_ADMIN \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --memory 4g --pids-limit 256 --tmpfs /tmp:exec,mode=1777,size=3g \
+  -e UV_PROJECT_ENVIRONMENT=/tmp/ntlint-api-venv \
+  -e UV_CACHE_DIR=/tmp/ntlint-uv-cache \
+  -e MPLCONFIGDIR=/tmp/matplotlib \
+  -e AIAGENT_NTLINT_PRODUCT_API_E2E=1 \
+  -e AIAGENT_NTLINT_ARTIFACT_E2E=1 \
+  -e AIAGENT_TEST_PG_URL='postgresql://postgres:REPLACE@host.docker.internal:55432/postgres' \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  --mount "type=bind,source=$PWD/backend,target=/w,readonly" \
+  --workdir /tmp codex-ntlint-supervisor-fixture python - <<'PY'
+import shutil
+import subprocess
+
+ignore = shutil.ignore_patterns(
+    ".venv", ".venv-windows", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "__pycache__", "*.egg-info", "node_modules",
+)
+shutil.copytree("/w", "/tmp/backend", ignore=ignore)
+command = [
+    "uv", "run", "--locked", "pytest", "-q", "-p", "no:cacheprovider",
+    "-c", "/dev/null", "tests/test_ntlint_dry_run_product_api_e2e.py",
+]
+raise SystemExit(subprocess.run(command, cwd="/tmp/backend").returncode)
+PY
+```
+
+The outer fixture container needs network access to PostgreSQL. The dry-run runs
+inside the Supervisor's restricted Cell and uses no Provider endpoint. This
+test verifies that the sanitized history remains available after the Run lease
+expires and disappears if the execution is revoked. Git, operator approval and
+keys are synthetic; the test is not production VM or Provider evidence.
 
 ## Offline CLI/JSONL compatibility
 

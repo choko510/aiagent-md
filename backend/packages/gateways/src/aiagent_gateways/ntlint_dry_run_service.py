@@ -20,6 +20,7 @@ from aiagent_core.control import Claim
 from aiagent_development.code_intelligence.git_proof import GitTreeProof
 from aiagent_development.code_intelligence.projection import ProjectionManifest, projection_manifest_digest
 from aiagent_development.code_intelligence.projection_stream import ProjectionStreamReceipt
+from aiagent_development.ntlint_dry_run import NtlintDryRunEstimate
 from aiagent_development.ntlint_limits import MAX_NTLINT_FILES
 from aiagent_development.ntlint_recipe import NtlintDryRunRecipe, ntlint_dry_run_recipe
 from aiagent_development.paths import safe_relative_path
@@ -93,6 +94,18 @@ class NtlintDryRunRuntimeProvider(Protocol):
     ) -> NtlintDryRunExecution | None: ...
 
     def history(self, scope: dict[str, Any]) -> dict[str, Any] | None: ...
+
+    def record_history(
+        self,
+        scope: dict[str, Any],
+        execution: NtlintDryRunExecution,
+        execution_id: str,
+        receipt_id: str,
+        body_sha256: str,
+        paths: tuple[str, ...],
+        arm: Literal["bare", "file"],
+        estimate: NtlintDryRunEstimate,
+    ) -> None: ...
 
 
 class NtlintDryRunServiceAdapter:
@@ -298,6 +311,9 @@ class NtlintDryRunServiceAdapter:
         )
         if digest != body_sha:
             raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+        writer = getattr(self._runtime, "record_history", None)
+        if callable(writer):
+            await self._call(writer, scope, execution, execution_id, receipt_id, body_sha, paths, chosen_arm, estimate)
         return {
             "status": estimate.status,
             "commitSha": scope["commitSha"],

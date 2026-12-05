@@ -275,10 +275,12 @@ class MultiReviewerRunner:
                 message=f"cycle {cycle_id} round {c.round_number}",
                 intent_ref=f"commit:{cycle_id}:r{c.round_number}",
             )
-            # Optional fast feedback runs on the immutable committed SHA before
-            # ordinary test_requests. It never replaces or skips REQUIRED_GATE.
-            # A missing adapter or diagnostic failure leaves the established
-            # Development Workflow untouched.
+            for req in test_requests(c):
+                c = self._workflow.execute(scope, cycle_id, req)
+            # Semantic feedback is supplementary: run it only after the normal
+            # test requests for this committed SHA have completed. It never
+            # replaces or skips REQUIRED_GATE. A missing adapter or diagnostic
+            # failure leaves the established Development Workflow untouched.
             if (
                 adaptive_gate is not None
                 and adaptive_plan_builder is not None
@@ -301,8 +303,6 @@ class MultiReviewerRunner:
                         adaptive_result_observer(c, result)
                 except Exception:  # noqa: BLE001 - optional feedback cannot stop normal development
                     _LOGGER.warning("Optional adaptive feedback unavailable")
-            for req in test_requests(c):
-                c = self._workflow.execute(scope, cycle_id, req)
             c = self.run_review_round(scope, cycle_id)
             if c.phase == Phase.CODE_READY:
                 return c
