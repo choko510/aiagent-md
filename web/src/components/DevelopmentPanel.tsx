@@ -141,7 +141,7 @@ export default function DevelopmentPanel({
         setSemanticState(status === 503 || code.includes("UNAVAILABLE") ? "unavailable" : "error");
         setSemanticMessage(
           status === 503 || code.includes("UNAVAILABLE")
-            ? "このサイクルでは dry-run 実行器または認証済みsnapshotが利用できません。"
+            ? "dry-run は利用できません。有効な実行器・snapshot・事前承認と、このサイクルの Run に記録された実行提案を確認してください。"
             : "対象ファイルまたは実行履歴を読み込めませんでした。",
         );
         setSemanticLoadedScope(scopeKey);
@@ -186,7 +186,7 @@ export default function DevelopmentPanel({
       const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
       setSemanticState(status === 503 || code.includes("UNAVAILABLE") ? "unavailable" : "error");
       setSemanticMessage(status === 503 || code.includes("UNAVAILABLE")
-        ? "dry-run runner が未構成です。"
+        ? "dry-run は利用できません。実行器、承認、Run の実行提案が現在も有効か確認してください。"
         : `dry-run に失敗しました (${code || "request failed"})`);
     }
   }

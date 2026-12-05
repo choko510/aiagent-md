@@ -117,9 +117,12 @@ uv run --locked python -m aiagent_gateways.ntlint_operator_approval \
 
 The `AIAGENT_OPERATOR` label and `--approval-ref` must identify the human
 approval record used by the operator. Use one `--path` per selected test and
-approve the complete intended list in order. The subsequent active Run must
-produce a fresh `sandbox_exec` proposal with exactly those argv and the same
-arm; the API never synthesizes a proposal. The Tool Gateway revalidates the
+approve the complete intended list in order. The Cycle's same active Run must
+then produce a fresh `sandbox_exec` proposal with exactly those argv and the
+same arm; the API never synthesizes a proposal. The Development UI does not
+currently request or create that proposal: it must come from the Run separately.
+Steering a task creates a new goal revision and does not prepare a proposal for
+the existing Cycle and approval. The Tool Gateway revalidates the
 current owner, workspace, plan, snapshot, recipe, toolchain and image before
 execution. The Development UI remains unavailable until that proposal and the
 isolated source worker/runtime are configured.
@@ -130,6 +133,8 @@ active approved recipe is routed through the configured `AuthorizedCommandExecut
 the UI can also submit the same proposal first, after which the agent receives
 the committed result on replay. Both orders create one command intent and one
 signed receipt. A missing approval or stale scope returns a denied tool result.
+The Product API fixture inserts a synthetic committed proposal to exercise these
+orders; it does not demonstrate proposal creation from the Development UI.
 
 Run `python -m aiagent_sandbox.ntlint_source_worker` **inside an isolated
 execution Cell**, never in the trusted control process. Set
