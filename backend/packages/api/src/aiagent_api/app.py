@@ -621,6 +621,7 @@ def create_app(
             blob_root=multimodal_blob_root,
             executor=multimodal_executor,
             profile=config.profile(),
+            resource_governor=governor,
         )
     )
     observe_hub = browser_observe_hub or build_default_observe_hub(tool_gateway, profile=config.profile())
@@ -638,6 +639,7 @@ def create_app(
             get_db=get_db,
             service=web_extraction_service,
             profile=config.profile(),
+            resource_governor=governor,
         )
     )
     app.include_router(
@@ -645,6 +647,7 @@ def create_app(
             get_db,
             scope,
             profile=config.profile(),
+            resource_governor=governor,
         )
     )
     app.include_router(

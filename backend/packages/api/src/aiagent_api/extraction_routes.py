@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable
 from typing import Annotated, Any
 
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_web_extraction import PARSER_NAME, PARSER_VERSION
 from aiagent_web_extraction.adapters import to_evidence_records, to_observation_records
 from aiagent_web_extraction.contracts import (
@@ -41,6 +42,7 @@ def build_extraction_router(
     get_db: Callable[[], Any] | None = None,
     service: WebExtractionService | None = None,
     profile: str = "test",
+    resource_governor: ResourceGovernor | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/web-extraction", tags=["web-extraction"])
     lock = threading.Lock()
@@ -81,6 +83,29 @@ def build_extraction_router(
         if exc.retryable:
             detail["retryable"] = True
         return HTTPException(exc.http_status, detail=detail)
+
+    def _admit_parser(p: OwnerPrincipal, op_id: str) -> Any:
+        if resource_governor is None:
+            return None
+        try:
+            return resource_governor.admit(
+                "parser",
+                owner_key=f"{p.tenant_id}:{p.owner_user_id}",
+                task_id=op_id,
+                run_id=op_id,
+                lease_epoch=0,
+            )
+        except ResourceExhaustedError as exc:
+            raise HTTPException(
+                exc.http_status,
+                detail={
+                    "error": exc.code,
+                    "reason": exc.reason,
+                    "pressureLevel": exc.pressure_level,
+                    "retryAfterSeconds": exc.retry_after_s,
+                },
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from None
 
     async def _read_json(request: Request) -> dict[str, Any]:
         raw_cl = request.headers.get("content-length")
@@ -143,6 +168,8 @@ def build_extraction_router(
                 "isolation": isolation,
                 "parserName": PARSER_NAME,
                 "parserVersion": PARSER_VERSION,
+                "supportedFormats": ["html", "xhtml"],
+                "resourceGoverned": resource_governor is not None,
                 "maxInputBytes": DEFAULT_LIMITS.max_input_bytes,
                 "maxClaims": DEFAULT_LIMITS.max_claims,
                 "developmentOnly": True,
@@ -236,11 +263,16 @@ def build_extraction_router(
     ) -> JSONResponse:
         svc = _service()
         body = await _read_json(request)
+        op_id = f"wex:{artifact_id}"
+        lease = _admit_parser(p, op_id)
         try:
             opts = _parse_extract_options(body)
             result = await asyncio.to_thread(svc.extract_artifact, p, artifact_id, **opts)
         except WebExtractionError as exc:
             raise _http_err(exc) from None
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=op_id, lease_epoch=0)
         out = result.to_dict()
         out["artifactId"] = artifact_id
         out["evidence"] = to_evidence_records(result, artifact_id=artifact_id)
@@ -268,11 +300,15 @@ def build_extraction_router(
     async def run_job(job_id: str, request: Request, p: P) -> JSONResponse:
         svc = _service()
         body = await _read_json(request)
+        lease = _admit_parser(p, job_id)
         try:
             opts = _parse_extract_options(body)
             job = await asyncio.to_thread(svc.run_job, p, job_id, **opts)
         except WebExtractionError as exc:
             raise _http_err(exc) from None
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=job_id, lease_epoch=0)
         return JSONResponse(job.to_dict())
 
     @router.post("/jobs/{job_id}/cancel")
