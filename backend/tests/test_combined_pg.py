@@ -51,17 +51,17 @@ from mcp_adapter.helpers import entry, provider, snapshot
 pytestmark = pytest.mark.pg
 
 
-def test_combined_upgrade_from_v28_to_v50_and_role_grants(pg: PgEnv) -> None:
+def test_combined_upgrade_from_v28_to_v51_and_role_grants(pg: PgEnv) -> None:
     del pg
     env = make_database("aiagent_v28_48")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == list(range(50, 28, -1))
+        assert migrate.down(env.owner, 28) == list(range(51, 28, -1))
         upgraded = migrate.up(env.owner)
-        assert upgraded == list(range(29, 51))
-        assert migrate.down(env.owner, 32) == list(range(50, 32, -1))
-        assert migrate.up(env.owner) == list(range(33, 51))
-        assert migrate.APP_SCHEMA_VERSION == 50
+        assert upgraded == list(range(29, 52))
+        assert migrate.down(env.owner, 32) == list(range(51, 32, -1))
+        assert migrate.up(env.owner) == list(range(33, 52))
+        assert migrate.APP_SCHEMA_VERSION == 51
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -90,6 +90,7 @@ def test_combined_upgrade_from_v28_to_v50_and_role_grants(pg: PgEnv) -> None:
                 (48, "wave3_r1_remediation"),
                 (49, "ntlint_channel"),
                 (50, "ntlint_dry_run_history"),
+                (51, "ntlint_recipe_scope_metadata"),
             ]
         # Verify least-privilege role connections succeed against the migrated schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):

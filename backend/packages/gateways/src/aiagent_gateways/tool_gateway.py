@@ -78,6 +78,10 @@ class NtlintDryRunService(Protocol):
 
     async def run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]: ...
 
+    async def run_user_request(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: str, request_id: str
+    ) -> dict[str, Any]: ...
+
     async def history(self, scope: dict[str, Any]) -> dict[str, Any]: ...
 
 
@@ -302,6 +306,57 @@ class ToolGateway:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
         return await service.run(scope, tuple(paths), arm)
 
+    async def run_ntlint_user_request(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        cycle_id: str,
+        paths: list[str],
+        arm: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        from aiagent_development.contracts import InvalidPath
+        from aiagent_development.ntlint_limits import MAX_NTLINT_FILES
+        from aiagent_development.paths import safe_relative_path
+
+        if (
+            not isinstance(request_id, str)
+            or re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
+                request_id,
+            )
+            is None
+            or not isinstance(paths, list)
+            or not 1 <= len(paths) <= MAX_NTLINT_FILES
+            or arm not in ("bare", "file")
+        ):
+            raise RpcError("BAD_REQUEST")
+        try:
+            checked_paths = tuple(safe_relative_path(path) for path in paths)
+            if (
+                checked_paths != tuple(paths)
+                or len(set(checked_paths)) != len(checked_paths)
+                or any(path.startswith("-") for path in checked_paths)
+            ):
+                raise RpcError("BAD_REQUEST")
+        except (InvalidPath, TypeError, ValueError):
+            raise RpcError("BAD_REQUEST") from None
+        scope = await asyncio.to_thread(
+            self._ntlint_cycle_scope,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            cycle_id=cycle_id,
+        )
+        service = self._ntlint_dry_run_service
+        if service is None or not callable(getattr(service, "run_user_request", None)):
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        return await service.run_user_request(scope, checked_paths, arm, request_id)
+
     async def dispatch_approved_ntlint_dry_run(
         self,
         *,
@@ -481,6 +536,408 @@ class ToolGateway:
             # The ordinary submit path verifies the committed proposal and then
             # creates the Tool Intent/Attempt/side-effect ledger before dispatch.
             return await self.submit(claim, tool_call_id, "sandbox_exec", expected_args)
+        finally:
+            self._sandbox_executor_override.reset(token)
+
+    async def replay_user_requested_ntlint_dry_run(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        cycle_id: str,
+        request_id: str,
+        paths: tuple[str, ...],
+        arm: str,
+    ) -> dict[str, Any] | None:
+        """Replay a saved owner request without fetching source or dispatching again."""
+        from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe_for_snapshot
+
+        if (
+            not isinstance(request_id, str)
+            or re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
+                request_id,
+            )
+            is None
+            or not isinstance(paths, tuple)
+            or not 1 <= len(paths) <= 55
+            or len(set(paths)) != len(paths)
+            or arm not in ("bare", "file")
+        ):
+            raise RpcError("BAD_REQUEST")
+        scope = await asyncio.to_thread(
+            self._ntlint_cycle_scope,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            cycle_id=cycle_id,
+        )
+        try:
+            recipe = ntlint_dry_run_recipe_for_snapshot(
+                scope["manifestSha256"], paths, arm="bare" if arm == "bare" else "file"
+            )
+        except Exception:
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE") from None
+        args = {"argv": list(recipe.argv), "cwdRelative": "."}
+        request_sha = sha256_hex({"tool": "sandbox_exec", "args": args})
+        stream = "subagent:ntlint"
+        request_key = sha256_hex({"schema": "ntlint-user-request-v1", "runId": scope["runId"], "requestId": request_id})
+        invocation_key = (
+            "ntlintui_"
+            + sha256_hex(
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "runId": scope["runId"],
+                    "requestId": request_id,
+                }
+            )[:40]
+        )
+        with self.db.tx(tenant=tenant_id) as c:
+            if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                raise RpcError("NTLINT_SCOPE_REVOKED")
+            if not control.verify_head_chain(c, tenant_id, str(scope["runId"])):
+                raise RpcError("NTLINT_USER_REQUEST_UNAVAILABLE")
+            task = c.execute(
+                "SELECT owner_user_id,workspace_id,active_run_id,goal_revision FROM agent.tasks "
+                "WHERE tenant_id=%s AND id=%s",
+                (tenant_id, scope["taskId"]),
+            ).fetchone()
+            if (
+                task is None
+                or str(task["owner_user_id"]) != owner_user_id
+                or str(task["workspace_id"]) != workspace_id
+                or str(task["active_run_id"]) != str(scope["runId"])
+            ):
+                raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE")
+            request_row = c.execute(
+                "SELECT checkpoint_json FROM agent.run_checkpoints WHERE tenant_id=%s AND run_id=%s "
+                "AND stream=%s AND entry_kind='user' AND writer_ref='development_ui_ntlint' AND request_key=%s",
+                (tenant_id, scope["runId"], stream, request_key),
+            ).fetchone()
+            intent = c.execute(
+                "SELECT status_code,tool_key,safe_arguments_json,request_sha256,result_json,goal_revision,stream "
+                "FROM agent.tool_intents WHERE tenant_id=%s AND run_id=%s AND invocation_key=%s",
+                (tenant_id, scope["runId"], invocation_key),
+            ).fetchone()
+            if request_row is None:
+                if intent is not None:
+                    raise RpcError("INTENT_CONFLICT")
+                return None
+            checkpoint = request_row["checkpoint_json"]
+            request = checkpoint.get("ntlintRequest") if isinstance(checkpoint, dict) else None
+            if (
+                not isinstance(request, dict)
+                or request.get("requestId") != request_id
+                or request.get("tenantId") != tenant_id
+                or request.get("ownerUserId") != owner_user_id
+                or request.get("workspaceId") != workspace_id
+                or request.get("projectId") != project_id
+                or request.get("cycleId") != cycle_id
+                or request.get("taskId") != scope["taskId"]
+                or request.get("runId") != scope["runId"]
+                or request.get("snapshotId") != scope["snapshotId"]
+                or request.get("manifestSha256") != scope["manifestSha256"]
+                or request.get("commitSha") != scope["commitSha"]
+                or request.get("paths") != list(paths)
+                or request.get("arm") != arm
+                or request.get("requestSha256") != request_sha
+                or request.get("goalRevision") != int(task["goal_revision"])
+            ):
+                raise RpcError("INTENT_CONFLICT")
+            if intent is None:
+                return None
+            if (
+                intent["tool_key"] != "sandbox_exec"
+                or intent["safe_arguments_json"] != args
+                or str(intent["request_sha256"]).strip() != request_sha
+                or int(intent["goal_revision"]) != int(task["goal_revision"])
+                or intent["stream"] != stream
+            ):
+                raise RpcError("INTENT_CONFLICT")
+            if intent["status_code"] in ("SENDING", "UNKNOWN"):
+                raise RpcError("NTLINT_EFFECT_UNKNOWN")
+            return outcome(str(intent["status_code"]), dict(intent["result_json"] or {}), replayed=True)
+
+    async def dispatch_user_requested_ntlint_dry_run(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        project_id: str,
+        cycle_id: str,
+        request_id: str,
+        paths: tuple[str, ...],
+        arm: str,
+        expected_args: dict[str, Any],
+        command_executor: Executor,
+        toolchain_sha256: str,
+        image_digest: str,
+    ) -> dict[str, Any]:
+        """Record an authenticated owner request and run its approved command.
+
+        This is a first-class user request on an isolated Run stream. It never
+        writes an assistant proposal. The fixed command still passes through the
+        existing Tool Intent/Attempt/effect ledger and command receipt path.
+        """
+        from aiagent_development.code_intelligence.indexer_recipe import approved_recipe_digest
+        from aiagent_development.code_intelligence.projection import projection_manifest_digest
+        from aiagent_development.ntlint_recipe import ntlint_dry_run_recipe_for_snapshot, validate_ntlint_dry_run_recipe
+        from aiagent_sandbox.command_authority import command_template_digest
+
+        from .command_dispatch import AuthorizedCommandExecutor
+
+        if (
+            not isinstance(request_id, str)
+            or re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
+                request_id,
+            )
+            is None
+        ):
+            raise RpcError("BAD_REQUEST")
+        scope = self._ntlint_cycle_scope(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            cycle_id=cycle_id,
+        )
+        if (
+            not isinstance(paths, tuple)
+            or not 1 <= len(paths) <= 55
+            or len(set(paths)) != len(paths)
+            or any(type(path) is not str for path in paths)
+            or arm not in ("bare", "file")
+            or not isinstance(toolchain_sha256, str)
+            or re.fullmatch(r"[a-f0-9]{64}", toolchain_sha256) is None
+            or not isinstance(image_digest, str)
+            or re.fullmatch(r"sha256:[a-f0-9]{64}", image_digest) is None
+            or not isinstance(expected_args, dict)
+            or set(expected_args) != {"argv", "cwdRelative"}
+            or expected_args.get("cwdRelative") != "."
+            or not isinstance(expected_args.get("argv"), list)
+            or any(type(item) is not str for item in expected_args["argv"])
+        ):
+            raise RpcError("BAD_REQUEST")
+        selected_arm: Literal["bare", "file"] = "bare" if arm == "bare" else "file"
+        argv = expected_args["argv"]
+        try:
+            expected_recipe = ntlint_dry_run_recipe_for_snapshot(scope["manifestSha256"], paths, arm=selected_arm)
+            validate_ntlint_dry_run_recipe(expected_recipe)
+        except Exception:
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE") from None
+        if tuple(argv) != expected_recipe.argv:
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+        if not isinstance(command_executor, AuthorizedCommandExecutor) or (
+            command_executor._ntlint_dry_run != expected_recipe
+        ):
+            raise RpcError("NTLINT_EXECUTOR_UNAVAILABLE")
+        if (
+            command_executor._snapshot_id != scope["snapshotId"]
+            or command_executor._manifest.identity.tenant_id != tenant_id
+            or command_executor._manifest.identity.owner_id != owner_user_id
+            or command_executor._manifest.identity.commit != scope["commitSha"]
+            or str(command_executor._manifest.identity.revision) != scope["workspaceRevision"]
+            or projection_manifest_digest(command_executor._manifest) != scope["manifestSha256"]
+            or command_executor._receipt.sha256 != scope["sourceSha256"]
+            or command_executor._receipt.byte_length != scope["sourceBytes"]
+        ):
+            raise RpcError("NTLINT_EXECUTOR_UNAVAILABLE")
+        claim = command_executor._claim
+        if (
+            claim.tenant_id != tenant_id
+            or claim.owner_user_id != owner_user_id
+            or claim.task_id != scope["taskId"]
+            or claim.run_id != scope["runId"]
+        ):
+            raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE")
+
+        request_sha = sha256_hex({"tool": "sandbox_exec", "args": expected_args})
+        template_sha = command_template_digest({"kind": "static-check", "test_id": None, **expected_args})
+        stream = "subagent:ntlint"
+        request_scope = {
+            "tenantId": tenant_id,
+            "ownerUserId": owner_user_id,
+            "workspaceId": workspace_id,
+            "projectId": project_id,
+            "cycleId": cycle_id,
+            "taskId": claim.task_id,
+            "runId": claim.run_id,
+            "snapshotId": scope["snapshotId"],
+            "manifestSha256": scope["manifestSha256"],
+            "commitSha": scope["commitSha"],
+            "paths": list(paths),
+            "arm": selected_arm,
+            "requestSha256": request_sha,
+            "recipeId": command_executor._recipe_id,
+            "goalRevision": claim.goal_revision,
+        }
+        request_key = sha256_hex({"schema": "ntlint-user-request-v1", "runId": claim.run_id, "requestId": request_id})
+        invocation_key = (
+            "ntlintui_"
+            + sha256_hex(
+                {
+                    "tenantId": tenant_id,
+                    "ownerUserId": owner_user_id,
+                    "runId": claim.run_id,
+                    "requestId": request_id,
+                }
+            )[:40]
+        )
+        request_payload = {
+            "kind": "user",
+            "content": "Run the operator-approved ntlint dry-run for the selected test files.",
+            "tool_calls": [],
+            "ntlintRequest": {**request_scope, "requestId": request_id},
+        }
+
+        with self.db.tx(tenant=tenant_id) as c:
+            c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (claim.run_id,))
+            try:
+                current = control.check_current(c, claim)
+            except control.ControlError:
+                raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE") from None
+            if (
+                current.get("workspace_id") != workspace_id
+                or not control.verify_head_chain(c, tenant_id, claim.run_id)
+                or not control.scope_active(c, tenant_id, owner_user_id, workspace_id)
+            ):
+                raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE")
+            cycle = c.execute(
+                "SELECT cycle_json,phase FROM agent.dev_cycles WHERE tenant_id=%s AND id=%s AND project_id=%s "
+                "AND owner_user_id=%s AND workspace_id=%s AND task_id=%s AND run_id=%s FOR SHARE",
+                (tenant_id, cycle_id, project_id, owner_user_id, workspace_id, claim.task_id, claim.run_id),
+            ).fetchone()
+            if cycle is None or cycle["phase"] not in ("COMMITTED", "REVIEWING", "CODE_READY"):
+                raise RpcError("NTLINT_CYCLE_UNAVAILABLE")
+            cycle_json = dict(cycle["cycle_json"] or {})
+            plan = cycle_json.get("plan")
+            if not isinstance(plan, dict):
+                raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+            commit = cycle_json.get("commit")
+            if not isinstance(commit, dict) or commit.get("commit_sha") != scope["commitSha"]:
+                raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+            # Verify the same snapshot is still the active, owner-bound repository
+            # input after source preparation and before persisting this request.
+            snapshot_row = c.execute(
+                "SELECT s.id,s.commit_sha,s.workspace_revision,s.manifest_sha256,s.source_sha256,s.source_bytes,"
+                "s.owner_user_id,s.binding_generation,b.owner_user_id AS binding_owner,b.active,b.generation,"
+                "b.workspace_revision AS binding_revision,b.approved_commit FROM agent.workspace_snapshot_heads h "
+                "JOIN agent.workspace_snapshot_attestations s ON s.tenant_id=h.tenant_id AND s.id=h.snapshot_id "
+                "JOIN agent.repository_bindings b ON b.tenant_id=s.tenant_id AND b.id=s.binding_id "
+                "WHERE h.tenant_id=%s AND h.workspace_id=%s AND b.id=%s AND b.active "
+                "AND b.owner_user_id=%s AND b.repository_ref=%s AND (b.approved_branch IS NULL OR b.approved_branch=%s)",
+                (tenant_id, workspace_id, scope["bindingId"], owner_user_id, scope["repository"], scope["branch"]),
+            ).fetchone()
+            if (
+                snapshot_row is None
+                or str(snapshot_row["id"]) != scope["snapshotId"]
+                or str(snapshot_row["commit_sha"]) != scope["commitSha"]
+                or str(snapshot_row["workspace_revision"]) != scope["workspaceRevision"]
+                or str(snapshot_row["manifest_sha256"]).strip() != scope["manifestSha256"]
+                or str(snapshot_row["source_sha256"]).strip() != scope["sourceSha256"]
+                or int(snapshot_row["source_bytes"]) != scope["sourceBytes"]
+                or str(snapshot_row["owner_user_id"]) != owner_user_id
+                or str(snapshot_row["binding_owner"]) != owner_user_id
+                or not snapshot_row["active"]
+                or int(snapshot_row["generation"]) != int(snapshot_row["binding_generation"])
+                or str(snapshot_row["binding_revision"]) != scope["workspaceRevision"]
+                or str(snapshot_row["approved_commit"]) != scope["commitSha"]
+            ):
+                raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+            approved_rows = c.execute(
+                "SELECT id,plan_json,plan_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,"
+                "ntlint_paths_json,ntlint_arm FROM agent.execution_recipe_approvals "
+                "WHERE tenant_id=%s AND cycle_id=%s AND goal_revision=%s AND active "
+                "AND kind='static-check' AND test_id IS NULL AND request_sha256=%s "
+                "ORDER BY created_at DESC LIMIT 2 FOR SHARE",
+                (tenant_id, cycle_id, claim.goal_revision, request_sha),
+            ).fetchall()
+            if len(approved_rows) != 1:
+                raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+            approved = approved_rows[0]
+            plan_sha = sha256_hex(plan)
+            expected_approval_recipe = approved_recipe_digest(
+                kind="static-check",
+                test_id=None,
+                plan_sha256=plan_sha,
+                request_sha256=request_sha,
+                template_sha256=template_sha,
+                toolchain_sha256=str(approved["toolchain_sha256"]).strip(),
+                image_digest=str(approved["image_digest"]),
+            )
+            if (
+                str(approved["id"]) != command_executor._recipe_id
+                or dict(approved["plan_json"]) != plan
+                or str(approved["plan_sha256"]).strip() != plan_sha
+                or str(approved["template_sha256"]).strip() != template_sha
+                or str(approved["recipe_sha256"]).strip() != expected_approval_recipe
+                or str(approved["toolchain_sha256"]).strip() != toolchain_sha256
+                or str(approved["image_digest"]) != image_digest
+                or approved["ntlint_paths_json"] != list(paths)
+                or approved["ntlint_arm"] != selected_arm
+            ):
+                raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+            if not control.verify_head_chain(c, tenant_id, claim.run_id):
+                raise RpcError("NTLINT_RUN_CLAIM_UNAVAILABLE")
+            prior_request = c.execute(
+                "SELECT checkpoint_json FROM agent.run_checkpoints WHERE tenant_id=%s AND run_id=%s "
+                "AND stream=%s AND entry_kind='user' AND writer_ref='development_ui_ntlint' AND request_key=%s",
+                (tenant_id, claim.run_id, stream, request_key),
+            ).fetchone()
+            if prior_request is not None:
+                if prior_request["checkpoint_json"] != request_payload:
+                    raise RpcError("INTENT_CONFLICT")
+            else:
+                control.append_head(
+                    c,
+                    claim,
+                    "user",
+                    request_payload,
+                    writer="development_ui_ntlint",
+                    stream=stream,
+                    request_key=request_key,
+                    require_current_goal=True,
+                )
+            intent = c.execute(
+                "SELECT status_code,tool_key,safe_arguments_json FROM agent.tool_intents "
+                "WHERE tenant_id=%s AND run_id=%s AND invocation_key=%s",
+                (tenant_id, claim.run_id, invocation_key),
+            ).fetchone()
+            if intent is not None:
+                if intent["tool_key"] != "sandbox_exec" or intent["safe_arguments_json"] != expected_args:
+                    raise RpcError("INTENT_CONFLICT")
+                if intent["status_code"] in ("SENDING", "UNKNOWN"):
+                    raise RpcError("NTLINT_EFFECT_UNKNOWN")
+            unresolved = c.execute(
+                "SELECT invocation_key FROM agent.tool_intents WHERE tenant_id=%s AND run_id=%s "
+                "AND tool_key='sandbox_exec' AND request_sha256=%s AND status_code IN ('SENDING','UNKNOWN') LIMIT 1",
+                (tenant_id, claim.run_id, request_sha),
+            ).fetchone()
+            if unresolved is not None:
+                raise RpcError("NTLINT_EFFECT_UNKNOWN")
+
+        token = self._sandbox_executor_override.set(command_executor)
+        try:
+            call = asyncio.create_task(
+                asyncio.to_thread(self._submit_sync, claim, invocation_key, "sandbox_exec", expected_args, stream)
+            )
+            try:
+                return await asyncio.shield(call)
+            except asyncio.CancelledError:
+                # A disconnected browser cannot cancel a command that already
+                # crossed Tool Intent admission. Wait for settlement before the
+                # single-flight slot is released by the caller.
+                try:
+                    await asyncio.shield(call)
+                except Exception:
+                    pass
+                raise
         finally:
             self._sandbox_executor_override.reset(token)
 

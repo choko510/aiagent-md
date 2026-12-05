@@ -100,7 +100,10 @@ def register_development_routes(
 
     async def _ntlint_gateway_call(method: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
-            direct = getattr(tool_gateway, method, None) if tool_gateway is not None else None
+            direct_method = {
+                "run_ntlint_user_dry_run": "run_ntlint_user_request",
+            }.get(method, method)
+            direct = getattr(tool_gateway, direct_method, None) if tool_gateway is not None else None
             if callable(direct):
                 direct_args = {
                     "tenant_id": str(body["tenantId"]),
@@ -109,6 +112,7 @@ def register_development_routes(
                     "project_id": str(body["projectId"]),
                     "cycle_id": str(body["cycleId"]),
                     **({"paths": body["paths"], "arm": body["arm"]} if "paths" in body else {}),
+                    **({"request_id": body["requestId"]} if "requestId" in body else {}),
                 }
                 return cast(dict[str, Any], await direct(**direct_args))
             cli = (
@@ -119,6 +123,7 @@ def register_development_routes(
             rpc_method = {
                 "ntlint_dry_run_candidates": "ntlint_dry_run_candidates",
                 "run_ntlint_dry_run": "ntlint_dry_run",
+                "run_ntlint_user_dry_run": "ntlint_user_dry_run",
                 "ntlint_dry_run_history": "ntlint_dry_run_history",
             }.get(method)
             if rpc_method is None:
@@ -133,6 +138,10 @@ def register_development_routes(
                 raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"}) from None
             if exc.code == "NTLINT_RUNNER_BUSY":
                 raise HTTPException(429, detail={"error": exc.code}) from None
+            if exc.code in {"INTENT_CONFLICT", "NTLINT_EFFECT_UNKNOWN"}:
+                raise HTTPException(409, detail={"error": exc.code}) from None
+            if exc.code == "NTLINT_RUN_CLAIM_UNAVAILABLE":
+                raise HTTPException(409, detail={"error": exc.code}) from None
             raise HTTPException(502, detail={"error": "NTLINT_GATEWAY_ERROR", "code": exc.code}) from None
         except HTTPException:
             raise
@@ -491,22 +500,34 @@ def register_development_routes(
             "items": [_ntlint_history_item(item, expected_commit=cycle["commitSha"]) for item in items],
         }
 
-    @app.post("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/dry-run")
-    async def run_ntlint_dry_run(
+    async def _run_ntlint_dry_run(
         project_id: str,
         cycle_id: str,
         request: Request,
-        s: Scope = Depends(scope_dep),  # noqa: B008
+        s: Scope,
+        *,
+        user_requested: bool,
     ) -> dict[str, Any]:
         _, cycle = await _ntlint_cycle_scope(project_id, cycle_id, s)
         body = await _parse_json_obj(request)
         paths, arm = body.get("paths"), body.get("arm", "bare")
+        request_id = body.get("requestId")
+        valid_request_id = (
+            isinstance(request_id, str)
+            and re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
+                request_id,
+            )
+            is not None
+        )
+        allowed_fields = {"paths", "arm", "requestId"} if user_requested else {"paths", "arm"}
         if (
-            set(body) - {"paths", "arm"}
+            set(body) - allowed_fields
             or not isinstance(paths, list)
             or not 1 <= len(paths) <= 55
             or type(arm) is not str
             or arm not in ("bare", "file")
+            or (user_requested and not valid_request_id)
             or any(type(path) is not str for path in paths)
             or len(set(paths)) != len(paths)
         ):
@@ -519,17 +540,21 @@ def register_development_routes(
             raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"}) from None
         if any(path.startswith("-") for path in checked_paths):
             raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"})
+        gateway_body = {
+            "tenantId": s.tenant_id,
+            "ownerUserId": s.user_id,
+            "workspaceId": s.workspace_id,
+            "projectId": project_id,
+            "cycleId": cycle_id,
+            "paths": list(checked_paths),
+            "arm": arm,
+        }
+        if user_requested:
+            assert isinstance(request_id, str)
+            gateway_body["requestId"] = request_id
         response = await _ntlint_gateway_call(
-            "run_ntlint_dry_run",
-            {
-                "tenantId": s.tenant_id,
-                "ownerUserId": s.user_id,
-                "workspaceId": s.workspace_id,
-                "projectId": project_id,
-                "cycleId": cycle_id,
-                "paths": list(checked_paths),
-                "arm": arm,
-            },
+            "run_ntlint_user_dry_run" if user_requested else "run_ntlint_dry_run",
+            gateway_body,
         )
         estimate = _ntlint_estimate(response.get("estimate"), expected_files=len(checked_paths))
         if (
@@ -555,6 +580,26 @@ def register_development_routes(
             "estimate": estimate,
             **({"createdAt": created_at} if created_at is not None else {}),
         }
+
+    @app.post("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/dry-run")
+    async def run_ntlint_dry_run(
+        project_id: str,
+        cycle_id: str,
+        request: Request,
+        s: Scope = Depends(scope_dep),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Run an already committed assistant proposal through the existing ledger."""
+        return await _run_ntlint_dry_run(project_id, cycle_id, request, s, user_requested=False)
+
+    @app.post("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/dry-run/user-request")
+    async def run_ntlint_user_dry_run(
+        project_id: str,
+        cycle_id: str,
+        request: Request,
+        s: Scope = Depends(scope_dep),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Run an explicit owner-originated dry-run through the same Tool Intent ledger."""
+        return await _run_ntlint_dry_run(project_id, cycle_id, request, s, user_requested=True)
 
     @app.get("/v1/development/projects/{project_id}")
     async def get_dev_project(project_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008

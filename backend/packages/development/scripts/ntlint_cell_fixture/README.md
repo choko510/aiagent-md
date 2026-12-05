@@ -85,10 +85,10 @@ remains required.
 
 The Development API/UI can use the actual dry-run in an explicitly provisioned
 `development` profile. The current implementation supports one operator-bound
-Python repository/branch per source worker and only paths in an existing,
-operator-approved fixed dry-run proposal for the active Run. It does not create
+Python repository/branch per source worker and paths/arm from one exact,
+operator-approved fixed dry-run recipe for the active Run. It does not create
 approvals or a Run on the user's behalf. A missing, expired, revoked or
-mismatched binding, proposal, recipe or worker is reported as unavailable.
+mismatched binding, recipe, Run lease or worker is reported as unavailable.
 
 ### Preparing one development dry-run approval
 
@@ -117,24 +117,32 @@ uv run --locked python -m aiagent_gateways.ntlint_operator_approval \
 
 The `AIAGENT_OPERATOR` label and `--approval-ref` must identify the human
 approval record used by the operator. Use one `--path` per selected test and
-approve the complete intended list in order. The Cycle's same active Run must
-then produce a fresh `sandbox_exec` proposal with exactly those argv and the
-same arm; the API never synthesizes a proposal. The Development UI does not
-currently request or create that proposal: it must come from the Run separately.
-Steering a task creates a new goal revision and does not prepare a proposal for
-the existing Cycle and approval. The Tool Gateway revalidates the
-current owner, workspace, plan, snapshot, recipe, toolchain and image before
-execution. The Development UI remains unavailable until that proposal and the
-isolated source worker/runtime are configured.
+approve the complete intended list in order. Migration `0051` stores this
+ordered path list and arm as metadata on the immutable operator approval so the
+Development UI can show the exact approved selection before execution. Older
+approvals without this metadata do not appear in the user-request candidate
+list.
 
-With that configuration, agent-first and UI-first runs use the same committed
-proposal and ordinary Tool Gateway submit ledger. An agent proposal matching an
-active approved recipe is routed through the configured `AuthorizedCommandExecutor`;
-the UI can also submit the same proposal first, after which the agent receives
-the committed result on replay. Both orders create one command intent and one
-signed receipt. A missing approval or stale scope returns a denied tool result.
-The Product API fixture inserts a synthetic committed proposal to exercise these
-orders; it does not demonstrate proposal creation from the Development UI.
+The Development UI's explicit request endpoint is
+`POST /v1/development/projects/{project}/cycles/{cycle}/ntlint/dry-run/user-request`.
+It accepts the exact approved paths/arm and a CSPRNG UUID `requestId` generated
+for that click. A repeated HTTP request must reuse the same request ID; the
+Gateway binds it to a sanitized user entry on the isolated `subagent:ntlint`
+Run stream and the ordinary Tool Intent/Attempt/effect ledger. A changed owner,
+scope, arguments, approval or request ID conflicts or is denied. If the browser
+loses the response while an attempt is `SENDING` or `UNKNOWN`, the Gateway does
+not retry the command automatically. The Gateway rechecks the active owner,
+workspace, plan, snapshot, recipe, toolchain and image before dispatch. This
+user-originated path needs an active canonical Run/lease and the isolated source
+worker/runtime, but no assistant tool proposal.
+
+The existing `POST .../ntlint/dry-run` endpoint retains its earlier proposal
+contract: it dispatches only an exact committed `sandbox_exec` proposal and can
+be replayed by the Agent through standard `ToolGateway.submit`. These routes
+share the fixed CLI executor and receipt history while keeping the origin of a
+request explicit. The Product API fixture covers both the legacy proposal
+replay and the user-request path; the user-request case creates no assistant
+`sandbox_exec` proposal.
 
 Run `python -m aiagent_sandbox.ntlint_source_worker` **inside an isolated
 execution Cell**, never in the trusted control process. Set
@@ -157,14 +165,17 @@ endpoint and matching RPC/grant/transfer key files, the existing
 `AIAGENT_NTLINT_TOOLCHAIN_SHA256`, and `AIAGENT_NTLINT_IMAGE_DIGEST`. Keys
 must be distinct; the capture root must be a pre-created private directory.
 Enable `AIAGENT_SANDBOX_NTLINT_DRY_RUN=enabled` on the existing Supervisor.
-Then select the project and committed cycle in Development, select the approved
-test files, and run dry-run. A successful run writes only a sanitized estimate,
+Then select the project and committed cycle with its active Run in Development,
+review the approved test files and arm, and run dry-run. The UI sends the
+request ID with the click and reuses it for retries of that same request. A
+successful run writes only a sanitized estimate,
 selected paths, commit/snapshot identity and receipt references to the dedicated
 `agent.ntlint_dry_run_history` index. The UI can list this summary after the Run
 lease expires. Source and receipt bodies stay in their existing stores behind
 their lease checks. History is returned only while the owner/workspace/project/
 cycle and current snapshot binding still match; revoked executions or recipes
-are hidden. Migration `0050` adds this index and its scoped read/write functions.
+are hidden. Migrations `0050` and `0051` add the scoped history index and the
+approved path metadata used by the UI.
 
 These Unix-socket development components require external isolation; a shared
 kernel setup is **development only**, not production VM attestation. Live

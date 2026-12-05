@@ -85,7 +85,9 @@ export default function DevelopmentPanel({
   const [semanticState, setSemanticState] = useState<"idle" | "loading" | "ready" | "running" | "unavailable" | "error">("idle");
   const [semanticMessage, setSemanticMessage] = useState("");
   const [semanticRefresh, setSemanticRefresh] = useState(0);
+  const [semanticRequestId, setSemanticRequestId] = useState("");
   const semanticGeneration = useRef(0);
+  const semanticRequestScope = useRef("");
 
   const activeCycle = cycles.find((c) => c.id === selectedCycleId) ?? null;
   const latestDesign = designs[0] ?? null;
@@ -93,6 +95,10 @@ export default function DevelopmentPanel({
   useEffect(() => {
     const generation = ++semanticGeneration.current;
     const scopeKey = `${selectedProjectId ?? ""}:${selectedCycleId ?? ""}`;
+    if (semanticRequestScope.current !== scopeKey) {
+      semanticRequestScope.current = scopeKey;
+      setSemanticRequestId("");
+    }
     if (!selectedProjectId || !selectedCycleId) {
       setSemanticFiles([]);
       setSemanticSelected([]);
@@ -101,6 +107,7 @@ export default function DevelopmentPanel({
       setSemanticHistoryUnavailable(false);
       setSemanticResult(null);
       setSemanticResultScope("");
+      setSemanticRequestId("");
       setSemanticLoadedScope("");
       setSemanticState("idle");
       setSemanticMessage("");
@@ -155,18 +162,21 @@ export default function DevelopmentPanel({
     const cycleId = selectedCycleId;
     const generation = semanticGeneration.current;
     const scopeKey = `${projectId}:${cycleId}`;
+    const requestId = semanticRequestId || crypto.randomUUID();
+    if (!semanticRequestId) setSemanticRequestId(requestId);
     setSemanticState("running");
     setSemanticMessage("");
     setSemanticResult(null);
     const base = `/v1/development/projects/${encodeURIComponent(projectId)}/cycles/${encodeURIComponent(cycleId)}/ntlint`;
     try {
-      const result = await apiFetch<NtlintDryRunResult>(`${base}/dry-run`, {
+      const result = await apiFetch<NtlintDryRunResult>(`${base}/dry-run/user-request`, {
         method: "POST",
-        body: JSON.stringify({ paths: semanticSelected, arm: semanticArm }),
+        body: JSON.stringify({ paths: semanticSelected, arm: semanticArm, requestId }),
       });
       if (generation !== semanticGeneration.current) return;
       setSemanticResult(result);
       setSemanticResultScope(scopeKey);
+      setSemanticRequestId("");
       setSemanticState("ready");
       try {
         const history = await apiFetch<{ status: string; items: NtlintDryRunHistoryItem[] }>(`${base}/history`);
@@ -232,16 +242,22 @@ export default function DevelopmentPanel({
                   <input
                     type="checkbox"
                     checked={semanticSelected.includes(file.path)}
-                    onChange={(event) => setSemanticSelected((current) => event.target.checked
-                      ? semanticFiles.filter((candidate) => candidate.path === file.path || current.includes(candidate.path)).map((candidate) => candidate.path).slice(0, 55)
-                      : current.filter((path) => path !== file.path))}
+                    onChange={(event) => {
+                      setSemanticRequestId("");
+                      setSemanticSelected((current) => event.target.checked
+                        ? semanticFiles.filter((candidate) => candidate.path === file.path || current.includes(candidate.path)).map((candidate) => candidate.path).slice(0, 55)
+                        : current.filter((path) => path !== file.path));
+                    }}
                   />
                   {file.path} <small>{file.language}</small>
                 </label>
               ))}
               <label className="field-label">
                 将来の送信 arm
-                <select value={semanticArm} onChange={(event) => setSemanticArm(event.target.value as "bare" | "file")}>
+              <select value={semanticArm} onChange={(event) => {
+                setSemanticRequestId("");
+                setSemanticArm(event.target.value as "bare" | "file");
+              }}>
                   <option value="bare" disabled={semanticApprovedArm === "file"}>bare: テスト本文を送信</option>
                   <option value="file" disabled={semanticApprovedArm === "bare"}>file: テスト本文を送信 (実装文脈も開示対象となる場合があります)</option>
                 </select>

@@ -239,6 +239,22 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             arm=arm,
         )
 
+    async def ntlint_user_dry_run(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        paths, arm, request_id = body.get("paths"), body.get("arm"), body.get("requestId")
+        if not isinstance(paths, list) or type(arm) is not str or type(request_id) is not str:
+            raise RpcError("BAD_REQUEST")
+        return await gw.run_ntlint_user_request(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+            paths=paths,
+            arm=arm,
+            request_id=request_id,
+        )
+
     async def ntlint_dry_run_history(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         del caller
         return await gw.ntlint_dry_run_history(
@@ -387,6 +403,7 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.preview_debug", preview_debug, {"api"})
     srv.register("tool.ntlint_dry_run_candidates", ntlint_dry_run_candidates, {"api"})
     srv.register("tool.ntlint_dry_run", ntlint_dry_run, {"api"})
+    srv.register("tool.ntlint_user_dry_run", ntlint_user_dry_run, {"api"})
     srv.register("tool.ntlint_dry_run_history", ntlint_dry_run_history, {"api"})
     srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     srv.register("tool.list_run_connectors", list_run_connectors, {"runtime"})

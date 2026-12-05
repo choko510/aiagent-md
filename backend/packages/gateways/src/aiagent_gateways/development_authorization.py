@@ -59,7 +59,8 @@ def find_operator_approved_ntlint_dry_run(
             "b.repository_ref,b.approved_commit,b.approved_branch,"
             "b.generation AS binding_generation,s.binding_generation AS snapshot_generation,"
             "b.workspace_revision AS binding_revision,s.workspace_revision AS snapshot_revision,"
-            "r.id AS recipe_id,r.plan_sha256,r.plan_json,r.recipe_sha256,r.approval_ref "
+            "r.id AS recipe_id,r.plan_sha256,r.plan_json,r.recipe_sha256,r.approval_ref,"
+            "r.ntlint_paths_json,r.ntlint_arm "
             "FROM agent.dev_cycles c "
             "JOIN agent.workspace_snapshot_heads h ON h.tenant_id=c.tenant_id AND h.workspace_id=c.workspace_id "
             "JOIN agent.workspace_snapshot_attestations s ON s.tenant_id=h.tenant_id AND s.id=h.snapshot_id "
@@ -117,6 +118,8 @@ def find_operator_approved_ntlint_dry_run(
         or projection_manifest_digest(manifest) != str(approved["manifest_sha256"]).strip()
         or not isinstance(approved["approval_ref"], str)
         or not approved["approval_ref"]
+        or approved["ntlint_paths_json"] != list(paths)
+        or approved["ntlint_arm"] != arm
     ):
         raise ScopeDenied("operator-approved ntlint dry-run recipe unavailable")
     expected = approved_recipe_digest(

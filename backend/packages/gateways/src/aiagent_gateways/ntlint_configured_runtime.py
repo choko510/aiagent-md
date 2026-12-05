@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from aiagent_core import config, control
@@ -20,9 +20,16 @@ from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.logging import register_secret
 from aiagent_development.code_intelligence.indexer_recipe import approved_recipe_digest
+from aiagent_development.code_intelligence.projection import projection_manifest_digest
 from aiagent_development.contracts import InvalidEvidence
 from aiagent_development.ntlint_dry_run import NtlintDryRunEstimate
-from aiagent_development.ntlint_recipe import NTLINT_VERSION, NtlintDryRunRecipe, validate_ntlint_dry_run_recipe
+from aiagent_development.ntlint_limits import MAX_NTLINT_FILES
+from aiagent_development.ntlint_recipe import (
+    NTLINT_VERSION,
+    NtlintDryRunRecipe,
+    ntlint_dry_run_recipe_for_snapshot,
+    validate_ntlint_dry_run_recipe,
+)
 from aiagent_domain import is_uuid7, sha256_hex
 from aiagent_domain.rpcwire import RpcError
 from aiagent_sandbox.command_authority import command_template_digest
@@ -33,6 +40,20 @@ from .execution_capture_proof import HmacCaptureVerifier
 from .execution_lifecycle import ExecutionLifecycle
 from .git_source_projection import fetch_git_source_projection
 from .ntlint_dry_run_service import NtlintDryRunExecution, NtlintDryRunProjection
+
+_NTLINT_LANGUAGE = {
+    ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".tsx": "typescript",
+    ".rs": "rust",
+    ".go": "go",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,13 +94,262 @@ class NtlintRuntimeConfig:
 
 
 class ConfiguredNtlintRuntime:
-    """Resolve only already committed and operator-approved dry-run proposals."""
+    """Resolve only current operator-approved Development dry-run selections."""
 
     def __init__(self, db: Database, settings: NtlintRuntimeConfig) -> None:
         if config.profile() == "production":
             raise ValueError("ntlint runtime unavailable in production")
         self._db, self._settings = db, settings
         self._source_lock = threading.Lock()
+
+    def _approved_scope_recipe(
+        self,
+        scope: dict[str, Any],
+        *,
+        requested_paths: tuple[str, ...] | None = None,
+        requested_arm: str | None = None,
+    ) -> tuple[Claim, tuple[str, ...], str, str, NtlintDryRunRecipe]:
+        """Resolve a unique current operator-approved recipe from canonical scope."""
+        required = (
+            "tenantId",
+            "ownerUserId",
+            "workspaceId",
+            "projectId",
+            "cycleId",
+            "taskId",
+            "runId",
+            "snapshotId",
+            "manifestSha256",
+            "commitSha",
+        )
+        if config.profile() == "production" or any(
+            not isinstance(scope.get(key), str) or not scope[key] for key in required
+        ):
+            raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+        if re.fullmatch(r"[0-9a-f]{64}", str(scope["manifestSha256"])) is None:
+            raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+
+        with self._db.tx(tenant=str(scope["tenantId"])) as c:
+            c.execute("SELECT set_config('statement_timeout', '2000ms', true)")
+            task = c.execute(
+                "SELECT t.owner_user_id,t.workspace_id,t.goal_revision,t.active_run_id,"
+                "r.lease_epoch,r.lease_owner_ref,r.restore_incarnation "
+                "FROM agent.tasks t JOIN agent.runs r ON r.tenant_id=t.tenant_id AND r.task_id=t.id AND r.id=%s "
+                "WHERE t.tenant_id=%s AND t.id=%s",
+                (scope["runId"], scope["tenantId"], scope["taskId"]),
+            ).fetchone()
+            if (
+                task is None
+                or str(task["owner_user_id"]) != scope["ownerUserId"]
+                or str(task["workspace_id"]) != scope["workspaceId"]
+                or str(task["active_run_id"]) != scope["runId"]
+                or not task["lease_owner_ref"]
+            ):
+                raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+            claim = Claim(
+                str(scope["tenantId"]),
+                str(scope["ownerUserId"]),
+                str(scope["taskId"]),
+                str(scope["runId"]),
+                int(task["lease_epoch"]),
+                int(task["goal_revision"]),
+                str(task["lease_owner_ref"]),
+                int(task["restore_incarnation"]),
+            )
+            try:
+                current = control.check_current(c, claim)
+            except control.ControlError as exc:
+                raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE") from exc
+            if not control.verify_head_chain(c, claim.tenant_id, claim.run_id):
+                raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+            row = c.execute(
+                "SELECT c.owner_user_id,c.workspace_id,c.project_id,c.task_id,c.run_id,c.phase,c.cycle_json,"
+                "s.id AS current_snapshot,s.owner_user_id AS snapshot_owner,s.binding_id,s.commit_sha,s.tree_sha,"
+                "s.workspace_revision,s.manifest_sha256,b.owner_user_id AS binding_owner,b.active AS binding_active,"
+                "b.repository_ref,b.approved_commit,b.approved_branch,b.generation AS binding_generation,"
+                "s.binding_generation AS snapshot_generation,b.workspace_revision AS binding_revision,"
+                "s.workspace_revision AS snapshot_revision "
+                "FROM agent.dev_cycles c "
+                "JOIN agent.workspace_snapshot_heads h ON h.tenant_id=c.tenant_id AND h.workspace_id=c.workspace_id "
+                "JOIN agent.workspace_snapshot_attestations s ON s.tenant_id=h.tenant_id AND s.id=h.snapshot_id "
+                "JOIN agent.repository_bindings b ON b.tenant_id=s.tenant_id AND b.id=s.binding_id "
+                "WHERE c.tenant_id=%s AND c.id=%s AND c.owner_user_id=%s AND c.workspace_id=%s "
+                "AND c.project_id=%s AND c.task_id=%s AND c.run_id=%s",
+                (
+                    scope["tenantId"],
+                    scope["cycleId"],
+                    scope["ownerUserId"],
+                    scope["workspaceId"],
+                    scope["projectId"],
+                    scope["taskId"],
+                    scope["runId"],
+                ),
+            ).fetchone()
+            if row is None:
+                raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+            cycle = dict(row["cycle_json"] or {})
+            plan = cycle.get("plan")
+            cycle_scope = cycle.get("scope")
+            commit = cycle.get("commit")
+            if (
+                str(current["workspace_id"]) != str(scope["workspaceId"])
+                or row["phase"] not in ("COMMITTED", "REVIEWING", "CODE_READY")
+                or row["snapshot_owner"] != scope["ownerUserId"]
+                or row["binding_owner"] != scope["ownerUserId"]
+                or not row["binding_active"]
+                or int(row["binding_generation"]) != int(row["snapshot_generation"])
+                or int(row["binding_revision"]) != int(row["snapshot_revision"])
+                or row["approved_commit"] != row["commit_sha"]
+                or str(row["current_snapshot"]) != scope["snapshotId"]
+                or str(row["manifest_sha256"]).strip() != scope["manifestSha256"]
+                or str(row["commit_sha"]) != scope["commitSha"]
+                or not isinstance(cycle_scope, dict)
+                or cycle_scope.get("tenant_id") != scope["tenantId"]
+                or cycle_scope.get("owner_user_id") != scope["ownerUserId"]
+                or cycle_scope.get("workspace_id") != scope["workspaceId"]
+                or cycle_scope.get("repository") != row["repository_ref"]
+                or (row["approved_branch"] is not None and cycle_scope.get("branch") != row["approved_branch"])
+                or not isinstance(commit, dict)
+                or commit.get("commit_sha") != scope["commitSha"]
+                or not isinstance(plan, dict)
+            ):
+                raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+            plan_sha = sha256_hex(plan)
+            approved_rows = c.execute(
+                "SELECT id,plan_sha256,plan_json,request_sha256,template_sha256,recipe_sha256,"
+                "toolchain_sha256,image_digest,approval_ref,ntlint_paths_json,ntlint_arm "
+                "FROM agent.execution_recipe_approvals WHERE tenant_id=%s AND cycle_id=%s AND goal_revision=%s "
+                "AND active AND kind='static-check' AND test_id IS NULL "
+                "AND ntlint_paths_json IS NOT NULL AND ntlint_arm IS NOT NULL ORDER BY created_at DESC LIMIT 17",
+                (claim.tenant_id, scope["cycleId"], claim.goal_revision),
+            ).fetchall()
+            if len(approved_rows) > 16:
+                raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+
+        valid: list[tuple[tuple[str, ...], str, str, NtlintDryRunRecipe]] = []
+        for approval in approved_rows:
+            raw_paths = approval["ntlint_paths_json"]
+            arm = approval["ntlint_arm"]
+            if (
+                not isinstance(raw_paths, list)
+                or not 1 <= len(raw_paths) <= MAX_NTLINT_FILES
+                or any(type(path) is not str for path in raw_paths)
+                or len(set(raw_paths)) != len(raw_paths)
+                or arm not in ("bare", "file")
+                or approval["plan_json"] != plan
+                or str(approval["plan_sha256"]).strip() != plan_sha
+                or str(approval["toolchain_sha256"]).strip() != self._settings.toolchain_sha256
+                or str(approval["image_digest"]) != self._settings.image_digest
+                or not isinstance(approval["approval_ref"], str)
+                or not approval["approval_ref"]
+            ):
+                continue
+            paths = tuple(raw_paths)
+            if (requested_paths is not None and paths != requested_paths) or (
+                requested_arm is not None and arm != requested_arm
+            ):
+                continue
+            try:
+                recipe = ntlint_dry_run_recipe_for_snapshot(str(row["manifest_sha256"]).strip(), paths, arm=arm)
+                validate_ntlint_dry_run_recipe(recipe)
+            except (InvalidEvidence, TypeError, ValueError):
+                continue
+            args = {"argv": list(recipe.argv), "cwdRelative": "."}
+            request_sha = sha256_hex({"tool": "sandbox_exec", "args": args})
+            template_sha = command_template_digest(
+                {"kind": "static-check", "test_id": None, "argv": list(recipe.argv), "cwdRelative": "."}
+            )
+            expected = approved_recipe_digest(
+                kind="static-check",
+                test_id=None,
+                plan_sha256=plan_sha,
+                request_sha256=request_sha,
+                template_sha256=template_sha,
+                toolchain_sha256=self._settings.toolchain_sha256,
+                image_digest=self._settings.image_digest,
+            )
+            if (
+                str(approval["request_sha256"]).strip() != request_sha
+                or str(approval["template_sha256"]).strip() != template_sha
+                or str(approval["recipe_sha256"]).strip() != expected
+            ):
+                continue
+            valid.append((paths, arm, str(approval["id"]), recipe))
+
+        if len(valid) != 1:
+            raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+        paths, arm, recipe_id, recipe = valid[0]
+        return claim, paths, arm, recipe_id, recipe
+
+    def approved_scope_candidates(self, scope: dict[str, Any]) -> dict[str, Any]:
+        """List one approved selection before the Run emits a proposal."""
+        claim, paths, arm, recipe_id, recipe = self._approved_scope_recipe(scope)
+        projection = self._source(scope, claim, recipe)
+        if (
+            projection.manifest.identity.commit != scope["commitSha"]
+            or projection_manifest_digest(projection.manifest) != scope["manifestSha256"]
+            or projection.allowed_paths != paths
+            or projection.allowed_arm != arm
+        ):
+            raise RpcError("NTLINT_CANDIDATES_UNAVAILABLE")
+        return {
+            "status": "AVAILABLE",
+            "commitSha": scope["commitSha"],
+            "recipeId": recipe_id,
+            "files": [
+                {"path": path, "language": _NTLINT_LANGUAGE[PurePosixPath(path).suffix.lower()]}
+                for path in paths
+                if PurePosixPath(path).suffix.lower() in _NTLINT_LANGUAGE
+            ],
+            "approvedArm": arm,
+        }
+
+    def execution_for_user_request(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
+    ) -> NtlintDryRunExecution:
+        """Prepare a user-requested dry-run against one exact approved recipe."""
+        if not isinstance(paths, tuple) or not 1 <= len(paths) <= MAX_NTLINT_FILES:
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+        claim, approved_paths, approved_arm, _, recipe = self._approved_scope_recipe(
+            scope, requested_paths=paths, requested_arm=arm
+        )
+        if approved_paths != paths or approved_arm != arm:
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+        projection = self._source(scope, claim, recipe)
+        if (
+            projection.manifest.identity.commit != scope["commitSha"]
+            or projection_manifest_digest(projection.manifest) != scope["manifestSha256"]
+            or projection.allowed_paths != paths
+            or projection.allowed_arm != arm
+        ):
+            raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+        settings = self._settings
+        recipe_id, verified_recipe = find_operator_approved_ntlint_dry_run(
+            self._db,
+            claim,
+            cycle_id=str(scope["cycleId"]),
+            snapshot_id=str(scope["snapshotId"]),
+            manifest=projection.manifest,
+            paths=paths,
+            arm=arm,
+            toolchain_sha256=settings.toolchain_sha256,
+            image_digest=settings.image_digest,
+        )
+        lifecycle = ExecutionLifecycle(self._db, claim, HmacCaptureVerifier(self._db, settings.receipt_key))
+        return NtlintDryRunExecution(
+            claim,
+            str(scope["snapshotId"]),
+            recipe_id,
+            verified_recipe,
+            projection,
+            settings.receipt_key,
+            lifecycle,
+            settings.supervisor_endpoint,
+            settings.supervisor_rpc_key,
+            settings.ticket_key,
+            settings.grant_key,
+            settings.private_parent,
+        )
 
     def _proposal(
         self,
@@ -180,7 +450,8 @@ class ConfiguredNtlintRuntime:
                     request_sha = sha256_hex({"tool": "sandbox_exec", "args": args})
                     template = command_template_digest({"kind": "static-check", "test_id": None, **args})
                     approved = c.execute(
-                        "SELECT id,plan_json,plan_sha256,recipe_sha256 FROM agent.execution_recipe_approvals "
+                        "SELECT id,plan_json,plan_sha256,recipe_sha256,ntlint_paths_json,ntlint_arm "
+                        "FROM agent.execution_recipe_approvals "
                         "WHERE tenant_id=%s AND cycle_id=%s AND goal_revision=%s AND active "
                         "AND kind='static-check' AND test_id IS NULL AND request_sha256=%s AND template_sha256=%s "
                         "AND toolchain_sha256=%s AND image_digest=%s LIMIT 2",
@@ -211,6 +482,8 @@ class ConfiguredNtlintRuntime:
                         approval["plan_json"] == plan
                         and str(approval["plan_sha256"]).strip() == plan_sha
                         and str(approval["recipe_sha256"]).strip() == expected
+                        and approval["ntlint_paths_json"] == list(recipe.argv[4:-5])
+                        and approval["ntlint_arm"] == recipe.argv[-3]
                     ):
                         found.append((call["id"], recipe))
             if not found or (paths is not None and len(found) != 1):

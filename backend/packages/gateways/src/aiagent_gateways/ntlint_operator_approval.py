@@ -334,7 +334,8 @@ def record_ntlint_dry_run_approval(
             (f"ntlint-recipe:{preview.tenant_id}:{preview.cycle_id}:{preview.request_sha256}",),
         )
         existing = c.execute(
-            "SELECT id,plan_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest "
+            "SELECT id,plan_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,"
+            "ntlint_paths_json,ntlint_arm "
             "FROM agent.execution_recipe_approvals WHERE tenant_id=%s AND cycle_id=%s AND goal_revision=%s "
             "AND active AND kind='static-check' AND test_id IS NULL AND request_sha256=%s ORDER BY created_at LIMIT 2",
             (preview.tenant_id, preview.cycle_id, preview.goal_revision, preview.request_sha256),
@@ -347,14 +348,17 @@ def record_ntlint_dry_run_approval(
                 and str(existing[0]["recipe_sha256"]).strip() == preview.recipe_sha256
                 and str(existing[0]["toolchain_sha256"]).strip() == preview.toolchain_sha256
                 and str(existing[0]["image_digest"]) == preview.image_digest
+                and existing[0]["ntlint_paths_json"] == list(preview.argv[4:-5])
+                and existing[0]["ntlint_arm"] == preview.arm
             ):
                 return str(existing[0]["id"]), False
             raise ScopeDenied("another active recipe approval already covers this command")
         recipe_id = uuid7()
         inserted = c.execute(
             "INSERT INTO agent.execution_recipe_approvals(tenant_id,id,cycle_id,goal_revision,plan_sha256,plan_json,"
-            "kind,test_id,request_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,approval_ref) "
-            "VALUES (%s,%s,%s,%s,%s,%s,'static-check',NULL,%s,%s,%s,%s,%s,%s) RETURNING id",
+            "kind,test_id,request_sha256,template_sha256,recipe_sha256,toolchain_sha256,image_digest,approval_ref,"
+            "ntlint_paths_json,ntlint_arm) "
+            "VALUES (%s,%s,%s,%s,%s,%s,'static-check',NULL,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
             (
                 preview.tenant_id,
                 recipe_id,
@@ -368,6 +372,8 @@ def record_ntlint_dry_run_approval(
                 preview.toolchain_sha256,
                 preview.image_digest,
                 approval_label,
+                Jsonb(list(preview.argv[4:-5])),
+                preview.arm,
             ),
         ).fetchone()
         if inserted is None:

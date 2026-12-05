@@ -110,6 +110,10 @@ class NtlintDryRunRuntimeProvider(Protocol):
         self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
     ) -> NtlintDryRunExecution | None: ...
 
+    def execution_for_user_request(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"]
+    ) -> NtlintDryRunExecution | None: ...
+
     def execution_for_proposal(
         self, scope: dict[str, Any], paths: tuple[str, ...], arm: Literal["bare", "file"], tool_call_id: str
     ) -> NtlintDryRunExecution | None: ...
@@ -345,6 +349,19 @@ class NtlintDryRunServiceAdapter:
     async def candidates(self, scope: dict[str, Any]) -> dict[str, Any]:
         if self._runtime is None:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        approved_candidates = getattr(self._runtime, "approved_scope_candidates", None)
+        if callable(approved_candidates):
+            response = await self._call(approved_candidates, scope)
+            if not isinstance(response, dict) or response.get("status") != "AVAILABLE":
+                raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+            if response.get("commitSha") != scope.get("commitSha"):
+                raise RpcError("NTLINT_SNAPSHOT_UNAVAILABLE")
+            files = response.get("files")
+            if not isinstance(files, list) or len(files) > MAX_NTLINT_FILES:
+                raise RpcError("NTLINT_CANDIDATES_INVALID")
+            return response
+        # The proposal-bound candidate path remains for compatible test/runtime
+        # providers while configured production code exposes approved metadata.
         projection = await self._call(self._runtime.projection, scope)
         if projection is None:
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
@@ -374,9 +391,168 @@ class NtlintDryRunServiceAdapter:
         if not self._run_lock.acquire(blocking=False):
             raise RpcError("NTLINT_RUNNER_BUSY")
         try:
-            return await self._run(scope, paths, arm)
+            task = asyncio.create_task(self._run(scope, paths, arm))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+                raise
         finally:
             self._run_lock.release()
+
+    async def run_user_request(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: str, request_id: str
+    ) -> dict[str, Any]:
+        if not self._run_lock.acquire(blocking=False):
+            raise RpcError("NTLINT_RUNNER_BUSY")
+        try:
+            task = asyncio.create_task(self._run_user_request(scope, paths, arm, request_id))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Keep the process single-flight lock until a started Cell command
+                # and its canonical ledger/summary settlement have actually ended.
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+                raise
+        finally:
+            self._run_lock.release()
+
+    async def _run_user_request(
+        self, scope: dict[str, Any], paths: tuple[str, ...], arm: str, request_id: str
+    ) -> dict[str, Any]:
+        """Run an authenticated UI request through the existing Tool Intent ledger.
+
+        This resolver accepts no assistant proposal id. The operator-approved
+        recipe and current snapshot authorize the fixed argv; the owner request
+        is recorded as a user entry on the isolated ntlint stream.
+        """
+        if self._runtime is None or self._gateway is None:
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        try:
+            checked = tuple(safe_relative_path(path) for path in paths)
+        except Exception:
+            raise RpcError("BAD_REQUEST") from None
+        if checked != paths or not 1 <= len(paths) <= MAX_NTLINT_FILES or len(set(paths)) != len(paths):
+            raise RpcError("BAD_REQUEST")
+        if arm not in ("bare", "file") or not isinstance(request_id, str):
+            raise RpcError("BAD_REQUEST")
+        replay = await self._gateway.replay_user_requested_ntlint_dry_run(
+            tenant_id=str(scope["tenantId"]),
+            owner_user_id=str(scope["ownerUserId"]),
+            workspace_id=str(scope["workspaceId"]),
+            project_id=str(scope["projectId"]),
+            cycle_id=str(scope["cycleId"]),
+            request_id=request_id,
+            paths=paths,
+            arm=arm,
+        )
+        if replay is not None:
+            if replay.get("status") != "CONFIRMED":
+                raise RpcError("NTLINT_EXECUTION_" + str(replay.get("status") or "UNKNOWN").upper())
+            result = replay.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("executionId"), str):
+                raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+            history = await self._call(self._runtime.history, scope)
+            items = history.get("items") if isinstance(history, dict) else None
+            if not isinstance(items, list):
+                raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+            item = next(
+                (
+                    candidate
+                    for candidate in items
+                    if isinstance(candidate, dict) and candidate.get("executionId") == result["executionId"]
+                ),
+                None,
+            )
+            if (
+                item is None
+                or item.get("commitSha") != scope["commitSha"]
+                or item.get("paths") != list(paths)
+                or not isinstance(item.get("estimate"), dict)
+                or not isinstance(item.get("receiptId"), str)
+            ):
+                raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+            return {
+                "status": item["status"],
+                "commitSha": scope["commitSha"],
+                "paths": list(paths),
+                "executionId": item["executionId"],
+                "receiptId": item["receiptId"],
+                "estimate": item["estimate"],
+                **({"createdAt": item["createdAt"]} if isinstance(item.get("createdAt"), str) else {}),
+            }
+        resolver = getattr(self._runtime, "execution_for_user_request", None)
+        if not callable(resolver):
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        chosen_arm: Literal["bare", "file"] = "bare" if arm == "bare" else "file"
+        execution = await self._call(resolver, scope, paths, chosen_arm)
+        if execution is None or not isinstance(execution, NtlintDryRunExecution):
+            raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
+        self._validate_projection(scope, execution.projection)
+        self._validate_execution(scope, execution, paths, chosen_arm)
+        expected_args = {"argv": list(execution.recipe.argv), "cwdRelative": "."}
+        executor = self._authorized_executor(execution)
+        settings = getattr(self._runtime, "_settings", None)
+        toolchain_sha256 = getattr(settings, "toolchain_sha256", None)
+        image_digest = getattr(settings, "image_digest", None)
+        if not isinstance(toolchain_sha256, str) or not isinstance(image_digest, str):
+            raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
+        outcome = await self._gateway.dispatch_user_requested_ntlint_dry_run(
+            tenant_id=str(scope["tenantId"]),
+            owner_user_id=str(scope["ownerUserId"]),
+            workspace_id=str(scope["workspaceId"]),
+            project_id=str(scope["projectId"]),
+            cycle_id=str(scope["cycleId"]),
+            request_id=request_id,
+            paths=paths,
+            arm=chosen_arm,
+            expected_args=expected_args,
+            command_executor=executor,
+            toolchain_sha256=toolchain_sha256,
+            image_digest=image_digest,
+        )
+        if outcome.get("status") != "CONFIRMED":
+            raise RpcError("NTLINT_EXECUTION_" + str(outcome.get("status") or "UNKNOWN").upper())
+        result = outcome.get("result")
+        if not isinstance(result, dict):
+            raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+        execution_id, receipt_id, body_sha = (
+            result.get("executionId"),
+            result.get("receiptId"),
+            result.get("bodySha256"),
+        )
+        if not all(isinstance(value, str) for value in (execution_id, receipt_id, body_sha)):
+            raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+        estimate, digest = NtlintDryRunReceiptReader(execution.lifecycle, execution.receipt_key, execution.recipe).read(
+            cast(str, execution_id), cast(str, receipt_id)
+        )
+        if digest != body_sha:
+            raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+        writer = getattr(self._runtime, "record_history", None)
+        if callable(writer):
+            await self._call(writer, scope, execution, execution_id, receipt_id, body_sha, paths, chosen_arm, estimate)
+        return {
+            "status": estimate.status,
+            "commitSha": scope["commitSha"],
+            "paths": list(paths),
+            "executionId": execution_id,
+            "receiptId": receipt_id,
+            "estimate": {
+                "status": estimate.status,
+                "tests": estimate.tests,
+                "files": estimate.files,
+                "questions": estimate.questions,
+                "estimatedInputTokens": estimate.estimated_input_tokens,
+                "displayedUsd": estimate.displayed_usd,
+                "displayedUsdPerMillion": estimate.displayed_usd_per_million,
+            },
+        }
 
     async def _run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]:
         if self._runtime is None or self._gateway is None:
