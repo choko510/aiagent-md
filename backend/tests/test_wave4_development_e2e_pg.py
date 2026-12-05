@@ -387,8 +387,7 @@ def test_dev_p1_01_normal_api_durable_task_model_gateway_pg_cycle_and_ui_project
         assert r_unwired.status_code == 503
         assert r_unwired.json()["detail"]["error"] == "DEVELOPMENT_DISPATCHER_UNWIRED"
 
-    monkeypatch.setenv("AIAGENT_PROFILE", "production")
-    with TestClient(app_unwired) as client:
+        monkeypatch.setenv("AIAGENT_PROFILE", "production")
         r_prod = client.post(
             "/v1/development/cycles",
             headers=hdr,
@@ -396,7 +395,7 @@ def test_dev_p1_01_normal_api_durable_task_model_gateway_pg_cycle_and_ui_project
         )
         assert r_prod.status_code == 503
         assert r_prod.json()["detail"]["error"] == "PRODUCTION_DEVELOPMENT_DISABLED"
-    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+        monkeypatch.setenv("AIAGENT_PROFILE", "development")
 
     # 2. Prepare local Git repo + real ModelGateway (stateful FakeModelProvider)
     repo_root = tmp_path / "demo-app"
