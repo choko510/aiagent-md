@@ -216,6 +216,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with: {version: '0.12.3'}
       - run: uv sync --locked
+      - name: Allow unprivileged user namespaces for the cell's network namespace (Ubuntu 24.04 AppArmor default)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build images
         working-directory: .
         run: |
