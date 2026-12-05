@@ -21,6 +21,56 @@ env:
   UV_PYTHON_DOWNLOADS: automatic
 
 jobs:
+  scope:
+    name: Classify change scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      python: ${{ steps.scope.outputs.python }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Determine scope (unknown changes require full validation)
+        id: scope
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import PurePosixPath
+
+          full = True
+          versions = ["3.13", "3.12"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              try:
+                  raw = subprocess.check_output(
+                      ["git", "diff", "--name-only", "--no-renames", "-z",
+                       os.environ["PR_BASE"], "HEAD"]
+                  )
+                  paths = [os.fsdecode(p) for p in raw.split(b"\0") if p]
+              except (OSError, subprocess.CalledProcessError):
+                  print("::warning::Change scope unavailable; running full validation")
+              else:
+                  # No security/infra gate is skipped on mixed or unknown changes.
+                  full = not paths or not all(p.startswith("web/") for p in paths)
+                  dependency_change = any(
+                      p.startswith("backend/") and (
+                          PurePosixPath(p).name in {"pyproject.toml", "uv.lock", ".python-version"}
+                          or PurePosixPath(p).name.startswith("requirements")
+                          or PurePosixPath(p).suffix == ".lock"
+                      ) or p.startswith(".github/workflows/")
+                      for p in paths
+                  )
+                  if paths and not dependency_change:
+                      versions = ["3.13"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("full=" + str(full).lower(), file=out)
+              print("python=" + json.dumps(versions), file=out)
+          print("Full infrastructure gates:", full, "Python versions:", versions)
+          PY
+
   static:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -36,13 +86,15 @@ jobs:
       - run: uv run mypy packages/domain/src packages/core/src packages/gateways/src packages/sentinel/src packages/api/src packages/sandbox/src packages/runtime/src packages/browser/src packages/context/src packages/memory/src packages/development/src packages/automation/src packages/mcp_adapter/src packages/skills/src packages/multimodal/src packages/web_extraction/src packages/artifact_generation/src packages/connectors/src packages/intelligence/src packages/event_ingestion/src ../deploy/kvm
 
   integration:
-    name: integration (py${{ matrix.python }})
+    needs: scope
+    name: integration (py${{ matrix.python }}, ${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.13","3.12"]') }}
+        python: ${{ fromJSON(needs.scope.outputs.python) }}
+        suite: [core, e2e]
     services:
       postgres:
         image: postgres:16
@@ -69,18 +121,55 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           uv run --python ${{ matrix.python }} python -m playwright install --with-deps chromium
       - name: STEP 4 isolated mock and fixture tests (not production integration)
+        if: matrix.suite == 'core'
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"
         run: uv run --python ${{ matrix.python }} pytest -q -rs -p no:cacheprovider packages/context/tests packages/memory/tests packages/development/tests packages/automation/tests packages/browser/tests packages/sandbox/tests packages/skills/tests packages/web_extraction/tests packages/artifact_generation/tests packages/connectors/tests packages/intelligence/tests packages/event_ingestion/tests
-      - name: Contracts, migrations, Run control, QueuePort/Outbox/Scheduler, gateways, Sentinel, E2E, production gates
+      - name: Partition integration tests by file (no shared runner or DB)
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"
-        run: >
-          uv run --python ${{ matrix.python }} pytest -q -rA -p no:cacheprovider tests
-          --ignore=tests/test_runtime_faults.py --ignore=tests/linux --ignore=tests/test_compose_isolation.py
-          --ignore=tests/test_cell_e2e.py
+          TEST_SUITE: ${{ matrix.suite }}
+          TEST_PYTHON: ${{ matrix.python }}
+        run: |
+          shopt -s nullglob
+          # Known multi-process/E2E-heavy modules run together. Everything else,
+          # including new test modules and nested directories, remains in core.
+          candidates=(
+            tests/test_phase[567]_integration.py
+            tests/test_browser*.py
+            tests/test_gateways.py
+            tests/test_sentinel_egress.py
+            tests/test_context_worker_e2e.py
+            tests/test_e2e.py
+            tests/test_runtime_pause_revocation.py
+            tests/test_reconciliation_recovery.py
+            tests/test_queue_outbox_scheduler.py
+            tests/test_dev_and_automation_integration.py
+            tests/test_integration_hardening.py
+          )
+          selected=()
+          for path in "${candidates[@]}"; do
+            if [[ -f "$path" ]]; then selected+=("$path"); fi
+          done
+          if (( ${#selected[@]} == 0 )); then
+            echo "E2E shard has no tests" >&2
+            exit 1
+          fi
+          if [[ "$TEST_SUITE" == "e2e" ]]; then
+            targets=("${selected[@]}")
+          elif [[ "$TEST_SUITE" == "core" ]]; then
+            targets=(tests --ignore=tests/test_runtime_faults.py --ignore=tests/linux
+                     --ignore=tests/test_compose_isolation.py --ignore=tests/test_cell_e2e.py)
+            for path in "${selected[@]}"; do targets+=("--ignore=$path"); done
+          else
+            echo "Unknown test suite: $TEST_SUITE" >&2
+            exit 1
+          fi
+          uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 "${targets[@]}"
 
   runtime-faults:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -100,6 +189,8 @@ jobs:
         run: uv run pytest -q -rA -p no:cacheprovider tests/test_runtime_faults.py
 
   host-verification:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -156,6 +247,8 @@ jobs:
           uv run python ../deploy/kvm/restore_probe.py --inspect
 
   cell-and-compose:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -201,6 +294,8 @@ jobs:
         run: AIAGENT_GIT_GATEWAY_E2E=1 uv run pytest -q -rA -p no:cacheprovider tests/test_git_gateway_e2e.py
 
   compose-isolation:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -218,12 +313,36 @@ jobs:
       - run: uv sync --locked
       - name: Allow unprivileged user namespaces for the cell's network namespace (Ubuntu 24.04 AppArmor default)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Build images
-        working-directory: .
-        run: |
-          docker build -q -f deploy/docker/Dockerfile --target runtime-base \
-            --build-arg PACKAGES="aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime" -t aiagent/all:dev .
-          docker build -q -f deploy/docker/Dockerfile.cell -t aiagent/cell:dev .
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build backend image (local load)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        env:
+          DOCKER_BUILD_SUMMARY: 'false'
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: runtime-base
+          build-args: PACKAGES=aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime
+          tags: aiagent/all:dev
+          load: true
+          push: false
+          cache-from: type=gha,scope=ci-backend-image,timeout=2m
+          cache-to: type=gha,scope=ci-backend-image,mode=max,timeout=2m,ignore-error=true
+      - name: Build Cell image (local load)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        env:
+          DOCKER_BUILD_SUMMARY: 'false'
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.cell
+          tags: aiagent/cell:dev
+          load: true
+          push: false
+          cache-from: type=gha,scope=ci-cell-image,timeout=2m
+          cache-to: type=gha,scope=ci-cell-image,mode=max,timeout=2m,ignore-error=true
       - name: Pinned nihongo bundle is verified, embedded as Lite and served read-only
         working-directory: .
         run: |
