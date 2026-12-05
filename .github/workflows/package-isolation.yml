@@ -33,6 +33,8 @@ on:
       - 'backend/packages/automation/scripts/**'
       - 'backend/packages/automation/action.yml'
       - '.github/workflows/package-isolation.yml'
+      - '.github/ci/scope.py'
+      - '.github/ci/test_scope.py'
   push:
     branches: [main]
     paths:
@@ -42,6 +44,8 @@ on:
       - 'backend/packages/development/**'
       - 'backend/packages/automation/**'
       - '.github/workflows/package-isolation.yml'
+      - '.github/ci/scope.py'
+      - '.github/ci/test_scope.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -68,33 +72,10 @@ jobs:
         id: scope
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          python - <<'PY'
-          import os, subprocess
-          groups = {
-              "browser": ("browser",),
-              "context_memory": ("context", "memory"),
-              "development": ("development",),
-              "automation": ("automation",),
-          }
-          all_groups = True
-          paths = []
-          if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
-              try:
-                  raw = subprocess.check_output(
-                      ["git", "diff", "--name-only", "--no-renames", "-z", os.environ["BASE"], "HEAD"]
-                  )
-                  paths = [os.fsdecode(p) for p in raw.split(b"\0") if p]
-                  all_groups = not paths or any(p.startswith(".github/") for p in paths)
-              except (OSError, subprocess.CalledProcessError):
-                  print("::warning::Unknown change scope; running all package groups")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              for group, packages in groups.items():
-                  run = all_groups or any(
-                      p.startswith(tuple(f"backend/packages/{name}/" for name in packages)) for p in paths
-                  )
-                  print(f"{group}={str(run).lower()}", file=out)
-          PY
+        run: python .github/ci/scope.py packages --base "$BASE"
+      - name: Scope policy regression tests
+        working-directory: .github/ci
+        run: python -m unittest -v test_scope.py
       - name: Browser isolated package and Chromium fixture tests
         if: ${{ !cancelled() && steps.scope.outputs.browser == 'true' }}
         env:

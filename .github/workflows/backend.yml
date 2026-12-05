@@ -4,10 +4,10 @@ name: backend
 # and the Compose network-isolation gate. KVM two-VM topology tests are NOT run here (no /dev/kvm on hosted runners).
 on:
   pull_request:
-    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/backend-images.hcl']
+    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
   push:
     branches: [main]
-    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/backend-images.hcl']
+    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,6 +28,8 @@ jobs:
     outputs:
       full: ${{ steps.scope.outputs.full }}
       matrix: ${{ steps.scope.outputs.matrix }}
+      compat_smoke: ${{ steps.scope.outputs.compat_smoke }}
+      smoke_groups: ${{ steps.scope.outputs.smoke_groups }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,42 +38,10 @@ jobs:
         id: scope
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess
-          from pathlib import PurePosixPath
-
-          full = True
-          versions = ["3.13", "3.12"]
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
-              try:
-                  raw = subprocess.check_output(
-                      ["git", "diff", "--name-only", "--no-renames", "-z",
-                       os.environ["PR_BASE"], "HEAD"]
-                  )
-                  paths = [os.fsdecode(p) for p in raw.split(b"\0") if p]
-              except (OSError, subprocess.CalledProcessError):
-                  print("::warning::Change scope unavailable; running full validation")
-              else:
-                  # No security/infra gate is skipped on mixed or unknown changes.
-                  full = not paths or not all(p.startswith("web/") for p in paths)
-                  dependency_change = any(
-                      p.startswith("backend/") and (
-                          PurePosixPath(p).name in {"pyproject.toml", "uv.lock", ".python-version"}
-                          or PurePosixPath(p).name.startswith("requirements")
-                          or PurePosixPath(p).suffix == ".lock"
-                      ) or p.startswith((".github/workflows/", ".github/ci/"))
-                      for p in paths
-                  )
-                  if paths and not dependency_change:
-                      versions = ["3.13"]
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("full=" + str(full).lower(), file=out)
-              matrix = [{"python": v, "suite": s} for v in versions
-                        for s in ("core", "e2e")]
-              print("matrix=" + json.dumps(matrix), file=out)
-          print("Full infrastructure gates:", full, "Python versions:", versions)
-          PY
+        run: python3 ../.github/ci/scope.py backend --base "$PR_BASE"
+      - name: Scope policy regression tests
+        working-directory: .github/ci
+        run: python3 -m unittest -v test_scope.py
 
       - uses: astral-sh/setup-uv@v6
         with: {version: '0.12.3'}
@@ -194,6 +164,23 @@ jobs:
           AIAGENT_REQUIRE_CHROMIUM: "1"
         run: uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 tests/test_context_worker_e2e.py
 
+      - name: Changed standalone package imports (dependency-only environments)
+        if: matrix.python == '3.13' && matrix.suite == 'core' && needs.scope.outputs.smoke_groups != '[]'
+        env:
+          SMOKE_GROUPS: ${{ needs.scope.outputs.smoke_groups }}
+        run: uv run --locked --python 3.13 python ../.github/ci/package_smoke.py "$SMOKE_GROUPS"
+      - name: Python 3.12 lower-bound compatibility smoke (ordinary backend PR)
+        if: matrix.python == '3.13' && matrix.suite == 'core' && needs.scope.outputs.compat_smoke == 'true'
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/aiagent-compat-312
+          AIAGENT_PROFILE: test
+          AIAGENT_MEMORY_SEMANTIC_ENABLED: '0'
+        run: |
+          uv sync --locked --python 3.12
+          uv run --locked --python 3.12 python -m compileall -q packages
+          uv run --locked --python 3.12 python -I -c 'import importlib; from pathlib import Path; [importlib.import_module(p.parent.name) for p in sorted(Path("packages").glob("*/src/*/__init__.py"))]; import aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main'
+          uv run --locked --python 3.12 pytest -q -rA -p no:cacheprovider tests/test_contracts.py
+
   runtime-faults:
     needs: scope
     if: needs.scope.outputs.full == 'true'
@@ -214,10 +201,10 @@ jobs:
       - run: uv sync --locked --python 3.13
       - name: PYRT-T on the formal stack (real gateway/Sentinel processes, worker kills)
         run: uv run pytest -q -rA -p no:cacheprovider --durations=25 tests/test_runtime_faults.py
-      - name: Host verification unit & fail-closed gate suite
-        env:
-          AIAGENT_TEST_PG_URL: ''
-        run: uv run --python 3.13 pytest -q -rA -p no:cacheprovider tests/host_verification
+      - name: Host verification unit & fail-closed gate suite (no unexpected skips)
+        run: |
+          uv run --python 3.13 pytest -q -rA -p no:cacheprovider tests/host_verification --junitxml="$RUNNER_TEMP/host-verification.xml"
+          uv run --python 3.13 python ../.github/ci/require_executed_junit.py "$RUNNER_TEMP/host-verification.xml"
       - name: KVM capability, static topology, and dynamic probe (fail-closed without /dev/kvm)
         run: |
           uv run python - <<'PY'
