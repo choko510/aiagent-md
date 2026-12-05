@@ -218,7 +218,10 @@ def parse_ntlint_wire_request(body: bytes, *, arm: str) -> NtlintWireRequest:
         obj = loads_strict(body, max_bytes=_MAX_BODY, max_depth=16, max_nodes=10000)
         if not isinstance(obj, dict) or set(obj) != {"model", "state", "questions"} or obj["model"] != "jev-latest":
             raise ValueError
-        if not isinstance(obj["state"], str) or (arm == "bare" and obj["state"] != ""):
+        # The pinned 0.1.1 CLI currently sends an empty state for both arms.
+        # Reject a Cell-supplied state string; all disclosed code must remain in
+        # the bounded per-question fields that the approved file scope covers.
+        if not isinstance(obj["state"], str) or obj["state"] != "":
             raise ValueError
         questions = obj["questions"]
         if not isinstance(questions, dict) or not 1 <= len(questions) <= 64:

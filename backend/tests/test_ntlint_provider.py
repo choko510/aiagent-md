@@ -236,6 +236,8 @@ def test_wire_validation_rejects_bare_state_duplicates_and_unknown_fields():
         with pytest.raises(NtlintProviderDenied):
             parse_ntlint_wire_request(json.dumps(altered).encode(), arm="bare")
     with pytest.raises(NtlintProviderDenied):
+        parse_ntlint_wire_request(json.dumps({**obj, "state": "private"}).encode(), arm="file")
+    with pytest.raises(NtlintProviderDenied):
         parse_ntlint_wire_request(b'{"model":"jev-latest","model":"evil"}', arm="bare")
 
 

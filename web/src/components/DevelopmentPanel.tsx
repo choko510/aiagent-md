@@ -214,7 +214,7 @@ export default function DevelopmentPanel({
                     type="checkbox"
                     checked={semanticSelected.includes(file.path)}
                     onChange={(event) => setSemanticSelected((current) => event.target.checked
-                      ? [...current, file.path].slice(0, 55)
+                      ? semanticFiles.filter((candidate) => candidate.path === file.path || current.includes(candidate.path)).map((candidate) => candidate.path).slice(0, 55)
                       : current.filter((path) => path !== file.path))}
                   />
                   {file.path} <small>{file.language}</small>
