@@ -40,6 +40,7 @@ type Props = {
   onReconcilePr: (prRecordId: string) => Promise<boolean>;
   onGuardianCheckPr: (prRecordId: string) => Promise<boolean>;
   onStopCycle?: (cycleId: string) => Promise<boolean>;
+  onStartCycle?: (payload: { projectId: string; goal: string; branch?: string; baseSha?: string }) => Promise<boolean>;
 };
 
 export default function DevelopmentPanel({
@@ -59,6 +60,7 @@ export default function DevelopmentPanel({
   onReconcilePr,
   onGuardianCheckPr,
   onStopCycle,
+  onStartCycle,
 }: Props) {
   const [name, setName] = useState("");
   const [repository, setRepository] = useState("");
@@ -70,6 +72,9 @@ export default function DevelopmentPanel({
   const [viewportMode, setViewportMode] = useState<"desktop" | "mobile">("desktop");
   const [themeMode, setThemeMode] = useState<"light" | "dark">("light");
   const [feedback, setFeedback] = useState("");
+  const [cycleGoal, setCycleGoal] = useState("");
+  const [cycleBranch, setCycleBranch] = useState("");
+  const [cycleBaseSha, setCycleBaseSha] = useState("");
 
   const activeCycle = cycles.find((c) => c.id === selectedCycleId) ?? null;
   const latestDesign = designs[0] ?? null;
@@ -190,6 +195,62 @@ export default function DevelopmentPanel({
           ))}
         </ul>
 
+        {selectedProjectId && onStartCycle && (
+          <form
+            className="stack-form"
+            data-testid="start-dev-cycle-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!cycleGoal.trim()) return;
+              const ok = await onStartCycle({
+                projectId: selectedProjectId,
+                goal: cycleGoal.trim(),
+                branch: cycleBranch.trim() || undefined,
+                baseSha: cycleBaseSha.trim() || undefined,
+              });
+              if (ok) {
+                setCycleGoal("");
+              }
+            }}
+          >
+            <h4>自律開発サイクルを開始 (DEV-01 / DEV-08)</h4>
+            <label className="field-label">
+              自然言語ゴール
+              <input
+                aria-label="自律開発ゴール"
+                value={cycleGoal}
+                onChange={(e) => setCycleGoal(e.target.value)}
+                placeholder="例: Add safe_divide with unit tests"
+                disabled={busy}
+              />
+            </label>
+            <div className="action-row">
+              <label className="field-label">
+                ブランチ (任意)
+                <input
+                  aria-label="開発ブランチ"
+                  value={cycleBranch}
+                  onChange={(e) => setCycleBranch(e.target.value)}
+                  placeholder="feat/autonomous"
+                  disabled={busy}
+                />
+              </label>
+              <label className="field-label">
+                Base SHA (任意)
+                <input
+                  aria-label="Base SHA"
+                  value={cycleBaseSha}
+                  onChange={(e) => setCycleBaseSha(e.target.value)}
+                  placeholder="40桁SHA"
+                  disabled={busy}
+                />
+              </label>
+            </div>
+            <button type="submit" disabled={busy || !cycleGoal.trim()}>
+              自律開発を実行
+            </button>
+          </form>
+        )}
         <h4>開発サイクル ({cycles.length})</h4>
         <ul className="item-list">
           {cycles.map((c) => (

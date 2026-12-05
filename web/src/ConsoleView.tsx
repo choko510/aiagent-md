@@ -2313,6 +2313,16 @@ export default function ConsoleView({
                         setErrorMsg(err instanceof ApiClientError ? `${err.status} (${err.code})` : String(err));
                       });
                   }}
+                  onStartCycle={(payload) =>
+                    runAction("自律開発サイクルを実行しました。", async () => {
+                      const res = await apiFetch<{ cycleId: string }>("/v1/development/cycles", {
+                        method: "POST",
+                        body: JSON.stringify(payload),
+                      });
+                      setSelectedDevCycleId(res.cycleId);
+                      await refreshWorkspace();
+                    })
+                  }
                   onCreateProject={(payload) =>
                     runAction("開発プロジェクトを登録しました。", async () => {
                       const res = await apiFetch<{ project: DevProjectItem }>("/v1/development/projects", {

@@ -94,6 +94,7 @@ def register_development_routes(
     dev_github_client: Any = None,
     dev_debug_probe_fn: Any = None,
     tool_gateway: Any = None,
+    dev_cycle_dispatcher: Any = None,
 ) -> None:
     del sentinel, egress_proxy
 
@@ -312,6 +313,82 @@ def register_development_routes(
         return {"schemaVersion": "1.0", "project": proj, "cycles": cycles, "prRecords": prs}
 
     # ------------------------------------------------------------------ Cycles & Reviews
+    @app.post("/v1/development/cycles", status_code=201)
+    async def start_dev_cycle(request: Request, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
+        if config.profile() == "production":
+            raise HTTPException(503, detail={"error": "PRODUCTION_DEVELOPMENT_DISABLED"})
+        if not callable(dev_cycle_dispatcher):
+            raise HTTPException(503, detail={"error": "DEVELOPMENT_DISPATCHER_UNWIRED"})
+        body = await _parse_json_obj(request)
+        project_id = str(body.get("projectId") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        if not project_id or not goal:
+            raise HTTPException(422, detail={"error": "INVALID_REQUEST", "fields": ["projectId", "goal"]})
+        st = _store()
+        proj = await asyncio.to_thread(
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
+        )
+        if proj is None:
+            raise HTTPException(404)
+        branch = str(body.get("branch") or proj.get("defaultBranch") or "feat/autonomous").strip()
+        base_sha = str(body.get("baseSha") or "").strip()
+        model = str(body.get("model") or "fake-gateway").strip()
+        raw_repairs = body.get("maxRepairs")
+        max_repairs = int(raw_repairs) if isinstance(raw_repairs, (int, str)) else 2
+        try:
+            dispatch_res = await asyncio.to_thread(
+                dev_cycle_dispatcher,
+                scope=s,
+                project=proj,
+                goal=goal,
+                branch=branch,
+                base_sha=base_sha,
+                model=model,
+                max_repairs=max_repairs,
+            )
+        except DevelopmentError as exc:
+            _raise_dev_http(exc)
+        outcome = dispatch_res.outcome
+        cycle_view = await asyncio.to_thread(
+            st.get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=outcome.cycle_id,
+            workspace_id=s.workspace_id,
+        )
+        preflight = (
+            {
+                "repository": outcome.push_preflight.repository,
+                "branch": outcome.push_preflight.branch,
+                "baseSha": outcome.push_preflight.base_sha,
+                "headSha": outcome.push_preflight.head_sha,
+                "protectedBranch": outcome.push_preflight.protected_branch,
+                "approvalRequired": outcome.push_preflight.requires_explicit_approval,
+                "githubMode": outcome.push_preflight.github_mode,
+            }
+            if outcome.push_preflight is not None
+            else None
+        )
+        return {
+            "schemaVersion": "1.0",
+            "taskId": dispatch_res.task_id,
+            "runId": dispatch_res.run_id,
+            "cycleId": outcome.cycle_id,
+            "phase": outcome.phase,
+            "status": outcome.status,
+            "commitSha": outcome.commit_sha,
+            "cycle": cycle_view,
+            "pushPreflight": preflight,
+            "events": [
+                {"kind": ev.kind, "cycleId": ev.cycle_id, "phase": ev.phase, "detail": ev.detail}
+                for ev in outcome.events
+            ],
+        }
+
     @app.get("/v1/development/cycles")
     async def list_dev_cycles(
         projectId: str | None = None,
