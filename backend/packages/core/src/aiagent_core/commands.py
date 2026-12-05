@@ -461,6 +461,11 @@ def decide_approval(
         ).fetchone()
         if a is None:
             raise CommandError("NOT_FOUND", 404)
+        # ntlint scan authorization is intentionally unavailable until the
+        # Credential Broker, per-send budget and Sentinel transport are wired.
+        # A forged or premature approval must not activate outbound disclosure.
+        if a["tool_key"] == "ntlint.scan" and decision == "APPROVED":
+            raise CommandError("NTLINT_UNAVAILABLE", 409)
         if a["decision_code"] != "PENDING":
             raise CommandError("NOT_PENDING", 409)
         if a["record_version"] != expected_record_version:

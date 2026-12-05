@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from dataclasses import asdict
 from datetime import UTC, datetime
 
 import psycopg
@@ -18,10 +19,12 @@ from aiagent_development.code_intelligence.indexer_recipe import approved_recipe
 from aiagent_development.code_intelligence.models import Identity
 from aiagent_development.code_intelligence.projection import ProjectionManifest, projection_manifest_digest
 from aiagent_development.code_intelligence.projection_stream import ProjectionStreamReceipt
+from aiagent_development.ntlint_recipe import NtlintDryRunRecipe
 from aiagent_development.workspace_authority import PreparedExecution, _binding_payload, _prepared
 from aiagent_domain import require_uuid7, sha256_hex, uuid7
 from aiagent_sandbox.command_authority import command_template_digest
 from aiagent_sandbox.command_receipt import verify_command_receipt
+from aiagent_sandbox.ntlint_dry_run_receipt import verify_ntlint_dry_run_receipt
 from aiagent_sandbox.source_ticket import sign_source_ticket
 
 from .execution_artifacts import ExecutionArtifactError, _db_deadline, _deadline, _read_private_fd
@@ -186,6 +189,26 @@ class ExecutionLifecycle:
         except psycopg.Error as exc:
             raise ExecutionArtifactError("SOURCE_SESSION_DENIED") from exc
         return sign_source_ticket(ticket_key, payload)
+
+    def consume_ntlint_channel(self, prepared: PreparedExecution, session_id: str, *, deadline: float) -> None:
+        """Consume the issued session once under its live execution fence.
+
+        This is only replay protection. It does not approve disclosure, authorize
+        egress, reserve spend, or validate the request's source contents.
+        """
+        _deadline(deadline)
+        require_uuid7(prepared.id, "execution id")
+        require_uuid7(session_id, "source session id")
+        workspace = self._workspace(deadline)
+        try:
+            with self._db.tx(tenant=self._claim.tenant_id) as c:
+                _db_deadline(c, deadline)
+                c.execute(
+                    "SELECT agent.ntlint_consume_source_channel(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (*self._scope(workspace, prepared.id), prepared.binding_sha256, session_id),
+                )
+        except psycopg.Error as exc:
+            raise ExecutionArtifactError("NTLINT_CHANNEL_UNAVAILABLE") from exc
 
     def finish(self, execution_id: str, capture_fd: int, proof: bytes, *, deadline: float) -> None:
         """Record only the bytes and binding authenticated by the capture verifier."""
@@ -364,6 +387,42 @@ class ExecutionLifecycle:
         except psycopg.Error as exc:
             raise ExecutionArtifactError("EXECUTION_AUTHORITY_DENIED") from exc
 
+    def published_command_binding(
+        self, execution_id: str, *, deadline: float
+    ) -> tuple[PreparedExecution, dict[str, object], dict[str, object]]:
+        """Rehydrate a published Artifact's command binding under the current fence."""
+        _deadline(deadline)
+        require_uuid7(execution_id, "execution id")
+        workspace = self._workspace(deadline)
+        try:
+            with self._db.tx(tenant=self._claim.tenant_id) as c:
+                _db_deadline(c, deadline)
+                artifact = c.execute(
+                    "SELECT id FROM agent.execution_artifact_fetch(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    self._scope(workspace, execution_id),
+                ).fetchone()
+                execution = c.execute(
+                    "SELECT * FROM agent.execution_instances WHERE tenant_id=%s AND id=%s",
+                    (self._claim.tenant_id, execution_id),
+                ).fetchone()
+                if artifact is None or execution is None or execution["state"] != "PUBLISHED":
+                    raise ExecutionArtifactError("COMMAND_BINDING_DENIED")
+                snapshot = c.execute(
+                    "SELECT * FROM agent.workspace_snapshot_attestations WHERE tenant_id=%s AND id=%s",
+                    (self._claim.tenant_id, execution["snapshot_id"]),
+                ).fetchone()
+                recipe = c.execute(
+                    "SELECT * FROM agent.execution_recipe_approvals WHERE tenant_id=%s AND id=%s",
+                    (self._claim.tenant_id, execution["recipe_id"]),
+                ).fetchone()
+                if snapshot is None or recipe is None:
+                    raise ExecutionArtifactError("COMMAND_BINDING_DENIED")
+                prepared = _prepared(execution, snapshot, recipe)
+                binding, descriptor = self._command_rows(c, prepared)
+                return prepared, binding, descriptor
+        except psycopg.Error as exc:
+            raise ExecutionArtifactError("EXECUTION_AUTHORITY_DENIED") from exc
+
     def finish_command(
         self,
         prepared: PreparedExecution,
@@ -372,12 +431,21 @@ class ExecutionLifecycle:
         receipt_key: bytes,
         *,
         deadline: float,
+        ntlint_dry_run: NtlintDryRunRecipe | None = None,
     ) -> tuple[str, dict[str, object], str]:
         """Authenticate real process outcome and atomically persist its canonical receipt."""
         binding, descriptor = self.running_command_binding(prepared, deadline=deadline)
         body = _read_private_fd(body_fd, deadline)
         try:
-            payload = verify_command_receipt(receipt_key, body, proof, binding, descriptor)
+            signed_body = body
+            estimate = None
+            if ntlint_dry_run is not None:
+                signed_body, estimate = verify_ntlint_dry_run_receipt(
+                    receipt_key, body, proof, binding, descriptor, ntlint_dry_run
+                )
+            payload = verify_command_receipt(receipt_key, signed_body, proof, binding, descriptor)
+            if estimate is not None:
+                payload["ntlint_dry_run"] = asdict(estimate)
         except ValueError as exc:
             raise ExecutionArtifactError("COMMAND_RECEIPT_INVALID") from exc
         digest, proof_digest = hashlib.sha256(body).hexdigest(), hashlib.sha256(proof).hexdigest()
@@ -412,6 +480,7 @@ class ExecutionLifecycle:
         receipt_key: bytes,
         *,
         deadline: float,
+        ntlint_dry_run: NtlintDryRunRecipe | None = None,
     ) -> tuple[dict[str, object], str]:
         """Rehydrate and authenticate a scoped durable command receipt."""
         _deadline(deadline)
@@ -453,9 +522,17 @@ class ExecutionLifecycle:
                 ):
                     raise ExecutionArtifactError("COMMAND_RECEIPT_INVALID")
                 try:
+                    signed_body = body
+                    estimate = None
+                    if ntlint_dry_run is not None:
+                        signed_body, estimate = verify_ntlint_dry_run_receipt(
+                            receipt_key, body, proof, binding, descriptor, ntlint_dry_run, max_age_seconds=None
+                        )
                     payload = verify_command_receipt(
-                        receipt_key, body, proof, binding, descriptor, max_age_seconds=None
+                        receipt_key, signed_body, proof, binding, descriptor, max_age_seconds=None
                     )
+                    if estimate is not None:
+                        payload["ntlint_dry_run"] = asdict(estimate)
                 except ValueError as exc:
                     raise ExecutionArtifactError("COMMAND_RECEIPT_INVALID") from exc
                 return payload, digest

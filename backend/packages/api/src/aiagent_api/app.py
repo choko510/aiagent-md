@@ -40,6 +40,7 @@ from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy
 from aiagent_core.logging import redact as redact_secrets
 from aiagent_core.migrate import check_compatible
 from aiagent_core.step4_gate import capability_snapshot
+from aiagent_development.ntlint_disclosure import disclosure_request_sha256, public_disclosure
 from aiagent_domain import is_uuid7, uuid7
 from aiagent_domain.canonical import sha256_bytes
 from aiagent_domain.generated import (
@@ -829,8 +830,11 @@ def create_app(
                 if t is None:
                     return None
                 approvals = c.execute(
-                    "SELECT id, tool_key, safe_summary, request_sha256, decision_code, record_version, goal_revision"
-                    " FROM agent.approval_records WHERE tenant_id=%s AND task_id=%s ORDER BY requested_at",
+                    "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code, a.record_version, a.goal_revision,"
+                    " CASE WHEN a.tool_key='ntlint.scan' THEN i.safe_arguments_json ELSE NULL END AS disclosure_args"
+                    " FROM agent.approval_records a LEFT JOIN agent.tool_intents i"
+                    " ON i.tenant_id=a.tenant_id AND i.id=a.tool_intent_id AND i.tool_key=a.tool_key"
+                    " WHERE a.tenant_id=%s AND a.task_id=%s ORDER BY a.requested_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
                 effects = c.execute(
@@ -862,6 +866,20 @@ def create_app(
                         "decision": a["decision_code"],
                         "recordVersion": str(a["record_version"]),
                         "goalRevision": str(a["goal_revision"]),
+                        **(
+                            {
+                                "actionAvailable": False,
+                                "disclosure": (
+                                    public_disclosure(a["disclosure_args"])
+                                    if isinstance(a["disclosure_args"], dict)
+                                    and disclosure_request_sha256(a["disclosure_args"])
+                                    == str(a["request_sha256"]).strip()
+                                    else None
+                                ),
+                            }
+                            if a["tool_key"] == "ntlint.scan"
+                            else {}
+                        ),
                     }
                     for a in approvals
                 ],

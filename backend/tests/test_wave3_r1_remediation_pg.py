@@ -409,10 +409,10 @@ def test_t14_pg_upgrade_v40_to_v48_and_0001_0040_immutability(pg: PgEnv) -> None
     env = make_database("aiagent_r1_v40_48")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 40) == list(range(48, 40, -1))
-        assert migrate.up(env.owner) == list(range(41, 49))
-        assert migrate.down(env.owner, 47) == [48]
-        assert migrate.up(env.owner) == [48]
+        assert migrate.down(env.owner, 40) == list(range(migrate.APP_SCHEMA_VERSION, 40, -1))
+        assert migrate.up(env.owner) == list(range(41, migrate.APP_SCHEMA_VERSION + 1))
+        assert migrate.down(env.owner, 47) == list(range(migrate.APP_SCHEMA_VERSION, 47, -1))
+        assert migrate.up(env.owner) == list(range(48, migrate.APP_SCHEMA_VERSION + 1))
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             col = c.execute(

@@ -43,6 +43,66 @@ def _browser_target_props() -> dict[str, Any]:
 
 
 TOOLS: dict[str, ToolSpec] = {
+    # Reserved for a future authenticated Development entry point. It is not
+    # in any model profile and has no egress destination until the broker and
+    # per-send budget enforcement are wired and verified.
+    "ntlint.scan": ToolSpec(
+        "ntlint.scan",
+        "Request owner approval for a semantic test-quality scan with external source disclosure.",
+        _obj(
+            {
+                "projectId": {"type": "string", "minLength": 1, "maxLength": 200},
+                "workspaceId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "bindingId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "snapshotId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "repository": {"type": "string", "minLength": 3, "maxLength": 200},
+                "workspaceRevision": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+                "commitSha": {"type": "string", "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
+                "manifestSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 55,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1024},
+                },
+                "arm": {"type": "string", "enum": ["bare", "file"]},
+                "provider": {"type": "string", "const": "typesafe-systemone"},
+                "toolVersion": {"type": "string", "const": "0.1.1"},
+                "recipeSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "sourceBytes": {"type": "integer", "minimum": 0, "maximum": 16777216},
+                "maxInputTokens": {"type": "integer", "minimum": 1, "maximum": 10000000},
+                "maxCostMicroUsd": {"type": "integer", "minimum": 0, "maximum": 1000000000},
+                "wallMs": {"type": "integer", "minimum": 1, "maximum": 30000},
+                "toolchainSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "imageDigest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+            },
+            [
+                "projectId",
+                "workspaceId",
+                "bindingId",
+                "snapshotId",
+                "repository",
+                "workspaceRevision",
+                "commitSha",
+                "manifestSha256",
+                "paths",
+                "arm",
+                "provider",
+                "toolVersion",
+                "recipeSha256",
+                "sourceBytes",
+                "maxInputTokens",
+                "maxCostMicroUsd",
+                "wallMs",
+                "toolchainSha256",
+                "imageDigest",
+            ],
+        ),
+        "external_irreversible",
+        True,
+        "ntlint_scan",
+    ),
     # Internal Development operation: intentionally absent from every model
     # profile. Only the authenticated Development Gateway entry point can use it.
     "git.commit": ToolSpec(

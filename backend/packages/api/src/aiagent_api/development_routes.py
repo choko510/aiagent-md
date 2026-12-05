@@ -16,8 +16,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from aiagent_core import config, control
 from aiagent_core.commands import Scope
@@ -96,6 +97,146 @@ def register_development_routes(
     tool_gateway: Any = None,
 ) -> None:
     del sentinel, egress_proxy
+
+    async def _ntlint_gateway_call(method: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            direct_method = {
+                "run_ntlint_user_dry_run": "run_ntlint_user_request",
+            }.get(method, method)
+            direct = getattr(tool_gateway, direct_method, None) if tool_gateway is not None else None
+            if callable(direct):
+                direct_args = {
+                    "tenant_id": str(body["tenantId"]),
+                    "owner_user_id": str(body["ownerUserId"]),
+                    "workspace_id": str(body["workspaceId"]),
+                    "project_id": str(body["projectId"]),
+                    "cycle_id": str(body["cycleId"]),
+                    **({"paths": body["paths"], "arm": body["arm"]} if "paths" in body else {}),
+                    **({"request_id": body["requestId"]} if "requestId" in body else {}),
+                }
+                return cast(dict[str, Any], await direct(**direct_args))
+            cli = (
+                tool_gateway
+                if tool_gateway is not None and hasattr(tool_gateway, "call")
+                else _resolve_tool_gateway_rpc()
+            )
+            rpc_method = {
+                "ntlint_dry_run_candidates": "ntlint_dry_run_candidates",
+                "run_ntlint_dry_run": "ntlint_dry_run",
+                "run_ntlint_user_dry_run": "ntlint_user_dry_run",
+                "ntlint_dry_run_history": "ntlint_dry_run_history",
+            }.get(method)
+            if rpc_method is None:
+                raise RuntimeError("ntlint RPC method is unavailable")
+            return await cli.call("tool." + rpc_method, body)
+        except RpcError as exc:
+            if exc.code in {"NOT_FOUND", "NTLINT_CYCLE_UNAVAILABLE"}:
+                raise HTTPException(404, detail={"error": "NTLINT_CYCLE_UNAVAILABLE"}) from None
+            if exc.code.endswith("_UNAVAILABLE"):
+                raise HTTPException(503, detail={"error": exc.code}) from None
+            if exc.code == "BAD_REQUEST":
+                raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"}) from None
+            if exc.code == "NTLINT_RUNNER_BUSY":
+                raise HTTPException(429, detail={"error": exc.code}) from None
+            if exc.code in {"INTENT_CONFLICT", "NTLINT_EFFECT_UNKNOWN"}:
+                raise HTTPException(409, detail={"error": exc.code}) from None
+            if exc.code == "NTLINT_RUN_CLAIM_UNAVAILABLE":
+                raise HTTPException(409, detail={"error": exc.code}) from None
+            raise HTTPException(502, detail={"error": "NTLINT_GATEWAY_ERROR", "code": exc.code}) from None
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(503, detail={"error": "TOOL_GATEWAY_RPC_UNAVAILABLE"}) from exc
+
+    def _ntlint_estimate(value: object, *, expected_files: int | None = None) -> dict[str, Any]:
+        if not isinstance(value, dict) or value.get("status") not in ("ESTIMATED", "NO_TESTS"):
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_STATUS_INVALID"})
+        counts = ("tests", "files", "questions", "estimatedInputTokens")
+        if any(type(value.get(key)) is not int or not 0 <= value[key] <= 10_000_000 for key in counts):
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_COUNT_INVALID"})
+        if expected_files is not None and value["files"] != expected_files:
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_FILE_COUNT_MISMATCH"})
+        if (
+            type(value.get("displayedUsd")) is not str
+            or re.fullmatch(r"[0-9]{1,8}\.[0-9]{4}", value["displayedUsd"]) is None
+        ):
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_USD_INVALID"})
+        if (
+            type(value.get("displayedUsdPerMillion")) is not str
+            or re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8})?", value["displayedUsdPerMillion"]) is None
+        ):
+            raise HTTPException(502, detail={"error": "NTLINT_ESTIMATE_RATE_INVALID"})
+        return {key: value[key] for key in (*counts, "status", "displayedUsd", "displayedUsdPerMillion")}
+
+    def _ntlint_history_item(value: object, *, expected_commit: str) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise HTTPException(502, detail={"error": "NTLINT_HISTORY_INVALID"})
+        status = value.get("status")
+        execution_id, receipt_id = value.get("executionId"), value.get("receiptId")
+        commit_sha, paths = value.get("commitSha"), value.get("paths")
+        if (
+            status not in ("ESTIMATED", "NO_TESTS")
+            or type(execution_id) is not str
+            or not is_uuid7(execution_id)
+            or type(receipt_id) is not str
+            or not is_uuid7(receipt_id)
+            or commit_sha != expected_commit
+            or not isinstance(paths, list)
+            or not 1 <= len(paths) <= 55
+            or any(type(path) is not str for path in paths)
+            or len(set(paths)) != len(paths)
+        ):
+            raise HTTPException(502, detail={"error": "NTLINT_HISTORY_INVALID"})
+        from aiagent_development.paths import safe_relative_path
+
+        try:
+            if any(safe_relative_path(path) != path or path.startswith("-") for path in paths):
+                raise ValueError
+        except (InvalidPath, ValueError):
+            raise HTTPException(502, detail={"error": "NTLINT_HISTORY_INVALID"}) from None
+        created_at = value.get("createdAt")
+        if created_at is not None and (type(created_at) is not str or len(created_at) > 64):
+            raise HTTPException(502, detail={"error": "NTLINT_HISTORY_INVALID"})
+        return {
+            "status": status,
+            "commitSha": commit_sha,
+            "paths": paths,
+            "executionId": execution_id,
+            "receiptId": receipt_id,
+            "estimate": _ntlint_estimate(value.get("estimate"), expected_files=len(paths)),
+            **({"createdAt": created_at} if created_at is not None else {}),
+        }
+
+    async def _ntlint_cycle_scope(project_id: str, cycle_id: str, s: Scope) -> tuple[dict[str, Any], dict[str, Any]]:
+        if (
+            not isinstance(project_id, str)
+            or re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,62}", project_id) is None
+            or not isinstance(cycle_id, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", cycle_id) is None
+        ):
+            raise HTTPException(404)
+        st = _store()
+        project = await asyncio.to_thread(
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
+        )
+        cycle = await asyncio.to_thread(
+            st.get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
+        )
+        if project is None or cycle is None or cycle.get("projectId") != project_id:
+            raise HTTPException(404)
+        if cycle.get("phase") not in ("COMMITTED", "REVIEWING", "CODE_READY") or not isinstance(
+            cycle.get("commitSha"), str
+        ):
+            raise HTTPException(409, detail={"error": "NTLINT_REQUIRES_COMMITTED_CYCLE"})
+        return project, cycle
 
     def _store() -> PostgresDevStore:
         return PostgresDevStore(get_db())
@@ -280,6 +421,185 @@ def register_development_routes(
         except DevelopmentError as exc:
             _raise_dev_http(exc)
         return {"schemaVersion": "1.0", "project": proj}
+
+    @app.get("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/candidates")
+    async def list_ntlint_candidates(
+        project_id: str,
+        cycle_id: str,
+        s: Scope = Depends(scope_dep),  # noqa: B008
+    ) -> dict[str, Any]:
+        _, cycle = await _ntlint_cycle_scope(project_id, cycle_id, s)
+        response = await _ntlint_gateway_call(
+            "ntlint_dry_run_candidates",
+            {
+                "tenantId": s.tenant_id,
+                "ownerUserId": s.user_id,
+                "workspaceId": s.workspace_id,
+                "projectId": project_id,
+                "cycleId": cycle_id,
+            },
+        )
+        files = response.get("files")
+        approved_arm = response.get("approvedArm")
+        if (
+            response.get("status") != "AVAILABLE"
+            or response.get("commitSha") != cycle["commitSha"]
+            or not isinstance(files, list)
+            or len(files) > 10_000
+            or (approved_arm is not None and approved_arm not in ("bare", "file"))
+        ):
+            raise HTTPException(502, detail={"error": "NTLINT_CANDIDATES_INVALID"})
+        from aiagent_development.paths import safe_relative_path
+
+        clean: list[dict[str, str]] = []
+        try:
+            for item in files:
+                if not isinstance(item, dict) or type(item.get("path")) is not str:
+                    raise ValueError
+                path = safe_relative_path(item["path"])
+                if path != item["path"] or item["path"].startswith("-"):
+                    raise ValueError
+                clean.append({"path": path, "language": str(item.get("language") or "unknown")[:32]})
+        except (InvalidPath, ValueError, TypeError):
+            raise HTTPException(502, detail={"error": "NTLINT_CANDIDATES_INVALID"}) from None
+        return {
+            "schemaVersion": "1.0",
+            "status": "AVAILABLE",
+            "projectId": project_id,
+            "cycleId": cycle_id,
+            "commitSha": cycle["commitSha"],
+            "files": clean,
+            **({"approvedArm": approved_arm} if approved_arm is not None else {}),
+        }
+
+    @app.get("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/history")
+    async def list_ntlint_history(
+        project_id: str,
+        cycle_id: str,
+        s: Scope = Depends(scope_dep),  # noqa: B008
+    ) -> dict[str, Any]:
+        _, cycle = await _ntlint_cycle_scope(project_id, cycle_id, s)
+        response = await _ntlint_gateway_call(
+            "ntlint_dry_run_history",
+            {
+                "tenantId": s.tenant_id,
+                "ownerUserId": s.user_id,
+                "workspaceId": s.workspace_id,
+                "projectId": project_id,
+                "cycleId": cycle_id,
+            },
+        )
+        items = response.get("items")
+        if response.get("status") == "UNAVAILABLE":
+            raise HTTPException(503, detail={"error": "NTLINT_HISTORY_UNAVAILABLE"})
+        if response.get("commitSha") != cycle["commitSha"] or not isinstance(items, list) or len(items) > 50:
+            raise HTTPException(502, detail={"error": "NTLINT_HISTORY_INVALID"})
+        return {
+            "schemaVersion": "1.0",
+            "status": "AVAILABLE",
+            "items": [_ntlint_history_item(item, expected_commit=cycle["commitSha"]) for item in items],
+        }
+
+    async def _run_ntlint_dry_run(
+        project_id: str,
+        cycle_id: str,
+        request: Request,
+        s: Scope,
+        *,
+        user_requested: bool,
+    ) -> dict[str, Any]:
+        _, cycle = await _ntlint_cycle_scope(project_id, cycle_id, s)
+        body = await _parse_json_obj(request)
+        paths, arm = body.get("paths"), body.get("arm", "bare")
+        request_id = body.get("requestId")
+        valid_request_id = (
+            isinstance(request_id, str)
+            and re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
+                request_id,
+            )
+            is not None
+        )
+        allowed_fields = {"paths", "arm", "requestId"} if user_requested else {"paths", "arm"}
+        if (
+            set(body) - allowed_fields
+            or not isinstance(paths, list)
+            or not 1 <= len(paths) <= 55
+            or type(arm) is not str
+            or arm not in ("bare", "file")
+            or (user_requested and not valid_request_id)
+            or any(type(path) is not str for path in paths)
+            or len(set(paths)) != len(paths)
+        ):
+            raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"})
+        from aiagent_development.paths import safe_relative_path
+
+        try:
+            checked_paths = tuple(safe_relative_path(path) for path in paths)
+        except InvalidPath:
+            raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"}) from None
+        if any(path.startswith("-") for path in checked_paths):
+            raise HTTPException(422, detail={"error": "INVALID_NTLINT_REQUEST"})
+        gateway_body = {
+            "tenantId": s.tenant_id,
+            "ownerUserId": s.user_id,
+            "workspaceId": s.workspace_id,
+            "projectId": project_id,
+            "cycleId": cycle_id,
+            "paths": list(checked_paths),
+            "arm": arm,
+        }
+        if user_requested:
+            assert isinstance(request_id, str)
+            gateway_body["requestId"] = request_id
+        response = await _ntlint_gateway_call(
+            "run_ntlint_user_dry_run" if user_requested else "run_ntlint_dry_run",
+            gateway_body,
+        )
+        estimate = _ntlint_estimate(response.get("estimate"), expected_files=len(checked_paths))
+        if (
+            response.get("status") not in ("ESTIMATED", "NO_TESTS")
+            or response.get("commitSha") != cycle["commitSha"]
+            or response.get("paths") != list(checked_paths)
+            or type(response.get("executionId")) is not str
+            or not is_uuid7(response["executionId"])
+            or type(response.get("receiptId")) is not str
+            or not is_uuid7(response["receiptId"])
+        ):
+            raise HTTPException(502, detail={"error": "NTLINT_DRY_RUN_RESULT_INVALID"})
+        created_at = response.get("createdAt")
+        if created_at is not None and (type(created_at) is not str or len(created_at) > 64):
+            raise HTTPException(502, detail={"error": "NTLINT_DRY_RUN_RESULT_INVALID"})
+        return {
+            "schemaVersion": "1.0",
+            "status": response["status"],
+            "commitSha": cycle["commitSha"],
+            "paths": list(checked_paths),
+            "executionId": response["executionId"],
+            "receiptId": response["receiptId"],
+            "estimate": estimate,
+            **({"createdAt": created_at} if created_at is not None else {}),
+        }
+
+    @app.post("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/dry-run")
+    async def run_ntlint_dry_run(
+        project_id: str,
+        cycle_id: str,
+        request: Request,
+        s: Scope = Depends(scope_dep),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Run an already committed assistant proposal through the existing ledger."""
+        return await _run_ntlint_dry_run(project_id, cycle_id, request, s, user_requested=False)
+
+    @app.post("/v1/development/projects/{project_id}/cycles/{cycle_id}/ntlint/dry-run/user-request")
+    async def run_ntlint_user_dry_run(
+        project_id: str,
+        cycle_id: str,
+        request: Request,
+        s: Scope = Depends(scope_dep),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Run an explicit owner-originated dry-run through the same Tool Intent ledger."""
+        return await _run_ntlint_dry_run(project_id, cycle_id, request, s, user_requested=True)
 
     @app.get("/v1/development/projects/{project_id}")
     async def get_dev_project(project_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
