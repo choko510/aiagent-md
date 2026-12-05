@@ -128,18 +128,6 @@ jobs:
           name: windows-device-e2e-${{ github.sha }}
           path: windows-device-e2e.xml
           if-no-files-found: warn
-  windows-validation:
-    name: Windows validation complete
-    runs-on: ubuntu-24.04
-    needs: [windows-build, windows-device-e2e]
-    if: always()
-    timeout-minutes: 5
-    steps:
-      - name: Require both Windows validation jobs
-        env:
-          BUILD_RESULT: ${{ needs.windows-build.result }}
-          E2E_RESULT: ${{ needs.windows-device-e2e.result }}
-        run: test "$BUILD_RESULT" = success && test "$E2E_RESULT" = success
   linux-core:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -94,7 +94,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ${{ fromJSON(needs.scope.outputs.python) }}
-        suite: [core, e2e, context]
+        suite: [core, e2e]
     services:
       postgres:
         image: postgres:16
@@ -119,7 +119,6 @@ jobs:
         with: {version: '0.12.3'}
       - run: uv sync --locked --python ${{ matrix.python }}
       - name: Install Chromium and enable unprivileged userns sandbox on Ubuntu 24.04
-        if: matrix.suite != 'context'
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           uv run --python ${{ matrix.python }} python -m playwright install --with-deps chromium
@@ -168,9 +167,7 @@ jobs:
             echo "Context Worker shard file is missing" >&2
             exit 1
           fi
-          if [[ "$TEST_SUITE" == "context" ]]; then
-            targets=("$context_file")
-          elif [[ "$TEST_SUITE" == "e2e" ]]; then
+          if [[ "$TEST_SUITE" == "e2e" ]]; then
             targets=()
             for path in "${selected[@]}"; do
               if [[ "$path" != "$context_file" ]]; then targets+=("$path"); fi
@@ -193,16 +190,18 @@ jobs:
             exit 1
           fi
           uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 "${targets[@]}"
+      - name: Context Worker integration (separate pytest process and database)
+        if: matrix.suite == 'e2e'
+        env:
+          TEST_PYTHON: ${{ matrix.python }}
+          AIAGENT_REQUIRE_CHROMIUM: "1"
+        run: uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 tests/test_context_worker_e2e.py
 
   runtime-faults:
     needs: scope
     if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [faults, nihongo]
     services:
       postgres:
         image: postgres:16
@@ -217,18 +216,7 @@ jobs:
         with: {version: '0.12.3'}
       - run: uv sync --locked
       - name: PYRT-T on the formal stack (real gateway/Sentinel processes, worker kills)
-        env:
-          RUNTIME_SUITE: ${{ matrix.suite }}
-        run: |
-          # The parametrized skill tests have independent tenant/task fixtures;
-          # keep all other fault scenarios in their original collection order.
-          selector=test_t09a_nihongo_lite_and_full_reads_through_real_gateways
-          case "$RUNTIME_SUITE" in
-            nihongo) expression="$selector" ;;
-            faults) expression="not $selector" ;;
-            *) echo "Unknown runtime suite: $RUNTIME_SUITE" >&2; exit 1 ;;
-          esac
-          uv run pytest -q -rA -p no:cacheprovider --durations=25 tests/test_runtime_faults.py -k "$expression"
+        run: uv run pytest -q -rA -p no:cacheprovider --durations=25 tests/test_runtime_faults.py
 
   host-verification:
     needs: scope
@@ -331,28 +319,6 @@ jobs:
       - name: Development Adapter command integration (test-only Docker Cell)
         run: AIAGENT_COMMAND_E2E=1 uv run pytest -q -rA -p no:cacheprovider tests/test_command_adapter_e2e.py
 
-  git-gateway-e2e:
-    needs: scope
-    if: needs.scope.outputs.full == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres:16
-        env: {POSTGRES_PASSWORD: ci}
-        ports: ['5432:5432']
-        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
-    env:
-      AIAGENT_TEST_PG_URL: postgresql://postgres:ci@127.0.0.1:5432/postgres
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
-      - run: uv sync --locked
-      - name: Allow unprivileged user namespaces for the cell's network namespace (Ubuntu 24.04 AppArmor default)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Build independent SCIP/Git fixture image
-        run: uv run python packages/development/scripts/scip_cell_fixture/build_fixture.py
       - name: Authenticated Git worker fixture (test-only Docker, simulated authority)
         run: AIAGENT_GIT_WORKER_E2E=1 uv run pytest -q -rA -p no:cacheprovider tests/test_git_worker_docker.py
       - name: Git Gateway, CAS fence, and recovery E2E (test-only Docker)
