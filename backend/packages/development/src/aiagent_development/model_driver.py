@@ -113,6 +113,9 @@ def _invoke_model_gateway_sync(
         raise RuntimeError("MODEL_GATEWAY_UNWIRED")
 
     result = asyncio.run(_call())
+    msg = result.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+        return str(msg["content"])
     text = result.get("text")
     if isinstance(text, str):
         return text
