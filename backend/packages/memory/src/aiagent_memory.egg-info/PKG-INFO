@@ -1,7 +1,0 @@
-Metadata-Version: 2.4
-Name: aiagent-memory
-Version: 0.1.0
-Summary: AI-02: read-only ACL/consent/retention-gated memory retrieval
-Requires-Python: <3.14,>=3.12
-Requires-Dist: aiagent-context
-Requires-Dist: mem0ai==2.2.1
