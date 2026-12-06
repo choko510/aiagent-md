@@ -769,7 +769,14 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
             "fake-gateway": Route(
                 provider="fake",
                 model="fake-gateway",
-                cap=Capability(tools=True, max_input=100_000, max_output=4096),
+                cap=Capability(
+                    tools=True,
+                    streaming=True,
+                    max_context_chars=100_000,
+                    provider="fake",
+                    external_recipient=False,
+                    max_output_tokens=4096,
+                ),
                 in_micro_per_1m=0,
                 out_micro_per_1m=0,
             ),
