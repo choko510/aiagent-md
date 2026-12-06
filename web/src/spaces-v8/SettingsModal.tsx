@@ -42,10 +42,16 @@ export default function SettingsModal({
   const [diagBusy, setDiagBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setTokenInput("");
+      setAuthError(null);
+      setDiagStatus(null);
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };

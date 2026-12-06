@@ -1502,6 +1502,15 @@
     display: none;
   }
 
+  .v8-app.nav-open .v8-mobile-backdrop,
+  .v8-mobile-backdrop.open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: var(--v8-dialog-backdrop, rgba(0, 0, 0, 0.55));
+    z-index: 55;
+  }
+
   .v8-home-flyout {
     left: 0;
     width: min(320px, 100vw);
@@ -1566,6 +1575,8 @@
   .v8-chan-row,
   .v8-flyout-row,
   .v8-flyout-new-btn,
+  .v8-flyout-search,
+  .v8-menu-item,
   .v8-send-btn,
   .v8-model-select,
   .v8-msg-action-btn,

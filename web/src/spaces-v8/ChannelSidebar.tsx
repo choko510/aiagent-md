@@ -1,4 +1,4 @@
-import { type FormEvent, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { ChannelSidebarProps } from "./componentContracts";
 import type { UiChannelDto } from "./contracts";
 
@@ -23,6 +23,16 @@ export default function ChannelSidebar({
 
   const createComposingRef = useRef(false);
   const renameComposingRef = useRef(false);
+
+  useEffect(() => {
+    setCreateOpen(false);
+    setNewChannelName("");
+    setCreating(false);
+    setRenamingId(null);
+    setRenameDraft("");
+    setRenamingBusy(false);
+    setErrorMsg(null);
+  }, [space.id]);
 
   const orderedChannels = useMemo(() => {
     return [...channels]

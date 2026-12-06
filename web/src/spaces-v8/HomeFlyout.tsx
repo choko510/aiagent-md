@@ -25,6 +25,7 @@ export default function HomeFlyout({
   const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<UiChatDto | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busyChatId, setBusyChatId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -60,20 +61,38 @@ export default function HomeFlyout({
   };
 
   useEffect(() => {
+    if (open && (deleteTarget !== null || renamingChatId !== null)) {
+      onPointerEnterPanel();
+    }
+  }, [open, deleteTarget, renamingChatId, onPointerEnterPanel]);
+
+  useEffect(() => {
     if (!open) {
       setMenuChatId(null);
       setRenamingChatId(null);
       setDeleteTarget(null);
+      setDeleteError(null);
       setErrorMsg(null);
       return;
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      const openDialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
+      );
+      const hasOtherModal = openDialogs.some(
+        (el) => el.dataset.testid !== "v8-delete-chat-dialog",
+      );
+      if (hasOtherModal) return;
+
       e.preventDefault();
       e.stopPropagation();
       if (deleteTarget) {
-        setDeleteTarget(null);
+        if (!busyChatId) {
+          setDeleteTarget(null);
+          setDeleteError(null);
+        }
         return;
       }
       if (renamingChatId) {
@@ -108,7 +127,7 @@ export default function HomeFlyout({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("mousedown", onPointerDown);
     };
-  }, [open, deleteTarget, renamingChatId, menuChatId, onClose]);
+  }, [open, deleteTarget, busyChatId, renamingChatId, menuChatId, onClose]);
 
   const handleRenameSubmit = async (e: FormEvent, chat: UiChatDto) => {
     e.preventDefault();
@@ -157,12 +176,12 @@ export default function HomeFlyout({
     if (!deleteTarget || busyChatId) return;
     const target = deleteTarget;
     setBusyChatId(target.id);
-    setErrorMsg(null);
+    setDeleteError(null);
     try {
       await onDeleteChat(target.id);
       setDeleteTarget(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "チャットの削除に失敗しました");
+      setDeleteError(err instanceof Error ? err.message : "チャットの削除に失敗しました");
     } finally {
       setBusyChatId(null);
     }
@@ -179,7 +198,10 @@ export default function HomeFlyout({
         inert={!open ? true : undefined}
         data-testid="v8-home-flyout"
         onMouseEnter={onPointerEnterPanel}
-        onMouseLeave={onPointerLeavePanel}
+        onMouseLeave={() => {
+          if (deleteTarget !== null || renamingChatId !== null) return;
+          onPointerLeavePanel();
+        }}
       >
         <div className="v8-flyout-head">
           <div className="v8-flyout-title-group">
@@ -404,6 +426,7 @@ export default function HomeFlyout({
                               data-testid={`v8-chat-delete-${chat.id}`}
                               onClick={() => {
                                 setMenuChatId(null);
+                                setDeleteError(null);
                                 setDeleteTarget(chat);
                               }}
                             >
@@ -424,8 +447,12 @@ export default function HomeFlyout({
       {deleteTarget && (
         <div
           className="v8-dialog-backdrop"
+          onMouseEnter={onPointerEnterPanel}
           onClick={() => {
-            if (!busyChatId) setDeleteTarget(null);
+            if (!busyChatId) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
           }}
         >
           <div
@@ -443,7 +470,10 @@ export default function HomeFlyout({
                 className="v8-icon-btn"
                 aria-label="削除確認を閉じる"
                 disabled={Boolean(busyChatId)}
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteError(null);
+                }}
               >
                 ✕
               </button>
@@ -451,13 +481,21 @@ export default function HomeFlyout({
             <p className="v8-dialog-desc">
               「{deleteTarget.title}」を個人チャット一覧から削除します。関連するタスク履歴や証跡は保持されます。
             </p>
+            {deleteError && (
+              <div className="v8-inline-error" role="alert" data-testid="v8-delete-chat-error">
+                {deleteError}
+              </div>
+            )}
             <div className="v8-dialog-foot">
               <button
                 type="button"
                 className="v8-pill-btn"
                 disabled={Boolean(busyChatId)}
                 data-testid="v8-delete-chat-cancel"
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteError(null);
+                }}
               >
                 キャンセル
               </button>
