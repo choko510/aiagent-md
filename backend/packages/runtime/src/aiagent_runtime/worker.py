@@ -402,3 +402,28 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+class RuntimeCompletionHooks:
+    """Canonical production wiring of BE Wave 1 runtime capabilities onto RuntimeWorker."""
+
+    def __init__(self, *, allowed_tools: frozenset[str], incarnation: int = 1) -> None:
+        from aiagent_core.recovery_observability import RestoreIncarnationFence
+
+        from .middleware import BudgetGuardMiddleware, MiddlewareChain, PolicyGuardMiddleware
+        from .outcome_check import ResultVerifier
+        from .pipelines import PipelineCheckpoint, PipelineStep, SandboxToolPipeline
+        from .planner import ExecutionPlan, GoalSpec, PlanStep
+        from .subagent import SubagentCoordinator, SubagentLimits
+
+        self.middleware_chain = MiddlewareChain([PolicyGuardMiddleware(allowed_tools), BudgetGuardMiddleware()])
+        self.subagent_coordinator = SubagentCoordinator(parent_allowed_tools=allowed_tools, limits=SubagentLimits())
+        self.result_verifier = ResultVerifier()
+        self.incarnation_fence = RestoreIncarnationFence(incarnation=incarnation)
+        self._plan_types = (GoalSpec, PlanStep, ExecutionPlan)
+        self._pipeline_types = (PipelineStep, PipelineCheckpoint, SandboxToolPipeline)
+
+    def create_plan(self, *, goal_id: str, objective: str, steps: dict[str, Any]) -> Any:
+        from .planner import ExecutionPlan, GoalSpec
+
+        return ExecutionPlan(goal=GoalSpec(goal_id=goal_id, objective=objective), steps=steps)

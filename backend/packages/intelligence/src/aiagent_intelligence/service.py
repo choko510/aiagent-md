@@ -833,3 +833,10 @@ class IntelligenceService:
         if row is None:
             raise IntelligenceError("RADAR_PLAN_NOT_FOUND", "radar plan not found", http_status=404)
         return row
+
+
+def build_autonomous_discovery(*, max_sources: int = 5) -> tuple[Any, Any]:
+    """Connects AutonomousDiscoveryPlanner and EventOrderingGuard to IntelligenceService."""
+    from .autonomous_radar import AutonomousDiscoveryPlanner, EventOrderingGuard
+
+    return AutonomousDiscoveryPlanner(max_sources=max_sources), EventOrderingGuard()

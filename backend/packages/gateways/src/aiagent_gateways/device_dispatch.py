@@ -516,3 +516,10 @@ class RpcDeviceDispatcher:
             return None
         rec = res.get("receipt")
         return dict(rec) if isinstance(rec, dict) else None
+
+
+def build_device_routing_and_handoff() -> tuple[Any, Any, Any]:
+    """Connects LocalCloudRouter, CrossDeviceHandoffManager, and ScreenshotRoiRequest to DeviceDispatch."""
+    from .device_routing import CrossDeviceHandoffManager, LocalCloudRouter, ScreenshotRoiRequest
+
+    return LocalCloudRouter(), CrossDeviceHandoffManager(), ScreenshotRoiRequest

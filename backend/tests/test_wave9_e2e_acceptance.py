@@ -1,4 +1,7 @@
-"""BE Wave 9 Final Vertical Acceptance Suite — E2E-01 through E2E-15 (BE-60)."""
+"""BE Wave 9 Component Regression Suite (Reclassified as COMPONENT in R1-G; real PRODUCT_E2E lives in test_r1_product_e2e_pg.py).
+
+Note: Temporary file digest checks in test_e2e_07_08 test SHA-256 verification logic only, NOT real DeckCraft binary execution.
+"""
 
 from __future__ import annotations
 

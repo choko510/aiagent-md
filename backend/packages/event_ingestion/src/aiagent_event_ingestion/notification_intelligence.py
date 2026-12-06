@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 
 class NotificationIntent(StrEnum):
@@ -146,3 +147,75 @@ class NotificationIntelligenceEngine:
 
     def flush_digest(self, *, tenant_id: str, destination_id: str) -> list[NotificationCandidate]:
         return self._digest_queues.pop(f"{tenant_id}|{destination_id}", [])
+
+
+class PostgresNotificationDigestStore:
+    """PostgreSQL-backed durable notification intelligence & digest queue (Migration 0053, R1-C)."""
+
+    def __init__(self, conn: Any, *, engine: NotificationIntelligenceEngine | None = None) -> None:
+        self._conn = conn
+        self._engine = engine or NotificationIntelligenceEngine()
+
+    def enqueue(
+        self,
+        *,
+        candidate: NotificationCandidate,
+        owner_user_id: str,
+        now_epoch: float,
+        local_hour: int,
+    ) -> NotificationDecision:
+        import uuid
+
+        dec = self._engine.evaluate(candidate, now_epoch=now_epoch, local_hour=local_hour)
+        nid = str(uuid.uuid4())
+        ins = self._conn.execute(
+            """
+            INSERT INTO agent.notification_digest_queue (
+              tenant_id, id, owner_user_id, destination_id, dedup_key, intent,
+              title, body, user_required, action, priority, suppression_reason
+            ) VALUES (
+              %s::uuid, %s::uuid, %s::uuid, %s, %s, %s,
+              %s, %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (tenant_id, destination_id, dedup_key) DO NOTHING
+            RETURNING id::text
+            """,
+            (
+                candidate.tenant_id,
+                nid,
+                owner_user_id,
+                candidate.destination_id,
+                candidate.dedup_key,
+                candidate.intent.value,
+                candidate.title,
+                candidate.body,
+                candidate.user_required,
+                dec.action.value,
+                dec.priority,
+                dec.suppression_reason,
+            ),
+        ).fetchone()
+        if ins is None and not candidate.user_required:
+            return NotificationDecision(
+                notification_id=candidate.notification_id,
+                destination_id=candidate.destination_id,
+                action=DeliveryAction.SUPPRESS,
+                priority=dec.priority,
+                suppression_reason="duplicate_in_pg_outbox",
+            )
+        return dec
+
+    def flush_pending_digest(self, *, tenant_id: str, destination_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            UPDATE agent.notification_digest_queue
+               SET flushed_at = now()
+             WHERE tenant_id = %s::uuid
+               AND destination_id = %s
+               AND action = 'defer_digest'
+               AND flushed_at IS NULL
+            RETURNING id::text, title, body, intent, priority
+            """,
+            (tenant_id, destination_id),
+        ).fetchall()
+        return [dict(r) for r in rows]

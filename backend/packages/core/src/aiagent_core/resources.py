@@ -1213,3 +1213,20 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
+
+
+def evaluate_host_admission(
+    *,
+    used_ram_mb: int,
+    cpu_pct: float,
+    queue_depth: int,
+    open_fds: int,
+    max_ram_mb: int = 4096,
+    max_queue_depth: int = 128,
+) -> tuple[bool, str]:
+    """Delegates bounded host admission checks into canonical ResourceGovernor module."""
+    from .resource_governor import HostResourceGovernor, HostTelemetry, ResourceLimits
+
+    gov = HostResourceGovernor(ResourceLimits(max_ram_mb=max_ram_mb, max_queue_depth=max_queue_depth))
+    dec = gov.admit(HostTelemetry(used_ram_mb=used_ram_mb, cpu_pct=cpu_pct, queue_depth=queue_depth, open_fds=open_fds))
+    return dec.allowed, dec.reason

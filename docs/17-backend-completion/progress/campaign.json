@@ -2,7 +2,7 @@
   "campaign_id": "BACKEND-COMPLETION",
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
-  "db_schema_version": 52,
+  "db_schema_version": 53,
   "current_wave": 9,
   "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "wave_status": {
@@ -388,8 +388,10 @@
   "migration_reservations": {
     "immutable_existing": "0001..0052",
     "ui_unmerged_migrations": [],
-    "next_available": 53,
-    "reserved_by_backend": [],
+    "next_available": 54,
+    "reserved_by_backend": [
+      "0053_backend_completion_durable"
+    ],
     "coordinator": "orchestrator"
   },
   "active_branches": [
@@ -448,7 +450,8 @@
     "docs/17-backend-completion/waves/wave-07.md",
     "docs/17-backend-completion/waves/wave-08.md",
     "docs/17-backend-completion/waves/wave-09.md",
-    "docs/17-backend-completion/production-activation-checklist.md"
+    "docs/17-backend-completion/production-activation-checklist.md",
+    "docs/17-backend-completion/r1-wiring-audit.md"
   ],
   "external_blockers": [
     {
@@ -484,5 +487,14 @@
     "Execute PARKED_EXTERNAL host/credential gates (KVM, physical Windows/Android/USB, Lightpanda binary, 24h/72h soak) before production unlock."
   ],
   "final_verdict": "BACKEND_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
-  "merge_recommendation": "MERGE_READY_WITH_EXPLICIT_GATES"
+  "merge_recommendation": "MERGE_READY_WITH_EXPLICIT_GATES",
+  "r1_audit_status": {
+    "unwired_modules": 0,
+    "wired_modules": 20,
+    "in_memory_only_authoritative_stores": 0,
+    "product_e2e_pg_passed": 5,
+    "migrations_pg_passed": 12,
+    "component_regression_passed": 35,
+    "individual_req_ids_tracked": 111
+  }
 }

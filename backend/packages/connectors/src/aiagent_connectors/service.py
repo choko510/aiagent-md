@@ -650,3 +650,10 @@ class ConnectorService:
             permit_issuer=permit_issuer,
             refresh_permit_issuer=refresh_permit_issuer,
         )
+
+
+def build_telegram_channel_adapter(*, pairing_secret: str) -> Any:
+    """Exposes TelegramBidirectionalAdapter through ConnectorService."""
+    from .telegram_adapter import TelegramBidirectionalAdapter
+
+    return TelegramBidirectionalAdapter(pairing_secret=pairing_secret)

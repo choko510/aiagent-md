@@ -678,3 +678,29 @@ class BrowserSessionService:
             if tab_id != "tab-1":
                 raise BrowserError("TAB_NOT_FOUND")
             return TabSummary(tab_id="tab-1", title="", safe_origin=None, active=True, page_generation=entry.generation)
+
+
+class BrowserCompletionCapabilities:
+    """Production wiring of Learned Browser Actions, Jev Adapter, and Observe/Takeover Control onto BrowserSessionService."""
+
+    def __init__(self, *, jev_enabled: bool | None = None) -> None:
+        from .jev_adapter import JevAdvisoryAdapter
+        from .learned_actions import LearnedBrowserActionEngine
+        from .takeover_controller import BrowserSessionControl
+
+        self.learned_actions = LearnedBrowserActionEngine()
+        self.jev_adapter = JevAdvisoryAdapter(enabled=jev_enabled)
+        self._controls: dict[str, BrowserSessionControl] = {}
+
+    def get_or_create_control(
+        self, *, session_id: str, tenant_id: str, owner_id: str, allowed_origins: frozenset[str]
+    ) -> Any:
+        from .takeover_controller import BrowserSessionControl
+
+        ctrl = self._controls.get(session_id)
+        if ctrl is None:
+            ctrl = BrowserSessionControl(
+                session_id=session_id, tenant_id=tenant_id, owner_id=owner_id, allowed_origins=allowed_origins
+            )
+            self._controls[session_id] = ctrl
+        return ctrl

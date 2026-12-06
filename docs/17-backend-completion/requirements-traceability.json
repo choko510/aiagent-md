@@ -3,7 +3,7 @@
   "generated_at": "2026-12-06T15:08:17Z",
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
-  "db_schema_version": 52,
+  "db_schema_version": 53,
   "total_spec_files": 125,
   "total_backlog_items": 62,
   "specs_inventory": [
@@ -2378,6 +2378,1817 @@
       "gap": "README.md still states '実装コードはまだありません' despite 20 implemented backend packages and 1,140 tests; synchronize without breaking UI-owned PR #149 spec-index changes.",
       "deps": [
         "BE-60"
+      ]
+    }
+  ],
+  "r1_repaired_at": "2026-12-06T15:47:36Z",
+  "total_individual_req_ids": 111,
+  "individual_requirements": [
+    {
+      "spec_id": "00-foundation/acceptance-scenarios",
+      "spec_path": "docs/00-foundation/acceptance-scenarios.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "BLO-T01",
+        "OFF-T01",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "00-foundation/feature-expansion-2026-10",
+      "spec_path": "docs/00-foundation/feature-expansion-2026-10.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "00-foundation/spec-index",
+      "spec_path": "docs/00-foundation/spec-index.md",
+      "req_id": "LDC-REQ-01",
+      "related_test_ids": [
+        "BLO-T01",
+        "LDC-T01",
+        "OFF-T01",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "00-foundation/spec-index",
+      "spec_path": "docs/00-foundation/spec-index.md",
+      "req_id": "REQ-01",
+      "related_test_ids": [
+        "BLO-T01",
+        "LDC-T01",
+        "OFF-T01",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "00-foundation/spec-index",
+      "spec_path": "docs/00-foundation/spec-index.md",
+      "req_id": "REQ-19",
+      "related_test_ids": [
+        "BLO-T01",
+        "LDC-T01",
+        "OFF-T01",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "01-contracts/core-domain-models",
+      "spec_path": "docs/01-contracts/core-domain-models.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T21",
+        "DOM-T01",
+        "DOM-T02",
+        "DOM-T03",
+        "DOM-T04",
+        "DOM-T05",
+        "DOM-T06",
+        "DOM-T07",
+        "DOM-T08",
+        "DOM-T09"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/agent-loop",
+      "spec_path": "docs/02-runtime/agent-loop.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T01",
+        "ACM-T21",
+        "LOOP-T01",
+        "LOOP-T02",
+        "LOOP-T03",
+        "LOOP-T04",
+        "LOOP-T06",
+        "LOOP-T08",
+        "LOOP-T09",
+        "LOOP-T10"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/context-manager-and-compaction",
+      "spec_path": "docs/02-runtime/context-manager-and-compaction.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T01",
+        "ACM-T02",
+        "ACM-T03",
+        "ACM-T04",
+        "ACM-T05",
+        "ACM-T06",
+        "ACM-T07",
+        "ACM-T08",
+        "ACM-T09",
+        "ACM-T10"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/goal-and-planner",
+      "spec_path": "docs/02-runtime/goal-and-planner.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T21",
+        "GPL-T10",
+        "GPL-T99",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/model-router",
+      "spec_path": "docs/02-runtime/model-router.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T22",
+        "EXP-T01",
+        "MRT-T01",
+        "MRT-T02",
+        "MRT-T03",
+        "MRT-T04",
+        "MRT-T05",
+        "MRT-T06",
+        "MRT-T07",
+        "MRT-T08"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/result-verifier",
+      "spec_path": "docs/02-runtime/result-verifier.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "RVF-T10",
+        "RVF-T99",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/runtime-host-and-session",
+      "spec_path": "docs/02-runtime/runtime-host-and-session.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "PYRT-T15",
+        "RHOST-T01",
+        "RHOST-T02",
+        "RHOST-T03",
+        "RHOST-T04",
+        "RHOST-T05",
+        "RHOST-T06",
+        "RHOST-T07",
+        "RHOST-T08",
+        "RHOST-T09"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/subagent-delegation",
+      "spec_path": "docs/02-runtime/subagent-delegation.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T05",
+        "OPT-T18",
+        "PYRT-T09",
+        "REV-T01",
+        "SUB-T01",
+        "SUB-T02",
+        "SUB-T03",
+        "SUB-T04",
+        "SUB-T05",
+        "SUB-T06"
+      ]
+    },
+    {
+      "spec_id": "02-runtime/task-run-manager",
+      "spec_path": "docs/02-runtime/task-run-manager.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "TEST-ID",
+        "TRM-T01",
+        "TRM-T02",
+        "TRM-T03",
+        "TRM-T04",
+        "TRM-T05",
+        "TRM-T06",
+        "TRM-T07",
+        "TRM-T08",
+        "TRM-T09"
+      ]
+    },
+    {
+      "spec_id": "03-tools/tool-execution-gateway",
+      "spec_path": "docs/03-tools/tool-execution-gateway.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "EXEC-T13",
+        "GW-T01",
+        "GW-T02",
+        "GW-T03",
+        "GW-T04",
+        "GW-T05",
+        "GW-T06",
+        "GW-T07",
+        "GW-T08",
+        "GW-T09"
+      ]
+    },
+    {
+      "spec_id": "03-tools/tool-registry-and-discovery",
+      "spec_path": "docs/03-tools/tool-registry-and-discovery.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "TEST-ID",
+        "TRD-T01",
+        "TRD-T02",
+        "TRD-T03",
+        "TRD-T04",
+        "TRD-T05",
+        "TRD-T06",
+        "TRD-T07",
+        "TRD-T08",
+        "TRD-T09"
+      ]
+    },
+    {
+      "spec_id": "04-web-browser/browser-session-manager",
+      "spec_path": "docs/04-web-browser/browser-session-manager.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "BLO-T13",
+        "BSESS-T01",
+        "BSESS-T02",
+        "BSESS-T03",
+        "BSESS-T04",
+        "BSESS-T05",
+        "BSESS-T06",
+        "BSESS-T07",
+        "BSESS-T08",
+        "BSESS-T09"
+      ]
+    },
+    {
+      "spec_id": "04-web-browser/http-fetch",
+      "spec_path": "docs/04-web-browser/http-fetch.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "FETCH-T01",
+        "FETCH-T02",
+        "FETCH-T03",
+        "FETCH-T04",
+        "FETCH-T05",
+        "FETCH-T06",
+        "FETCH-T07",
+        "FETCH-T08",
+        "FETCH-T09",
+        "FETCH-T10"
+      ]
+    },
+    {
+      "spec_id": "04-web-browser/lightpanda-adapter",
+      "spec_path": "docs/04-web-browser/lightpanda-adapter.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "LP-T01",
+        "LP-T02",
+        "LP-T03",
+        "LP-T04",
+        "LP-T05",
+        "LP-T06",
+        "LP-T07",
+        "LP-T08",
+        "LP-T09",
+        "LP-T10"
+      ]
+    },
+    {
+      "spec_id": "04-web-browser/scrapling-sidecar",
+      "spec_path": "docs/04-web-browser/scrapling-sidecar.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "SCR-T01",
+        "SCR-T02",
+        "SCR-T03",
+        "SCR-T04",
+        "SCR-T05",
+        "SCR-T06",
+        "SCR-T07",
+        "SCR-T08",
+        "SCR-T09",
+        "SCR-T10"
+      ]
+    },
+    {
+      "spec_id": "04-web-browser/search-router",
+      "spec_path": "docs/04-web-browser/search-router.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "07-automation/scheduler-and-recurring-tasks",
+      "spec_path": "docs/07-automation/scheduler-and-recurring-tasks.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "SCH-T01",
+        "SCH-T02",
+        "SCH-T03",
+        "SCH-T04",
+        "SCH-T05",
+        "SCH-T06",
+        "SCH-T07",
+        "SCH-T08",
+        "SCH-T09",
+        "SCH-T10"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/approval-and-browser-takeover-ui",
+      "spec_path": "docs/08-interfaces/approval-and-browser-takeover-ui.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "BLO-T01",
+        "HITL-T01",
+        "HITL-T02",
+        "HITL-T03",
+        "HITL-T04",
+        "HITL-T05",
+        "HITL-T06",
+        "HITL-T07",
+        "HITL-T08",
+        "HITL-T09"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/channel-adapters-telegram",
+      "spec_path": "docs/08-interfaces/channel-adapters-telegram.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "TEST-ID",
+        "TG-T01",
+        "TG-T02",
+        "TG-T03",
+        "TG-T04",
+        "TG-T05",
+        "TG-T06",
+        "TG-T07",
+        "TG-T08",
+        "TG-T09"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/extension-marketplace",
+      "spec_path": "docs/08-interfaces/extension-marketplace.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "MKT-T01",
+        "MKT-T02",
+        "MKT-T03",
+        "MKT-T04",
+        "MKT-T05",
+        "MKT-T06",
+        "MKT-T07",
+        "MKT-T08",
+        "MKT-T09",
+        "MKT-T10"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/realtime-events",
+      "spec_path": "docs/08-interfaces/realtime-events.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "BLO-T03",
+        "SSE-T01",
+        "SSE-T02",
+        "SSE-T03",
+        "SSE-T04",
+        "SSE-T05",
+        "SSE-T06",
+        "SSE-T07",
+        "SSE-T08",
+        "SSE-T09"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/rest-api",
+      "spec_path": "docs/08-interfaces/rest-api.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "BLO-T01",
+        "CAM-T05",
+        "OFF-T01",
+        "REST-T01",
+        "REST-T02",
+        "REST-T03",
+        "REST-T04",
+        "REST-T05",
+        "REST-T06",
+        "REST-T07"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/task-and-watch-dashboard",
+      "spec_path": "docs/08-interfaces/task-and-watch-dashboard.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T02",
+        "ACM-T21",
+        "BLO-T01",
+        "DASH-T01",
+        "DASH-T02",
+        "DASH-T03",
+        "DASH-T04",
+        "DASH-T05",
+        "DASH-T06",
+        "DASH-T07"
+      ]
+    },
+    {
+      "spec_id": "08-interfaces/web-chat-interface",
+      "spec_path": "docs/08-interfaces/web-chat-interface.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "CHATUI-T01",
+        "CHATUI-T02",
+        "CHATUI-T03",
+        "CHATUI-T04",
+        "CHATUI-T05",
+        "CHATUI-T06",
+        "CHATUI-T07",
+        "CHATUI-T08",
+        "CHATUI-T09",
+        "CHATUI-T10"
+      ]
+    },
+    {
+      "spec_id": "10-infrastructure/database-schema-and-migrations",
+      "spec_path": "docs/10-infrastructure/database-schema-and-migrations.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T08",
+        "ACM-T22",
+        "DB-T001",
+        "DB-T002",
+        "DB-T003",
+        "DB-T004",
+        "DB-T005",
+        "DB-T006",
+        "DB-T007",
+        "DB-T008"
+      ]
+    },
+    {
+      "spec_id": "10-infrastructure/observability-and-cost-tracing",
+      "spec_path": "docs/10-infrastructure/observability-and-cost-tracing.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T01",
+        "OBS-T01",
+        "OBS-T02",
+        "OBS-T03",
+        "OBS-T04",
+        "OBS-T05",
+        "OBS-T06",
+        "OBS-T07",
+        "OBS-T08",
+        "OBS-T09"
+      ]
+    },
+    {
+      "spec_id": "11-qa/benchmark-and-release-gates",
+      "spec_path": "docs/11-qa/benchmark-and-release-gates.md",
+      "req_id": "REQ-01",
+      "related_test_ids": [
+        "ACM-T21",
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T13",
+        "CAM-T01",
+        "DEV-T01",
+        "DEV-T02",
+        "DEV-T03",
+        "DEV-T04",
+        "FF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/benchmark-and-release-gates",
+      "spec_path": "docs/11-qa/benchmark-and-release-gates.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T21",
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T13",
+        "CAM-T01",
+        "DEV-T01",
+        "DEV-T02",
+        "DEV-T03",
+        "DEV-T04",
+        "FF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-02",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-03",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-05",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-06",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-07",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-08",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-10",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "DEV-REQ-11",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/end-to-end-acceptance",
+      "spec_path": "docs/11-qa/end-to-end-acceptance.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "BLD-T09",
+        "BLO-T01",
+        "BLO-T06",
+        "CAM-T12",
+        "DB-T01",
+        "DES-T07",
+        "DEV-T01",
+        "DOM-T01",
+        "FF-T07",
+        "OFF-T01"
+      ]
+    },
+    {
+      "spec_id": "11-qa/fault-injection-and-concurrency",
+      "spec_path": "docs/11-qa/fault-injection-and-concurrency.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "AUD-T01",
+        "AUD-T02",
+        "AUD-T03",
+        "AUD-T04",
+        "AUD-T05",
+        "AUD-T06",
+        "AUD-T07",
+        "AUD-T08",
+        "FT-T01",
+        "FT-T02"
+      ]
+    },
+    {
+      "spec_id": "11-qa/test-harness-and-fixtures",
+      "spec_path": "docs/11-qa/test-harness-and-fixtures.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "ACM-T01",
+        "ACM-T21",
+        "ACM-T36",
+        "PYRT-T00",
+        "TEST-ID"
+      ]
+    },
+    {
+      "spec_id": "14-adaptive-experience/feedback-learning",
+      "spec_path": "docs/14-adaptive-experience/feedback-learning.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "FBL-T01",
+        "FBL-T02",
+        "FBL-T03",
+        "FBL-T04",
+        "FBL-T05",
+        "FBL-T06",
+        "FBL-T07",
+        "FBL-T08",
+        "FBL-T09",
+        "FBL-T10"
+      ]
+    },
+    {
+      "spec_id": "14-adaptive-experience/learned-browser-actions",
+      "spec_path": "docs/14-adaptive-experience/learned-browser-actions.md",
+      "req_id": "REQ-ID",
+      "related_test_ids": [
+        "LBA-T01",
+        "LBA-T02",
+        "LBA-T03",
+        "LBA-T04",
+        "LBA-T05",
+        "LBA-T06",
+        "LBA-T07",
+        "LBA-T08",
+        "LBA-T09",
+        "LBA-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/README",
+      "spec_path": "docs/16-app-development/README.md",
+      "req_id": "LDC-REQ-17",
+      "related_test_ids": [
+        "LDC-T17"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-01",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-02",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-03",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-04",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-05",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-06",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-07",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-08",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-09",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-10",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-11",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-12",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-13",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-14",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-15",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-16",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-17",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "DEV-REQ-18",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "REQ-01",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/acceptance-and-rollout",
+      "spec_path": "docs/16-app-development/acceptance-and-rollout.md",
+      "req_id": "REQ-19",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T04",
+        "BLD-T06",
+        "BLD-T09",
+        "CAM-T01",
+        "CAM-T02",
+        "CAM-T12",
+        "CAM-T17",
+        "CAM-T19",
+        "DB-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-01",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-19",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-20",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-21",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-22",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-23",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-24",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-25",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-26",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/advanced-development-acceptance",
+      "spec_path": "docs/16-app-development/advanced-development-acceptance.md",
+      "req_id": "DEV-REQ-27",
+      "related_test_ids": [
+        "ATS-T01",
+        "CIN-T01",
+        "ENV-T01",
+        "PAT-T01",
+        "PERF-T01",
+        "PRG-T01",
+        "RPL-T01",
+        "RPLR-T01",
+        "XRP-T01"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/build-preview-release",
+      "spec_path": "docs/16-app-development/build-preview-release.md",
+      "req_id": "DEV-REQ-07",
+      "related_test_ids": [
+        "BLD-T01",
+        "BLD-T02",
+        "BLD-T03",
+        "BLD-T04",
+        "BLD-T05",
+        "BLD-T06",
+        "BLD-T07",
+        "BLD-T08",
+        "BLD-T09",
+        "BLD-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-01",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-02",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-03",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-04",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-05",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-06",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-07",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-08",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-09",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-10",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-11",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-12",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-13",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-14",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-15",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-16",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-17",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-18",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-19",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-20",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-21",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-22",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-23",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-24",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-25",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-26",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-27",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-28",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-29",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-30",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-31",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "LDC-REQ-32",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
+      ]
+    },
+    {
+      "spec_id": "16-app-development/local-device-rust-client",
+      "spec_path": "docs/16-app-development/local-device-rust-client.md",
+      "req_id": "REQ-01",
+      "related_test_ids": [
+        "LDC-T01",
+        "LDC-T02",
+        "LDC-T03",
+        "LDC-T04",
+        "LDC-T05",
+        "LDC-T06",
+        "LDC-T07",
+        "LDC-T08",
+        "LDC-T09",
+        "LDC-T10"
       ]
     }
   ]
