@@ -136,6 +136,25 @@ export default function CustomizationStudioModal({
   }, [open, onClose]);
 
   useEffect(() => {
+    if (!authenticated) {
+      setPackageKind("client-theme");
+      setTitle("");
+      setPrompt("");
+      setSelectedCaps(["read_channel_summary"]);
+      setGenResult(null);
+      setPreviewTarget(null);
+      setContrastAudit(null);
+      setSpaceProposal(null);
+      setRollbackKind("client-theme");
+      setRollbackReauth(false);
+      setExportBundle(null);
+      setBusy(false);
+      setStudioError(null);
+      setStudioNotice(null);
+    }
+  }, [authenticated]);
+
+  useEffect(() => {
     if (!open) {
       setStudioError(null);
       setStudioNotice(null);
@@ -192,7 +211,11 @@ export default function CustomizationStudioModal({
       });
       setContrastAudit(null);
       await onRefreshStudio();
-      setStudioNotice(`生成完了 (${res.status}) · repairAttempts=${res.repairAttempts}`);
+      if (res.status === "REJECTED") {
+        setStudioError(`生成が拒否されました (${res.status}) · repairAttempts=${res.repairAttempts}`);
+      } else {
+        setStudioNotice(`生成完了 (${res.status}) · repairAttempts=${res.repairAttempts}`);
+      }
     } catch (err) {
       setStudioError(formatErr(err));
     } finally {

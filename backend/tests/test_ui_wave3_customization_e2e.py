@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import os
 import secrets
 import socket
 import threading
@@ -252,12 +253,17 @@ def test_wave3_customization_studio_e2e() -> None:
                 await page.get_by_test_id("v8-studio-preview-sandbox").wait_for(timeout=10000)
 
                 ui3b_merged = await _is_ui3b_merged(page)
+                allow_stub = os.environ.get("ALLOW_UI3B_STUB") == "1"
+                assert ui3b_merged or allow_stub, (
+                    "PreviewSandbox stub detected; set ALLOW_UI3B_STUB=1 only for pre-merge standalone UI3-C checks"
+                )
                 if ui3b_merged:
                     await (
                         page.get_by_test_id("v8-studio-contrast-summary")
                         .get_by_text("WCAG AA PASS")
                         .wait_for(timeout=10000)
                     )
+                    await page.get_by_test_id("v8-preview-audit").wait_for(timeout=10000)
 
                 theme_releases = studio_store.list_releases(scope_a, package_kind="client-theme")
                 assert len(theme_releases) == 1
@@ -275,10 +281,15 @@ def test_wave3_customization_studio_e2e() -> None:
                 await page.get_by_test_id("v8-studio-preview-sandbox").wait_for(timeout=10000)
 
                 if ui3b_merged:
-                    sandbox_btn = page.get_by_test_id("v8-studio-preview-sandbox").locator("button").first
-                    if await sandbox_btn.count() > 0:
-                        await sandbox_btn.click()
-                        await page.get_by_test_id("v8-preview-blocked-effect").wait_for(timeout=10000)
+                    stage = page.get_by_test_id("v8-preview-stage")
+                    sandbox_btn = (
+                        stage.locator("button").first
+                        if await stage.count() > 0
+                        else page.get_by_test_id("v8-studio-preview-sandbox").locator("button").first
+                    )
+                    assert await sandbox_btn.count() > 0, "Expected interactive button inside PreviewSandbox"
+                    await sandbox_btn.click()
+                    await page.get_by_test_id("v8-preview-blocked-effect").wait_for(timeout=10000)
 
                 preview_requests = request_log[req_mark:]
                 side_effect_hits = [
@@ -329,7 +340,7 @@ def test_wave3_customization_studio_e2e() -> None:
                         await page.get_by_test_id("v8-shell-root").get_attribute("data-theme-id")
                         == theme_releases[0]["extensionId"]
                     )
-                    lkg_raw = await page.evaluate("localStorage.getItem('aiagent.v8.studio.lkg.v1')")
+                    lkg_raw = await page.evaluate("localStorage.getItem('aiagent.v8.studio.lkg.v1.record')")
                     assert lkg_raw is not None
                     lkg_json = json.loads(lkg_raw)
                     assert lkg_json.get("lkgReleaseId") == theme_id_1
@@ -368,7 +379,7 @@ def test_wave3_customization_studio_e2e() -> None:
                 if ui3b_merged:
                     await page.evaluate(
                         """(badId) => {
-                          const key = 'aiagent.v8.studio.lkg.v1';
+                          const key = 'aiagent.v8.studio.lkg.v1.record';
                           const raw = localStorage.getItem(key);
                           const rec = raw ? JSON.parse(raw) : { schemaVersion: 1, revocationEpoch: 1, quarantinedReleaseIds: [] };
                           rec.attemptingReleaseId = badId;
@@ -523,6 +534,22 @@ def test_wave3_customization_studio_e2e() -> None:
                 await page.get_by_test_id("v8-composer-input").fill("/ui-reply Progress status summary")
                 await page.get_by_test_id("v8-composer-send").click()
                 await page.locator("[data-testid^='v8-msg-surface-']").first.wait_for(timeout=10000)
+
+                # 8) V8-T12: Logout -> login purges CustomizationStudioModal internal state cleanly
+                await page.get_by_test_id("v8-trusted-logout-btn").click()
+                await page.get_by_test_id("v8-auth-gate").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-login-token-input").fill(owner_a["token"])
+                await page.get_by_test_id("v8-login-submit-btn").click()
+                await page.get_by_test_id("v8-auth-status-badge").get_by_text("AUTHENTICATED").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-trusted-studio-btn").click()
+                await studio_modal.wait_for(timeout=10000)
+                assert await page.get_by_test_id("v8-studio-title").input_value() == ""
+                assert await page.get_by_test_id("v8-studio-prompt").input_value() == ""
+                assert await page.get_by_test_id("v8-studio-repair-badge").count() == 0
+                assert await page.get_by_test_id("v8-studio-space-proposal-result").count() == 0
+                assert await page.get_by_test_id("v8-studio-preview-sandbox").count() == 0
+                assert "artifactSha256" not in await page.get_by_test_id("v8-studio-export-output").inner_text()
+                await page.get_by_test_id("v8-studio-close").click()
 
                 assert page_errors == [], f"Unexpected browser pageerrors: {page_errors}"
             finally:

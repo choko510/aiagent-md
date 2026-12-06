@@ -186,6 +186,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
   // Epochs & upload tracking refs
   const authEpochRef = useRef(0);
+  const [authEpoch, setAuthEpoch] = useState(0);
   const uploadFilesRef = useRef<Map<string, File>>(new Map());
   const uploadAbortRef = useRef<Map<string, AbortController>>(new Map());
   const initialDeepLinkRef = useRef(readInitialDeepLink());
@@ -286,6 +287,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   // Complete cache/draft/state/SSE/ObjectURL purge on logout or account/tenant/workspace switch (V8-T12)
   const purgeAllClientState = useCallback(() => {
     authEpochRef.current += 1;
+    setAuthEpoch((e) => e + 1);
     chatsFetchSeqRef.current += 1;
     messagesFetchSeqRef.current += 1;
     deepLinkAppliedRef.current = false;
@@ -483,19 +485,17 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       if (sessionRef.current?.authenticated && activeCustomId) {
         void disableStudioRelease(apiFetch, activeCustomId)
           .then(() => refreshStudio())
-          .catch(() => undefined);
+          .catch((err) => {
+            setBannerMsg(
+              `カスタムテーマ無効化に失敗しました: ${
+                err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err)
+              }`,
+            );
+          });
       }
     },
     [a11yPrefs, apiFetch, refreshStudio, studioState?.activeThemeRelease?.id],
   );
-
-  const handleCycleTheme = useCallback(() => {
-    const idx = BUILTIN_THEME_LIST.findIndex((t) => t.id === safeSession.themeResult.theme.id);
-    const next = BUILTIN_THEME_LIST[(idx + 1) % BUILTIN_THEME_LIST.length];
-    if (next && BUILTIN_THEME_LIST.some((t) => t.id === next.id)) {
-      handleSelectTheme(next.id as BuiltInThemeId);
-    }
-  }, [handleSelectTheme, safeSession.themeResult.theme.id]);
 
   const handleEmergencyReset = useCallback(() => {
     const reset = performEmergencyReset({ accessibility: a11yPrefs });
@@ -709,6 +709,18 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   );
   const effectiveRecoveryBanner = studioThemeReconciled?.banner ?? safeSession.recoveryBanner;
 
+  const handleCycleTheme = useCallback(() => {
+    const curTheme = effectiveThemeResult.theme;
+    let idx = BUILTIN_THEME_LIST.findIndex((t) => t.id === curTheme.id);
+    if (idx < 0) {
+      idx = BUILTIN_THEME_LIST.findIndex((t) => t.base === curTheme.base);
+    }
+    const next = BUILTIN_THEME_LIST[(Math.max(0, idx) + 1) % BUILTIN_THEME_LIST.length];
+    if (next && BUILTIN_THEME_LIST.some((t) => t.id === next.id)) {
+      handleSelectTheme(next.id as BuiltInThemeId);
+    }
+  }, [effectiveThemeResult.theme, handleSelectTheme]);
+
   useEffect(() => {
     if (!session?.authenticated || !studioThemeReconciled?.quarantinedReleaseId) return;
     const qId = studioThemeReconciled.quarantinedReleaseId;
@@ -719,7 +731,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       reason: studioThemeReconciled.faultReason ?? "Crash loop or invalid studio theme quarantined",
     })
       .then(() => refreshStudio())
-      .catch(() => undefined);
+      .catch((err) => {
+        setBannerMsg(
+          `テーマ隔離の報告に失敗しました: ${
+            err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err)
+          }`,
+        );
+      });
   }, [
     session?.authenticated,
     studioThemeReconciled?.quarantinedReleaseId,
@@ -732,6 +750,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     if (
       !session?.authenticated ||
       effectiveSafeMode ||
+      emergencyStudioDisabled ||
       !studioThemeReconciled?.activeReleaseId ||
       studioThemeReconciled.quarantinedReleaseId
     ) {
@@ -744,6 +763,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   }, [
     session?.authenticated,
     effectiveSafeMode,
+    emergencyStudioDisabled,
     studioThemeReconciled?.activeReleaseId,
     studioThemeReconciled?.quarantinedReleaseId,
   ]);
@@ -756,7 +776,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         reason,
       })
         .then(() => refreshStudio())
-        .catch(() => undefined);
+        .catch((err) => {
+          setBannerMsg(
+            `ウィジェット隔離の報告に失敗しました: ${
+              err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err)
+            }`,
+          );
+        });
     },
     [apiFetch, refreshStudio],
   );
@@ -1432,15 +1458,15 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           type="button"
           className="v8-rail-util"
           data-testid="v8-rail-theme-cycle"
-          aria-label={`テーマ切替 (現在: ${safeSession.themeResult.theme.name})`}
-          title={`テーマ切替 (${safeSession.themeResult.theme.name})`}
+          aria-label={`テーマ切替 (現在: ${effectiveThemeResult.theme.name})`}
+          title={`テーマ切替 (${effectiveThemeResult.theme.name})`}
           onClick={handleCycleTheme}
         >
-          {safeSession.themeResult.theme.base === "light"
+          {effectiveThemeResult.theme.base === "light"
             ? "☀"
-            : safeSession.themeResult.theme.base === "oled"
+            : effectiveThemeResult.theme.base === "oled"
               ? "●"
-              : safeSession.themeResult.theme.base === "high_contrast"
+              : effectiveThemeResult.theme.base === "high_contrast"
                 ? "◐"
                 : "☾"}
         </button>
@@ -2117,6 +2143,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
       {/* AI Customization Studio & Marketplace Lifecycle Modal */}
       <CustomizationStudioModal
+        key={`studio-${authEpoch}:${session?.tenantId ?? ""}:${session?.userId ?? ""}:${session?.workspaceId ?? ""}`}
         open={studioOpen}
         authenticated={Boolean(session?.authenticated)}
         apiFetch={apiFetch}
