@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/choko510/aiagent-md/contracts/ui/v1/theme.schema.json",
+  "title": "ThemeManifestV1",
+  "description": "Theme manifest v1 contract (Provisional v1). Enforces semantic hex tokens, opaque built-in/artifact asset refs, and Protected Shell invariants.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "base",
+    "colors",
+    "radii",
+    "spacing",
+    "typography",
+    "density",
+    "motion",
+    "opacity",
+    "protectedShell"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "base": {
+      "type": "string",
+      "enum": ["dark", "light", "oled", "high_contrast"]
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "background",
+        "surface",
+        "elevated",
+        "rail",
+        "hover",
+        "selected",
+        "border",
+        "text",
+        "muted",
+        "accent",
+        "accentSolid",
+        "onAccent",
+        "success",
+        "warning",
+        "danger",
+        "info",
+        "focus",
+        "selection"
+      ],
+      "properties": {
+        "background": { "$ref": "#/$defs/OpaqueHexColor" },
+        "surface": { "$ref": "#/$defs/OpaqueHexColor" },
+        "elevated": { "$ref": "#/$defs/OpaqueHexColor" },
+        "rail": { "$ref": "#/$defs/OpaqueHexColor" },
+        "hover": { "$ref": "#/$defs/HexColor" },
+        "selected": { "$ref": "#/$defs/HexColor" },
+        "border": { "$ref": "#/$defs/HexColor" },
+        "text": { "$ref": "#/$defs/OpaqueHexColor" },
+        "muted": { "$ref": "#/$defs/OpaqueHexColor" },
+        "accent": { "$ref": "#/$defs/OpaqueHexColor" },
+        "accentSolid": { "$ref": "#/$defs/OpaqueHexColor" },
+        "onAccent": { "$ref": "#/$defs/OpaqueHexColor" },
+        "success": { "$ref": "#/$defs/OpaqueHexColor" },
+        "warning": { "$ref": "#/$defs/OpaqueHexColor" },
+        "danger": { "$ref": "#/$defs/OpaqueHexColor" },
+        "info": { "$ref": "#/$defs/OpaqueHexColor" },
+        "focus": { "$ref": "#/$defs/OpaqueHexColor" },
+        "selection": { "$ref": "#/$defs/HexColor" }
+      }
+    },
+    "radii": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["none", "badge", "indicator", "control", "chip", "card", "composer", "dialog"],
+      "properties": {
+        "none": { "$ref": "#/$defs/NonNegativeRadius" },
+        "badge": { "$ref": "#/$defs/NonNegativeRadius" },
+        "indicator": { "$ref": "#/$defs/NonNegativeRadius" },
+        "control": { "$ref": "#/$defs/NonNegativeRadius" },
+        "chip": { "$ref": "#/$defs/NonNegativeRadius" },
+        "card": { "$ref": "#/$defs/NonNegativeRadius" },
+        "composer": { "$ref": "#/$defs/NonNegativeRadius" },
+        "glyph": { "$ref": "#/$defs/NonNegativeRadius" },
+        "spaceActive": { "$ref": "#/$defs/NonNegativeRadius" },
+        "dialog": { "$ref": "#/$defs/NonNegativeRadius" },
+        "avatar": { "$ref": "#/$defs/NonNegativeRadius" },
+        "threadAvatar": { "$ref": "#/$defs/NonNegativeRadius" },
+        "composerWelcome": { "$ref": "#/$defs/NonNegativeRadius" },
+        "spaceIdle": { "$ref": "#/$defs/NonNegativeRadius" }
+      }
+    },
+    "spacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["xxs", "xs", "sm", "md", "lg", "xl", "xxl"],
+      "properties": {
+        "xxs": { "$ref": "#/$defs/SpacingPx" },
+        "xs": { "$ref": "#/$defs/SpacingPx" },
+        "sm": { "$ref": "#/$defs/SpacingPx" },
+        "md": { "$ref": "#/$defs/SpacingPx" },
+        "lg": { "$ref": "#/$defs/SpacingPx" },
+        "xl": { "$ref": "#/$defs/SpacingPx" },
+        "xxl": { "$ref": "#/$defs/SpacingPx" }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fontFamily", "baseFontSizePx", "baseLineHeight"],
+      "properties": {
+        "fontFamily": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "baseFontSizePx": {
+          "type": "number",
+          "minimum": 12,
+          "maximum": 24
+        },
+        "baseLineHeight": {
+          "type": "number",
+          "minimum": 1.2,
+          "maximum": 2.5
+        }
+      }
+    },
+    "density": {
+      "type": "string",
+      "enum": ["compact", "comfortable", "spacious"]
+    },
+    "motion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reducedMotion", "transitionMs", "toastDurationMs"],
+      "properties": {
+        "reducedMotion": { "type": "boolean" },
+        "transitionMs": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "toastDurationMs": { "type": "integer", "minimum": 500, "maximum": 10000 }
+      }
+    },
+    "opacity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface", "elevated", "backdrop", "disabled"],
+      "properties": {
+        "surface": { "type": "number", "minimum": 0.85, "maximum": 1.0 },
+        "elevated": { "type": "number", "minimum": 0.9, "maximum": 1.0 },
+        "backdrop": { "type": "number", "minimum": 0.2, "maximum": 0.95 },
+        "disabled": { "type": "number", "minimum": 0.35, "maximum": 0.85 }
+      }
+    },
+    "assetRefs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^(builtin|artifact):[A-Za-z0-9._:/@-]{1,200}$"
+      },
+      "maxProperties": 32
+    },
+    "protectedShell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "minTextContrastRatio",
+        "minFocusOutlineWidthPx",
+        "minProtectedButtonFontSizePx",
+        "minProtectedButtonOpacity",
+        "allowHideApprovalOrStop",
+        "allowMutateLayoutShell"
+      ],
+      "properties": {
+        "minTextContrastRatio": { "type": "number", "minimum": 4.5, "maximum": 21.0 },
+        "minFocusOutlineWidthPx": { "type": "number", "minimum": 2, "maximum": 8 },
+        "minProtectedButtonFontSizePx": { "type": "number", "minimum": 12, "maximum": 32 },
+        "minProtectedButtonOpacity": { "type": "number", "minimum": 1.0, "maximum": 1.0 },
+        "allowHideApprovalOrStop": { "type": "boolean", "const": false },
+        "allowMutateLayoutShell": { "type": "boolean", "const": false }
+      }
+    }
+  },
+  "$defs": {
+    "OpaqueHexColor": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+    },
+    "NonNegativeRadius": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 64
+    },
+    "SpacingPx": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 128
+    }
+  }
+}
