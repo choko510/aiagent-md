@@ -50,6 +50,8 @@
       "branch": "integration/ui-wave2-product-client",
       "base_sha": "8368d5f057f8a8e98dfdc55e5529c315de94f84c",
       "accepted_code_head": "62b88582f1a924729a9c42e79ce8674b8ff48c2a",
+      "accepted_head": "9a55647be257c3c0c1ec6e10e6138b51530bd7f4",
+      "pr_number": 164,
       "status": "PASS_LOCAL_PENDING_PG_CI",
       "tasks": {
         "UI2-A": { "branch": "feat/ui2-a-spaces-backend-sse", "sha": "ecf4eb44b50797708bcb652f4d839cc5d0a5513c", "status": "PASS", "repair_rounds": 1 },

@@ -17,8 +17,8 @@
 |---|---|---|---|---|---|---|
 | Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | `7245bedacc332b10d01ba71902835e431fca0e89` | [#160](https://github.com/choko510/aiagent-md/pull/160) | `POC_READY_WITH_EXTERNAL_GATES` | React DOM 主系 + Windows egui(glow) 実験候補; iOS/Android/WASM PARKED_EXTERNAL |
 | Wave 1 | `integration/ui-wave1-ui-engine` | `7245bedacc332b10d01ba71902835e431fca0e89` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | [#161](https://github.com/choko510/aiagent-md/pull/161) | `PASS` | Canonical IR v1 / React & egui 19種カタログ / Safe-Start / パリティ全通過 |
-| Wave 2 | `integration/ui-wave2-product-client` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | `62b88582f1a924729a9c42e79ce8674b8ff48c2a` | Pending PR creation | `PASS_LOCAL_PENDING_PG_CI` | 実Backend接続 Spaces V8 Client (`0053` 追加、28 passed / 3 PG-skipped) |
-| Wave 3 | `integration/ui-wave3-customization` | `62b88582f1a924729a9c42e79ce8674b8ff48c2a` | TBD | TBD | `IN_PROGRESS` | AI Customization Studio (Tier 0/1) |
+| Wave 2 | `integration/ui-wave2-product-client` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` (code `62b88582`) | [#164](https://github.com/choko510/aiagent-md/pull/164) | `PASS_LOCAL_PENDING_PG_CI` | 実Backend接続 Spaces V8 Client (`0053` 追加、28 passed / 3 PG-skipped) |
+| Wave 3 | `integration/ui-wave3-customization` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` | TBD | TBD | `IN_PROGRESS` | AI Customization Studio (Tier 0/1) |
 | Wave 4 | `integration/ui-wave4-cross-platform` | TBD | TBD | TBD | `PENDING` | Cross-Platform Packaging / Optimization / Final PR |
 
 ## 現在の次アクション
