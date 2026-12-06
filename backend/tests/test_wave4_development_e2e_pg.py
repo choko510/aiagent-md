@@ -1008,7 +1008,8 @@ def _run_dev_e2e_pg(
         assert cyc["commitSha"] == final_head
         assert cyc["taskId"] == task_id
         assert cyc["runId"] == run_id
-        assert len(cyc["reviews"]) == 6
+        assert cyc["roundNumber"] == 2
+        assert len(cyc["reviews"]) == 3
 
         task_resp = client.get(f"/v1/tasks/{task_id}", headers=hdr)
         assert task_resp.status_code == 200, task_resp.text
