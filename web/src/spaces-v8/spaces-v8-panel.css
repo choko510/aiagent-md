@@ -1,0 +1,344 @@
+/* Spaces V8 Panel, Activity Center, Trusted Approval Dialog & Console Drawer Styles */
+
+.v8-panel-banner {
+  padding: 8px 12px;
+  border-radius: var(--v8-radius-card, 8px);
+  font-size: 12px;
+  border: 1px solid var(--v8-border, #ffffff1a);
+  background: var(--v8-elevated, #2d2e36);
+  color: var(--v8-text, #e7e7eb);
+}
+
+.v8-panel-banner-danger {
+  background: #450a0a;
+  color: #fecaca;
+  border-color: #f87171;
+}
+
+.v8-panel-banner-warn {
+  background: #451a03;
+  color: #fef3c7;
+  border-color: #f59e0b;
+}
+
+.v8-panel-banner-ok {
+  background: #064e3b;
+  color: #d1fae5;
+  border-color: #34d399;
+}
+
+.v8-text-danger {
+  color: #fca5a5;
+  font-weight: 700;
+}
+
+.v8-btn-danger {
+  border-color: #ef4444 !important;
+  color: #fecaca !important;
+  background: #7f1d1d !important;
+}
+
+.v8-link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--v8-accent, #aaa8fa);
+  text-decoration: underline;
+  cursor: pointer;
+  margin-left: 6px;
+  font-size: 12px;
+}
+
+/* Trusted Approval Dialog */
+.v8-trusted-approval-backdrop {
+  z-index: 95;
+  opacity: 1 !important;
+}
+
+.v8-trusted-approval-dialog {
+  opacity: 1 !important;
+  visibility: visible !important;
+  border: 2px solid var(--v8-warning, #e1ab69);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.v8-trusted-approval-dialog code,
+.v8-trusted-approval-dialog .v8-approval-meta,
+.v8-trusted-approval-dialog .v8-approval-meta span,
+.v8-trusted-approval-dialog .v8-dialog-meta {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.v8-protected-approve {
+  background: #047857 !important;
+  color: #ffffff !important;
+  border: 2px solid #6ee7b7 !important;
+}
+
+.v8-protected-approve:disabled,
+.v8-protected-stop:disabled,
+.v8-protected-btn:disabled {
+  opacity: 0.48 !important;
+  cursor: not-allowed;
+}
+
+/* Activity Center Overlay */
+.v8-activity-overlay {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--v8-bg, #25262c);
+}
+
+.v8-activity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.v8-activity-title {
+  margin: 0;
+  font-size: 18px;
+}
+
+.v8-activity-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.v8-activity-card {
+  background: var(--v8-surface, #202126);
+  border: 1px solid var(--v8-border, #ffffff14);
+  border-radius: var(--v8-radius-card, 8px);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v8-activity-card.is-attention {
+  border-color: var(--v8-warning, #e1ab69);
+}
+
+.v8-activity-kind-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.v8-activity-kind-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--v8-border, #ffffff1a);
+  background: var(--v8-elevated, #2d2e36);
+}
+
+.v8-activity-kind-pill.kind-watch {
+  color: #7dd3fc;
+  border-color: #38bdf8;
+}
+
+.v8-activity-kind-pill.kind-run {
+  color: #c4b5fd;
+  border-color: #8b5cf6;
+}
+
+.v8-activity-kind-pill.kind-approval {
+  color: #fcd34d;
+  border-color: #f59e0b;
+}
+
+.v8-activity-flags {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Right Panel Extensions */
+.v8-thread-row {
+  text-align: left;
+  cursor: pointer;
+}
+
+.v8-thread-row.is-selected {
+  border-color: var(--v8-accent, #aaa8fa);
+  background: var(--v8-selected, #383941);
+}
+
+.v8-thread-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.v8-thread-msg {
+  padding: 6px 8px;
+  border-radius: var(--v8-radius-control, 6px);
+  background: var(--v8-surface, #202126);
+  border: 1px solid var(--v8-border, #ffffff0d);
+}
+
+.v8-note-body {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.v8-artifact-preview-img {
+  max-width: 100%;
+  border-radius: var(--v8-radius-control, 6px);
+  border: 1px solid var(--v8-border, #ffffff1a);
+}
+
+.v8-artifact-preview-iframe {
+  width: 100%;
+  height: 260px;
+  border: 1px solid var(--v8-border, #ffffff1a);
+  border-radius: var(--v8-radius-control, 6px);
+  background: #ffffff;
+}
+
+.v8-artifact-preview-json {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  font-size: 11px;
+  padding: 8px;
+  border-radius: var(--v8-radius-control, 6px);
+  background: var(--v8-rail, #17181c);
+}
+
+.v8-sse-log {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  padding: 8px;
+  border-radius: var(--v8-radius-control, 6px);
+  background: var(--v8-rail, #17181c);
+}
+
+.v8-sse-row {
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--v8-border, #ffffff0a);
+  padding-bottom: 4px;
+}
+
+/* Console Tool Drawer */
+.v8-console-drawer-backdrop {
+  z-index: 85;
+}
+
+.v8-console-drawer {
+  width: min(1140px, 100%);
+  height: min(90dvh, 880px);
+  background: var(--v8-surface, #202126);
+  color: var(--v8-text, #e7e7eb);
+  border: 1px solid var(--v8-border, #ffffff1a);
+  border-radius: var(--v8-radius-dialog, 13px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.v8-console-drawer-head {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--v8-border, #ffffff14);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.v8-console-drawer-tabs {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--v8-border, #ffffff14);
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  background: var(--v8-rail, #17181c);
+}
+
+.v8-console-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  background: #f6f7fb;
+  color: #16181f;
+}
+
+/* Auth Gate inside V8 Main */
+.v8-auth-gate {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.v8-auth-card {
+  width: min(460px, 100%);
+  background: var(--v8-surface, #202126);
+  border: 1px solid var(--v8-border, #ffffff1a);
+  border-radius: var(--v8-radius-dialog, 13px);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v8-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v8-workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.v8-space-shell-banner {
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--v8-border, #ffffff0d);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+@media (max-width: 600px) {
+  .v8-console-drawer {
+    width: 100vw;
+    height: 100dvh;
+    border-radius: 0;
+  }
+
+  .v8-activity-overlay {
+    padding: 12px;
+  }
+}
