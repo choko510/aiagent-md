@@ -56,12 +56,12 @@ def test_combined_upgrade_from_v28_to_v52_and_role_grants(pg: PgEnv) -> None:
     env = make_database("aiagent_v28_48")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == list(range(53, 28, -1))
+        assert migrate.down(env.owner, 28) == list(range(54, 28, -1))
         upgraded = migrate.up(env.owner)
-        assert upgraded == list(range(29, 54))
-        assert migrate.down(env.owner, 32) == list(range(53, 32, -1))
-        assert migrate.up(env.owner) == list(range(33, 54))
-        assert migrate.APP_SCHEMA_VERSION == 53
+        assert upgraded == list(range(29, 55))
+        assert migrate.down(env.owner, 32) == list(range(54, 32, -1))
+        assert migrate.up(env.owner) == list(range(33, 55))
+        assert migrate.APP_SCHEMA_VERSION == 54
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -93,6 +93,7 @@ def test_combined_upgrade_from_v28_to_v52_and_role_grants(pg: PgEnv) -> None:
                 (51, "ntlint_recipe_scope_metadata"),
                 (52, "ntlint_dry_run_history_get"),
                 (53, "ui_spaces_v8"),
+                (54, "ui_customization_releases"),
             ]
         # Verify least-privilege role connections succeed against the migrated schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):

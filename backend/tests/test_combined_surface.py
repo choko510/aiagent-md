@@ -37,8 +37,8 @@ def test_migrations_sequential_0001_to_latest() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 53
-    expected = list(range(1, 54))
+    assert migrate.APP_SCHEMA_VERSION == 54
+    expected = list(range(1, 55))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs
@@ -67,6 +67,7 @@ def test_migrations_sequential_0001_to_latest() -> None:
     assert ups[51] == "ntlint_recipe_scope_metadata"
     assert ups[52] == "ntlint_dry_run_history_get"
     assert ups[53] == "ui_spaces_v8"
+    assert ups[54] == "ui_customization_releases"
 
 
 def test_combined_flag_off_and_production_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
