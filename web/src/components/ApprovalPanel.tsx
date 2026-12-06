@@ -20,6 +20,33 @@ function isApprovalExpired(a: ApprovalRow): boolean {
   return Number.isFinite(ms) && ms <= Date.now();
 }
 
+function validNtlintDisclosure(disclosure: Record<string, unknown> | null | undefined): boolean {
+  if (!disclosure) return false;
+  return (
+    typeof disclosure.projectId === "string" &&
+    typeof disclosure.repository === "string" &&
+    typeof disclosure.commitSha === "string" &&
+    typeof disclosure.snapshotId === "string" &&
+    typeof disclosure.manifestSha256 === "string" &&
+    typeof disclosure.workspaceId === "string" &&
+    typeof disclosure.bindingId === "string" &&
+    typeof disclosure.workspaceRevision === "string" &&
+    typeof disclosure.toolchainSha256 === "string" &&
+    typeof disclosure.imageDigest === "string" &&
+    typeof disclosure.recipeSha256 === "string" &&
+    disclosure.toolVersion === "0.1.1" &&
+    Array.isArray(disclosure.paths) &&
+    disclosure.paths.length > 0 &&
+    disclosure.paths.every((path) => typeof path === "string") &&
+    (disclosure.arm === "bare" || disclosure.arm === "file") &&
+    disclosure.provider === "typesafe-systemone" &&
+    typeof disclosure.sourceBytes === "number" &&
+    typeof disclosure.maxInputTokens === "number" &&
+    typeof disclosure.maxCostMicroUsd === "number" &&
+    typeof disclosure.wallMs === "number"
+  );
+}
+
 export default function ApprovalPanel({ approvals, disabled, onDecide }: Props) {
   return (
     <div data-testid="approval-queue-panel">
@@ -31,6 +58,10 @@ export default function ApprovalPanel({ approvals, disabled, onDecide }: Props) 
       {approvals.map((a) => {
         const expiredNow = isApprovalExpired(a);
         const safeArgs = a.safeArguments && Object.keys(a.safeArguments).length > 0 ? a.safeArguments : null;
+        const ntlint = a.tool === "ntlint.scan";
+        const disclosure = a.disclosure;
+        const validNtlint = !ntlint || validNtlintDisclosure(disclosure);
+        const paths = disclosure && Array.isArray(disclosure.paths) ? (disclosure.paths as string[]) : [];
         return (
           <div key={a.id} className="approval-card" data-testid={`approval-${a.id}`}>
             <div className="row-between">
@@ -43,10 +74,29 @@ export default function ApprovalPanel({ approvals, disabled, onDecide }: Props) 
                 </span>
               )}
             </div>
+            {ntlint && (validNtlint && disclosure ? (
+              <div aria-label="Semantic Test Quality の送信内容">
+                <p>プロジェクト: {String(disclosure.projectId)} / {String(disclosure.repository)}</p>
+                <p>Commit: <code>{String(disclosure.commitSha)}</code></p>
+                <p>Provider: {String(disclosure.provider)}</p>
+                <p>{disclosure.arm === "bare" ? "テスト本文を外部 Provider に送信します。" : "テスト本文を外部 Provider に送信し、実装ソースも送信される可能性があります。"}</p>
+                <p>対象入力: {String(disclosure.sourceBytes)} bytes。対象ファイル:</p>
+                <ul>{paths.map((path) => <li key={path}><code>{path}</code></li>)}</ul>
+                <p>上限: {String(disclosure.maxInputTokens)} input tokens / ${(Number(disclosure.maxCostMicroUsd) / 1_000_000).toFixed(6)} / {String(disclosure.wallMs)} ms</p>
+                <details>
+                  <summary>実行対象の識別情報</summary>
+                  <p>Workspace: {String(disclosure.workspaceId)} / revision {String(disclosure.workspaceRevision)}</p>
+                  <p>Binding: {String(disclosure.bindingId)} / Snapshot: {String(disclosure.snapshotId)}</p>
+                  <p>Manifest: <code>{String(disclosure.manifestSha256)}</code></p>
+                  <p>ntlint: {String(disclosure.toolVersion)} / recipe: <code>{String(disclosure.recipeSha256)}</code></p>
+                  <p>Toolchain: <code>{String(disclosure.toolchainSha256)}</code></p>
+                  <p>Image: <code>{String(disclosure.imageDigest)}</code></p>
+                </details>
+              </div>
+            ) : <p>送信内容を確認できないため承認できません。</p>)}
+            {ntlint && a.actionAvailable !== true && <p>実行と認可は現在利用できません。</p>}
             <div className="meta-row">
-              <span>
-                判定: <strong>{a.decision}</strong>
-              </span>
+              <span>判定: <strong>{a.decision}</strong></span>
               <span>goalRev: {a.goalRevision}</span>
               <span>ver: {a.recordVersion}</span>
               <span title={a.requestSha256}>sha256: {a.requestSha256.slice(0, 12)}…</span>
@@ -77,7 +127,7 @@ export default function ApprovalPanel({ approvals, disabled, onDecide }: Props) 
                 <div className="btn-row">
                   <button
                     type="button"
-                    disabled={disabled || expiredNow}
+                    disabled={disabled || expiredNow || !validNtlint || (ntlint && a.actionAvailable !== true)}
                     onClick={() => void onDecide(a, "APPROVED")}
                   >
                     承認 (APPROVE)

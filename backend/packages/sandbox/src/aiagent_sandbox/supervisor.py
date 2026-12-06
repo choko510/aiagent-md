@@ -802,6 +802,7 @@ class Supervisor:
         source_cwd: bool = False,
         revoked: asyncio.Event | None = None,
         heartbeat_seconds: float | None = None,
+        ntlint_bridge_fd: int | None = None,
     ) -> dict[str, Any]:
         # source_fd is reserved for a future trusted projection broker. It is
         # deliberately not accepted from RPC and is not an authorization token.
@@ -823,6 +824,56 @@ class Supervisor:
             raise GrantError("OUTPUT_DESCRIPTOR_INVALID")
         if output_fd is not None and (source_fd is None or output_fd == source_fd or cwd_rel != "."):
             raise GrantError("OUTPUT_DESCRIPTOR_INVALID")
+        if ntlint_bridge_fd is not None:
+            # Fixture-only until the cross-VM authenticated bridge and durable
+            # disclosure/budget authority are implemented. RPC never accepts an FD.
+            if (
+                os.environ.get("AIAGENT_PROFILE") != "test"
+                or os.environ.get("AIAGENT_NTLINT_BRIDGE_FIXTURE") != "1"
+                or not self.require_netns
+                or source_fd is None
+                or output_fd is None
+                or not source_cwd
+                or type(ntlint_bridge_fd) is not int
+                or not 3 <= ntlint_bridge_fd <= 999999
+                or ntlint_bridge_fd in (source_fd, output_fd)
+                or not 9 <= len(argv) <= 64
+                or argv[-4] != "--arm"
+                or argv[-3] not in ("bare", "file")
+                or argv[-2:] != ["--cache", "none"]
+                or tuple(argv[:4])
+                != (
+                    "/usr/local/bin/node",
+                    "--openssl-config=/dev/null",
+                    "/usr/local/lib/aiagent-ntlint/scan-runner.mjs",
+                    "check",
+                )
+            ):
+                raise GrantError("NTLINT_BRIDGE_UNAVAILABLE")
+            import socket
+
+            from aiagent_development.contracts import InvalidPath
+            from aiagent_development.paths import safe_relative_path
+
+            try:
+                paths = argv[4:-4]
+                if len(set(paths)) != len(paths) or any(
+                    safe_relative_path(path) != path or path.startswith("-") for path in paths
+                ):
+                    raise GrantError("NTLINT_BRIDGE_INVALID")
+            except InvalidPath as exc:
+                raise GrantError("NTLINT_BRIDGE_INVALID") from exc
+
+            try:
+                with socket.socket(fileno=os.dup(ntlint_bridge_fd)) as bridge:
+                    if (
+                        bridge.family != socket.AF_UNIX
+                        or bridge.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                        or bridge.getpeername() not in ("", b"")
+                    ):
+                        raise GrantError("NTLINT_BRIDGE_INVALID")
+            except OSError as exc:
+                raise GrantError("NTLINT_BRIDGE_INVALID") from exc
         g = verify(self.grant_key, token, argv, cwd_rel)
         if source_fd is not None and g.execution_binding_version != 1:
             raise GrantError("PROJECTED_BINDING_REQUIRED")
@@ -875,6 +926,8 @@ class Supervisor:
                 except OSError as exc:
                     raise GrantError("SOURCE_DESCRIPTOR_INVALID") from exc
             env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(ws), "LANG": "C.UTF-8", "TMPDIR": str(ws)}
+            if ntlint_bridge_fd is not None:
+                env["AIAGENT_NTLINT_BRIDGE_FD"] = str(ntlint_bridge_fd)
             started = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -890,7 +943,7 @@ class Supervisor:
                 stderr=asyncio.subprocess.PIPE,
                 preexec_fn=self._preexec(g.wall_ms, g.memory_bytes, ws, source_fd),
                 close_fds=True,
-                pass_fds=tuple(fd for fd in (source_fd, output_fd) if fd is not None),
+                pass_fds=tuple(fd for fd in (source_fd, output_fd, ntlint_bridge_fd) if fd is not None),
             )
             if revoked is None:
                 out, err, timed_out, truncated = await _bounded_output(proc, g.wall_ms / 1000)
@@ -1325,10 +1378,27 @@ def _configured_source_sessions(sup: Supervisor, rpc_key: bytes) -> Any:
     if len({sup.grant_key, rpc_key, ticket_key, capture_key}) != 4:
         raise RuntimeError("source broker keys must be distinct")
     sup.consumed_path = journal
+    scip_factory = scip_registration_factory(sup, source, output, capture, capture_key)
+    ntlint_mode = os.environ.get("AIAGENT_SANDBOX_NTLINT_DRY_RUN", "disabled")
+    if ntlint_mode not in ("enabled", "disabled"):
+        raise RuntimeError("invalid ntlint dry-run configuration")
+    if ntlint_mode == "enabled":
+        from .command_execution import command_registration_factory
+
+        ntlint_factory = command_registration_factory(
+            sup, source, output, capture_key, ("/usr/local/bin/node",), ntlint_dry_run_dynamic=True
+        )
+
+        def registration_factory(ticket: dict[str, Any]) -> Any:
+            if ticket.get("_ntlint_dry_run") is not None:
+                return ntlint_factory(ticket)
+            return scip_factory(ticket)
+    else:
+        registration_factory = scip_factory
     return SourceSessions(
         source,
         ticket_key=ticket_key,
-        registration_factory=scip_registration_factory(sup, source, output, capture, capture_key),
+        registration_factory=registration_factory,
     )
 
 

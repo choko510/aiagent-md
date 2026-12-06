@@ -41,6 +41,8 @@ export type ApprovalRow = {
   requestSha256: string;
   recordVersion: string;
   goalRevision: string;
+  disclosure?: Record<string, unknown> | null;
+  actionAvailable?: boolean;
   expiresAt?: string | null;
   expired?: boolean;
   requestedAt?: string | null;
@@ -868,6 +870,34 @@ export type DevCycleItem = {
   updatedAt: string;
 };
 
+export type NtlintDryRunFile = { path: string; language: string };
+export type NtlintDryRunEstimate = {
+  status: "ESTIMATED" | "NO_TESTS";
+  tests: number;
+  files: number;
+  questions: number;
+  estimatedInputTokens: number;
+  displayedUsd: string;
+  displayedUsdPerMillion: string;
+};
+export type NtlintDryRunResult = {
+  status: "ESTIMATED" | "NO_TESTS";
+  commitSha: string;
+  paths: string[];
+  executionId: string;
+  receiptId: string;
+  estimate: NtlintDryRunEstimate;
+  createdAt?: string;
+};
+export type NtlintDryRunHistoryItem = {
+  status: string;
+  commitSha: string;
+  paths: string[];
+  executionId: string;
+  receiptId: string;
+  estimate: NtlintDryRunEstimate;
+  createdAt?: string;
+};
 export type DevDesignCandidate = {
   candidateId: string;
   label: string;

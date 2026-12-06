@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..ntlint_limits import MAX_NTLINT_FILES
 from .deadline import require_deadline
 from .git_reader import GitSnapshot
 from .models import Identity, ReadError
@@ -106,6 +107,8 @@ def build_git_tree_proof(reader: GitSnapshot) -> GitTreeProof:
     while pending:
         if time.monotonic() > reader.deadline:
             raise ReadError("Git tree proof deadline exceeded")
+        if not reader._active():
+            raise ReadError("Git proof authority revoked")
         oid = pending.pop()
         if oid in found:
             continue
@@ -117,7 +120,7 @@ def build_git_tree_proof(reader: GitSnapshot) -> GitTreeProof:
         if total > _MAX_PROOF_BYTES:
             raise ReadError("Git tree proof budget exceeded")
         found[oid] = data
-        entries = _tree_entries(data, oid_bytes, reader.deadline)
+        entries = _tree_entries(data, oid_bytes, reader.deadline, reader._active)
         entry_count += len(entries)
         if entry_count > _MAX_ENTRIES:
             raise ReadError("Git tree proof entry limit exceeded")
@@ -171,7 +174,13 @@ def _validated_objects(
 
 
 def _walk_proof(
-    objects: dict[str, bytes], root: str, oid_length: int, deadline: float, active: Callable[[], bool]
+    objects: dict[str, bytes],
+    root: str,
+    oid_length: int,
+    deadline: float,
+    active: Callable[[], bool],
+    policy: str,
+    requested: set[str] | None,
 ) -> tuple[dict[str, str], int, set[str], int]:
     pending = [(root, "", 0)]
     visited: set[str] = set()
@@ -200,7 +209,7 @@ def _walk_proof(
             all_paths.add(path)
             if mode == b"40000":
                 pending.append((child, path, depth + 1))
-            elif projection_path_selected(path):
+            elif projection_path_selected(path, policy) and (requested is None or path in requested):
                 selected[path] = child
             else:
                 excluded_files += 1
@@ -220,8 +229,14 @@ def verify_git_tree_proof(
     if not active():
         raise ReadError("Git proof authority revoked")
     objects = _validated_objects(proof, manifest, expected_identity, deadline, active)
+    if manifest.policy == "python-scip-v1":
+        requested = None
+    elif manifest.policy == "ntlint-selected-v1" and 1 <= len(manifest.files) <= MAX_NTLINT_FILES:
+        requested = {item.path for item in manifest.files}
+    else:
+        raise ReadError("unsupported projection policy")
     selected, count, visited, excluded_files = _walk_proof(
-        objects, manifest.tree, len(expected_identity.commit), deadline, active
+        objects, manifest.tree, len(expected_identity.commit), deadline, active, manifest.policy, requested
     )
     if not active():
         raise ReadError("Git proof authority revoked")

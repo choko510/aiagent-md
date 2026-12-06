@@ -26,6 +26,25 @@ from aiagent_sandbox.supervisor import serve
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Unix socket and POSIX staging required")
 
 
+def test_ntlint_scan_fixture_is_restricted_to_explicit_test_profile(tmp_path, monkeypatch):
+    for profile, flag in (("production", "1"), ("development", "1"), ("test", "0")):
+        monkeypatch.setenv("AIAGENT_PROFILE", profile)
+        monkeypatch.setenv("AIAGENT_NTLINT_BRIDGE_FIXTURE", flag)
+        with pytest.raises(ValueError, match="fixture unavailable"):
+            SourceSessions(tmp_path, ntlint_scan_fixture=True)
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_NTLINT_BRIDGE_FIXTURE", "1")
+    fixture = SourceSessions(
+        tmp_path,
+        ticket_key=b"t" * 32,
+        registration_factory=lambda _: (lambda: True, lambda _: None),
+        ntlint_scan_fixture=True,
+    )
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    with pytest.raises(ValueError, match="registration unavailable"):
+        fixture.register_authorized({}, lambda _: None)
+
+
 async def test_authenticated_socket_stages_git_projection_and_rejects_replay(tmp_path: Path, monkeypatch) -> None:
     git = shutil.which("git")
     assert git

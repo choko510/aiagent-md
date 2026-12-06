@@ -2254,6 +2254,7 @@ export default function ConsoleView({
 
               {subTab === "development" && (
                 <DevelopmentPanel
+                  apiFetch={apiFetch}
                   projects={devProjects}
                   selectedProjectId={selectedDevProjectId}
                   cycles={devCycles}

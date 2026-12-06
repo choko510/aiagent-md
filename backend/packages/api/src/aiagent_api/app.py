@@ -43,6 +43,7 @@ from aiagent_core.logging import redact as redact_secrets
 from aiagent_core.migrate import check_compatible
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.step4_gate import capability_snapshot
+from aiagent_development.ntlint_disclosure import disclosure_request_sha256, public_disclosure
 from aiagent_domain import is_uuid7, uuid7
 from aiagent_domain.canonical import sha256_bytes
 from aiagent_domain.generated import (
@@ -72,6 +73,24 @@ from .browser_observe_routes import (
     build_default_observe_hub,
 )
 from .skills import skill_lifecycle_enabled
+
+_APPROVAL_PRIVATE_ARGUMENT_KEYS = frozenset({"body", "content", "message", "prompt", "query", "text"})
+
+
+def _public_approval_arguments(value: Any) -> Any:
+    """Keep approval metadata useful without returning user-authored payload text."""
+    if isinstance(value, dict):
+        return {
+            str(key): "[redacted]"
+            if str(key).casefold() in _APPROVAL_PRIVATE_ARGUMENT_KEYS
+            else _public_approval_arguments(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_public_approval_arguments(item) for item in value]
+    if isinstance(value, str):
+        return redact_secrets(value)
+    return value
 
 
 def _parse_keyring_secret(raw_json: str) -> tuple[str, bytes]:
@@ -962,9 +981,11 @@ def create_app(
                 approvals = c.execute(
                     "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code,"
                     " a.record_version, a.goal_revision, a.expires_at, (a.expires_at < now()) AS expired,"
-                    " a.requested_at, a.decided_at, i.risk_class, i.safe_arguments_json"
+                    " a.requested_at, a.decided_at, i.risk_class, i.safe_arguments_json,"
+                    " CASE WHEN a.tool_key='ntlint.scan' THEN i.safe_arguments_json ELSE NULL END AS disclosure_args"
                     " FROM agent.approval_records a"
                     " LEFT JOIN agent.tool_intents i ON i.tenant_id=a.tenant_id AND i.id=a.tool_intent_id"
+                    " AND i.tool_key=a.tool_key"
                     " WHERE a.tenant_id=%s AND a.task_id=%s ORDER BY a.requested_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
@@ -1024,8 +1045,20 @@ def create_app(
                         "requestedAt": a["requested_at"].isoformat() if a["requested_at"] is not None else None,
                         "decidedAt": a["decided_at"].isoformat() if a["decided_at"] is not None else None,
                         "riskClass": a["risk_class"],
-                        "safeArguments": json.loads(
-                            redact_secrets(json.dumps(a["safe_arguments_json"] or {}, ensure_ascii=False))
+                        "safeArguments": _public_approval_arguments(a["safe_arguments_json"] or {}),
+                        **(
+                            {
+                                "actionAvailable": False,
+                                "disclosure": (
+                                    public_disclosure(a["disclosure_args"])
+                                    if isinstance(a["disclosure_args"], dict)
+                                    and disclosure_request_sha256(a["disclosure_args"])
+                                    == str(a["request_sha256"]).strip()
+                                    else None
+                                ),
+                            }
+                            if a["tool_key"] == "ntlint.scan"
+                            else {}
                         ),
                     }
                     for a in approvals

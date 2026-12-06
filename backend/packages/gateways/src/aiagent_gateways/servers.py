@@ -175,6 +175,12 @@ def build_model_server(
 
 
 def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) -> RpcServer:
+    ntlint_service = getattr(gw, "_ntlint_dry_run_service", None)
+    bind_ntlint_service = getattr(ntlint_service, "bind_gateway", None)
+    if ntlint_service is not None:
+        if not callable(bind_ntlint_service):
+            raise ValueError("ntlint dry-run service binding unavailable")
+        bind_ntlint_service(gw)
     srv = RpcServer("tool_gateway", Endpoint(endpoint), keys)
 
     def claim_of(body: dict[str, Any]) -> Claim:
@@ -245,6 +251,57 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
             run_id=str(body.get("runId") or ""),
             path=str(body.get("path") or "/"),
             revoke_after=bool(body.get("revokeAfter", True)),
+        )
+
+    async def ntlint_dry_run_candidates(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.ntlint_dry_run_candidates(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+        )
+
+    async def ntlint_dry_run(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        paths, arm = body.get("paths"), body.get("arm")
+        if not isinstance(paths, list) or type(arm) is not str:
+            raise RpcError("BAD_REQUEST")
+        return await gw.run_ntlint_dry_run(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+            paths=paths,
+            arm=arm,
+        )
+
+    async def ntlint_user_dry_run(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        paths, arm, request_id = body.get("paths"), body.get("arm"), body.get("requestId")
+        if not isinstance(paths, list) or type(arm) is not str or type(request_id) is not str:
+            raise RpcError("BAD_REQUEST")
+        return await gw.run_ntlint_user_request(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
+            paths=paths,
+            arm=arm,
+            request_id=request_id,
+        )
+
+    async def ntlint_dry_run_history(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.ntlint_dry_run_history(
+            tenant_id=str(body.get("tenantId") or ""),
+            owner_user_id=str(body.get("ownerUserId") or ""),
+            workspace_id=str(body.get("workspaceId") or ""),
+            project_id=str(body.get("projectId") or ""),
+            cycle_id=str(body.get("cycleId") or ""),
         )
 
     async def dev_pr_read(caller: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -383,6 +440,10 @@ def build_tool_server(keys: dict[str, bytes], endpoint: str, gw: ToolGateway) ->
     srv.register("tool.dev_pr_dispatch", dev_pr_dispatch, {"api"})
     srv.register("tool.dev_pr_read", dev_pr_read, {"api"})
     srv.register("tool.preview_debug", preview_debug, {"api"})
+    srv.register("tool.ntlint_dry_run_candidates", ntlint_dry_run_candidates, {"api"})
+    srv.register("tool.ntlint_dry_run", ntlint_dry_run, {"api"})
+    srv.register("tool.ntlint_user_dry_run", ntlint_user_dry_run, {"api"})
+    srv.register("tool.ntlint_dry_run_history", ntlint_dry_run_history, {"api"})
     srv.register("tool.list_run_multimodal_artifacts", list_run_multimodal_artifacts, {"runtime"})
     srv.register("tool.list_run_connectors", list_run_connectors, {"runtime"})
     srv.register("tool.list_run_capabilities", list_run_capabilities, {"runtime"})
@@ -1134,7 +1195,18 @@ def main_tool() -> None:
     resources.enforce_startup_feasibility("tool_gateway")
     gov = resources.ResourceGovernor()
     db = Database(dsn, max_size=resources.db_pool_max_size("tool_gateway", default=8), name="tool_gateway")
-    gw = ToolGateway(db, executors_from_env(db=db, sentinel=sentinel), sentinel=sentinel, governor=gov)
+    from .ntlint_configured_runtime import configured_ntlint_runtime
+    from .ntlint_dry_run_service import NtlintDryRunServiceAdapter
+
+    ntlint_runtime = configured_ntlint_runtime(db)
+    ntlint_service = NtlintDryRunServiceAdapter(ntlint_runtime) if ntlint_runtime is not None else None
+    gw = ToolGateway(
+        db,
+        executors_from_env(db=db, sentinel=sentinel),
+        sentinel=sentinel,
+        governor=gov,
+        ntlint_dry_run_service=ntlint_service,
+    )
     srv = build_tool_server(keys, config.env("AIAGENT_TOOL_GATEWAY_ENDPOINT"), gw)
 
     async def idle_cleanup_task(stopping: asyncio.Event) -> None:
