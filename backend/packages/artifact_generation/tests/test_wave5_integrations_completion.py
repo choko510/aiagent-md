@@ -29,7 +29,7 @@ def test_be36_telegram_bidirectional_pairing_replay_and_commands() -> None:
         tg.handle_inbound(update_id=1, chat_id=1001, text="/task hello")
 
     with pytest.raises(TelegramAuthError, match="invalid pairing"):
-        tg.complete_pairing(chat_id=1001, tenant_id="t1", user_id="u1", nonce="n1", token="invalid"  # noqa: S106)
+        tg.complete_pairing(chat_id=1001, tenant_id="t1", user_id="u1", nonce="n1", token=secrets.token_hex(8))
 
     tg.complete_pairing(chat_id=1001, tenant_id="t1", user_id="u1", nonce="n1", token=tok)
     cmd = tg.handle_inbound(update_id=10, chat_id=1001, text="/approve appr-42")
