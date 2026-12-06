@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiClientError,
   createClientRequest,
@@ -13,6 +13,54 @@ const InstalledExtensionsPanel = lazy(() => import("./components/InstalledExtens
 const MarketplacePanel = lazy(() => import("./components/MarketplacePanel"));
 const SettingsView = lazy(() => import("./components/SettingsView"));
 const MultimodalView = lazy(() => import("./MultimodalView"));
+const V8ShellScaffold = lazy(() => import("./ui-engine/V8ShellScaffold"));
+
+type UiMode = "classic" | "v8";
+
+function readInitialUiMode(): UiMode {
+  if (typeof window === "undefined") return "classic";
+  try {
+    const raw = new URLSearchParams(window.location.search).get("ui");
+    return raw === "v8" ? "v8" : "classic";
+  } catch {
+    return "classic";
+  }
+}
+
+class V8TopErrorBoundary extends Component<
+  { onRecoverClassic: () => void; children: ReactNode },
+  { hasError: boolean; message: string | null }
+> {
+  constructor(props: { onRecoverClassic: () => void; children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: null };
+  }
+
+  static getDerivedStateFromError(err: Error) {
+    return { hasError: true, message: err.message || "Unexpected V8 shell error" };
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <div className="content" role="alert" data-testid="v8-top-fallback">
+          <div className="banner banner-error">
+            V8 Shell 初期化エラーを検出しました ({this.state.message})。安全な Classic Console または Safe-Start へ退避できます。
+          </div>
+          <div className="btn-row">
+            <a href="?ui=v8&safe_mode=1" className="primary-button">
+              Safe-Start で再起動
+            </a>
+            <button type="button" className="secondary-btn" onClick={this.props.onRecoverClassic}>
+              Classic Console へ戻る
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 type AppTab = "console" | "settings" | "marketplace" | "installed" | "multimodal";
 const VALID_APP_TABS = new Set<string>(["console", "settings", "marketplace", "installed", "multimodal"]);
@@ -43,6 +91,44 @@ function syncAppTabUrl(tab: AppTab): void {
 }
 
 export default function App() {
+  const [uiMode, setUiMode] = useState<UiMode>(() => readInitialUiMode());
+
+  const handleSwitchToClassic = useCallback(() => {
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("ui", "classic");
+        url.searchParams.delete("safe_mode");
+        window.history.replaceState(null, "", url.toString());
+      } catch {
+        // ignore
+      }
+    }
+    setUiMode("classic");
+  }, []);
+
+  if (uiMode === "v8") {
+    return (
+      <V8TopErrorBoundary onRecoverClassic={handleSwitchToClassic}>
+        <Suspense
+          fallback={
+            <div className="content">
+              <div className="panel">
+                <p className="muted">Spaces V8 UI Engine を読み込み中です...</p>
+              </div>
+            </div>
+          }
+        >
+          <V8ShellScaffold onSwitchToClassic={handleSwitchToClassic} />
+        </Suspense>
+      </V8TopErrorBoundary>
+    );
+  }
+
+  return <ClassicApp />;
+}
+
+function ClassicApp() {
   const [tab, setTab] = useState<AppTab>(() => readInitialAppTab());
   const [requestedConsoleSubTab, setRequestedConsoleSubTab] = useState<{ tab: SubTab; seq: number } | null>(null);
 
