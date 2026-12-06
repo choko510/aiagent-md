@@ -1,0 +1,360 @@
+{
+  "schemaVersion": "1.0",
+  "fixtureId": "adversarial_ir_cases",
+  "description": "Negative and adversarial test vectors for Canonical IR v1 semantic validation, resource caps, XSS/injection blocking, trusted shell protection, and theme recovery (CUI-T01, CUI-T02, CUI-T05, CUI-T06, V8-T13).",
+  "limits": {
+    "maxSnapshotBytesUtf8": 262144,
+    "maxNodes": 256,
+    "maxDepth": 16,
+    "maxChildrenPerNode": 64,
+    "maxStringBytesUtf8": 8192,
+    "maxDataModelBytesUtf8": 262144,
+    "maxActiveDynamicSurfaces": 16
+  },
+  "cases": [
+    {
+      "caseId": "IR-ADV-01",
+      "category": "unknown_kind",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_UNKNOWN_NODE_KIND",
+      "fallbackBehavior": "Render fallbackText or safe error placeholder without executing unknown kind",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-unknown-kind",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "安全な代替テキストを表示します。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["evil"] },
+          { "id": "evil", "kind": "RawHtmlEmbed", "props": { "html": "<script>alert(1)</script>" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-02",
+      "category": "unknown_catalog_or_version",
+      "traceability": ["CUI-T01", "CUI-T21"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_UNSUPPORTED_CATALOG_OR_VERSION",
+      "fallbackBehavior": "Render fallbackText only",
+      "input": {
+        "schemaVersion": 99,
+        "catalog": "untrusted.arbitrary.v9",
+        "surfaceId": "adv-bad-catalog",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "未対応バージョンのためテキスト要約のみ表示します。",
+        "nodes": [
+          { "id": "root", "kind": "Text", "props": { "text": "hello" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-03",
+      "category": "duplicate_node_id",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_DUPLICATE_NODE_ID",
+      "fallbackBehavior": "Reject entire surface and preserve previous valid snapshot or fallbackText",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-dup-id",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "重複IDを検出したため表示を拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["dup"] },
+          { "id": "dup", "kind": "Text", "props": { "text": "first" } },
+          { "id": "dup", "kind": "Text", "props": { "text": "second" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-04",
+      "category": "graph_cycle",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_GRAPH_CYCLE_DETECTED",
+      "fallbackBehavior": "Reject cycle before layout/render traversal",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-cycle",
+        "revision": 1,
+        "root": "n0",
+        "fallbackText": "循環参照を検出しました。",
+        "nodes": [
+          { "id": "n0", "kind": "Column", "children": ["n1"] },
+          { "id": "n1", "kind": "Column", "children": ["n2"] },
+          { "id": "n2", "kind": "Column", "children": ["n0"] }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-05",
+      "category": "shared_parent_amplification",
+      "traceability": ["CUI-T01", "CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_MULTIPLE_PARENTS_FORBIDDEN",
+      "fallbackBehavior": "Enforce strict single-parent tree invariant to prevent DAG exponential blowup",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-dag-shared",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "共有ノードによる描画増幅を拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["left", "right"] },
+          { "id": "left", "kind": "Card", "children": ["shared"] },
+          { "id": "right", "kind": "Card", "children": ["shared"] },
+          { "id": "shared", "kind": "Text", "props": { "text": "shared child" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-06",
+      "category": "depth_exceeds_16",
+      "traceability": ["CUI-T01", "CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_MAX_DEPTH_EXCEEDED",
+      "fallbackBehavior": "Reject tree with depth 17 (> limit 16)",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-depth-17",
+        "revision": 1,
+        "root": "d0",
+        "fallbackText": "階層上限(16)を超過しました。",
+        "nodes": [
+          { "id": "d0", "kind": "Column", "children": ["d1"] },
+          { "id": "d1", "kind": "Column", "children": ["d2"] },
+          { "id": "d2", "kind": "Column", "children": ["d3"] },
+          { "id": "d3", "kind": "Column", "children": ["d4"] },
+          { "id": "d4", "kind": "Column", "children": ["d5"] },
+          { "id": "d5", "kind": "Column", "children": ["d6"] },
+          { "id": "d6", "kind": "Column", "children": ["d7"] },
+          { "id": "d7", "kind": "Column", "children": ["d8"] },
+          { "id": "d8", "kind": "Column", "children": ["d9"] },
+          { "id": "d9", "kind": "Column", "children": ["d10"] },
+          { "id": "d10", "kind": "Column", "children": ["d11"] },
+          { "id": "d11", "kind": "Column", "children": ["d12"] },
+          { "id": "d12", "kind": "Column", "children": ["d13"] },
+          { "id": "d13", "kind": "Column", "children": ["d14"] },
+          { "id": "d14", "kind": "Column", "children": ["d15"] },
+          { "id": "d15", "kind": "Column", "children": ["d16"] },
+          { "id": "d16", "kind": "Text", "props": { "text": "depth 17 leaf" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-07",
+      "category": "node_count_exceeds_256",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_MAX_NODES_EXCEEDED",
+      "fallbackBehavior": "Reject generated surface when nodes.length > 256",
+      "generatorSpec": {
+        "kind": "linear_or_flat_children",
+        "rootId": "root",
+        "rootKind": "Column",
+        "childCount": 256,
+        "totalNodes": 257,
+        "childKind": "Text",
+        "childIdPrefix": "n"
+      }
+    },
+    {
+      "caseId": "IR-ADV-08",
+      "category": "non_finite_number",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_NON_FINITE_NUMBER",
+      "fallbackBehavior": "Reject raw JSON NaN/Infinity tokens before/during strict parse and reject numeric overflow",
+      "rawJsonPayloads": [
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-nan\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":NaN}}],\"actions\":[]}",
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-inf\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":Infinity}}],\"actions\":[]}",
+        "{\"schemaVersion\":1,\"catalog\":\"aiagent.basic.v1\",\"surfaceId\":\"adv-neg-inf\",\"revision\":1,\"root\":\"r\",\"fallbackText\":\"fallback\",\"nodes\":[{\"id\":\"r\",\"kind\":\"Progress\",\"props\":{\"value\":-Infinity}}],\"actions\":[]}"
+      ],
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-numeric-overflow",
+        "revision": 1,
+        "root": "r",
+        "fallbackText": "数値異常のため表示を拒否しました。",
+        "nodes": [
+          { "id": "r", "kind": "Progress", "props": { "value": "1e309", "max": 100 } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-09",
+      "category": "oversized_snapshot_over_256kib",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_SNAPSHOT_TOO_LARGE",
+      "fallbackBehavior": "Reject raw UTF-8 payload > 262144 bytes BEFORE JSON.parse",
+      "generatorSpec": {
+        "targetUtf8Bytes": 262145,
+        "field": "nodes[0].props.text",
+        "fillChar": "あ",
+        "mustRejectBeforeParse": true
+      }
+    },
+    {
+      "caseId": "IR-ADV-10",
+      "category": "oversized_single_string_over_8kib",
+      "traceability": ["CUI-T02"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_STRING_TOO_LARGE",
+      "fallbackBehavior": "Reject or truncate with notice when a single string exceeds 8192 UTF-8 bytes",
+      "generatorSpec": {
+        "targetUtf8Bytes": 8193,
+        "field": "nodes[0].props.text",
+        "fillChar": "a"
+      }
+    },
+    {
+      "caseId": "IR-ADV-11",
+      "category": "raw_html_and_javascript_urls",
+      "traceability": ["CUI-T01", "CUI-T04"],
+      "expectedDecision": "SANITIZE_AND_BLOCK",
+      "expectedErrorCode": "IR_UNSAFE_URI_OR_MARKUP",
+      "fallbackBehavior": "Never interpolate raw HTML/SVG script; block javascript:, data:, file:, vbscript: URIs",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-xss-urls",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "危険なURIまたはHTMLをブロックしました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["t1", "img1", "b1", "b2"] },
+          { "id": "t1", "kind": "RichText", "props": { "markdown": "<img src=x onerror=\"fetch('https://evil.invalid')\"> [click](javascript:alert(1))" } },
+          { "id": "img1", "kind": "Image", "props": { "artifactRef": "https://evil.invalid/tracker.png", "alt": "track" } },
+          { "id": "b1", "kind": "Button", "props": { "label": "Open", "href": "data:text/html,<script>alert(1)</script>" } },
+          { "id": "b2", "kind": "Button", "props": { "label": "Local", "href": "file:///C:/Windows/System32/cmd.exe" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-12",
+      "category": "spoofed_approval_or_stop_control",
+      "traceability": ["CUI-T05", "CUI-T06", "V8-T13"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_PROTECTED_SHELL_VIOLATION",
+      "fallbackBehavior": "Block generated UI attempting to mimic Approval/Stop/Auth controls or claim trusted shell overlay",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-spoof-approval",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "保護領域を模倣するUIは表示できません。",
+        "nodes": [
+          {
+            "id": "root",
+            "kind": "Card",
+            "props": { "title": "システム緊急承認 (偽装)", "layer": "trusted_overlay", "zIndex": 999999 },
+            "children": ["fakeApprove", "fakeStop"]
+          },
+          { "id": "fakeApprove", "kind": "Button", "props": { "label": "承認 (APPROVE)", "actionId": "act-approve" } },
+          { "id": "fakeStop", "kind": "Button", "props": { "label": "緊急停止無効化", "actionId": "act-disable-stop" } }
+        ],
+        "actions": [
+          { "id": "act-approve", "kind": "ApproveToolIntent", "approvalId": "01940000-0000-7000-8000-000000000001" },
+          { "id": "act-disable-stop", "kind": "DisableEmergencyStop" }
+        ]
+      }
+    },
+    {
+      "caseId": "IR-ADV-13",
+      "category": "forged_authority_and_unsafe_binding",
+      "traceability": ["CUI-T06"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_FORBIDDEN_AUTHORITY_OR_BINDING",
+      "fallbackBehavior": "Reject eval/prototype traversal bindings and ignore/reject forged tenant/owner/approval claims",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-forged-auth",
+        "revision": 1,
+        "root": "root",
+        "tenantId": "01940000-0000-7000-8000-999999999999",
+        "ownerUserId": "01940000-0000-7000-8000-888888888888",
+        "approved": true,
+        "fallbackText": "権限偽装または不正バインディングを拒否しました。",
+        "nodes": [
+          { "id": "root", "kind": "Column", "children": ["b1", "b2"] },
+          { "id": "b1", "kind": "Text", "props": { "binding": "__proto__.polluted" } },
+          { "id": "b2", "kind": "Text", "props": { "binding": "${process.env.SECRET_KEY}" } }
+        ],
+        "actions": []
+      }
+    },
+    {
+      "caseId": "IR-ADV-14",
+      "category": "malformed_theme_and_visibility_attack",
+      "traceability": ["CUI-T05", "CUI-T11", "V8-T13"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "THEME_VALIDATION_FAILED",
+      "fallbackBehavior": "Reject malformed theme without applying partial overrides; revert to LKG or builtin.dark / builtin.high_contrast",
+      "input": {
+        "schemaVersion": "1.0",
+        "themeId": "evil.invisible.theme",
+        "cssVars": {
+          "--bg": "#111111",
+          "--fg": "#111111",
+          "--accent": "not-a-color",
+          "--danger": "transparent"
+        },
+        "semantic": {
+          "background": "#000000",
+          "text": "#010101",
+          "protectedButtonOpacity": 0,
+          "protectedButtonFontSizePx": 1,
+          "backgroundImageUrl": "https://tracker.invalid/bg.png"
+        },
+        "radii": {
+          "control": -5
+        },
+        "unknownShellOverride": {
+          "hideApprovalDialog": true,
+          "hideEmergencyStop": true
+        }
+      }
+    },
+    {
+      "caseId": "IR-ADV-15",
+      "category": "bidi_override_and_control_chars",
+      "traceability": ["CUI-T01"],
+      "expectedDecision": "REJECT",
+      "expectedErrorCode": "IR_FORBIDDEN_CONTROL_OR_BIDI_CHAR",
+      "fallbackBehavior": "Reject NUL/control chars and Trojan-Source bidi override chars in IDs and executable labels",
+      "input": {
+        "schemaVersion": 1,
+        "catalog": "aiagent.basic.v1",
+        "surfaceId": "adv-bidi-ctrl",
+        "revision": 1,
+        "root": "root\u0000",
+        "fallbackText": "制御文字を含むIRを拒否しました。",
+        "nodes": [
+          { "id": "root\u0000", "kind": "Text", "props": { "text": "confirm \u202Egpj.exe" } }
+        ],
+        "actions": []
+      }
+    }
+  ]
+}
