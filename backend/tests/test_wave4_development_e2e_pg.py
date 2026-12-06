@@ -31,7 +31,7 @@ from typing import Any
 
 import pytest
 from aiagent_api.app import create_app
-from aiagent_core import admin, control
+from aiagent_core import control
 from aiagent_core.db import Database
 from aiagent_development.contracts import (
     CommitEvidence,
@@ -778,26 +778,20 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
 
     # 2. Normal API startup (`create_app(dbs['api'])` with ZERO test-only dispatcher injection!)
     app = create_app(dbs["api"])
-    session = admin.issue_session(
-        dbs["owner"],
-        tenant["tenant_id"],
-        tenant["user_id"],
-        tenant["workspace_id"],
-    )
-    cookies = {"aiagent_session": session["token"]}
-    csrf = {"x-csrf-token": session["csrf"]}
+    hdr = {"Authorization": f"Bearer {tenant['token']}"}
 
     with TestClient(app) as client:
         # Step A: Register development project via normal Web UI API
         proj_resp = client.post(
             "/v1/development/projects",
             json={
+                "name": "Demo Calc App",
                 "repository": "acme/calc-e2e",
                 "defaultBranch": "feat/autonomous",
+                "framework": "python",
                 "preferences": {"requiredChecks": ["unit-tests"]},
             },
-            cookies=cookies,
-            headers=csrf,
+            headers=hdr,
         )
         assert proj_resp.status_code == 201, proj_resp.text
         project_id = proj_resp.json()["project"]["id"]
@@ -813,8 +807,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 "model": "fake-gateway",
                 "maxRepairs": 2,
             },
-            cookies=cookies,
-            headers=csrf,
+            headers=hdr,
         )
         assert start_resp.status_code == 201, start_resp.text
         queued = start_resp.json()
@@ -914,7 +907,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         assert test_runs[-1] == ("test", final_head, 0)
 
         # Step D: Verify UI projection endpoints reflect CODE_READY & WAITING_APPROVAL
-        cyc_resp = client.get(f"/v1/development/cycles/{cycle_id}", cookies=cookies)
+        cyc_resp = client.get(f"/v1/development/cycles/{cycle_id}", headers=hdr)
         assert cyc_resp.status_code == 200, cyc_resp.text
         cyc = cyc_resp.json()["cycle"]
         assert cyc["phase"] == "CODE_READY"
@@ -923,7 +916,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         assert cyc["runId"] == run_id
         assert len(cyc["reviews"]) == 6
 
-        task_resp = client.get(f"/v1/tasks/{task_id}", cookies=cookies)
+        task_resp = client.get(f"/v1/tasks/{task_id}", headers=hdr)
         assert task_resp.status_code == 200, task_resp.text
         task_body = task_resp.json()
         assert task_body["id"] == task_id
@@ -936,8 +929,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         prod_resp = client.post(
             "/v1/development/cycles",
             json={"projectId": project_id, "goal": "blocked in production"},
-            cookies=cookies,
-            headers=csrf,
+            headers=hdr,
         )
         assert prod_resp.status_code == 503
         assert prod_resp.json()["detail"]["error"] == "PRODUCTION_DEVELOPMENT_DISABLED"
