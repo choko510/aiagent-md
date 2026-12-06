@@ -404,12 +404,37 @@ class ArtifactGenerationService:
             raise ArtifactGenError("ARTIFACT_REVOKED", "parent artifact is revoked", http_status=410)
         if parent.expires_at <= utc_now_iso():
             raise ArtifactGenError("ARTIFACT_EXPIRED", "parent artifact is expired", http_status=410)
+        if revision.editMode != "plan_regeneration":
+            raise ArtifactGenError(
+                "ROUND_TRIP_EDIT_UNSUPPORTED",
+                f"format '{parent.format}' does not support round-trip in-place file editing; use plan_regeneration",
+                http_status=422,
+            )
+        if (
+            revision.expectedParentSha256 is not None
+            and revision.expectedParentSha256.lower() != parent.content_sha256.lower()
+        ):
+            raise ArtifactGenError(
+                "PARENT_SHA_MISMATCH",
+                "parent artifact sha256 does not match expectedParentSha256",
+                http_status=409,
+            )
 
         _, _, parent_plan = self._unseal_record(principal, parent)
         revised_plan = apply_partial_revision(parent.format, parent_plan, revision)
         next_file_name = (
             sanitize_filename(revision.fileName, parent.format) if revision.fileName is not None else parent.file_name
         )
+        if (
+            revision.requireOverwriteApproval
+            and next_file_name == parent.file_name
+            and revision.confirmOverwrite is not True
+        ):
+            raise ArtifactGenError(
+                "OVERWRITE_APPROVAL_REQUIRED",
+                "explicit user overwrite confirmation is required when reusing fileName",
+                http_status=409,
+            )
         req = GenerationRequestV1(
             format=parent.format,
             fileName=next_file_name,
@@ -422,6 +447,8 @@ class ArtifactGenerationService:
         )
         out = self.generate(principal, req, cancel_event=cancel_event, commit_tx_fence=commit_tx_fence)
         out["reviseMode"] = "plan_regeneration"
+        out["roundTripEditSupported"] = False
+        out["parentSha256"] = parent.content_sha256
         return out
 
     def list_artifacts(self, principal: Principal, *, limit: int = 50) -> list[dict[str, Any]]:

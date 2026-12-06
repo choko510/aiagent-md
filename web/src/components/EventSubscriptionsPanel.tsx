@@ -38,6 +38,7 @@ type Props = {
   }) => Promise<boolean>;
   onActionSub: (subscriptionId: string, action: "enable" | "pause" | "resume" | "delete" | "rotate") => Promise<boolean>;
   onDryRunSub: (subscriptionId: string, eventType: string, payloadJson: string) => Promise<boolean>;
+  onDispatchPendingSub?: (subscriptionId: string) => Promise<boolean>;
 };
 
 export default function EventSubscriptionsPanel({
@@ -59,6 +60,7 @@ export default function EventSubscriptionsPanel({
   onCreateSub,
   onActionSub,
   onDryRunSub,
+  onDispatchPendingSub,
 }: Props) {
   const [provider, setProvider] = useState<"github" | "webhook" | "x" | "gmail">("github");
   const [identity, setIdentity] = useState("octo/repo");
@@ -259,6 +261,16 @@ export default function EventSubscriptionsPanel({
               >
                 失効 (revoke)
               </button>
+              {onDispatchPendingSub && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  disabled={!enabled || busy || selectedSub?.status !== "enabled"}
+                  onClick={() => void onDispatchPendingSub(selectedSubId)}
+                >
+                  保留イベント手動ディスパッチ
+                </button>
+              )}
             </div>
 
             <h3>Dry-Run 評価（Task 未起動）</h3>

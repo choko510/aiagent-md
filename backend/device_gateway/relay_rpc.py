@@ -343,9 +343,13 @@ def build_device_relay_server(
         chan = await registry.get(tenant_id, owner_user_id, device_id)
         if chan is None:
             return {"disconnected": False}
-        abort_fn = getattr(chan, "abort_pending", None)
-        if callable(abort_fn):
-            abort_fn(ConnectionError("device_stopped_or_revoked"))
+        close_fn = getattr(chan, "close", None)
+        if callable(close_fn):
+            await close_fn("device_stopped_or_revoked")
+        else:
+            abort_fn = getattr(chan, "abort_pending", None)
+            if callable(abort_fn):
+                abort_fn(ConnectionError("device_stopped_or_revoked"))
         await registry.unregister(tenant_id, owner_user_id, device_id, chan)
         return {"disconnected": True}
 

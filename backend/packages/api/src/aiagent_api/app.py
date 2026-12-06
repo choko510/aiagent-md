@@ -5,8 +5,10 @@ validated with the generated strict contracts. The API never performs agent work
 """
 
 import asyncio
+import contextlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -30,15 +32,16 @@ from aiagent_automation.campaign import (
     SystemClock,
 )
 from aiagent_automation.change_adapters import redact_source_url
-from aiagent_automation.change_intelligence import ChangePolicy
+from aiagent_automation.change_intelligence import ChangePolicy, parse_utc_iso
 from aiagent_automation.pg_store import PostgresCampaignStore, PostgresQueueDispatch, PostgresWatchStore
-from aiagent_automation.watch import DailyWatch, next_daily
-from aiagent_core import commands, config, memory_tombstones, memory_writer, notifications
+from aiagent_automation.watch import DailyWatch, next_watch_run, normalize_watch_source_config
+from aiagent_core import commands, config, memory_tombstones, memory_writer, notifications, resources
 from aiagent_core.commands import CommandError, Scope
 from aiagent_core.db import Database
 from aiagent_core.egress_http import ForwardProxyError, send_via_forward_proxy
 from aiagent_core.logging import redact as redact_secrets
 from aiagent_core.migrate import check_compatible
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.step4_gate import capability_snapshot
 from aiagent_development.ntlint_disclosure import disclosure_request_sha256, public_disclosure
 from aiagent_domain import is_uuid7, uuid7
@@ -60,7 +63,9 @@ from pydantic import ValidationError
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
 from aiagent_api.extraction_routes import build_extraction_router
 from aiagent_api.intelligence_routes import build_intelligence_router
+from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
 from aiagent_api.multimodal_api import build_router, production_gate
+from aiagent_api.system_status import build_system_status
 
 from .browser_observe_routes import (
     BrowserObserveHub,
@@ -478,9 +483,12 @@ def create_app(
     marketplace_job_store: Any = None,
     connector_status_provider: Any = None,
     allow_marketplace_loopback_for_tests: bool = False,
+    resource_governor: ResourceGovernor | None = None,
+    model_catalog_provider: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
+    governor = resource_governor or ResourceGovernor()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -489,12 +497,23 @@ def create_app(
                 "api",
                 {"browser storage key ring configured": _load_api_storage_keyring() is not None},
             )
-        state["db"] = db or Database(config.secret("AIAGENT_API_DSN").reveal(), max_size=16, name="api")  # type: ignore[union-attr]
+        state["db"] = db or Database(
+            config.secret("AIAGENT_API_DSN").reveal(),  # type: ignore[union-attr]
+            max_size=resources.db_pool_max_size("api", default=16),
+            name="api",
+        )
         from .event_routes import event_auto_worker_enabled
 
         auto_worker_task: asyncio.Task[None] | None = None
         event_supervisor: Any | None = None
-        if event_auto_worker_enabled():
+        notify_stop = asyncio.Event()
+        notify_worker_task: asyncio.Task[None] | None = None
+        core_2g_suppressed = os.environ.get(
+            "AIAGENT_RESOURCE_PROFILE", ""
+        ).strip() == "development-core-2g" and os.environ.get(
+            "AIAGENT_ALLOW_OPTIONAL_WORKERS", "0"
+        ).strip().lower() not in {"1", "true", "yes", "on"}
+        if event_auto_worker_enabled() and not core_2g_suppressed:
             from aiagent_event_ingestion import (
                 EventWorkerSupervisor,
                 PostgresEventIngestionStore,
@@ -512,17 +531,45 @@ def create_app(
                         db=sup_db,
                         worker=event_ingestion_service.worker,
                         process_role="api",
+                        governor=governor,
                     )
                 else:
                     ring = load_secret_ring_from_env(profile=config.profile())
                     pg_store = PostgresEventIngestionStore(state["db"], key_ring=ring)
-                    event_supervisor = EventWorkerSupervisor(pg_store, db=state["db"], process_role="api")
+                    event_supervisor = EventWorkerSupervisor(
+                        pg_store, db=state["db"], process_role="api", governor=governor
+                    )
                 supervisor_box["event"] = event_supervisor
                 auto_worker_task = asyncio.create_task(event_supervisor.run_loop_async())
+
+        if (
+            config.profile() != "production"
+            and not core_2g_suppressed
+            and os.environ.get("AIAGENT_NOTIFICATION_AUTO_WORKER", "0").strip().lower() in {"1", "true", "yes", "on"}
+        ):
+
+            async def _notify_loop() -> None:
+                worker = _notify_worker()
+                poll_s = max(0.25, min(float(os.environ.get("AIAGENT_NOTIFICATION_POLL_S", "1.0")), 10.0))
+                while not notify_stop.is_set():
+                    try:
+                        await worker.run_once(batch=20)
+                    except Exception as exc:
+                        logging.getLogger("aiagent_api").warning(
+                            "notification auto-worker tick failed: %s", redact_secrets(str(exc))[:200]
+                        )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(notify_stop.wait(), timeout=poll_s)
+
+            notify_worker_task = asyncio.create_task(_notify_loop())
 
         try:
             yield
         finally:
+            if notify_worker_task is not None:
+                notify_stop.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(notify_worker_task, timeout=10.0)
             if event_supervisor is not None and auto_worker_task is not None:
                 await event_supervisor.shutdown(auto_worker_task, drain_timeout_seconds=10.0)
                 supervisor_box["event"] = None
@@ -575,6 +622,7 @@ def create_app(
             blob_root=multimodal_blob_root,
             executor=multimodal_executor,
             profile=config.profile(),
+            resource_governor=governor,
         )
     )
     observe_hub = browser_observe_hub or build_default_observe_hub(tool_gateway, profile=config.profile())
@@ -592,6 +640,7 @@ def create_app(
             get_db=get_db,
             service=web_extraction_service,
             profile=config.profile(),
+            resource_governor=governor,
         )
     )
     app.include_router(
@@ -599,6 +648,7 @@ def create_app(
             get_db,
             scope,
             profile=config.profile(),
+            resource_governor=governor,
         )
     )
     app.include_router(
@@ -609,10 +659,30 @@ def create_app(
             web_artifact_store=web_extraction_service.store if web_extraction_service is not None else None,
         )
     )
+    app.include_router(
+        build_model_router(
+            get_db,
+            scope,
+            model_catalog_provider=model_catalog_provider,
+        )
+    )
 
     @app.exception_handler(CommandError)
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:
         return JSONResponse({"error": e.code}, status_code=e.http)
+
+    @app.exception_handler(ResourceExhaustedError)
+    async def _resource_exhausted(_: Request, e: ResourceExhaustedError) -> JSONResponse:
+        return JSONResponse(
+            {
+                "error": e.code,
+                "reason": e.reason,
+                "pressureLevel": e.pressure_level,
+                "retryAfterSeconds": e.retry_after_s,
+            },
+            status_code=e.http_status,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
 
     @app.exception_handler(notifications.NotificationError)
     async def _notify_err(_: Request, e: notifications.NotificationError) -> JSONResponse:
@@ -623,6 +693,17 @@ def create_app(
         return JSONResponse(
             {"error": "INVALID_REQUEST", "fields": [".".join(map(str, x["loc"])) for x in e.errors()]}, status_code=422
         )
+
+    eff_sentinel = sentinel
+    if eff_sentinel is None:
+        _api_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT")
+        _api_sentinel_key = config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
+        if _api_sentinel_ep and _api_sentinel_key is not None:
+            from aiagent_core.rpc import RpcClient
+            from aiagent_gateways.sentinel_port import RpcSentinel
+
+            eff_sentinel = RpcSentinel(RpcClient(_api_sentinel_ep, "api", bytes.fromhex(_api_sentinel_key.reveal())))
+    eff_egress_proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip() or None
 
     def _skill_registry() -> Any:
         from aiagent_domain.tools import SKILLS_DIR
@@ -642,25 +723,28 @@ def create_app(
     def _skill_egress_for_scope(s: Scope) -> Any:
         if skill_egress is not None:
             return skill_egress
-        proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
-        if sentinel is None and not proxy:
+        if eff_sentinel is None and not eff_egress_proxy:
             return None
         from .marketplace_routes import SentinelMarketplaceEgress
 
-        return SentinelMarketplaceEgress(sentinel=sentinel, proxy_url=proxy, scope=s)
-
-    if skill_lifecycle_enabled():
-        from .skills import build_skills_router
-
-        app.include_router(
-            build_skills_router(
-                registry_factory=_skill_registry,
-                scope_dep=scope,
-                policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
-                enabled=skill_lifecycle_enabled,
-                egress_factory=_skill_egress_for_scope,
-            )
+        return SentinelMarketplaceEgress(
+            sentinel=eff_sentinel,
+            proxy_url=eff_egress_proxy or "",
+            scope=s,
+            allow_loopback_for_tests=allow_marketplace_loopback_for_tests,
         )
+
+    from .skills import build_skills_router
+
+    app.include_router(
+        build_skills_router(
+            registry_factory=_skill_registry,
+            scope_dep=scope,
+            policy_revision=os.environ.get("AIAGENT_SKILL_POLICY_REVISION", "policy:default"),
+            enabled=skill_lifecycle_enabled,
+            egress_factory=_skill_egress_for_scope,
+        )
+    )
 
     async def body_of(request: Request, model: Any) -> Any:
         raw = await request.body()
@@ -802,6 +886,9 @@ def create_app(
             await asyncio.to_thread(check)
         except Exception:
             return JSONResponse({"ready": False}, status_code=503)
+        decision = governor.current_decision()
+        if decision.blocked:
+            return JSONResponse({"ready": False, "reason": decision.block_reason}, status_code=503)
         return JSONResponse({"ready": True})
 
     @app.get("/v1/step4/capabilities")
@@ -809,51 +896,120 @@ def create_app(
         """Authenticated, read-only projection. An entry never grants a device or tool capability."""
         return {"schemaVersion": "1.0", "capabilities": capability_snapshot()}
 
+    @app.get("/v1/resources")
+    async def resource_status(_scope: S) -> dict[str, Any]:
+        """Authenticated, secret-free resource governance projection for Console/UI (RES-07 / AI-04)."""
+        return governor.projection(role="api")
+
+    @app.get("/v1/system/status")
+    async def system_status(_scope: S) -> dict[str, Any]:
+        """Authenticated, secret-free settings/health projection for Web UI (UX-05)."""
+        dist_path = web_dist_dir or (
+            Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
+        )
+        return await build_system_status(
+            get_db(),
+            governor,
+            model_catalog_provider=model_catalog_provider,
+            web_dist_dir=dist_path,
+        )
+
     @app.post("/v1/tasks", status_code=201)
     async def submit(request: Request, s: S, idempotency_key: Annotated[str | None, Header()] = None) -> dict[str, str]:
+        decision = governor.current_decision()
+        if decision.draining or decision.blocked:
+            raise ResourceExhaustedError(
+                decision.block_reason or f"PRESSURE_{decision.pressure_level}",
+                retry_after_s=decision.retry_after_s or 5,
+                pressure_level=decision.pressure_level,
+                http_status=503 if decision.blocked else 429,
+            )
         cmd: TaskSubmitCommandV1 = await body_of(request, TaskSubmitCommandV1)
+        selected_model = await validate_requested_model(cmd.model, s.tenant_id, provider=model_catalog_provider)
         return await asyncio.to_thread(
-            commands.submit_task, get_db(), s, cmd.goal, profile=cmd.profile, idempotency_key=idempotency_key
+            commands.submit_task,
+            get_db(),
+            s,
+            cmd.goal,
+            profile=cmd.profile,
+            model=selected_model,
+            deadline_at=cmd.deadline_at,
+            idempotency_key=idempotency_key,
         )
 
     @app.get("/v1/tasks/{task_id}")
     async def get_task(task_id: str, s: S) -> dict[str, Any]:
+        catalog = await fetch_model_catalog(s.tenant_id, provider=model_catalog_provider)
+
         def q() -> dict[str, Any] | None:
             with get_db().tx(tenant=s.tenant_id) as c:
                 t = c.execute(
-                    "SELECT t.id, t.status_code, t.goal_revision, t.active_run_id, t.record_version, r.status_code AS run_state,"
-                    " r.result_text, r.lease_epoch, r.head_revision, r.attempt_no, r.error_code FROM agent.tasks t"
+                    "SELECT t.id, t.status_code, t.profile_code, t.goal_revision, t.active_run_id, t.record_version,"
+                    " t.deadline_at, t.created_at, t.updated_at, r.status_code AS run_state,"
+                    " r.result_text, r.lease_epoch, r.head_revision, r.attempt_no, r.error_code, r.allowed_models,"
+                    " r.token_budget, r.tokens_used, r.max_model_calls, r.model_calls"
+                    " FROM agent.tasks t"
                     " LEFT JOIN agent.runs r ON r.tenant_id=t.tenant_id AND r.id=t.active_run_id"
                     " WHERE t.tenant_id=%s AND t.id=%s AND t.owner_user_id=%s",
                     (s.tenant_id, task_id, s.user_id),
                 ).fetchone()
                 if t is None:
                     return None
+                revs = c.execute(
+                    "SELECT revision, goal_text, created_at FROM agent.task_goal_revisions"
+                    " WHERE tenant_id=%s AND task_id=%s ORDER BY revision ASC",
+                    (s.tenant_id, task_id),
+                ).fetchall()
                 approvals = c.execute(
-                    "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code, a.record_version, a.goal_revision,"
+                    "SELECT a.id, a.tool_key, a.safe_summary, a.request_sha256, a.decision_code,"
+                    " a.record_version, a.goal_revision, a.expires_at, (a.expires_at < now()) AS expired,"
+                    " a.requested_at, a.decided_at, i.risk_class, i.safe_arguments_json,"
                     " CASE WHEN a.tool_key='ntlint.scan' THEN i.safe_arguments_json ELSE NULL END AS disclosure_args"
-                    " FROM agent.approval_records a LEFT JOIN agent.tool_intents i"
-                    " ON i.tenant_id=a.tenant_id AND i.id=a.tool_intent_id AND i.tool_key=a.tool_key"
+                    " FROM agent.approval_records a"
+                    " LEFT JOIN agent.tool_intents i ON i.tenant_id=a.tenant_id AND i.id=a.tool_intent_id"
+                    " AND i.tool_key=a.tool_key"
                     " WHERE a.tenant_id=%s AND a.task_id=%s ORDER BY a.requested_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
                 effects = c.execute(
-                    "SELECT tool_key, status_code FROM agent.tool_intents WHERE tenant_id=%s AND task_id=%s"
-                    " ORDER BY created_at",
+                    "SELECT id, tool_key, status_code, risk_class, updated_at"
+                    " FROM agent.tool_intents WHERE tenant_id=%s AND task_id=%s ORDER BY created_at",
                     (s.tenant_id, task_id),
                 ).fetchall()
+                usage = query_task_usage(c, s.tenant_id, task_id, catalog=catalog)
+            goal_revs = [
+                {
+                    "revision": str(rv["revision"]),
+                    "goalText": redact_secrets(str(rv["goal_text"] or "")),
+                    "createdAt": rv["created_at"].isoformat(),
+                }
+                for rv in revs
+            ]
             return {
                 "schemaVersion": "1.0",
                 "id": t["id"],
                 "state": t["status_code"],
+                "profile": t["profile_code"],
                 "goalRevision": str(t["goal_revision"]),
                 "recordVersion": str(t["record_version"]),
+                "deadlineAt": t["deadline_at"].isoformat() if t["deadline_at"] is not None else None,
+                "createdAt": t["created_at"].isoformat(),
+                "updatedAt": t["updated_at"].isoformat(),
+                "goalText": goal_revs[-1]["goalText"] if goal_revs else None,
+                "goalRevisions": goal_revs,
+                "budget": {
+                    "tokenBudget": int(t["token_budget"]) if t["token_budget"] is not None else None,
+                    "tokensUsed": int(t["tokens_used"]) if t["tokens_used"] is not None else None,
+                    "maxModelCalls": int(t["max_model_calls"]) if t["max_model_calls"] is not None else None,
+                    "modelCalls": int(t["model_calls"]) if t["model_calls"] is not None else None,
+                },
                 "run": {
                     "id": t["active_run_id"],
                     "state": t["run_state"],
                     "attemptNo": t["attempt_no"],
                     "leaseEpoch": str(t["lease_epoch"]),
                     "headRevision": str(t["head_revision"]),
+                    "allowedModels": list(t["allowed_models"] or []),
                     "result": t["result_text"],
                     "errorCode": t["error_code"],
                 },
@@ -861,11 +1017,19 @@ def create_app(
                     {
                         "id": a["id"],
                         "tool": a["tool_key"],
-                        "summary": a["safe_summary"],
+                        "summary": redact_secrets(str(a["safe_summary"] or "")),
                         "requestSha256": a["request_sha256"],
                         "decision": a["decision_code"],
                         "recordVersion": str(a["record_version"]),
                         "goalRevision": str(a["goal_revision"]),
+                        "expiresAt": a["expires_at"].isoformat() if a["expires_at"] is not None else None,
+                        "expired": bool(a["expired"]) or a["decision_code"] == "EXPIRED",
+                        "requestedAt": a["requested_at"].isoformat() if a["requested_at"] is not None else None,
+                        "decidedAt": a["decided_at"].isoformat() if a["decided_at"] is not None else None,
+                        "riskClass": a["risk_class"],
+                        "safeArguments": json.loads(
+                            redact_secrets(json.dumps(a["safe_arguments_json"] or {}, ensure_ascii=False))
+                        ),
                         **(
                             {
                                 "actionAvailable": False,
@@ -883,7 +1047,17 @@ def create_app(
                     }
                     for a in approvals
                 ],
-                "effects": [{"tool": e["tool_key"], "status": e["status_code"]} for e in effects],
+                "effects": [
+                    {
+                        "id": str(e["id"]),
+                        "tool": e["tool_key"],
+                        "status": e["status_code"],
+                        "riskClass": e["risk_class"],
+                        "updatedAt": e["updated_at"].isoformat() if e["updated_at"] is not None else None,
+                    }
+                    for e in effects
+                ],
+                "usage": usage,
             }
 
         out = await asyncio.to_thread(q)
@@ -1216,22 +1390,50 @@ def create_app(
         return StreamingResponse(sse(), media_type="text/event-stream")
 
     @app.get("/v1/tasks")
-    async def list_tasks(s: S, limit: int = 50) -> dict[str, Any]:
+    async def list_tasks(
+        s: S,
+        limit: int = 50,
+        offset: int = 0,
+        q: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
         bounded = max(1, min(limit, 200))
+        bounded_offset = max(0, min(offset, 10000))
+        search_q = q.strip() if isinstance(q, str) and q.strip() else None
+        state_filter = state.strip().upper() if isinstance(state, str) and state.strip() else None
 
-        def q() -> list[dict[str, Any]]:
+        def query_tasks() -> dict[str, Any]:
+            where = ["t.tenant_id=%s", "t.owner_user_id=%s"]
+            params: list[Any] = [s.tenant_id, s.user_id]
+            if state_filter:
+                where.append("t.status_code=%s")
+                params.append(state_filter)
+            if search_q:
+                escaped = search_q.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                like_pat = f"%{escaped}%"
+                where.append("(gr.goal_text ILIKE %s ESCAPE '!' OR t.id::text ILIKE %s ESCAPE '!')")
+                params.extend([like_pat, like_pat])
+            where_sql = " AND ".join(where)
             with get_db().tx(tenant=s.tenant_id) as c:
+                total_row = c.execute(
+                    "SELECT count(*) AS cnt FROM agent.tasks t"
+                    " LEFT JOIN agent.task_goal_revisions gr"
+                    "   ON gr.tenant_id=t.tenant_id AND gr.task_id=t.id AND gr.revision=t.goal_revision"
+                    f" WHERE {where_sql}",
+                    tuple(params),
+                ).fetchone()
+                total = int(total_row["cnt"]) if total_row else 0
                 rows = c.execute(
                     "SELECT t.id, t.status_code, t.profile_code, t.goal_revision, t.active_run_id,"
-                    " t.created_at, t.updated_at, r.status_code AS run_state, gr.goal_text"
+                    " t.deadline_at, t.created_at, t.updated_at, r.status_code AS run_state, gr.goal_text"
                     " FROM agent.tasks t"
                     " LEFT JOIN agent.runs r ON r.tenant_id=t.tenant_id AND r.id=t.active_run_id"
                     " LEFT JOIN agent.task_goal_revisions gr"
                     "   ON gr.tenant_id=t.tenant_id AND gr.task_id=t.id AND gr.revision=t.goal_revision"
-                    " WHERE t.tenant_id=%s AND t.owner_user_id=%s ORDER BY t.created_at DESC LIMIT %s",
-                    (s.tenant_id, s.user_id, bounded),
+                    f" WHERE {where_sql} ORDER BY t.created_at DESC LIMIT %s OFFSET %s",
+                    (*params, bounded, bounded_offset),
                 ).fetchall()
-                return [
+                items = [
                     {
                         "id": str(r["id"]),
                         "state": str(r["status_code"]),
@@ -1240,13 +1442,24 @@ def create_app(
                         "goalSummary": " ".join(redact_secrets(str(r["goal_text"] or "")).split())[:160],
                         "activeRunId": str(r["active_run_id"]) if r["active_run_id"] else None,
                         "runState": str(r["run_state"]) if r["run_state"] else None,
+                        "deadlineAt": r["deadline_at"].isoformat() if r["deadline_at"] is not None else None,
                         "createdAt": r["created_at"].isoformat(),
                         "updatedAt": r["updated_at"].isoformat(),
                     }
                     for r in rows
                 ]
+                has_more = (bounded_offset + len(items)) < total
+                return {
+                    "schemaVersion": "1.0",
+                    "items": items,
+                    "total": total,
+                    "limit": bounded,
+                    "offset": bounded_offset,
+                    "hasMore": has_more,
+                    "nextOffset": (bounded_offset + len(items)) if has_more else None,
+                }
 
-        return {"schemaVersion": "1.0", "items": await asyncio.to_thread(q)}
+        return await asyncio.to_thread(query_tasks)
 
     @app.get("/v1/browser/sessions")
     async def list_browser_sessions(s: S, limit: int = 50) -> dict[str, Any]:
@@ -1847,6 +2060,15 @@ def create_app(
                 ).fetchall()
                 out: list[dict[str, Any]] = []
                 for r in rows:
+                    src_cfg = dict(r.get("source_config_json") or {})
+                    lifecycle = str(src_cfg.get("lifecycleState") or ("active" if bool(r["active"]) else "paused"))
+                    exp_dt = (
+                        parse_utc_iso(str(src_cfg["expiresAt"]), field_name="expiresAt")
+                        if src_cfg.get("expiresAt")
+                        else None
+                    )
+                    iv_raw = src_cfg.get("intervalMinutes")
+                    iv_m = int(iv_raw) if isinstance(iv_raw, int) and not isinstance(iv_raw, bool) else None
                     nxt_iso: str | None = None
                     if bool(r["active"]) and r.get("start_utc") is not None:
                         dw = DailyWatch(
@@ -1859,7 +2081,7 @@ def create_app(
                             start_utc=r["start_utc"].isoformat().replace("+00:00", "Z"),
                             max_occurrences=int(r["max_occurrences"]),
                         )
-                        nxt = next_daily(dw, eval_now)
+                        nxt = next_watch_run(dw, eval_now, interval_minutes=iv_m, expires_at=exp_dt)
                         nxt_iso = nxt.isoformat() if nxt else None
                     out.append(
                         {
@@ -1870,10 +2092,11 @@ def create_app(
                             "maxOccurrences": int(r["max_occurrences"]),
                             "revision": int(r["revision"]),
                             "active": bool(r["active"]),
+                            "lifecycleState": lifecycle,
                             "createdAt": r["created_at"].isoformat(),
                             "nextRunUtc": nxt_iso,
                             "targetUrl": redact_source_url(r.get("target_url")),
-                            "sourceConfig": dict(r.get("source_config_json") or {}),
+                            "sourceConfig": src_cfg,
                             "extractionSpec": dict(r.get("extraction_spec_json") or {}),
                             "changePolicy": dict(r.get("change_policy_json") or {}),
                             "notificationBindingIds": [str(x) for x in (r.get("notification_binding_ids_json") or [])],
@@ -2129,6 +2352,34 @@ def create_app(
         if profile_code not in ("default", "browser", "research", "sandbox"):
             raise HTTPException(422, detail={"error": "INVALID_WATCH_PROFILE"})
         auto_dispatch_enabled = _strict_optional_bool(body, "autoDispatchEnabled", default=False)
+        merged_src_cfg = dict(source_config)
+        for k in (
+            "catchupPolicy",
+            "maxCatchup",
+            "graceSeconds",
+            "intervalMinutes",
+            "expiresAt",
+            "quietStartHour",
+            "quietEndHour",
+            "naturalLanguageSpec",
+            "conditionDescription",
+            "consentGranted",
+            "tokenBudget",
+            "maxModelCalls",
+            "maxToolCalls",
+        ):
+            if k in body and body[k] is not None and k not in merged_src_cfg:
+                merged_src_cfg[k] = body[k]
+        try:
+            normalized_src_cfg = normalize_watch_source_config(
+                merged_src_cfg,
+                target_url=target_url,
+                change_policy=change_policy_raw,
+                binding_ids=binding_ids,
+                auto_dispatch_enabled=auto_dispatch_enabled,
+            )
+        except Rejected as exc:
+            raise HTTPException(422, detail={"error": str(exc)}) from None
 
         def op() -> dict[str, Any]:
             from psycopg.types.json import Jsonb
@@ -2157,7 +2408,7 @@ def create_app(
                             watch.local_hour,
                             watch.local_minute,
                             target_url,
-                            Jsonb(source_config),
+                            Jsonb(normalized_src_cfg),
                             Jsonb(extraction_spec),
                             Jsonb(change_policy_raw),
                             Jsonb(binding_ids),
@@ -2172,7 +2423,14 @@ def create_app(
                 raise HTTPException(409, detail={"error": str(exc)}) from None
             except Exception as exc:
                 raise HTTPException(422, detail={"error": f"INVALID_WATCH:{type(exc).__name__}"}) from None
-            nxt = next_daily(watch, datetime.now(UTC))
+            exp_dt = (
+                parse_utc_iso(str(normalized_src_cfg["expiresAt"]), field_name="expiresAt")
+                if normalized_src_cfg.get("expiresAt")
+                else None
+            )
+            iv_raw = normalized_src_cfg.get("intervalMinutes")
+            iv_m = int(iv_raw) if isinstance(iv_raw, int) and not isinstance(iv_raw, bool) else None
+            nxt = next_watch_run(watch, datetime.now(UTC), interval_minutes=iv_m, expires_at=exp_dt)
             return {
                 "schemaVersion": "1.0",
                 "watchId": watch.watch_id,
@@ -2183,9 +2441,10 @@ def create_app(
                 "maxOccurrences": watch.max_occurrences,
                 "revision": watch.revision,
                 "active": True,
+                "lifecycleState": "active",
                 "nextRunUtc": nxt.isoformat() if nxt else None,
                 "targetUrl": redact_source_url(target_url),
-                "sourceConfig": source_config,
+                "sourceConfig": normalized_src_cfg,
                 "extractionSpec": extraction_spec,
                 "changePolicy": change_policy_raw,
                 "notificationBindingIds": binding_ids,
@@ -2195,21 +2454,76 @@ def create_app(
 
         return await asyncio.to_thread(op)
 
+    def _watch_lifecycle_op(watch_id: str, s: S, action: str) -> dict[str, Any]:
+        from psycopg.types.json import Jsonb
+
+        with get_db().tx(tenant=s.tenant_id) as c:
+            row = c.execute(
+                "SELECT watch_id, timezone_id, local_hour, local_minute, start_utc, max_occurrences,"
+                " revision, active, source_config_json"
+                " FROM agent.automation_watches"
+                " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s FOR UPDATE",
+                (s.tenant_id, watch_id, s.user_id),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, detail={"error": "WATCH_NOT_FOUND"})
+            src_cfg = dict(row.get("source_config_json") or {})
+            cur_state = str(src_cfg.get("lifecycleState") or ("active" if bool(row["active"]) else "paused"))
+            if cur_state == "retired" and action in ("pause", "resume"):
+                raise HTTPException(409, detail={"error": "WATCH_RETIRED"})
+            new_state = "paused" if action == "pause" else ("active" if action == "resume" else "retired")
+            new_active = action == "resume"
+            src_cfg["lifecycleState"] = new_state
+            c.execute(
+                "UPDATE agent.automation_watches"
+                " SET active=%s, source_config_json=%s, updated_at=now()"
+                " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s",
+                (new_active, Jsonb(src_cfg), s.tenant_id, watch_id, s.user_id),
+            )
+            nxt_iso: str | None = None
+            if new_active and row.get("start_utc") is not None:
+                dw = DailyWatch(
+                    watch_id=str(row["watch_id"]),
+                    tenant_id=s.tenant_id,
+                    revision=int(row["revision"]),
+                    timezone_id=str(row["timezone_id"]),
+                    local_hour=int(row.get("local_hour", 9)),
+                    local_minute=int(row.get("local_minute", 0)),
+                    start_utc=row["start_utc"].isoformat().replace("+00:00", "Z"),
+                    max_occurrences=int(row["max_occurrences"]),
+                )
+                exp_dt = (
+                    parse_utc_iso(str(src_cfg["expiresAt"]), field_name="expiresAt")
+                    if src_cfg.get("expiresAt")
+                    else None
+                )
+                iv_raw = src_cfg.get("intervalMinutes")
+                iv_m = int(iv_raw) if isinstance(iv_raw, int) and not isinstance(iv_raw, bool) else None
+                nxt = next_watch_run(dw, datetime.now(UTC), interval_minutes=iv_m, expires_at=exp_dt)
+                nxt_iso = nxt.isoformat() if nxt else None
+            return {
+                "schemaVersion": "1.0",
+                "watchId": watch_id,
+                "active": new_active,
+                "lifecycleState": new_state,
+                "nextRunUtc": nxt_iso,
+            }
+
+    @app.post("/v1/watches/{watch_id}/pause")
+    async def pause_watch(watch_id: str, s: S) -> dict[str, Any]:
+        return await asyncio.to_thread(_watch_lifecycle_op, watch_id, s, "pause")
+
+    @app.post("/v1/watches/{watch_id}/resume")
+    async def resume_watch(watch_id: str, s: S) -> dict[str, Any]:
+        return await asyncio.to_thread(_watch_lifecycle_op, watch_id, s, "resume")
+
+    @app.post("/v1/watches/{watch_id}/retire")
+    async def retire_watch(watch_id: str, s: S) -> dict[str, Any]:
+        return await asyncio.to_thread(_watch_lifecycle_op, watch_id, s, "retire")
+
     @app.delete("/v1/watches/{watch_id}")
     async def deactivate_watch(watch_id: str, s: S) -> dict[str, Any]:
-        def op() -> dict[str, Any] | None:
-            with get_db().tx(tenant=s.tenant_id) as c:
-                row = c.execute(
-                    "UPDATE agent.automation_watches SET active=false"
-                    " WHERE tenant_id=%s AND watch_id=%s AND owner_user_id=%s RETURNING watch_id",
-                    (s.tenant_id, watch_id, s.user_id),
-                ).fetchone()
-                return {"schemaVersion": "1.0", "watchId": str(row["watch_id"]), "active": False} if row else None
-
-        out = await asyncio.to_thread(op)
-        if out is None:
-            raise HTTPException(404)
-        return out
+        return await asyncio.to_thread(_watch_lifecycle_op, watch_id, s, "retire")
 
     @app.post("/v1/watches/{watch_id}/trigger")
     async def trigger_watch(watch_id: str, request: Request, s: S) -> dict[str, Any]:
@@ -2398,6 +2712,7 @@ def create_app(
             allow_private_addrs=notify_allow_private,
             resolver=notify_resolver,
             verify_ssl=notify_verify_ssl,
+            governor=governor,
         )
 
     @app.get("/v1/notifications/bindings")
@@ -2657,6 +2972,68 @@ def create_app(
         )
         return {"schemaVersion": "1.0", "notification": updated}
 
+    @app.get("/v1/notifications/{notification_id}/attempts")
+    async def list_user_notification_attempts(notification_id: str, s: S, limit: int = 20) -> dict[str, Any]:
+        if not is_uuid7(notification_id):
+            raise HTTPException(404)
+        attempts = await asyncio.to_thread(
+            notifications.list_notification_attempts,
+            get_db(),
+            tenant_id=s.tenant_id,
+            user_id=s.user_id,
+            notification_id=notification_id,
+            limit=limit,
+        )
+        return {"schemaVersion": "1.0", "items": attempts}
+
+    @app.post("/v1/notifications/{notification_id}/reconcile")
+    async def reconcile_user_notification(notification_id: str, request: Request, s: S) -> dict[str, Any]:
+        if not is_uuid7(notification_id):
+            raise HTTPException(404)
+        raw = await request.body()
+        if len(raw) > 8 * 1024:
+            raise HTTPException(413, "too large")
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            raise HTTPException(422, detail={"error": "INVALID_JSON"}) from None
+        if not isinstance(body, dict):
+            raise HTTPException(422, detail={"error": "INVALID_REQUEST"})
+        resolution = str(body.get("resolution") or "").strip()
+        confirm_resend = _strict_optional_bool(body, "confirmResend", default=False)
+        dispatch_now = _strict_optional_bool(body, "dispatch", default=False)
+        raw_approval = body.get("approvalId")
+        if raw_approval is not None and (not isinstance(raw_approval, str) or not is_uuid7(raw_approval.strip())):
+            raise HTTPException(422, detail={"error": "INVALID_APPROVAL_ID"})
+        approval_id = raw_approval.strip() if isinstance(raw_approval, str) else None
+        updated = await asyncio.to_thread(
+            notifications.reconcile_unknown_notification,
+            get_db(),
+            tenant_id=s.tenant_id,
+            user_id=s.user_id,
+            workspace_id=s.workspace_id,
+            notification_id=notification_id,
+            resolution=resolution,
+            provider_receipt_ref=(
+                str(body["providerReceiptRef"]) if body.get("providerReceiptRef") is not None else None
+            ),
+            error_code=str(body["errorCode"]) if body.get("errorCode") is not None else None,
+            confirm_resend=confirm_resend,
+            approval_id=approval_id,
+        )
+        dispatch_res = (
+            await _notify_worker().run_once(
+                tenant_id=s.tenant_id,
+                owner_user_id=s.user_id,
+                workspace_id=s.workspace_id,
+                intent_ids=[notification_id],
+                batch=1,
+            )
+            if (resolution == "resend" and dispatch_now)
+            else None
+        )
+        return {"schemaVersion": "1.0", "notification": updated, "dispatch": dispatch_res}
+
     from .development_routes import register_development_routes
     from .event_routes import register_event_routes
 
@@ -2681,26 +3058,20 @@ def create_app(
     from .connector_routes import register_connector_routes
 
     eff_connector_permit_issuer = connector_permit_issuer
-    if eff_connector_permit_issuer is None:
-        if sentinel is not None and hasattr(sentinel, "authorize_connector_control"):
-            from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
+    if (
+        eff_connector_permit_issuer is None
+        and eff_sentinel is not None
+        and hasattr(eff_sentinel, "authorize_connector_control")
+    ):
+        from aiagent_gateways.sentinel_port import SentinelConnectorPermitIssuer
 
-            eff_connector_permit_issuer = SentinelConnectorPermitIssuer(sentinel)
-        else:
-            conn_sentinel_ep = os.environ.get("AIAGENT_SENTINEL_ENDPOINT")
-            conn_sentinel_key = config.secret("AIAGENT_API_SENTINEL_RPC_KEY", required=False)
-            if conn_sentinel_ep and conn_sentinel_key is not None:
-                from aiagent_core.rpc import RpcClient
-                from aiagent_gateways.sentinel_port import RpcSentinel, SentinelConnectorPermitIssuer
-
-                rpc_cli = RpcClient(conn_sentinel_ep, "api", bytes.fromhex(conn_sentinel_key.reveal()))
-                eff_connector_permit_issuer = SentinelConnectorPermitIssuer(RpcSentinel(rpc_cli))
+        eff_connector_permit_issuer = SentinelConnectorPermitIssuer(eff_sentinel)
 
     register_connector_routes(
         app,
         get_db=get_db,
         scope_dep=scope,
-        egress_proxy=egress_proxy,
+        egress_proxy=eff_egress_proxy,
         connector_service=connector_service,
         connector_transport=connector_transport,
         connector_permit_issuer=eff_connector_permit_issuer,
@@ -2750,8 +3121,8 @@ def create_app(
         app,
         get_db=get_db,
         scope_dep=scope,
-        sentinel=sentinel,
-        egress_proxy=egress_proxy,
+        sentinel=eff_sentinel,
+        egress_proxy=eff_egress_proxy,
         marketplace_transport=marketplace_transport,
         skill_egress=skill_egress,
         skill_registry_factory=_skill_registry,
@@ -2790,6 +3161,7 @@ def main() -> None:
 
     setup("api")
     config.require_isolation("api")
+    resources.enforce_startup_feasibility("api")
     preview_attest = config.secret("AIAGENT_PREVIEW_ATTESTATION_KEY", required=False)
     if preview_attest is not None:
         register_secret(preview_attest.reveal())

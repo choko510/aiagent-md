@@ -4,6 +4,7 @@ predicate), state CAS, domain event and outbox row. The API never runs agent wor
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -72,6 +73,26 @@ def _idem_end(c: psycopg.Connection[Row], s: Scope, op: str, key: str | None, re
         )
 
 
+def _parse_deadline(deadline_at: datetime | str | None) -> datetime | None:
+    if deadline_at is None:
+        return None
+    if isinstance(deadline_at, datetime):
+        parsed = deadline_at if deadline_at.tzinfo is not None else deadline_at.replace(tzinfo=UTC)
+    else:
+        raw = str(deadline_at).strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise CommandError("INVALID_DEADLINE", 422, str(exc)) from None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+    if parsed <= datetime.now(UTC):
+        raise CommandError("DEADLINE_IN_PAST", 422)
+    return parsed
+
+
 def create_task_tx(
     c: psycopg.Connection[Row],
     *,
@@ -87,15 +108,18 @@ def create_task_tx(
     token_budget: int | None = None,
     max_model_calls: int | None = None,
     max_tool_calls: int | None = None,
+    allowed_models: list[str] | None = None,
+    deadline_at: datetime | str | None = None,
 ) -> dict[str, str]:
     """Task + goal revision 1 + Run attempt 1 + seed HEAD entry + events + run.start outbox, inside caller's TX."""
     if not scope_active(c, tenant_id, owner_user_id, workspace_id):
         raise CommandError("SCOPE_REVOKED", 403)
+    parsed_deadline = _parse_deadline(deadline_at)
     task_id, run_id, cp_id = uuid7(), uuid7(), uuid7()
     c.execute(
         "INSERT INTO agent.tasks(tenant_id, id, owner_user_id, workspace_id, profile_code, status_code,"
-        " created_from_schedule_id, trigger_key) VALUES (%s,%s,%s,%s,%s,'QUEUED',%s,%s)",
-        (tenant_id, task_id, owner_user_id, workspace_id, profile, schedule_id, trigger_key),
+        " created_from_schedule_id, trigger_key, deadline_at) VALUES (%s,%s,%s,%s,%s,'QUEUED',%s,%s,%s)",
+        (tenant_id, task_id, owner_user_id, workspace_id, profile, schedule_id, trigger_key, parsed_deadline),
     )
     c.execute(
         "INSERT INTO agent.task_goal_revisions(tenant_id, task_id, revision, goal_text, goal_sha256, created_by_user_id)"
@@ -104,6 +128,13 @@ def create_task_tx(
     )
     inc = c.execute("SELECT restore_incarnation FROM agent.schema_control").fetchone()
     assert inc is not None
+    resolved_models = (
+        [str(m).strip() for m in allowed_models if str(m).strip()]
+        if allowed_models is not None
+        else DEFAULT_MODELS.get(profile, DEFAULT_MODELS["default"])
+    )
+    if not resolved_models:
+        raise CommandError("INVALID_MODEL", 422)
     cols = (
         "tenant_id, id, task_id, attempt_no, input_goal_revision, status_code,"
         " allowed_models, restore_incarnation, head_revision, current_checkpoint_id"
@@ -112,7 +143,7 @@ def create_task_tx(
         tenant_id,
         run_id,
         task_id,
-        DEFAULT_MODELS.get(profile, DEFAULT_MODELS["default"]),
+        resolved_models,
         inc["restore_incarnation"],
         cp_id,
     ]
@@ -183,13 +214,25 @@ def create_task_tx(
 
 
 def submit_task(
-    db: Database, s: Scope, goal: str, *, profile: str | None = None, idempotency_key: str | None = None
+    db: Database,
+    s: Scope,
+    goal: str,
+    *,
+    profile: str | None = None,
+    model: str | None = None,
+    deadline_at: datetime | str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, str]:
     profile = profile or "default"
     if profile not in DEFAULT_MODELS:
         raise CommandError("UNKNOWN_PROFILE", 422)
+    req_hash_payload: dict[str, Any] = {"goal": goal, "profile": profile}
+    if model is not None:
+        req_hash_payload["model"] = model
+    if deadline_at is not None:
+        req_hash_payload["deadlineAt"] = str(deadline_at)
     with db.tx(tenant=s.tenant_id) as c:
-        prior = _idem_begin(c, s, "task.submit", idempotency_key, {"goal": goal, "profile": profile})
+        prior = _idem_begin(c, s, "task.submit", idempotency_key, req_hash_payload)
         if prior is not None:
             return dict(prior["response_json"])
         ws = c.execute(
@@ -208,6 +251,8 @@ def submit_task(
             goal=goal,
             profile=profile,
             actor=s.actor,
+            allowed_models=[model] if model is not None else None,
+            deadline_at=deadline_at,
         )
         _idem_end(c, s, "task.submit", idempotency_key, out)
         return out

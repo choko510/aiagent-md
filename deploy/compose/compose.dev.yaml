@@ -15,7 +15,10 @@ services:
       AIAGENT_PROFILE: development
       AIAGENT_BROWSER_ALLOWED_WEB_HOSTS: portal
       AIAGENT_WEB_FETCH_ALLOW_PRIVATE: "10.250.250.10"
-    volumes: ["memory_tombstones:/var/lib/aiagent/memory-tombstones"]
+      AIAGENT_WEB_DIST_DIR: ${AIAGENT_WEB_DIST_DIR:-/opt/aiagent/web-dist}
+    volumes:
+      - "memory_tombstones:/var/lib/aiagent/memory-tombstones"
+      - "${AIAGENT_WEB_DIST_HOST_DIR:-../../web/dist}:/opt/aiagent/web-dist:ro"
   edge: {image: "aiagent/all:${TAG:-dev}"}
   relay: {image: "aiagent/all:${TAG:-dev}", environment: {AIAGENT_PROFILE: development}, volumes: !reset []}
   runtime:

@@ -13,6 +13,7 @@ that resolves the tenant-scoped entry first; see docs/03-tools/mcp-adapter-imple
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import time
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from aiagent_mcp_adapter.canonical import digest
-from aiagent_mcp_adapter.config import AdapterLimits, ProviderConfig, adapter_enabled
+from aiagent_mcp_adapter.config import AdapterLimits, ProviderConfig, adapter_enabled, parse_endpoint
 from aiagent_mcp_adapter.contracts import (
     CallBinding,
     CallRequest,
@@ -68,6 +69,7 @@ class McpToolExecutor:
     authority: Any = None
     allow_write_tools: bool = True
     write_effect_verifier: WriteEffectVerifier | None = None
+    provider_resolver: Callable[[str, str, str | None], ProviderConfig | None] | None = None
     context: dict[str, McpCallContext] = field(default_factory=dict)
 
     def destination(self) -> Destination | None:
@@ -77,7 +79,7 @@ class McpToolExecutor:
         raise ExecutorFailed("mcp_destination_requires_admitted_identity")
 
     def destination_for_entry(self, entry: ToolEntry) -> Destination:
-        provider = self._provider(entry.provider_id)
+        provider = self._provider(entry.provider_id, tenant_id=entry.tenant_id, owner_user_id=entry.owner_user_id)
         origin = provider.endpoint_origin
         return Destination(origin.scheme, origin.host, origin.port, "POST")
 
@@ -103,7 +105,7 @@ class McpToolExecutor:
         if pinned != entry:
             raise ExecutorFailed("mcp_entry_not_in_snapshot")
         try:
-            provider = self._provider(entry.provider_id)
+            provider = self._provider(entry.provider_id, tenant_id=entry.tenant_id, owner_user_id=entry.owner_user_id)
         except McpError as exc:
             raise ExecutorFailed(f"{exc.code}:{exc.detail}") from exc
         if entry.source_name not in provider.allowed_tools:
@@ -150,7 +152,7 @@ class McpToolExecutor:
             if now_s >= deadline_epoch_s:
                 raise McpError(ErrorCode.BUDGET_EXCEEDED, "call_deadline_exceeded")
             entry = self._resolve_pinned(ctx)
-            provider = self._provider(entry.provider_id)
+            provider = self._provider(entry.provider_id, tenant_id=entry.tenant_id, owner_user_id=entry.owner_user_id)
             self._validate_current(provider, entry, ctx)
             # Copy before any await: the caller's dict is untrusted mutable input, and the digest
             # must cover exactly the values that reach the wire.
@@ -190,6 +192,8 @@ class McpToolExecutor:
             await self.store.invalidate_pins(key)
             self.telemetry.emit("mcp.tools.list_changed", {"provider_id": provider.provider_id})
 
+        origin_token = _ACTIVE_MCP_ORIGIN.set(provider.endpoint_origin.origin)
+        owner_token = _ACTIVE_MCP_OWNER.set(entry.owner_user_id)
         try:
             async with self.sessions.call_slot(
                 provider.provider_id,
@@ -218,6 +222,8 @@ class McpToolExecutor:
             settlement = self._settlement_error(entry, result)
             if settlement is not None:
                 raise settlement
+        except ExecutorFailed:
+            raise
         except McpError as exc:
             self.telemetry.emit(
                 "mcp.call.failed",
@@ -240,6 +246,9 @@ class McpToolExecutor:
                 {"provider_id": provider.provider_id, "alias": entry.alias, "error_code": "unclassified"},
             )
             raise ExecutorUnknown("mcp_unclassified_failure") from exc
+        finally:
+            _ACTIVE_MCP_ORIGIN.reset(origin_token)
+            _ACTIVE_MCP_OWNER.reset(owner_token)
 
         payload = self._payload(entry, result)
         self.telemetry.emit(
@@ -272,8 +281,16 @@ class McpToolExecutor:
             return str(state["endpoint_fingerprint"])
         return self.store.pinned_endpoint_fingerprint(ctx.run_id, ctx.tool_ref)
 
-    def _provider(self, provider_id: str) -> ProviderConfig:
+    def _provider(
+        self,
+        provider_id: str,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> ProviderConfig:
         provider = self.providers.get(provider_id)
+        if provider is None and self.provider_resolver is not None and tenant_id is not None:
+            provider = self.provider_resolver(provider_id, tenant_id, owner_user_id)
         if provider is None:
             raise ExecutorFailed("mcp_provider_unknown")
         return provider
@@ -283,7 +300,10 @@ class McpToolExecutor:
         if time.time() >= deadline_epoch_s:
             raise McpError(ErrorCode.BUDGET_EXCEEDED, "call_deadline_exceeded")
         entry = self._resolve_pinned(ctx)
-        provider = self._provider(entry.provider_id)
+        try:
+            provider = self._provider(entry.provider_id, tenant_id=entry.tenant_id, owner_user_id=entry.owner_user_id)
+        except ExecutorFailed as exc:
+            raise McpError(ErrorCode.POLICY_DENIED, str(exc)) from exc
         if self.sessions.is_revoked(provider.provider_id):
             raise McpError(ErrorCode.POLICY_DENIED, "provider_revoked")
         self._validate_current(provider, entry, ctx)
@@ -341,34 +361,135 @@ class McpToolExecutor:
         }
 
 
+_ACTIVE_MCP_ORIGIN: contextvars.ContextVar[str | None] = contextvars.ContextVar("_active_mcp_origin", default=None)
+_ACTIVE_MCP_OWNER: contextvars.ContextVar[str | None] = contextvars.ContextVar("_active_mcp_owner", default=None)
+
+
+class PostgresMcpDynamicResolver:
+    """Resolves enabled, owner-approved, pinned MCP providers from `agent.mcp_registered_providers`."""
+
+    def __init__(self, db: Any, *, profile: str) -> None:
+        self.db = db
+        self.profile = profile
+
+    def resolve(self, provider_id: str, tenant_id: str, owner_user_id: str | None = None) -> ProviderConfig | None:
+        if self.db is None or not tenant_id or not provider_id:
+            return None
+        with self.db.tx(tenant=tenant_id) as c:
+            if owner_user_id is not None:
+                c.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (owner_user_id,))
+                rows = c.execute(
+                    "SELECT * FROM agent.mcp_registered_providers"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND provider_id=%s",
+                    (tenant_id, owner_user_id, provider_id),
+                ).fetchall()
+            else:
+                c.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
+                rows = c.execute(
+                    "SELECT * FROM agent.mcp_registered_providers WHERE tenant_id=%s AND provider_id=%s",
+                    (tenant_id, provider_id),
+                ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if (
+            str(row.get("effective_state") or "") != "enabled"
+            or str(row.get("desired_state") or "") != "enabled"
+            or str(row.get("approval_status") or "") != "approved"
+            or int(row.get("generation") or 0) < 1
+            or row.get("revoked_at") is not None
+        ):
+            return None
+        auth_mode = str(row.get("auth_mode") or "none")
+        if self.profile == "production" and auth_mode != "none":
+            return None
+        if auth_mode not in ("none", "bearer", "api_key_header"):
+            return None
+        endpoint_url = str(row.get("endpoint_url") or "")
+        allow_loopback = self.profile == "test"
+        try:
+            origin = parse_endpoint(endpoint_url, allow_loopback=allow_loopback)
+        except McpError:
+            return None
+        is_loopback = origin.scheme == "http" or origin.host in ("127.0.0.1", "::1", "localhost")
+        if is_loopback and self.profile != "test":
+            return None
+        manifest_json = row.get("manifest_json") if isinstance(row.get("manifest_json"), dict) else {}
+        cred_header: str | None = None
+        if auth_mode == "bearer":
+            cred_header = "Authorization"
+        elif auth_mode == "api_key_header":
+            raw_hdr = manifest_json.get("credentialHeader")
+            cred_header = str(raw_hdr).strip() if isinstance(raw_hdr, str) and raw_hdr.strip() else "X-Api-Key"
+        try:
+            return ProviderConfig(
+                provider_id=str(row["provider_id"]),
+                tenant_id=str(row["tenant_id"]),
+                owner_user_id=str(row["owner_user_id"]),
+                display_name=str(row["display_name"]),
+                endpoint=endpoint_url,
+                transport="streamable_http",
+                enabled=True,
+                auth_mode=auth_mode,  # type: ignore[arg-type]
+                credential_binding_ref=(
+                    str(row["credential_binding_ref"]) if row.get("credential_binding_ref") else None
+                ),
+                credential_header=cred_header,
+                credential_version=int(row.get("credential_version") or 1),
+                policy_revision=int(row.get("policy_revision") or 1),
+                allowed_tools=tuple(row.get("allowed_tools") or ()),
+                allow_loopback_for_tests=is_loopback and self.profile == "test",
+            )
+        except Exception:
+            return None
+
+
 _CALL_UNCERTAIN_CODES = frozenset({ErrorCode.RESULT_TRUNCATED, ErrorCode.OUTPUT_SCHEMA_MISMATCH})
 
 
 class SentinelControlPermitIssuer:
     """Issues short-lived Sentinel permits exclusively for non-effect MCP session control traffic."""
 
-    def __init__(self, sentinel: Any, providers: dict[str, ProviderConfig]) -> None:
+    def __init__(
+        self,
+        sentinel: Any,
+        providers: dict[str, ProviderConfig],
+        *,
+        provider_resolver: Callable[[str, str, str | None], ProviderConfig | None] | None = None,
+    ) -> None:
         self._sentinel = sentinel
         self._providers = providers
+        self._provider_resolver = provider_resolver
 
     async def issue(self, *, provider_id: str, tenant_id: str, target: EgressTarget, purpose: str) -> str:
+        from aiagent_domain.rpcwire import RpcError
+
         provider = self._providers.get(provider_id)
+        if provider is None and self._provider_resolver is not None:
+            provider = self._provider_resolver(provider_id, tenant_id, _ACTIVE_MCP_OWNER.get())
         if provider is None or provider.tenant_id != tenant_id:
             raise McpError(ErrorCode.BINDING_MISMATCH, "control_provider_mismatch")
         method = "GET" if purpose == "mcp_stream" else ("DELETE" if purpose == "mcp_close" else "POST")
-        return str(
-            await asyncio.to_thread(
-                self._sentinel.authorize_mcp_control,
-                tenant_id,
-                provider.owner_user_id,
-                provider_id,
-                target.scheme,
-                target.host,
-                target.port,
-                method,
-                purpose,
+        try:
+            return str(
+                await asyncio.to_thread(
+                    self._sentinel.authorize_mcp_control,
+                    tenant_id,
+                    provider.owner_user_id,
+                    provider_id,
+                    target.scheme,
+                    target.host,
+                    target.port,
+                    method,
+                    purpose,
+                )
             )
-        )
+        except McpError:
+            raise
+        except RpcError as exc:
+            raise McpError(ErrorCode.EGRESS_PRE_SEND_DENIED, f"sentinel_denied:{exc.code}") from exc
+        except Exception as exc:
+            raise McpError(ErrorCode.EGRESS_PRE_SEND_DENIED, f"sentinel_denied:{type(exc).__name__}") from exc
 
 
 def mcp_vault_crypto_from_env() -> Any:
@@ -624,26 +745,27 @@ def mcp_from_env(
         raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires applied 0030_mcp_authority migration")
 
     raw_providers = os.environ.get("AIAGENT_MCP_PROVIDERS_JSON", "").strip()
-    if not raw_providers:
-        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires AIAGENT_MCP_PROVIDERS_JSON")
-    try:
-        parsed = json.loads(raw_providers)
-    except json.JSONDecodeError as exc:
-        raise config.ConfigError(f"invalid AIAGENT_MCP_PROVIDERS_JSON: {exc}") from exc
-
     items: list[dict[str, Any]]
-    if isinstance(parsed, dict):
+    if not raw_providers:
         items = []
-        for k, v in parsed.items():
-            if not isinstance(v, dict):
-                raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON entries must be objects")
-            if "provider_id" in v and str(v["provider_id"]) != str(k):
-                raise config.ConfigError(f"AIAGENT_MCP_PROVIDERS_JSON key {k!r} mismatches provider_id")
-            items.append({"provider_id": str(k), **v})
-    elif isinstance(parsed, list):
-        items = parsed
     else:
-        raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON must be a JSON list or object")
+        try:
+            parsed = json.loads(raw_providers)
+        except json.JSONDecodeError as exc:
+            raise config.ConfigError(f"invalid AIAGENT_MCP_PROVIDERS_JSON: {exc}") from exc
+
+        if isinstance(parsed, dict):
+            items = []
+            for k, v in parsed.items():
+                if not isinstance(v, dict):
+                    raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON entries must be objects")
+                if "provider_id" in v and str(v["provider_id"]) != str(k):
+                    raise config.ConfigError(f"AIAGENT_MCP_PROVIDERS_JSON key {k!r} mismatches provider_id")
+                items.append({"provider_id": str(k), **v})
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            raise config.ConfigError("AIAGENT_MCP_PROVIDERS_JSON must be a JSON list or object")
 
     providers: dict[str, ProviderConfig] = {}
     for item in items:
@@ -658,19 +780,21 @@ def mcp_from_env(
             if cfg.auth_mode != "none":
                 raise config.ConfigError("mcp_vault_credentials_forbidden_in_production")
         providers[cfg.provider_id] = cfg
-    if not providers:
-        raise config.ConfigError("AIAGENT_MCP_ENABLED=1 requires at least one configured MCP provider")
 
     limits = AdapterLimits()
-    control_issuer = SentinelControlPermitIssuer(sentinel, providers)
+    dynamic_resolver = PostgresMcpDynamicResolver(db, profile=eff_profile)
+    control_issuer = SentinelControlPermitIssuer(sentinel, providers, provider_resolver=dynamic_resolver.resolve)
     allowed_origins = frozenset(p.endpoint_origin.origin for p in providers.values())
-    allow_loopback = eff_profile != "production" and any(p.allow_loopback_for_tests for p in providers.values())
+    allow_loopback = eff_profile == "test" or (
+        eff_profile != "production" and any(p.allow_loopback_for_tests for p in providers.values())
+    )
     egress = ForwardProxyEgress(
         proxy_url,
         permit_issuer=control_issuer,
         allowed_origins=allowed_origins,
         allow_loopback=allow_loopback,
         connect_timeout_s=limits.connect_timeout_s,
+        origin_checker=lambda origin: _ACTIVE_MCP_ORIGIN.get() == origin,
     )
     transport = SdkStreamableHttpTransport(egress, permit_issuer=control_issuer)
     vault_allowed, _ = mcp_vault_availability_decision(profile=eff_profile)
@@ -688,4 +812,5 @@ def mcp_from_env(
         authority=authority,
         allow_write_tools=allow_write_tools,
         write_effect_verifier=write_effect_verifier,
+        provider_resolver=dynamic_resolver.resolve,
     )

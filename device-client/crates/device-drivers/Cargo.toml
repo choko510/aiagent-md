@@ -5,6 +5,13 @@ edition = "2021"
 license = "MIT"
 description = "Scoped real local device drivers (Win32, Cua MCP, Chrome Native Messaging, Build/ADB), separate from simulator"
 
+[features]
+integration-fixture = ["aiagent-device-core/integration-fixture", "aiagent-device-transport/test-ca"]
+
+[[example]]
+name = "cross_gateway_dispatch_fixture"
+required-features = ["integration-fixture"]
+
 [dependencies]
 aiagent-device-core = { path = "../device-core" }
 cap-fs-ext = "=4.0.3"
@@ -18,7 +25,11 @@ url = "2"
 zeroize = "=1.9.2"
 
 [dev-dependencies]
+aiagent-device-core = { path = "../device-core", features = ["integration-fixture"] }
+aiagent-device-transport = { path = "../device-transport", features = ["test-ca"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 
 [[test]]
 name = "cua_stdio_fixture"

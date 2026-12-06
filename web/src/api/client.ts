@@ -18,8 +18,19 @@ export type TaskSummary = {
   goalSummary?: string;
   activeRunId: string | null;
   runState: string | null;
-  createdAt?: string;
+  deadlineAt?: string | null;
+  createdAt: string;
   updatedAt: string;
+};
+
+export type TaskListResponse = {
+  schemaVersion?: string;
+  items: TaskSummary[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  hasMore?: boolean;
+  nextOffset?: number | null;
 };
 
 export type ApprovalRow = {
@@ -32,24 +43,263 @@ export type ApprovalRow = {
   goalRevision: string;
   disclosure?: Record<string, unknown> | null;
   actionAvailable?: boolean;
+  expiresAt?: string | null;
+  expired?: boolean;
+  requestedAt?: string | null;
+  decidedAt?: string | null;
+  riskClass?: string | null;
+  safeArguments?: Record<string, unknown> | null;
+};
+
+export type ModelAttemptUsageItem = {
+  id: string;
+  runId: string;
+  stream: string;
+  model: string;
+  provider: string | null;
+  admitted: boolean;
+  cached: boolean;
+  status: string;
+  reasonCode: string | null;
+  usageQuality: "MEASURED" | "ESTIMATED" | "UNKNOWN";
+  inputTokens: number | null;
+  outputTokens: number | null;
+  estimatedCostMicroUsd: number | null;
+  providerAttempts: number;
+  createdAt: string;
+  finishedAt: string | null;
+};
+
+export type TaskUsageProjection = {
+  currency: string;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  estimatedCostMicroUsd: number | null;
+  hasUnknownUsage: boolean;
+  qualityCounts: {
+    MEASURED: number;
+    ESTIMATED: number;
+    UNKNOWN: number;
+  };
+  attempts: ModelAttemptUsageItem[];
+};
+
+export type ModelCatalogCapabilities = {
+  text: boolean;
+  tools: boolean;
+  streaming: boolean;
+  structuredOutput: boolean;
+  image: boolean;
+  reasoning: boolean;
+  embedding: boolean;
+  maxContextChars: number;
+  maxContextTokens: number | null;
+  maxOutputTokens: number;
+  outputLimitParam: string;
+  thinkingParam: string | null;
+  verified: boolean;
+  verificationStatus: string;
+};
+
+export type ModelCatalogItem = {
+  model: string;
+  enabled: boolean;
+  revision: string;
+  status: string;
+  reason: string;
+  selectable: boolean;
+  externalRecipient: boolean;
+  capabilities: ModelCatalogCapabilities | null;
+  rate: {
+    configured: boolean;
+    currency?: string;
+    inputMicroUsdPer1M?: number;
+    outputMicroUsdPer1M?: number;
+    observedAt?: string | null;
+    source?: string | null;
+  };
+};
+
+export type ModelCatalogResponse = {
+  schemaVersion: string;
+  gatewayConnected: boolean;
+  profile: string;
+  catalogRevision: string;
+  reason?: string;
+  models: ModelCatalogItem[];
 };
 
 export type FullTaskView = {
   id: TaskV1["id"];
   state: TaskV1["state"];
+  profile?: string;
   goalRevision: TaskV1["goalRevision"];
   recordVersion: TaskV1["recordVersion"];
+  deadlineAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  goalText?: string | null;
+  goalRevisions?: Array<{
+    revision: string;
+    goalText: string;
+    createdAt: string;
+  }>;
+  budget?: {
+    tokenBudget: number | null;
+    tokensUsed: number | null;
+    maxModelCalls: number | null;
+    modelCalls: number | null;
+  };
   run: {
     id: string | null;
     state: string | null;
     attemptNo: number | null;
     leaseEpoch: string;
     headRevision: string;
+    allowedModels?: string[];
     result: string | null;
     errorCode: string | null;
   };
   approvals: ApprovalRow[];
-  effects: Array<{ tool: string; status: string }>;
+  effects: Array<{
+    id?: string;
+    tool: string;
+    status: string;
+    riskClass?: string | null;
+    updatedAt?: string | null;
+  }>;
+  usage?: TaskUsageProjection;
+};
+
+export type ModelHealthProvider = {
+  providerId: string;
+  kind: string;
+  configured?: boolean;
+  enabled?: boolean;
+  status: string;
+  reason?: string | null;
+  circuitBreaker?: string;
+  consecutiveFailures?: number;
+};
+
+export type ModelHealthResponse = {
+  schemaVersion: string;
+  gatewayConnected: boolean;
+  profile: string;
+  mode: string;
+  status: string;
+  reason?: string | null;
+  providers: ModelHealthProvider[];
+};
+
+export type ResourceProjection = {
+  schemaVersion: string;
+  resourceProfile: string;
+  securityProfile: string;
+  pressureLevel: string;
+  draining: boolean;
+  blocked: boolean;
+  blockReason: string | null;
+  recovery: {
+    status: string;
+    action: string | null;
+    retryAfterSeconds: number | null;
+    lastRecycleAt: string | null;
+    recycleCount: number;
+  };
+  memory: {
+    currentBytes: number | null;
+    maxBytes: number | null;
+    usageRatio: number | null;
+    budgetMib: number;
+    source: string;
+    processRssBytes: number | null;
+    processPssBytes: number | null;
+    oomEvents: number | null;
+    oomKillEvents: number | null;
+  };
+  process: {
+    openFds: number | null;
+    fdLimit: number | null;
+    childProcesses: number | null;
+    threads: number | null;
+  };
+  pools: {
+    dbPoolMax: number;
+    checkpointerPoolMax: number;
+  };
+  admission: Record<string, { active: number; limit: number; perOwnerLimit: number; queued: number }>;
+  leakMonitor: {
+    suspected: boolean;
+    reason: string | null;
+    baselineRssBytes: number | null;
+    latestIdleRssBytes: number | null;
+    jobsProcessed: number;
+  };
+  feasibility: {
+    feasible: boolean;
+    requiredMib: number;
+    observedMib: number | null;
+    recommendedProfile: string;
+    action: string;
+    reason: string;
+  };
+};
+
+export type SystemFeatureStatus = {
+  feature: string;
+  envFlag: string;
+  enabled: boolean;
+  state: string;
+  reason: string;
+  productionAllowed: boolean;
+  authorizesExecution: false;
+};
+
+export type SystemStatusResponse = {
+  schemaVersion: string;
+  profile: string;
+  environmentLabel: string;
+  isProduction: boolean;
+  authorizesExecution: false;
+  operatorControlsAvailable: false;
+  schema: {
+    dbReachable: boolean;
+    appSchemaVersion: number;
+    schemaVersion: number | null;
+    minCompatibleWriter: number | null;
+    restoreIncarnation: number | null;
+    dispatchPaused: boolean | null;
+    compatible: boolean;
+    reason: string;
+  };
+  resources: ResourceProjection;
+  models: ModelHealthResponse;
+  features: SystemFeatureStatus[];
+  step4Capabilities: CapabilityItem[];
+  workers: {
+    eventWorkers: Array<{
+      workerId: string;
+      processRole: string;
+      mode: string;
+      lastHeartbeatAt: string | null;
+      lagSeconds: number;
+      pendingCount: number;
+      deadLetterCount: number;
+      processedCount: number;
+      errorCount: number;
+      lastError: string | null;
+    }>;
+    runningCount: number;
+    degradedCount: number;
+    stoppedCount: number;
+  };
+  recoveryHints: Array<{
+    component: string;
+    state: string;
+    reason: string;
+    remediation: string;
+  }>;
 };
 
 export type BrowserSessionItem = {
@@ -144,11 +394,15 @@ export type MemoryItem = {
 
 export type MemoryRevisionItem = {
   revision: number;
+  changeKind?: string;
   recipient: string;
-  observedAt: string;
+  consentBasis?: string;
+  observedAt?: string;
   expiresAt: string;
-  revokedAt: string | null;
-  editedAt: string;
+  revokedAt?: string | null;
+  actorUserId?: string;
+  recordedAt?: string;
+  editedAt?: string;
 };
 
 export type ConsentItem = {
@@ -176,9 +430,15 @@ export type SemanticMemoryStatus = {
   profile: string;
   productionGate: string;
   pgvectorAvailable: boolean;
+  retrievalMode?: string;
+  workerWiredInModelGateway?: boolean;
+  externalBackgroundEmbeddingEnabled?: boolean;
+  externalBackgroundEmbeddingPolicy?: string;
   provider: string;
   embeddingModelVersion: string;
   embeddingDimensions: number;
+  previousModelVersions?: string[];
+  reindexRequired?: boolean;
   consentGranted: boolean;
   cursor: {
     status: string;
@@ -222,7 +482,7 @@ export type GeneratedArtifactRef = {
   status: string;
   warnings: string[];
   formulasEvaluated: boolean;
-  createdAt?: string;
+  createdAt: string;
   expiresAt: string;
   retentionExpiresAt?: string | null;
   revokedAt: string | null;
@@ -248,6 +508,17 @@ export type GeneratedArtifactCapabilities = {
   encryptedAtRest: boolean;
   keyVersion?: string | null;
   isolation: string;
+  roundTripEditSupported?: boolean;
+  reviseModes?: string[];
+  resourceGoverned?: boolean;
+  formatCapabilities?: Record<
+    string,
+    {
+      mimeType: string;
+      planRegenerationSupported: boolean;
+      roundTripEditSupported: boolean;
+    }
+  >;
 };
 
 export type GeneratedArtifactPreviewResponse = {
@@ -298,6 +569,7 @@ export type WatchItem = {
   maxOccurrences: number;
   revision: number;
   active: boolean;
+  lifecycleState?: "active" | "paused" | "retired";
   createdAt: string;
   nextRunUtc?: string | null;
   targetUrl?: string | null;
@@ -307,6 +579,20 @@ export type WatchItem = {
   notificationBindingIds?: string[];
   profileCode?: string;
   autoDispatchEnabled?: boolean;
+};
+
+export type NotificationAttemptItem = {
+  id: string;
+  intentId: string;
+  bindingId: string;
+  attemptNo: number;
+  claimedLeaseEpoch: number;
+  disposition: string;
+  providerReceiptRef: string | null;
+  errorCode: string | null;
+  permitIssuedAt: string | null;
+  startedAt: string;
+  finishedAt: string | null;
 };
 
 export type NotificationBinding = {
@@ -429,10 +715,12 @@ export type WatchChangeDetail = {
   schemaVersion: string;
   autoWatchDispatchWired?: boolean;
   watchDispatchReason?: string;
+  watchDispatchLastError?: string;
   mode?: string;
   watch: {
     watchId: string;
     active: boolean;
+    lifecycleState?: string;
     revision: number;
     timezoneId: string;
     localHour: number;
@@ -599,9 +887,8 @@ export type NtlintDryRunResult = {
   executionId: string;
   receiptId: string;
   estimate: NtlintDryRunEstimate;
-  createdAt: string;
+  createdAt?: string;
 };
-
 export type NtlintDryRunHistoryItem = {
   status: string;
   commitSha: string;
@@ -609,9 +896,8 @@ export type NtlintDryRunHistoryItem = {
   executionId: string;
   receiptId: string;
   estimate: NtlintDryRunEstimate;
-  createdAt: string;
+  createdAt?: string;
 };
-
 export type DevDesignCandidate = {
   candidateId: string;
   label: string;
@@ -685,6 +971,7 @@ export type DevPrRecordItem = {
 
 export type DeviceCapabilitiesItem = {
   enabled: boolean;
+  state?: string;
   reason: string;
   profile: string;
   realDriversDefaultOff: boolean;
@@ -919,6 +1206,8 @@ export type ConnectorProviderItem = {
 export type ConnectorProvidersResponse = {
   enabled: boolean;
   reason?: string;
+  vaultConfigured?: boolean;
+  vaultDisabledReason?: string | null;
   oauthEnabled: boolean;
   oauthDisabledReason: string | null;
   providers: ConnectorProviderItem[];
@@ -1089,11 +1378,13 @@ export type IntelligenceRadarResult = {
 export class ApiClientError extends Error {
   status: number;
   code: string;
+  retryAfterSeconds: number | null;
 
-  constructor(status: number, code: string) {
+  constructor(status: number, code: string, retryAfterSeconds: number | null = null) {
     super(`HTTP ${status}: ${code}`);
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -1290,6 +1581,11 @@ export type McpProviderItem = {
   approvedAt: string | null;
   desiredState: "disabled" | "enabled";
   effectiveState: string;
+  executionReadiness?: string;
+  runtimeConfigured?: boolean;
+  runtimeConfigReason?: string | null;
+  runtimeVerified?: boolean;
+  runtimeExecutable?: boolean;
   installed: boolean;
   enabled: boolean;
   connected: boolean;
@@ -1306,6 +1602,32 @@ export type McpProviderItem = {
   createdAt: string;
   updatedAt: string;
   pinnedTools: McpPinnedToolItem[];
+};
+
+export type McpDiscoveredTool = {
+  name: string;
+  description: string;
+  descriptorRevision: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  riskClass: string;
+  approvalRequired: boolean;
+};
+
+export type McpDiscoverResponse = {
+  untrustedData: true;
+  providerId: string;
+  endpointUrl: string;
+  protocolRevision: string;
+  serverName: string;
+  serverVersion: string;
+  pages: number;
+  bytes: number;
+  toolCount: number;
+  tools: McpDiscoveredTool[];
+  schemaDigest: string;
+  matchesPinnedSchema?: boolean;
+  provider?: McpProviderItem;
 };
 
 export type ApiClient = ReturnType<typeof createClientRequest>;
@@ -1337,7 +1659,9 @@ export function createClientRequestWithStatus(
       if (res.status === 401) {
         onUnauthorized();
       }
-      throw new ApiClientError(res.status, extractErrorCode(text, res.status));
+      const retryHdr = res.headers.get("Retry-After");
+      const retryParsed = retryHdr && /^\d+$/.test(retryHdr.trim()) ? Number(retryHdr.trim()) : null;
+      throw new ApiClientError(res.status, extractErrorCode(text, res.status), retryParsed);
     }
     return {
       status: res.status,
@@ -1364,4 +1688,25 @@ export function makeIdempotencyKey(prefix: string): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return `${prefix}-${rand}`.slice(0, 120);
+}
+
+const trackedObjectUrls = new Set<string>();
+
+export function registerObjectUrl(url: string): string {
+  trackedObjectUrls.add(url);
+  return url;
+}
+
+export function revokeObjectUrl(url: string): void {
+  if (trackedObjectUrls.has(url)) {
+    trackedObjectUrls.delete(url);
+    URL.revokeObjectURL(url);
+  }
+}
+
+export function revokeAllObjectUrls(): void {
+  for (const url of trackedObjectUrls) {
+    URL.revokeObjectURL(url);
+  }
+  trackedObjectUrls.clear();
 }

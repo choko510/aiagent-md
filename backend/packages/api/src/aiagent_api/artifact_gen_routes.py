@@ -11,6 +11,7 @@ from typing import Annotated, Any
 from urllib.parse import quote
 
 from aiagent_artifact_generation.contracts import (
+    FORMAT_CAPABILITIES,
     ArtifactGenError,
     GenerationLimits,
     GenerationRequestV1,
@@ -29,6 +30,7 @@ from aiagent_artifact_generation.store import (
     load_artgen_key_ring_from_env,
 )
 from aiagent_artifact_generation.worker import ArtifactWorker, SubprocessArtifactWorker
+from aiagent_core.resources import ResourceClass, ResourceExhaustedError, ResourceGovernor
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -45,6 +47,7 @@ def build_artifact_gen_router(
     worker: ArtifactWorker | None = None,
     image_resolver: AdmittedImageResolver | None = None,
     profile: str = "test",
+    resource_governor: ResourceGovernor | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/artifacts/generated", tags=["artifact-generation"])
     lock = threading.Lock()
@@ -107,6 +110,29 @@ def build_artifact_gen_router(
             detail["retryable"] = True
         return HTTPException(exc.http_status, detail=detail)
 
+    def _admit_governor(resource_class: ResourceClass, p: Principal, op_id: str) -> Any:
+        if resource_governor is None:
+            return None
+        try:
+            return resource_governor.admit(
+                resource_class,
+                owner_key=f"{p.tenant_id}:{p.owner_user_id}",
+                task_id=op_id,
+                run_id=op_id,
+                lease_epoch=0,
+            )
+        except ResourceExhaustedError as exc:
+            raise HTTPException(
+                exc.http_status,
+                detail={
+                    "error": exc.code,
+                    "reason": exc.reason,
+                    "pressureLevel": exc.pressure_level,
+                    "retryAfterSeconds": exc.retry_after_s,
+                },
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from None
+
     async def _json_body(request: Request) -> dict[str, Any]:
         raw = await request.body()
         if len(raw) > _MAX_BODY_BYTES:
@@ -129,10 +155,14 @@ def build_artifact_gen_router(
                     "enabled": False,
                     "reason": reason,
                     "formats": [],
+                    "formatCapabilities": {},
+                    "reviseModes": [],
+                    "roundTripEditSupported": False,
                     "deckBackends": deck_info,
                     "visualQaPerformed": False,
                     "metadataEncryptionSupported": True,
                     "encryptedAtRest": False,
+                    "resourceGoverned": resource_governor is not None,
                     "isolation": "unavailable",
                 }
             )
@@ -142,11 +172,15 @@ def build_artifact_gen_router(
                 "enabled": True,
                 "reason": "OK",
                 "formats": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"],
+                "formatCapabilities": FORMAT_CAPABILITIES,
+                "reviseModes": ["plan_regeneration"],
+                "roundTripEditSupported": False,
                 "deckBackends": deck_info,
                 "visualQaPerformed": False,
                 "metadataEncryptionSupported": True,
                 "encryptedAtRest": svc.blobs.encrypted_at_rest,
                 "keyVersion": svc.blobs.active_key_id,
+                "resourceGoverned": resource_governor is not None,
                 "isolation": svc.isolation_note,
             }
         )
@@ -157,13 +191,21 @@ def build_artifact_gen_router(
         body = await _json_body(request)
         try:
             req = GenerationRequestV1.model_validate(body).model_copy(update={"taskId": None, "runId": None})
-            result = await asyncio.to_thread(svc.generate, p, req)
         except ArtifactGenError as exc:
             raise _http(exc) from None
         except ValidationError as exc:
             raise HTTPException(
                 422, detail={"error": "INVALID_REQUEST", "fields": [str(e["loc"]) for e in exc.errors()]}
             ) from None
+        op_id = req.idempotencyKey or f"artgen:{req.fileName}"
+        lease = _admit_governor("build", p, op_id)
+        try:
+            result = await asyncio.to_thread(svc.generate, p, req)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=op_id, lease_epoch=0)
         return JSONResponse(result, status_code=201)
 
     @router.get("")
@@ -188,11 +230,23 @@ def build_artifact_gen_router(
         mode: str = Query(default="auto", pattern="^(auto|visual)$"),
     ) -> JSONResponse:
         svc = get_service()
+        op_id = f"preview:{artifact_id}"
+        lease = _admit_governor("parser", p, op_id)
         try:
             res = await asyncio.to_thread(svc.inspect_artifact, p, artifact_id, preview_mode=mode)
         except ArtifactGenError as exc:
             raise _http(exc) from None
-        return JSONResponse(res)
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=op_id, lease_epoch=0)
+        return JSONResponse(
+            res,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+            },
+        )
 
     @router.get("/{artifact_id}/download")
     async def download_artifact(artifact_id: str, p: P) -> Response:
@@ -216,13 +270,21 @@ def build_artifact_gen_router(
         body = await _json_body(request)
         try:
             rev = RevisionRequestV1.model_validate(body)
-            res = await asyncio.to_thread(svc.revise, p, artifact_id, rev)
         except ArtifactGenError as exc:
             raise _http(exc) from None
         except ValidationError as exc:
             raise HTTPException(
                 422, detail={"error": "INVALID_REQUEST", "fields": [str(e["loc"]) for e in exc.errors()]}
             ) from None
+        op_id = rev.idempotencyKey or f"revise:{artifact_id}"
+        lease = _admit_governor("build", p, op_id)
+        try:
+            res = await asyncio.to_thread(svc.revise, p, artifact_id, rev)
+        except ArtifactGenError as exc:
+            raise _http(exc) from None
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=op_id, lease_epoch=0)
         return JSONResponse(res, status_code=201)
 
     @router.delete("/{artifact_id}")

@@ -27,7 +27,20 @@ from aiagent_domain.ids import utc_instant
 from aiagent_domain.tools import SKILLS_DIR
 from aiagent_gateways.executors import Destination
 from aiagent_gateways.mcp_authority import PostgresMcpAuthority
-from aiagent_mcp_adapter.errors import McpError
+from aiagent_gateways.mcp_executor import (
+    SentinelControlPermitIssuer,
+    VaultMcpCredentialBroker,
+    mcp_vault_availability_decision,
+    mcp_vault_crypto_from_env,
+)
+from aiagent_mcp_adapter.config import AdapterLimits, ProviderConfig, adapter_enabled, parse_endpoint
+from aiagent_mcp_adapter.credentials import CredentialBroker, RefusingCredentialBroker
+from aiagent_mcp_adapter.discovery import discover_descriptors
+from aiagent_mcp_adapter.egress import ForwardProxyEgress
+from aiagent_mcp_adapter.errors import ErrorCode, McpError
+from aiagent_mcp_adapter.sdk_transport import SdkStreamableHttpTransport
+from aiagent_mcp_adapter.session_manager import SessionManager
+from aiagent_mcp_adapter.transport import GenerationCounter
 from aiagent_skills.errors import SkillError
 from aiagent_skills.pg_store import PostgresSkillStore, run_is_owned
 from aiagent_skills.quarantine import QuarantineStore
@@ -48,6 +61,7 @@ from .mcp_registry import (
     InMemoryMcpRegistryStore,
     McpRegistryError,
     PostgresMcpRegistryStore,
+    compute_tool_schemas_digest,
     read_connector_summaries,
 )
 
@@ -891,6 +905,21 @@ class UpgradeMcpProviderRequest(_Strict):
     tool_schemas: list[dict[str, Any]] | None = Field(default=None, alias="toolSchemas")
 
 
+class DiscoverMcpEndpointRequest(_Strict):
+    endpoint_url: str = Field(alias="endpointUrl", min_length=8, max_length=2048)
+    provider_id: str = Field(default="mcp_discovery_probe", alias="providerId", min_length=3, max_length=64)
+    auth_mode: Literal["none", "bearer", "api_key_header"] = Field(default="none", alias="authMode")
+    credential_binding_ref: str | None = Field(default=None, alias="credentialBindingRef", max_length=256)
+    credential_header: str | None = Field(default=None, alias="credentialHeader", max_length=64)
+
+
+class BindMcpCredentialRequest(_Strict):
+    secret: str = Field(min_length=1, max_length=8192)
+    header_name: str | None = Field(default=None, alias="headerName", max_length=64)
+    credential_binding_ref: str | None = Field(default=None, alias="credentialBindingRef", max_length=256)
+    expires_at: str | None = Field(default=None, alias="expiresAt", max_length=64)
+
+
 def _raise_mcp(exc: McpRegistryError) -> None:
     raise HTTPException(exc.http_status, detail={"error": exc.code, "message": exc.detail}) from None
 
@@ -1008,9 +1037,10 @@ def register_marketplace_routes(
             for inst in reg.store.list_installations(tenant_id, user_id)
             if inst.effective.value not in ("REMOVED", "REVOKED")
         }
+        mcp_store = _mcp_store()
         mcp_items = {
             rec.catalog_identity or rec.provider_id: (rec, snap)
-            for rec, snap in _mcp_store().list_providers(tenant_id, user_id, ws_id)
+            for rec, snap in mcp_store.list_providers(tenant_id, user_id, ws_id)
         }
         conn_summaries = read_connector_summaries(connector_status_provider, s)
         out: list[dict[str, Any]] = []
@@ -1030,7 +1060,13 @@ def register_marketplace_routes(
                 if pair is not None:
                     rec, snap = pair
                     cs = conn_summaries.get(rec.connector_provider_id or rec.provider_id)
-                    wire = rec.to_wire(connector_summary=cs, snapshot=snap)
+                    rt_cfg, rt_ver = _mcp_runtime_flags(mcp_store, rec, snap, s)
+                    wire = rec.to_wire(
+                        connector_summary=cs,
+                        snapshot=snap,
+                        runtime_configured=rt_cfg,
+                        runtime_verified=rt_ver,
+                    )
                     enriched["installed"] = wire["installed"]
                     enriched["enabled"] = wire["enabled"]
                     enriched["connected"] = wire["connected"]
@@ -1294,11 +1330,199 @@ def register_marketplace_routes(
                 ) from None
             return {"job": latest}
 
+    def _mcp_runtime_flags(store: Any, rec: Any, snap: Any, s: Scope) -> tuple[bool | None, bool]:
+        if not isinstance(store, PostgresMcpRegistryStore):
+            return None, False
+        rt_ver = store.is_runtime_verified(str(s.tenant_id), str(s.user_id), rec, snap)
+        if os.environ.get("AIAGENT_MCP_PROVIDERS_JSON", "").strip():
+            return None, rt_ver
+        eff_prof = config.profile()
+        vault_ok = rec.auth_mode == "none" or (eff_prof != "production" and mcp_vault_crypto_from_env() is not None)
+        rt_cfg = os.environ.get("AIAGENT_MCP_ENABLED", "").strip() == "1" and adapter_enabled() and vault_ok
+        return rt_cfg, rt_ver
+
+    async def _discover_mcp_endpoint(
+        *,
+        s: Scope,
+        provider_id: str,
+        endpoint_url: str,
+        auth_mode: str,
+        credential_binding_ref: str | None,
+        credential_header: str | None,
+        credential_version: int = 1,
+    ) -> dict[str, Any]:
+        eff_profile = config.profile()
+        if eff_profile == "production" and auth_mode != "none":
+            raise HTTPException(503, detail={"error": "MCP_VAULT_PRODUCTION_DISABLED"})
+        if sentinel is None or not hasattr(sentinel, "authorize_mcp_control"):
+            raise HTTPException(503, detail={"error": "MCP_DISCOVERY_SENTINEL_UNWIRED"})
+        proxy = egress_proxy or os.environ.get("AIAGENT_EGRESS_PROXY", "").strip()
+        if not proxy:
+            raise HTTPException(503, detail={"error": "MCP_EGRESS_UNCONFIGURED"})
+        tenant_id, user_id, _ = _scope_ids(s)
+        try:
+            origin = parse_endpoint(endpoint_url, allow_loopback=allow_loopback_for_tests)
+        except McpError as exc:
+            raise HTTPException(422, detail={"error": str(exc.code), "message": exc.detail}) from None
+        is_loopback = origin.scheme == "http" or origin.host in ("127.0.0.1", "::1", "localhost")
+        try:
+            prov_cfg = ProviderConfig(
+                provider_id=provider_id,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                display_name=provider_id,
+                endpoint=endpoint_url,
+                transport="streamable_http",
+                enabled=True,
+                auth_mode=auth_mode,  # type: ignore[arg-type]
+                credential_binding_ref=credential_binding_ref if auth_mode != "none" else None,
+                credential_header=credential_header if auth_mode != "none" else None,
+                credential_version=credential_version,
+                policy_revision=1,
+                allow_loopback_for_tests=allow_loopback_for_tests and is_loopback,
+            )
+        except Exception as exc:
+            raise HTTPException(422, detail={"error": "INVALID_MCP_PROVIDER", "message": str(exc)}) from None
+        limits = AdapterLimits()
+        control_issuer = SentinelControlPermitIssuer(sentinel, {prov_cfg.provider_id: prov_cfg})
+        egress = ForwardProxyEgress(
+            proxy,
+            permit_issuer=control_issuer,
+            allowed_origins=frozenset({prov_cfg.endpoint_origin.origin}),
+            allow_loopback=allow_loopback_for_tests and is_loopback,
+            connect_timeout_s=limits.connect_timeout_s,
+        )
+        transport = SdkStreamableHttpTransport(egress, permit_issuer=control_issuer)
+        vault_allowed, _ = mcp_vault_availability_decision(profile=eff_profile)
+        vault_crypto = mcp_vault_crypto_from_env() if vault_allowed else None
+        if auth_mode != "none":
+            if get_db is None or vault_crypto is None:
+                raise HTTPException(503, detail={"error": "MCP_VAULT_KEY_MISSING"})
+            broker: CredentialBroker = VaultMcpCredentialBroker(get_db(), vault_crypto)
+        else:
+            broker = RefusingCredentialBroker()
+        sessions = SessionManager(transport, broker, limits)
+        counter = GenerationCounter()
+
+        async def _on_list_changed() -> None:
+            counter.bump()
+
+        try:
+            async with sessions.session(prov_cfg, on_list_changed=_on_list_changed) as sess:
+                scan = await discover_descriptors(
+                    session=sess,
+                    limits=limits,
+                    generation_marker=counter.value,
+                )
+        except McpError as exc:
+            status = (
+                403
+                if exc.code
+                in (
+                    "EGRESS_DENIED",
+                    "EGRESS_PRE_SEND_DENIED",
+                    "POLICY_DENIED",
+                    "ENDPOINT_DENIED",
+                )
+                else 502
+            )
+            raise HTTPException(status, detail={"error": str(exc.code), "message": exc.detail}) from None
+
+        # Untrusted MCP server metadata must NEVER auto-grant `read` or `approvalRequired=False`.
+        tools_wire: list[dict[str, Any]] = []
+        for desc in scan.descriptors:
+            tool_obj: dict[str, Any] = {
+                "name": desc.source_name,
+                "description": desc.description,
+                "descriptorRevision": desc.revision,
+                "inputSchema": desc.input_schema,
+                "riskClass": "external_irreversible",
+                "approvalRequired": True,
+            }
+            if desc.output_schema is not None:
+                tool_obj["outputSchema"] = desc.output_schema
+            tools_wire.append(tool_obj)
+        return {
+            "untrustedData": True,
+            "providerId": provider_id,
+            "endpointUrl": prov_cfg.endpoint_origin.url,
+            "protocolRevision": scan.protocol_revision,
+            "serverName": scan.server_name,
+            "serverVersion": scan.server_version,
+            "pages": scan.pages,
+            "bytes": scan.bytes,
+            "toolCount": len(tools_wire),
+            "tools": tools_wire,
+            "schemaDigest": compute_tool_schemas_digest(tools_wire),
+        }
+
     # ------------------------------------------------------------------ MCP Provider Registry (/v1/mcp/providers)
+    def _mcp_vault_summary(rec: Any, s: Scope) -> dict[str, Any] | None:
+        if (
+            rec.auth_mode == "none"
+            or not rec.credential_binding_ref
+            or get_db is None
+            or config.profile() == "production"
+            or mcp_vault_crypto_from_env() is None
+        ):
+            return None
+        try:
+            with get_db().tx(tenant=str(s.tenant_id)) as c:
+                row = c.execute(
+                    "SELECT state, expires_at FROM agent.mcp_credential_refs"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND credential_binding_ref=%s"
+                    " AND provider_id=%s AND auth_mode=%s AND credential_version=%s",
+                    (
+                        str(s.tenant_id),
+                        str(s.user_id),
+                        str(rec.credential_binding_ref),
+                        str(rec.provider_id),
+                        str(rec.auth_mode),
+                        int(rec.credential_version),
+                    ),
+                ).fetchone()
+        except Exception:
+            return None
+        if row is None or str(row["state"]) != "ACTIVE":
+            return None
+        from datetime import UTC, datetime
+
+        exp = row.get("expires_at")
+        if exp is not None:
+            exp_utc = exp if exp.tzinfo is not None else exp.replace(tzinfo=UTC)
+            if exp_utc <= datetime.now(UTC):
+                return None
+        return {"connected": True, "authState": "connected"}
+
     def _wire_provider(rec: Any, snap: Any, s: Scope) -> dict[str, Any]:
         summaries = read_connector_summaries(connector_status_provider, s)
         cs = summaries.get(rec.connector_provider_id or rec.provider_id)
-        return dict(rec.to_wire(connector_summary=cs, snapshot=snap))
+        if cs is None:
+            cs = _mcp_vault_summary(rec, s)
+        rt_cfg, rt_ver = _mcp_runtime_flags(_mcp_store(), rec, snap, s)
+        return dict(
+            rec.to_wire(
+                connector_summary=cs,
+                snapshot=snap,
+                runtime_configured=rt_cfg,
+                runtime_verified=rt_ver,
+            )
+        )
+
+    @router.post("/v1/mcp/providers/discover")
+    async def discover_mcp_endpoint(
+        body: DiscoverMcpEndpointRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+    ) -> dict[str, Any]:
+        _require_enabled()
+        return await _discover_mcp_endpoint(
+            s=s,
+            provider_id=body.provider_id,
+            endpoint_url=body.endpoint_url,
+            auth_mode=body.auth_mode,
+            credential_binding_ref=body.credential_binding_ref,
+            credential_header=body.credential_header,
+        )
 
     @router.get("/v1/mcp/providers")
     async def list_mcp_providers(s: Annotated[Scope, Depends(scope_dep)]) -> dict[str, Any]:
@@ -1428,9 +1652,15 @@ def register_marketplace_routes(
             cur_rec, _ = await asyncio.to_thread(store.get_provider, tenant_id, user_id, ws_id, provider_id)
             summaries = read_connector_summaries(connector_status_provider, s)
             cs = summaries.get(cur_rec.connector_provider_id or cur_rec.provider_id)
-            connector_connected = bool(cs and cs.get("connected")) or bool(
-                cur_rec.credential_binding_ref and cur_rec.connector_provider_id is None
-            )
+            vault_bound = False
+            if cur_rec.credential_binding_ref and cur_rec.connector_provider_id is None:
+                if isinstance(store, PostgresMcpRegistryStore):
+                    vault_bound = await asyncio.to_thread(
+                        store.has_active_vault_credential, tenant_id, user_id, cur_rec.credential_binding_ref
+                    )
+                else:
+                    vault_bound = True
+            connector_connected = bool(cs and cs.get("connected")) or vault_bound
             rec, snap = await asyncio.to_thread(
                 store.enable,
                 tenant_id=tenant_id,
@@ -1521,6 +1751,142 @@ def register_marketplace_routes(
         except McpRegistryError as exc:
             _raise_mcp(exc)
         return {"provider": _wire_provider(rec, snap, s)}
+
+    @router.post("/v1/mcp/providers/{provider_id}/discover")
+    async def discover_registered_mcp_provider(
+        provider_id: str,
+        s: Annotated[Scope, Depends(scope_dep)],
+    ) -> dict[str, Any]:
+        _require_enabled()
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        store = _mcp_store()
+        try:
+            rec, snap = await asyncio.to_thread(store.get_provider, tenant_id, user_id, ws_id, provider_id)
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        if rec.effective_state == "revoked":
+            raise HTTPException(409, detail={"error": "PROVIDER_REVOKED"})
+        if rec.auth_mode == "oauth2":
+            raise HTTPException(422, detail={"error": "AUTH_MODE_UNSUPPORTED_FOR_DIRECT_DISCOVERY"})
+        manifest_json = rec.manifest_json if isinstance(rec.manifest_json, dict) else {}
+        cred_header = (
+            str(manifest_json["credentialHeader"])
+            if isinstance(manifest_json.get("credentialHeader"), str)
+            else (
+                "Authorization"
+                if rec.auth_mode == "bearer"
+                else ("X-Api-Key" if rec.auth_mode == "api_key_header" else None)
+            )
+        )
+        disc = await _discover_mcp_endpoint(
+            s=s,
+            provider_id=rec.provider_id,
+            endpoint_url=rec.endpoint_url,
+            auth_mode=rec.auth_mode,
+            credential_binding_ref=rec.credential_binding_ref,
+            credential_header=cred_header,
+            credential_version=rec.credential_version,
+        )
+        discovered_by_name = {str(t["name"]): str(t["descriptorRevision"]) for t in disc["tools"]}
+        matches_pinned = False
+        if snap is not None and len(snap.entries) > 0:
+            pinned_revs = {e.source_name: e.descriptor_revision for e in snap.entries}
+            matches_pinned = all(discovered_by_name.get(name) == rev for name, rev in pinned_revs.items())
+        if matches_pinned and rec.effective_state == "enabled" and isinstance(store, PostgresMcpRegistryStore):
+            await asyncio.to_thread(
+                store.record_runtime_verification,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                discovered_schema_digest=str(disc["schemaDigest"]),
+                tool_count=int(disc["toolCount"]),
+            )
+            rec, snap = await asyncio.to_thread(store.get_provider, tenant_id, user_id, ws_id, provider_id)
+        disc["matchesPinnedSchema"] = matches_pinned
+        disc["provider"] = _wire_provider(rec, snap, s)
+        return disc
+
+    @router.post("/v1/mcp/providers/{provider_id}/credentials", status_code=201)
+    async def bind_mcp_provider_credential(
+        provider_id: str,
+        body: BindMcpCredentialRequest,
+        s: Annotated[Scope, Depends(scope_dep)],
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        _require_enabled()
+        key = _key_or_400(idempotency_key)
+        eff_profile = config.profile()
+        if eff_profile == "production":
+            raise HTTPException(503, detail={"error": "MCP_VAULT_PRODUCTION_DISABLED"})
+        vault_crypto = mcp_vault_crypto_from_env()
+        if vault_crypto is None:
+            raise HTTPException(503, detail={"error": "MCP_VAULT_KEY_MISSING"})
+        if get_db is None:
+            raise HTTPException(503, detail={"error": "MCP_VAULT_DB_REQUIRED"})
+        tenant_id, user_id, ws_id = _scope_ids(s)
+        store = _mcp_store()
+        if not isinstance(store, PostgresMcpRegistryStore):
+            raise HTTPException(503, detail={"error": "MCP_VAULT_DB_REQUIRED"})
+        try:
+            rec, _ = await asyncio.to_thread(store.get_provider, tenant_id, user_id, ws_id, provider_id)
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        if rec.effective_state == "revoked":
+            raise HTTPException(409, detail={"error": "PROVIDER_REVOKED"})
+        if rec.auth_mode not in ("bearer", "api_key_header"):
+            raise HTTPException(422, detail={"error": "CREDENTIAL_MODE_UNSUPPORTED"})
+        binding_ref = (
+            body.credential_binding_ref.strip()
+            if body.credential_binding_ref and body.credential_binding_ref.strip()
+            else (rec.credential_binding_ref or f"mcp-cred-{provider_id}-{uuid7()}")
+        )
+        header_name = (
+            body.header_name.strip()
+            if body.header_name and body.header_name.strip()
+            else ("Authorization" if rec.auth_mode == "bearer" else "X-Api-Key")
+        )
+        try:
+            origin = parse_endpoint(rec.endpoint_url, allow_loopback=allow_loopback_for_tests)
+            is_loopback = origin.scheme == "http" or origin.host in ("127.0.0.1", "::1", "localhost")
+            prov_cfg = ProviderConfig(
+                provider_id=rec.provider_id,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                display_name=rec.display_name,
+                endpoint=rec.endpoint_url,
+                transport="streamable_http",
+                enabled=True,
+                auth_mode=rec.auth_mode,
+                credential_binding_ref=binding_ref,
+                credential_header=header_name,
+                credential_version=rec.credential_version,
+                policy_revision=rec.policy_revision,
+                allowed_tools=rec.allowed_tools,
+                allow_loopback_for_tests=allow_loopback_for_tests and is_loopback,
+            )
+            broker = VaultMcpCredentialBroker(get_db(), vault_crypto)
+            await asyncio.to_thread(broker.store_credential, prov_cfg, body.secret, expires_at=body.expires_at)
+            updated, snap = await asyncio.to_thread(
+                store.bind_credential_ref,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+                workspace_id=ws_id,
+                provider_id=provider_id,
+                credential_binding_ref=binding_ref,
+                credential_header=header_name,
+                request_id=key,
+            )
+        except McpRegistryError as exc:
+            _raise_mcp(exc)
+        except McpError as exc:
+            raise HTTPException(
+                409 if exc.code == ErrorCode.POLICY_DENIED else 422,
+                detail={"error": str(exc.code), "message": exc.detail},
+            ) from None
+        except Exception as exc:
+            raise HTTPException(422, detail={"error": "INVALID_CREDENTIAL_BINDING", "message": str(exc)}) from None
+        return {"provider": _wire_provider(updated, snap, s)}
 
     app.include_router(router)
 

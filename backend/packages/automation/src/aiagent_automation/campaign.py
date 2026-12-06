@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 
 class CampaignState(StrEnum):
@@ -60,6 +60,7 @@ class StopPolicy:
     max_tool_calls: int
     target_count: int | None = None
     max_concurrent_cycles: int = 1
+    daily_cost_limit_micro_usd: int | None = None
 
     def __post_init__(self) -> None:
         if any(
@@ -77,6 +78,12 @@ class StopPolicy:
             not isinstance(self.target_count, int) or isinstance(self.target_count, bool) or self.target_count < 1
         ):
             raise Rejected("BAD_TARGET")
+        if self.daily_cost_limit_micro_usd is not None and (
+            not isinstance(self.daily_cost_limit_micro_usd, int)
+            or isinstance(self.daily_cost_limit_micro_usd, bool)
+            or self.daily_cost_limit_micro_usd < 1
+        ):
+            raise Rejected("BAD_DAILY_COST_LIMIT")
         parse_utc(self.deadline_utc)
 
 
@@ -122,6 +129,9 @@ class Cycle:
     evidence_refs: list[str] = field(default_factory=list)
     gate_ref: str | None = None
     usage_finalized: bool = False
+    parked: bool = False
+    park_reason: str | None = None
+    verified_commit_sha: str | None = None
 
 
 @dataclass
@@ -170,6 +180,9 @@ class Campaign:
     pending_approval: bool = False
     control_receipts: dict[str, tuple[str, int]] = field(default_factory=dict)
     quota_retry_after_utc: str | None = None
+    daily_bucket_utc: str | None = None
+    daily_spent_cost: int = 0
+    verified_outcomes: dict[str, str] = field(default_factory=dict)
 
     def wire(self) -> dict[str, object]:
         return asdict(self)
@@ -191,6 +204,11 @@ class Campaign:
                 else None
             ),
             max_concurrent_cycles=_as_int(raw_policy.get("max_concurrent_cycles", 1), "max_concurrent_cycles"),
+            daily_cost_limit_micro_usd=(
+                _as_int(raw_policy["daily_cost_limit_micro_usd"], "daily_cost_limit_micro_usd")
+                if raw_policy.get("daily_cost_limit_micro_usd") is not None
+                else None
+            ),
         )
         raw_wi = _as_list(raw_plan.get("work_item_goals", []), "work_item_goals")
         wi_pairs: list[tuple[str, str]] = []
@@ -222,6 +240,15 @@ class Campaign:
                 ],
                 gate_ref=_as_str(item["gate_ref"], "gate_ref") if item.get("gate_ref") is not None else None,
                 usage_finalized=_as_bool(item.get("usage_finalized", False), "usage_finalized"),
+                parked=_as_bool(item.get("parked", False), "parked"),
+                park_reason=_as_str(item["park_reason"], "park_reason")
+                if item.get("park_reason") is not None
+                else None,
+                verified_commit_sha=(
+                    _as_str(item["verified_commit_sha"], "verified_commit_sha")
+                    if item.get("verified_commit_sha") is not None
+                    else None
+                ),
             )
             for item in (_as_mapping(x, "cycle") for x in _as_list(value.get("cycles", []), "cycles"))
         ]
@@ -288,6 +315,16 @@ class Campaign:
                 if value.get("quota_retry_after_utc") is not None
                 else None
             ),
+            daily_bucket_utc=(
+                _as_str(value["daily_bucket_utc"], "daily_bucket_utc")
+                if value.get("daily_bucket_utc") is not None
+                else None
+            ),
+            daily_spent_cost=_as_int(value.get("daily_spent_cost", 0), "daily_spent_cost"),
+            verified_outcomes={
+                _as_str(k, "verified_outcome_key"): _as_str(v, "verified_outcome_sha")
+                for k, v in _as_mapping(value.get("verified_outcomes", {}), "verified_outcomes").items()
+            },
         )
 
 
@@ -385,10 +422,32 @@ def parse_utc(value: str) -> datetime:
 
 class CampaignController:
     def __init__(
-        self, store: Store, clock: Clock, queue: QueueDispatch, verifier: VerificationPort | None = None
+        self,
+        store: Store,
+        clock: Clock,
+        queue: QueueDispatch,
+        verifier: VerificationPort | None = None,
+        *,
+        resource_governor: Any | None = None,
     ) -> None:
         self.store, self.clock, self.queue = store, clock, queue
         self.verifier = verifier or DenyUntrustedVerification()
+        self._resource_governor = resource_governor
+
+    def _can_claim_resources(self) -> bool:
+        if self._resource_governor is None:
+            return True
+        can_claim = getattr(self._resource_governor, "can_claim", None)
+        if not callable(can_claim):
+            return True
+        allowed, _reason = can_claim()
+        return bool(allowed)
+
+    def _rollover_daily_budget(self, c: Campaign) -> None:
+        bucket = self.clock.now().astimezone(UTC).strftime("%Y-%m-%d")
+        if c.daily_bucket_utc != bucket:
+            c.daily_bucket_utc = bucket
+            c.daily_spent_cost = 0
 
     def _event(self, campaign: Campaign, reason: str, cycle: Cycle | None = None) -> None:
         campaign.events.append(
@@ -422,6 +481,7 @@ class CampaignController:
             raise _CommitRejection("EFFECT_BARRIER")
 
     def _reserve(self, c: Campaign, cycle_id: str, work_id: str) -> Cycle | None:
+        self._rollover_daily_budget(c)
         p = c.plan
         if len(c.cycles) >= p.policy.max_cycles:
             c.state = CampaignState.LIMIT_REACHED
@@ -434,6 +494,13 @@ class CampaignController:
         ):
             c.state = CampaignState.LIMIT_REACHED
             self._event(c, "INSUFFICIENT_BUDGET")
+            return None
+        if (
+            p.policy.daily_cost_limit_micro_usd is not None
+            and c.daily_spent_cost + c.held_cost + p.cost_per_cycle > p.policy.daily_cost_limit_micro_usd
+        ):
+            c.state = CampaignState.LIMIT_REACHED
+            self._event(c, "DAILY_COST_LIMIT_REACHED")
             return None
         if any(x.logical_work_item_id == work_id for x in c.cycles):
             c.state = CampaignState.WAITING_INPUT
@@ -460,6 +527,8 @@ class CampaignController:
 
     def dispatch_pending(self, campaign_id: str) -> int:
         """Outbox relay; duplicates across crash are expected and MUST be deduped by Queue/Task admission."""
+        if not self._can_claim_resources():
+            return 0
         sent = 0
         campaign = self.store.read(campaign_id)
         tenant_id = campaign.plan.tenant_id
@@ -506,9 +575,13 @@ class CampaignController:
         def op(c: Campaign) -> bool:
             self._gate(c, expected_control_version)
             cycle = self._cycle(c, cycle_id)
+            if cycle.parked:
+                raise Rejected("CYCLE_PARKED")
             if cycle.started:
                 return False
-            active_others = sum(1 for x in c.cycles if x.started and x.phase != Phase.DONE and x.cycle_id != cycle_id)
+            active_others = sum(
+                1 for x in c.cycles if x.started and not x.parked and x.phase != Phase.DONE and x.cycle_id != cycle_id
+            )
             if active_others >= c.plan.policy.max_concurrent_cycles:
                 raise Rejected("ACTIVE_CYCLE_EXISTS")
             cycle.started = True
@@ -614,6 +687,7 @@ class CampaignController:
         tools: int | None,
         next_work_item_id: str | None = None,
         expected_control_version: int | None = None,
+        verified_commit_sha: str | None = None,
     ) -> ResultState:
         def op(c: Campaign) -> ResultState:
             self._gate(c, expected_control_version)
@@ -638,7 +712,9 @@ class CampaignController:
                     or tools > c.plan.tools_per_cycle
                 ):
                     raise Rejected("USAGE_OVER_RESERVATION")
+                self._rollover_daily_budget(c)
                 c.spent_cost += cost_micro_usd
+                c.daily_spent_cost += cost_micro_usd
                 c.spent_tokens += tokens
                 c.spent_tools += tools
                 c.held_cost -= c.plan.cost_per_cycle
@@ -664,8 +740,16 @@ class CampaignController:
             cycle.evidence_refs = list(evidence_refs)
             cycle.gate_ref = quality_gate_ref
             cycle.phase = Phase.DONE
+            cycle.parked = False
+            cycle.park_reason = None
+            if verified_commit_sha is not None:
+                cycle.verified_commit_sha = verified_commit_sha
             if cycle.result == ResultState.VERIFIED and cycle.logical_work_item_id not in c.completed_items:
-                c.completed_items.append(cycle.logical_work_item_id)
+                duplicate_sha = verified_commit_sha is not None and verified_commit_sha in c.verified_outcomes.values()
+                if not duplicate_sha:
+                    c.completed_items.append(cycle.logical_work_item_id)
+                    if verified_commit_sha is not None:
+                        c.verified_outcomes[cycle.logical_work_item_id] = verified_commit_sha
             self._event(c, f"CYCLE_{cycle.result}", cycle)
             if not receipt_valid:
                 c.state = CampaignState.WAITING_RECONCILIATION
@@ -761,7 +845,7 @@ class CampaignController:
 
         def op(c: Campaign) -> str | None:
             self._gate(c, expected_control_version)
-            open_cycles = sum(1 for x in c.cycles if x.phase != Phase.DONE)
+            open_cycles = sum(1 for x in c.cycles if x.phase != Phase.DONE and not x.parked)
             if open_cycles >= c.plan.policy.max_concurrent_cycles:
                 raise Rejected("CONCURRENCY_LIMIT_REACHED")
             cycle_id = f"{c.plan.campaign_id}:{len(c.cycles) + 1}"
@@ -769,6 +853,47 @@ class CampaignController:
             return cycle.cycle_id if cycle is not None else None
 
         return self._mutate(campaign_id, op)
+
+    def park_cycle(self, campaign_id: str, cycle_id: str, *, reason: str, expected_control_version: int) -> None:
+        """Park a cycle awaiting dependency or user decision without blocking independent cycles."""
+        if not reason.strip():
+            raise Rejected("PARK_REASON_REQUIRED")
+
+        def op(c: Campaign) -> None:
+            self._gate(c, expected_control_version)
+            cycle = self._cycle(c, cycle_id)
+            if cycle.phase == Phase.DONE:
+                raise Rejected("CYCLE_ALREADY_DONE")
+            if cycle.parked:
+                return
+            cycle.parked = True
+            cycle.park_reason = reason.strip()
+            for item in c.outbox:
+                if item.cycle_id == cycle_id and item.status == "PENDING":
+                    item.status = "PARKED"
+            self._event(c, f"CYCLE_PARKED:{cycle.park_reason}", cycle)
+
+        self._mutate(campaign_id, op)
+
+    def unpark_cycle(self, campaign_id: str, cycle_id: str, *, expected_control_version: int) -> None:
+        """Unpark a previously parked cycle and re-enqueue its dispatch if not yet started."""
+
+        def op(c: Campaign) -> None:
+            self._gate(c, expected_control_version)
+            cycle = self._cycle(c, cycle_id)
+            if not cycle.parked:
+                return
+            open_cycles = sum(1 for x in c.cycles if x.phase != Phase.DONE and not x.parked)
+            if open_cycles >= c.plan.policy.max_concurrent_cycles:
+                raise Rejected("CONCURRENCY_LIMIT_REACHED")
+            cycle.parked = False
+            cycle.park_reason = None
+            if not cycle.started:
+                key = f"campaign:{c.plan.campaign_id}:cycle:{cycle.cycle_id}:unpark:v{c.control_version}"
+                c.outbox.append(Dispatch(key, cycle.cycle_id, c.control_version))
+            self._event(c, "CYCLE_UNPARKED", cycle)
+
+        self._mutate(campaign_id, op)
 
     def pause_quota(self, campaign_id: str, retry_after_utc: str, expected_control_version: int) -> int:
         """Enter QUOTA_WAIT on 429/rate-limit while preserving reserved cycle budgets."""
@@ -870,10 +995,21 @@ class CampaignController:
             "spentMicroUsd": str(c.spent_cost),
             "heldMicroUsd": str(c.held_cost),
             "remainingMicroUsd": str(max(0, c.plan.policy.max_cost_micro_usd - c.spent_cost - c.held_cost)),
+            "dailySpentMicroUsd": str(c.daily_spent_cost),
+            "dailyCostLimitMicroUsd": (
+                str(c.plan.policy.daily_cost_limit_micro_usd)
+                if c.plan.policy.daily_cost_limit_micro_usd is not None
+                else None
+            ),
+            "parkedCycles": [x.cycle_id for x in c.cycles if x.parked],
+            "verifiedOutcomes": dict(c.verified_outcomes),
             "cycles": [
                 {
                     "cycleId": x.cycle_id,
                     "phase": str(x.phase),
+                    "parked": x.parked,
+                    "parkReason": x.park_reason,
+                    "verifiedCommitSha": x.verified_commit_sha,
                     "result": str(x.result) if x.result else None,
                     "evidenceRefs": x.evidence_refs,
                 }

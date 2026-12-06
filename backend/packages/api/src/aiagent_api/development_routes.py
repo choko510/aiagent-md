@@ -20,8 +20,8 @@ import re
 from collections.abc import Callable
 from typing import Any, cast
 
-from aiagent_core import config, control
-from aiagent_core.commands import Scope
+from aiagent_core import commands, config, control
+from aiagent_core.commands import CommandError, Scope
 from aiagent_core.db import Database
 from aiagent_core.events import append_event
 from aiagent_core.rpc import RpcClient
@@ -41,10 +41,11 @@ from aiagent_development.github_egress import canonical_pr_request, pr_request_s
 from aiagent_development.pg_store import PostgresCycleStore, PreviewBroker
 from aiagent_development.pr_guardian import PrGuardian
 from aiagent_development.store import PostgresDevStore
-from aiagent_domain import is_uuid7
+from aiagent_domain import is_uuid7, sha256_hex, uuid7
 from aiagent_domain.rpcwire import RpcError
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from psycopg.types.json import Jsonb
 
 _SYNTHETIC_DEMO_ACTIONS = frozenset({"click_demo", "toggle_theme", "switch_viewport"})
 
@@ -632,6 +633,134 @@ def register_development_routes(
         return {"schemaVersion": "1.0", "project": proj, "cycles": cycles, "prRecords": prs}
 
     # ------------------------------------------------------------------ Cycles & Reviews
+    @app.post("/v1/development/cycles", status_code=201)
+    async def start_dev_cycle(request: Request, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
+        if config.profile() == "production":
+            raise HTTPException(503, detail={"error": "PRODUCTION_DEVELOPMENT_DISABLED"})
+        body = await _parse_json_obj(request)
+        project_id = str(body.get("projectId") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        if not project_id or not goal:
+            raise HTTPException(422, detail={"error": "INVALID_REQUEST", "fields": ["projectId", "goal"]})
+        st = _store()
+        proj = await asyncio.to_thread(
+            st.get_project,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            project_id=project_id,
+            workspace_id=s.workspace_id,
+        )
+        if proj is None:
+            raise HTTPException(404)
+        branch = str(body.get("branch") or proj.get("defaultBranch") or "feat/autonomous").strip()
+        if not branch or branch.lower() in ("main", "master", "head"):
+            raise HTTPException(422, detail={"error": "INVALID_BRANCH"})
+        base_sha = str(body.get("baseSha") or "").strip()
+        if base_sha:
+            try:
+                require_sha(base_sha)
+            except DevelopmentError as exc:
+                _raise_dev_http(exc)
+        model = str(body.get("model") or "fake-gateway").strip() or "fake-gateway"
+        raw_repairs = body.get("maxRepairs", 2)
+        if isinstance(raw_repairs, bool) or not isinstance(raw_repairs, int) or not 0 <= raw_repairs <= 5:
+            raise HTTPException(422, detail={"error": "INVALID_MAX_REPAIRS"})
+        raw_cost = body.get("maxCostMicroUsd", 500_000)
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, int) or raw_cost < 1:
+            raise HTTPException(422, detail={"error": "INVALID_MAX_COST"})
+
+        def _enqueue_atomic() -> tuple[str, str, str]:
+            # Single atomic transaction on the API DB role (never Runtime/Owner DB credentials):
+            # creates durable Task/Run + QueuePort 'run' job + queued REQUESTED dev_cycles row.
+            with get_db().tx(tenant=s.tenant_id) as c:
+                created = commands.create_task_tx(
+                    c,
+                    tenant_id=s.tenant_id,
+                    owner_user_id=s.user_id,
+                    workspace_id=s.workspace_id,
+                    goal=goal,
+                    profile="development",
+                    actor=s.actor,
+                    allowed_models=[model],
+                )
+                task_id = str(created["taskId"])
+                run_id = str(created["runId"])
+                cycle_id = uuid7()
+                change_ref = f"task:{task_id}:{sha256_hex(goal)[:12]}"
+                initial_json: dict[str, Any] = {
+                    "cycle_id": cycle_id,
+                    "phase": "REQUESTED",
+                    "version": 0,
+                    "round_number": 1,
+                    "change_request_ref": change_ref,
+                    "scope": {
+                        "tenant_id": s.tenant_id,
+                        "owner_user_id": s.user_id,
+                        "project_id": project_id,
+                        "workspace_id": s.workspace_id,
+                        "repository": str(proj["repository"]),
+                        "branch": branch,
+                        "base_sha": base_sha,
+                        "workspace_revision": "1",
+                    },
+                    "run": {
+                        "task_id": task_id,
+                        "run_id": run_id,
+                        "goal_revision": 1,
+                    },
+                    "dispatch": {
+                        "queued": True,
+                        "goal": goal,
+                        "model": model,
+                        "max_repairs": raw_repairs,
+                        "max_cost_micro_usd": raw_cost,
+                        "branch": branch,
+                        "base_sha": base_sha,
+                        "repository": str(proj["repository"]),
+                    },
+                }
+                c.execute(
+                    "INSERT INTO agent.dev_cycles(tenant_id, id, owner_user_id, project_id, workspace_id,"
+                    " task_id, run_id, version, phase, cycle_json)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,0,'REQUESTED',%s)",
+                    (
+                        s.tenant_id,
+                        cycle_id,
+                        s.user_id,
+                        project_id,
+                        s.workspace_id,
+                        task_id,
+                        run_id,
+                        Jsonb(initial_json),
+                    ),
+                )
+            return task_id, run_id, cycle_id
+
+        try:
+            task_id, run_id, cycle_id = await asyncio.to_thread(_enqueue_atomic)
+        except CommandError as exc:
+            raise HTTPException(exc.http, detail={"error": exc.code, "detail": exc.detail}) from None
+        except DevelopmentError as exc:
+            _raise_dev_http(exc)
+
+        cycle_view = await asyncio.to_thread(
+            st.get_cycle,
+            tenant_id=s.tenant_id,
+            owner_user_id=s.user_id,
+            cycle_id=cycle_id,
+            workspace_id=s.workspace_id,
+        )
+        return {
+            "schemaVersion": "1.0",
+            "taskId": task_id,
+            "runId": run_id,
+            "cycleId": cycle_id,
+            "phase": "REQUESTED",
+            "status": "QUEUED",
+            "commitSha": None,
+            "cycle": cycle_view,
+        }
+
     @app.get("/v1/development/cycles")
     async def list_dev_cycles(
         projectId: str | None = None,
@@ -674,7 +803,59 @@ def register_development_routes(
             cycle_id=cycle_id,
             workspace_id=s.workspace_id,
         )
-        return {"schemaVersion": "1.0", "cycle": cycle, "designDecisions": designs, "debugFindings": findings}
+        raw_reviews = cycle.get("reviews")
+        reviews: list[Any] = raw_reviews if isinstance(raw_reviews, list) else []
+        commit_sha = cycle.get("commitSha")
+        pinned = [r for r in reviews if isinstance(r, dict) and r.get("target_sha") == commit_sha]
+        roles = sorted({str(r.get("reviewer_role")) for r in pinned if r.get("reviewer_role")})
+        open_p0_p1 = sum(
+            1
+            for r in pinned
+            for f in (r.get("findings") or [])
+            if isinstance(f, dict) and f.get("severity") in ("P0", "P1") and f.get("status") in ("OPEN", "UNVERIFIED")
+        )
+        branch_name = str(cycle.get("branch") or "")
+        push_preflight = (
+            {
+                "repository": cycle.get("repository"),
+                "branch": branch_name,
+                "baseSha": cycle.get("baseSha"),
+                "headSha": commit_sha,
+                "protectedBranch": branch_name in ("main", "master"),
+                "approvalRequired": True,
+            }
+            if commit_sha
+            else None
+        )
+        return {
+            "schemaVersion": "1.0",
+            "cycle": cycle,
+            "designDecisions": designs,
+            "debugFindings": findings,
+            "reviewSummary": {
+                "allThreeRolesPresent": set(roles) == {"functional", "security", "ui-e2e"},
+                "roles": roles,
+                "openP0P1Count": open_p0_p1,
+            },
+            "pushPreflight": push_preflight,
+        }
+
+    @app.post("/v1/development/cycles/{cycle_id}/stop")
+    async def stop_dev_cycle(cycle_id: str, request: Request, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008
+        body = await _parse_json_obj(request)
+        reason = str(body.get("reason") or "USER_STOP_REQUESTED")
+        try:
+            stopped = await asyncio.to_thread(
+                _store().stop_cycle,
+                tenant_id=s.tenant_id,
+                owner_user_id=s.user_id,
+                cycle_id=cycle_id,
+                workspace_id=s.workspace_id,
+                reason=reason,
+            )
+        except DevelopmentError as exc:
+            _raise_dev_http(exc)
+        return {"schemaVersion": "1.0", "cycle": stopped}
 
     @app.get("/v1/development/cycles/{cycle_id}/reviews")
     async def get_dev_cycle_reviews(cycle_id: str, s: Scope = Depends(scope_dep)) -> dict[str, Any]:  # noqa: B008

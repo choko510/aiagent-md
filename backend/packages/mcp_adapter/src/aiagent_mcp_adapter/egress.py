@@ -128,6 +128,7 @@ class ForwardProxyEgress:
         allowed_origins: frozenset[str],
         allow_loopback: bool = False,
         connect_timeout_s: float = 5.0,
+        origin_checker: Callable[[str], bool] | None = None,
     ) -> None:
         proxy = urlsplit(proxy_url)
         if proxy.scheme != "http" or not proxy.hostname or proxy.username or proxy.password:
@@ -139,6 +140,7 @@ class ForwardProxyEgress:
         self._allowed = frozenset(allowed_origins)
         self._allow_loopback = allow_loopback
         self._connect_timeout = connect_timeout_s
+        self._origin_checker = origin_checker
 
     async def send(
         self,
@@ -158,7 +160,10 @@ class ForwardProxyEgress:
         if request.method not in _ALLOWED_METHODS:
             raise McpError(ErrorCode.EGRESS_DENIED, "method_not_allowed")
         target = request.target
-        if target.origin not in self._allowed:
+        origin_ok = target.origin in self._allowed or (
+            self._origin_checker is not None and self._origin_checker(target.origin)
+        )
+        if not origin_ok:
             raise McpError(ErrorCode.EGRESS_DENIED, "origin_not_allowlisted")
         if target.scheme != "https" and not (self._allow_loopback and target.scheme == "http"):
             raise McpError(ErrorCode.EGRESS_DENIED, "https_required")

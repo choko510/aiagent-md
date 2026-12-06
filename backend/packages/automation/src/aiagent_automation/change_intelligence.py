@@ -182,6 +182,8 @@ def parse_money_value(
     currency: str,
     *,
     tax_mode: TaxMode = "included",
+    price_role: str | None = None,
+    quantity: int | None = None,
 ) -> MoneyValue:
     """Strictly parse integer minor units or decimal string without float rounding."""
     if tax_mode not in ("included", "excluded", "unknown"):
@@ -193,7 +195,13 @@ def parse_money_value(
     if isinstance(raw_amount, int):
         if raw_amount < 0:
             raise ChangeValidationError("NEGATIVE_MONEY_AMOUNT")
-        return MoneyValue(minor_units=raw_amount, currency=code, tax_mode=tax_mode)
+        return MoneyValue(
+            minor_units=raw_amount,
+            currency=code,
+            tax_mode=tax_mode,
+            price_role=price_role,
+            quantity=quantity,
+        )
     if isinstance(raw_amount, Decimal):
         dec = raw_amount
     elif isinstance(raw_amount, str):
@@ -217,7 +225,13 @@ def parse_money_value(
     scaled = dec * (Decimal(10) ** exp)
     if scaled != scaled.to_integral_value():
         raise ChangeValidationError("SUB_MINOR_UNIT_PRECISION")
-    return MoneyValue(minor_units=int(scaled), currency=code, tax_mode=tax_mode)
+    return MoneyValue(
+        minor_units=int(scaled),
+        currency=code,
+        tax_mode=tax_mode,
+        price_role=price_role,
+        quantity=quantity,
+    )
 
 
 @dataclass(frozen=True)
@@ -300,6 +314,8 @@ class MoneyValue:
     minor_units: int
     currency: str
     tax_mode: TaxMode = "included"
+    price_role: str | None = None
+    quantity: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.minor_units, bool) or not isinstance(self.minor_units, int) or self.minor_units < 0:
@@ -307,24 +323,38 @@ class MoneyValue:
         currency_exponent(self.currency)
         if self.tax_mode not in ("included", "excluded", "unknown"):
             raise ChangeValidationError("INVALID_TAX_MODE")
+        if self.price_role is not None and not str(self.price_role).strip():
+            raise ChangeValidationError("INVALID_PRICE_ROLE")
+        if self.quantity is not None and (
+            isinstance(self.quantity, bool) or not isinstance(self.quantity, int) or self.quantity < 1
+        ):
+            raise ChangeValidationError("INVALID_PRICE_QUANTITY")
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "kind": "money",
             "minorUnits": str(self.minor_units),
             "currency": self.currency,
             "taxMode": self.tax_mode,
         }
+        if self.price_role is not None:
+            out["priceRole"] = self.price_role
+        if self.quantity is not None:
+            out["quantity"] = self.quantity
+        return out
 
     @classmethod
     def from_wire(cls, data: dict[str, Any]) -> MoneyValue:
         raw_units = data["minorUnits"]
         if isinstance(raw_units, (bool, float)):
             raise ChangeValidationError("INVALID_MINOR_UNITS")
+        raw_qty = data.get("quantity")
         return cls(
             minor_units=int(str(raw_units)),
             currency=str(data["currency"]).upper(),
             tax_mode=data.get("taxMode", "included"),
+            price_role=str(data["priceRole"]).strip() if data.get("priceRole") is not None else None,
+            quantity=int(raw_qty) if raw_qty is not None else None,
         )
 
 
@@ -844,6 +874,12 @@ def _compare_price(
     if before.tax_mode != after.tax_mode or before.tax_mode == "unknown" or after.tax_mode == "unknown":
         reasons.append(f"TAX_CONDITION_MISMATCH:{field_path}")
         return None, reasons
+    if before.price_role != after.price_role:
+        reasons.append(f"PRICE_ROLE_MISMATCH:{field_path}")
+        return None, reasons
+    if before.quantity != after.quantity:
+        reasons.append(f"QUANTITY_MISMATCH:{field_path}")
+        return None, reasons
     delta = after.minor_units - before.minor_units
     if delta == 0:
         return None, reasons
@@ -1170,6 +1206,22 @@ def evaluate_change(
             freshness_status="stale",
             evaluated_at=now_utc,
         )
+    for f in snapshot.fields:
+        if (
+            isinstance(f.value, ArticleValue)
+            and f.value.published_at is not None
+            and (f.value.published_at - now_utc).total_seconds() > snapshot.clock_skew_tolerance_seconds
+        ):
+            return _make_decision(
+                decision_id=decision_id,
+                snapshot=snapshot,
+                baseline=baseline,
+                outcome="stale",
+                should_notify=False,
+                reason_codes=("FUTURE_SOURCE_AT",),
+                freshness_status="stale",
+                evaluated_at=now_utc,
+            )
     max_age = min(snapshot.max_freshness_seconds, policy.max_freshness_seconds)
     if (now_utc - snapshot.retrieved_at).total_seconds() > max_age:
         return _make_decision(
@@ -1362,8 +1414,28 @@ def evaluate_change(
 
     # 10. No semantic change -> advance accepted sample (reset debounce)
     if not diffs:
+        baseline_has_enabled = any(obs.kind in policy.enabled_kinds for obs in baseline.fields.values())
+        snapshot_has_enabled = any(obs.kind in policy.enabled_kinds for obs in valid_fields.values())
+        if baseline_has_enabled and not snapshot_has_enabled:
+            if "MISSING_ENABLED_FIELDS" not in reasons:
+                reasons.append("MISSING_ENABLED_FIELDS")
+            return _make_decision(
+                decision_id=decision_id,
+                snapshot=snapshot,
+                baseline=baseline,
+                outcome="unchanged",
+                should_notify=False,
+                reason_codes=tuple(reasons),
+                freshness_status="fresh",
+                evaluated_at=now_utc,
+                baseline_updated=False,
+            )
         if not reasons:
             reasons.append("NO_SEMANTIC_CHANGE")
+        merged_fields = {
+            **{k: v for k, v in baseline.fields.items() if v.kind in policy.enabled_kinds},
+            **valid_fields,
+        }
         next_ver = baseline.version + 1
         updated = ChangeBaseline(
             tenant_id=baseline.tenant_id,
@@ -1380,7 +1452,7 @@ def evaluate_change(
             retrieved_at=snapshot.retrieved_at,
             etag_hash=snapshot.etag_hash or baseline.etag_hash,
             evidence_ref=snapshot.evidence_ref or baseline.evidence_ref,
-            fields=valid_fields,
+            fields=merged_fields,
             last_notified_at=baseline.last_notified_at,
             last_notified_fields=baseline.last_notified_fields,
             pending_debounce_count=0,

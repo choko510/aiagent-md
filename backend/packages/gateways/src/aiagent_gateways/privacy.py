@@ -29,12 +29,19 @@ class GateResult:
     reasoning_dropped_chars: int = 0
 
 
+MAX_PUBLIC_TEXT_CHARS = 512_000
+MAX_TOOL_ARGS_CHARS = 131_072
+MAX_TOOL_CALLS = 64
+
+
 class StreamPrivacyGate:
     def __init__(self, allowed_tools: dict[str, ToolSpec], secrets: list[str] | None = None) -> None:
         self.allowed = allowed_tools
         self.secrets = [s for s in (secrets or []) if s]
         self.result = GateResult()
         self._args: dict[str, list[str]] = {}
+        self._arg_len: dict[str, int] = {}
+        self._arg_overflow: set[str] = set()
         self._names: dict[str, str] = {}
         self._order: list[str] = []
 
@@ -47,16 +54,32 @@ class StreamPrivacyGate:
         """Consume one provider event; return a public text delta to publish, or None."""
         if ev.type == "text":
             public = self._mask(ev.text)
+            remaining = MAX_PUBLIC_TEXT_CHARS - len(self.result.text)
+            if remaining <= 0:
+                return None
+            if len(public) > remaining:
+                public = public[:remaining]
             self.result.text += public
             return public or None
         if ev.type == "reasoning":
             self.result.reasoning_dropped_chars += len(ev.text)
             return None
         if ev.type == "tool_start":
+            if len(self._order) >= MAX_TOOL_CALLS:
+                return None
             self._names[ev.tool_id] = ev.tool_name
             self._args[ev.tool_id] = []
+            self._arg_len[ev.tool_id] = 0
             self._order.append(ev.tool_id)
         elif ev.type == "tool_args":
+            if ev.tool_id not in self._names or ev.tool_id in self._arg_overflow:
+                return None
+            next_len = self._arg_len.get(ev.tool_id, 0) + len(ev.text)
+            if next_len > MAX_TOOL_ARGS_CHARS:
+                self._arg_overflow.add(ev.tool_id)
+                self._args[ev.tool_id] = []
+                return None
+            self._arg_len[ev.tool_id] = next_len
             self._args.setdefault(ev.tool_id, []).append(ev.text)
         elif ev.type == "tool_end":
             pass
@@ -70,6 +93,9 @@ class StreamPrivacyGate:
     def finish(self) -> GateResult:
         for tid in self._order:
             name = self._names[tid]
+            if tid in self._arg_overflow:
+                self.result.tool_calls.append({"id": tid, "name": name, "args": {"__invalid__": True}})
+                continue
             raw = "".join(self._args.get(tid, [])) or "{}"
             try:
                 args = json.loads(raw)

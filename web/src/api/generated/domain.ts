@@ -194,6 +194,7 @@ export interface TaskSubmitCommandV1 {
   readonly schemaVersion: SchemaVersion;
   readonly goal: string;
   readonly profile?: string | null;
+  readonly model?: string | null;
   readonly deadlineAt?: UtcInstant | null;
 }
 

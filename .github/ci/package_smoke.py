@@ -30,6 +30,7 @@ INTEGRATION_ONLY = {
     "aiagent_development.browser_debugger",
     "aiagent_development.factory",
     "aiagent_development.github_egress",
+    "aiagent_development.orchestrator",
     "aiagent_development.pg_store",
     "aiagent_development.store",  # Phase 7 PostgreSQL persistence and review attestation
     "aiagent_development.workspace_authority",

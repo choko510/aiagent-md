@@ -10,6 +10,8 @@ type Props = {
   busy: boolean;
   enabled: boolean;
   disabledReason: string | null;
+  vaultConfigured?: boolean;
+  vaultDisabledReason?: string | null;
   oauthEnabled: boolean;
   oauthDisabledReason: string | null;
   providers: ConnectorProviderItem[];
@@ -64,6 +66,8 @@ export default function ConnectorPanel({
   busy,
   enabled,
   disabledReason,
+  vaultConfigured = true,
+  vaultDisabledReason = null,
   oauthEnabled,
   oauthDisabledReason,
   providers,
@@ -110,9 +114,15 @@ export default function ConnectorPanel({
             Connector Framework は現在無効です ({disabledReason ?? "CONNECTORS_DISABLED"})。
           </div>
         )}
+        {enabled && !vaultConfigured && (
+          <div className="banner banner-error" data-testid="connectors-vault-disabled-banner">
+            Connector Vault 暗号鍵が未設定のため資格情報保存・OAuth は利用できません (
+            {vaultDisabledReason ?? "CONNECTOR_VAULT_KEY_MISSING"})。
+          </div>
+        )}
         {enabled && !oauthEnabled && (
           <div className="banner banner-error" data-testid="connectors-oauth-disabled-banner">
-            OAuth / 接続テストは Sentinel Control Permit 未接続のため無効です (
+            OAuth / 接続テストは制御許可または鍵設定が不足しているため無効です (
             {oauthDisabledReason ?? "PERMIT_ISSUER_UNWIRED"})。
           </div>
         )}
@@ -144,6 +154,23 @@ export default function ConnectorPanel({
                   origin={p.origin} · stage={p.stage} · rev={p.activationRevision} · status={p.connection.status} ·
                   tosApproved={String(p.tosApproved)}
                 </p>
+                <div className="row-gap" data-testid={`connector-separation-${p.providerId}`}>
+                  <span
+                    className={`badge ${
+                      p.stage === "published" && p.connection.enabled && p.tosApproved && p.eligibility === "ready"
+                        ? "badge-ok"
+                        : "badge-warn"
+                    }`}
+                  >
+                    Agent 実 Tool (connector_invoke_readonly / Read-only 限定):{" "}
+                    {p.stage === "published" && p.connection.enabled && p.tosApproved && p.eligibility === "ready"
+                      ? "利用可"
+                      : `停止 (${p.eligibility})`}
+                  </span>
+                  <span className="badge">
+                    UI 接続テスト: {testResult ? (testResult.ok ? "直近 OK" : `失敗 (${testResult.errorCode ?? testResult.status})`) : (p.connection.lastHealthAt ? `最終確認 ${p.connection.lastHealthAt}` : "未実施")}
+                  </span>
+                </div>
                 {p.connection.credentialRef && (
                   <p className="muted">credentialRef={p.connection.credentialRef}</p>
                 )}

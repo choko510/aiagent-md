@@ -22,6 +22,17 @@ MIME_TYPES: Final[dict[str, str]] = {
     "html": "text/html; charset=utf-8",
 }
 
+ROUND_TRIP_EDIT_SUPPORTED_FORMATS: Final[frozenset[str]] = frozenset()
+
+FORMAT_CAPABILITIES: Final[dict[str, dict[str, Any]]] = {
+    fmt: {
+        "mimeType": mime,
+        "planRegenerationSupported": True,
+        "roundTripEditSupported": fmt in ROUND_TRIP_EDIT_SUPPORTED_FORMATS,
+    }
+    for fmt, mime in MIME_TYPES.items()
+}
+
 _URL_SCHEME_RE: Final = re.compile(
     r"(?:https?|ftp|file|javascript|vbscript|data)\s*:|^\s*//",
     re.IGNORECASE,
@@ -609,6 +620,10 @@ class RevisionRequestV1(_StrictModel):
     instruction: str | None = Field(default=None, max_length=500)
     idempotencyKey: str | None = Field(default=None, min_length=1, max_length=256)
     timeoutSeconds: float | None = Field(default=None, gt=0.1, le=30.0)
+    editMode: Literal["plan_regeneration", "file_edit", "round_trip_edit", "in_place_edit"] = "plan_regeneration"
+    expectedParentSha256: str | None = Field(default=None, min_length=64, max_length=64)
+    confirmOverwrite: bool | None = None
+    requireOverwriteApproval: bool = False
 
     @model_validator(mode="after")
     def _check_nonempty_revision(self) -> RevisionRequestV1:

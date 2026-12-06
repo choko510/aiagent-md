@@ -302,6 +302,24 @@ class DevelopmentWorkflow:
             ),
         )
 
+    def block(self, scope: ProjectScope, cycle_id: str, *, reason: str) -> Cycle:
+        """Transition an unresolved or stopped cycle to BLOCKED without masking UNKNOWN effects."""
+        if not reason or not reason.strip():
+            raise InvalidEvidence("block reason is required")
+        c = self._load(scope, cycle_id)
+        if c.phase == Phase.BLOCKED:
+            return c
+        self._phase(
+            c,
+            Phase.REQUESTED,
+            Phase.PLANNED,
+            Phase.EXECUTING,
+            Phase.PATCH_READY,
+            Phase.COMMITTED,
+            Phase.REVIEWING,
+        )
+        return self._save(c, replace(c, version=c.version + 1, phase=Phase.BLOCKED))
+
     def reconcile_commit(
         self, scope: ProjectScope, cycle_id: str, observed_commit: CommitEvidence | None = None
     ) -> Cycle:
