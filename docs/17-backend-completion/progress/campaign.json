@@ -3,7 +3,7 @@
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
   "db_schema_version": 52,
-  "current_wave": 6,
+  "current_wave": 7,
   "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "wave_status": {
     "wave-00": "CODE_ACCEPTED",
@@ -12,7 +12,7 @@
     "wave-03": "CODE_ACCEPTED",
     "wave-04": "CODE_ACCEPTED",
     "wave-05": "CODE_ACCEPTED",
-    "wave-06": "PENDING",
+    "wave-06": "CODE_ACCEPTED",
     "wave-07": "PENDING",
     "wave-08": "PENDING",
     "wave-09": "PENDING"
@@ -80,15 +80,15 @@
     "BE-40": "CODE_ACCEPTED",
     "BE-41": "CODE_ACCEPTED",
     "BE-42": "CODE_ACCEPTED",
-    "BE-43": "INTEGRATION_VERIFIED",
-    "BE-44": "INTEGRATION_VERIFIED",
-    "BE-45": "SPEC_ONLY",
-    "BE-46": "SPEC_ONLY",
-    "BE-47": "SPEC_ONLY",
-    "BE-48": "SPEC_ONLY",
-    "BE-49": "SPEC_ONLY",
-    "BE-50": "INTEGRATION_VERIFIED",
-    "BE-51": "INTEGRATION_VERIFIED",
+    "BE-43": "CODE_ACCEPTED",
+    "BE-44": "CODE_ACCEPTED",
+    "BE-45": "CODE_ACCEPTED",
+    "BE-46": "CODE_ACCEPTED",
+    "BE-47": "CODE_ACCEPTED",
+    "BE-48": "CODE_ACCEPTED",
+    "BE-49": "CODE_ACCEPTED",
+    "BE-50": "CODE_ACCEPTED",
+    "BE-51": "CODE_ACCEPTED",
     "BE-52": "PARTIAL",
     "BE-53": "SPEC_ONLY",
     "BE-54": "PARTIAL",
@@ -398,7 +398,8 @@
     "integration/be-wave2-learning",
     "integration/be-wave3-autonomy",
     "integration/be-wave4-browser",
-    "integration/be-wave5-integrations"
+    "integration/be-wave5-integrations",
+    "integration/be-wave6-development"
   ],
   "pull_requests": [],
   "review_findings": [],
@@ -439,7 +440,8 @@
     "docs/17-backend-completion/waves/wave-02.md",
     "docs/17-backend-completion/waves/wave-03.md",
     "docs/17-backend-completion/waves/wave-04.md",
-    "docs/17-backend-completion/waves/wave-05.md"
+    "docs/17-backend-completion/waves/wave-05.md",
+    "docs/17-backend-completion/waves/wave-06.md"
   ],
   "external_blockers": [
     {
