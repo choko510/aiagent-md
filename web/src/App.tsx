@@ -14,14 +14,17 @@ const MarketplacePanel = lazy(() => import("./components/MarketplacePanel"));
 const SettingsView = lazy(() => import("./components/SettingsView"));
 const MultimodalView = lazy(() => import("./MultimodalView"));
 const V8ShellScaffold = lazy(() => import("./ui-engine/V8ShellScaffold"));
+const SpacesV8App = lazy(() => import("./spaces-v8/SpacesV8App"));
 
-type UiMode = "classic" | "v8";
+type UiMode = "classic" | "v8" | "v8-sandbox";
 
 function readInitialUiMode(): UiMode {
   if (typeof window === "undefined") return "classic";
   try {
     const raw = new URLSearchParams(window.location.search).get("ui");
-    return raw === "v8" ? "v8" : "classic";
+    if (raw === "v8") return "v8";
+    if (raw === "v8-sandbox") return "v8-sandbox";
+    return "classic";
   } catch {
     return "classic";
   }
@@ -107,7 +110,7 @@ export default function App() {
     setUiMode("classic");
   }, []);
 
-  if (uiMode === "v8") {
+  if (uiMode === "v8" || uiMode === "v8-sandbox") {
     return (
       <V8TopErrorBoundary onRecoverClassic={handleSwitchToClassic}>
         <Suspense
@@ -119,7 +122,11 @@ export default function App() {
             </div>
           }
         >
-          <V8ShellScaffold onSwitchToClassic={handleSwitchToClassic} />
+          {uiMode === "v8" ? (
+            <SpacesV8App onSwitchToClassic={handleSwitchToClassic} />
+          ) : (
+            <V8ShellScaffold onSwitchToClassic={handleSwitchToClassic} />
+          )}
         </Suspense>
       </V8TopErrorBoundary>
     );
