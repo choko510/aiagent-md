@@ -1237,16 +1237,19 @@ class ToolGateway:
                 and callable(prepare)
                 and recognize(args)
             ):
-                try:
-                    scope = await asyncio.to_thread(self._ntlint_scope_for_claim, claim)
-                except RpcError:
+
+                async def _submit_approved_ntlint() -> dict[str, Any]:
                     try:
-                        return await asyncio.to_thread(
-                            self._deny, claim, tool_call_id, tool, "NTLINT_RUNNER_UNAVAILABLE", stream
-                        )
-                    except control.ControlError:
-                        return outcome("DENIED", {"error": "NTLINT_RUNNER_UNAVAILABLE"})
-                if scope is not None:
+                        scope = await asyncio.to_thread(self._ntlint_scope_for_claim, claim)
+                    except RpcError:
+                        try:
+                            return await asyncio.to_thread(
+                                self._deny, claim, tool_call_id, tool, "NTLINT_RUNNER_UNAVAILABLE", stream
+                            )
+                        except control.ControlError:
+                            return outcome("DENIED", {"error": "NTLINT_RUNNER_UNAVAILABLE"})
+                    if scope is None:
+                        return await asyncio.to_thread(self._submit_sync, claim, tool_call_id, tool, args, stream)
                     try:
                         prepared = await prepare(claim, scope, tool_call_id, args)
                     except RpcError:
@@ -1269,6 +1272,11 @@ class ToolGateway:
                     if callable(recorder):
                         await recorder(prepared, result)
                     return result
+
+                single_flight = getattr(service, "with_single_flight", None)
+                if callable(single_flight):
+                    return cast(dict[str, Any], await single_flight(_submit_approved_ntlint))
+                return await _submit_approved_ntlint()
         return await asyncio.to_thread(self._submit_sync, claim, tool_call_id, tool, args, stream)
 
     async def submit_mcp(

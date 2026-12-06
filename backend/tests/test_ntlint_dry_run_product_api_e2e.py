@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from aiagent_core import control
+from aiagent_core.db import connect as connect_pg
 from aiagent_development.contracts import CommitEvidence, Cycle, Phase, ProjectScope, TaskPlan
 from aiagent_development.git_commit_worker import IsolatedGitCommitWorker
 from aiagent_development.pg_store import PostgresCycleStore
@@ -309,7 +310,6 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             candidates = client.get(f"{base}/candidates", headers={"Authorization": f"Bearer {tenant['token']}"})
             assert candidates.status_code == 200 and candidates.json()["files"][0]["path"] == "a.py"
             assert candidates.json()["approvedArm"] == "bare"
-            candidate_source_fetch_count = source_fetch_count
             history_before_ui_run = client.get(
                 f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"}
             )
@@ -340,27 +340,31 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             run_body = {"paths": ["a.py"], "arm": "bare"}
             if dispatch_order == "user-request":
                 run_body["requestId"] = request_id
+                # Simulate a transient failure in the separate summary write
+                # after the canonical Tool Intent and command receipt settled.
+                # Retrying this request must recover the same receipt, never
+                # dispatch a second command.
+                from aiagent_domain.rpcwire import RpcError as _RpcError
+
+                original_record_history = runtime.record_history
+                history_write_failed = False
+
+                def fail_first_history_write(*args, **kwargs):
+                    nonlocal history_write_failed
+                    if not history_write_failed:
+                        history_write_failed = True
+                        raise _RpcError("FIXTURE_HISTORY_WRITE_FAILED")
+                    return original_record_history(*args, **kwargs)
+
+                runtime.record_history = fail_first_history_write
             response = client.post(
                 run_url,
                 headers={"Authorization": f"Bearer {tenant['token']}"},
                 json=run_body,
             )
-            assert response.status_code == 200, response.text
             if dispatch_order == "user-request":
-                replay = client.post(
-                    run_url,
-                    headers={"Authorization": f"Bearer {tenant['token']}"},
-                    json=run_body,
-                )
-                assert replay.status_code == 200, replay.text
-                assert replay.json()["executionId"] == response.json()["executionId"]
-                assert source_fetch_count == candidate_source_fetch_count + 1
-                changed_args = client.post(
-                    run_url,
-                    headers={"Authorization": f"Bearer {tenant['token']}"},
-                    json={"paths": ["a.py"], "arm": "file", "requestId": request_id},
-                )
-                assert changed_args.status_code != 200
+                assert response.status_code == 502, response.text
+                assert history_write_failed
                 assert (
                     dbs["owner"].one(
                         "SELECT count(*) AS count FROM agent.execution_instances WHERE tenant_id=%s AND run_id=%s",
@@ -368,6 +372,123 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
                     )["count"]
                     == 1
                 )
+                runtime.record_history = original_record_history
+                source_fetch_before_recovery = source_fetch_count
+                response = client.post(
+                    run_url,
+                    headers={"Authorization": f"Bearer {tenant['token']}"},
+                    json=run_body,
+                )
+                assert source_fetch_count == source_fetch_before_recovery + 1
+            assert response.status_code == 200, response.text
+            if dispatch_order == "user-request":
+                filler_execution_ids: list[str] = []
+                # Seed fifty newer, joinable summaries in this disposable DB
+                # to place the real request outside the bounded display page.
+                # Replication role is confined to this isolated test database;
+                # all execution/snapshot/recipe dimensions are copied from a
+                # real, verified fixture execution.
+                with connect_pg(dbs["owner"].url, autocommit=False) as connection:
+                    with connection.transaction():
+                        connection.execute("SET LOCAL session_replication_role='replica'")
+                        for index in range(50):
+                            filler_execution_id, filler_attempt_id, filler_receipt_id = (
+                                str(uuid7()),
+                                str(uuid7()),
+                                str(uuid7()),
+                            )
+                            connection.execute(
+                                "INSERT INTO agent.execution_instances (tenant_id,id,owner_user_id,workspace_id,"
+                                "task_id,run_id,goal_revision,lease_epoch,worker_ref,restore_incarnation,tool_intent_id,"
+                                "tool_attempt_id,snapshot_id,recipe_id,binding_sha256,lock_token,state,capture_sha256,"
+                                "capture_bytes,capture_proof_sha256,artifact_sha256,artifact_bytes,created_at) "
+                                "SELECT tenant_id,%s,owner_user_id,workspace_id,task_id,run_id,goal_revision,lease_epoch,"
+                                "worker_ref,restore_incarnation,tool_intent_id,%s,snapshot_id,recipe_id,binding_sha256,"
+                                "lock_token,state,capture_sha256,capture_bytes,capture_proof_sha256,artifact_sha256,"
+                                "artifact_bytes,clock_timestamp() FROM agent.execution_instances "
+                                "WHERE tenant_id=%s AND id=%s",
+                                (
+                                    filler_execution_id,
+                                    filler_attempt_id,
+                                    claim.tenant_id,
+                                    response.json()["executionId"],
+                                ),
+                            )
+                            connection.execute(
+                                "INSERT INTO agent.execution_command_receipts (tenant_id,execution_id,receipt_id,"
+                                "cycle_id,snapshot_id,kind,test_id,body,proof,body_sha256,proof_sha256,created_at) "
+                                "SELECT tenant_id,%s,%s,cycle_id,snapshot_id,kind,test_id,body,proof,body_sha256,"
+                                "proof_sha256,clock_timestamp() FROM agent.execution_command_receipts "
+                                "WHERE tenant_id=%s AND execution_id=%s",
+                                (
+                                    filler_execution_id,
+                                    filler_receipt_id,
+                                    claim.tenant_id,
+                                    response.json()["executionId"],
+                                ),
+                            )
+                            connection.execute(
+                                "INSERT INTO agent.ntlint_dry_run_history (tenant_id,owner_user_id,workspace_id,"
+                                "project_id,cycle_id,run_id,snapshot_id,manifest_sha256,commit_sha,recipe_id,execution_id,"
+                                "receipt_id,body_sha256,arm,paths_json,status,test_count,file_count,question_count,"
+                                "estimated_input_tokens,displayed_usd,displayed_usd_per_million,created_at) "
+                                "SELECT tenant_id,owner_user_id,workspace_id,project_id,cycle_id,run_id,snapshot_id,"
+                                "manifest_sha256,commit_sha,recipe_id,%s,%s,body_sha256,arm,paths_json,status,test_count,"
+                                "file_count,question_count,estimated_input_tokens,displayed_usd,displayed_usd_per_million,"
+                                "clock_timestamp() + (%s * interval '1 second') FROM agent.ntlint_dry_run_history "
+                                "WHERE tenant_id=%s AND execution_id=%s",
+                                (
+                                    filler_execution_id,
+                                    filler_receipt_id,
+                                    index + 1,
+                                    claim.tenant_id,
+                                    response.json()["executionId"],
+                                ),
+                            )
+                            filler_execution_ids.append(filler_execution_id)
+                display_page = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
+                assert display_page.status_code == 200 and len(display_page.json()["items"]) == 50
+                assert response.json()["executionId"] not in {
+                    item["executionId"] for item in display_page.json()["items"]
+                }
+                # The replay reader targets this execution directly. It does
+                # not depend on the bounded display-history page.
+                original_history = runtime.history
+                runtime.history = lambda _scope: {"status": "AVAILABLE", "items": []}
+                replay = client.post(
+                    run_url,
+                    headers={"Authorization": f"Bearer {tenant['token']}"},
+                    json=run_body,
+                )
+                runtime.history = original_history
+                assert replay.status_code == 200, replay.text
+                assert replay.json()["executionId"] == response.json()["executionId"]
+                assert source_fetch_count == source_fetch_before_recovery + 1
+                changed_args = client.post(
+                    run_url,
+                    headers={"Authorization": f"Bearer {tenant['token']}"},
+                    json={"paths": ["a.py"], "arm": "file", "requestId": request_id},
+                )
+                assert changed_args.status_code != 200
+                assert dbs["owner"].one(
+                    "SELECT count(*) AS count FROM agent.execution_instances WHERE tenant_id=%s AND run_id=%s",
+                    (claim.tenant_id, claim.run_id),
+                )["count"] == 1 + len(filler_execution_ids)
+                with connect_pg(dbs["owner"].url, autocommit=False) as connection:
+                    with connection.transaction():
+                        connection.execute("SET LOCAL session_replication_role='replica'")
+                        connection.execute(
+                            "DELETE FROM agent.ntlint_dry_run_history WHERE tenant_id=%s AND execution_id=ANY(%s::uuid[])",
+                            (claim.tenant_id, filler_execution_ids),
+                        )
+                        connection.execute(
+                            "DELETE FROM agent.execution_command_receipts WHERE tenant_id=%s AND execution_id=ANY(%s::uuid[])",
+                            (claim.tenant_id, filler_execution_ids),
+                        )
+                        connection.execute(
+                            "DELETE FROM agent.execution_instances WHERE tenant_id=%s AND id=ANY(%s::uuid[])",
+                            (claim.tenant_id, filler_execution_ids),
+                        )
             if dispatch_order == "ui-first":
                 normal_submit = asyncio.run(gateway.submit(claim, tool_call_id, "sandbox_exec", args))
                 assert normal_submit["status"] == "CONFIRMED"
@@ -391,6 +512,19 @@ def test_api_dry_run_dispatches_canonical_approved_recipe_to_real_cli(
             history = client.get(f"{base}/history", headers={"Authorization": f"Bearer {tenant['token']}"})
             expected_history_count = 1
             assert history.status_code == 200 and len(history.json()["items"]) == expected_history_count
+            history_scope = gateway._ntlint_cycle_scope(
+                tenant_id=claim.tenant_id,
+                owner_user_id=claim.owner_user_id,
+                workspace_id=snapshot.workspace_id,
+                project_id=project_id,
+                cycle_id=cycle_id,
+            )
+            exact_item = runtime.history_item(history_scope, response.json()["executionId"])
+            assert exact_item is not None and exact_item["receiptId"] == response.json()["receiptId"]
+            wrong_owner_scope = {**history_scope, "ownerUserId": str(uuid7())}
+            wrong_snapshot_scope = {**history_scope, "snapshotId": str(uuid7())}
+            assert runtime.history_item(wrong_owner_scope, response.json()["executionId"]) is None
+            assert runtime.history_item(wrong_snapshot_scope, response.json()["executionId"]) is None
             finished = dbs["owner"].one(
                 "SELECT state FROM agent.execution_instances WHERE tenant_id=%s AND id=%s",
                 (claim.tenant_id, response.json()["executionId"]),

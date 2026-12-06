@@ -643,6 +643,70 @@ class ConfiguredNtlintRuntime:
             )
         return {"status": "AVAILABLE", "items": items}
 
+    def history_item(self, scope: dict[str, Any], execution_id: str) -> dict[str, Any] | None:
+        """Fetch one replay summary by execution id under the current scope.
+
+        The UI history page is intentionally capped at fifty entries. A
+        canonical idempotency replay must not depend on whether its record is
+        still inside that presentation window.
+        """
+        required = (
+            "tenantId",
+            "ownerUserId",
+            "workspaceId",
+            "projectId",
+            "cycleId",
+            "snapshotId",
+            "manifestSha256",
+            "commitSha",
+        )
+        if any(not isinstance(scope.get(key), str) or not scope[key] for key in required) or not is_uuid7(execution_id):
+            raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+        with self._db.tx(tenant=str(scope["tenantId"])) as c:
+            c.execute("SELECT set_config('statement_timeout', '2000ms', true)")
+            row = c.execute(
+                "SELECT * FROM agent.ntlint_dry_run_history_get(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    scope["tenantId"],
+                    scope["ownerUserId"],
+                    scope["workspaceId"],
+                    scope["projectId"],
+                    scope["cycleId"],
+                    scope["snapshotId"],
+                    scope["manifestSha256"],
+                    scope["commitSha"],
+                    execution_id,
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        paths = row["paths_json"]
+        if (
+            not isinstance(paths, list)
+            or not 1 <= len(paths) <= 55
+            or any(type(path) is not str for path in paths)
+            or str(row["execution_id"]) != execution_id
+            or not is_uuid7(str(row["receipt_id"]))
+        ):
+            raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+        return {
+            "status": row["status"],
+            "commitSha": row["commit_sha"],
+            "paths": paths,
+            "executionId": str(row["execution_id"]),
+            "receiptId": str(row["receipt_id"]),
+            "createdAt": row["created_at"],
+            "estimate": {
+                "status": row["status"],
+                "tests": row["tests"],
+                "files": row["files"],
+                "questions": row["questions"],
+                "estimatedInputTokens": row["estimated_input_tokens"],
+                "displayedUsd": row["displayed_usd"],
+                "displayedUsdPerMillion": row["displayed_usd_per_million"],
+            },
+        }
+
     def record_history(
         self,
         scope: dict[str, Any],

@@ -9,13 +9,14 @@ goes through ToolGateway's committed-proposal check and ordinary submit ledger.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 
 from aiagent_core.control import Claim
 from aiagent_development.code_intelligence.git_proof import GitTreeProof
@@ -47,6 +48,7 @@ _LANGUAGE = {
     ".go": "go",
 }
 _LOGGER = logging.getLogger("aiagent.ntlint_dry_run")
+_SingleFlightResult = TypeVar("_SingleFlightResult")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +122,8 @@ class NtlintDryRunRuntimeProvider(Protocol):
 
     def history(self, scope: dict[str, Any]) -> dict[str, Any] | None: ...
 
+    def history_item(self, scope: dict[str, Any], execution_id: str) -> dict[str, Any] | None: ...
+
     def record_history(
         self,
         scope: dict[str, Any],
@@ -140,6 +144,37 @@ class NtlintDryRunServiceAdapter:
         self._runtime = runtime
         self._gateway: Any | None = None
         self._run_lock = threading.Lock()
+        self._single_flight_owned: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            f"ntlint_single_flight_owned_{id(self)}", default=False
+        )
+
+    async def with_single_flight(
+        self, action: Callable[[], Coroutine[Any, Any, _SingleFlightResult]]
+    ) -> _SingleFlightResult:
+        """Run one UI or Agent dry-run under the same process-local slot.
+
+        Nested calls from the UI adapter into ToolGateway inherit the ownership
+        marker and do not reacquire the non-reentrant thread lock. Cancellation
+        waits for an admitted command to settle before releasing the slot.
+        """
+        if self._single_flight_owned.get():
+            return await action()
+        if not self._run_lock.acquire(blocking=False):
+            raise RpcError("NTLINT_RUNNER_BUSY")
+        token = self._single_flight_owned.set(True)
+        task = asyncio.create_task(action())
+        try:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+                raise
+        finally:
+            self._single_flight_owned.reset(token)
+            self._run_lock.release()
 
     def bind_gateway(self, gateway: Any) -> None:
         """Bind once after ToolGateway construction so dispatch re-enters its ledger."""
@@ -388,40 +423,12 @@ class NtlintDryRunServiceAdapter:
         }
 
     async def run(self, scope: dict[str, Any], paths: tuple[str, ...], arm: str) -> dict[str, Any]:
-        if not self._run_lock.acquire(blocking=False):
-            raise RpcError("NTLINT_RUNNER_BUSY")
-        try:
-            task = asyncio.create_task(self._run(scope, paths, arm))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                try:
-                    await asyncio.shield(task)
-                except Exception:
-                    pass
-                raise
-        finally:
-            self._run_lock.release()
+        return await self.with_single_flight(lambda: self._run(scope, paths, arm))
 
     async def run_user_request(
         self, scope: dict[str, Any], paths: tuple[str, ...], arm: str, request_id: str
     ) -> dict[str, Any]:
-        if not self._run_lock.acquire(blocking=False):
-            raise RpcError("NTLINT_RUNNER_BUSY")
-        try:
-            task = asyncio.create_task(self._run_user_request(scope, paths, arm, request_id))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # Keep the process single-flight lock until a started Cell command
-                # and its canonical ledger/summary settlement have actually ended.
-                try:
-                    await asyncio.shield(task)
-                except Exception:
-                    pass
-                raise
-        finally:
-            self._run_lock.release()
+        return await self.with_single_flight(lambda: self._run_user_request(scope, paths, arm, request_id))
 
     async def _run_user_request(
         self, scope: dict[str, Any], paths: tuple[str, ...], arm: str, request_id: str
@@ -442,6 +449,7 @@ class NtlintDryRunServiceAdapter:
             raise RpcError("BAD_REQUEST")
         if arm not in ("bare", "file") or not isinstance(request_id, str):
             raise RpcError("BAD_REQUEST")
+        chosen_arm: Literal["bare", "file"] = "bare" if arm == "bare" else "file"
         replay = await self._gateway.replay_user_requested_ntlint_dry_run(
             tenant_id=str(scope["tenantId"]),
             owner_user_id=str(scope["ownerUserId"]),
@@ -456,24 +464,76 @@ class NtlintDryRunServiceAdapter:
             if replay.get("status") != "CONFIRMED":
                 raise RpcError("NTLINT_EXECUTION_" + str(replay.get("status") or "UNKNOWN").upper())
             result = replay.get("result")
-            if not isinstance(result, dict) or not isinstance(result.get("executionId"), str):
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("executionId"), str)
+                or not isinstance(result.get("receiptId"), str)
+                or not isinstance(result.get("bodySha256"), str)
+            ):
                 raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
-            history = await self._call(self._runtime.history, scope)
-            items = history.get("items") if isinstance(history, dict) else None
-            if not isinstance(items, list):
-                raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
-            item = next(
-                (
-                    candidate
-                    for candidate in items
-                    if isinstance(candidate, dict) and candidate.get("executionId") == result["executionId"]
-                ),
-                None,
-            )
+            item_reader = getattr(self._runtime, "history_item", None)
+            if callable(item_reader):
+                item = await self._call(item_reader, scope, result["executionId"])
+            else:
+                # Compatibility for injected runtime adapters predating the
+                # scoped single-item reader. The configured runtime always
+                # uses history_item so replay does not depend on the display cap.
+                history = await self._call(self._runtime.history, scope)
+                items = history.get("items") if isinstance(history, dict) else None
+                if not isinstance(items, list):
+                    raise RpcError("NTLINT_HISTORY_UNAVAILABLE")
+                item = next(
+                    (
+                        candidate
+                        for candidate in items
+                        if isinstance(candidate, dict) and candidate.get("executionId") == result["executionId"]
+                    ),
+                    None,
+                )
+            if item is None and callable(item_reader):
+                # CONFIRMED intent plus absent summary means the previous
+                # request settled before its separate summary transaction.
+                # Rehydrate only while the canonical Run/lease and receipt are
+                # still current; never dispatch the command again.
+                resolver = getattr(self._runtime, "execution_for_user_request", None)
+                if not callable(resolver):
+                    raise RpcError("NTLINT_HISTORY_RECOVERY_UNAVAILABLE")
+                try:
+                    execution = await self._call(resolver, scope, paths, chosen_arm)
+                    if not isinstance(execution, NtlintDryRunExecution):
+                        raise RpcError("NTLINT_HISTORY_RECOVERY_UNAVAILABLE")
+                    self._validate_projection(scope, execution.projection)
+                    self._validate_execution(scope, execution, paths, chosen_arm)
+                    estimate, digest = await self._call(
+                        NtlintDryRunReceiptReader(execution.lifecycle, execution.receipt_key, execution.recipe).read,
+                        result["executionId"],
+                        result["receiptId"],
+                    )
+                    if digest != result["bodySha256"]:
+                        raise RpcError("NTLINT_RECEIPT_UNAVAILABLE")
+                    writer = getattr(self._runtime, "record_history", None)
+                    if not callable(writer):
+                        raise RpcError("NTLINT_HISTORY_RECOVERY_UNAVAILABLE")
+                    await self._call(
+                        writer,
+                        scope,
+                        execution,
+                        result["executionId"],
+                        result["receiptId"],
+                        result["bodySha256"],
+                        paths,
+                        chosen_arm,
+                        estimate,
+                    )
+                    item = await self._call(item_reader, scope, result["executionId"])
+                except RpcError:
+                    raise RpcError("NTLINT_HISTORY_RECOVERY_UNAVAILABLE") from None
             if (
                 item is None
                 or item.get("commitSha") != scope["commitSha"]
                 or item.get("paths") != list(paths)
+                or item.get("executionId") != result["executionId"]
+                or item.get("receiptId") != result["receiptId"]
                 or not isinstance(item.get("estimate"), dict)
                 or not isinstance(item.get("receiptId"), str)
             ):
@@ -490,7 +550,6 @@ class NtlintDryRunServiceAdapter:
         resolver = getattr(self._runtime, "execution_for_user_request", None)
         if not callable(resolver):
             raise RpcError("NTLINT_RUNNER_UNAVAILABLE")
-        chosen_arm: Literal["bare", "file"] = "bare" if arm == "bare" else "file"
         execution = await self._call(resolver, scope, paths, chosen_arm)
         if execution is None or not isinstance(execution, NtlintDryRunExecution):
             raise RpcError("NTLINT_RECIPE_UNAVAILABLE")
