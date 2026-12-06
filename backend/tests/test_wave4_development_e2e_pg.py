@@ -541,14 +541,9 @@ class _DevCycleFakeProvider(FakeModelProvider):
         else:
             reply = json.dumps({"findings": []})
 
-        yield ProviderEvent("delta", text=reply)
-        yield ProviderEvent(
-            "done",
-            stop="end_turn",
-            input_tokens=40,
-            output_tokens=30,
-            provider_request_id=f"fake-{len(self.stages_called)}",
-        )
+        yield ProviderEvent("text", text=reply)
+        yield ProviderEvent("usage", usage={"input_tokens": 40, "output_tokens": 30})
+        yield ProviderEvent("stop", text="end_turn")
 
 
 # ------------------------------------------------------------------ Non-PG Security Unit Tests
