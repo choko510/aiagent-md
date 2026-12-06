@@ -349,12 +349,14 @@ export function reconcileStudioThemeActivation(input: ApplyStudioThemeInput): Ap
     if (stored.revocationEpoch > serverEpoch) {
       writeStudioLkgRecord(defaultStudioLkgRecord(serverEpoch), storage);
     } else {
+      const epochAdvanced = stored.revocationEpoch < serverEpoch;
       writeStudioLkgRecord(
         {
           ...stored,
           revocationEpoch: Math.max(stored.revocationEpoch, serverEpoch),
           attemptingReleaseId: null,
           attemptingThemeJson: null,
+          ...(epochAdvanced ? { lkgReleaseId: null, lkgThemeJson: null } : {}),
         },
         storage,
       );
@@ -589,6 +591,8 @@ export function reconcileStudioThemeActivation(input: ApplyStudioThemeInput): Ap
     const nextQuarantined = validation.shouldQuarantine
       ? appendUniqueLimited(workingRecord.quarantinedReleaseIds, activeRelease.id)
       : [...workingRecord.quarantinedReleaseIds];
+    const nextLkgId = workingRecord.lkgReleaseId === activeRelease.id ? null : workingRecord.lkgReleaseId;
+    const nextLkgJson = workingRecord.lkgReleaseId === activeRelease.id ? null : workingRecord.lkgThemeJson;
 
     workingRecord = writeStudioLkgRecord(
       {
@@ -596,6 +600,8 @@ export function reconcileStudioThemeActivation(input: ApplyStudioThemeInput): Ap
         revocationEpoch: serverEpoch,
         attemptingReleaseId: null,
         attemptingThemeJson: null,
+        lkgReleaseId: nextLkgId,
+        lkgThemeJson: nextLkgJson,
         quarantinedReleaseIds: nextQuarantined,
         lastFaultReason: validation.reason,
       },
@@ -651,12 +657,16 @@ export function reconcileStudioThemeActivation(input: ApplyStudioThemeInput): Ap
   if (themeResult.rejectedCandidate) {
     const faultReason = String(themeResult.rejectedCandidate.code || "THEME_INVALID_MANIFEST");
     excludedIds.add(activeRelease.id);
+    const nextLkgId = workingRecord.lkgReleaseId === activeRelease.id ? null : workingRecord.lkgReleaseId;
+    const nextLkgJson = workingRecord.lkgReleaseId === activeRelease.id ? null : workingRecord.lkgThemeJson;
     workingRecord = writeStudioLkgRecord(
       {
         ...workingRecord,
         revocationEpoch: serverEpoch,
         attemptingReleaseId: null,
         attemptingThemeJson: null,
+        lkgReleaseId: nextLkgId,
+        lkgThemeJson: nextLkgJson,
         quarantinedReleaseIds: appendUniqueLimited(workingRecord.quarantinedReleaseIds, activeRelease.id),
         lastFaultReason: faultReason,
       },

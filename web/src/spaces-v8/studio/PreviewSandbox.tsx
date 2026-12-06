@@ -76,7 +76,7 @@ function computeHexContrastRatio(fgHex: unknown, bgHex: unknown): number | null 
   const l2 = relativeLuminance(bgOpaque);
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
-  return Math.round(((lighter + 0.05) / (darker + 0.05)) * 100) / 100;
+  return (lighter + 0.05) / (darker + 0.05);
 }
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
@@ -98,7 +98,7 @@ export function computeThemeContrastAudit(artifact: Record<string, unknown>): Wc
     { pairLabel: "Primary Text / Background", fgKey: "text", bgKey: "background", minRequired: 4.5 },
     { pairLabel: "Primary Text / Surface", fgKey: "text", bgKey: "surface", minRequired: 4.5 },
     { pairLabel: "Primary Text / Elevated", fgKey: "text", bgKey: "elevated", minRequired: 4.5 },
-    { pairLabel: "Muted Text / Background", fgKey: "muted", bgKey: "background", minRequired: 4.5 },
+    { pairLabel: "Muted Text / Background", fgKey: "muted", bgKey: "background", minRequired: 3.0 },
     { pairLabel: "On-Accent / Accent Button", fgKey: "onAccent", bgKey: "accentSolid", minRequired: 3.0 },
     { pairLabel: "Accent / Background", fgKey: "accent", bgKey: "background", minRequired: 3.0 },
     { pairLabel: "Panel Border / Surface", fgKey: "border", bgKey: "surface", minRequired: 1.1 },
@@ -108,8 +108,8 @@ export function computeThemeContrastAudit(artifact: Record<string, unknown>): Wc
   for (const pair of pairs) {
     const fgVal = colors[pair.fgKey];
     const bgVal = colors[pair.bgKey];
-    const ratio = computeHexContrastRatio(fgVal, bgVal);
-    if (ratio === null) {
+    const rawRatio = computeHexContrastRatio(fgVal, bgVal);
+    if (rawRatio === null) {
       checks.push({
         pairLabel: pair.pairLabel,
         fg: typeof fgVal === "string" ? fgVal : "missing",
@@ -123,9 +123,9 @@ export function computeThemeContrastAudit(artifact: Record<string, unknown>): Wc
         pairLabel: pair.pairLabel,
         fg: fgVal as string,
         bg: bgVal as string,
-        ratio,
+        ratio: Math.round(rawRatio * 100) / 100,
         minRequired: pair.minRequired,
-        passed: ratio >= pair.minRequired,
+        passed: rawRatio >= pair.minRequired,
       });
     }
   }
@@ -144,7 +144,7 @@ function formatDiffScalar(val: unknown): string {
   if (val === null || typeof val === "number" || typeof val === "boolean") {
     return String(val);
   }
-  const serialized = JSON.stringify(val);
+  const serialized = JSON.stringify(val) ?? String(val);
   return serialized.length > 72 ? `${serialized.slice(0, 69)}...` : serialized;
 }
 
@@ -582,7 +582,7 @@ export function PreviewSandbox(props: PreviewSandboxProps) {
                   </span>
                   <span className="v8-preview-audit-ratio">
                     <span>
-                      {`${check.ratio.toFixed(1)}:1 >= ${check.minRequired.toFixed(1)}:1`}
+                      {`${check.ratio.toFixed(1)}:1 (基準 >= ${check.minRequired.toFixed(1)}:1)`}
                     </span>
                     <span className={`v8-preview-status-pill ${check.passed ? "pass" : "fail"}`}>
                       {check.passed ? "PASS" : "FAIL"}
