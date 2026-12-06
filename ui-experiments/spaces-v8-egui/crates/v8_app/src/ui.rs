@@ -834,7 +834,9 @@ fn render_thread_detail(
                 .desired_width(ui.available_width())
                 .hint_text("スレッドに返信…"),
         );
+        let ime_active = is_ime_composing(ui);
         let enter_send = resp.has_focus()
+            && !ime_active
             && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
         if ui.button("返信").clicked() || enter_send {
             let txt = overlays.thread_composer_text.trim().to_string();
@@ -1088,13 +1090,15 @@ pub fn render_main_area(
                     });
                 });
             } else {
+                const INTRO_HEADER_HEIGHT: f32 = 84.0;
                 let messages = state.current_messages().to_vec();
                 let avail_w = ui.available_width();
                 let feed_inner_w = (avail_w - 40.0).clamp(260.0, max_content_w);
                 overlays.last_content_w = feed_inner_w;
                 virt.sync_messages(&messages, feed_inner_w);
 
-                let anchor = virt.capture_anchor(overlays.last_scroll_y, overlays.last_viewport_h);
+                let feed_scroll_prev = (overlays.last_scroll_y - INTRO_HEADER_HEIGHT).max(0.0);
+                let anchor = virt.capture_anchor(feed_scroll_prev, overlays.last_viewport_h);
 
                 let mut scroll_area = ScrollArea::vertical()
                     .id_salt(("main_feed", &state.active_space, &state.active_channel))
@@ -1104,7 +1108,8 @@ pub fn render_main_area(
                 if let Some(target_y) = overlays.program_scroll_y.take() {
                     scroll_area = scroll_area.vertical_scroll_offset(target_y.max(0.0));
                 } else if overlays.scroll_to_bottom_requested {
-                    let bottom_y = (virt.total_height() - feed_height).max(0.0);
+                    let total_h = INTRO_HEADER_HEIGHT + virt.total_height() + 24.0;
+                    let bottom_y = (total_h - feed_height).max(0.0);
                     scroll_area = scroll_area.vertical_scroll_offset(bottom_y);
                     overlays.scroll_to_bottom_requested = false;
                 }
@@ -1121,7 +1126,7 @@ pub fn render_main_area(
                     overlays.last_scroll_y = viewport.min.y;
 
                     let pad_x = ((avail_w - feed_inner_w) * 0.5).max(16.0);
-                    let intro_h = 84.0;
+                    let intro_h = INTRO_HEADER_HEIGHT;
                     let total_h = intro_h + virt.total_height() + 24.0;
                     ui.set_min_height(total_h);
                     ui.set_min_width(avail_w);
@@ -1214,7 +1219,8 @@ pub fn render_main_area(
 
                     // Keep bottom anchor if user was pinned to bottom during streaming
                     if anchor.at_bottom && stream_running {
-                        let desired = virt.resolve_anchor(&anchor, viewport.height());
+                        let desired = (INTRO_HEADER_HEIGHT + virt.resolve_anchor(&anchor, viewport.height()) + 24.0)
+                            .min((total_h - viewport.height()).max(0.0));
                         if (desired - viewport.min.y).abs() > 2.0 {
                             overlays.program_scroll_y = Some(desired);
                         }
@@ -1331,7 +1337,7 @@ fn render_message_item(
 
                 // Markdown body (headings, code blocks, tables, bullets, selectable text)
                 let blocks = parse_markdown_blocks(&m.text);
-                for block in blocks {
+                for (block_idx, block) in blocks.into_iter().enumerate() {
                     match block {
                         MdBlock::Heading { level, text } => {
                             let sz = match level {
@@ -1402,7 +1408,7 @@ fn render_message_item(
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
-                                    egui::Grid::new(("md_tbl", &m.id, headers.len()))
+                                    egui::Grid::new(("md_tbl", &m.id, block_idx, headers.len()))
                                         .striped(true)
                                         .min_col_width(80.0)
                                         .show(ui, |ui| {
@@ -1560,15 +1566,7 @@ fn render_composer(
                     }
 
                     // Do NOT submit while IME composition is active!
-                    let ime_active = ui.input(|i| {
-                        i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Ime(egui::ImeEvent::Preedit { text: s, .. })
-                                    if !s.is_empty()
-                            )
-                        })
-                    });
+                    let ime_active = is_ime_composing(ui);
                     let enter_pressed = resp.has_focus()
                         && !ime_active
                         && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
@@ -2300,6 +2298,18 @@ pub fn load_fixture_into_active(state: &mut AppState, virt: &mut MessageVirtuali
     let generated = generate_messages(count);
     *state.current_messages_mut() = generated;
     *virt = MessageVirtualizer::new(8.0);
+}
+
+fn is_ime_composing(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Ime(egui::ImeEvent::Preedit { text: s, .. })
+                    if !s.is_empty()
+            )
+        })
+    })
 }
 
 fn stash_draft(state: &mut AppState, overlays: &UiOverlays) {

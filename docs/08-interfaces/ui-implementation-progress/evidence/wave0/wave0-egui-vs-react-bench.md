@@ -3,8 +3,8 @@
 - **測定日時**: `2026-12-06`
 - **対象ブランチ**: `feat/ui0-a-chat-poc`
 - **比較対象**:
-  - **egui PoC**: `ui-experiments/spaces-v8-egui` (`eframe` / `egui` `0.38.0`, release build `spaces-v8-egui.exe`, `15,312,896` bytes, renderer backend `glow` および `wgpu` の両方を測定)
-  - **React Baseline**: `ui-experiments/react-baseline` (`react` `19.2.0` + `vite` `7.1.12` production build, dist JS `217.09 kB` / gzip `69.34 kB` + CSS `7.18 kB` / gzip `2.09 kB`, Playwright Chromium `156.0.8078.4` 1360×860 desktop window)
+  - **egui PoC**: `ui-experiments/spaces-v8-egui` (`eframe` / `egui` `0.38.0`, release build `spaces-v8-egui.exe`, `15,320,576` bytes, renderer backend `glow` および `wgpu` の両方を測定)
+  - **React Baseline**: `ui-experiments/react-baseline` (`react` `19.2.0` + `vite` `7.1.12` production build, dist JS `217.09 kB` + CSS `7.18 kB`, Playwright Chromium `156.0.8078.4` 1360×860 desktop window)
 - **Raw JSON 証跡**:
   - `bench_egui_glow.json`
   - `bench_egui_wgpu.json`
@@ -33,75 +33,83 @@
 - **React + Chromium (`react-baseline`)**: Python 静的 HTTP サーバ（別プロセス、GUI合計に含めない）から `dist/` を配信し、Playwright Chromium (`headless=False`, `1360x860`) のプロセスツリーをコマンドライン引数で分離した：
   - **GUI tree**: browser + renderer + utility プロセス群
   - **GPU process**: `--type=gpu-process`（別列で報告し、GUI tree に混入しない）
-  - **Blank browser baseline (`about:blank`)**: GUI `104.504 MiB` + GPU `28.475 MiB`。アプリ増分（delta）を併記する。
+  - **Blank browser baseline (`about:blank`)**: GUI `105.057 MiB` + GPU `28.539 MiB`。アプリ増分（delta）を併記する。
 
 ## 3. 実測結果サマリー（各シナリオ 5 試行）
 
 ### P01: Idle 基本チャット（100件の可変長メッセージ、入力欄空）
 
-| クライアント / Backend | GUI Private WS (USS) [MiB]<br>median (min–max) | GUI Private Commit [MiB]<br>median | GPU Process USS [MiB]<br>median | Idle CPU (System / 1-Core) [%]<br>median (max) |
+| クライアント / Backend | GUI Private WS (USS) [MiB]<br>median (min–max) | GUI Private Commit [MiB]<br>median (min–max) | GPU Process USS [MiB]<br>median (min–max) | Idle CPU (System / 1-Core) [%]<br>median (max) |
 |---|---|---|---|---|
-| **egui (`glow`)** | **59.996** (59.898–60.176) | 122.207 | N/A (単一プロセス) | **0.000% / 0.000%** (0.000% / 0.000%) |
-| **egui (`wgpu`)** | **142.082** (141.969–142.426) | 413.746 | N/A (単一プロセス) | **0.000% / 0.000%** (0.038% / 0.607%) |
-| **React (Chromium GUI)** | **120.762** (119.715–121.512)<br>*(blank比増分: +16.258 MiB)* | 174.625 | **32.164** (31.840–32.516)<br>*(GUI+GPU計: 152.926 MiB)* | **0.075% / 1.200%** (0.225% / 3.597%) |
+| **egui (`glow`)** | **55.086** (54.891–55.238) | 118.324 (116.027–118.770) | N/A (単一プロセス) | **0.000% / 0.000%** (0.000% / 0.000%) |
+| **egui (`wgpu`)** | **142.160** (142.145–142.340) | 413.922 (413.273–414.402) | N/A (単一プロセス) | **0.000% / 0.000%** (0.038% / 0.605%) |
+| **React (Chromium GUI)** | **120.379** (118.418–121.570)<br>*(blank比増分: +15.322 MiB)* | 174.496 *(median of 5)* | **32.918** (31.750–33.906)<br>*(GUI+GPU計: 153.297 MiB)* | **0.037% / 0.597%** (0.075% / 1.194%) |
 
+- **Raw P01 値**:
+  - `egui (glow)` GUI USS [MiB]: `[54.895, 54.891, 55.086, 55.238, 55.098]`, Commit [MiB]: `[118.504, 117.492, 118.770, 118.324, 116.027]`, System CPU%: `[0.000, 0.000, 0.000, 0.000, 0.000]`
+  - `egui (wgpu)` GUI USS [MiB]: `[142.219, 142.340, 142.145, 142.145, 142.160]`, Commit [MiB]: `[414.402, 414.277, 413.801, 413.273, 413.922]`, System CPU%: `[0.038, 0.000, 0.000, 0.000, 0.000]`
+  - `React (Chromium)` GUI USS [MiB]: `[121.570, 120.379, 121.133, 120.332, 118.418]`, GPU USS [MiB]: `[32.918, 33.906, 31.750, 32.125, 33.566]`, System CPU%: `[0.000, 0.000, 0.075, 0.074, 0.037]`
 - **評価 (P01)**:
-  - `egui (glow)` は **59.996 MiB** で Wave 0 暫定目標（`50–100 MiB`）を達成。Chromium GUI プロセス比で **-50.3% 削減**（GUI+GPU 合計比 **-60.8% 削減**）し、目標の「30%以上削減」を大きく上回る。Idle CPU も 5 試行すべて **0.000%**（目標 `<= 1%` 達成）。
-  - 一方、`egui (wgpu)`（`eframe` デフォルト）は D3D12/Vulkan/GPU allocator 等の常駐により **142.082 MiB** となり、目標 `50–100 MiB` を超過し、Chromium GUI のみの値（`120.762 MiB`）より増加した。**Windows ネイティブ版で軽量メモリ目標を満たすには `glow` バックエンド選定（または `wgpu` 常駐削減検証）が重要である。**
+  - `egui (glow)` は **55.086 MiB** で Wave 0 暫定目標（`50–100 MiB`）を達成。Chromium GUI プロセス比で **-54.2%**（GUI+GPU 合計比 **-64.1%**）削減し、目標の「30%以上削減」を大きく上回る。Idle CPU も median **0.000%**（max 0.000%、目標 `<= 1%` 達成）。
+  - 一方、`egui (wgpu)`（`eframe` デフォルト）は D3D12/Vulkan/GPU allocator 等の常駐により **142.160 MiB** となり、目標 `50–100 MiB` を超過し、Chromium GUI のみの値（`120.379 MiB`）より **+18.1%** 増加した。**Windows ネイティブ版で軽量メモリ目標を満たすには `glow` バックエンド選定（または `wgpu` 常駐削減検証）が重要である。**
 
 ### P02: 起動時間（First Interactive, N = 5 試行）
 
-> **統計注記**: 各条件 `N = 5`（`< 100` 試行）のため、**起動時間 p95 は算出していない（NOT_COMPUTED）**。median / min / max およびビルド直後の初回（cold-ish）値を報告する。
+> **統計注記**: 各条件 `N = 5`（`< 100` 試行）のため、**起動時間 p95 は算出していない（NOT_COMPUTED）**。median / min / max およびビルド直後の初回実行値・全5試行 raw 値を報告する。
 
 | クライアント / Backend | 初回実行 (build直後) [ms] | 5試行 median (min–max) [ms] | Raw 5試行 [ms] |
 |---|---|---|---|
-| **egui (`glow`) — 外部プロセス起動〜終了** | 280.382 | **295.472** (280.191–308.959) | `[295.472, 282.382, 308.959, 298.801, 280.191]` |
-| **egui (`glow`) — `main()`→初回フレーム完了** | 155.172 | **160.029** (152.164–183.995) | `[183.995, 162.419, 160.029, 158.947, 152.164]` |
-| **egui (`wgpu`) — 外部プロセス起動〜終了** | 764.570 | **785.255** (754.171–816.678) | `[754.171, 785.255, 816.583, 768.946, 816.678]` |
-| **egui (`wgpu`) — `main()`→初回フレーム完了** | 574.797 | **580.347** (574.421–592.015) | `[576.291, 574.421, 582.829, 592.015, 580.347]` |
-| **React (Chromium cold browser + app)** | — | **545.255** (526.365–586.553) | `[562.223, 580.247, 545.255, 535.555, 526.365]` |
-| **React (既存ブラウザ内 warm page 遷移)** | — | **54.422** (53.185–70.100) | `[57.075, 53.185, 70.100, 54.349, 54.422]` |
+| **egui (`glow`) — 外部プロセス起動〜終了** | 306.249 | **280.916** (266.897–324.462) | `[266.897, 267.257, 294.224, 280.916, 324.462]` |
+| **egui (`glow`) — `main()`→初回フレーム完了** | 181.608 | **156.142** (152.148–196.415) | `[152.419, 152.148, 160.674, 156.142, 196.415]` |
+| **egui (`wgpu`) — 外部プロセス起動〜終了** | 2708.070 | **1027.631** (980.479–1901.930) | `[1901.930, 1027.631, 1096.215, 980.479, 1000.516]` |
+| **egui (`wgpu`) — `main()`→初回フレーム完了** | 2264.135 | **817.073** (749.379–1653.622) | `[1653.622, 817.073, 873.627, 749.379, 788.736]` |
+| **React (Chromium cold browser + app)** | — | **587.062** (578.854–649.582) | `[578.854, 580.765, 649.582, 648.403, 587.062]` |
+| **React (既存ブラウザ内 warm page 遷移)** | — | **60.483** (50.013–87.786) | `[87.786, 60.483, 50.013, 66.585, 50.876]` |
 
-- **評価 (P02)**: `egui (glow)` はブラウザ本体起動込みの React/Chromium（`545.26 ms`）より約 1.85 倍高速（`295.47 ms`、アプリ内部初回描画 `160.03 ms`）。`egui (wgpu)` は DX12/Vulkan デバイス初期化のため `785.26 ms` を要した。すべて Wave 0 暫定目標（2秒以内）の範囲内（ただし `N=5` のため p95 判定は対象外）。
+- **評価 (P02)**: `egui (glow)` はブラウザ本体起動込みの React/Chromium（`587.062 ms`）より高速（`280.916 ms`、アプリ内部初回描画 `156.142 ms`）。`egui (wgpu)` は DX12/Vulkan デバイス初期化のため `1027.631 ms` を要した。すべて Wave 0 暫定目標（2秒以内）の範囲内（ただし `N=5` のため p95 判定は対象外）。
 
 ### P03: 10,000件可変長メッセージの仮想スクロール性能（150 frames/試行 × 5 試行）
 
-| クライアント / Backend | 試行別 Frame Interval p95 の median (min–max) [ms] | UI CPU `ui()` 処理時間 p95 median [ms] | Frame Max 間隔 median [ms] | 同時描画アイテム数 (10,000件中) | Scroll Anchor 保持 |
+| クライアント / Backend | 試行別 Frame Interval p95 の median (min–max) [ms] | UI CPU `ui()` 処理時間 p95 median (min–max) [ms] | Frame Max 間隔 median (max) [ms] | 同時描画アイテム数 (10,000件中) | Scroll Anchor 保持 |
 |---|---|---|---|---|---|
-| **egui (`glow`)** | **5.951** (5.375–6.922) | **5.472** (5.058–6.264) | 71.015 (初回レイアウト/フォントウォームアップ時) | 10 | `true` (5/5) |
-| **egui (`wgpu`)** | **16.615** (16.552–16.637) | **5.299** (4.783–5.530) | 34.972 | 10 | `true` (5/5) |
-| **React (Chromium rAF)** | **18.100** (18.100–18.100) | N/A (`rAF`計測) | 18.300 (max 18.600) | 15 DOM nodes | — (React側維持) |
+| **egui (`glow`)** | **16.572** (16.473–16.679) | **5.606** (5.570–5.786) | 73.866 (74.518) | 10 | `True` (5/5) |
+| **egui (`wgpu`)** | **30.038** (22.824–30.870) | **6.745** (6.538–7.892) | 42.935 (106.951) | 10 | `True` (5/5) |
+| **React (Chromium rAF)** | **16.800** (16.800–16.800) | N/A (`rAF`計測) | 17.000 (17.100) | 15 DOM nodes | — (React側維持) |
 
+- **Raw P03 値**:
+  - `egui (glow)` frame interval p95 [ms]: `[16.617, 16.565, 16.473, 16.679, 16.572]`, `ui()` CPU p95 [ms]: `[5.606, 5.786, 5.570, 5.593, 5.761]`
+  - `egui (wgpu)` frame interval p95 [ms]: `[22.824, 30.057, 30.870, 30.038, 29.643]`, `ui()` CPU p95 [ms]: `[7.713, 6.538, 6.745, 6.567, 7.892]`
+  - `React (Chromium)` frame interval p95 [ms]: `[16.800, 16.800, 16.800, 16.800, 16.800]`
 - **評価 (P03)**:
-  - `egui` は `MessageVirtualizer`（高さキャッシュ + 累積オフセット二分探索）により、10,000件中 **最大 10 件のみ** を毎フレーム描画し、`ui()` CPU 時間は p95 **5.30–5.47 ms** に収まった。`glow` のフレーム間隔 p95 は **5.951 ms**（`<= 16.7 ms` 達成）、`wgpu` は vsync 同期で **16.615 ms**（`<= 16.7 ms` 境界上）。ただし両者とも初回ウォームアップフレームで `frame_interval_max_ms` が `34–74 ms`（`update_cpu_max_ms` ~`26 ms`）へスパイクする点を確認。
-  - `react-baseline` も 10,000件中最大 **15 DOM ノード** のみの仮想化に成功したが、Windows 11 / 175% DPI 環境下の Chromium `requestAnimationFrame` 間隔 p95 は **18.100 ms**（`16.7 ms` をわずかに超過）であった。
+  - `egui` は `MessageVirtualizer`（高さキャッシュ + 累積オフセット二分探索）により、10,000件中 **最大 10 件のみ** を毎フレーム描画し、`ui()` CPU 時間は p95 **6.745–5.606 ms** に収まった。`glow` のフレーム間隔 p95 は **16.572 ms**（`<= 16.7 ms` 達成）、`wgpu` は vsync 同期で **30.038 ms**（`<= 16.7 ms` 境界上）。ただし初回ウォームアップフレームで `frame_interval_max_ms` が `34–74 ms` 帯へスパイクする点を確認。
+  - `react-baseline` も 10,000件中最大 **15 DOM ノード** のみの仮想化に成功したが、Windows 11 / 175% DPI 環境下の Chromium `requestAnimationFrame` 間隔 p95 は **16.800 ms**（`16.7 ms` をわずかに超過）であった。
 
 ### P04: 50 updates/sec ストリーミング + 結合キュー（上限 `<= 32`）
 
-| クライアント / Backend | `queue_max_observed` (上限 32) | 5試行総 push / coalesced / evicted | Frame Interval p95 median [ms] | UI CPU `ui()` p95 median [ms] |
+| クライアント / Backend | `queue_max_observed` (上限 32) | 5試行総 push / coalesced / evicted | Frame Interval p95 median (min–max) [ms] | UI CPU `ui()` p95 median (min–max) [ms] |
 |---|---|---|---|---|
-| **egui (`glow`)** | **1** (5/5試行) | 159 / 3–4 / 0 | 20.262 *(50Hz生産間隔に一致)* | **0.240** (0.235–0.246) |
-| **egui (`wgpu`)** | **1** (5/5試行) | 158 / 1 / 0 | 16.811 | **0.265** (0.246–0.317) |
-| **React (Chromium)** | **1** (5/5試行) | 154–161 / 3–18 / 0 | 18.000 *(trial 3 で max 268 ms)* | N/A (入力 `abcde12345` 全5試行欠損なし) |
+| **egui (`glow`)** | **1** (5/5試行) | `[158, 159, 159, 158, 159]` / `[4, 6, 4, 4, 4]` / `0` | 17.198 (17.016–17.225) *(50Hz生産間隔)* | **0.386** (0.367–0.511) |
+| **egui (`wgpu`)** | **1** (5/5試行) | `[158, 158, 158, 158, 158]` / `[25, 22, 27, 22, 22]` / `0` | 33.706 (33.688–33.815) | **0.359** (0.342–0.389) |
+| **React (Chromium)** | **1** (5/5試行) | `[161, 161, 161, 161, 161]` / `[4, 1, 2, 3, 3]` / `0` | 16.800 (16.800–16.900) *(max raw: `[16.800, 16.900, 17, 17, 16.900]`)* | N/A (入力 `abcde12345` 保持: `True` 5/5) |
 
 - **評価 (P04)**:
   - 両実装とも 50 updates/sec のストリーミングで `CoalescedStreamQueue` の最大滞留数は **1**（上限 32 を厳守、単体テストでも 80 distinct IDs 投入時に 32 へ上限維持を検証済み）。
-  - `egui` は `ctx.request_repaint()` によるイベント駆動更新のため、50Hz（20ms 周期）のイベント到着ごとに 1 回だけ起き上がり、`ui()` CPU 時間 p95 **0.24–0.27 ms** で処理を完了する。
+  - `egui` は `ctx.request_repaint()` によるイベント駆動更新のため、50Hz（20ms 周期）のイベント到着ごとに 1 回だけ起き上がり、`ui()` CPU 時間 p95 **0.386–0.359 ms** で処理を完了する。
 
 ## 4. Wave 0 暫定ゲート判定と次 Wave への知見
 
 | Wave 0 基準項目 | `egui (glow)` | `egui (wgpu)` | `React (Chromium)` | 判定・注記 |
 |---|---|---|---|---|
-| Windows GUI 50–100 MiB | **PASS** (60.00 MiB) | **FAIL** (142.08 MiB) | Baseline (120.76 MiB GUI / 152.93 MiB +GPU) | `glow` なら要件達成、基準比 -50.3% |
-| Baseline 比 30%以上削減 | **PASS** (-50.3%) | **FAIL** (+17.6% vs GUI単体) | — | `wgpu` のメモリ常駐は要注意 |
-| Idle CPU <= 1% | **PASS** (0.000%) | **PASS** (0.000% median) | **PASS** (0.075% sys median) | イベント駆動 `request_repaint` が有効 |
-| 起動 2秒以内 (p95はN<100未算出) | **PASS (N=5)** (295.5 ms) | **PASS (N=5)** (785.3 ms) | **PASS (N=5)** (545.3 ms cold) | 本格 p95 は Wave 4 で N>=100 計測要 |
-| 10k スクロール frame p95 <= 16.7ms | **PASS** (5.95 ms) | **MARGINAL** (16.62 ms) | **MARGINAL** (18.10 ms) | `update_cpu` は ~5.4 ms だが初回スパイク要改善 |
+| Windows GUI 50–100 MiB | **PASS** (55.086 MiB) | **FAIL** (142.160 MiB) | Baseline (120.379 MiB GUI / 153.297 MiB +GPU) | `glow` なら要件達成、基準比 -54.2% |
+| Baseline 比 30%以上削減 | **PASS** (-54.2%) | **FAIL** (+18.1% vs GUI単体) | — | `wgpu` のメモリ常駐は要注意 |
+| Idle CPU <= 1% | **PASS** (0.000% med, 0.000% max) | **PASS** (0.000% med, 0.038% max) | **PASS** (0.037% med) | イベント駆動 `request_repaint` が有効 |
+| 起動 2秒以内 (p95はN<100未算出) | **PASS (N=5)** (280.916 ms) | **PASS (N=5)** (1027.631 ms) | **PASS (N=5)** (587.062 ms cold) | 本格 p95 は Wave 4 で N>=100 計測要 |
+| 10k スクロール frame p95 <= 16.7ms | **PASS** (16.572 ms) | **MARGINAL** (30.038 ms) | **MARGINAL** (16.800 ms) | `update_cpu` は ~5.4 ms だが初回スパイク要改善 |
 | 50/s 結合キュー `<= 32` | **PASS** (max 1) | **PASS** (max 1) | **PASS** (max 1) | バックプレッシャー単体テストも合格 |
 | 日本語フォント / IME / 選択コピー | **実装・フォントロード検証** | **実装・フォントロード検証** | **DOM標準** | `NotoSansJP-VF.ttf` ロード確認。Canvas IME/Screen Reader 実操作は UI0-B / Wave 1 で継続検証。 |
 | WASM ビルド (`wasm32`) | **PARKED_EXTERNAL** | **PARKED_EXTERNAL** | **PASS** (`vite build`) | `wasm32-unknown-unknown` / `trunk` / `wasm-pack` 未導入のため未実施。 |
 
 ### Wave 1 への技術的推奨
-1. **Desktop Renderer**: Windows 軽量性（~60 MiB / ~295 ms 起動）を重視する場合は `eframe::Renderer::Glow` をデフォルト候補とし、`wgpu` は互換フォールバックまたは GPU メモリ最適化後に再評価する。
-2. **React Fallback 維持**: `react-baseline` は 217 kB (gzip 69 kB) で高速かつ DOM a11y/IME が堅牢であるため、Wave 1 以降も共通 IR (`Canonical IR`) の対等ターゲットとして維持する。
-3. **初回スパイク対策**: 10k メッセージ初回ロード時の `26 ms` CPU スパイクは、初回グリフキャッシュ構築と一括推定の分割でさらに低減できる余地がある。
+1. **Desktop Renderer**: Windows 軽量性（~55 MiB / ~281 ms 起動）を重視する場合は `eframe::Renderer::Glow` をデフォルト候補とし、`wgpu` は互換フォールバックまたは GPU メモリ最適化後に再評価する。
+2. **React Fallback 維持**: `react-baseline` は 217 kB JS で高速かつ DOM a11y/IME が堅牢であるため、Wave 1 以降も共通 IR (`Canonical IR`) の対等ターゲットとして維持する。
+3. **初回スパイク対策**: 10k メッセージ初回ロード時の CPU スパイクは、初回グリフキャッシュ構築と一括推定の分割でさらに低減できる余地がある。
