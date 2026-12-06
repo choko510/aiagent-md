@@ -65,7 +65,10 @@ from aiagent_gateways.model_gateway import ModelGateway, Route
 from aiagent_gateways.providers import FakeModelProvider, ProviderEvent
 from aiagent_gateways.servers import build_model_server
 from aiagent_runtime.worker import build_from_env as build_runtime_worker_from_env
-from conftest import PgEnv
+from collections.abc import Iterator
+
+from aiagent_core import admin
+from conftest import PG, PgEnv, drop_database, make_database
 from fastapi.testclient import TestClient
 
 
@@ -746,8 +749,35 @@ def test_dev_p1_01_production_hard_off_on_runner_factory(monkeypatch: pytest.Mon
 # ------------------------------------------------------------------ Full Normal-Startup PG16 E2E
 
 
+@pytest.fixture(scope="module")
+def dev_e2e_pg() -> Iterator[PgEnv]:
+    """Isolated PG database so RuntimeWorker dequeues only this test's queued development cycle."""
+    if not PG:
+        pytest.skip("AIAGENT_TEST_PG_URL not set")
+    env = make_database("aiagent_dev_e2e")
+    yield env
+    drop_database(env.name)
+
+
 @pytest.mark.pg
 def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_git_and_ui_projection(
+    dev_e2e_pg: PgEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full normal-startup E2E without test-only API dispatcher injection."""
+    pg = dev_e2e_pg
+    dbs: dict[str, Database] = {k: pg.db(k, max_size=8) for k in pg.dsn}
+    dbs["owner"] = Database(pg.owner, max_size=4)
+    tenant = admin.provision_tenant(pg.owner)
+    try:
+        _run_dev_e2e_pg(pg, dbs, tenant, tmp_path, monkeypatch)
+    finally:
+        for db in dbs.values():
+            db.close()
+
+
+def _run_dev_e2e_pg(
     pg: PgEnv,
     dbs: dict[str, Database],
     tenant: dict[str, str],
@@ -866,7 +896,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 worker.handle = _tracked_handle  # type: ignore[method-assign]
                 await worker_rt.launch()
                 try:
-                    done = await worker.run(asyncio.Event(), max_jobs=50, idle_exit=True)
+                    done = await worker.run(asyncio.Event(), max_jobs=1, idle_exit=True)
                     return done, {
                         "last_outcome": getattr(worker_rt.dev_runner, "last_outcome", None),
                         "dev_runner_wired": worker_rt.dev_runner is not None,
