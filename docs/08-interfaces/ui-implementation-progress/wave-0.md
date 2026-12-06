@@ -16,7 +16,7 @@
 
 ## 暫定技術選定判断（Wave 1 開始の根拠 — 正式 ADR / Contract LOCK は Owner 承認待ち）
 
-1. **Primary Renderer（既定共通実装）= React DOM (`React 19.2 + TypeScript + Vite`)**:
+1. **Primary Renderer（既定共通実装）= React DOM (`React 19.2 + Vite (Web UI)`)**:
    - Web (PC 1440px / Mobile 390px, 360px) および既定フォールバックとして採用する。
    - 根拠: DOM ARIA / Screen Reader / 日本語 IME preedit・Enter抑止・候補ウィンドウ・テキスト選択コピーがブラウザ標準で成立し、既存 Console / `ntlint` (#112) / Device / Marketplace / Approval UI と同一基盤で即座に共存できる（`ui0-b` 実測、JS `217.09 kB`）。
 2. **Experimental Native Desktop Renderer = Rust `egui/eframe` (`glow` バックエンド優先)**:
