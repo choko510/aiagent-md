@@ -4,6 +4,8 @@ members = [
     "crates/client-ui-model",
     "crates/client-theme",
     "crates/client-render-egui",
+    "crates/client-transport",
+    "crates/client-app-desktop",
 ]
 
 [workspace.package]
