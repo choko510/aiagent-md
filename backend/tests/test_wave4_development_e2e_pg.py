@@ -61,7 +61,7 @@ from aiagent_development.ports import (
 from aiagent_domain import uuid7
 from aiagent_domain.canonical import sha256_bytes, sha256_hex
 from aiagent_gateways.model_gateway import ModelGateway, Route
-from aiagent_gateways.providers import Capability, FakeModelProvider, ProviderEvent
+from aiagent_gateways.providers import FakeModelProvider, ProviderEvent
 from aiagent_gateways.servers import build_model_server
 from aiagent_runtime.worker import build_from_env as build_runtime_worker_from_env
 from conftest import PgEnv
@@ -765,22 +765,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
     model_gateway = ModelGateway(
         dbs["model_gateway"],
         {"fake": fake_provider},
-        routes={
-            "fake-gateway": Route(
-                provider="fake",
-                model="fake-gateway",
-                cap=Capability(
-                    tools=True,
-                    streaming=True,
-                    max_context_chars=100_000,
-                    provider="fake",
-                    external_recipient=False,
-                    max_output_tokens=4096,
-                ),
-                in_micro_per_1m=0,
-                out_micro_per_1m=0,
-            ),
-        },
+        routes={"fake-gateway": [Route(provider="fake", provider_model="fake-gateway")]},
     )
     model_rpc_key = secrets.token_bytes(32)
     tool_rpc_key = secrets.token_bytes(32)
