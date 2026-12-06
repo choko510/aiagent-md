@@ -76,7 +76,7 @@ def test_r3_1_runtime_worker_finish_automatically_settles_persistent_goal(pg: Pg
         g_after = client.get(f"/v1/goals/{goal_id}", headers=auth(t_a)).json()
         assert g_after["active_task_id"] is None
         assert g_after["completed_cycles"] == 1
-        assert g_after["progress"] == pytest.approx(0.25)
+        assert g_after["state"] == "active"  # until_stopped goal stays active after cycle 1
     finally:
         client.__exit__(None, None, None)
         api_db.close()
@@ -153,7 +153,14 @@ def test_m0_t02_through_t19_managed_mem0_pg_extraction_consent_conflict_injectio
         )
         assert r_no_consent.status_code == 200 and r_no_consent.json()["savedCount"] == 0
 
-        # M0-T02/T03/T18: With consent, valid fact saved while prompt-injection & secret blocked
+        # Grant canonical consent in agent.memory_consents via Consent Authority API (R4-2)
+        rc = client.post(
+            "/v1/memory/consents/managed_mem0",
+            headers=auth(owner_a),
+            json={"schemaVersion": "1.0", "basis": "user_explicit"},
+        )
+        assert rc.status_code in (200, 201), rc.text
+        # M0-T02/T03/T18: With canonical consent, valid fact saved while prompt-injection & secret blocked
         r_save = client.post(
             "/v1/memory/managed/extract",
             headers=auth(owner_a),

@@ -264,12 +264,12 @@ class RuntimeWorker:
         return str(row["profile_code"])
 
     def _settle_bound_persistent_goal(self, claim: control.Claim, terminal_status: str) -> None:
-        """Automatically settles any persistent_goal bound to claim.task_id upon terminal Run completion (R3-1)."""
+        """Settles a persistent_goal bound to claim.task_id using verified Cost Ledger spend & goal_kind (R4-6)."""
         try:
             with self.db.tx() as c:
                 g = c.execute(
                     """
-                    SELECT id::text, state, lease_token, reserved_micro_usd
+                    SELECT id::text, state, goal_kind, target_cycles, completed_cycles, lease_token, reserved_micro_usd
                       FROM agent.persistent_goals
                      WHERE tenant_id = %s::uuid AND active_task_id = %s
                      FOR UPDATE
@@ -278,8 +278,12 @@ class RuntimeWorker:
                 ).fetchone()
                 if g is None:
                     return
-                # Respect least-privilege DB grants for aiagent_runtime (never widen cost_usage_records privileges)
-                actual_spend = max(0, int(g["reserved_micro_usd"]))
+                # Read REAL verified spend from canonical agent.cost_usage_records via narrow SECURITY DEFINER function
+                spend_row = c.execute(
+                    "SELECT agent.verified_run_spend_micro_usd(%s::uuid, %s::uuid) AS spent",
+                    (claim.tenant_id, claim.run_id),
+                ).fetchone()
+                actual_spend = int(spend_row["spent"]) if spend_row is not None else 0
                 settlement_key = f"run:{claim.run_id}:{terminal_status}"
                 ins = c.execute(
                     """
@@ -303,7 +307,28 @@ class RuntimeWorker:
                 if ins is None:
                     return
                 was_cancelled = str(g["state"]) == "cancelled"
-                progress_delta = 0.25 if (terminal_status == "SUCCEEDED" and not was_cancelled) else 0.0
+                kind = str(g["goal_kind"])
+                next_cycles = int(g["completed_cycles"]) + 1
+                target_cycles = int(g["target_cycles"]) if g["target_cycles"] is not None else None
+                # Completion depends strictly on goal_kind — NEVER auto-complete continuous/until_stopped goals after 4 runs!
+                achieved = False
+                if (
+                    terminal_status == "SUCCEEDED"
+                    and not was_cancelled
+                    and (
+                        kind == "one_shot"
+                        or (kind == "periodic" and target_cycles is not None and next_cycles >= target_cycles)
+                    )
+                ):
+                    achieved = True
+                next_state = "cancelled" if was_cancelled else ("completed" if achieved else str(g["state"]))
+                next_progress = (
+                    1.0
+                    if achieved
+                    else (
+                        min(1.0, next_cycles / float(target_cycles)) if (target_cycles and not was_cancelled) else 0.0
+                    )
+                )
                 c.execute(
                     """
                     UPDATE agent.persistent_goals
@@ -311,28 +336,91 @@ class RuntimeWorker:
                            lease_expires_at = NULL,
                            reserved_micro_usd = 0,
                            spent_micro_usd = spent_micro_usd + %s,
-                           progress = CASE WHEN %s THEN progress ELSE LEAST(1.0, progress + %s) END,
-                           completed_cycles = completed_cycles + 1,
-                           state = CASE
-                             WHEN %s THEN 'cancelled'
-                             WHEN progress + %s >= 1.0 THEN 'completed'
-                             ELSE state
-                           END,
+                           progress = CASE WHEN %s THEN progress ELSE GREATEST(progress, %s) END,
+                           completed_cycles = %s,
+                           state = %s,
                            updated_at = now()
                      WHERE tenant_id = %s::uuid AND id = %s::uuid
                     """,
                     (
                         max(0, actual_spend),
                         was_cancelled,
-                        progress_delta,
-                        was_cancelled,
-                        progress_delta,
+                        next_progress,
+                        next_cycles,
+                        next_state,
                         claim.tenant_id,
                         str(g["id"]),
                     ),
                 )
-        except Exception:
-            log(logger, logging.WARNING, "bound persistent goal auto-settlement skipped", task_id=claim.task_id)
+                c.execute(
+                    """
+                    UPDATE agent.persistent_goal_pending_settlements
+                       SET settled_at = now()
+                     WHERE tenant_id = %s::uuid AND goal_id = %s::uuid AND run_id = %s::uuid AND settled_at IS NULL
+                    """,
+                    (claim.tenant_id, str(g["id"]), claim.run_id),
+                )
+        except Exception as exc:
+            # Persist durable pending settlement for crash/restart reconciliation instead of silently dropping!
+            try:
+                with self.db.tx() as c:
+                    g = c.execute(
+                        "SELECT id::text FROM agent.persistent_goals WHERE tenant_id = %s::uuid AND active_task_id = %s",
+                        (claim.tenant_id, claim.task_id),
+                    ).fetchone()
+                    if g is not None:
+                        c.execute(
+                            """
+                            INSERT INTO agent.persistent_goal_pending_settlements (
+                              tenant_id, goal_id, run_id, task_id, terminal_status, error_reason
+                            ) VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s)
+                            ON CONFLICT (tenant_id, goal_id, run_id) DO NOTHING
+                            """,
+                            (
+                                claim.tenant_id,
+                                str(g["id"]),
+                                claim.run_id,
+                                claim.task_id,
+                                terminal_status,
+                                str(exc)[:256],
+                            ),
+                        )
+            except Exception:
+                pass
+            log(
+                logger,
+                logging.WARNING,
+                "bound persistent goal settlement deferred to pending queue",
+                task_id=claim.task_id,
+            )
+
+    def reconcile_pending_goal_settlements(self) -> int:
+        """Reconciles durable pending goal settlements after worker crash/restart (R4-6)."""
+        reconciled = 0
+        with self.db.conn() as c:
+            pending = c.execute(
+                """
+                SELECT tenant_id::text, goal_id::text, run_id::text, task_id, terminal_status
+                  FROM agent.persistent_goal_pending_settlements
+                 WHERE settled_at IS NULL
+                 ORDER BY created_at ASC
+                 LIMIT 50
+                """
+            ).fetchall()
+        for row in pending:
+            fake_claim = control.Claim(
+                tenant_id=str(row["tenant_id"]),
+                owner_user_id="",
+                task_id=str(row["task_id"]),
+                run_id=str(row["run_id"]),
+                lease_epoch=1,
+                goal_revision=1,
+                worker_ref=self.worker_id,
+                restore_incarnation=1,
+            )
+            self._settle_bound_persistent_goal(fake_claim, str(row["terminal_status"]))
+            reconciled += 1
+        return reconciled
 
     def _finish(self, claim: control.Claim, o: SegmentOutcome, last_attempt: bool = False) -> str:
         fault("worker_before_finish")

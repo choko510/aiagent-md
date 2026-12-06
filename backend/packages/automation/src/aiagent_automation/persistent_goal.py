@@ -246,6 +246,8 @@ class PostgresPersistentGoalStore:
         budget_micro_usd: int = 1_000_000,
         priority: int = 50,
         deadline_iso: str | None = None,
+        goal_kind: str = "until_stopped",
+        target_cycles: int | None = None,
     ) -> dict[str, Any]:
         import json
         import uuid
@@ -255,14 +257,14 @@ class PostgresPersistentGoalStore:
             """
             INSERT INTO agent.persistent_goals (
               tenant_id, id, owner_user_id, workspace_id, objective, constraints_json,
-              budget_micro_usd, priority, deadline_at
+              budget_micro_usd, priority, deadline_at, goal_kind, target_cycles
             ) VALUES (
               %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s::jsonb,
-              %s, %s, %s::timestamptz
+              %s, %s, %s::timestamptz, %s, %s
             )
             RETURNING id::text, tenant_id::text, owner_user_id::text, workspace_id::text,
                       objective, budget_micro_usd, reserved_micro_usd, spent_micro_usd,
-                      progress, revision, state, lease_token, completed_cycles
+                      progress, revision, state, goal_kind, target_cycles, lease_token, completed_cycles
             """,
             (
                 tenant_id,
@@ -274,6 +276,8 @@ class PostgresPersistentGoalStore:
                 budget_micro_usd,
                 priority,
                 deadline_iso,
+                goal_kind,
+                target_cycles,
             ),
         ).fetchone()
         return dict(row)

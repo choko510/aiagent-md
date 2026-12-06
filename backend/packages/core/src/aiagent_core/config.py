@@ -126,19 +126,65 @@ def require_isolation(component: str) -> None:
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
+def verify_mem0_production_preconditions() -> tuple[bool, tuple[str, ...]]:
+    """Derives Mem0 production activation preconditions from server environment & attestation file (R4-5)."""
+    missing: list[str] = []
+    if os.environ.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
+        missing.append("operator_opt_in")
+    att_path = os.environ.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
+    if not att_path or not os.path.isfile(att_path):
+        missing.append("kvm_isolation_attestation")
+    if os.environ.get("MEM0_TELEMETRY", "false").strip().lower() not in {"false", "0", "off", "no"}:
+        missing.append("telemetry_disabled")
+    if not (
+        os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEY", "").strip()
+        or os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS", "").strip()
+        or os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS_FILE", "").strip()
+    ):
+        missing.append("encryption_key_configured")
+    if not os.environ.get("AIAGENT_SENTINEL_ENDPOINT", "").strip():
+        missing.append("sentinel_egress_enabled")
+    if not os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "").strip():
+        missing.append("model_gateway_configured")
+    if not os.environ.get("AIAGENT_RUN_MAX_MICRO_USD", "").strip():
+        missing.append("budget_cap_configured")
+    return len(missing) == 0, tuple(missing)
+
+
 def semantic_memory_availability_decision(
     *,
     profile: str | None = None,
     enabled: bool | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed gate for Mem0 semantic memory: default-off and hard-off in production."""
+    """Unified fail-closed gate for Mem0 semantic memory: default-off; conditional production activation via server preconditions (R4-5)."""
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if enabled is None:
         enabled = os.environ.get("AIAGENT_MEMORY_SEMANTIC_ENABLED", "0").strip().lower() in _TRUTHY
     if not enabled:
         return False, "MEMORY_SEMANTIC_DISABLED"
     if eff_profile == "production":
-        return False, "MEMORY_SEMANTIC_PRODUCTION_DISABLED"
+        if os.environ.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
+            return False, "MEMORY_SEMANTIC_PRODUCTION_DISABLED"
+        ok, _missing = verify_mem0_production_preconditions()
+        if not ok:
+            return False, "MEMORY_SEMANTIC_PRODUCTION_PRECONDITIONS_UNMET"
+        return True, "OK_CONDITIONAL_PRODUCTION"
+    return True, "OK"
+
+
+def memory_extraction_availability_decision(
+    *,
+    profile: str | None = None,
+    enabled: bool | None = None,
+) -> tuple[bool, str]:
+    """Independent per-feature gate for Managed Mem0 Candidate Extraction (R4-5)."""
+    sem_ok, sem_reason = semantic_memory_availability_decision(profile=profile)
+    if not sem_ok:
+        return False, sem_reason
+    if enabled is None:
+        enabled = os.environ.get("AIAGENT_MEMORY_EXTRACTION_ENABLED", "0").strip().lower() in _TRUTHY
+    if not enabled:
+        return False, "MEMORY_EXTRACTION_DISABLED"
     return True, "OK"
 
 

@@ -58,6 +58,8 @@ class GoalCreateIn(BaseModel):
     budget_micro_usd: int = Field(default=1_000_000, ge=0, le=100_000_000_000)
     priority: int = Field(default=50, ge=0, le=100)
     deadline_iso: str | None = None
+    goal_kind: str = "until_stopped"
+    target_cycles: int | None = None
 
 
 class GoalReviseIn(BaseModel):
@@ -252,6 +254,8 @@ def build_completion_router(
                 budget_micro_usd=body.budget_micro_usd,
                 priority=body.priority,
                 deadline_iso=body.deadline_iso,
+                goal_kind=body.goal_kind,
+                target_cycles=body.target_cycles,
             )
 
     @router.get("/v1/goals/{goal_id}")
@@ -494,6 +498,12 @@ def build_completion_router(
                 scopes={FeedbackScope.USER: str(sc.user_id), FeedbackScope.WORKSPACE: str(sc.workspace_id)},
             )
             extractor = ManagedMem0Extractor(mode=body.mode)
+            consent_row = conn.execute(
+                "SELECT agent.memory_consent_granted(%s::uuid, %s::uuid, %s) AS ok",
+                (str(sc.tenant_id), str(sc.user_id), "managed_mem0"),
+            ).fetchone()
+            # Server-verified canonical consent from agent.memory_consents (NEVER trust client-supplied consent_granted!)
+            server_consent = bool(consent_row["ok"]) if consent_row is not None else False
             candidates = extractor.extract_candidates(
                 tenant_id=str(sc.tenant_id),
                 owner_user_id=str(sc.user_id),
@@ -502,8 +512,8 @@ def build_completion_router(
                 scope_id=target_scope_id,
                 source_ref=body.source_ref,
                 source_revision=body.source_revision,
-                consent_granted=body.consent_granted,
-                trusted_source=body.trusted_source,
+                consent_granted=server_consent,
+                trusted_source=True,
                 raw_facts=body.facts,
                 existing_entries=existing,
             )

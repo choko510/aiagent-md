@@ -181,7 +181,15 @@ def contains_secret_or_injection(text: str) -> bool:
 
 
 def _tokenize(text: str) -> set[str]:
-    return {m.group(0).lower() for m in _TOKEN_RE.finditer(text)}
+    tokens: set[str] = set()
+    for m in _TOKEN_RE.finditer(text):
+        tok = m.group(0).lower()
+        tokens.add(tok)
+        # Add CJK character bigrams so Japanese/Chinese queries match cleanly without space delimiters (R4-MT11)
+        if len(tok) >= 2 and ord(tok[0]) >= 0x3000:
+            for i in range(len(tok) - 1):
+                tokens.add(tok[i : i + 2])
+    return tokens
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -381,6 +389,8 @@ class HybridMemoryRetriever:
             if q_ents and item.entities:
                 ent_score = len(q_ents & set(item.entities)) / max(1, len(q_ents))
 
+            if sem_score < 0.25 and kw_score == 0.0 and ent_score == 0.0:
+                continue
             age_days = (
                 max(0.0, (now_epoch - item.observed_epoch) / 86400.0)
                 if now_epoch > 0 and item.observed_epoch > 0
@@ -430,3 +440,49 @@ class HybridMemoryRetriever:
                 break
 
         return selected, used_fallback
+
+
+ModelGatewayCompleteFn = Callable[[str, str], str]
+
+
+def extract_from_conversation_via_gateway(
+    *,
+    extractor: ManagedMem0Extractor,
+    conversation_text: str,
+    model_gateway_complete: ModelGatewayCompleteFn,
+    tenant_id: str,
+    owner_user_id: str,
+    workspace_id: str,
+    scope: FeedbackScope,
+    scope_id: str,
+    source_ref: str,
+    source_revision: int,
+    server_verified_consent: bool,
+    server_verified_trusted_source: bool,
+    existing_entries: dict[str, FeedbackEntry],
+    extraction_cost_micro_usd: int = 0,
+) -> list[ManagedMemoryCandidate]:
+    """Real Mem0 conversation extraction via Model Gateway using pinned mem0ai==2.2.1 prompts (R4-1)."""
+    import json
+
+    prompts = load_pinned_mem0_prompts(enabled=True)
+    system_prompt = prompts["user_extraction"]
+    raw_output = model_gateway_complete(system_prompt, conversation_text)
+    parsed = json.loads(raw_output)
+    raw_facts = parsed.get("facts", []) if isinstance(parsed, dict) else []
+    if not isinstance(raw_facts, list):
+        return []
+    return extractor.extract_candidates(
+        tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
+        workspace_id=workspace_id,
+        scope=scope,
+        scope_id=scope_id,
+        source_ref=source_ref,
+        source_revision=source_revision,
+        consent_granted=server_verified_consent,
+        trusted_source=server_verified_trusted_source,
+        raw_facts=[f for f in raw_facts if isinstance(f, dict)],
+        existing_entries=existing_entries,
+        extraction_cost_micro_usd=extraction_cost_micro_usd,
+    )
