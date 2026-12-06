@@ -33,6 +33,7 @@ import pytest
 from aiagent_api.app import create_app
 from aiagent_core import control
 from aiagent_core.db import Database
+from aiagent_core.relay import OutboxRelay
 from aiagent_development.contracts import (
     CommitEvidence,
     Cycle,
@@ -862,6 +863,8 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
             finally:
                 await model_server.close()
 
+        relayed = OutboxRelay(dbs["relay"], "dev-e2e-relay").run_once()
+        assert relayed >= 1
         jobs_done = asyncio.run(_run_worker_once())
         assert jobs_done == 1
 
