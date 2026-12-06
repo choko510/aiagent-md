@@ -96,7 +96,7 @@ export async function activateStudioRelease(
   api: ApiClient,
   releaseId: string,
   body?: { expectedArtifactSha256?: string },
-): Promise<{ activeRelease: StudioReleaseDto; install: StudioInstallSlotDto }> {
+): Promise<{ release: StudioReleaseDto; install: StudioInstallSlotDto }> {
   return api<{ release: StudioReleaseDto; install: StudioInstallSlotDto }>(
     `/v1/ui/studio/releases/${encodeURIComponent(releaseId)}/activate`,
     {
