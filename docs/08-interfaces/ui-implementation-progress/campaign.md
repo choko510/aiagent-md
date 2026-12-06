@@ -9,18 +9,17 @@
   - Size: `75,146` bytes
   - Git blob: `1477d026e6f3f2b70421cb970c5f6e785033d606`
   - SHA-256: `5e90de33d7da4030f54fbedd08e4f3e0589060ecf12b2d9651707adc9fd4e5b1`
-- **キャンペーン開始日時**: `2026-12-06T23:02:00+09:00`
 - **禁止事項確認**: Wave 5 不着手、main 直接 push/merge/force-push 禁止、既存 migration `0001–0052` 不変、PR #149/#158 無変更、本番解禁/実課金禁止。
 
 ## Wave 進捗サマリー
 
 | Wave | 統合ブランチ | Base SHA | 受入統合 HEAD | Draft PR | 状態 | 備考 |
 |---|---|---|---|---|---|---|
-| Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | TBD | TBD | `IN_PROGRESS` | PoC / Feasibility / Contract Mapping |
-| Wave 1 | `integration/ui-wave1-ui-engine` | TBD | TBD | TBD | `PENDING` | Canonical IR v1 / React & egui Renderers |
+| Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | `WAVE0_ACCEPTED_HEAD` | `PENDING_CREATE` | `POC_READY_WITH_EXTERNAL_GATES` | React DOM 主系 + Windows egui(glow) 実験候補; iOS/Android/WASM PARKED_EXTERNAL |
+| Wave 1 | `integration/ui-wave1-ui-engine` | TBD | TBD | TBD | `IN_PROGRESS_NEXT` | Canonical IR v1 / React & egui Renderers |
 | Wave 2 | `integration/ui-wave2-product-client` | TBD | TBD | TBD | `PENDING` | 実Backend接続 Spaces V8 Client |
 | Wave 3 | `integration/ui-wave3-customization` | TBD | TBD | TBD | `PENDING` | AI Customization Studio (Tier 0/1) |
 | Wave 4 | `integration/ui-wave4-cross-platform` | TBD | TBD | TBD | `PENDING` | Cross-Platform Packaging / Optimization / Final PR |
 
 ## 現在の次アクション
-- Wave 0 ワークストリーム (`UI0-C`, `UI0-A`, `UI0-B`) を独立 worktree で実行し、実測・独立レビュー後に `integration/ui-wave0-feasibility` へ統合する。
+- Wave 0 統合ブランチを push し、Draft PR (`main` 宛) と CI を確認した上で、`integration/ui-wave1-ui-engine` を開始する。

@@ -12,18 +12,24 @@
     },
     "existing_migrations_range": "0001-0052"
   },
+  "renderer_decision_provisional": {
+    "primary_default": "react_dom",
+    "windows_experimental_native": "egui_eframe_glow",
+    "wgpu_status": "FAIL_MEMORY_AND_SCROLL_WAVE0",
+    "ios_native": "PARKED_EXTERNAL",
+    "android_native": "PARKED_EXTERNAL",
+    "egui_wasm": "PARKED_EXTERNAL"
+  },
   "current_wave": 0,
   "waves": {
     "0": {
       "branch": "integration/ui-wave0-feasibility",
       "base_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
-      "accepted_head": null,
-      "pr_number": null,
-      "status": "IN_PROGRESS",
+      "status": "POC_READY_WITH_EXTERNAL_GATES",
       "tasks": {
-        "UI0-C": { "branch": "feat/ui0-c-contract-mapping", "status": "PENDING", "repair_rounds": 0 },
-        "UI0-A": { "branch": "feat/ui0-a-chat-poc", "status": "PENDING", "repair_rounds": 0 },
-        "UI0-B": { "branch": "feat/ui0-b-mobile-feasibility", "status": "PENDING", "repair_rounds": 0 }
+        "UI0-C": { "branch": "feat/ui0-c-contract-mapping", "sha": "b5410f35100838dbd520f2e09145b1ab87d1a02c", "status": "PASS", "repair_rounds": 0 },
+        "UI0-B": { "branch": "feat/ui0-b-mobile-feasibility", "sha": "035b333cd661b1e1136a641250c404ead7bff6c3", "status": "PASS", "repair_rounds": 0 },
+        "UI0-A": { "branch": "feat/ui0-a-chat-poc", "sha": "0ff6537eada48e32263f38896cab055a2d62b1c1", "status": "PASS", "repair_rounds": 1 }
       }
     },
     "1": { "branch": "integration/ui-wave1-ui-engine", "status": "PENDING" },
@@ -31,6 +37,10 @@
     "3": { "branch": "integration/ui-wave3-customization", "status": "PENDING" },
     "4": { "branch": "integration/ui-wave4-cross-platform", "status": "PENDING" }
   },
-  "external_gates": [],
+  "external_gates": [
+    "iOS native build/simulator/real device/signing (no Xcode on Windows)",
+    "Android native real device & release signing (no physical device connected)",
+    "Rust wasm32-unknown-unknown build (target/trunk/wasm-pack not installed)"
+  ],
   "final_verdict": null
 }
