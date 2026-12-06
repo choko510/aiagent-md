@@ -414,17 +414,6 @@ def register_development_routes(
                         Jsonb(initial_json),
                     ),
                 )
-                append_event(
-                    c,
-                    tenant_id=s.tenant_id,
-                    aggregate_type="task",
-                    aggregate_id=task_id,
-                    kind="dev.cycle.queued",
-                    payload={"cycleId": cycle_id, "projectId": project_id, "branch": branch},
-                    actor=s.actor,
-                    owner_user_id=s.user_id,
-                    task_id=task_id,
-                )
             return task_id, run_id, cycle_id
 
         try:
