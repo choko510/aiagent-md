@@ -3,12 +3,12 @@
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
   "db_schema_version": 52,
-  "current_wave": 2,
+  "current_wave": 3,
   "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "wave_status": {
     "wave-00": "CODE_ACCEPTED",
     "wave-01": "CODE_ACCEPTED",
-    "wave-02": "PENDING",
+    "wave-02": "CODE_ACCEPTED",
     "wave-03": "PENDING",
     "wave-04": "PENDING",
     "wave-05": "PENDING",
@@ -45,14 +45,14 @@
     "BE-05": "CODE_ACCEPTED",
     "BE-06": "CODE_ACCEPTED",
     "BE-07": "CODE_ACCEPTED",
-    "BE-08": "SPEC_ONLY",
-    "BE-09": "SPEC_ONLY",
-    "BE-10": "SPEC_ONLY",
-    "BE-11": "SPEC_ONLY",
-    "BE-12": "SPEC_ONLY",
-    "BE-13": "INTEGRATION_VERIFIED",
-    "BE-14": "PARTIAL",
-    "BE-15": "SPEC_ONLY",
+    "BE-08": "CODE_ACCEPTED",
+    "BE-09": "CODE_ACCEPTED",
+    "BE-10": "CODE_ACCEPTED",
+    "BE-11": "CODE_ACCEPTED",
+    "BE-12": "CODE_ACCEPTED",
+    "BE-13": "CODE_ACCEPTED",
+    "BE-14": "CODE_ACCEPTED",
+    "BE-15": "CODE_ACCEPTED",
     "BE-16": "SPEC_ONLY",
     "BE-17": "SPEC_ONLY",
     "BE-18": "PARTIAL",
@@ -394,7 +394,8 @@
   },
   "active_branches": [
     "integration/be-wave0-audit",
-    "integration/be-wave1-runtime"
+    "integration/be-wave1-runtime",
+    "integration/be-wave2-learning"
   ],
   "pull_requests": [],
   "review_findings": [],
@@ -431,7 +432,8 @@
     "docs/17-backend-completion/requirements-traceability.json",
     "docs/17-backend-completion/baseline/baseline-metrics.json",
     "docs/17-backend-completion/waves/wave-00.md",
-    "docs/17-backend-completion/waves/wave-01.md"
+    "docs/17-backend-completion/waves/wave-01.md",
+    "docs/17-backend-completion/waves/wave-02.md"
   ],
   "external_blockers": [
     {
