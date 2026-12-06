@@ -153,11 +153,11 @@ BEGIN
     EXECUTE format(
       'CREATE POLICY ui_spaces_tenant_isolation ON agent.%I TO aiagent_api '
       'USING (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid '
-      'AND (nullif(current_setting(''aiagent.owner_user_id'', true), '''') IS NULL '
-      'OR owner_user_id = nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid)) '
+      'AND nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid IS NOT NULL '
+      'AND owner_user_id = nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid) '
       'WITH CHECK (tenant_id = nullif(current_setting(''aiagent.tenant_id'', true), '''')::uuid '
-      'AND (nullif(current_setting(''aiagent.owner_user_id'', true), '''') IS NULL '
-      'OR owner_user_id = nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid))',
+      'AND nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid IS NOT NULL '
+      'AND owner_user_id = nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid)',
       t
     );
     EXECUTE format(

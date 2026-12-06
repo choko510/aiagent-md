@@ -569,7 +569,7 @@ class PostgresUiSpacesStore:
         rows = c.execute(
             "SELECT space_id, id FROM agent.ui_channels"
             " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-            " AND space_id = ANY(%s) AND is_default=true AND deleted_at IS NULL",
+            " AND space_id = ANY(%s::uuid[]) AND is_default=true AND deleted_at IS NULL",
             (s.tenant_id, s.user_id, s.workspace_id, space_ids),
         ).fetchall()
         return {str(r["space_id"]): str(r["id"]) for r in rows}
@@ -715,7 +715,7 @@ class PostgresUiSpacesStore:
                 cnt_rows = c.execute(
                     "SELECT space_id, count(*) AS cnt FROM agent.ui_channels"
                     " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-                    " AND space_id = ANY(%s) AND deleted_at IS NULL GROUP BY space_id",
+                    " AND space_id = ANY(%s::uuid[]) AND deleted_at IS NULL GROUP BY space_id",
                     (s.tenant_id, s.user_id, s.workspace_id, space_ids),
                 ).fetchall()
                 counts = {str(r["space_id"]): int(r["cnt"]) for r in cnt_rows}
@@ -1320,7 +1320,7 @@ class PostgresUiSpacesStore:
                 raise UiSpacesError("NOT_FOUND", 404)
             if message_ids:
                 owned_msgs = c.execute(
-                    "SELECT id FROM agent.ui_messages WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND id = ANY(%s)",
+                    "SELECT id FROM agent.ui_messages WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND id = ANY(%s::uuid[])",
                     (s.tenant_id, s.user_id, s.workspace_id, channel_id, message_ids),
                 ).fetchall()
                 if len(owned_msgs) != len(message_ids):
@@ -1331,15 +1331,44 @@ class PostgresUiSpacesStore:
                 (s.tenant_id, s.user_id, idempotency_key),
             ).fetchone()
             if existing is not None:
-                if str(existing["source_channel_id"]) != channel_id or str(existing["title"]) != title:
+                if (
+                    str(existing["source_channel_id"]) != channel_id
+                    or str(existing["title"]) != title
+                    or dict(existing.get("payload_json") or {}) != payload
+                ):
                     raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
                 return _proposal_dto(existing), True
-            row = c.execute(
-                "INSERT INTO agent.ui_space_proposals (id, tenant_id, owner_user_id, workspace_id, source_channel_id, idempotency_key, title, payload_json)"
-                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
-                " RETURNING id, source_channel_id, idempotency_key, title, payload_json, status, created_space_id, created_at, resolved_at",
-                (prop_id, s.tenant_id, s.user_id, s.workspace_id, channel_id, idempotency_key, title, Jsonb(payload)),
-            ).fetchone()
+            try:
+                row = c.execute(
+                    "INSERT INTO agent.ui_space_proposals (id, tenant_id, owner_user_id, workspace_id, source_channel_id, idempotency_key, title, payload_json)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
+                    " RETURNING id, source_channel_id, idempotency_key, title, payload_json, status, created_space_id, created_at, resolved_at",
+                    (
+                        prop_id,
+                        s.tenant_id,
+                        s.user_id,
+                        s.workspace_id,
+                        channel_id,
+                        idempotency_key,
+                        title,
+                        Jsonb(payload),
+                    ),
+                ).fetchone()
+            except IntegrityError:
+                existing = c.execute(
+                    "SELECT id, source_channel_id, idempotency_key, title, payload_json, status, created_space_id, created_at, resolved_at"
+                    " FROM agent.ui_space_proposals WHERE tenant_id=%s AND owner_user_id=%s AND idempotency_key=%s",
+                    (s.tenant_id, s.user_id, idempotency_key),
+                ).fetchone()
+                if existing is None:
+                    raise
+                if (
+                    str(existing["source_channel_id"]) != channel_id
+                    or str(existing["title"]) != title
+                    or dict(existing.get("payload_json") or {}) != payload
+                ):
+                    raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409) from None
+                return _proposal_dto(existing), True
             assert row is not None
             return _proposal_dto(row), False
 
@@ -1404,7 +1433,7 @@ class PostgresUiSpacesStore:
                 src_rows = c.execute(
                     "SELECT id, role, content, artifact_ids_json, ui_surface_json"
                     " FROM agent.ui_messages"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND id = ANY(%s)"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND id = ANY(%s::uuid[])"
                     " ORDER BY created_at ASC, id ASC",
                     (s.tenant_id, s.user_id, s.workspace_id, msg_ids),
                 ).fetchall()
@@ -1475,8 +1504,10 @@ class PostgresUiSpacesStore:
             origin_rows = c.execute(
                 "SELECT DISTINCT ON (m.task_id) m.task_id, m.space_id, m.channel_id, m.thread_id, sp.kind AS space_kind"
                 " FROM agent.ui_messages m"
-                " LEFT JOIN agent.ui_spaces sp ON sp.id=m.space_id"
+                " JOIN agent.ui_channels ch ON ch.id=m.channel_id"
+                " JOIN agent.ui_spaces sp ON sp.id=m.space_id"
                 " WHERE m.tenant_id=%s AND m.owner_user_id=%s AND m.workspace_id=%s AND m.task_id IS NOT NULL"
+                " AND sp.deleted_at IS NULL AND ch.deleted_at IS NULL"
                 " ORDER BY m.task_id, m.created_at DESC",
                 (s.tenant_id, s.user_id, s.workspace_id),
             ).fetchall()
@@ -1491,9 +1522,11 @@ class PostgresUiSpacesStore:
             }
 
             unknown_rows = c.execute(
-                "SELECT task_id, count(*) AS cnt FROM agent.tool_intents"
-                " WHERE tenant_id=%s AND status_code IN ('UNKNOWN','SENDING') GROUP BY task_id",
-                (s.tenant_id,),
+                "SELECT ti.task_id, count(*) AS cnt FROM agent.tool_intents ti"
+                " JOIN agent.tasks t ON t.tenant_id=ti.tenant_id AND t.id=ti.task_id"
+                " WHERE ti.tenant_id=%s AND t.owner_user_id=%s AND t.workspace_id=%s"
+                " AND ti.status_code IN ('UNKNOWN','SENDING') GROUP BY ti.task_id",
+                (s.tenant_id, s.user_id, s.workspace_id),
             ).fetchall()
             unknown_tasks = {str(r["task_id"]): int(r["cnt"]) for r in unknown_rows}
 
@@ -1547,7 +1580,13 @@ class PostgresUiSpacesStore:
         bounded = max(1, min(limit, 200))
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
-            msg_where = ["m.tenant_id=%s", "m.owner_user_id=%s", "m.workspace_id=%s", "sp.deleted_at IS NULL"]
+            msg_where = [
+                "m.tenant_id=%s",
+                "m.owner_user_id=%s",
+                "m.workspace_id=%s",
+                "sp.deleted_at IS NULL",
+                "ch.deleted_at IS NULL",
+            ]
             msg_params: list[Any] = [s.tenant_id, s.user_id, s.workspace_id]
             if scope_kind is not None and scope_id is not None:
                 self._verify_scope_target(c, s, scope_kind, scope_id)
@@ -1563,6 +1602,7 @@ class PostgresUiSpacesStore:
             msg_rows = c.execute(
                 "SELECT m.id, m.space_id, m.channel_id, m.thread_id, m.task_id, m.artifact_ids_json, sp.kind AS space_kind"
                 " FROM agent.ui_messages m"
+                " JOIN agent.ui_channels ch ON ch.id=m.channel_id"
                 " JOIN agent.ui_spaces sp ON sp.id=m.space_id"
                 f" WHERE {' AND '.join(msg_where)}",
                 tuple(msg_params),
@@ -1588,29 +1628,40 @@ class PostgresUiSpacesStore:
                     origin_by_task.setdefault(tid, origin)
                 for aid in mr.get("artifact_ids_json") or []:
                     if isinstance(aid, str):
-                        linked_artifact_ids.add(aid)
-                        origin_by_artifact.setdefault(aid, origin)
+                        try:
+                            norm_aid = str(uuid.UUID(aid)).lower()
+                        except ValueError:
+                            continue
+                        linked_artifact_ids.add(norm_aid)
+                        origin_by_artifact.setdefault(norm_aid, origin)
 
             if scope_kind is not None and not linked_artifact_ids and not linked_task_ids:
                 return []
 
             items: list[dict[str, Any]] = []
-            gen_rows = c.execute(
-                "SELECT id, task_id, run_id, format, mime_type, file_name, byte_length, status, created_at, expires_at"
-                " FROM agent.generated_artifacts"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-                " ORDER BY created_at DESC LIMIT %s",
-                (s.tenant_id, s.user_id, s.workspace_id, bounded),
-            ).fetchall()
+            art_id_list = sorted(linked_artifact_ids)
+            task_id_list = sorted(linked_task_ids)
+
+            if scope_kind is None:
+                gen_rows = c.execute(
+                    "SELECT id, task_id, run_id, format, mime_type, file_name, byte_length, status, created_at, expires_at"
+                    " FROM agent.generated_artifacts"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (s.tenant_id, s.user_id, s.workspace_id, bounded),
+                ).fetchall()
+            else:
+                gen_rows = c.execute(
+                    "SELECT id, task_id, run_id, format, mime_type, file_name, byte_length, status, created_at, expires_at"
+                    " FROM agent.generated_artifacts"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    " AND (id = ANY(%s::uuid[]) OR (task_id IS NOT NULL AND task_id = ANY(%s::uuid[])))"
+                    " ORDER BY created_at DESC LIMIT %s",
+                    (s.tenant_id, s.user_id, s.workspace_id, art_id_list, task_id_list, bounded),
+                ).fetchall()
             for r in gen_rows:
                 aid = str(r["id"])
                 task_id_val = str(r["task_id"]) if r.get("task_id") else None
-                if (
-                    scope_kind is not None
-                    and aid not in linked_artifact_ids
-                    and (task_id_val is None or task_id_val not in linked_task_ids)
-                ):
-                    continue
                 origin = (
                     origin_by_artifact.get(aid)
                     or (origin_by_task.get(task_id_val) if task_id_val else None)
@@ -1639,18 +1690,26 @@ class PostgresUiSpacesStore:
                     }
                 )
 
-            if linked_artifact_ids or scope_kind is None:
-                mmi_rows = c.execute(
-                    "SELECT id, original_filename, declared_media_type, detected_format, byte_length, quarantine_state, created_at, expires_at"
-                    " FROM agent.mmi_artifacts"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-                    " ORDER BY created_at DESC LIMIT %s",
-                    (s.tenant_id, s.user_id, s.workspace_id, bounded),
-                ).fetchall()
+            if scope_kind is None or art_id_list:
+                if scope_kind is None:
+                    mmi_rows = c.execute(
+                        "SELECT id, original_filename, declared_media_type, detected_format, byte_length, quarantine_state, created_at, expires_at"
+                        " FROM agent.mmi_artifacts"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " ORDER BY created_at DESC LIMIT %s",
+                        (s.tenant_id, s.user_id, s.workspace_id, bounded),
+                    ).fetchall()
+                else:
+                    mmi_rows = c.execute(
+                        "SELECT id, original_filename, declared_media_type, detected_format, byte_length, quarantine_state, created_at, expires_at"
+                        " FROM agent.mmi_artifacts"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " AND id = ANY(%s::uuid[])"
+                        " ORDER BY created_at DESC LIMIT %s",
+                        (s.tenant_id, s.user_id, s.workspace_id, art_id_list, bounded),
+                    ).fetchall()
                 for r in mmi_rows:
                     aid = str(r["id"])
-                    if scope_kind is not None and aid not in linked_artifact_ids:
-                        continue
                     origin = origin_by_artifact.get(aid) or {
                         "spaceId": None,
                         "channelId": None,
@@ -1675,17 +1734,25 @@ class PostgresUiSpacesStore:
                         }
                     )
 
-                wex_rows = c.execute(
-                    "SELECT id, provenance_kind, source_kind, base_url, status_code, content_type, byte_length, created_at"
-                    " FROM agent.web_extraction_artifacts"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
-                    " ORDER BY created_at DESC LIMIT %s",
-                    (s.tenant_id, s.user_id, s.workspace_id, bounded),
-                ).fetchall()
+                if scope_kind is None:
+                    wex_rows = c.execute(
+                        "SELECT id, provenance_kind, source_kind, base_url, status_code, content_type, byte_length, created_at"
+                        " FROM agent.web_extraction_artifacts"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " ORDER BY created_at DESC LIMIT %s",
+                        (s.tenant_id, s.user_id, s.workspace_id, bounded),
+                    ).fetchall()
+                else:
+                    wex_rows = c.execute(
+                        "SELECT id, provenance_kind, source_kind, base_url, status_code, content_type, byte_length, created_at"
+                        " FROM agent.web_extraction_artifacts"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " AND id = ANY(%s::uuid[])"
+                        " ORDER BY created_at DESC LIMIT %s",
+                        (s.tenant_id, s.user_id, s.workspace_id, art_id_list, bounded),
+                    ).fetchall()
                 for r in wex_rows:
                     aid = str(r["id"])
-                    if scope_kind is not None and aid not in linked_artifact_ids:
-                        continue
                     origin = origin_by_artifact.get(aid) or {
                         "spaceId": None,
                         "channelId": None,
@@ -2506,7 +2573,11 @@ class InMemoryUiSpacesStore:
                 and existing["owner_user_id"] == s.user_id
                 and existing["idempotency_key"] == idempotency_key
             ):
-                if existing["source_channel_id"] != channel_id or existing["title"] != title:
+                if (
+                    existing["source_channel_id"] != channel_id
+                    or existing["title"] != title
+                    or dict(existing.get("payload_json") or {}) != payload
+                ):
                     raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
                 return _proposal_dto(existing), True
         pid = uuid7()
@@ -2621,8 +2692,11 @@ class InMemoryUiSpacesStore:
             tid = str(m["task_id"])
             if tid not in origin_by_task:
                 sp = self.spaces.get(m["space_id"])
+                ch = self.channels.get(m["channel_id"])
+                if sp is None or ch is None or sp["deleted_at"] is not None or ch["deleted_at"] is not None:
+                    continue
                 origin_by_task[tid] = _origin_from_space_kind(
-                    str(sp["kind"]) if sp else None,
+                    str(sp["kind"]),
                     str(m["space_id"]),
                     str(m["channel_id"]),
                     str(m["thread_id"]) if m.get("thread_id") else None,
@@ -2880,6 +2954,8 @@ def build_ui_spaces_router(
         if dispatch_task:
             if not content:
                 raise HTTPException(422, detail={"error": "CONTENT_REQUIRED_FOR_DISPATCH"})
+            if len(content) > 20000:
+                raise HTTPException(422, detail={"error": "CONTENT_TOO_LONG_FOR_DISPATCH"})
             task_id, run_id, dispatch_error = await _dispatch_message_task(
                 s,
                 channel_id=channel_id,

@@ -390,6 +390,21 @@ def test_space_proposal_accept_idempotency_no_run_duplication_and_dismiss() -> N
         assert "taskId" not in prop["payload"]
         assert "runs" not in prop["payload"]
 
+        # Idempotent replay on create_proposal with mismatched payload -> 409
+        assert (
+            client.post(
+                f"/v1/ui/channels/{ch_id}/proposals",
+                headers=h_a,
+                json={
+                    "idempotencyKey": "promote-space-1",
+                    "title": "Research Space",
+                    "description": "Tampered",
+                    "messageIds": [m1["id"]],
+                },
+            ).status_code
+            == 409
+        )
+
         # Accept proposal
         acc1 = client.post(f"/v1/ui/proposals/{prop['id']}/accept", headers=h_a)
         assert acc1.status_code == 200
@@ -535,6 +550,15 @@ def test_message_ui_ir_validation_idempotency_and_model_allowlist_dispatch() -> 
         assert body_err["message"]["runId"] is None
         assert body_err["taskDispatchError"] is not None
         assert body_err["taskDispatchError"]["code"] in ("FORBIDDEN", "TASK_DISPATCH_UNAVAILABLE")
+
+        # Content > 20000 when dispatchTask=True must be rejected upfront with 422
+        r_long = client_unwired.post(
+            f"/v1/ui/channels/{ch2}/messages",
+            headers=h2,
+            json={"content": "x" * 20001, "dispatchTask": True},
+        )
+        assert r_long.status_code == 422
+        assert r_long.json()["detail"]["error"] == "CONTENT_TOO_LONG_FOR_DISPATCH"
 
 
 def test_activity_and_artifacts_projections_watch_vs_run_unknown_and_badges() -> None:
@@ -857,6 +881,7 @@ def test_migration_0053_structure_rls_and_down_order() -> None:
     assert "ENABLE ROW LEVEL SECURITY" in up_sql
     assert "FORCE ROW LEVEL SECURITY" in up_sql
     assert "aiagent.owner_user_id" in up_sql
+    assert "nullif(current_setting(''aiagent.owner_user_id'', true), '''')::uuid IS NOT NULL" in up_sql
     assert "TO aiagent_api" in up_sql
     assert "FOR SELECT TO aiagent_ops" in up_sql
     assert "GRANT SELECT, INSERT, UPDATE, DELETE ON agent.ui_spaces" in up_sql
