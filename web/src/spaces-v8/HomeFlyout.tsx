@@ -199,7 +199,7 @@ export default function HomeFlyout({
         data-testid="v8-home-flyout"
         onMouseEnter={onPointerEnterPanel}
         onMouseLeave={() => {
-          if (deleteTarget !== null || renamingChatId !== null) return;
+          if (deleteTarget !== null || renamingChatId !== null || menuChatId !== null) return;
           onPointerLeavePanel();
         }}
       >

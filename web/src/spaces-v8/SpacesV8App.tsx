@@ -232,6 +232,9 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const includeArchivedChatsRef = useRef(includeArchivedChats);
   includeArchivedChatsRef.current = includeArchivedChats;
   const chatsFetchSeqRef = useRef(0);
+  const activeChannelIdRef = useRef<string | null>(location.channelId);
+  activeChannelIdRef.current = location.channelId;
+  const messagesFetchSeqRef = useRef(0);
 
   // Modals / Drawers / Mobile touch swipe
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
@@ -260,6 +263,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   // Complete cache/draft/state/SSE/ObjectURL purge on logout or account/tenant/workspace switch (V8-T12)
   const purgeAllClientState = useCallback(() => {
     authEpochRef.current += 1;
+    chatsFetchSeqRef.current += 1;
+    messagesFetchSeqRef.current += 1;
     deepLinkAppliedRef.current = false;
     for (const ctrl of uploadAbortRef.current.values()) {
       ctrl.abort();
@@ -499,6 +504,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   useEffect(() => {
     if (!session?.authenticated) return;
     const myEpoch = authEpochRef.current;
+    const initialChatSeq = ++chatsFetchSeqRef.current;
     (async () => {
       try {
         const [chatList, spaceList, actRes, modelRes] = await Promise.all([
@@ -508,7 +514,9 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           fetchAllowedModels(apiFetch).catch(() => null),
         ]);
         if (authEpochRef.current !== myEpoch) return;
-        setChats(chatList);
+        if (chatsFetchSeqRef.current === initialChatSeq) {
+          setChats(chatList);
+        }
         setSpaces(spaceList);
         if (actRes) setBadgeCounts(actRes.badgeCounts);
         if (modelRes) {
@@ -601,21 +609,40 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   // Load channel messages when active channel changes
   const refreshMessages = useCallback(async () => {
     if (!sessionRef.current?.authenticated || !location.channelId) {
+      messagesFetchSeqRef.current += 1;
       setMessages([]);
+      setMessagesLoading(false);
       return;
     }
     const myEpoch = authEpochRef.current;
     const targetChannelId = location.channelId;
+    const seq = ++messagesFetchSeqRef.current;
     setMessagesLoading(true);
     try {
       const items = await listChannelMessages(apiFetch, targetChannelId);
-      if (authEpochRef.current !== myEpoch) return;
+      if (
+        authEpochRef.current !== myEpoch ||
+        messagesFetchSeqRef.current !== seq ||
+        activeChannelIdRef.current !== targetChannelId
+      ) {
+        return;
+      }
       setMessages(items);
     } catch (err) {
-      if (authEpochRef.current !== myEpoch) return;
+      if (
+        authEpochRef.current !== myEpoch ||
+        messagesFetchSeqRef.current !== seq ||
+        activeChannelIdRef.current !== targetChannelId
+      ) {
+        return;
+      }
       setBannerMsg(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
     } finally {
-      if (authEpochRef.current === myEpoch) {
+      if (
+        authEpochRef.current === myEpoch &&
+        messagesFetchSeqRef.current === seq &&
+        activeChannelIdRef.current === targetChannelId
+      ) {
         setMessagesLoading(false);
       }
     }
@@ -623,7 +650,9 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
   useEffect(() => {
     if (!session?.authenticated || !location.channelId) {
+      messagesFetchSeqRef.current += 1;
       setMessages([]);
+      setMessagesLoading(false);
       return;
     }
     void refreshMessages();
@@ -858,6 +887,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setSendingMessage(true);
     setBannerMsg(null);
     const sourceKey = draftKey;
+    const myEpoch = authEpochRef.current;
 
     try {
       let targetChannelId = location.channelId;
@@ -866,6 +896,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         const created = await createChat(apiFetch, {
           title: (content || "新しいチャット").slice(0, 40),
         });
+        if (authEpochRef.current !== myEpoch) return;
         createdChat = created;
         targetChannelId = created.defaultChannelId;
         setChats((prev) => [created, ...prev]);
@@ -881,6 +912,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         artifactIds: uploadedArtifactIds,
         dispatchTask: true,
       });
+      if (authEpochRef.current !== myEpoch) return;
 
       setDraftsMap((prev) => ({ ...prev, [sourceKey]: "" }));
       setAttachmentsByTarget((prev) => ({ ...prev, [sourceKey]: [] }));
@@ -891,11 +923,19 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         setActiveTaskId(res.message.taskId);
       }
 
+      const msgFetchSeq = ++messagesFetchSeqRef.current;
       const msgs = await listChannelMessages(apiFetch, targetChannelId);
+      if (authEpochRef.current !== myEpoch) return;
       if (createdChat) {
+        activeChannelIdRef.current = targetChannelId;
         setLocation({ mode: "home", chatId: createdChat.id, channelId: targetChannelId });
       }
-      setMessages(msgs);
+      if (
+        messagesFetchSeqRef.current === msgFetchSeq &&
+        activeChannelIdRef.current === targetChannelId
+      ) {
+        setMessages(msgs);
+      }
       void refreshActivityBadges();
       setRightPanelRefreshSeq((s) => s + 1);
     } catch (err) {
@@ -1352,6 +1392,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
               type="button"
               className="v8-chan-row"
               onClick={() => {
+                setActivityOpen(false);
                 clearScopedTransientSelections();
                 setLocation({ mode: "home", chatId: null, channelId: null });
                 setMobileNavOpen(false);
@@ -1359,20 +1400,23 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
             >
               ＋ 新しいチャット
             </button>
-            {chats.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                className={`v8-chan-row ${location.chatId === c.id ? "selected" : ""}`}
-                onClick={() => {
-                  clearScopedTransientSelections();
-                  setLocation({ mode: "home", chatId: c.id, channelId: c.defaultChannelId });
-                  setMobileNavOpen(false);
-                }}
-              >
-                {c.title}
-              </button>
-            ))}
+            {chats
+              .filter((c) => includeArchivedChats || !c.archived)
+              .map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`v8-chan-row ${location.chatId === c.id ? "selected" : ""}`}
+                  onClick={() => {
+                    setActivityOpen(false);
+                    clearScopedTransientSelections();
+                    setLocation({ mode: "home", chatId: c.id, channelId: c.defaultChannelId });
+                    setMobileNavOpen(false);
+                  }}
+                >
+                  {c.title}
+                </button>
+              ))}
           </div>
         </nav>
       )}
