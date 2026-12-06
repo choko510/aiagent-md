@@ -855,10 +855,23 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 monkeypatch.setenv("AIAGENT_MODEL", "fake-gateway")
 
                 worker, worker_db, worker_rt = build_runtime_worker_from_env(dev_boundary_factory=_boundary_factory)
+                handle_results: list[tuple[str, str]] = []
+                orig_handle = worker.handle
+
+                async def _tracked_handle(job: Any) -> str:
+                    res = await orig_handle(job)
+                    handle_results.append((str(job.id), str(res)))
+                    return res
+
+                worker.handle = _tracked_handle  # type: ignore[method-assign]
                 await worker_rt.launch()
                 try:
                     done = await worker.run(asyncio.Event(), max_jobs=50, idle_exit=True)
-                    return done, getattr(worker_rt.dev_runner, "last_outcome", None)
+                    return done, {
+                        "last_outcome": getattr(worker_rt.dev_runner, "last_outcome", None),
+                        "dev_runner_wired": worker_rt.dev_runner is not None,
+                        "handle_results": handle_results,
+                    }
                 finally:
                     await worker_rt.close()
                     worker_db.close()
@@ -869,7 +882,10 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         assert relayed >= 1
         jobs_done, last_outcome = asyncio.run(_run_worker_once())
         assert jobs_done >= 1
-        assert last_outcome is None, f"DevelopmentCycleRunner failed: {last_outcome}"
+        assert last_outcome["last_outcome"] is None, f"DevelopmentCycleRunner failed: {last_outcome}"
+        assert fake_provider.stages_called, (
+            f"No model calls; diag={last_outcome}, task={client.get(f'/v1/tasks/{task_id}', headers=hdr).json()}"
+        )
 
         # Verify 11 authenticated ModelGateway RPC calls (3 proposals -> build -> 3 reviews -> repair -> 3 reviews)
         assert fake_provider.stages_called == [

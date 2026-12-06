@@ -725,19 +725,26 @@ class DevelopmentCycleRunner:
         try:
             outcome = await asyncio.to_thread(self._execute_sync, claim, dev_cycle)
         except EffectUnknown as exc:
-            return SegmentOutcome("UNKNOWN_EFFECT", detail=str(exc)[:60] or "DEVELOPMENT_EFFECT_UNKNOWN")
+            self.last_outcome = SegmentOutcome("UNKNOWN_EFFECT", detail=str(exc)[:60] or "DEVELOPMENT_EFFECT_UNKNOWN")
+            return self.last_outcome
         except StaleReference as exc:
-            return SegmentOutcome("STALEGOAL", detail=str(exc)[:60] or "STALE_REFERENCE")
+            self.last_outcome = SegmentOutcome("STALEGOAL", detail=str(exc)[:60] or "STALE_REFERENCE")
+            return self.last_outcome
         except ScopeDenied as exc:
-            return SegmentOutcome("REVOKED", detail=str(exc)[:60] or "SCOPE_DENIED")
+            self.last_outcome = SegmentOutcome("REVOKED", detail=str(exc)[:60] or "SCOPE_DENIED")
+            return self.last_outcome
         except control.Cancelled:
-            return SegmentOutcome("CANCELLED", detail="CANCELLED")
+            self.last_outcome = SegmentOutcome("CANCELLED", detail="CANCELLED")
+            return self.last_outcome
         except control.Paused:
-            return SegmentOutcome("PAUSED", detail="PAUSED")
+            self.last_outcome = SegmentOutcome("PAUSED", detail="PAUSED")
+            return self.last_outcome
         except control.FencedOut:
-            return SegmentOutcome("FENCEDOUT", detail="FENCED")
+            self.last_outcome = SegmentOutcome("FENCEDOUT", detail="FENCED")
+            return self.last_outcome
         except control.StaleGoal:
-            return SegmentOutcome("STALEGOAL", detail="STALE_GOAL")
+            self.last_outcome = SegmentOutcome("STALEGOAL", detail="STALE_GOAL")
+            return self.last_outcome
         except Exception as exc:  # noqa: BLE001
             self.last_outcome = SegmentOutcome("ERROR", detail=f"{type(exc).__name__}:{exc}")
             return self.last_outcome
