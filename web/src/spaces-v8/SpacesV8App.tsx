@@ -264,6 +264,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const [studioReleases, setStudioReleases] = useState<StudioReleaseDto[]>([]);
   const [studioSafeModeOverride, setStudioSafeModeOverride] = useState(false);
   const [emergencyStudioDisabled, setEmergencyStudioDisabled] = useState(false);
+  const [studioRecoveryBanner, setStudioRecoveryBanner] = useState<string | null>(null);
   const quarantinedReportedRef = useRef<Set<string>>(new Set());
   const lastCompletedRenderRef = useRef<string | null>(null);
   const [consoleDrawerOpen, setConsoleDrawerOpen] = useState(false);
@@ -337,6 +338,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setStudioReleases([]);
     setStudioSafeModeOverride(false);
     setEmergencyStudioDisabled(false);
+    setStudioRecoveryBanner(null);
     quarantinedReportedRef.current.clear();
     lastCompletedRenderRef.current = null;
     clearStudioLkgStorage();
@@ -474,6 +476,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       });
       setStudioSafeModeOverride(false);
       setEmergencyStudioDisabled(false);
+      setStudioRecoveryBanner(null);
       setSafeSession((prev) => ({
         ...prev,
         safeMode: false,
@@ -503,6 +506,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     lastCompletedRenderRef.current = null;
     setStudioSafeModeOverride(false);
     setEmergencyStudioDisabled(true);
+    setStudioRecoveryBanner(null);
     setSafeSession(reset);
     setEmergencyStopped(false);
   }, [a11yPrefs]);
@@ -707,7 +711,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       studioSafeModeOverride ||
       (!emergencyStudioDisabled && studioThemeReconciled?.safeMode),
   );
-  const effectiveRecoveryBanner = studioThemeReconciled?.banner ?? safeSession.recoveryBanner;
+  const effectiveRecoveryBanner =
+    studioThemeReconciled?.banner ?? studioRecoveryBanner ?? safeSession.recoveryBanner;
 
   const handleCycleTheme = useCallback(() => {
     const curTheme = effectiveThemeResult.theme;
@@ -720,6 +725,12 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       handleSelectTheme(next.id as BuiltInThemeId);
     }
   }, [effectiveThemeResult.theme, handleSelectTheme]);
+
+  useEffect(() => {
+    if (studioThemeReconciled?.banner) {
+      setStudioRecoveryBanner(studioThemeReconciled.banner);
+    }
+  }, [studioThemeReconciled?.banner]);
 
   useEffect(() => {
     if (!session?.authenticated || !studioThemeReconciled?.quarantinedReleaseId) return;
@@ -757,15 +768,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       return;
     }
     const activeRelId = studioThemeReconciled.activeReleaseId;
-    if (lastCompletedRenderRef.current === activeRelId) return;
     lastCompletedRenderRef.current = activeRelId;
     markStudioRenderCompleted(activeRelId);
   }, [
     session?.authenticated,
     effectiveSafeMode,
     emergencyStudioDisabled,
-    studioThemeReconciled?.activeReleaseId,
-    studioThemeReconciled?.quarantinedReleaseId,
+    studioThemeReconciled,
   ]);
 
   const handleQuarantineWidget = useCallback(
