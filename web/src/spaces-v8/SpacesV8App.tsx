@@ -68,6 +68,7 @@ import HomeFlyout from "./HomeFlyout";
 import MessageFeed from "./MessageFeed";
 import SettingsModal from "./SettingsModal";
 import CustomizationStudioModal from "./studio/CustomizationStudioModal";
+import type { ApplyStudioThemeResult } from "./studio/componentContracts";
 import type { StudioReleaseDto, StudioStateResponse } from "./studio/contracts";
 import {
   clearStudioLkgStorage,
@@ -266,7 +267,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const [emergencyStudioDisabled, setEmergencyStudioDisabled] = useState(false);
   const [studioRecoveryBanner, setStudioRecoveryBanner] = useState<string | null>(null);
   const quarantinedReportedRef = useRef<Set<string>>(new Set());
-  const lastCompletedRenderRef = useRef<string | null>(null);
+  const lastReconciledSigRef = useRef<string | null>(null);
+  const [studioThemeReconciled, setStudioThemeReconciled] = useState<ApplyStudioThemeResult | null>(null);
   const [consoleDrawerOpen, setConsoleDrawerOpen] = useState(false);
   const [consoleTarget, setConsoleTarget] = useState<ConsoleToolTarget>("tasks");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -340,7 +342,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setEmergencyStudioDisabled(false);
     setStudioRecoveryBanner(null);
     quarantinedReportedRef.current.clear();
-    lastCompletedRenderRef.current = null;
+    lastReconciledSigRef.current = null;
+    setStudioThemeReconciled(null);
     clearStudioLkgStorage();
     setConsoleDrawerOpen(false);
     setMobileNavOpen(false);
@@ -503,7 +506,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const handleEmergencyReset = useCallback(() => {
     const reset = performEmergencyReset({ accessibility: a11yPrefs });
     clearStudioLkgStorage();
-    lastCompletedRenderRef.current = null;
+    lastReconciledSigRef.current = null;
     setStudioSafeModeOverride(false);
     setEmergencyStudioDisabled(true);
     setStudioRecoveryBanner(null);
@@ -681,9 +684,31 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     ? safeSession.themeResult.theme.id
     : DEFAULT_THEME_ID;
 
-  const studioThemeReconciled = useMemo(() => {
-    if (!session?.authenticated || !studioState) return null;
-    return reconcileStudioThemeActivation({
+  useEffect(() => {
+    if (!session?.authenticated || !studioState) {
+      lastReconciledSigRef.current = null;
+      setStudioThemeReconciled(null);
+      return;
+    }
+    const sig = JSON.stringify([
+      authEpoch,
+      session.tenantId,
+      session.userId,
+      session.workspaceId,
+      studioState.activeThemeRelease?.id ?? null,
+      studioState.activeThemeRelease?.status ?? null,
+      studioState.activeThemeRelease?.artifactSha256 ?? null,
+      studioState.lkgThemeRelease?.id ?? null,
+      studioState.revocationEpoch,
+      builtInThemeId,
+      a11yPrefs,
+      safeSession.safeMode,
+      studioSafeModeOverride,
+      emergencyStudioDisabled,
+    ]);
+    if (lastReconciledSigRef.current === sig) return;
+    lastReconciledSigRef.current = sig;
+    const nextReconciled = reconcileStudioThemeActivation({
       studioState: {
         activeThemeRelease: studioState.activeThemeRelease,
         lkgThemeRelease: studioState.lkgThemeRelease,
@@ -693,8 +718,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       accessibility: a11yPrefs,
       forceSafeMode: safeSession.safeMode || studioSafeModeOverride || emergencyStudioDisabled,
     });
+    setStudioThemeReconciled(nextReconciled);
   }, [
+    authEpoch,
     session?.authenticated,
+    session?.tenantId,
+    session?.userId,
+    session?.workspaceId,
     studioState,
     builtInThemeId,
     a11yPrefs,
@@ -768,7 +798,6 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       return;
     }
     const activeRelId = studioThemeReconciled.activeReleaseId;
-    lastCompletedRenderRef.current = activeRelId;
     markStudioRenderCompleted(activeRelId);
   }, [
     session?.authenticated,
@@ -2007,6 +2036,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
       {/* Collapsible 4-tab + Extensions Right Panel */}
       <WorkspaceRightPanel
+        key={`right-panel-${authEpoch}:${session?.tenantId ?? ""}:${session?.userId ?? ""}:${session?.workspaceId ?? ""}`}
         open={Boolean(session?.authenticated) && rightPanelOpen}
         activeTab={rightPanelTab}
         authenticated={Boolean(session?.authenticated)}

@@ -24,7 +24,8 @@ export interface StudioDraftDto {
   readonly repairAttempts: number;
   readonly errorLog: readonly string[];
   readonly candidateArtifact: Record<string, unknown>;
-  readonly requestedCapabilities: readonly string[];
+  readonly capabilityRequests?: readonly string[];
+  readonly requestedCapabilities?: readonly string[];
   readonly artifactSha256: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -128,7 +129,7 @@ export interface StudioSpaceProposalResponse {
 }
 
 export interface StudioExportBundle {
-  readonly schemaVersion: "1.0";
+  readonly schemaVersion: number | string;
   readonly packageKind: StudioReleaseKind | string;
   readonly extensionId: string;
   readonly version: string;

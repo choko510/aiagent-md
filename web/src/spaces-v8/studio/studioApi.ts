@@ -96,7 +96,7 @@ export async function activateStudioRelease(
   api: ApiClient,
   releaseId: string,
   body?: { expectedArtifactSha256?: string },
-): Promise<{ release: StudioReleaseDto; install: StudioInstallSlotDto }> {
+): Promise<{ activeRelease: StudioReleaseDto; install: StudioInstallSlotDto }> {
   return api<{ release: StudioReleaseDto; install: StudioInstallSlotDto }>(
     `/v1/ui/studio/releases/${encodeURIComponent(releaseId)}/activate`,
     {
@@ -122,9 +122,10 @@ export async function quarantineStudioRelease(
   releaseId: string,
   body?: { faultCode?: string; reason?: string },
 ): Promise<{
-  quarantinedRelease: StudioReleaseDto;
+  release: StudioReleaseDto;
   restoredRelease: StudioReleaseDto | null;
   fallbackToBuiltin: boolean;
+  install?: StudioInstallSlotDto;
 }> {
   return api(`/v1/ui/studio/releases/${encodeURIComponent(releaseId)}/quarantine`, {
     method: "POST",
@@ -151,7 +152,7 @@ export async function rollbackStudioRelease(
     targetReleaseId?: string | null;
     expectedArtifactSha256?: string;
   },
-): Promise<{ release: StudioReleaseDto; install: StudioInstallSlotDto }> {
+): Promise<{ activeRelease: StudioReleaseDto; install: StudioInstallSlotDto }> {
   return api("/v1/ui/studio/rollback", {
     method: "POST",
     body: JSON.stringify(body),
