@@ -858,7 +858,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 await worker_rt.launch()
                 try:
                     done = await worker.run(asyncio.Event(), max_jobs=50, idle_exit=True)
-                    return done, getattr(worker_rt.dev_runner, 'last_outcome', None)
+                    return done, getattr(worker_rt.dev_runner, "last_outcome", None)
                 finally:
                     await worker_rt.close()
                     worker_db.close()
@@ -869,7 +869,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         assert relayed >= 1
         jobs_done, last_outcome = asyncio.run(_run_worker_once())
         assert jobs_done >= 1
-        assert last_outcome is None, f'DevelopmentCycleRunner failed: {last_outcome}'
+        assert last_outcome is None, f"DevelopmentCycleRunner failed: {last_outcome}"
 
         # Verify 11 authenticated ModelGateway RPC calls (3 proposals -> build -> 3 reviews -> repair -> 3 reviews)
         assert fake_provider.stages_called == [
