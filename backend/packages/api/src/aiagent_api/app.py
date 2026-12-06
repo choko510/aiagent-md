@@ -66,6 +66,7 @@ from aiagent_api.intelligence_routes import build_intelligence_router
 from aiagent_api.model_routes import build_model_router, fetch_model_catalog, query_task_usage, validate_requested_model
 from aiagent_api.multimodal_api import build_router, production_gate
 from aiagent_api.system_status import build_system_status
+from aiagent_api.ui_spaces_routes import build_ui_spaces_router
 
 from .browser_observe_routes import (
     BrowserObserveHub,
@@ -503,6 +504,8 @@ def create_app(
     allow_marketplace_loopback_for_tests: bool = False,
     resource_governor: ResourceGovernor | None = None,
     model_catalog_provider: Any = None,
+    ui_spaces_store: Any = None,
+    ui_task_dispatcher: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
@@ -682,6 +685,15 @@ def create_app(
             get_db,
             scope,
             model_catalog_provider=model_catalog_provider,
+        )
+    )
+    app.include_router(
+        build_ui_spaces_router(
+            get_db,
+            scope,
+            store=ui_spaces_store,
+            model_catalog_provider=model_catalog_provider,
+            task_dispatcher=ui_task_dispatcher,
         )
     )
 
