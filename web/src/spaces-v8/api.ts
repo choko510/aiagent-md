@@ -229,9 +229,11 @@ export async function acceptSpaceProposal(
   proposalId: string,
 ): Promise<{
   proposal: UiProposalDto;
-  space: UiSpaceDto;
-  defaultChannel: UiChannelDto;
-  copiedMessageCount: number;
+  space: UiSpaceDto | null;
+  createdSpaceId?: string;
+  defaultChannelId?: string | null;
+  defaultChannel?: UiChannelDto;
+  copiedMessageCount?: number;
   idempotentReplay: boolean;
 }> {
   return api(`/v1/ui/proposals/${encodeURIComponent(proposalId)}/accept`, { method: "POST" });

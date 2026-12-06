@@ -1395,23 +1395,88 @@ def test_v8_e2e_ui2b_integrated_flows() -> None:
                 await page.get_by_test_id(f"v8-chat-pin-{first_chat_id}").click()
                 await page.get_by_test_id(f"v8-flyout-pin-{first_chat_id}").wait_for(timeout=5000)
 
-                # V8-T04: Draft isolation when switching to Space (immediate main channel)
-                await page.keyboard.press("Escape")
+                await page.get_by_test_id(f"v8-flyout-chat-menu-btn-{first_chat_id}").click()
+                await page.get_by_test_id(f"v8-chat-rename-{first_chat_id}").click()
+                await page.get_by_test_id(f"v8-chat-rename-input-{first_chat_id}").fill("Renamed Personal Chat")
+                await page.get_by_test_id(f"v8-chat-rename-save-{first_chat_id}").click()
+                await page.get_by_test_id(f"v8-chat-rename-input-{first_chat_id}").wait_for(
+                    state="detached", timeout=5000
+                )
+                await page.get_by_test_id("v8-flyout-search").fill("")
+                await (
+                    page.get_by_test_id(f"v8-flyout-chat-{first_chat_id}")
+                    .get_by_text("Renamed Personal Chat")
+                    .wait_for(timeout=5000)
+                )
+
+                # Create a disposable chat to test archive & delete confirmation
+                await page.get_by_test_id("v8-new-chat").click()
+                await composer_input.fill("Temp Chat To Delete")
+                await page.get_by_test_id("v8-composer-send").click()
+                await page.get_by_test_id("v8-feed").get_by_text("Temp Chat To Delete").wait_for(timeout=10000)
+                temp_chat_id = next(
+                    str(c["id"])
+                    for c in state["store"].spaces.values()
+                    if c["kind"] == "personal" and str(c["name"]).startswith("Temp Chat")
+                )
+                await home_btn.click()
+                await page.get_by_test_id(f"v8-flyout-chat-menu-btn-{temp_chat_id}").click()
+                await page.get_by_test_id(f"v8-chat-archive-{temp_chat_id}").click()
+                await page.get_by_test_id("v8-flyout-archived-toggle").click()
+                await page.get_by_test_id(f"v8-flyout-arch-{temp_chat_id}").wait_for(timeout=5000)
+                await page.get_by_test_id(f"v8-flyout-chat-menu-btn-{temp_chat_id}").click()
+                await page.get_by_test_id(f"v8-chat-delete-{temp_chat_id}").click()
+                await page.get_by_test_id("v8-delete-chat-dialog").wait_for(timeout=5000)
+                await page.get_by_test_id("v8-delete-chat-confirm").click()
+                await page.get_by_test_id(f"v8-flyout-item-{temp_chat_id}").wait_for(state="detached", timeout=5000)
+                assert await page.get_by_test_id(f"v8-flyout-item-{temp_chat_id}").count() == 0
+
+                # Switch back to Renamed Personal Chat & verify strict per-target draft preservation (V8-T04 / V8-T08)
+                await page.get_by_test_id(f"v8-flyout-chat-{first_chat_id}").click()
+                await page.get_by_test_id("v8-feed").get_by_text("First personal chat task").wait_for(timeout=5000)
                 await composer_input.fill("Unsent Home Draft")
                 await page.get_by_test_id(f"v8-rail-space-{ids['space_id']}").click()
                 await page.get_by_test_id("v8-channels").wait_for(timeout=10000)
                 assert await composer_input.input_value() == ""
                 await composer_input.fill("Unsent Space Draft")
+                # Return to the exact personal chat and assert strict draft restore
                 await page.get_by_test_id("v8-rail-home").click()
-                assert await composer_input.input_value() in ("Unsent Home Draft", "")
-
-                # V8-T05 & V8-T06: Space channels, MessageFeed branch thread + proposal accept
+                await page.get_by_test_id("v8-rail-home").click()
+                await page.get_by_test_id(f"v8-flyout-chat-{first_chat_id}").click()
+                assert await composer_input.input_value() == "Unsent Home Draft"
+                # Switch back to Space and assert Space draft is strictly preserved too
                 await page.get_by_test_id(f"v8-rail-space-{ids['space_id']}").click()
                 await page.get_by_test_id("v8-channels").wait_for(timeout=10000)
+                assert await composer_input.input_value() == "Unsent Space Draft"
+                await composer_input.fill("")
+
+                # V8-T05 & V8-T06: Space channels, MessageFeed branch thread + Space proposal accept
                 await page.get_by_test_id("v8-create-channel-toggle").click()
                 await page.get_by_test_id("v8-create-channel-input").fill("雪・道路状況")
                 await page.get_by_test_id("v8-create-channel-submit").click()
                 await page.get_by_test_id("v8-channels").get_by_text("雪・道路状況").wait_for(timeout=5000)
+
+                # Switch to personal chat message, propose Space, and accept proposal -> creates new Space without copying Runs
+                await page.get_by_test_id("v8-rail-home").click()
+                await page.get_by_test_id("v8-rail-home").click()
+                await page.get_by_test_id(f"v8-flyout-chat-{first_chat_id}").click()
+                first_msg_id = next(
+                    str(m["id"])
+                    for m in state["store"].messages.values()
+                    if "First personal chat task" in str(m["content"])
+                )
+                await page.get_by_test_id(f"v8-msg-branch-thread-{first_msg_id}").click()
+                await page.get_by_test_id("workspace-right-panel").wait_for(timeout=5000)
+                await page.get_by_test_id("right-panel-close-btn").click()
+                await page.get_by_test_id(f"v8-msg-propose-space-{first_msg_id}").click()
+                await page.get_by_test_id("v8-proposals").wait_for(timeout=5000)
+                prop_id = next(iter(state["store"].proposals.keys()))
+                await page.get_by_test_id(f"v8-proposal-accept-{prop_id}").click()
+                await page.get_by_test_id("v8-channels").wait_for(timeout=10000)
+                assert state["store"].proposals[prop_id]["status"] == "accepted"
+
+                await page.get_by_test_id(f"v8-rail-space-{ids['space_id']}").click()
+                await page.get_by_test_id("v8-channels").wait_for(timeout=10000)
 
                 # V8-T07: Japanese IME composition Enter guard + Multimodal chunk upload
                 cdp = await context.new_cdp_session(page)
@@ -1465,7 +1530,30 @@ def test_v8_e2e_ui2b_integrated_flows() -> None:
                     assert overflow is False
                     await mpage.get_by_test_id("v8-mobile-nav-toggle").click()
                     await mpage.get_by_test_id("v8-channels-home-mobile").wait_for(timeout=5000)
+                    assert (
+                        await mpage.evaluate(
+                            "document.documentElement.scrollWidth > document.documentElement.clientWidth"
+                        )
+                    ) is False
                     await mpage.get_by_test_id("v8-close-nav").click()
+                    await mpage.get_by_test_id("v8-mobile-nav-toggle").click()
+                    await mpage.get_by_test_id(f"v8-rail-space-{ids['space_id']}").click()
+                    await mpage.get_by_test_id("v8-channels").wait_for(state="attached", timeout=5000)
+                    await mpage.get_by_test_id("v8-mobile-nav-toggle").click()
+                    await mpage.get_by_test_id("v8-channels").wait_for(timeout=5000)
+                    assert (
+                        await mpage.evaluate(
+                            "document.documentElement.scrollWidth > document.documentElement.clientWidth"
+                        )
+                    ) is False
+                    await mpage.get_by_test_id("v8-close-drawer").click()
+                    await mpage.get_by_test_id("v8-toggle-right-panel").click()
+                    await mpage.get_by_test_id("workspace-right-panel").wait_for(timeout=5000)
+                    assert (
+                        await mpage.evaluate(
+                            "document.documentElement.scrollWidth > document.documentElement.clientWidth"
+                        )
+                    ) is False
                 finally:
                     await mctx.close()
 

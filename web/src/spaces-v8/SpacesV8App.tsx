@@ -227,6 +227,11 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const homeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const chatSearchRef = useRef(chatSearch);
+  chatSearchRef.current = chatSearch;
+  const includeArchivedChatsRef = useRef(includeArchivedChats);
+  includeArchivedChatsRef.current = includeArchivedChats;
+  const chatsFetchSeqRef = useRef(0);
 
   // Modals / Drawers / Mobile touch swipe
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
@@ -465,10 +470,11 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const refreshChats = useCallback(async () => {
     if (!sessionRef.current?.authenticated) return;
     const myEpoch = authEpochRef.current;
-    const items = await listChats(apiFetch, chatSearch, includeArchivedChats);
-    if (authEpochRef.current !== myEpoch) return;
+    const seq = ++chatsFetchSeqRef.current;
+    const items = await listChats(apiFetch, chatSearchRef.current, includeArchivedChatsRef.current);
+    if (authEpochRef.current !== myEpoch || chatsFetchSeqRef.current !== seq) return;
     setChats(items);
-  }, [apiFetch, chatSearch, includeArchivedChats]);
+  }, [apiFetch]);
 
   const refreshSpaces = useCallback(async () => {
     if (!sessionRef.current?.authenticated) return;
@@ -862,6 +868,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         });
         createdChat = created;
         targetChannelId = created.defaultChannelId;
+        setChats((prev) => [created, ...prev]);
       }
       if (!targetChannelId) {
         setBannerMsg("送信先チャンネルを特定できません。");
@@ -886,7 +893,6 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
       const msgs = await listChannelMessages(apiFetch, targetChannelId);
       if (createdChat) {
-        setChats((prev) => [createdChat, ...prev]);
         setLocation({ mode: "home", chatId: createdChat.id, channelId: targetChannelId });
       }
       setMessages(msgs);
@@ -1111,6 +1117,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
             scheduleFlyClose();
           }}
           onClick={() => {
+            clearFlyTimers();
             setActivityOpen(false);
             if (location.mode !== "home") {
               clearScopedTransientSelections();
@@ -1244,17 +1251,23 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         }}
         onRenameChat={async (chatId, newTitle) => {
           const found = chats.find((c) => c.id === chatId);
-          await updateChat(apiFetch, chatId, { title: newTitle, expectedRevision: found?.revision });
+          const updated = await updateChat(apiFetch, chatId, { title: newTitle, expectedRevision: found?.revision });
+          setChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
           await refreshChats();
         }}
         onTogglePinChat={async (chatId, nextPinned) => {
           const found = chats.find((c) => c.id === chatId);
-          await updateChat(apiFetch, chatId, { pinned: nextPinned, expectedRevision: found?.revision });
+          const updated = await updateChat(apiFetch, chatId, { pinned: nextPinned, expectedRevision: found?.revision });
+          setChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
           await refreshChats();
         }}
         onToggleArchiveChat={async (chatId, nextArchived) => {
           const found = chats.find((c) => c.id === chatId);
-          await updateChat(apiFetch, chatId, { archived: nextArchived, expectedRevision: found?.revision });
+          const updated = await updateChat(apiFetch, chatId, {
+            archived: nextArchived,
+            expectedRevision: found?.revision,
+          });
+          setChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
           await refreshChats();
         }}
         onDeleteChat={async (chatId) => {
@@ -1633,10 +1646,20 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
                     ),
                   }));
                 }
-                if (res.space && res.defaultChannel) {
-                  setChannelsBySpace((prev) => ({ ...prev, [res.space.id]: [res.defaultChannel] }));
-                  clearScopedTransientSelections();
-                  setLocation({ mode: "space", spaceId: res.space.id, channelId: res.defaultChannel.id });
+                const targetSpaceId = res.space?.id ?? res.createdSpaceId ?? null;
+                if (targetSpaceId) {
+                  let nextChannelId = res.defaultChannel?.id ?? res.defaultChannelId ?? res.space?.defaultChannelId ?? null;
+                  if (res.defaultChannel) {
+                    setChannelsBySpace((prev) => ({ ...prev, [targetSpaceId]: [res.defaultChannel!] }));
+                  } else {
+                    const chs = await listChannels(apiFetch, targetSpaceId).catch(() => []);
+                    setChannelsBySpace((prev) => ({ ...prev, [targetSpaceId]: chs }));
+                    nextChannelId = nextChannelId ?? chs.find((c) => c.isDefault || c.kind === "main")?.id ?? chs[0]?.id ?? null;
+                  }
+                  if (nextChannelId) {
+                    clearScopedTransientSelections();
+                    setLocation({ mode: "space", spaceId: targetSpaceId, channelId: nextChannelId });
+                  }
                 }
               }}
               onDismissProposal={async (proposalId) => {
