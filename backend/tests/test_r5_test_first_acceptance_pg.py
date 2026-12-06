@@ -251,3 +251,132 @@ def test_r5_4_goal_crash_reconciliation_unknown_usage_and_failed_run_not_counted
         relay_db.close()
         rt_db.close()
         owner_db.close()
+
+
+@pytest.mark.asyncio
+async def test_r5_2_runtime_worker_autonomous_post_task_memory_extraction_via_model_gateway(
+    memory_pg: PgEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-2 Test-First: RuntimeWorker.handle() automatically invokes ModelGateway -> ManagedMem0Extractor -> PG on SUCCEEDED task completion without calling helper API."""
+    from collections.abc import AsyncIterator
+    from types import SimpleNamespace
+
+    from aiagent_core.queue import QueuePort
+    from aiagent_core.relay import OutboxRelay
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_MEMORY_SEMANTIC_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MEMORY_EXTRACTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MEMORY_AUTOSAVE_ENABLED", "1")
+
+    t_a = admin.provision_tenant(memory_pg.owner)
+    client, api_db = _client(memory_pg)
+    rt_db = Database(memory_pg.dsn["runtime"])
+    try:
+        # Grant canonical consent in agent.memory_consents
+        rc = client.post(
+            "/v1/memory/consents/managed_mem0",
+            headers=auth(t_a),
+            json={"schemaVersion": "1.0", "basis": "user_explicit"},
+        )
+        assert rc.status_code in (200, 201), rc.text
+
+        # Submit a real task via POST /v1/tasks -> enqueues real job in QueuePort
+        tr = client.post(
+            "/v1/tasks",
+            headers=auth(t_a),
+            json={"schemaVersion": "1.0", "goal": "普段は大阪の豊中でランチを探しています。"},
+        )
+        assert tr.status_code in (200, 201, 202), tr.text
+
+        seen_calls: list[dict[str, object]] = []
+
+        class _FakeModelRpc:
+            async def stream(
+                self, method: str, body: dict[str, object]
+            ) -> AsyncIterator[tuple[str, dict[str, object]]]:
+                seen_calls.append({"method": method, "body": body})
+                payload = json.dumps(
+                    {
+                        "facts": [
+                            {
+                                "key": "lunch_area",
+                                "kind": "preference",
+                                "value": "豊中・大阪",
+                                "confidence": 0.95,
+                            }
+                        ]
+                    }
+                )
+                yield ("result", {"message": {"role": "assistant", "content": payload}})
+
+        class _StubRuntime:
+            model = "fake-gateway"
+            gw = SimpleNamespace(model=_FakeModelRpc())
+
+            async def run_segment(self, claim: control.Claim, profile: str) -> SegmentOutcome:
+                del claim, profile
+                return SegmentOutcome("FINAL", text="大阪・豊中エリアのランチを承知しました。")
+
+        relay_db = Database(memory_pg.dsn["relay"])
+        try:
+            OutboxRelay(relay_db, owner="r5-relay").run_once()
+        finally:
+            relay_db.close()
+        target_task_id = tr.json()["taskId"]
+        q = QueuePort(rt_db)
+        worker = RuntimeWorker(rt_db, _StubRuntime(), worker_id="w-r5-2")  # type: ignore[arg-type]
+        result = ""
+        for _ in range(20):
+            job = q.dequeue("run", "w-r5-2")
+            assert job is not None, "expected real queued run job from POST /v1/tasks"
+            res = await worker.handle(job)
+            if job.pointer().task_id == target_task_id:
+                result = res
+                break
+        assert result == "SUCCEEDED"
+
+        # ModelGateway MUST have been called automatically on stream='subagent:memory_extract'
+        assert len(seen_calls) == 1, "RuntimeWorker must automatically invoke ModelGateway for post-task extraction"
+        assert seen_calls[0]["method"] == "model.complete"
+        call_body = seen_calls[0]["body"]
+        assert isinstance(call_body, dict) and call_body["stream"] == "subagent:memory_extract"
+
+        # Extracted memory MUST be persisted in PG & retrievable via /v1/memory/managed/retrieve (zero helper extract API calls!)
+        ret = client.post(
+            "/v1/memory/managed/retrieve",
+            headers=auth(t_a),
+            json={"query": "大阪 豊中 ランチ", "top_k": 5},
+        )
+        assert ret.status_code == 200
+        keys = [item["key"] for item in ret.json()["items"]]
+        assert "lunch_area" in keys, f"expected automatically extracted 'lunch_area' in {keys}"
+
+        # Negative test: user WITHOUT canonical consent -> 0 additional ModelGateway extraction calls & 0 saved
+        t_b = admin.provision_tenant(memory_pg.owner)
+        tr_b = client.post(
+            "/v1/tasks",
+            headers=auth(t_b),
+            json={"schemaVersion": "1.0", "goal": "京都に住んでいます。"},
+        )
+        assert tr_b.status_code in (200, 201, 202), tr_b.text
+        relay_db2 = Database(memory_pg.dsn["relay"])
+        try:
+            OutboxRelay(relay_db2, owner="r5-relay-b").run_once()
+        finally:
+            relay_db2.close()
+        target_b = tr_b.json()["taskId"]
+        res_b = ""
+        for _ in range(20):
+            job_b = q.dequeue("run", "w-r5-2-b")
+            assert job_b is not None
+            r_cur = await worker.handle(job_b)
+            if job_b.pointer().task_id == target_b:
+                res_b = r_cur
+                break
+        assert res_b == "SUCCEEDED"
+        assert len(seen_calls) == 1, "without canonical consent, ModelGateway extraction must NOT be called"
+    finally:
+        client.__exit__(None, None, None)
+        api_db.close()
+        rt_db.close()

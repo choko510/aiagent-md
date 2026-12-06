@@ -214,6 +214,8 @@ class RuntimeWorker:
                 hb.cancel()
                 with contextlib.suppress(BaseException):
                     await hb
+            if outcome.status == "FINAL":
+                await self._run_post_task_memory_extraction(claim, final_text=outcome.text or "")
         finally:
             self.governor.release(run_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
         last_attempt = job.attempts >= job.max_attempts
@@ -236,6 +238,127 @@ class RuntimeWorker:
             detail=outcome.detail,
         )
         return result
+
+    async def _run_post_task_memory_extraction(self, claim: control.Claim, *, final_text: str) -> int:
+        """Autonomous post-task Mem0 extraction via ModelGateway -> ManagedMem0Extractor -> PG (R5-2).
+
+        Fail-closed & default-OFF:
+        - Requires config.memory_extraction_availability_decision() == (True, ...).
+        - Requires server-verified canonical consent in agent.memory_consents ('managed_mem0').
+        - Uses pinned mem0ai==2.2.1 USER_MEMORY_EXTRACTION_PROMPT via ModelGateway stream='subagent:memory_extract'.
+        - Never breaks or fails the user's completed Task if extraction fails or is unavailable.
+        """
+        allowed, _reason = config.memory_extraction_availability_decision()
+        if not allowed or self.runtime is None or getattr(self.runtime, "gw", None) is None:
+            return 0
+        try:
+            from aiagent_memory.feedback_learning import FeedbackScope, PostgresFeedbackLearningStore
+            from aiagent_memory.managed_mem0 import (
+                ManagedMem0Extractor,
+                MemoryPolicyMode,
+                load_pinned_mem0_prompts,
+            )
+        except ImportError:
+            return 0
+
+        import json as _json
+
+        def _load_context() -> tuple[bool, str, str, dict[str, Any]]:
+            with self.db.conn() as c:
+                consent_row = c.execute(
+                    "SELECT agent.memory_consent_granted(%s::uuid, %s::uuid, %s) AS ok",
+                    (claim.tenant_id, claim.owner_user_id, "managed_mem0"),
+                ).fetchone()
+                if consent_row is None or not bool(consent_row["ok"]):
+                    return False, "", "", {}
+                t_row = c.execute(
+                    "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id = %s::uuid AND id = %s::uuid",
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if t_row is None:
+                    return False, "", "", {}
+                ws_id = str(t_row["workspace_id"])
+                transcript_rows = control.transcript(c, claim.tenant_id, claim.run_id, "main")
+                lines: list[str] = []
+                for entry in transcript_rows[-12:]:
+                    kind = str(entry.get("kind", ""))
+                    content = str(entry.get("content") or "").strip()
+                    if kind in ("user", "assistant") and content:
+                        lines.append(f"{kind}: {content}")
+                if final_text.strip():
+                    lines.append(f"assistant: {final_text.strip()}")
+                existing = PostgresFeedbackLearningStore(c).resolve_deterministic(
+                    tenant_id=claim.tenant_id,
+                    owner_user_id=claim.owner_user_id,
+                    workspace_id=ws_id,
+                    scopes={FeedbackScope.USER: claim.owner_user_id, FeedbackScope.WORKSPACE: ws_id},
+                )
+                return True, ws_id, "\n".join(lines)[:8000], existing
+
+        try:
+            ok_consent, ws_id, conversation_text, existing = await asyncio.to_thread(_load_context)
+            if not ok_consent or not conversation_text.strip():
+                return 0
+            prompts = load_pinned_mem0_prompts(enabled=True)
+            system_prompt = prompts.get("user_extraction", "")
+            if not system_prompt:
+                return 0
+            body = {
+                "claim": claim.to_wire(),
+                "stream": "subagent:memory_extract",
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": conversation_text}],
+                "tools": [],
+                "model": getattr(self.runtime, "model", "fake-gateway"),
+                "streamDeltas": False,
+            }
+            result_data: dict[str, Any] | None = None
+            async for kind, data in self.runtime.gw.model.stream("model.complete", body):
+                if kind == "result" and isinstance(data, dict):
+                    result_data = data
+            if not result_data:
+                return 0
+            msg = result_data.get("message")
+            raw_content = str(msg.get("content", "")) if isinstance(msg, dict) else ""
+            parsed = _json.loads(raw_content)
+            raw_facts = parsed.get("facts", []) if isinstance(parsed, dict) else []
+            if not isinstance(raw_facts, list) or not raw_facts:
+                return 0
+
+            autosave_ok, _ = config.semantic_autosave_availability_decision()
+            mode = MemoryPolicyMode.CONSENTED_AUTOSAVE if autosave_ok else MemoryPolicyMode.EXTRACT_CANDIDATES
+            extractor = ManagedMem0Extractor(mode=mode)
+            candidates = extractor.extract_candidates(
+                tenant_id=claim.tenant_id,
+                owner_user_id=claim.owner_user_id,
+                workspace_id=ws_id,
+                scope=FeedbackScope.USER,
+                scope_id=claim.owner_user_id,
+                source_ref=claim.task_id,
+                source_revision=max(1, claim.goal_revision),
+                consent_granted=True,
+                trusted_source=True,
+                raw_facts=[f for f in raw_facts if isinstance(f, dict)],
+                existing_entries=existing,
+            )
+            if not candidates:
+                return 0
+
+            def _persist() -> int:
+                with self.db.tx() as c:
+                    saved = extractor.apply_consented_candidates_to_pg(conn=c, candidates=candidates)
+                    return len(saved)
+
+            return await asyncio.to_thread(_persist)
+        except Exception as exc:
+            log(
+                logger,
+                logging.WARNING,
+                "post-task memory extraction skipped",
+                run=claim.run_id,
+                exc=type(exc).__name__,
+            )
+            return 0
 
     def _stale_reason(self, p: Any) -> str | None:
         if datetime.fromisoformat(p.expires_at.replace("Z", "+00:00")) < datetime.now(UTC):
