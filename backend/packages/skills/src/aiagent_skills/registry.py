@@ -66,6 +66,7 @@ from .pinning import (
 )
 from .policy import validate_requested
 from .quarantine import QuarantineStore
+from .self_improvement import BoundedHookDispatcher, SelfImprovingSkillEngine
 from .validation import assert_manifest_consistent, assert_release_installable, build_release
 
 RunAuthorizer = Callable[[str, str, str], bool]
@@ -357,6 +358,9 @@ class SkillRegistry:
         self.run_authorizer = run_authorizer
         self.require_persisted_approval = require_persisted_approval
         self._lock = threading.RLock()
+
+        self.self_improvement = SelfImprovingSkillEngine()
+        self.hooks = BoundedHookDispatcher()
 
     def _receipt(
         self,

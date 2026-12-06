@@ -364,3 +364,107 @@ def test_r2_t10_t20_durable_telegram_task_creation_replay_and_production_fail_cl
         client.__exit__(None, None, None)
         api_db.close()
         rt_db.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_t13_device_dispatcher_emergency_stop_blocks_rpc() -> None:
+    """R2-T13 SERVICE_INTEGRATION: Emergency stop on RpcDeviceDispatcher.router blocks dispatch_to_device before RPC."""
+    from aiagent_gateways.device_dispatch import DeviceDispatchError, RpcDeviceDispatcher
+
+    dispatcher = RpcDeviceDispatcher("http://127.0.0.1:9999", b"k" * 32)
+    dispatcher.router.emergency_stop("dev-01")
+    with pytest.raises(DeviceDispatchError, match="emergency-stopped"):
+        await dispatcher.dispatch_to_device(
+            tenant_id="t1",
+            owner_user_id="u1",
+            device_id="dev-01",
+            envelope={"action": "screenshot"},
+        )
+
+
+def test_r2_t15_two_cycle_learning_plus_autonomy_closure(pg: PgEnv) -> None:
+    """R2-T15 PRODUCT_E2E: Persistent Goal Cycle 1 -> User Feedback -> Cycle 2 auto-dispatched by Scheduler -> DeepAgentsRuntime injects Feedback."""
+    t_a = admin.provision_tenant(pg.owner)
+    client, api_db = _client(pg)
+    relay_db = Database(pg.dsn["relay"])
+    rt_db = Database(pg.dsn["runtime"])
+    try:
+        rg = client.post(
+            "/v1/goals", headers=auth(t_a), json={"objective": "Weekly market watch", "budget_micro_usd": 2000}
+        )
+        assert rg.status_code == 200
+        goal_id = rg.json()["id"]
+
+        sched = Scheduler(relay_db)
+        # Cycle 1: automatic dispatch without manual heartbeat
+        c1 = [f for f in sched.tick() if f.schedule_id == goal_id]
+        assert len(c1) == 1
+        task1_id = c1[0].task_id
+
+        # Settle Cycle 1
+        with rt_db.tx() as c:
+            ok, _ = PostgresPersistentGoalStore(c).settle_task_idempotent(
+                tenant_id=t_a["tenantId"],
+                goal_id=goal_id,
+                settlement_key="cycle-1",
+                task_id=task1_id,
+                lease_token=1,
+                released_reservation_micro_usd=0,
+                actual_spend_micro_usd=100,
+                progress_delta=0.3,
+            )
+            assert ok is True
+            # Make goal due for Cycle 2
+            c.execute(
+                "UPDATE agent.persistent_goals SET next_eval_at = now() - interval '1 second' WHERE tenant_id=%s::uuid AND id=%s::uuid",
+                (t_a["tenantId"], goal_id),
+            )
+
+        # User records explicit Feedback after Cycle 1
+        rf = client.post(
+            "/v1/feedback-learning",
+            headers=auth(t_a),
+            json={
+                "key": "exclude_vendor",
+                "intent": "exclusion",
+                "scope": "user",
+                "scope_id": t_a["userId"],
+                "value": "spam-co",
+                "expected_version": 0,
+                "source_task_id": task1_id,
+            },
+        )
+        assert rf.status_code == 200
+
+        # Cycle 2: automatic dispatch by Scheduler
+        c2 = [f for f in sched.tick() if f.schedule_id == goal_id]
+        assert len(c2) == 1
+        task2_id = c2[0].task_id
+        assert task2_id != task1_id
+
+        # Real DeepAgentsRuntime loads Cycle 1's Feedback for Cycle 2's canonical Task!
+        rt = DeepAgentsRuntime(rt_db, pg.dsn["checkpointer"], None)  # type: ignore[arg-type]
+        with rt_db.conn() as c:
+            r_row = c.execute(
+                "SELECT id::text FROM agent.runs WHERE tenant_id=%s::uuid AND task_id=%s::uuid LIMIT 1",
+                (t_a["tenantId"], task2_id),
+            ).fetchone()
+            assert r_row is not None
+            run2_id = str(r_row["id"])
+        claim2 = Claim(
+            tenant_id=t_a["tenantId"],
+            owner_user_id=t_a["userId"],
+            task_id=task2_id,
+            run_id=run2_id,
+            lease_epoch=1,
+            goal_revision=1,
+            worker_ref="rt-w1",
+            restore_incarnation=1,
+        )
+        prompt2 = rt._load_feedback_prompt(claim2)
+        assert "exclude_vendor" in prompt2 and "spam-co" in prompt2
+    finally:
+        client.__exit__(None, None, None)
+        api_db.close()
+        relay_db.close()
+        rt_db.close()

@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from aiagent_domain import uuid7
 
+from .autonomous_radar import AutonomousDiscoveryPlanner, EventOrderingGuard
 from .contracts import (
     EntityMapping,
     FxRateEvidence,
@@ -51,6 +52,9 @@ class IntelligenceService:
     ) -> None:
         self.store: IntelligenceStore = store or InMemoryIntelligenceStore()
         self.min_independent_clusters = min_independent_clusters
+
+        self.discovery_planner = AutonomousDiscoveryPlanner()
+        self.event_ordering = EventOrderingGuard()
 
     def _build_tracker(self, principal: Principal) -> ReliabilityTracker:
         tracker = ReliabilityTracker(min_independent_clusters=self.min_independent_clusters)

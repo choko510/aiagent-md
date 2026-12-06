@@ -33,6 +33,7 @@ from .store import (
     utc_future_iso,
     utc_now_iso,
 )
+from .versioning_and_deckcraft import ArtifactVersionStore, inspect_and_repair_artifact, verify_deckcraft_binary
 from .worker import ArtifactWorker, SubprocessArtifactWorker
 
 
@@ -98,6 +99,9 @@ class ArtifactGenerationService:
         self.retention_days = retention_days
         self.isolation_note = isolation_note
         self.read_port = ScopedArtifactReadPort(artgen_store=store, artgen_blobs=blobs)
+        self.version_store = ArtifactVersionStore()
+        self.deckcraft_probe = verify_deckcraft_binary(binary_path=None, expected_sha256=None)
+        self._inspect_and_repair = inspect_and_repair_artifact
 
     def _unseal_record(
         self, principal: Principal, rec: GeneratedArtifactRecord

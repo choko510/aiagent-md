@@ -18,6 +18,15 @@ from typing import Any
 from aiagent_core import config
 from aiagent_domain import sha256_hex
 
+from .advanced_factory import (
+    CloudEnvironmentTemplateRegistry,
+    CrossRepoCoordinator,
+    ParallelPatchTournament,
+    PatchCandidate,
+    PerformanceRegressionGuard,
+    ReviewPreferenceLearner,
+    TournamentOutcome,
+)
 from .browser_debugger import DebugReport
 from .contracts import (
     Cycle,
@@ -401,6 +410,11 @@ class BoundedWorkScheduler:
             raise InvalidEvidence(f"max_concurrent must be between 1 and {_MAX_USER_CONCURRENCY}")
         self._max_concurrent = max_concurrent
         self._resource_governor = resource_governor
+        self.patch_tournament = ParallelPatchTournament()
+        self.cross_repo = CrossRepoCoordinator(allowed_repos=frozenset())
+        self.review_preferences = ReviewPreferenceLearner()
+        self.env_templates = CloudEnvironmentTemplateRegistry()
+        self.perf_guard = PerformanceRegressionGuard()
         self._items: dict[str, ScheduledWorkItem] = {}
 
     def submit(self, item_id: str, *, depends_on: Sequence[str] = ()) -> ScheduledWorkItem:
@@ -636,3 +650,13 @@ class AutonomousDevelopmentOrchestrator:
             events=log.all(),
             final_status=final_status,
         )
+
+    def execute_patch_tournament(
+        self,
+        *,
+        base_sha: str,
+        candidates: list[PatchCandidate],
+        cleanup_worktree: Callable[[str], None] | None = None,
+    ) -> TournamentOutcome:
+        """Runs DEV-15 ParallelPatchTournament delegating worktree removal to the authorized Git worker callback."""
+        return self.patch_tournament.run(base_sha=base_sha, candidates=candidates, cleanup_worktree=cleanup_worktree)

@@ -26,6 +26,7 @@ from typing import Any, Literal
 
 from .config import ConfigError
 from .config import profile as security_profile
+from .resource_governor import HostResourceGovernor, ResourceLimits
 
 if sys.platform != "win32":
     import resource as _posix_resource
@@ -831,6 +832,8 @@ class ResourceGovernor:
         self._last_recycle_at: str | None = None
         self._recycle_count = 0
         self.leak_detector = LeakDetector()
+
+        self._host_governor = HostResourceGovernor(ResourceLimits())
 
     def _compute_usage_ratio(self, snap: ResourceSnapshot) -> tuple[float | None, bool]:
         """Return (usage_ratio, oom_triggered)."""

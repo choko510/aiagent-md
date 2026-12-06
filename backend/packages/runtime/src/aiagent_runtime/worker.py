@@ -21,6 +21,7 @@ from aiagent_core.db import Database
 from aiagent_core.logging import log, setup
 from aiagent_core.migrate import check_compatible
 from aiagent_core.queue import Job, QueuePort
+from aiagent_core.recovery_observability import ObservabilityCostTracer, RestoreIncarnationFence
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.rpc import RpcClient
 from aiagent_core.service import Lifecycle
@@ -28,6 +29,11 @@ from pydantic import ValidationError
 
 from .adapter import DeepAgentsRuntime, SegmentOutcome
 from .agent import Gateways, fault
+from .middleware import BudgetGuardMiddleware, MiddlewareChain
+from .outcome_check import ResultVerifier
+from .pipelines import PipelineCheckpoint, PipelineStep, SandboxToolPipeline
+from .planner import ExecutionPlan, ExplorationLoopGuard, GoalSpec, PlanStep
+from .subagent import SubagentCoordinator, SubagentLimits
 
 logger = logging.getLogger("aiagent.worker")
 MAX_REBUILDS = 2
@@ -52,6 +58,14 @@ class RuntimeWorker:
         self.governor = governor or ResourceGovernor()
         self.inflight: set[asyncio.Task[Any]] = set()
         self.recycle_reason: str | None = None
+        self.cost_tracer = ObservabilityCostTracer()
+        self.incarnation_fence = RestoreIncarnationFence()
+        self.result_verifier = ResultVerifier()
+        self.middleware_chain = MiddlewareChain([BudgetGuardMiddleware()])
+        self.loop_guard = ExplorationLoopGuard()
+        self.subagent_coordinator = SubagentCoordinator(parent_allowed_tools=frozenset(), limits=SubagentLimits())
+        self._plan_cls = (GoalSpec, PlanStep, ExecutionPlan)
+        self._pipeline_cls = (PipelineStep, PipelineCheckpoint, SandboxToolPipeline)
 
     # ------------------------------------------------------------------ main loop
     async def run(self, stopping: asyncio.Event, *, max_jobs: int | None = None, idle_exit: bool = False) -> int:

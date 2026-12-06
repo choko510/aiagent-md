@@ -32,6 +32,9 @@ from .contracts import (
     WorkerPort,
     validate_browser_url,
 )
+from .jev_adapter import JevAdvisoryAdapter
+from .learned_actions import LearnedBrowserActionEngine
+from .takeover_controller import BrowserSessionControl
 
 
 def compute_form_binding(action_url: str, form_method: str, fields: list[tuple[str, str]]) -> dict[str, Any]:
@@ -128,6 +131,9 @@ class BrowserSessionService:
         self._web_hosts = frozenset(h.strip().lower() for h in allowed_web_hosts if h.strip())
         self._allow_https = allow_https
         self._allow_http_web = allow_http_web
+        self._learned_actions = LearnedBrowserActionEngine()
+        self._jev_adapter = JevAdvisoryAdapter()
+        self._takeover_controls: dict[str, BrowserSessionControl] = {}
         self._web_submitter = web_submitter
         self._live_observer = live_observer
         self._approval = approval
@@ -678,3 +684,17 @@ class BrowserSessionService:
             if tab_id != "tab-1":
                 raise BrowserError("TAB_NOT_FOUND")
             return TabSummary(tab_id="tab-1", title="", safe_origin=None, active=True, page_generation=entry.generation)
+
+    def register_takeover_control(
+        self, *, session_id: str, tenant_id: str, owner_id: str, allowed_origins: frozenset[str]
+    ) -> BrowserSessionControl:
+        ctrl = BrowserSessionControl(
+            session_id=session_id, tenant_id=tenant_id, owner_id=owner_id, allowed_origins=allowed_origins
+        )
+        self._takeover_controls[session_id] = ctrl
+        return ctrl
+
+    def assert_session_agent_allowed(self, session_id: str) -> None:
+        ctrl = self._takeover_controls.get(session_id)
+        if ctrl is not None:
+            ctrl.assert_agent_may_act()
