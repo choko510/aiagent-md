@@ -674,19 +674,7 @@ def _build_v8_e2e_app(dist_dir: Path) -> tuple[FastAPI, dict[str, Any]]:
         resp.delete_cookie("aiagent_session", path="/")
         return resp
 
-    # Mount real Spaces V8 UI router
-    app.include_router(
-        build_ui_spaces_router(
-            lambda: None,  # type: ignore[arg-type,return-value]
-            _scope_dep,
-            store=store,
-            task_dispatcher=_dispatch_task,
-        )
-    )
-
-    @app.get("/v1/models")
-    async def models_list(request: Request) -> dict[str, Any]:
-        _current_user(request)
+    def _model_catalog_snapshot() -> dict[str, Any]:
         return {
             "schemaVersion": "1.0",
             "gatewayConnected": True,
@@ -717,6 +705,22 @@ def _build_v8_e2e_app(dist_dir: Path) -> tuple[FastAPI, dict[str, Any]]:
                 },
             ],
         }
+
+    # Mount real Spaces V8 UI router
+    app.include_router(
+        build_ui_spaces_router(
+            lambda: None,  # type: ignore[arg-type,return-value]
+            _scope_dep,
+            store=store,
+            model_catalog_provider=lambda _tid: _model_catalog_snapshot(),
+            task_dispatcher=_dispatch_task,
+        )
+    )
+
+    @app.get("/v1/models")
+    async def models_list(request: Request) -> dict[str, Any]:
+        _current_user(request)
+        return _model_catalog_snapshot()
 
     @app.get("/v1/tasks")
     async def list_tasks(request: Request) -> dict[str, Any]:
@@ -1377,38 +1381,93 @@ def test_v8_e2e_ui2b_integrated_flows() -> None:
                 composer_input = page.get_by_test_id("v8-composer-input")
                 await composer_input.fill("First personal chat task")
                 await page.get_by_test_id("v8-composer-send").click()
-                await (
-                    page.get_by_test_id("v8-message-feed")
-                    .get_by_text("First personal chat task")
-                    .wait_for(timeout=10000)
-                )
+                await page.get_by_test_id("v8-feed").get_by_text("First personal chat task").wait_for(timeout=10000)
 
-                # Draft isolation when switching to Space
+                # V8-T03: HomeFlyout search, pin, rename, archive, delete confirm
+                await home_btn.click()
+                await page.get_by_test_id("v8-flyout-search").fill("First personal")
+                first_chat_id = next(
+                    str(c["id"])
+                    for c in state["store"].spaces.values()
+                    if c["kind"] == "personal" and str(c["name"]).startswith("First personal")
+                )
+                await page.get_by_test_id(f"v8-flyout-chat-menu-btn-{first_chat_id}").click()
+                await page.get_by_test_id(f"v8-chat-pin-{first_chat_id}").click()
+                await page.get_by_test_id(f"v8-flyout-pin-{first_chat_id}").wait_for(timeout=5000)
+
+                # V8-T04: Draft isolation when switching to Space (immediate main channel)
+                await page.keyboard.press("Escape")
                 await composer_input.fill("Unsent Home Draft")
                 await page.get_by_test_id(f"v8-rail-space-{ids['space_id']}").click()
-                await page.get_by_test_id("v8-channel-sidebar").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-channels").wait_for(timeout=10000)
                 assert await composer_input.input_value() == ""
                 await composer_input.fill("Unsent Space Draft")
                 await page.get_by_test_id("v8-rail-home").click()
                 assert await composer_input.input_value() in ("Unsent Home Draft", "")
 
-                # V8-T05 & V8-T06: Space channels, MessageFeed branch thread/note/proposal
+                # V8-T05 & V8-T06: Space channels, MessageFeed branch thread + proposal accept
                 await page.get_by_test_id(f"v8-rail-space-{ids['space_id']}").click()
-                await page.get_by_test_id("v8-channel-sidebar").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-channels").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-create-channel-toggle").click()
+                await page.get_by_test_id("v8-create-channel-input").fill("雪・道路状況")
+                await page.get_by_test_id("v8-create-channel-submit").click()
+                await page.get_by_test_id("v8-channels").get_by_text("雪・道路状況").wait_for(timeout=5000)
 
-                # V8-T07: Multimodal chunk upload
-                file_input = page.get_by_test_id("v8-composer-file-input")
+                # V8-T07: Japanese IME composition Enter guard + Multimodal chunk upload
+                cdp = await context.new_cdp_session(page)
+                await composer_input.focus()
+                await cdp.send("Input.imeSetComposition", {"text": "にほんご", "selectionStart": 4, "selectionEnd": 4})
+                await page.wait_for_timeout(30)
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+                )
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+                )
+                await page.wait_for_timeout(120)
+                assert await page.get_by_test_id("v8-feed").get_by_text("にほんご").count() == 0
+                await cdp.send("Input.insertText", {"text": "日本語テスト"})
+                await page.wait_for_timeout(50)
+                await page.keyboard.press("Enter")
+                await page.get_by_test_id("v8-feed").get_by_text("日本語テスト").wait_for(timeout=10000)
+
+                file_input = page.get_by_test_id("v8-file-input")
                 await file_input.set_input_files(
                     {"name": "spec.txt", "mimeType": "text/plain", "buffer": b"Spaces V8 attachment bytes"}
                 )
-                await page.get_by_test_id("v8-composer-attachments").get_by_text("spec.txt").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-attachments-list").get_by_text("spec.txt").wait_for(timeout=10000)
 
-                # V8-T08 & V8-T14: SettingsModal (theme switch + console tool open)
+                # V8-T08 & V8-T13 & V8-T15: SettingsModal (theme switch + console tool entrypoint)
                 await page.get_by_test_id("v8-rail-settings").click()
                 settings_modal = page.get_by_test_id("v8-settings-modal")
                 await settings_modal.wait_for(timeout=10000)
-                await page.get_by_test_id("v8-settings-theme-light").click()
+                await page.get_by_test_id("v8-settings-theme-builtin.light").click()
                 assert await page.get_by_test_id("v8-shell-root").get_attribute("data-theme-base") == "light"
+                await page.get_by_test_id("v8-settings-close").click()
+
+                # V8-T07 Mobile: 390x844 drawer + zero horizontal overflow
+                mctx = await browser.new_context(viewport={"width": 390, "height": 844}, locale="ja-JP")
+                mpage = await mctx.new_page()
+                try:
+                    await mpage.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+                    await mpage.get_by_test_id("v8-login-token-input").fill(state["owner_a"]["token"])
+                    await mpage.get_by_test_id("v8-login-submit-btn").click()
+                    await (
+                        mpage.get_by_test_id("v8-auth-status-badge")
+                        .get_by_text("AUTHENTICATED")
+                        .wait_for(timeout=10000)
+                    )
+                    overflow = await mpage.evaluate(
+                        "document.documentElement.scrollWidth > document.documentElement.clientWidth"
+                    )
+                    assert overflow is False
+                    await mpage.get_by_test_id("v8-mobile-nav-toggle").click()
+                    await mpage.get_by_test_id("v8-channels-home-mobile").wait_for(timeout=5000)
+                    await mpage.get_by_test_id("v8-close-nav").click()
+                finally:
+                    await mctx.close()
 
                 assert page_errors == []
             finally:

@@ -855,13 +855,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
     try {
       let targetChannelId = location.channelId;
+      let createdChat: UiChatDto | null = null;
       if (location.mode === "home" && (!location.chatId || !targetChannelId)) {
         const created = await createChat(apiFetch, {
           title: (content || "新しいチャット").slice(0, 40),
         });
+        createdChat = created;
         targetChannelId = created.defaultChannelId;
-        setChats((prev) => [created, ...prev]);
-        setLocation({ mode: "home", chatId: created.id, channelId: targetChannelId });
       }
       if (!targetChannelId) {
         setBannerMsg("送信先チャンネルを特定できません。");
@@ -885,6 +885,10 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       }
 
       const msgs = await listChannelMessages(apiFetch, targetChannelId);
+      if (createdChat) {
+        setChats((prev) => [createdChat, ...prev]);
+        setLocation({ mode: "home", chatId: createdChat.id, channelId: targetChannelId });
+      }
       setMessages(msgs);
       void refreshActivityBadges();
       setRightPanelRefreshSeq((s) => s + 1);
@@ -1114,9 +1118,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
               setFlyOpen(false);
               setFlyPinned(false);
             } else {
-              const next = !flyVisible;
-              setFlyOpen(next);
-              setFlyPinned(next);
+              if (!flyPinned) {
+                setFlyOpen(true);
+                setFlyPinned(true);
+              } else {
+                setFlyOpen(false);
+                setFlyPinned(false);
+              }
             }
           }}
         >

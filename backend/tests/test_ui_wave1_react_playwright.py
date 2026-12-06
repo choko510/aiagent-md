@@ -117,7 +117,7 @@ def test_wave1_v8_react_engine_pc_adversarial_ime_and_mobile() -> None:
                 lambda req: external_requests.append(req.url) if not req.url.startswith(base_url) else None,
             )
 
-            await page.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+            await page.goto(f"{base_url}/?ui=v8-sandbox", wait_until="networkidle")
             await page.get_by_test_id("v8-shell-root").wait_for(state="visible")
 
             scaffold_badge = await page.get_by_test_id("v8-scaffold-badge").inner_text()
@@ -320,7 +320,7 @@ def test_wave1_v8_react_engine_pc_adversarial_ime_and_mobile() -> None:
             assert "日本語" in messages_text
 
             # ?safe_mode=1 disables dynamic surface mounting and shows Safe-Start banner
-            await page.goto(f"{base_url}/?ui=v8&safe_mode=1", wait_until="networkidle")
+            await page.goto(f"{base_url}/?ui=v8-sandbox&safe_mode=1", wait_until="networkidle")
             assert await page.get_by_test_id("v8-safemode-pill").is_visible()
             assert await page.locator('[data-testid="surface-fallback-banner"]').first.is_visible()
 
@@ -341,7 +341,7 @@ def test_wave1_v8_react_engine_pc_adversarial_ime_and_mobile() -> None:
             )
             mpage = await mctx.new_page()
             merrors = _attach_error_collectors(mpage)
-            await mpage.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+            await mpage.goto(f"{base_url}/?ui=v8-sandbox", wait_until="networkidle")
             await mpage.get_by_test_id("v8-shell-root").wait_for(state="visible")
 
             rail_display_closed = await mpage.evaluate(
