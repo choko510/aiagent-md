@@ -110,6 +110,7 @@ class _IsolatedLocalGitAdapter(GitProviderPort):
         self._binding_id: str | None = None
         self._binding_generation: int = 0
         self._staged_patches: dict[str, bytes] = {}
+        self.last_error: str | None = None
 
     def head(self, scope: ProjectScope) -> str:
         del scope
@@ -208,6 +209,20 @@ class _IsolatedLocalGitAdapter(GitProviderPort):
             return res.stdout.decode("utf-8")
 
     def commit_patch(
+        self,
+        scope: ProjectScope,
+        patch: PatchArtifact,
+        expected_head_sha: str,
+        intent_ref: str,
+        message: str,
+    ) -> CommitEvidence:
+        try:
+            return self._commit_patch_inner(scope, patch, expected_head_sha, intent_ref, message)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            raise
+
+    def _commit_patch_inner(
         self,
         scope: ProjectScope,
         patch: PatchArtifact,
@@ -738,6 +753,48 @@ def test_dev_p1_01_production_hard_off_on_runner_factory(monkeypatch: pytest.Mon
     assert build_development_runner_from_env(None, None) is None  # type: ignore[arg-type]
 
 
+def test_dev_p1_01_isolated_git_adapter_commits_without_touching_working_tree(tmp_path: Path) -> None:
+    """Verify _IsolatedLocalGitAdapter.prepare_patch + IsolatedGitCommitWorker.commit never write to Trusted FS."""
+    repo = tmp_path / "repo"
+    base_sha = _init_sample_repo(repo)
+    orig = (repo / "calc.py").read_text(encoding="utf-8")
+    adapter = _IsolatedLocalGitAdapter(repo, "feat/autonomous", None)  # type: ignore[arg-type]
+    scope = ProjectScope(
+        tenant_id=uuid7(),
+        owner_user_id=uuid7(),
+        project_id=uuid7(),
+        workspace_id=uuid7(),
+        repository="acme/calc",
+        branch="feat/autonomous",
+        base_sha=base_sha,
+        workspace_revision="1",
+    )
+    run_fence = RunFence(
+        task_id=uuid7(),
+        run_id=uuid7(),
+        goal_revision=1,
+        lease_epoch=1,
+        restore_incarnation=1,
+        worker_ref="unit",
+    )
+    patch = adapter.prepare_patch(
+        scope,
+        run_fence,
+        base_sha,
+        {
+            "calc.py": "def add(a: float, b: float) -> float:\n    return a + b\n\ndef multiply(a: float, b: float) -> float:\n    return a * b\n",
+            "tests/test_calc.py": "import unittest\nfrom calc import add, multiply\n\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n    def test_multiply(self):\n        self.assertEqual(multiply(3, 4), 12)\n",
+        },
+    )
+    patch_bytes = adapter._staged_patches.pop(patch.artifact_ref)
+    new_sha = adapter._worker.commit(base_sha, patch_bytes, patch.diff_sha256, patch.paths, "unit commit")
+    assert new_sha != base_sha
+    assert adapter.head(scope) == new_sha
+    assert (repo / "calc.py").read_text(encoding="utf-8") == orig
+    diff_txt = adapter.read_commit_diff(scope, base_sha, new_sha)
+    assert "def multiply" in diff_txt
+
+
 # ------------------------------------------------------------------ Full Normal-Startup PG16 E2E
 
 
@@ -904,7 +961,9 @@ def _run_dev_e2e_pg(
         assert relayed >= 1
         jobs_done, last_outcome = asyncio.run(_run_worker_once())
         assert jobs_done >= 1
-        assert last_outcome["last_outcome"] is None, f"DevelopmentCycleRunner failed: {last_outcome}"
+        assert last_outcome["last_outcome"] is None, (
+            f"DevelopmentCycleRunner failed: {last_outcome}, git_err={git_adapter.last_error}, stages={fake_provider.stages_called}"
+        )
         assert fake_provider.stages_called, (
             f"No model calls; diag={last_outcome}, task={client.get(f'/v1/tasks/{task_id}', headers=hdr).json()}"
         )
