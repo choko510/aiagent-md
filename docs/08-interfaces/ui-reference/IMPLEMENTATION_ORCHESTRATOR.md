@@ -14,6 +14,12 @@ Status: UI owner approved V8 visual/interaction direction; research #149 remains
 - #149は調査・設計資料として維持し、独立した実装Draft PRを作る。参照PRと既存PRを無断更新しない。実装は最新mainをbaseにし、参照HTMLと本書は固定refから参照可能。main直接push、force-push、勝手なマージ、既存branch削除、本番解禁は禁止。
 - 同時最大3 Subagent（reviewer・孫agentを含む）。Orchestratorは統合、仕様境界、shared fixture、進捗・証拠管理を担当。Wave内で依存が解消した作業だけを進める。各担当独立worktree。UI Wave 0→1→2→3→4 を一つの自律実装キャンペーンとして実行する。各Waveの適用受入ゲートと独立レビューを通過したら、ownerへの中間報告や追加指示を待たず、次Waveを自動開始する。Wave 0のPoCだけで終了してはならない。Wave 5は着手禁止。未検証の採用・正式contract lock・本番許可は行わない。
 
+## 0.1 Agent改善キャンペーンとの並行実行（追加・優先）
+
+[PR #159 / Agent Improvement Campaign](https://github.com/choko510/aiagent-md/blob/d4e58308d52e282975e3eb59c053a654b2567a58/docs/02-runtime/agent-improvement-campaign.md) を参照し、§1の排他的な変更所有権とhandoffを遵守する。UI側はweb/device-client/新client/UI IR・presentation/Space関連を所有し、Agent側はRuntime、Context、Memory retrieval、Gateway内部、Development内部、ResourceGovernorを所有する。UIのためにAgent側所有パスを直接編集しない。既存共有契約の後方互換追加はUI側で管理し、Agent側は開始時の公開契約に依存する。Agent内部への変更が必要ならhandoffを記録し、独立UI作業を継続。共通箇所の競合は後日の専用統合PRで単一担当が扱う。相手の未受入branchを取り込まない。
+
+並行期間の既定は合計最大3 Subagent（UI 2枠・Agent 1枠、孫Agent/Reviewer含む）。本書の最大3という制約はUI単独実行時の上限であり、同時実行時はこの固定枠を優先する。既に稼働中のタスクを強制停止せず、枠が空いてから調整する。別実行環境では各側に固定上限を設定する。ユーザーが明示的に増枠した場合のみ変更可能。UI Wave 0→4の自動進行・安全ゲート・V8 UXは変更しない。
+
 ## 1. 固定UX契約（勝手に再設計しない）
 
 V8は外観・情報階層・操作の基準であり、mock JS/localStorageやダミー状態を本番設計としてコピーしてはならない。重要な外観変更・ナビ変更はowner判断。画素の完全一致より機能的・操作的同等性とアクセシビリティ。共通デザイントークンはV8から抽出し、両テーマを保持。
