@@ -115,6 +115,7 @@ jobs:
             tests/test_queue_outbox_scheduler.py
             tests/test_dev_and_automation_integration.py
             tests/test_integration_hardening.py
+            tests/test_wave4_ui_ux.py
           )
           selected=()
           for path in "${candidates[@]}"; do

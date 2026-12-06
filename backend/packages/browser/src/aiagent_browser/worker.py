@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -130,6 +132,43 @@ _PRIVACY_DOM_INSPECT_JS = """() => {
 }"""
 
 
+def _resolve_dev_chromium_executable(default_executable: str | None) -> str | None:
+    """In non-production profiles, locate an installed ms-playwright Chromium revision if Playwright's default is absent."""
+    if default_executable and Path(default_executable).is_file():
+        return None
+    if os.environ.get("AIAGENT_PROFILE", "development").strip().lower() == "production":
+        return None
+    cache_roots: list[Path] = []
+    if (env_cache := os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()) and env_cache != "0":
+        cache_roots.append(Path(env_cache))
+    if default_executable:
+        with_parents = Path(default_executable).parents
+        if len(with_parents) >= 3:
+            cache_roots.append(with_parents[2])
+    if local_app := os.environ.get("LOCALAPPDATA", "").strip():
+        cache_roots.append(Path(local_app) / "ms-playwright")
+    cache_roots.append(Path.home() / ".cache" / "ms-playwright")
+
+    rel_candidates = (
+        "chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chrome-win64/chrome.exe",
+        "chrome-linux/chrome",
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+    )
+    for root in cache_roots:
+        if not root.is_dir():
+            continue
+        for prefix in ("chromium_headless_shell-", "chromium-"):
+            dirs = sorted((d for d in root.glob(f"{prefix}*") if d.is_dir()), reverse=True)
+            for d in dirs:
+                for rel in rel_candidates:
+                    cand = d / rel
+                    if cand.is_file():
+                        return str(cand)
+    return None
+
+
 class PlaywrightBrowserWorker:
     """Offline fixture renderer, not a production egress transport or privileged CDP broker."""
 
@@ -138,7 +177,8 @@ class PlaywrightBrowserWorker:
         self._browser: Browser | None = None
         self._pages: dict[str, _PrivatePage] = {}
         self._lock = asyncio.Lock()
-        self._executable_path = executable_path
+        env_exec = os.environ.get("AIAGENT_BROWSER_CHROMIUM_EXECUTABLE", "").strip()
+        self._executable_path = executable_path if executable_path is not None else (env_exec or None)
 
     async def _browser_or_start(self) -> Browser:
         # Import remains private so callers never obtain Page/CDP handles.
@@ -153,8 +193,11 @@ class PlaywrightBrowserWorker:
             self._playwright = await async_playwright().start()
             # No --no-sandbox fallback. An unsandboxed browser is NOT an acceptable production profile.
             launch_kwargs: dict[str, Any] = {"headless": True, "chromium_sandbox": True}
-            if self._executable_path:
-                launch_kwargs["executable_path"] = self._executable_path
+            exec_path = self._executable_path
+            if exec_path is None:
+                exec_path = _resolve_dev_chromium_executable(self._playwright.chromium.executable_path)
+            if exec_path:
+                launch_kwargs["executable_path"] = exec_path
             self._browser = await self._playwright.chromium.launch(**launch_kwargs)
         except Exception as exc:
             await self._shutdown_browser()
@@ -886,6 +929,14 @@ class PlaywrightBrowserWorker:
                 await pw.stop()
             except Exception:
                 pass
+
+    async def shutdown_if_idle(self) -> bool:
+        """Close the underlying browser process when zero sessions remain open."""
+        async with self._lock:
+            if self._pages:
+                return False
+            await self._shutdown_browser()
+            return True
 
     async def shutdown(self) -> None:
         async with self._lock:

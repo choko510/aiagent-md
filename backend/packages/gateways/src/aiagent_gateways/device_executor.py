@@ -18,7 +18,7 @@ from typing import Any
 from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
-from aiagent_domain import canonical_json, is_uuid7, sha256_hex, uuid7
+from aiagent_domain import is_uuid7, sha256_hex, uuid7
 
 from .device_dispatch import (
     ActiveDeviceRegistry,
@@ -251,7 +251,7 @@ class DeviceExecutor:
                 "tabId": str(args.get("tabId") or ""),
             }
         )
-        args_sha = sha256_hex(canonical_json(args))
+        args_sha = sha256_hex(args)
 
         with self.db.tx(tenant=claim.tenant_id) as c:
             try:

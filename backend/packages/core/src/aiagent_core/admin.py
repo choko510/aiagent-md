@@ -3,7 +3,10 @@ incarnation after a restore, retention GC, initialize/reseal external Memory tom
 
 python -m aiagent_core.admin logins            (passwords from AIAGENT_LOGIN_<ROLE>_PASSWORD_FILE)
 python -m aiagent_core.admin tenant            (prints a fresh API token once; only its SHA-256 is stored)
+python -m aiagent_core.admin bootstrap         (idempotent first-time admin tenant + short-lived setup token)
 python -m aiagent_core.admin restore-bump      (after PITR / failover: invalidates claims, pointers, permits)
+python -m aiagent_core.admin quarantine-restore (after DB restore: pause queues, clear leases, mark SENDING->UNKNOWN)
+python -m aiagent_core.admin adopt-runs        (after operator checks: adopt runs to current incarnation & resume)
 python -m aiagent_core.admin gc --days 30
 python -m aiagent_core.admin memory-tombstone-init (once, before Memory APIs are enabled)
 python -m aiagent_core.admin memory-tombstone-reseal (after inspecting a valid log with a stale/missing seal)
@@ -15,6 +18,7 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import sys
 from typing import Any
 
 from aiagent_domain import uuid7
@@ -58,19 +62,156 @@ def create_logins(owner_dsn: str, passwords: dict[str, str], *, prefix: str = "a
     return out
 
 
-def provision_tenant(owner_dsn: str) -> dict[str, Any]:
-    t, u, w = uuid7(), uuid7(), uuid7()
+def _insert_api_credential(
+    c: Any,
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str,
+    ttl_seconds: int | None = None,
+) -> tuple[str, str | None]:
+    if ttl_seconds is not None and not (60 <= ttl_seconds <= 31_536_000):
+        raise ValueError("ttl_seconds must be between 60 and 31536000")
     token = "aiag_" + secrets.token_urlsafe(32)
+    token_sha = sha256_bytes(token.encode("utf-8"))
+    if ttl_seconds is None:
+        c.execute(
+            "INSERT INTO agent.api_credentials(token_sha256, tenant_id, user_id, workspace_id) VALUES (%s,%s,%s,%s)",
+            (token_sha, tenant_id, user_id, workspace_id),
+        )
+        return token, None
+    row = c.execute(
+        "INSERT INTO agent.api_credentials(token_sha256, tenant_id, user_id, workspace_id, expires_at)"
+        " VALUES (%s,%s,%s,%s, now() + make_interval(secs => %s)) RETURNING expires_at",
+        (token_sha, tenant_id, user_id, workspace_id, ttl_seconds),
+    ).fetchone()
+    expires_at = row["expires_at"].isoformat() if row is not None and row["expires_at"] is not None else None
+    return token, expires_at
+
+
+def provision_tenant(
+    owner_dsn: str,
+    *,
+    role_code: str = "member",
+    token_ttl_seconds: int | None = None,
+) -> dict[str, Any]:
+    if role_code not in ("member", "admin"):
+        raise ValueError("role_code must be 'member' or 'admin'")
+    t, u, w = uuid7(), uuid7(), uuid7()
     with connect(owner_dsn) as c, c.transaction():
         c.execute("INSERT INTO agent.tenants(id) VALUES (%s)", (t,))
         c.execute("INSERT INTO agent.users(id) VALUES (%s)", (u,))
-        c.execute("INSERT INTO agent.tenant_memberships(tenant_id, user_id) VALUES (%s,%s)", (t, u))
-        c.execute("INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s,%s,%s)", (t, w, u))
         c.execute(
-            "INSERT INTO agent.api_credentials(token_sha256, tenant_id, user_id, workspace_id) VALUES (%s,%s,%s,%s)",
-            (sha256_bytes(token.encode()), t, u, w),
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s,%s,%s)",
+            (t, u, role_code),
         )
-    return {"tenantId": t, "userId": u, "workspaceId": w, "token": token}
+        c.execute("INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s,%s,%s)", (t, w, u))
+        token, expires_at = _insert_api_credential(
+            c,
+            tenant_id=t,
+            user_id=u,
+            workspace_id=w,
+            ttl_seconds=token_ttl_seconds,
+        )
+    out: dict[str, Any] = {"tenantId": t, "userId": u, "workspaceId": w, "roleCode": role_code, "token": token}
+    if expires_at is not None:
+        out["expiresAt"] = expires_at
+    return out
+
+
+def bootstrap_initial_tenant(owner_dsn: str, *, token_ttl_seconds: int = 900) -> dict[str, Any]:
+    """Idempotently provision the initial admin tenant/owner/workspace with a short-lived setup token.
+
+    Re-running never rotates keys or creates duplicate tenants/owners.
+    """
+    if not (60 <= token_ttl_seconds <= 86400):
+        raise ValueError("setup token_ttl_seconds must be between 60 and 86400")
+    with connect(owner_dsn) as c, c.transaction():
+        c.execute("SELECT pg_advisory_xact_lock(73163, 1)")
+        existing = c.execute(
+            "SELECT t.id AS tenant_id, m.user_id, w.id AS workspace_id"
+            " FROM agent.tenants t"
+            " LEFT JOIN agent.tenant_memberships m ON m.tenant_id = t.id AND m.disabled_at IS NULL"
+            " LEFT JOIN agent.workspaces w ON w.tenant_id = t.id AND w.owner_user_id = m.user_id"
+            " ORDER BY t.created_at ASC LIMIT 1"
+        ).fetchone()
+        if existing is not None:
+            return {
+                "initialized": False,
+                "alreadyExists": True,
+                "tenantId": str(existing["tenant_id"]),
+                "userId": str(existing["user_id"]) if existing["user_id"] else None,
+                "workspaceId": str(existing["workspace_id"]) if existing["workspace_id"] else None,
+            }
+        t, u, w = uuid7(), uuid7(), uuid7()
+        c.execute("INSERT INTO agent.tenants(id) VALUES (%s)", (t,))
+        c.execute("INSERT INTO agent.users(id) VALUES (%s)", (u,))
+        c.execute(
+            "INSERT INTO agent.tenant_memberships(tenant_id, user_id, role_code) VALUES (%s,%s,'admin')",
+            (t, u),
+        )
+        c.execute("INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s,%s,%s)", (t, w, u))
+        token, expires_at = _insert_api_credential(
+            c,
+            tenant_id=t,
+            user_id=u,
+            workspace_id=w,
+            ttl_seconds=token_ttl_seconds,
+        )
+        return {
+            "initialized": True,
+            "alreadyExists": False,
+            "tenantId": t,
+            "userId": u,
+            "workspaceId": w,
+            "roleCode": "admin",
+            "token": token,
+            "expiresAt": expires_at,
+        }
+
+
+def issue_api_token(
+    owner_dsn: str,
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str,
+    ttl_seconds: int | None = None,
+) -> dict[str, Any]:
+    with connect(owner_dsn) as c, c.transaction():
+        row = c.execute(
+            "SELECT 1 FROM agent.workspaces w"
+            " JOIN agent.tenant_memberships m ON m.tenant_id = w.tenant_id AND m.user_id = w.owner_user_id"
+            " JOIN agent.tenants t ON t.id = w.tenant_id"
+            " JOIN agent.users u ON u.id = w.owner_user_id"
+            " WHERE w.tenant_id=%s AND w.id=%s AND w.owner_user_id=%s"
+            "   AND w.disabled_at IS NULL AND m.disabled_at IS NULL AND t.disabled_at IS NULL AND u.disabled_at IS NULL",
+            (tenant_id, workspace_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("active tenant/user/workspace scope not found")
+        token, expires_at = _insert_api_credential(
+            c,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            ttl_seconds=ttl_seconds,
+        )
+    out: dict[str, Any] = {"tenantId": tenant_id, "userId": user_id, "workspaceId": workspace_id, "token": token}
+    if expires_at is not None:
+        out["expiresAt"] = expires_at
+    return out
+
+
+def revoke_api_token_sha256(owner_dsn: str, token_sha256: str) -> bool:
+    if len(token_sha256) != 64:
+        raise ValueError("token_sha256 must be 64 hex characters")
+    with connect(owner_dsn) as c, c.transaction():
+        cur = c.execute(
+            "UPDATE agent.api_credentials SET revoked_at = now() WHERE token_sha256 = %s AND revoked_at IS NULL",
+            (token_sha256.lower(),),
+        )
+        return cur.rowcount == 1
 
 
 def add_user(owner_dsn: str, tenant_id: str) -> dict[str, Any]:
@@ -90,14 +231,66 @@ def add_user(owner_dsn: str, tenant_id: str) -> dict[str, Any]:
 
 def restore_bump(owner_dsn: str) -> int:
     """After PITR/failover: new incarnation; queue dispatch paused until an operator verifies and unpauses."""
-    with connect(owner_dsn) as c:
+    with connect(owner_dsn) as c, c.transaction():
         row = c.execute(
             "UPDATE agent.schema_control SET restore_incarnation = restore_incarnation + 1, dispatch_paused = true,"
             " changed_at = now() RETURNING restore_incarnation"
         ).fetchone()
         c.execute("UPDATE agent.egress_permits SET revoked_at = now() WHERE revoked_at IS NULL")
+        c.execute("UPDATE queue.queues SET paused = true, updated_at = now()")
     assert row is not None
     return int(row["restore_incarnation"])
+
+
+def quarantine_after_restore(owner_dsn: str) -> dict[str, int]:
+    """Quarantine a freshly restored database: bump incarnation, pause queues, revoke permits, clear leases,
+    and convert any SENDING intents/effects into UNKNOWN for explicit reconciliation."""
+    with connect(owner_dsn) as c, c.transaction():
+        row = c.execute(
+            "UPDATE agent.schema_control SET restore_incarnation = restore_incarnation + 1, dispatch_paused = true,"
+            " changed_at = now() RETURNING restore_incarnation"
+        ).fetchone()
+        assert row is not None
+        incarnation = int(row["restore_incarnation"])
+        c.execute("UPDATE agent.egress_permits SET revoked_at = now() WHERE revoked_at IS NULL")
+        c.execute("UPDATE queue.queues SET paused = true, updated_at = now()")
+        jobs_cur = c.execute(
+            "UPDATE queue.jobs SET status='READY', locked_by=NULL, locked_until=NULL, updated_at=now()"
+            " WHERE status='CLAIMED'"
+        )
+        intents_cur = c.execute(
+            "UPDATE agent.tool_intents SET status_code='UNKNOWN', updated_at=now() WHERE status_code='SENDING'"
+        )
+        effects_cur = c.execute(
+            "UPDATE agent.side_effect_records SET outcome_code='UNKNOWN', updated_at=now() WHERE outcome_code='SENDING'"
+        )
+        leases_cur = c.execute(
+            "UPDATE agent.runs SET lease_expires_at = NULL, lease_owner_ref = NULL, framework_ref = NULL,"
+            " updated_at = now() WHERE lease_expires_at IS NOT NULL OR lease_owner_ref IS NOT NULL"
+        )
+        runs_cur = c.execute(
+            "UPDATE agent.runs r SET status_code = CASE"
+            " WHEN EXISTS (SELECT 1 FROM agent.tool_intents i WHERE i.tenant_id = r.tenant_id"
+            " AND i.run_id = r.id AND i.status_code = 'UNKNOWN') THEN 'WAITING_RECONCILIATION'"
+            " ELSE 'PAUSED' END,"
+            " updated_at = now()"
+            " WHERE r.status_code IN ('CLAIMED', 'RUNNING', 'CANCELLING')"
+        )
+        c.execute(
+            "UPDATE agent.tasks t SET status_code = r.status_code, updated_at = now()"
+            " FROM agent.runs r"
+            " WHERE t.tenant_id = r.tenant_id AND t.active_run_id = r.id"
+            " AND t.status_code IN ('RUNNING', 'CANCELLING')"
+            " AND r.status_code IN ('PAUSED', 'WAITING_RECONCILIATION')"
+        )
+    return {
+        "incarnation": incarnation,
+        "clearedJobs": jobs_cur.rowcount,
+        "unknownIntents": intents_cur.rowcount,
+        "unknownEffects": effects_cur.rowcount,
+        "clearedLeases": leases_cur.rowcount,
+        "pausedRuns": runs_cur.rowcount,
+    }
 
 
 def adopt_runs_after_restore(owner_dsn: str) -> int:
@@ -114,6 +307,7 @@ def adopt_runs_after_restore(owner_dsn: str) -> int:
             " ('SUCCEEDED','PARTIAL','FAILED','CANCELLED','EXPIRED','BUDGET_EXHAUSTED')"
         )
         c.execute("UPDATE agent.schema_control SET dispatch_paused = false, changed_at = now()")
+        c.execute("UPDATE queue.queues SET paused = false, updated_at = now()")
         return cur.rowcount
 
 
@@ -141,7 +335,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=[
             "logins",
             "tenant",
+            "bootstrap",
+            "issue-token",
+            "revoke-token",
             "restore-bump",
+            "quarantine-restore",
             "adopt-runs",
             "gc",
             "memory-tombstone-init",
@@ -150,6 +348,12 @@ def main(argv: list[str] | None = None) -> int:
         ],
     )
     ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--ttl-seconds", type=int, default=None)
+    ap.add_argument("--tenant-id", default=None)
+    ap.add_argument("--user-id", default=None)
+    ap.add_argument("--workspace-id", default=None)
+    ap.add_argument("--token-sha256", default=None)
+    ap.add_argument("--stdin", action="store_true", help="Read raw token from stdin to compute SHA-256")
     a = ap.parse_args(argv)
     s = secret("AIAGENT_MIGRATE_DSN")
     assert s is not None
@@ -162,11 +366,46 @@ def main(argv: list[str] | None = None) -> int:
                 pw[short] = v.reveal()
         print("logins:", ", ".join(create_logins(dsn, pw).values()))
     elif a.cmd == "tenant":
-        r = provision_tenant(dsn)
+        r = provision_tenant(dsn, token_ttl_seconds=a.ttl_seconds)
         print(f"tenant={r['tenantId']} user={r['userId']} workspace={r['workspaceId']}")
         print(f"token={r['token']}  (shown once)")
+    elif a.cmd == "bootstrap":
+        ttl = 900 if a.ttl_seconds is None else a.ttl_seconds
+        r = bootstrap_initial_tenant(dsn, token_ttl_seconds=ttl)
+        if r["alreadyExists"]:
+            print(f"already initialized: tenant={r['tenantId']} workspace={r['workspaceId']}")
+        else:
+            print(f"tenant={r['tenantId']} user={r['userId']} workspace={r['workspaceId']} role={r['roleCode']}")
+            print(f"token={r['token']}  (shown once, expires={r['expiresAt']})")
+    elif a.cmd == "issue-token":
+        if not (a.tenant_id and a.user_id and a.workspace_id):
+            print("issue-token requires --tenant-id, --user-id, and --workspace-id", file=sys.stderr)
+            return 2
+        r = issue_api_token(
+            dsn,
+            tenant_id=a.tenant_id,
+            user_id=a.user_id,
+            workspace_id=a.workspace_id,
+            ttl_seconds=a.ttl_seconds,
+        )
+        print(f"token={r['token']}  (shown once)")
+    elif a.cmd == "revoke-token":
+        token_sha = a.token_sha256
+        if a.stdin:
+            raw = sys.stdin.read().strip()
+            if not raw:
+                print("empty token on stdin", file=sys.stderr)
+                return 2
+            token_sha = sha256_bytes(raw.encode("utf-8"))
+        if not token_sha:
+            print("revoke-token requires --token-sha256 or --stdin", file=sys.stderr)
+            return 2
+        revoked = revoke_api_token_sha256(dsn, token_sha)
+        print("revoked:", revoked)
     elif a.cmd == "restore-bump":
         print("restore_incarnation:", restore_bump(dsn))
+    elif a.cmd == "quarantine-restore":
+        print("quarantined:", quarantine_after_restore(dsn))
     elif a.cmd == "adopt-runs":
         print("adopted runs:", adopt_runs_after_restore(dsn))
     elif a.cmd == "memory-tombstone-init":

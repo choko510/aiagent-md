@@ -16,6 +16,7 @@ from typing import Any, Literal
 from aiagent_context.models import SafeStop, forbid_secrets
 from aiagent_core import config
 from aiagent_core.db import Database
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_memory.mem0_adapter import Mem0SemanticAdapter, VectorHit
 from aiagent_memory.memory_indexer import (
     BoundedMemoryIndexer,
@@ -275,6 +276,7 @@ def run_postgres_index_batch(
     max_jobs_per_batch: int = 20,
     now: datetime | None = None,
     external_background_authorizer: Callable[..., None] | None = None,
+    governor: ResourceGovernor | None = None,
 ) -> MemoryIndexBatchReport:
     """Run one bounded indexing batch against PostgreSQL using gateway-held KeyRing + EmbeddingProvider.
 
@@ -283,14 +285,17 @@ def run_postgres_index_batch(
     authorized ModelGateway background policy authorizer approves the request. Delete jobs still
     run unconditionally so revoked/deleted vectors never linger.
     """
-    allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
+    eff_profile = config.profile()
+    allowed, reason = config.semantic_memory_availability_decision(profile=eff_profile)
     if not allowed:
         return MemoryIndexBatchReport(disabled_reason=reason)
 
     provider_name, cfg_version, cfg_dims = config.configured_embedding_provider_and_model()
     model_name = cfg_version.split(":")[1]
     providers = (
-        embedding_providers if embedding_providers is not None else {"fake": FakeEmbeddingProvider(dimensions=cfg_dims)}
+        embedding_providers
+        if embedding_providers is not None
+        else ({"fake": FakeEmbeddingProvider(dimensions=cfg_dims)} if eff_profile != "production" else {})
     )
     provider = providers.get(provider_name)
 
@@ -315,6 +320,15 @@ def run_postgres_index_batch(
         ) -> tuple[float, ...]:
             if provider is None:
                 raise SafeStop("EMBEDDING_PROVIDER_UNAVAILABLE")
+            if config.profile() == "production" and (
+                provider_name == "fake" or isinstance(provider, FakeEmbeddingProvider)
+            ):
+                raise SafeStop("FAKE_EMBEDDING_PRODUCTION_DISABLED")
+            cap_fn = getattr(provider, "capability", None)
+            if callable(cap_fn):
+                cap = cap_fn(model_name)
+                if int(getattr(cap, "dimensions", cfg_dims)) != cfg_dims:
+                    raise SafeStop("EMBEDDING_DIMENSION_MISMATCH")
             if not isinstance(text, str) or not text.strip():
                 raise SafeStop("EMPTY_MEMORY_TEXT")
             if len(text.encode("utf-8")) > _MAX_INDEX_TEXT_BYTES:
@@ -335,11 +349,29 @@ def run_postgres_index_batch(
                 )
             return _run_embed_provider(provider, model_name, text, purpose, deadline_ms=deadline_ms)
 
-    buffered = _BufferedVectorStore()
-    queue = PostgresModelGatewayIndexQueue(db, key_ring, buffered)
-    adapter = Mem0SemanticAdapter(_ProviderEmbeddingPort(), buffered)
-    worker = BoundedMemoryIndexer(queue, adapter, worker_id=worker_id, max_jobs_per_batch=max_jobs_per_batch)
-    return worker.process_batch(now=now or datetime.now(UTC))
+    lease = None
+    if governor is not None:
+        try:
+            lease = governor.admit(
+                "embedding",
+                owner_key="system:memory_indexer",
+                task_id="memory-indexer",
+                run_id=worker_id,
+                lease_epoch=1,
+            )
+        except ResourceExhaustedError as exc:
+            return MemoryIndexBatchReport(disabled_reason=exc.reason)
+
+    try:
+        buffered = _BufferedVectorStore()
+        queue = PostgresModelGatewayIndexQueue(db, key_ring, buffered)
+        adapter = Mem0SemanticAdapter(_ProviderEmbeddingPort(), buffered)
+        worker = BoundedMemoryIndexer(queue, adapter, worker_id=worker_id, max_jobs_per_batch=max_jobs_per_batch)
+        return worker.process_batch(now=now or datetime.now(UTC))
+    finally:
+        if governor is not None and lease is not None:
+            governor.release(lease, run_id=worker_id, lease_epoch=1)
+            governor.record_job_completed(inflight_jobs=0)
 
 
 class MemoryIndexWorker:
@@ -356,15 +388,23 @@ class MemoryIndexWorker:
         poll_interval_s: float | None = None,
         max_backoff_s: float = 30.0,
         external_background_authorizer: Callable[..., None] | None = None,
+        governor: ResourceGovernor | None = None,
     ) -> None:
         self.db = db
         self.key_ring = key_ring
         self.embedding_providers = embedding_providers
         self.worker_id = worker_id or f"model-gateway-mem0-indexer:{os.getpid()}"
-        self.batch_size = max(1, min(int(batch_size), 64))
+        self.governor = governor
+        bounded_batch = max(1, min(int(batch_size), 64))
+        if governor is not None and not governor.profile.optional_workers_default:
+            bounded_batch = min(bounded_batch, 4)
+        self.batch_size = bounded_batch
         env_poll = os.environ.get("AIAGENT_MEMORY_INDEX_POLL_S", "").strip()
         raw_poll = float(env_poll) if env_poll else 2.0
-        self.poll_interval_s = max(0.05, poll_interval_s if poll_interval_s is not None else raw_poll)
+        eff_poll = max(0.05, poll_interval_s if poll_interval_s is not None else raw_poll)
+        if poll_interval_s is None and governor is not None and not governor.profile.optional_workers_default:
+            eff_poll = max(eff_poll, 10.0)
+        self.poll_interval_s = eff_poll
         self.max_backoff_s = max(self.poll_interval_s, float(max_backoff_s))
         self._external_authorizer = external_background_authorizer
         self.running = False
@@ -402,6 +442,7 @@ class MemoryIndexWorker:
             max_jobs_per_batch=self.batch_size,
             now=now,
             external_background_authorizer=self._external_authorizer,
+            governor=self.governor,
         )
         self.last_report = rep
         if rep.failed == 0 and rep.disabled_reason is None:
@@ -410,6 +451,9 @@ class MemoryIndexWorker:
             self.consecutive_errors = 0
         elif rep.disabled_reason is not None:
             self.last_error = rep.disabled_reason
+        elif rep.failed > 0:
+            self.consecutive_errors += 1
+            self.last_error = "INDEX_BATCH_PARTIAL_FAILURE"
         return rep
 
     async def run_loop(self, stop_event: asyncio.Event) -> None:
@@ -438,12 +482,16 @@ class MemoryIndexWorker:
             self.running = False
 
     def status_snapshot(self) -> dict[str, Any]:
+        gov_pressure = self.governor.current_decision().pressure_level if self.governor is not None else None
+        gov_profile = self.governor.profile.name if self.governor is not None else None
         return {
             "workerId": self.worker_id,
             "running": self.running,
             "externalBackgroundEmbeddingEnabled": self._external_authorizer is not None,
             "pgvectorAvailable": self.pgvector_available,
             "retrievalMode": "pgvector_semantic" if self.pgvector_available else "keyword_fallback",
+            "resourceProfile": gov_profile,
+            "governorPressure": gov_pressure,
             "lastRunAt": self.last_run_at.isoformat() if self.last_run_at else None,
             "lastSuccessAt": self.last_success_at.isoformat() if self.last_success_at else None,
             "lastError": self.last_error,

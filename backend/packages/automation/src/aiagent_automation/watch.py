@@ -8,14 +8,21 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .campaign import Clock, Rejected, parse_utc
+
+CATCHUP_POLICIES: frozenset[str] = frozenset({"skip", "latest", "all_bounded"})
+MAX_CATCHUP_CAP = 10
+MIN_INTERVAL_MINUTES = 5
+MAX_INTERVAL_MINUTES = 10_080
+DEFAULT_GRACE_SECONDS = 300
+LIFECYCLE_STATES: frozenset[str] = frozenset({"active", "paused", "retired"})
 
 
 @dataclass(frozen=True)
@@ -67,6 +74,204 @@ def next_daily(watch: DailyWatch, after_utc: datetime) -> datetime | None:
         if slot is not None and slot > after_utc and slot >= parse_utc(watch.start_utc):
             return slot
     return None
+
+
+def _bounded_interval_minutes(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise Rejected("BAD_INTERVAL_MINUTES")
+    if not (MIN_INTERVAL_MINUTES <= raw <= MAX_INTERVAL_MINUTES):
+        raise Rejected("BAD_INTERVAL_MINUTES")
+    return raw
+
+
+def _parse_optional_utc(raw: Any, code: str) -> datetime | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return parse_utc(str(raw).strip())
+    except Rejected as exc:
+        raise Rejected(code) from exc
+
+
+def due_watch_slots(
+    watch: DailyWatch,
+    now_utc: datetime,
+    *,
+    catchup_policy: str = "latest",
+    max_catchup: int = 1,
+    grace_seconds: int = DEFAULT_GRACE_SECONDS,
+    interval_minutes: int | None = None,
+    expires_at: datetime | None = None,
+    last_slot: datetime | None = None,
+) -> list[datetime]:
+    """Compute bounded due slots up to `now_utc`, respecting DST, deadline, and catchup policy."""
+    if now_utc.tzinfo is None:
+        raise Rejected("NAIVE_CLOCK")
+    if catchup_policy not in CATCHUP_POLICIES:
+        raise Rejected("BAD_CATCHUP_POLICY")
+    if isinstance(max_catchup, bool) or not isinstance(max_catchup, int) or not (1 <= max_catchup <= MAX_CATCHUP_CAP):
+        raise Rejected("BAD_MAX_CATCHUP")
+    if isinstance(grace_seconds, bool) or not isinstance(grace_seconds, int) or grace_seconds < 0:
+        raise Rejected("BAD_GRACE_SECONDS")
+    eff_interval = _bounded_interval_minutes(interval_minutes)
+
+    eval_now = now_utc.astimezone(UTC)
+    if expires_at is not None:
+        exp_utc = expires_at.astimezone(UTC) if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
+        if eval_now > exp_utc:
+            return []
+
+    start_dt = parse_utc(watch.start_utc)
+    if eval_now < start_dt:
+        return []
+    lower_bound = last_slot.astimezone(UTC) if (last_slot is not None and last_slot.tzinfo is not None) else None
+
+    candidates: list[datetime] = []
+    if eff_interval is not None:
+        step = timedelta(minutes=eff_interval)
+        anchor = start_dt
+        if lower_bound is not None and lower_bound >= start_dt:
+            elapsed_steps = max(1, int((lower_bound - start_dt) // step) + 1)
+            anchor = start_dt + step * elapsed_steps
+        total_steps = max(0, int((eval_now - anchor) // step))
+        start_idx = max(0, total_steps - (MAX_CATCHUP_CAP + 2))
+        cur = anchor + step * start_idx
+        while cur <= eval_now:
+            if cur >= start_dt and (lower_bound is None or cur > lower_bound):
+                candidates.append(cur)
+            cur = cur + step
+    else:
+        zone = ZoneInfo(watch.timezone_id)
+        now_local_day = eval_now.astimezone(zone).date()
+        lookback_days = min(MAX_CATCHUP_CAP + 2, 14)
+        for offset in range(lookback_days, -1, -1):
+            slot = local_slot(now_local_day - timedelta(days=offset), watch)
+            if slot is not None and start_dt <= slot <= eval_now and (lower_bound is None or slot > lower_bound):
+                candidates.append(slot)
+
+    if not candidates:
+        return []
+    if catchup_policy == "skip":
+        latest = candidates[-1]
+        return [latest] if (eval_now - latest).total_seconds() <= grace_seconds else []
+    if catchup_policy == "latest":
+        return [candidates[-1]]
+    return candidates[-max_catchup:]
+
+
+def next_watch_run(
+    watch: DailyWatch,
+    after_utc: datetime,
+    *,
+    interval_minutes: int | None = None,
+    expires_at: datetime | None = None,
+) -> datetime | None:
+    """Compute the next scheduled UTC run time, returning None after deadline expiration."""
+    if after_utc.tzinfo is None:
+        raise Rejected("NAIVE_CLOCK")
+    eval_after = after_utc.astimezone(UTC)
+    exp_utc = (
+        expires_at.astimezone(UTC)
+        if (expires_at is not None and expires_at.tzinfo is not None)
+        else (expires_at.replace(tzinfo=UTC) if expires_at is not None else None)
+    )
+    if exp_utc is not None and eval_after >= exp_utc:
+        return None
+    eff_interval = _bounded_interval_minutes(interval_minutes)
+    if eff_interval is None:
+        nxt = next_daily(watch, eval_after)
+    else:
+        start_dt = parse_utc(watch.start_utc)
+        if eval_after < start_dt:
+            nxt = start_dt
+        else:
+            step = timedelta(minutes=eff_interval)
+            steps = int((eval_after - start_dt) // step) + 1
+            nxt = start_dt + step * steps
+    if nxt is not None and exp_utc is not None and nxt > exp_utc:
+        return None
+    return nxt
+
+
+def normalize_watch_source_config(
+    raw_config: Mapping[str, Any] | None,
+    *,
+    target_url: str | None,
+    change_policy: Mapping[str, Any] | None,
+    binding_ids: list[str] | tuple[str, ...],
+    auto_dispatch_enabled: bool,
+) -> dict[str, Any]:
+    """Validate and normalize Watch source_config_json (catchup, cadence, deadline, quiet hours, NL ambiguity)."""
+    cfg = dict(raw_config or {})
+
+    catchup_policy = str(cfg.get("catchupPolicy") or "latest").strip()
+    if catchup_policy not in CATCHUP_POLICIES:
+        raise Rejected("BAD_CATCHUP_POLICY")
+    cfg["catchupPolicy"] = catchup_policy
+
+    raw_max_catchup = cfg.get("maxCatchup", 3 if catchup_policy == "all_bounded" else 1)
+    if isinstance(raw_max_catchup, bool) or not isinstance(raw_max_catchup, int):
+        raise Rejected("BAD_MAX_CATCHUP")
+    if not (1 <= raw_max_catchup <= MAX_CATCHUP_CAP):
+        raise Rejected("BAD_MAX_CATCHUP")
+    cfg["maxCatchup"] = raw_max_catchup
+
+    raw_grace = cfg.get("graceSeconds", DEFAULT_GRACE_SECONDS)
+    if isinstance(raw_grace, bool) or not isinstance(raw_grace, int) or raw_grace < 0 or raw_grace > 86400:
+        raise Rejected("BAD_GRACE_SECONDS")
+    cfg["graceSeconds"] = raw_grace
+
+    if cfg.get("intervalMinutes") is not None:
+        cfg["intervalMinutes"] = _bounded_interval_minutes(cfg["intervalMinutes"])
+
+    exp_dt = _parse_optional_utc(cfg.get("expiresAt"), "BAD_EXPIRES_AT")
+    if exp_dt is not None:
+        cfg["expiresAt"] = exp_dt.isoformat().replace("+00:00", "Z")
+
+    qs = cfg.get("quietStartHour")
+    qe = cfg.get("quietEndHour")
+    if (qs is None) != (qe is None):
+        raise Rejected("BAD_QUIET_HOURS")
+    if qs is not None and qe is not None:
+        if isinstance(qs, bool) or isinstance(qe, bool) or not isinstance(qs, int) or not isinstance(qe, int):
+            raise Rejected("BAD_QUIET_HOURS")
+        if not (0 <= qs <= 23 and 0 <= qe <= 23):
+            raise Rejected("BAD_QUIET_HOURS")
+
+    lifecycle = str(cfg.get("lifecycleState") or "active").strip()
+    if lifecycle not in LIFECYCLE_STATES:
+        raise Rejected("BAD_LIFECYCLE_STATE")
+    cfg["lifecycleState"] = lifecycle
+
+    for bkey, limit_max in (("tokenBudget", 200_000), ("maxModelCalls", 20), ("maxToolCalls", 30)):
+        if cfg.get(bkey) is not None:
+            bval = cfg[bkey]
+            if isinstance(bval, bool) or not isinstance(bval, int) or not (1 <= bval <= limit_max):
+                raise Rejected("BAD_WATCH_BUDGET")
+
+    # Never mark user-supplied manual prices as verified baseline observations.
+    if cfg.get("manualPrice") is not None or cfg.get("initialPrice") is not None:
+        cfg["manualReferenceUnverified"] = True
+
+    nl_spec = str(cfg.get("naturalLanguageSpec") or cfg.get("conditionDescription") or "").strip()
+    has_policy = bool(change_policy)
+    if not target_url and not has_policy:
+        cfg["conditionStatus"] = "unconfigured"
+    elif nl_spec and (not target_url or not has_policy):
+        cfg["conditionStatus"] = "needs_confirmation"
+    else:
+        cfg["conditionStatus"] = str(cfg.get("conditionStatus") or "configured")
+
+    if "consentGranted" in cfg and not isinstance(cfg["consentGranted"], bool):
+        raise Rejected("BAD_CONSENT_FLAG")
+    if auto_dispatch_enabled and cfg.get("consentGranted") is False:
+        raise Rejected("WATCH_CONSENT_REQUIRED")
+    if "consentGranted" not in cfg:
+        cfg["consentGranted"] = bool(binding_ids) or not auto_dispatch_enabled
+
+    return cfg
 
 
 class WatchQueue(Protocol):

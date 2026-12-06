@@ -14,11 +14,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
 from aiagent_multimodal.errors import MmiError
 from aiagent_multimodal.jail_executor import SubprocessJailParserExecutor
 from aiagent_multimodal.limits import MmiLimits
+from aiagent_multimodal.parser_registry import supported_formats
 from aiagent_multimodal.pipeline import InProcessParserExecutor, ParserExecutor
 from aiagent_multimodal.service import MultimodalService, ServiceConfig
 from aiagent_multimodal.store import PostgresStore, Principal
@@ -50,6 +52,7 @@ def build_router(
     executor: ParserExecutor | None = None,
     allow_inprocess: bool | None = None,
     profile: str = "test",
+    resource_governor: ResourceGovernor | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/multimodal", tags=["multimodal"])
     lock = threading.Lock()
@@ -150,6 +153,8 @@ def build_router(
             raise HTTPException(422, detail={"error": f"INVALID_{key.upper()}"})
         return value
 
+    _unsupported_formats = ["html", "doc", "xls", "ppt", "docm", "xlsm", "pptm", "svg", "zip", "rtf"]
+
     @router.get("/capabilities")
     async def capabilities() -> JSONResponse:
         if profile == "production":
@@ -159,6 +164,11 @@ def build_router(
                     "externalVision": False,
                     "localOcr": "unavailable",
                     "encryptedAtRest": False,
+                    "supportedFormats": [],
+                    "unsupportedFormats": _unsupported_formats,
+                    "ocrVerificationPolicy": "unverified_without_independent_verification",
+                    "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
+                    "resourceGoverned": resource_governor is not None,
                     "note": "production multimodal admission is disabled until an attested isolated worker exists",
                 }
             )
@@ -178,6 +188,11 @@ def build_router(
                 "externalVision": False,
                 "localOcr": "optional",
                 "encryptedAtRest": service.blobs.encrypted_at_rest,
+                "supportedFormats": sorted(supported_formats()),
+                "unsupportedFormats": _unsupported_formats,
+                "ocrVerificationPolicy": "unverified_without_independent_verification",
+                "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
+                "resourceGoverned": resource_governor is not None,
                 "note": service.isolation_note,
             }
         )
@@ -301,6 +316,27 @@ def build_router(
         service = get_service()
         if service.pipeline is None:
             raise HTTPException(503, detail={"error": "PARSER_ISOLATION_UNAVAILABLE"})
+        lease = None
+        if resource_governor is not None:
+            try:
+                lease = resource_governor.admit(
+                    "parser",
+                    owner_key=f"{p.tenant_id}:{p.owner_user_id}",
+                    task_id=job_id,
+                    run_id=job_id,
+                    lease_epoch=0,
+                )
+            except ResourceExhaustedError as exc:
+                raise HTTPException(
+                    exc.http_status,
+                    detail={
+                        "error": exc.code,
+                        "reason": exc.reason,
+                        "pressureLevel": exc.pressure_level,
+                        "retryAfterSeconds": exc.retry_after_s,
+                    },
+                    headers={"Retry-After": str(exc.retry_after_s)},
+                ) from None
         try:
             # Parsing and verification are CPU/IO-bound synchronous code. Running them
             # directly in the event loop would stall every other request in this worker.
@@ -308,6 +344,9 @@ def build_router(
             return JSONResponse(await asyncio.to_thread(service.get_job, p, job_id))
         except MmiError as exc:
             raise _http(exc) from None
+        finally:
+            if resource_governor is not None and lease is not None:
+                resource_governor.release(lease, run_id=job_id, lease_epoch=0)
 
     @router.get("/jobs/{job_id}")
     async def get_job(job_id: str, p: P) -> JSONResponse:

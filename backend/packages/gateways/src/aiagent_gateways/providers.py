@@ -10,6 +10,7 @@ fallback, budget, privacy gating and the response checkpoint. Credentials are in
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -19,9 +20,85 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from aiagent_core import config
 from aiagent_core.config import Secret
+
+MAX_SSE_LINE_CHARS = 262_144
+MAX_PROVIDER_EVENTS = 20_000
+MAX_TOOL_ARGS_CHARS = 131_072
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def validate_provider_endpoint(
+    raw_url: str,
+    *,
+    external_recipient: bool,
+    profile: str | None = None,
+    allow_template_braces: bool = False,
+) -> str:
+    """Validate provider endpoint URL against SSRF, userinfo, and production transport rules."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError("provider endpoint URL is required")
+    cleaned = raw_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("provider endpoint URL contains control or whitespace characters")
+    probe_url = cleaned.replace("{model}", "model") if allow_template_braces else cleaned
+    parts = urlsplit(probe_url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported provider endpoint scheme: {scheme!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("provider endpoint URL must not include userinfo")
+    if parts.fragment:
+        raise ValueError("provider endpoint URL must not include fragment")
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("provider endpoint URL must include hostname")
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("invalid provider endpoint port") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("provider endpoint port out of range")
+
+    eff_profile = (profile if profile is not None else config.profile()).strip().lower()
+    is_loopback = host in _LOOPBACK_HOSTS
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+        is_loopback = ip_obj.is_loopback
+    except ValueError:
+        ip_obj = None
+
+    if not external_recipient:
+        if not is_loopback:
+            raise ValueError("local/non-external provider endpoint is restricted to loopback hosts")
+    else:
+        if ip_obj is not None and (ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast):
+            raise ValueError("provider endpoint IP is forbidden (link-local/unspecified/multicast)")
+        if eff_profile == "production":
+            if scheme != "https":
+                raise ValueError("production external provider endpoint must use https")
+            if is_loopback or (ip_obj is not None and (ip_obj.is_private or ip_obj.is_reserved)):
+                raise ValueError("production external provider endpoint cannot target private or loopback addresses")
+    return cleaned
+
+
+def _derive_models_url(endpoint_url: str, default_path: str = "/v1/models") -> str:
+    parts = urlsplit(endpoint_url)
+    path = parts.path or ""
+    if path.endswith("/chat/completions"):
+        new_path = path[: -len("/chat/completions")] + "/models"
+    elif path.endswith("/messages"):
+        new_path = path[: -len("/messages")] + "/models"
+    elif path.endswith("/embeddings"):
+        new_path = path[: -len("/embeddings")] + "/models"
+    else:
+        new_path = default_path
+    return urlunsplit((parts.scheme, parts.netloc, new_path, "", ""))
 
 
 @dataclass(frozen=True)
@@ -40,6 +117,16 @@ class Capability:
     provider: str
     external_recipient: bool  # sends tenant data to a third party (needs recipient consent)
     output_limit_param: str = "max_tokens"  # provider request field used to cap output tokens
+    text: bool = True
+    structured_output: bool = False
+    image: bool = False
+    reasoning: bool = False
+    embedding: bool = False
+    max_context_tokens: int | None = None
+    max_output_tokens: int = 4096
+    thinking_param: str | None = None
+    verified: bool = False
+    verification_status: str = "UNVERIFIED"
 
 
 @dataclass
@@ -326,7 +413,23 @@ class FakeModelProvider:
         self.key = key  # held to prove it never leaves the gateway
 
     def capability(self, model: str) -> Capability:
-        return Capability(True, True, 400_000, "fake", False)
+        del model
+        return Capability(
+            True,
+            True,
+            400_000,
+            "fake",
+            False,
+            text=True,
+            structured_output=True,
+            image=False,
+            reasoning=True,
+            max_context_tokens=100_000,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+            thinking_param=None,
+            verified=True,
+            verification_status="VERIFIED_FIXTURE",
+        )
 
     async def stream(
         self,
@@ -336,7 +439,10 @@ class FakeModelProvider:
         tools: list[dict[str, Any]],
         *,
         stream: str = "main",
+        max_output_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
+        del model, max_output_tokens, thinking
         msgs = messages
         names = [t["name"] for t in tools]
         out = fake_policy(stream, msgs, names)
@@ -377,18 +483,59 @@ class AnthropicProvider:
         *,
         proxy_token: Secret | None = None,
         url: str | None = None,
+        provider_name: str = "anthropic",
+        external_recipient: bool = True,
+        max_context_chars: int = 600_000,
+        max_output_tokens: int = MAX_OUTPUT_TOKENS,
         timeout_s: float = 120.0,
         verify: bool | ssl.SSLContext = True,
     ) -> None:
         self.key, self.proxy, self.timeout_s, self.verify = key, proxy, timeout_s, verify
         self.proxy_token = proxy_token  # identifies the Model Gateway to the Trusted Egress (standing destination)
-        self.url = url or self.URL
+        self.provider_name = provider_name
+        self.external_recipient = external_recipient
+        self.max_context_chars = max_context_chars
+        self.max_output_tokens = max_output_tokens
+        self.url = validate_provider_endpoint(url or self.URL, external_recipient=external_recipient)
 
-    def _client(self) -> httpx.AsyncClient:
-        return _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify)
+    def _client(self, *, timeout_s: float | None = None) -> httpx.AsyncClient:
+        return _egress_http_client(
+            self.proxy, self.proxy_token, self.timeout_s if timeout_s is None else timeout_s, self.verify
+        )
 
     def capability(self, model: str) -> Capability:
-        return Capability(True, True, 600_000, "anthropic", True)
+        del model
+        return Capability(
+            True,
+            True,
+            self.max_context_chars,
+            self.provider_name,
+            self.external_recipient,
+            output_limit_param="max_tokens",
+            text=True,
+            structured_output=True,
+            image=True,
+            reasoning=True,
+            max_context_tokens=200_000,
+            max_output_tokens=self.max_output_tokens,
+            thinking_param="anthropic_thinking",
+            verified=False,
+            verification_status="STATIC_CONFIGURED",
+        )
+
+    async def list_models(self) -> list[str]:
+        """Safe read-only GET /v1/models via Trusted Egress proxy."""
+        models_url = _derive_models_url(self.url, "/v1/models")
+        headers = {"x-api-key": self.key.reveal(), "anthropic-version": "2023-06-01"}
+        try:
+            async with self._client(timeout_s=min(self.timeout_s, 10.0)) as client:
+                resp = await client.get(models_url, headers=headers)
+                _raise_for_status(resp, unknown_on_5xx=False)
+                data = resp.json()
+        except httpx.TransportError as exc:
+            raise ProviderError("UNAVAILABLE", True) from exc
+        items = data.get("data") or []
+        return [str(it["id"]) for it in items if isinstance(it, dict) and it.get("id")]
 
     @staticmethod
     def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -420,10 +567,15 @@ class AnthropicProvider:
         tools: list[dict[str, Any]],
         *,
         stream: str = "main",
+        max_output_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
-        body = {
+        del stream
+        cap = self.capability(model)
+        out_limit = min(max_output_tokens or MAX_OUTPUT_TOKENS, cap.max_output_tokens)
+        body: dict[str, Any] = {
             "model": model,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": out_limit,
             "stream": True,
             "system": system,
             "messages": self._messages(messages),
@@ -431,32 +583,43 @@ class AnthropicProvider:
                 {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools
             ],
         }
+        if thinking and thinking.get("budget_tokens"):
+            budget = int(thinking["budget_tokens"])
+            if budget >= out_limit:
+                raise ProviderError("INVALID_THINKING_BUDGET", False)
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
         headers = {
             "x-api-key": self.key.reveal(),
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
         message_stop_seen = False
+        event_count = 0
+        tool_args_chars = 0
         try:
             async with self._client() as client:
                 async with client.stream("POST", self.url, headers=headers, json=body) as resp:
-                    if resp.status_code in (429, 529):
-                        raise ProviderError("RATE_LIMITED", True)
-                    if resp.status_code >= 500:
-                        # A 5xx may be emitted after the service accepted/billed the
-                        # request. Do not infer non-execution from an error status.
-                        raise ProviderError("OUTCOME_UNKNOWN", False)
-                    if resp.status_code >= 400:
-                        raise ProviderError(f"HTTP_{resp.status_code}", False)
+                    _raise_for_status(resp, unknown_on_5xx=True)
                     current: dict[int, str] = {}
                     async for line in resp.aiter_lines():
+                        if len(line) > MAX_SSE_LINE_CHARS:
+                            raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                         if not line.startswith("data:"):
                             continue
+                        event_count += 1
+                        if event_count > MAX_PROVIDER_EVENTS:
+                            raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                         try:
                             ev = json.loads(line[5:])
                         except ValueError as exc:
                             raise ProviderError("INVALID_STREAM", False) from exc
                         t = ev.get("type")
+                        if t == "error":
+                            err = ev.get("error") or {}
+                            err_type = str(err.get("type") or "")
+                            if err_type in ("overloaded_error", "rate_limit_error"):
+                                raise ProviderError("RATE_LIMITED", True)
+                            raise ProviderError("PROVIDER_ERROR", False)
                         if t == "content_block_start" and ev["content_block"]["type"] == "tool_use":
                             current[ev["index"]] = ev["content_block"]["id"]
                             yield ProviderEvent(
@@ -469,14 +632,23 @@ class AnthropicProvider:
                             elif d["type"] == "thinking_delta":
                                 yield ProviderEvent("reasoning", text=d.get("thinking", ""))
                             elif d["type"] == "input_json_delta":
-                                yield ProviderEvent("tool_args", tool_id=current[ev["index"]], text=d["partial_json"])
+                                part = d["partial_json"]
+                                tool_args_chars += len(part)
+                                if tool_args_chars > MAX_TOOL_ARGS_CHARS:
+                                    raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
+                                yield ProviderEvent("tool_args", tool_id=current[ev["index"]], text=part)
                         elif t == "content_block_stop" and ev["index"] in current:
                             yield ProviderEvent("tool_end", tool_id=current.pop(ev["index"]))
                         elif t == "message_delta" and "usage" in ev:
-                            yield ProviderEvent("usage", usage={"output_tokens": ev["usage"].get("output_tokens", 0)})
+                            u = ev["usage"]
+                            u_out: dict[str, int] = {"output_tokens": int(u.get("output_tokens", 0))}
+                            yield ProviderEvent("usage", usage=u_out)
                         elif t == "message_start":
                             u = ev["message"].get("usage", {})
-                            yield ProviderEvent("usage", usage={"input_tokens": u.get("input_tokens", 0)})
+                            u_in: dict[str, int] = {"input_tokens": int(u.get("input_tokens", 0))}
+                            if isinstance(u.get("cache_read_input_tokens"), int):
+                                u_in["cached_input_tokens"] = u["cache_read_input_tokens"]
+                            yield ProviderEvent("usage", usage=u_in)
                         elif t == "message_stop":
                             message_stop_seen = True
                             yield ProviderEvent("stop")
@@ -498,12 +670,24 @@ def _egress_http_client(
     if proxy_url:
         tok = proxy_token.reveal() if proxy_token is not None else ""
         proxy = httpx.Proxy(proxy_url, headers={"Proxy-Authorization": f"Aiagent model_gateway:{tok}"})
-    return httpx.AsyncClient(proxy=proxy, timeout=timeout_s, trust_env=False, verify=verify)
+    # Never follow HTTP redirects automatically: Sentinel pins destinations and
+    # redirects could leak provider API keys to unintended hosts.
+    return httpx.AsyncClient(proxy=proxy, timeout=timeout_s, trust_env=False, verify=verify, follow_redirects=False)
+
+
+def _raise_for_status(resp: httpx.Response, *, unknown_on_5xx: bool) -> None:
+    """Translate HTTP error/redirect status codes into ProviderError without following 3xx redirects."""
+    if resp.status_code in (429, 529):
+        raise ProviderError("RATE_LIMITED", True)
+    if resp.status_code >= 500:
+        raise ProviderError("OUTCOME_UNKNOWN" if unknown_on_5xx else "UNAVAILABLE", not unknown_on_5xx)
+    if resp.status_code >= 300:
+        raise ProviderError(f"HTTP_{resp.status_code}", False)
 
 
 # ------------------------------------------------------------------------------------------------ OpenAI / Compatible
 class OpenAIProvider:
-    """OpenAI Chat Completions & OpenAI-compatible (Ollama/vLLM/LiteLLM) streaming provider."""
+    """OpenAI Chat Completions & OpenAI-compatible (OpenRouter/DeepSeek/Ollama/vLLM) streaming provider."""
 
     URL = "https://api.openai.com/v1/chat/completions"
 
@@ -517,27 +701,75 @@ class OpenAIProvider:
         provider_name: str = "openai",
         external_recipient: bool = True,
         max_context_chars: int = 400_000,
+        max_output_tokens: int = MAX_OUTPUT_TOKENS,
         timeout_s: float = 120.0,
         verify: bool | ssl.SSLContext = True,
+        include_usage: bool = True,
+        extra_headers: dict[str, str] | None = None,
+        supports_tools: bool = True,
     ) -> None:
         self.key = key
         self.proxy = proxy
         self.proxy_token = proxy_token
-        self.url = url or self.URL
         self.provider_name = provider_name
         self.external_recipient = external_recipient
+        self.url = validate_provider_endpoint(url or self.URL, external_recipient=external_recipient)
         self.max_context_chars = max_context_chars
+        self.max_output_tokens = max_output_tokens
         self.timeout_s = timeout_s
         self.verify = verify
+        self.include_usage = include_usage
+        self.extra_headers = {
+            str(k): str(v)
+            for k, v in (extra_headers or {}).items()
+            if str(k).lower() not in ("authorization", "x-api-key", "x-goog-api-key", "proxy-authorization")
+        }
+        self.supports_tools = supports_tools
+
+    def _client(self, *, timeout_s: float | None = None) -> httpx.AsyncClient:
+        return _egress_http_client(
+            self.proxy, self.proxy_token, self.timeout_s if timeout_s is None else timeout_s, self.verify
+        )
 
     def capability(self, model: str) -> Capability:
         # OpenAI reasoning models (o-series and GPT-5+) reject `max_tokens` and require `max_completion_tokens`.
-        field = (
-            "max_completion_tokens" if model.strip().lower().startswith(("o1", "o3", "o4", "gpt-5")) else "max_tokens"
-        )
+        norm = model.strip().lower()
+        is_reasoning = self.provider_name == "openai" and norm.startswith(("o1", "o3", "o4", "gpt-5"))
+        field = "max_completion_tokens" if is_reasoning else "max_tokens"
+        is_native_openai = self.provider_name == "openai"
         return Capability(
-            True, True, self.max_context_chars, self.provider_name, self.external_recipient, output_limit_param=field
+            self.supports_tools,
+            True,
+            self.max_context_chars,
+            self.provider_name,
+            self.external_recipient,
+            output_limit_param=field,
+            text=True,
+            structured_output=is_native_openai,
+            image=is_native_openai and not norm.startswith("o1-mini"),
+            reasoning=is_reasoning,
+            max_context_tokens=self.max_context_chars // 4,
+            max_output_tokens=self.max_output_tokens,
+            thinking_param="openai_reasoning_effort" if is_reasoning else None,
+            verified=False,
+            verification_status="STATIC_CONFIGURED",
         )
+
+    async def list_models(self) -> list[str]:
+        """Safe read-only GET /v1/models via Trusted Egress proxy."""
+        models_url = _derive_models_url(self.url, "/v1/models")
+        headers: dict[str, str] = {**self.extra_headers}
+        if self.key is not None:
+            headers["authorization"] = "Bearer " + self.key.reveal()
+        try:
+            async with self._client(timeout_s=min(self.timeout_s, 10.0)) as client:
+                resp = await client.get(models_url, headers=headers)
+                _raise_for_status(resp, unknown_on_5xx=False)
+                data = resp.json()
+        except httpx.TransportError as exc:
+            raise ProviderError("UNAVAILABLE", True) from exc
+        items = data.get("data") or []
+        return [str(it["id"]) for it in items if isinstance(it, dict) and it.get("id")]
 
     @staticmethod
     def _messages(system: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -578,16 +810,23 @@ class OpenAIProvider:
         tools: list[dict[str, Any]],
         *,
         stream: str = "main",
+        max_output_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
         del stream
+        cap = self.capability(model)
+        out_limit = min(max_output_tokens or MAX_OUTPUT_TOKENS, cap.max_output_tokens)
         body: dict[str, Any] = {
             "model": model,
             "stream": True,
-            "stream_options": {"include_usage": True},
             "messages": self._messages(system, messages),
         }
+        if self.include_usage:
+            body["stream_options"] = {"include_usage": True}
         # Bound output to the same value the budget reserves; the field is a provider capability, not a name guess.
-        body[self.capability(model).output_limit_param] = MAX_OUTPUT_TOKENS
+        body[cap.output_limit_param] = out_limit
+        if thinking and thinking.get("effort") and cap.thinking_param == "openai_reasoning_effort":
+            body["reasoning_effort"] = str(thinking["effort"])
         if tools:
             body["tools"] = [
                 {
@@ -596,22 +835,21 @@ class OpenAIProvider:
                 }
                 for t in tools
             ]
-        headers = {"content-type": "application/json"}
+        headers = {"content-type": "application/json", **self.extra_headers}
         if self.key is not None:
             headers["authorization"] = "Bearer " + self.key.reveal()
         done_seen = False
+        event_count = 0
+        tool_args_chars = 0
         pending_tools: dict[int, dict[str, Any]] = {}
         open_tools: dict[int, str] = {}
         try:
-            async with _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify) as client:
+            async with self._client() as client:
                 async with client.stream("POST", self.url, headers=headers, json=body) as resp:
-                    if resp.status_code in (429, 529):
-                        raise ProviderError("RATE_LIMITED", True)
-                    if resp.status_code >= 500:
-                        raise ProviderError("OUTCOME_UNKNOWN", False)
-                    if resp.status_code >= 400:
-                        raise ProviderError(f"HTTP_{resp.status_code}", False)
+                    _raise_for_status(resp, unknown_on_5xx=True)
                     async for line in resp.aiter_lines():
+                        if len(line) > MAX_SSE_LINE_CHARS:
+                            raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                         if not line.startswith("data:"):
                             continue
                         raw = line[5:].strip()
@@ -623,10 +861,18 @@ class OpenAIProvider:
                                 yield ProviderEvent("tool_end", tool_id=open_tools.pop(idx))
                             yield ProviderEvent("stop")
                             continue
+                        event_count += 1
+                        if event_count > MAX_PROVIDER_EVENTS:
+                            raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                         try:
                             ev = json.loads(raw)
                         except ValueError as exc:
                             raise ProviderError("INVALID_STREAM", False) from exc
+                        if isinstance(ev.get("error"), dict):
+                            err_code = str(ev["error"].get("code") or ev["error"].get("type") or "")
+                            if err_code in ("rate_limit_exceeded", "429"):
+                                raise ProviderError("RATE_LIMITED", True)
+                            raise ProviderError("PROVIDER_ERROR", False)
                         usage = ev.get("usage")
                         if isinstance(usage, dict):
                             u_out: dict[str, int] = {}
@@ -634,6 +880,12 @@ class OpenAIProvider:
                                 u_out["input_tokens"] = usage["prompt_tokens"]
                             if isinstance(usage.get("completion_tokens"), int):
                                 u_out["output_tokens"] = usage["completion_tokens"]
+                            pdet = usage.get("prompt_tokens_details")
+                            if isinstance(pdet, dict) and isinstance(pdet.get("cached_tokens"), int):
+                                u_out["cached_input_tokens"] = pdet["cached_tokens"]
+                            cdet = usage.get("completion_tokens_details")
+                            if isinstance(cdet, dict) and isinstance(cdet.get("reasoning_tokens"), int):
+                                u_out["reasoning_tokens"] = cdet["reasoning_tokens"]
                             if u_out:
                                 yield ProviderEvent("usage", usage=u_out)
                         choices = ev.get("choices") or []
@@ -653,6 +905,9 @@ class OpenAIProvider:
                             if idx in open_tools:
                                 args_part = fn.get("arguments")
                                 if isinstance(args_part, str) and args_part:
+                                    tool_args_chars += len(args_part)
+                                    if tool_args_chars > MAX_TOOL_ARGS_CHARS:
+                                        raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                                     yield ProviderEvent("tool_args", tool_id=open_tools[idx], text=args_part)
                                 continue
                             buf = pending_tools.setdefault(
@@ -665,6 +920,9 @@ class OpenAIProvider:
                                 buf["name"] = str(fn["name"])
                             args_part = fn.get("arguments")
                             if isinstance(args_part, str) and args_part:
+                                tool_args_chars += len(args_part)
+                                if tool_args_chars > MAX_TOOL_ARGS_CHARS:
+                                    raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                                 buf["args"].append(args_part)
                             if buf["name"]:
                                 tid = str(buf["id"] or f"call_{uuid.uuid4().hex[:16]}")
@@ -701,27 +959,72 @@ class GeminiProvider:
         provider_name: str = "gemini",
         external_recipient: bool = True,
         max_context_chars: int = 800_000,
+        max_output_tokens: int = MAX_OUTPUT_TOKENS,
         timeout_s: float = 120.0,
         verify: bool | ssl.SSLContext = True,
     ) -> None:
         self.key = key
         self.proxy = proxy
         self.proxy_token = proxy_token
-        self.url_template = url_template or self.URL_TEMPLATE
         self.provider_name = provider_name
         self.external_recipient = external_recipient
+        self.url_template = validate_provider_endpoint(
+            url_template or self.URL_TEMPLATE,
+            external_recipient=external_recipient,
+            allow_template_braces=True,
+        )
         self.max_context_chars = max_context_chars
+        self.max_output_tokens = max_output_tokens
         self.timeout_s = timeout_s
         self.verify = verify
 
+    def _client(self, *, timeout_s: float | None = None) -> httpx.AsyncClient:
+        return _egress_http_client(
+            self.proxy, self.proxy_token, self.timeout_s if timeout_s is None else timeout_s, self.verify
+        )
+
     def capability(self, model: str) -> Capability:
-        # OpenAI reasoning models (o-series and GPT-5+) reject `max_tokens` and require `max_completion_tokens`.
-        field = (
-            "max_completion_tokens" if model.strip().lower().startswith(("o1", "o3", "o4", "gpt-5")) else "max_tokens"
-        )
+        norm = model.strip().lower()
+        supports_reasoning = "2.5" in norm or "thinking" in norm
         return Capability(
-            True, True, self.max_context_chars, self.provider_name, self.external_recipient, output_limit_param=field
+            True,
+            True,
+            self.max_context_chars,
+            self.provider_name,
+            self.external_recipient,
+            output_limit_param="maxOutputTokens",
+            text=True,
+            structured_output=True,
+            image=True,
+            reasoning=supports_reasoning,
+            max_context_tokens=self.max_context_chars // 4,
+            max_output_tokens=self.max_output_tokens,
+            thinking_param="gemini_thinking_budget" if supports_reasoning else None,
+            verified=False,
+            verification_status="STATIC_CONFIGURED",
         )
+
+    async def list_models(self) -> list[str]:
+        """Safe read-only GET /v1beta/models via Trusted Egress proxy."""
+        probe = self.url_template.replace("{model}", "placeholder")
+        parts = urlsplit(probe)
+        base_path = parts.path.split("/models/", 1)[0] + "/models"
+        models_url = urlunsplit((parts.scheme, parts.netloc, base_path, "", ""))
+        headers = {"x-goog-api-key": self.key.reveal()}
+        try:
+            async with self._client(timeout_s=min(self.timeout_s, 10.0)) as client:
+                resp = await client.get(models_url, headers=headers)
+                _raise_for_status(resp, unknown_on_5xx=False)
+                data = resp.json()
+        except httpx.TransportError as exc:
+            raise ProviderError("UNAVAILABLE", True) from exc
+        items = data.get("models") or []
+        out: list[str] = []
+        for it in items:
+            if isinstance(it, dict) and it.get("name"):
+                name = str(it["name"])
+                out.append(name[len("models/") :] if name.startswith("models/") else name)
+        return out
 
     @staticmethod
     def _contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -758,12 +1061,19 @@ class GeminiProvider:
         tools: list[dict[str, Any]],
         *,
         stream: str = "main",
+        max_output_tokens: int | None = None,
+        thinking: dict[str, Any] | None = None,
     ) -> AsyncIterator[ProviderEvent]:
         del stream
+        cap = self.capability(model)
+        out_limit = min(max_output_tokens or MAX_OUTPUT_TOKENS, cap.max_output_tokens)
         url = self.url_template.format(model=model)
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": out_limit}
+        if thinking and thinking.get("budget_tokens") and cap.thinking_param == "gemini_thinking_budget":
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking["budget_tokens"])}
         body: dict[str, Any] = {
             "contents": self._contents(messages),
-            "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+            "generationConfig": gen_cfg,
         }
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
@@ -778,16 +1088,14 @@ class GeminiProvider:
             ]
         headers = {"x-goog-api-key": self.key.reveal(), "content-type": "application/json"}
         finish_seen = False
+        event_count = 0
         try:
-            async with _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify) as client:
+            async with self._client() as client:
                 async with client.stream("POST", url, headers=headers, json=body) as resp:
-                    if resp.status_code in (429, 529):
-                        raise ProviderError("RATE_LIMITED", True)
-                    if resp.status_code >= 500:
-                        raise ProviderError("OUTCOME_UNKNOWN", False)
-                    if resp.status_code >= 400:
-                        raise ProviderError(f"HTTP_{resp.status_code}", False)
+                    _raise_for_status(resp, unknown_on_5xx=True)
                     async for line in resp.aiter_lines():
+                        if len(line) > MAX_SSE_LINE_CHARS:
+                            raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                         if not line.startswith("data:"):
                             continue
                         raw = line[5:].strip()
@@ -795,10 +1103,18 @@ class GeminiProvider:
                             finish_seen = True
                             yield ProviderEvent("stop")
                             continue
+                        event_count += 1
+                        if event_count > MAX_PROVIDER_EVENTS:
+                            raise ProviderError("STREAM_LIMIT_EXCEEDED", False)
                         try:
                             ev = json.loads(raw)
                         except ValueError as exc:
                             raise ProviderError("INVALID_STREAM", False) from exc
+                        if isinstance(ev.get("error"), dict):
+                            err_status = str(ev["error"].get("status") or "")
+                            if err_status == "RESOURCE_EXHAUSTED":
+                                raise ProviderError("RATE_LIMITED", True)
+                            raise ProviderError("PROVIDER_ERROR", False)
                         um = ev.get("usageMetadata")
                         if isinstance(um, dict):
                             u_out: dict[str, int] = {}
@@ -806,6 +1122,10 @@ class GeminiProvider:
                                 u_out["input_tokens"] = um["promptTokenCount"]
                             if isinstance(um.get("candidatesTokenCount"), int):
                                 u_out["output_tokens"] = um["candidatesTokenCount"]
+                            if isinstance(um.get("cachedContentTokenCount"), int):
+                                u_out["cached_input_tokens"] = um["cachedContentTokenCount"]
+                            if isinstance(um.get("thoughtsTokenCount"), int):
+                                u_out["reasoning_tokens"] = um["thoughtsTokenCount"]
                             if u_out:
                                 yield ProviderEvent("usage", usage=u_out)
                         for cand in ev.get("candidates") or []:
@@ -929,9 +1249,9 @@ class OpenAIEmbeddingProvider:
         self.key = key
         self.proxy = proxy
         self.proxy_token = proxy_token
-        self.url = url or self.URL
         self.provider_name = provider_name
         self.external_recipient = external_recipient
+        self.url = validate_provider_endpoint(url or self.URL, external_recipient=external_recipient)
         self.dimensions = dimensions
         self.timeout_s = timeout_s
         self.verify = verify
@@ -953,12 +1273,7 @@ class OpenAIEmbeddingProvider:
         try:
             async with _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify) as client:
                 resp = await client.post(self.url, headers=headers, json=body)
-                if resp.status_code in (429, 529):
-                    raise ProviderError("RATE_LIMITED", True)
-                if resp.status_code >= 500:
-                    raise ProviderError("OUTCOME_UNKNOWN", False)
-                if resp.status_code >= 400:
-                    raise ProviderError(f"HTTP_{resp.status_code}", False)
+                _raise_for_status(resp, unknown_on_5xx=True)
                 data = resp.json()
         except httpx.TransportError as exc:
             raise ProviderError("OUTCOME_UNKNOWN", False) from exc
@@ -995,9 +1310,13 @@ class GeminiEmbeddingProvider:
         self.key = key
         self.proxy = proxy
         self.proxy_token = proxy_token
-        self.url_template = url_template or self.URL_TEMPLATE
         self.provider_name = provider_name
         self.external_recipient = external_recipient
+        self.url_template = validate_provider_endpoint(
+            url_template or self.URL_TEMPLATE,
+            external_recipient=external_recipient,
+            allow_template_braces=True,
+        )
         self.dimensions = dimensions
         self.timeout_s = timeout_s
         self.verify = verify
@@ -1022,12 +1341,7 @@ class GeminiEmbeddingProvider:
         try:
             async with _egress_http_client(self.proxy, self.proxy_token, self.timeout_s, self.verify) as client:
                 resp = await client.post(url, headers=headers, json=body)
-                if resp.status_code in (429, 529):
-                    raise ProviderError("RATE_LIMITED", True)
-                if resp.status_code >= 500:
-                    raise ProviderError("OUTCOME_UNKNOWN", False)
-                if resp.status_code >= 400:
-                    raise ProviderError(f"HTTP_{resp.status_code}", False)
+                _raise_for_status(resp, unknown_on_5xx=True)
                 data = resp.json()
         except httpx.TransportError as exc:
             raise ProviderError("OUTCOME_UNKNOWN", False) from exc

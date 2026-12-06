@@ -22,14 +22,19 @@ pub enum DriverOperation {
     DesktopCaptureRoi,
     DesktopInput,
     CuaInspect,
+    CuaGetWindowState,
     CuaAction,
     ChromeInspect,
+    ChromeTabInspect,
     ChromeAction,
+    ProjectDiscover,
     BuildRecipe,
     AndroidList,
+    AndroidListDevices,
     AndroidInstall,
     AndroidLaunch,
     AndroidLogcat,
+    AndroidLogcatReadonly,
 }
 
 impl DriverOperation {
@@ -39,21 +44,47 @@ impl DriverOperation {
             Self::DesktopCaptureRoi => "desktop_capture_roi",
             Self::DesktopInput => "desktop_input",
             Self::CuaInspect => "cua_inspect",
+            Self::CuaGetWindowState => "cua_get_window_state",
             Self::CuaAction => "cua_action",
             Self::ChromeInspect => "chrome_inspect",
+            Self::ChromeTabInspect => "chrome_tab_inspect",
             Self::ChromeAction => "chrome_action",
+            Self::ProjectDiscover => "project_discover",
             Self::BuildRecipe => "build_recipe",
             Self::AndroidList => "android_list",
+            Self::AndroidListDevices => "android_list_devices",
             Self::AndroidInstall => "android_install",
             Self::AndroidLaunch => "android_launch",
             Self::AndroidLogcat => "android_logcat",
+            Self::AndroidLogcatReadonly => "android_logcat_readonly",
         }
     }
 
     pub fn requires_window_binding(self) -> bool {
         matches!(
             self,
-            Self::DesktopCaptureRoi | Self::DesktopInput | Self::CuaInspect | Self::CuaAction
+            Self::DesktopCaptureRoi
+                | Self::DesktopInput
+                | Self::CuaInspect
+                | Self::CuaGetWindowState
+                | Self::CuaAction
+        )
+    }
+
+    pub fn is_readonly(self) -> bool {
+        matches!(
+            self,
+            Self::DesktopEnumerateWindows
+                | Self::DesktopCaptureRoi
+                | Self::CuaInspect
+                | Self::CuaGetWindowState
+                | Self::ChromeInspect
+                | Self::ChromeTabInspect
+                | Self::ProjectDiscover
+                | Self::AndroidList
+                | Self::AndroidListDevices
+                | Self::AndroidLogcat
+                | Self::AndroidLogcatReadonly
         )
     }
 }
@@ -239,6 +270,29 @@ pub struct DriverActionIntent {
     pub args_digest: String,
 }
 
+fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.clone(), canonicalize_json_value(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, GateError> {
+    let normalized = canonicalize_json_value(value);
+    serde_json::to_vec(&normalized).map_err(|_| GateError::Invalid("ARGS_SERIALIZE_FAILED"))
+}
+
 impl DriverActionIntent {
     pub fn new(
         tool_intent_id: String,
@@ -256,6 +310,22 @@ impl DriverActionIntent {
             args_bytes,
             args_digest,
         }
+    }
+
+    pub fn from_wire_arguments(
+        tool_intent_id: String,
+        scope: DriverScopeBinding,
+        window_binding: Option<WindowBinding>,
+        operation: DriverOperation,
+        arguments: &serde_json::Value,
+        expected_args_sha256: &str,
+    ) -> Result<Self, GateError> {
+        let args_bytes = canonical_json_bytes(arguments)?;
+        let intent = Self::new(tool_intent_id, scope, window_binding, operation, args_bytes);
+        if intent.args_digest != expected_args_sha256 {
+            return Err(GateError::Invalid("ARGS_DIGEST_MISMATCH"));
+        }
+        Ok(intent)
     }
 
     pub fn journal_fingerprint(&self) -> String {

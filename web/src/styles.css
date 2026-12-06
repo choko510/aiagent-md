@@ -204,4 +204,25 @@ h1 { font-size:clamp(25px,3.3vw,39px);font-weight:700;letter-spacing:-1.6px;marg
 .kv-list dt { font-weight:700; color:#5a697d; }
 .kv-list dd { margin:0; color:#1c2b40; overflow-wrap:anywhere; }
 .checkbox-inline { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:#3b5271; }
-.muted { font-size:12px; color:#64748b; overflow-wrap:anywhere; }
+.muted { font-size:12px; color:#4e5d71; overflow-wrap:anywhere; }
+
+/* Product Composer, SafeMarkdown, Approval & Settings */
+.detail-stack { display:flex; flex-direction:column; gap:10px; min-width:0; }
+.composer-textarea { width:100%; min-width:0; max-width:100%; border:1px solid #cfd9e8; border-radius:8px; padding:10px 12px; font-family:inherit; font-size:13px; line-height:1.5; resize:vertical; background:#fff; color:#1a2335; }
+.composer-textarea:focus-visible { outline:3px solid #285aaa; outline-offset:2px; }
+.composer-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.composer-options { border:1px solid #e3e8f0; border-radius:10px; padding:8px 12px; background:#fafbfe; font-size:12px; }
+.composer-options summary { cursor:pointer; font-weight:600; color:#3b5271; }
+.text-danger { color:#a13c45; font-weight:600; font-size:12px; }
+.approval-args-details { margin-top:8px; font-size:12px; }
+.approval-args-details summary { cursor:pointer; color:#3b5271; font-weight:600; }
+.safe-md { display:flex; flex-direction:column; gap:8px; font-size:13px; line-height:1.65; color:#1a2335; overflow-wrap:anywhere; }
+.safe-md h3,.safe-md h4,.safe-md h5 { margin:6px 0 2px; color:#1b2a40; }
+.safe-md-p { margin:0; }
+.safe-md-list { margin:0; padding-left:20px; }
+.safe-md-codeblock { background:#0f172a; color:#e2e8f0; padding:10px 12px; border-radius:8px; font-size:11px; overflow:auto; max-width:100%; margin:4px 0; }
+.safe-md-inline-code { background:#eef2f8; padding:1px 5px; border-radius:4px; font-size:12px; }
+.safe-md-quote { margin:2px 0; padding:4px 10px; border-left:3px solid #8fb1ea; color:#42556e; background:#f7fafe; }
+.safe-md-link { color:#225bbd; text-decoration:underline; overflow-wrap:anywhere; }
+.safe-md-origin { font-size:11px; color:#526378; }
+@media(max-width:480px) { .composer-row { grid-template-columns:1fr; } .kv-list { grid-template-columns:1fr; gap:3px; } }

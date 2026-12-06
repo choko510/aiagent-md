@@ -1073,6 +1073,10 @@ class WebExtractionService:
 
         if job.cancel_event.is_set():
             return self.job_store.finish_job(owner, job_id, status="CANCELLED", error_code="CANCELLED")
+        try:
+            self.store.get(owner, job.artifact_id)
+        except WebExtractionError as exc:
+            return self.job_store.finish_job(owner, job_id, status="FAILED", error_code=exc.code)
         return self.job_store.finish_job(owner, job_id, status="SUCCEEDED", result=res)
 
     def extract_artifact(

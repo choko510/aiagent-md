@@ -86,14 +86,17 @@ name = "aiagent-device-drivers"
 version = "0.1.0"
 dependencies = [
  "aiagent-device-core",
+ "aiagent-device-transport",
  "cap-fs-ext",
  "cap-std",
  "ed25519-dalek",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "url",
  "zeroize",
 ]

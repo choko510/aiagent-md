@@ -71,10 +71,13 @@ w sentinel_permit_key "$(r)"; w sandbox_rpc_key "$(r)"; w sandbox_grant_key "$(r
 w preview_capability_key "$(r)"; w preview_attestation_key "$(r)"
 [ -f "$D/github_binding_tokens" ] || w github_binding_tokens "{}"
 [ -f "$D/anthropic_api_key" ] || w anthropic_api_key ""
+[ -f "$D/openai_api_key" ] || w openai_api_key ""
+[ -f "$D/gemini_api_key" ] || w gemini_api_key ""
+[ -f "$D/openai_compat_api_key" ] || w openai_compat_api_key ""
 if [ "$(id -u)" = "0" ]; then
   chown 0:"$SERVICE_GID" "$D"/*
   chmod 0440 "$D"/*
   chown 0:"$SERVICE_GID" "$D"
   chmod 0755 "$D"  # traversable for the compose client; the files themselves are 0440
 fi
-echo "secrets written to $D (add your provider key to anthropic_api_key)"
+echo "secrets written to $D (populate provider key file(s) such as anthropic_api_key/openai_api_key before production start)"

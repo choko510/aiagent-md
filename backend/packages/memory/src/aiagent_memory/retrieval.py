@@ -151,6 +151,7 @@ class MemoryRetriever:
         degraded: list[str] = []
         semantic_by_ref: dict[str, SemanticCandidate] = {}
         if self.semantic is not None:
+            expected_mv = getattr(self.semantic, "model_version", None)
             try:
                 raw_candidates = self.semantic.search_candidates(
                     scope,
@@ -158,9 +159,16 @@ class MemoryRetriever:
                     limit=min(max_items * 4, self.semantic_max_candidates),
                     deadline_ms=self.semantic_deadline_ms,
                 )
+                seen_versions: set[str] = set()
                 for cand in raw_candidates:
                     if not math.isfinite(cand.score) or cand.score < self.semantic_min_score:
                         continue
+                    if cand.embedding_model_version:
+                        if isinstance(expected_mv, str) and expected_mv and cand.embedding_model_version != expected_mv:
+                            continue
+                        seen_versions.add(cand.embedding_model_version)
+                        if len(seen_versions) > 1:
+                            raise SafeStop("VECTOR_MODEL_MISMATCH")
                     prev = semantic_by_ref.get(cand.ref)
                     if prev is None or cand.score > prev.score:
                         semantic_by_ref[cand.ref] = cand
@@ -234,9 +242,17 @@ class MemoryRetriever:
             authorized.append((record, combined_score, kw_rank if kw_rank is not None else 1_000_000))
 
         # Preserve exact repository.search() ordering when no verified semantic signal applies;
-        # otherwise sort deterministically by combined score, keyword priority, and ref.
+        # otherwise sort deterministically by combined score, keyword priority, revision, freshness, and ref.
         if any((score > 0.0 and kw_rank == 1_000_000) or (score > 1.0) for _, score, kw_rank in authorized):
-            authorized.sort(key=lambda item: (-item[1], item[2], item[0].ref))
+            authorized.sort(
+                key=lambda item: (
+                    -item[1],
+                    item[2],
+                    -item[0].revision,
+                    -utc_instant(item[0].observed_at).timestamp(),
+                    item[0].ref,
+                )
+            )
 
         selected: list[MemoryProjection] = []
         used = 0

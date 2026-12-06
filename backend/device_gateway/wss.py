@@ -267,6 +267,11 @@ class DeviceWssChannel:
             if not receipt_fut.done():
                 receipt_fut.set_result(None)
 
+    async def close(self, reason: str = "DEVICE_STOPPED_OR_REVOKED") -> None:
+        self.abort_pending(ConnectionError(reason))
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._socket.close(code=1008, reason=reason[:100]), timeout=2.0)
+
 
 class DeviceWss:
     def __init__(
@@ -277,13 +282,17 @@ class DeviceWss:
         max_connections: int = 32,
         dispatcher: DeviceDispatcherPort | None = None,
         require_signed_receipt: bool = False,
+        recv_timeout_s: float = 15.0,
     ) -> None:
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("invalid connection limit")
+        if not 1.0 <= float(recv_timeout_s) <= 120.0:
+            raise ValueError("invalid recv timeout")
         self._service = service
         self._pairing = pairing
         self._dispatcher = dispatcher
         self._require_signed_receipt = require_signed_receipt
+        self._recv_timeout_s = float(recv_timeout_s)
         self._slots = asyncio.Semaphore(max_connections)
 
     async def _pair(self, socket: ServerConnection) -> None:
@@ -427,7 +436,7 @@ class DeviceWss:
                 wss_channel = DeviceWssChannel(socket, send_lock)
                 await self._dispatcher.register(tenant, owner, device_id_str, wss_channel)
                 while True:
-                    frame = decode_dispatch_frame(await asyncio.wait_for(socket.recv(), timeout=15))
+                    frame = decode_dispatch_frame(await asyncio.wait_for(socket.recv(), timeout=self._recv_timeout_s))
                     kind = frame["kind"]
                     if kind == "HEARTBEAT":
                         next_sequence = int(frame["sequence"])

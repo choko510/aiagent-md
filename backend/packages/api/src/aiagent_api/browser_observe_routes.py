@@ -311,6 +311,13 @@ class ObserveTicketRegistry:
                 if rec.ended or now >= rec.expires_at_epoch:
                     rec.ended = True
                     self._by_sub.pop(sub_id, None)
+            for idem_key, (_, sub_id) in list(self._idempotency.items()):
+                ticket = self._by_sub.get(sub_id)
+                if ticket is None or ticket.ended or ticket.revoked or now >= ticket.expires_at_epoch:
+                    self._idempotency.pop(idem_key, None)
+            while len(self._idempotency) > 1024:
+                oldest = next(iter(self._idempotency))
+                self._idempotency.pop(oldest, None)
 
     def active_count_for_session(self, session_id: str) -> int:
         now = time.time()
@@ -911,6 +918,7 @@ class BrowserObserveHub:
         admission_lookup: AdmissionLookupFn | None = None,
         require_ws_origin: bool = False,
         auth_check_interval_s: float = 0.4,
+        ws_send_timeout_s: float = 2.0,
     ) -> None:
         self.manager = manager
         self.relay = relay
@@ -918,6 +926,7 @@ class BrowserObserveHub:
         self.admission_lookup = admission_lookup
         self.require_ws_origin = require_ws_origin
         self.auth_check_interval_s = auth_check_interval_s
+        self.ws_send_timeout_s = max(0.1, min(float(ws_send_timeout_s), 30.0))
 
     @property
     def has_backend(self) -> bool:
@@ -1607,7 +1616,15 @@ def build_browser_observe_router(
                             and evt.page_generation > rec.page_generation
                         ):
                             rec.page_generation = evt.page_generation
-                        await websocket.send_json(_encode_status_payload(subscription_id, session_id, evt))
+                        try:
+                            await asyncio.wait_for(
+                                websocket.send_json(_encode_status_payload(subscription_id, session_id, evt)),
+                                timeout=hub.ws_send_timeout_s,
+                            )
+                        except TimeoutError:
+                            close_reason = "SLOW_CONSUMER"
+                            await _send_terminal_and_close("ENDED", "SLOW_CONSUMER", wipe=True)
+                            return
                         if evt.state in ("ENDED", "DISCONNECTED"):
                             close_reason = evt.reason or evt.state
                             with contextlib.suppress(Exception):
@@ -1641,7 +1658,12 @@ def build_browser_observe_router(
                     payload = _encode_binary_frame(subscription_id, evt)
                     if viewer.closed or stop_event.is_set():
                         return
-                    await websocket.send_bytes(payload)
+                    try:
+                        await asyncio.wait_for(websocket.send_bytes(payload), timeout=hub.ws_send_timeout_s)
+                    except TimeoutError:
+                        close_reason = "SLOW_CONSUMER"
+                        await _send_terminal_and_close("ENDED", "SLOW_CONSUMER", wipe=True)
+                        return
                     viewer.frames_sent += 1
                     viewer.bytes_sent += len(payload)
                     viewer.last_frame_at = evt.frame.captured_at
@@ -1652,20 +1674,23 @@ def build_browser_observe_router(
 
         async def _send_terminal_and_close(state_str: str, reason: str, *, wipe: bool) -> None:
             with contextlib.suppress(Exception):
-                await websocket.send_json(
-                    {
-                        "type": "status",
-                        "sessionId": session_id,
-                        "subscriptionId": subscription_id,
-                        "state": state_str,
-                        "reason": reason,
-                        "tabId": viewer.tab_id,
-                        "wipeFrame": wipe,
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    }
+                await asyncio.wait_for(
+                    websocket.send_json(
+                        {
+                            "type": "status",
+                            "sessionId": session_id,
+                            "subscriptionId": subscription_id,
+                            "state": state_str,
+                            "reason": reason,
+                            "tabId": viewer.tab_id,
+                            "wipeFrame": wipe,
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                    ),
+                    timeout=0.5,
                 )
             with contextlib.suppress(Exception):
-                await websocket.close(code=1008, reason=reason[:100])
+                await asyncio.wait_for(websocket.close(code=1008, reason=reason[:100]), timeout=0.5)
             stop_event.set()
 
         reader_task = asyncio.create_task(_reader())

@@ -4,6 +4,7 @@
 pub mod authority_gate;
 pub mod chrome_driver;
 pub mod cua_driver;
+pub mod gateway_dispatch;
 pub mod job_object;
 pub mod project_adb;
 pub mod runtime;

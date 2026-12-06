@@ -8,12 +8,13 @@ still this claim's pointer) and the graph is rebuilt from HEAD after settling da
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from aiagent_core import control
+from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_domain import sha256_hex
@@ -148,9 +149,13 @@ class DeepAgentsRuntime:
         *,
         model: str = "fake-gateway",
         max_input_tokens: int = 100_000,
+        checkpointer_max_size: int = 8,
+        dev_runner: Any = None,
     ) -> None:
         self.db, self.checkpointer_dsn, self.gw = db, checkpointer_dsn, gateways
         self.model, self.max_input_tokens = model, max_input_tokens
+        self.checkpointer_max_size = max(1, int(checkpointer_max_size))
+        self.dev_runner = dev_runner
         self.graphs: dict[str, Any] = {}
         self.pool: Any = None
         self.saver: Any = None
@@ -165,7 +170,7 @@ class DeepAgentsRuntime:
         self.pool = AsyncConnectionPool(
             self.checkpointer_dsn,
             min_size=1,
-            max_size=8,
+            max_size=self.checkpointer_max_size,
             open=False,
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         )
@@ -173,8 +178,11 @@ class DeepAgentsRuntime:
         self.saver = AsyncPostgresSaver(self.pool, serde=StrictSerializer())  # type: ignore[arg-type]
 
     async def close(self) -> None:
+        self.graphs.clear()
+        self.saver = None
         if self.pool is not None:
             await self.pool.close()
+            self.pool = None
 
     def graph(self, profile: str) -> Any:
         if profile not in self.graphs:
@@ -231,8 +239,47 @@ class DeepAgentsRuntime:
         raw = res.get("tools")
         return [dict(item) for item in raw] if isinstance(raw, list) else []
 
+    def _run_model(self, claim: Claim) -> str:
+        try:
+            with self.db.conn() as c:
+                row = c.execute(
+                    "SELECT allowed_models FROM agent.runs WHERE tenant_id=%s AND id=%s",
+                    (claim.tenant_id, claim.run_id),
+                ).fetchone()
+        except Exception:
+            return self.model
+        if not row:
+            return self.model
+        allowed = [str(m) for m in (row.get("allowed_models") or []) if m]
+        if not allowed:
+            return self.model
+        if self.model in allowed:
+            return self.model
+        return allowed[0]
+
+    def _load_queued_dev_cycle(self, claim: Claim) -> dict[str, Any] | None:
+        with self.db.tx(tenant=claim.tenant_id) as c:
+            row = c.execute(
+                "SELECT id, project_id, workspace_id, task_id, run_id, version, phase, cycle_json"
+                " FROM agent.dev_cycles"
+                " WHERE tenant_id=%s AND task_id=%s AND run_id=%s AND phase='REQUESTED'"
+                " ORDER BY created_at ASC LIMIT 1",
+                (claim.tenant_id, claim.task_id, claim.run_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     async def run_segment(self, claim: Claim, profile: str, *, on_delta: Any = None) -> SegmentOutcome:
-        rc = RunCtx(claim, self.gw, self.model, on_delta)
+        if profile == "development":
+            dev_cycle = await asyncio.to_thread(self._load_queued_dev_cycle, claim)
+            if dev_cycle is not None:
+                if config.profile() == "production":
+                    return SegmentOutcome("CANCELLED", detail="PRODUCTION_DEVELOPMENT_DISABLED")
+                if self.dev_runner is None:
+                    return SegmentOutcome("ERROR", detail="DEVELOPMENT_RUNNER_UNWIRED")
+                seg: SegmentOutcome = await self.dev_runner.run_cycle_segment(claim, dev_cycle)
+                return seg
+        selected_model = self._run_model(claim)
+        rc = RunCtx(claim, self.gw, selected_model, on_delta)
         mcp_specs = await self._load_mcp_tools(rc)
         artifacts = await list_run_multimodal_artifacts(rc)
         connectors_enabled = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower() in {
@@ -268,7 +315,7 @@ class DeepAgentsRuntime:
         except GatewayRejected as e:
             return SegmentOutcome(_CODE_TO_STATUS.get(e.code, "ERROR"), detail=e.code)
         if context_head is not None:
-            rc = RunCtx(claim, self.gw, self.model, on_delta, ContextUse(context_head))
+            rc = RunCtx(claim, self.gw, selected_model, on_delta, ContextUse(context_head))
         extra_tools = [
             *make_mcp_tools(mcp_specs),
             *([STUBS["skill_read"]] if skills else []),

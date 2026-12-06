@@ -25,6 +25,7 @@ from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.memory_tombstones import TombstoneLog
+from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_domain import sha256_hex, uuid7
 from aiagent_domain.rpcwire import RpcError
 from aiagent_domain.tools import (
@@ -43,7 +44,17 @@ from .context_dispatch import ContextAdmission
 from .context_keys import KeyRing
 from .privacy import StreamPrivacyGate
 from .providers import MAX_OUTPUT_TOKENS, FakeEmbeddingProvider, FakeModelProvider, ProviderError
-from .router import Route, RouteBreaker, RouteRates, route_rejection_reason, select_ordered_routes
+from .router import (
+    ModelCatalog,
+    ModelCatalogEntry,
+    ProviderMetadata,
+    Route,
+    RouteBreaker,
+    RouteRates,
+    resolve_route_capability,
+    route_rejection_reason,
+    select_ordered_routes,
+)
 from .tombstone_authority import verify as verify_tombstones
 
 log = logging.getLogger("aiagent.model_gateway")
@@ -106,13 +117,14 @@ def _estimate_request_tokens(
     *,
     tokenizer_models: list[str] | None = None,
     extra_specs: dict[str, ToolSpec] | None = None,
+    output_bound: int = MAX_OUTPUT_TOKENS,
 ) -> int:
     """Conservative pre-send reservation: system, messages, tool schemas, framing and the full output bound.
 
     `tokenizer_models` are the routed provider model IDs. The estimate takes the maximum across routes, so a
     fallback to a different tokenizer cannot under-reserve; when absent (unit tests) the logical model is used.
     Exact tiktoken is used where available, otherwise a CJK-aware conservative approximation, plus a 10% margin.
-    The provider's maximum output (MAX_OUTPUT_TOKENS) is always reserved.
+    The provider's maximum output (`output_bound`) is always reserved.
     """
     allowed = {k: TOOLS[k] for k in req.tools if k in TOOLS}
     allowed.update({k: INTERNAL_TOOL_SPECS[k] for k in req.tools if k in INTERNAL_TOOL_SPECS})
@@ -136,7 +148,7 @@ def _estimate_request_tokens(
         if schemas:
             tokens += _TOKEN_ESTIMATOR.count_tokens(schemas, model_id=model, tokenizer_id=tokenizer_id)
         estimates.append(tokens + 8 * len(req.messages) + 32)  # role/framing overhead
-    return math.ceil(max(estimates) * 1.1) + MAX_OUTPUT_TOKENS
+    return math.ceil(max(estimates) * 1.1) + max(1, output_bound)
 
 
 def _select_evidence_span(full_text: str, quote: str, max_chars: int = 8000) -> str:
@@ -199,6 +211,12 @@ class SealedModelRequest:
     messages: list[dict[str, Any]]
     tools: list[str]
     model: str
+    max_output_tokens: int | None = None
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    thinking_budget_tokens: int | None = None
+    require_structured_output: bool = False
+    require_image: bool = False
+    require_reasoning: bool = False
 
     @classmethod
     def from_wire(cls, body: dict[str, Any]) -> SealedModelRequest:
@@ -233,7 +251,36 @@ class SealedModelRequest:
             )
         if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
             raise RpcError("BAD_REQUEST", "tools")
-        return cls(claim, stream, system, clean, sorted(set(tools)), model)
+
+        max_out = body.get("maxOutputTokens")
+        if max_out is not None and (type(max_out) is not int or not 1 <= max_out <= 65_536):
+            raise RpcError("BAD_REQUEST", "maxOutputTokens")
+        effort = body.get("reasoningEffort")
+        if effort is not None and effort not in ("low", "medium", "high"):
+            raise RpcError("BAD_REQUEST", "reasoningEffort")
+        think_budget = body.get("thinkingBudgetTokens")
+        if think_budget is not None and (type(think_budget) is not int or not 1 <= think_budget <= 32_768):
+            raise RpcError("BAD_REQUEST", "thinkingBudgetTokens")
+        req_structured = body.get("requireStructuredOutput", False)
+        req_image = body.get("requireImage", False)
+        req_reasoning = body.get("requireReasoning", False)
+        if not all(isinstance(flag, bool) for flag in (req_structured, req_image, req_reasoning)):
+            raise RpcError("BAD_REQUEST", "capabilityFlags")
+
+        return cls(
+            claim,
+            stream,
+            system,
+            clean,
+            sorted(set(tools)),
+            model,
+            max_output_tokens=max_out,
+            reasoning_effort=effort,
+            thinking_budget_tokens=think_budget,
+            require_structured_output=req_structured,
+            require_image=req_image,
+            require_reasoning=req_reasoning,
+        )
 
     def identity(self) -> str:
         ctx = [
@@ -245,24 +292,71 @@ class SealedModelRequest:
             }
             for m in self.messages
         ]
-        return sha256_hex(
-            {
-                "tenant": self.claim.tenant_id,
-                "run": self.claim.run_id,
-                "goal": self.claim.goal_revision,
-                "stream": self.stream,
-                "model": self.model,
-                "tools": self.tools,
-                "system": sha256_hex(self.system),
-                "context": sha256_hex(ctx),
-            }
-        )
+        payload: dict[str, Any] = {
+            "tenant": self.claim.tenant_id,
+            "run": self.claim.run_id,
+            "goal": self.claim.goal_revision,
+            "stream": self.stream,
+            "model": self.model,
+            "tools": self.tools,
+            "system": sha256_hex(self.system),
+            "context": sha256_hex(ctx),
+        }
+        if self.max_output_tokens is not None:
+            payload["maxOutputTokens"] = self.max_output_tokens
+        if self.reasoning_effort is not None:
+            payload["reasoningEffort"] = self.reasoning_effort
+        if self.thinking_budget_tokens is not None:
+            payload["thinkingBudgetTokens"] = self.thinking_budget_tokens
+        if self.require_structured_output:
+            payload["requireStructuredOutput"] = True
+        if self.require_image:
+            payload["requireImage"] = True
+        if self.require_reasoning:
+            payload["requireReasoning"] = True
+        return sha256_hex(payload)
 
 
 def _rpc(e: Exception) -> RpcError:
     if isinstance(e, control.ControlError):
         return RpcError(e.code, "")
     return RpcError("INTERNAL", type(e).__name__)
+
+
+def _default_catalog(providers: dict[str, Any], routes: dict[str, list[Route]]) -> ModelCatalog:
+    from urllib.parse import urlsplit
+
+    p_meta: dict[str, ProviderMetadata] = {}
+    for pid, prov in providers.items():
+        url = getattr(prov, "url", None) or getattr(prov, "url_template", None) or ""
+        parts = urlsplit(str(url)) if url else None
+        ext = bool(getattr(prov, "external_recipient", pid != "fake"))
+        p_meta[pid] = ProviderMetadata(
+            provider_id=pid,
+            kind=str(getattr(prov, "provider_name", pid)),
+            endpoint_host=(parts.hostname or "local") if parts else "local",
+            endpoint_scheme=(parts.scheme or "local") if parts else "local",
+            external_recipient=ext,
+            enabled=True,
+            has_credential=getattr(prov, "key", None) is not None or pid == "fake",
+            proxy_configured=bool(getattr(prov, "proxy", None)),
+            revision="1",
+            supports_models_api=callable(getattr(prov, "list_models", None)),
+        )
+    m_meta = {
+        mk: ModelCatalogEntry(logical_model=mk, enabled=True, revision=rlist[0].revision if rlist else "1")
+        for mk, rlist in routes.items()
+    }
+    return ModelCatalog(revision="1", providers_meta=p_meta, models_meta=m_meta)
+
+
+def _env_opt_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
 
 
 class ModelGateway:
@@ -284,6 +378,12 @@ class ModelGateway:
         mcp_authority: Any = None,
         embedding_providers: dict[str, Any] | None = None,
         device_wired_check: Callable[[], bool] | None = None,
+        catalog: ModelCatalog | None = None,
+        require_known_rates: bool | None = None,
+        require_provider_hard_cap: bool = False,
+        daily_micro_usd_limit: int | None = None,
+        run_micro_usd_limit: int | None = None,
+        governor: ResourceGovernor | None = None,
     ) -> None:
         self.db, self.providers, self.routes = db, providers, routes
         self.consent = consent or set()
@@ -300,10 +400,31 @@ class ModelGateway:
         self._mcp_authority = mcp_authority
         self._device_wired_check = device_wired_check
         self.memory_index_worker: Any = None
+        self.governor = governor
         self.embedding_providers: dict[str, Any] = (
             dict(embedding_providers)
             if embedding_providers is not None
             else ({"fake": FakeEmbeddingProvider()} if config.profile() != "production" else {})
+        )
+        self.catalog = catalog if catalog is not None else _default_catalog(providers, routes)
+        self.require_known_rates = (
+            bool(require_known_rates)
+            if require_known_rates is not None
+            else (
+                config.profile() == "production"
+                or os.environ.get("AIAGENT_MODEL_REQUIRE_KNOWN_RATES", "").strip() == "1"
+            )
+        )
+        self.require_provider_hard_cap = bool(require_provider_hard_cap) or (
+            os.environ.get("AIAGENT_MODEL_REQUIRE_PROVIDER_HARD_CAP", "").strip() == "1"
+        )
+        self.daily_micro_usd_limit = (
+            daily_micro_usd_limit
+            if daily_micro_usd_limit is not None
+            else _env_opt_int("AIAGENT_TENANT_DAILY_MICRO_USD_LIMIT")
+        )
+        self.run_micro_usd_limit = (
+            run_micro_usd_limit if run_micro_usd_limit is not None else _env_opt_int("AIAGENT_RUN_MAX_MICRO_USD")
         )
         self._attempt_routes: dict[str, Route] = {}
 
@@ -438,6 +559,94 @@ class ModelGateway:
         c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (claim.tenant_id,))
         return control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id)
 
+    def _effective_output_bound(self, req: SealedModelRequest) -> int:
+        if req.max_output_tokens is not None:
+            return min(req.max_output_tokens, MAX_OUTPUT_TOKENS)
+        return MAX_OUTPUT_TOKENS
+
+    def _route_rejection(self, req: SealedModelRequest, route: Route, msg_chars: int) -> str | None:
+        entry = self.catalog.models_meta.get(req.model)
+        if entry is not None and not entry.enabled:
+            return "MODEL_DISABLED"
+        rate = self.catalog.resolve_rate(req.model, route, self.route_rates)
+        req_known = self.require_known_rates or (entry.require_known_rate if entry is not None else False)
+        req_hard_cap = self.require_provider_hard_cap or (
+            entry.require_provider_hard_cap if entry is not None else False
+        )
+        rej = route_rejection_reason(
+            route,
+            self.providers,
+            self.consent,
+            tenant_id=req.claim.tenant_id,
+            requires_tools=bool(req.tools),
+            context_chars=msg_chars,
+            requires_structured_output=req.require_structured_output,
+            requires_image=req.require_image,
+            requires_reasoning=req.require_reasoning
+            or req.reasoning_effort is not None
+            or req.thinking_budget_tokens is not None,
+            requested_max_output_tokens=req.max_output_tokens,
+            route_rate=rate,
+            require_known_rates=req_known,
+            require_provider_hard_cap=req_hard_cap,
+        )
+        if rej is not None:
+            return rej
+        provider = self.providers[route.provider]
+        cap = resolve_route_capability(route, provider)
+        if (req.reasoning_effort is not None or req.thinking_budget_tokens is not None) and cap.thinking_param is None:
+            return "CAPABILITY"
+        if req.thinking_budget_tokens is not None:
+            out_bound = min(req.max_output_tokens or MAX_OUTPUT_TOKENS, cap.max_output_tokens)
+            if req.thinking_budget_tokens >= out_bound:
+                return "CAPABILITY"
+        return None
+
+    def _cost_budget_exceeded(self, c: Any, req: SealedModelRequest, route: Route, est_tokens: int) -> bool:
+        if self.run_micro_usd_limit is None and self.daily_micro_usd_limit is None:
+            return False
+        rate = self.catalog.resolve_rate(req.model, route, self.route_rates)
+        if rate is None:
+            return False
+        out_bound = self._effective_output_bound(req)
+        in_est = max(0, est_tokens - out_bound)
+        est_cost = rate.estimate_micro_usd(in_est, out_bound) or 0
+
+        def _sum_attempts_cost(rows: list[dict[str, Any]]) -> int:
+            total = 0
+            for r in rows:
+                mk = str(r["model_key"])
+                pk = str(r["provider_key"] or "")
+                r_rate = self.route_rates.get(mk) or (self.route_rates.get(f"{pk}:{mk}") if pk else None) or rate
+                if r["status_code"] == "COMPLETED" and r["usage_quality"] != "UNKNOWN":
+                    total += r_rate.estimate_micro_usd(r["input_tokens"] or 0, r["output_tokens"] or 0) or 0
+                elif r["status_code"] in ("RESERVED", "STREAMING") or (
+                    r["status_code"] == "FAILED" and r["usage_quality"] == "UNKNOWN"
+                ):
+                    total += r_rate.estimate_micro_usd(int(r["tokens_reserved"] or 0), 0) or 0
+            return total
+
+        if self.run_micro_usd_limit is not None:
+            run_rows = c.execute(
+                "SELECT model_key, provider_key, status_code, usage_quality,"
+                " input_tokens, output_tokens, tokens_reserved"
+                " FROM agent.model_attempts WHERE tenant_id=%s AND run_id=%s",
+                (req.claim.tenant_id, req.claim.run_id),
+            ).fetchall()
+            if _sum_attempts_cost(run_rows) + est_cost > self.run_micro_usd_limit:
+                return True
+        if self.daily_micro_usd_limit is not None:
+            day_rows = c.execute(
+                "SELECT model_key, provider_key, status_code, usage_quality,"
+                " input_tokens, output_tokens, tokens_reserved"
+                " FROM agent.model_attempts"
+                " WHERE tenant_id=%s AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
+                (req.claim.tenant_id,),
+            ).fetchall()
+            if _sum_attempts_cost(day_rows) + est_cost > self.daily_micro_usd_limit:
+                return True
+        return False
+
     def _admit(
         self,
         req: SealedModelRequest,
@@ -456,10 +665,13 @@ class ModelGateway:
             try:
                 run = control.check_current(c, req.claim, for_update=True)
                 task = c.execute(
-                    "SELECT profile_code, workspace_id FROM agent.tasks WHERE tenant_id=%s AND id=%s",
+                    "SELECT profile_code, workspace_id, (deadline_at IS NOT NULL AND deadline_at <= clock_timestamp()) AS expired"
+                    " FROM agent.tasks WHERE tenant_id=%s AND id=%s",
                     (req.claim.tenant_id, req.claim.task_id),
                 ).fetchone()
                 assert task is not None
+                if bool(task.get("expired")):
+                    reason = "DEADLINE_EXCEEDED"
                 surface = set(PROFILE_TOOLS.get(task["profile_code"], ())) | INTERNAL_TOOLS
                 if extra_specs and req.stream == "main":
                     surface |= set(extra_specs)
@@ -547,14 +759,7 @@ class ModelGateway:
                     usable_routes: list[Route] = []
                     first_rejection: str | None = None
                     for candidate in self.routes[req.model]:
-                        rej = route_rejection_reason(
-                            candidate,
-                            self.providers,
-                            self.consent,
-                            tenant_id=req.claim.tenant_id,
-                            requires_tools=bool(req.tools),
-                            context_chars=msg_chars,
-                        )
+                        rej = self._route_rejection(req, candidate, msg_chars)
                         if rej is None:
                             usable_routes.append(candidate)
                         elif first_rejection is None:
@@ -567,6 +772,7 @@ class ModelGateway:
                         if not cached and (
                             run["model_calls"] + 1 > run["max_model_calls"]
                             or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
+                            or self._cost_budget_exceeded(c, req, chosen_route, est_tokens)
                         ):
                             reason = "BUDGET_EXHAUSTED"
                 if reason is None and nli is not None:
@@ -751,7 +957,13 @@ class ModelGateway:
         if hit is not None:
             await asyncio.to_thread(self._admit, req, cached=True, est_tokens=0, extra_specs=extra_specs)
             return {"message": hit, "replayed": True}
-        est = _estimate_request_tokens(req, tokenizer_models=self._tokenizer_models(req.model), extra_specs=extra_specs)
+        out_bound = self._effective_output_bound(req)
+        est = _estimate_request_tokens(
+            req,
+            tokenizer_models=self._tokenizer_models(req.model),
+            extra_specs=extra_specs,
+            output_bound=out_bound,
+        )
         attempt_id = await asyncio.to_thread(self._admit, req, cached=False, est_tokens=est, extra_specs=extra_specs)
         try:
             gate, provider_attempts = await self._stream_with_retry(req, attempt_id, on_delta, extra_specs=extra_specs)
@@ -791,7 +1003,7 @@ class ModelGateway:
         result = gate.finish()
         usage, quality = result.usage, "MEASURED" if result.usage else "ESTIMATED"
         if not usage:
-            usage = {"input_tokens": est - MAX_OUTPUT_TOKENS, "output_tokens": len(result.text) // 4 + 1}
+            usage = {"input_tokens": max(1, est - out_bound), "output_tokens": len(result.text) // 4 + 1}
         message = {"kind": "assistant", "content": result.text, "tool_calls": result.tool_calls}
         fault("model_after_response")  # provider answered, HEAD not yet committed
         try:
@@ -1031,8 +1243,14 @@ class ModelGateway:
                 return {"compacted": True, "head": str(head), "reused": True}
 
         total_chars = sum(len(json.dumps(r["checkpoint_json"], ensure_ascii=False)) for r in rows)
-        if auto_if_needed and total_chars < max(1, threshold_chars):
-            return {"compacted": False, "reason": "BELOW_THRESHOLD"}
+        below_threshold = auto_if_needed and total_chars < max(1, threshold_chars)
+        if below_threshold:
+            try:
+                has_live_memory = context.memory._call("memory_live_rows", context.scope) is not None
+            except SafeStop:
+                has_live_memory = False
+            if not has_live_memory:
+                return {"compacted": False, "reason": "BELOW_THRESHOLD"}
 
         now_iso = datetime.now(UTC).isoformat()
         sources: list[tuple[SourceInput, SourceClass]] = []
@@ -1082,6 +1300,8 @@ class ModelGateway:
                 recipient=policy.recipient,
                 semantic=semantic_port,
             )
+            if below_threshold and not retrieval.projections:
+                return {"compacted": False, "reason": "BELOW_THRESHOLD"}
             tok_id = tokenizer_for_model(policy.model)
             tok = ModelBoundTokenEstimator()
             req = ContextRequest(
@@ -1145,6 +1365,12 @@ class ModelGateway:
             "tokenizerId": tok_id,
             "tokenizerMode": tok.mode,
             "verifierMode": "LLM_NLI_GATED" if use_llm_nli else "HEURISTIC_NLI",
+            "retrievalMode": (
+                "pgvector_semantic"
+                if (semantic_port is not None and "VECTOR_UNAVAILABLE" not in retrieval.degraded)
+                else "keyword_fallback"
+            ),
+            "degraded": list(retrieval.degraded),
             "reused": False,
         }
 
@@ -1280,13 +1506,20 @@ class ModelGateway:
     ) -> None:
         selected_route = self._attempt_routes.pop(attempt_id, None) or self.routes[req.model][0]
         provider_key = selected_route.provider
-        rates = self.route_rates.get(req.model) or self.route_rates.get(
-            f"{provider_key}:{selected_route.provider_model}"
-        )
+        rates = self.catalog.resolve_rate(req.model, selected_route, self.route_rates)
         in_units = usage.get("input_tokens")
         out_units = usage.get("output_tokens")
+        cached_units = usage.get("cached_input_tokens")
+        reasoning_units = usage.get("reasoning_tokens")
         est_micro_usd = (
-            rates.estimate_micro_usd(in_units, out_units) if rates is not None and quality != "UNKNOWN" else None
+            rates.estimate_micro_usd(
+                in_units,
+                out_units,
+                cached_input_tokens=cached_units,
+                reasoning_tokens=reasoning_units,
+            )
+            if rates is not None and quality != "UNKNOWN"
+            else None
         )
         with self.db.tx() as c:
             if context is not None:
@@ -1351,6 +1584,24 @@ class ModelGateway:
 
         return await asyncio.to_thread(check)
 
+    def _recheck_fallback_route(self, req: SealedModelRequest, route: Route, msg_chars: int) -> str | None:
+        rej = self._route_rejection(req, route, msg_chars)
+        if rej is not None:
+            return rej
+        with self.db.conn() as c:
+            try:
+                control.check_current(c, req.claim)
+            except control.ControlError as e:
+                return e.code
+            est_fallback = _estimate_request_tokens(
+                req,
+                tokenizer_models=[route.provider_model],
+                output_bound=self._effective_output_bound(req),
+            )
+            if self._cost_budget_exceeded(c, req, route, est_fallback):
+                return "BUDGET_EXHAUSTED"
+        return None
+
     async def _stream_with_retry(
         self,
         req: SealedModelRequest,
@@ -1367,30 +1618,32 @@ class ModelGateway:
         if extra_specs and req.stream == "main":
             allowed.update({k: extra_specs[k] for k in req.tools if k in extra_specs})
         tool_schemas = [allowed[k].provider_schema() for k in req.tools if k in allowed]
+        msg_chars = _estimate_request_chars(req)
         if req.stream == "verify":
             admitted = self._attempt_routes.get(attempt_id)
             if admitted is None or self._breaker.is_open(admitted):
                 raise RpcError("PROVIDER_UNAVAILABLE")
             ordered = [admitted]
         else:
-            msg_chars = _estimate_request_chars(req)
-            candidates = [
-                r
-                for r in self.routes[req.model]
-                if route_rejection_reason(
-                    r,
-                    self.providers,
-                    self.consent,
-                    tenant_id=req.claim.tenant_id,
-                    requires_tools=bool(req.tools),
-                    context_chars=msg_chars,
-                )
-                is None
-            ]
+            candidates = [r for r in self.routes[req.model] if self._route_rejection(req, r, msg_chars) is None]
             ordered = select_ordered_routes(candidates, self._breaker)
         attempts = 0
         last: ProviderError | None = None
-        for route in ordered[:1] if single_attempt else ordered:
+        thinking_opts: dict[str, Any] | None = None
+        if req.reasoning_effort is not None or req.thinking_budget_tokens is not None:
+            thinking_opts = {}
+            if req.reasoning_effort is not None:
+                thinking_opts["effort"] = req.reasoning_effort
+            if req.thinking_budget_tokens is not None:
+                thinking_opts["budget_tokens"] = req.thinking_budget_tokens
+
+        for route_idx, route in enumerate(ordered[:1] if single_attempt else ordered):
+            if route_idx > 0:
+                rej = await asyncio.to_thread(self._recheck_fallback_route, req, route, msg_chars)
+                if rej is not None:
+                    if rej in ("CANCELLED", "PAUSED", "FENCED", "STALE_GOAL", "SCOPE_REVOKED", "BUDGET_EXHAUSTED"):
+                        raise RpcError(rej)
+                    continue
             self._attempt_routes[attempt_id] = route
             for n in range(1 if single_attempt else self.max_retries + 1):
                 attempts += 1
@@ -1400,8 +1653,13 @@ class ModelGateway:
                 last_check = time.monotonic()
                 try:
                     provider = self.providers[route.provider]
+                    stream_kwargs: dict[str, Any] = {"stream": req.stream}
+                    if req.max_output_tokens is not None:
+                        stream_kwargs["max_output_tokens"] = req.max_output_tokens
+                    if thinking_opts is not None:
+                        stream_kwargs["thinking"] = thinking_opts
                     async for ev in provider.stream(
-                        route.provider_model, req.system, req.messages, tool_schemas, stream=req.stream
+                        route.provider_model, req.system, req.messages, tool_schemas, **stream_kwargs
                     ):
                         if time.monotonic() - last_check > self.cancel_poll_s:
                             last_check = time.monotonic()
@@ -1437,8 +1695,18 @@ class ModelGateway:
                 (req.claim.tenant_id, attempt_id, req.claim.run_id, seq, text),
             )
 
+    def _resolve_embedding_rate(self, provider_name: str, model_name: str, canonical_version: str) -> RouteRates | None:
+        return (
+            self.route_rates.get(f"embed:{canonical_version}")
+            or self.route_rates.get(f"embed:{provider_name}:{model_name}")
+            or self.route_rates.get(canonical_version)
+            or self.route_rates.get(f"{provider_name}:{model_name}")
+        )
+
     def _resolve_embedding_target(self, requested_version: str | None) -> tuple[str, str, int, str, Any]:
         provider_name, cfg_version, cfg_dims = config.configured_embedding_provider_and_model()
+        if config.profile() == "production" and provider_name == "fake":
+            raise RpcError("EMBEDDING_PROVIDER_UNAVAILABLE")
         if requested_version is not None and requested_version != cfg_version:
             raise RpcError("EMBEDDING_MODEL_VERSION_MISMATCH")
         parts = cfg_version.split(":")
@@ -1447,6 +1715,8 @@ class ModelGateway:
         model_name = parts[1]
         provider = self.embedding_providers.get(provider_name)
         if provider is None:
+            raise RpcError("EMBEDDING_PROVIDER_UNAVAILABLE")
+        if config.profile() == "production" and type(provider) is FakeEmbeddingProvider:
             raise RpcError("EMBEDDING_PROVIDER_UNAVAILABLE")
         cap = provider.capability(model_name)
         if int(cap.dimensions) != cfg_dims:
@@ -1460,6 +1730,7 @@ class ModelGateway:
         purpose: str,
         model_version: str,
         provider_name: str,
+        model_name: str = "",
         external_recipient: bool,
         est_tokens: int,
         text_sha256: str,
@@ -1478,6 +1749,7 @@ class ModelGateway:
         )
         reason: str | None = None
         exc: Exception | None = None
+        embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
         with self.db.tx() as c:
             try:
                 run = control.check_current(c, claim, for_update=True)
@@ -1504,6 +1776,8 @@ class ModelGateway:
                     )
                 ):
                     reason = "RECIPIENT_CONSENT"
+                elif self.require_known_rates and external_recipient and embed_rate is None:
+                    reason = "PRICE_UNKNOWN"
                 elif (
                     run["model_calls"] + 1 > run["max_model_calls"]
                     or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
@@ -1558,10 +1832,18 @@ class ModelGateway:
         usage: dict[str, int],
         quality: str,
         reason_code: str | None = None,
+        model_name: str = "",
+        model_version: str = "",
     ) -> None:
         in_units = usage.get("input_tokens")
         out_units = usage.get("output_tokens", 0) if quality != "UNKNOWN" else None
         used = (in_units or 0) + (out_units or 0) if quality != "UNKNOWN" else est_tokens
+        embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
+        est_micro_usd = (
+            embed_rate.estimate_micro_usd(in_units, out_units or 0)
+            if embed_rate is not None and quality != "UNKNOWN"
+            else None
+        )
         with self.db.tx() as c:
             c.execute(
                 "UPDATE agent.runs SET tokens_reserved = greatest(0, tokens_reserved - %s),"
@@ -1576,8 +1858,8 @@ class ModelGateway:
             )
             c.execute(
                 "INSERT INTO agent.cost_usage_records(tenant_id, id, task_id, run_id, usage_key, metering_kind_code,"
-                " usage_kind, provider_key, logical_call_id, input_units, output_units) VALUES"
-                " (%s,%s,%s,%s,%s,'model_embed_tokens',%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                " usage_kind, provider_key, logical_call_id, input_units, output_units, estimated_cost_micro_usd) VALUES"
+                " (%s,%s,%s,%s,%s,'model_embed_tokens',%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 (
                     claim.tenant_id,
                     uuid7(),
@@ -1589,6 +1871,7 @@ class ModelGateway:
                     attempt_id,
                     in_units,
                     out_units,
+                    est_micro_usd,
                 ),
             )
 
@@ -1622,87 +1905,254 @@ class ModelGateway:
         _provider_name, model_name, dims, canonical_version, provider = self._resolve_embedding_target(model_version)
         cap = provider.capability(model_name)
         est_tokens = max(1, len(text) // 4 + 1)
-        attempt_id = await asyncio.to_thread(
-            self._admit_embed,
-            claim,
-            purpose=purpose,
-            model_version=canonical_version,
-            provider_name=cap.provider,
-            external_recipient=bool(cap.external_recipient),
-            est_tokens=est_tokens,
-            text_sha256=sha256_hex(text),
-        )
+        emb_lease = None
+        if self.governor is not None:
+            try:
+                emb_lease = self.governor.admit(
+                    "embedding",
+                    owner_key=f"{claim.tenant_id}:{claim.owner_user_id}",
+                    task_id=claim.task_id,
+                    run_id=claim.run_id,
+                    lease_epoch=claim.lease_epoch,
+                    deadline_s=deadline_ms / 1000.0,
+                )
+            except ResourceExhaustedError as exc:
+                raise RpcError("RESOURCE_EXHAUSTED", exc.reason) from None
         try:
-            vec, usage = await asyncio.wait_for(
-                provider.embed(model_name, text, purpose=purpose),
-                timeout=deadline_ms / 1000.0,
-            )
-            if not isinstance(vec, list) or len(vec) != dims or not all(math.isfinite(float(x)) for x in vec):
-                raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
-        except TimeoutError:
-            await asyncio.to_thread(
-                self._finish_embed,
+            attempt_id = await asyncio.to_thread(
+                self._admit_embed,
                 claim,
-                attempt_id=attempt_id,
-                est_tokens=est_tokens,
+                purpose=purpose,
+                model_version=canonical_version,
                 provider_name=cap.provider,
-                status="FAILED",
-                usage={},
-                quality="UNKNOWN",
-                reason_code="EMBED_TIMEOUT",
-            )
-            raise RpcError("EMBED_TIMEOUT") from None
-        except ProviderError as exc:
-            quality = "UNKNOWN" if exc.code == "OUTCOME_UNKNOWN" else "ESTIMATED"
-            await asyncio.to_thread(
-                self._finish_embed,
-                claim,
-                attempt_id=attempt_id,
+                model_name=model_name,
+                external_recipient=bool(cap.external_recipient),
                 est_tokens=est_tokens,
-                provider_name=cap.provider,
-                status="FAILED",
-                usage={},
-                quality=quality,
-                reason_code=f"PROVIDER_{exc.code}",
+                text_sha256=sha256_hex(text),
             )
-            raise RpcError(f"PROVIDER_{exc.code}") from None
-        except BaseException as exc:
-            cancelled = isinstance(exc, asyncio.CancelledError)
-            await asyncio.to_thread(
-                self._finish_embed,
-                claim,
-                attempt_id=attempt_id,
-                est_tokens=est_tokens,
-                provider_name=cap.provider,
-                status="CANCELLED" if cancelled else "FAILED",
-                usage={},
-                quality="UNKNOWN",
-                reason_code="CANCELLED" if cancelled else "EMBED_UNKNOWN",
-            )
-            raise
+            try:
+                vec, usage = await asyncio.wait_for(
+                    provider.embed(model_name, text, purpose=purpose),
+                    timeout=deadline_ms / 1000.0,
+                )
+                if not isinstance(vec, list) or len(vec) != dims or not all(math.isfinite(float(x)) for x in vec):
+                    raise ProviderError("INVALID_EMBEDDING_RESPONSE", False)
+            except TimeoutError:
+                await asyncio.to_thread(
+                    self._finish_embed,
+                    claim,
+                    attempt_id=attempt_id,
+                    est_tokens=est_tokens,
+                    provider_name=cap.provider,
+                    status="FAILED",
+                    usage={},
+                    quality="UNKNOWN",
+                    reason_code="EMBED_TIMEOUT",
+                    model_name=model_name,
+                    model_version=canonical_version,
+                )
+                raise RpcError("EMBED_TIMEOUT") from None
+            except ProviderError as exc:
+                quality = "UNKNOWN" if exc.code == "OUTCOME_UNKNOWN" else "ESTIMATED"
+                await asyncio.to_thread(
+                    self._finish_embed,
+                    claim,
+                    attempt_id=attempt_id,
+                    est_tokens=est_tokens,
+                    provider_name=cap.provider,
+                    status="FAILED",
+                    usage={},
+                    quality=quality,
+                    reason_code=f"PROVIDER_{exc.code}",
+                    model_name=model_name,
+                    model_version=canonical_version,
+                )
+                raise RpcError(f"PROVIDER_{exc.code}") from None
+            except BaseException as exc:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                await asyncio.to_thread(
+                    self._finish_embed,
+                    claim,
+                    attempt_id=attempt_id,
+                    est_tokens=est_tokens,
+                    provider_name=cap.provider,
+                    status="CANCELLED" if cancelled else "FAILED",
+                    usage={},
+                    quality="UNKNOWN",
+                    reason_code="CANCELLED" if cancelled else "EMBED_UNKNOWN",
+                    model_name=model_name,
+                    model_version=canonical_version,
+                )
+                raise
 
-        clean_vec = [float(x) for x in vec]
-        clean_usage = {
-            "input_tokens": int(usage.get("input_tokens", est_tokens)),
-            "output_tokens": int(usage.get("output_tokens", 0)),
+            clean_vec = [float(x) for x in vec]
+            clean_usage = {
+                "input_tokens": int(usage.get("input_tokens", est_tokens)),
+                "output_tokens": int(usage.get("output_tokens", 0)),
+            }
+            await asyncio.to_thread(
+                self._finish_embed,
+                claim,
+                attempt_id=attempt_id,
+                est_tokens=est_tokens,
+                provider_name=cap.provider,
+                status="COMPLETED",
+                usage=clean_usage,
+                quality="MEASURED",
+                model_name=model_name,
+                model_version=canonical_version,
+            )
+            return {
+                "schemaVersion": "1.0",
+                "embedding": clean_vec,
+                "modelVersion": canonical_version,
+                "dimensions": dims,
+                "provider": cap.provider,
+                "usage": clean_usage,
+            }
+        finally:
+            if self.governor is not None and emb_lease is not None:
+                self.governor.release(emb_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
+
+    # -------------------------------------------------------------------- read-only catalog & health
+    def catalog_snapshot(self, tenant_id: str = "*", *, profile: str | None = None) -> dict[str, Any]:
+        """Safe non-secret catalog projection of models, capabilities, routes, and rates."""
+        eff_profile = (profile or config.profile()).strip().lower()
+        return {
+            "schemaVersion": "1.0",
+            "gatewayConnected": True,
+            "profile": eff_profile,
+            "catalogRevision": self.catalog.revision,
+            "requireKnownRates": self.require_known_rates,
+            "requireProviderHardCap": self.require_provider_hard_cap,
+            "models": self.catalog.project_for_user(
+                tenant_id=tenant_id,
+                profile=eff_profile,
+                providers=self.providers,
+                routes=self.routes,
+                consent=self.consent,
+                route_rates=self.route_rates,
+                breaker=self._breaker,
+                require_known_rates=self.require_known_rates,
+            ),
+            "providers": self.catalog.project_providers(
+                profile=eff_profile,
+                routes=self.routes,
+                breaker=self._breaker,
+            ),
+            "embedding": self.embedding_info(),
         }
-        await asyncio.to_thread(
-            self._finish_embed,
-            claim,
-            attempt_id=attempt_id,
-            est_tokens=est_tokens,
-            provider_name=cap.provider,
-            status="COMPLETED",
-            usage=clean_usage,
-            quality="MEASURED",
+
+    def health_snapshot(self, *, profile: str | None = None) -> dict[str, Any]:
+        """Zero-cost passive provider/route health snapshot."""
+        eff_profile = (profile or config.profile()).strip().lower()
+        providers_view = self.catalog.project_providers(
+            profile=eff_profile,
+            routes=self.routes,
+            breaker=self._breaker,
         )
         return {
             "schemaVersion": "1.0",
-            "embedding": clean_vec,
-            "modelVersion": canonical_version,
-            "dimensions": dims,
-            "provider": cap.provider,
-            "usage": clean_usage,
+            "profile": eff_profile,
+            "catalogRevision": self.catalog.revision,
+            "mode": "passive",
+            "providers": providers_view,
+        }
+
+    async def probe_provider(
+        self,
+        provider_id: str,
+        *,
+        mode: Literal["passive", "models_api", "inference"] = "passive",
+        model_id: str | None = None,
+        allow_paid_probe: bool = False,
+    ) -> dict[str, Any]:
+        """Distinguish zero-cost passive/read-only discovery from explicitly approved live inference."""
+        eff_profile = config.profile()
+        providers_view = self.catalog.project_providers(
+            profile=eff_profile,
+            routes=self.routes,
+            breaker=self._breaker,
+        )
+        meta = next((p for p in providers_view if p["providerId"] == provider_id), None)
+        if meta is None:
+            raise RpcError("NOT_FOUND", "provider")
+        if mode == "passive":
+            return {"schemaVersion": "1.0", "mode": "passive", "provider": meta, "discoveredModels": []}
+        provider = self.providers.get(provider_id)
+        if provider is None:
+            raise RpcError("PROVIDER_UNAVAILABLE", "provider")
+        if mode == "models_api":
+            list_fn = getattr(provider, "list_models", None)
+            if not callable(list_fn):
+                return {
+                    "schemaVersion": "1.0",
+                    "mode": "models_api",
+                    "provider": meta,
+                    "supported": False,
+                    "discoveredModels": [],
+                }
+            try:
+                models = await list_fn()
+                return {
+                    "schemaVersion": "1.0",
+                    "mode": "models_api",
+                    "provider": meta,
+                    "supported": True,
+                    "discoveredModels": list(models),
+                }
+            except ProviderError as exc:
+                return {
+                    "schemaVersion": "1.0",
+                    "mode": "models_api",
+                    "provider": meta,
+                    "supported": True,
+                    "error": exc.code,
+                    "discoveredModels": [],
+                }
+        if not allow_paid_probe or not model_id:
+            raise RpcError("LIVE_PROBE_REQUIRES_APPROVAL")
+        # Explicit live probe (never invoked automatically on startup or passive health check)
+        events = []
+        async for ev in provider.stream(
+            model_id,
+            "Health probe. Reply with ok.",
+            [{"kind": "user", "content": "ping"}],
+            [],
+            stream="main",
+            max_output_tokens=16,
+        ):
+            events.append(ev.type)
+        return {
+            "schemaVersion": "1.0",
+            "mode": "inference",
+            "provider": meta,
+            "model": model_id,
+            "ok": "stop" in events,
+        }
+
+    def embedding_info(self) -> dict[str, Any]:
+        """Authoritative embedding route/purpose/dims/rate contract for AI-08."""
+        provider_name, cfg_version, cfg_dims = config.configured_embedding_provider_and_model()
+        parts = cfg_version.split(":")
+        model_name = parts[1] if len(parts) >= 2 else ""
+        provider = self.embedding_providers.get(provider_name)
+        cap = provider.capability(model_name) if provider is not None else None
+        rate = self._resolve_embedding_rate(provider_name, model_name, cfg_version)
+        sem_ok, sem_reason = config.semantic_memory_availability_decision(profile=config.profile())
+        return {
+            "schemaVersion": "1.0",
+            "semanticMemoryEnabled": sem_ok,
+            "semanticMemoryReason": sem_reason,
+            "provider": provider_name,
+            "modelVersion": cfg_version,
+            "model": model_name,
+            "dimensions": cfg_dims,
+            "purposes": ["memory_index", "memory_search"],
+            "meteringKindCode": "model_embed_tokens",
+            "providerWired": provider is not None,
+            "externalRecipient": bool(cap.external_recipient) if cap is not None else (provider_name != "fake"),
+            "rate": rate.to_projection() if rate is not None else {"configured": False},
         }
 
     def _embed_sync(
@@ -1769,3 +2219,24 @@ class ModelGateway:
             vec_store,
             restore_incarnation=claim.restore_incarnation,
         )
+
+    async def close(self) -> None:
+        """Close provider and embedding clients on shutdown."""
+        for obj in (*self.providers.values(), *self.embedding_providers.values()):
+            aclose = getattr(obj, "aclose", None)
+            if callable(aclose):
+                try:
+                    res = aclose()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+                continue
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass

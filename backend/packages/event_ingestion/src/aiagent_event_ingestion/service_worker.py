@@ -82,6 +82,7 @@ class EventWorkerSupervisor:
         poll_interval_seconds: float = 0.25,
         connector_pollers: Mapping[str, ConnectorPollPort] | None = None,
         availability_fn: Callable[[], tuple[bool, str]] | None = None,
+        governor: Any | None = None,
     ) -> None:
         self.store = store
         self._db = db
@@ -96,6 +97,7 @@ class EventWorkerSupervisor:
         self._availability_fn = availability_fn or (
             lambda: event_ingestion_availability_decision(profile=config.profile())
         )
+        self._governor = governor
 
         self.stop_event = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -288,6 +290,16 @@ class EventWorkerSupervisor:
                 self._last_heartbeat_at = eval_now
             self._persist_health_db(self.health())
             return {"processed": 0, "skippedReason": reason}
+
+        if self._governor is not None:
+            can_claim, claim_reason = self._governor.can_claim()
+            if not can_claim:
+                with self._lock:
+                    self._mode = "degraded"
+                    self._last_error = claim_reason
+                    self._last_heartbeat_at = eval_now
+                self._persist_health_db(self.health())
+                return {"processed": 0, "skippedReason": claim_reason, "pressureBlocked": True}
 
         processed_this_cycle = 0
         cycle_errors: list[str] = []
