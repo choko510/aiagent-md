@@ -323,7 +323,7 @@ def test_ui_spaces_v8_end_to_end_on_pg(pg: PgEnv, dbs: dict[str, Database]) -> N
             headers=h1,
             json={
                 "timezoneId": "UTC",
-                "targetUrl": "https://user:pw@example.com/watch?token=secret",
+                "targetUrl": "https://example.com/watch?token=secret",
                 "maxOccurrences": 5,
             },
         )
@@ -410,8 +410,10 @@ def test_migration_0053_down_up_roundtrip(pg: PgEnv) -> None:
     env = make_database("aiagent_ui53")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 52) == [53]
-        assert migrate.up(env.owner) == [53]
+        expected_down = list(range(migrate.APP_SCHEMA_VERSION, 52, -1))
+        assert migrate.down(env.owner, 52) == expected_down
+        assert 53 in expected_down
+        assert migrate.up(env.owner) == list(range(53, migrate.APP_SCHEMA_VERSION + 1))
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             for tbl in ("ui_spaces", "ui_channels", "ui_threads", "ui_messages", "ui_notes", "ui_space_proposals"):
