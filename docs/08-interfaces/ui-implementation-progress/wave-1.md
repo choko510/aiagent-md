@@ -1,7 +1,7 @@
 # UI Wave 1 進捗・証拠台帳 — 共通UI基盤 (Canonical IR v1 / React & egui Renderers)
 
 - **統合ブランチ**: `integration/ui-wave1-ui-engine`
-- **Base Branch / SHA**: `integration/ui-wave0-feasibility` (`cb2b2c0cc15234c048e3868be3530972a749b05e`, PR #160)
+- **Base Branch / SHA**: `integration/ui-wave0-feasibility` (`7245bedacc332b10d01ba71902835e431fca0e89`, PR #160)
 - **DB Migration 変更**: 禁止 (0件、`0001`–`0052` 不変)
 
 ## ワークストリーム
