@@ -3,7 +3,7 @@
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
   "db_schema_version": 52,
-  "current_wave": 7,
+  "current_wave": 8,
   "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "wave_status": {
     "wave-00": "CODE_ACCEPTED",
@@ -13,7 +13,7 @@
     "wave-04": "CODE_ACCEPTED",
     "wave-05": "CODE_ACCEPTED",
     "wave-06": "CODE_ACCEPTED",
-    "wave-07": "PENDING",
+    "wave-07": "CODE_ACCEPTED",
     "wave-08": "PENDING",
     "wave-09": "PENDING"
   },
@@ -89,9 +89,9 @@
     "BE-49": "CODE_ACCEPTED",
     "BE-50": "CODE_ACCEPTED",
     "BE-51": "CODE_ACCEPTED",
-    "BE-52": "PARTIAL",
-    "BE-53": "SPEC_ONLY",
-    "BE-54": "PARTIAL",
+    "BE-52": "CODE_ACCEPTED",
+    "BE-53": "CODE_ACCEPTED",
+    "BE-54": "PARKED_EXTERNAL",
     "BE-55": "INTEGRATION_VERIFIED",
     "BE-56": "PARTIAL",
     "BE-57": "INTEGRATION_VERIFIED",
@@ -399,7 +399,8 @@
     "integration/be-wave3-autonomy",
     "integration/be-wave4-browser",
     "integration/be-wave5-integrations",
-    "integration/be-wave6-development"
+    "integration/be-wave6-development",
+    "integration/be-wave7-device"
   ],
   "pull_requests": [],
   "review_findings": [],
@@ -441,7 +442,8 @@
     "docs/17-backend-completion/waves/wave-03.md",
     "docs/17-backend-completion/waves/wave-04.md",
     "docs/17-backend-completion/waves/wave-05.md",
-    "docs/17-backend-completion/waves/wave-06.md"
+    "docs/17-backend-completion/waves/wave-06.md",
+    "docs/17-backend-completion/waves/wave-07.md"
   ],
   "external_blockers": [
     {
