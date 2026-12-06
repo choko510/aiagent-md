@@ -37,11 +37,11 @@
     "1": {
       "branch": "integration/ui-wave1-ui-engine",
       "base_sha": "7245bedacc332b10d01ba71902835e431fca0e89",
-      "status": "IN_PROGRESS",
+      "status": "PASS",
       "tasks": {
-        "UI1-A": { "branch": "feat/ui1-a-ir-schema-validator", "status": "IN_PROGRESS", "repair_rounds": 0 },
-        "UI1-B": { "branch": "feat/ui1-b-react-v8-engine", "status": "BLOCKED_DEPENDENCY", "repair_rounds": 0 },
-        "UI1-C": { "branch": "feat/ui1-c-egui-catalog", "status": "BLOCKED_DEPENDENCY", "repair_rounds": 0 }
+        "UI1-A": { "branch": "feat/ui1-a-ir-schema-validator", "sha": "d314e5391215cb9a849da85a788ce43476b6768b", "status": "PASS", "repair_rounds": 0 },
+        "UI1-B": { "branch": "feat/ui1-b-react-v8-engine", "sha": "8619a20a820f25c67b44d21610f0af2fc3cbd116", "status": "PASS", "repair_rounds": 0 },
+        "UI1-C": { "branch": "feat/ui1-c-egui-catalog", "sha": "41646729ee2674c3f1a3a6f165bf7a7220908538", "status": "PASS", "repair_rounds": 0 }
       }
     },
     "2": { "branch": "integration/ui-wave2-product-client", "status": "PENDING" },
