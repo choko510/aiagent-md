@@ -15,11 +15,11 @@
 
 | Wave | 統合ブランチ | Base SHA | 受入統合 HEAD | Draft PR | 状態 | 備考 |
 |---|---|---|---|---|---|---|
-| Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | `WAVE0_ACCEPTED_HEAD` | `PENDING_CREATE` | `POC_READY_WITH_EXTERNAL_GATES` | React DOM 主系 + Windows egui(glow) 実験候補; iOS/Android/WASM PARKED_EXTERNAL |
-| Wave 1 | `integration/ui-wave1-ui-engine` | TBD | TBD | TBD | `IN_PROGRESS_NEXT` | Canonical IR v1 / React & egui Renderers |
+| Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | `cb2b2c0cc15234c048e3868be3530972a749b05e` | [#160](https://github.com/choko510/aiagent-md/pull/160) | `POC_READY_WITH_EXTERNAL_GATES` | React DOM 主系 + Windows egui(glow) 実験候補; iOS/Android/WASM PARKED_EXTERNAL |
+| Wave 1 | `integration/ui-wave1-ui-engine` | `cb2b2c0cc15234c048e3868be3530972a749b05e` | TBD | TBD | `IN_PROGRESS` | Canonical IR v1 / React & egui Renderers |
 | Wave 2 | `integration/ui-wave2-product-client` | TBD | TBD | TBD | `PENDING` | 実Backend接続 Spaces V8 Client |
 | Wave 3 | `integration/ui-wave3-customization` | TBD | TBD | TBD | `PENDING` | AI Customization Studio (Tier 0/1) |
 | Wave 4 | `integration/ui-wave4-cross-platform` | TBD | TBD | TBD | `PENDING` | Cross-Platform Packaging / Optimization / Final PR |
 
 ## 現在の次アクション
-- Wave 0 統合ブランチを push し、Draft PR (`main` 宛) と CI を確認した上で、`integration/ui-wave1-ui-engine` を開始する。
+- `UI1-A` (`feat/ui1-a-ir-schema-validator`) による Canonical IR v1 スキーマ・Semantic Validator・パリティフィクスチャの確定後、`UI1-B` と `UI1-C` を並列実行する。

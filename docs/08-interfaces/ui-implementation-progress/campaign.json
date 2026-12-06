@@ -20,11 +20,13 @@
     "android_native": "PARKED_EXTERNAL",
     "egui_wasm": "PARKED_EXTERNAL"
   },
-  "current_wave": 0,
+  "current_wave": 1,
   "waves": {
     "0": {
       "branch": "integration/ui-wave0-feasibility",
       "base_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
+      "accepted_head": "cb2b2c0cc15234c048e3868be3530972a749b05e",
+      "pr_number": 160,
       "status": "POC_READY_WITH_EXTERNAL_GATES",
       "tasks": {
         "UI0-C": { "branch": "feat/ui0-c-contract-mapping", "sha": "b5410f35100838dbd520f2e09145b1ab87d1a02c", "status": "PASS", "repair_rounds": 0 },
@@ -32,7 +34,16 @@
         "UI0-A": { "branch": "feat/ui0-a-chat-poc", "sha": "0ff6537eada48e32263f38896cab055a2d62b1c1", "status": "PASS", "repair_rounds": 1 }
       }
     },
-    "1": { "branch": "integration/ui-wave1-ui-engine", "status": "PENDING" },
+    "1": {
+      "branch": "integration/ui-wave1-ui-engine",
+      "base_sha": "cb2b2c0cc15234c048e3868be3530972a749b05e",
+      "status": "IN_PROGRESS",
+      "tasks": {
+        "UI1-A": { "branch": "feat/ui1-a-ir-schema-validator", "status": "IN_PROGRESS", "repair_rounds": 0 },
+        "UI1-B": { "branch": "feat/ui1-b-react-v8-engine", "status": "BLOCKED_DEPENDENCY", "repair_rounds": 0 },
+        "UI1-C": { "branch": "feat/ui1-c-egui-catalog", "status": "BLOCKED_DEPENDENCY", "repair_rounds": 0 }
+      }
+    },
     "2": { "branch": "integration/ui-wave2-product-client", "status": "PENDING" },
     "3": { "branch": "integration/ui-wave3-customization", "status": "PENDING" },
     "4": { "branch": "integration/ui-wave4-cross-platform", "status": "PENDING" }
