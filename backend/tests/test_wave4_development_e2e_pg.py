@@ -989,18 +989,7 @@ def _run_dev_e2e_pg(
         assert (repo / "calc.py").read_text(encoding="utf-8") == original_calc
 
         # Verify IsolatedGitCommitWorker advanced refs/heads/feat/autonomous cleanly with repaired code
-        final_head = git_adapter.head(
-            ProjectScope(
-                tenant_id=tenant["tenant_id"],
-                owner_user_id=tenant["user_id"],
-                project_id=project_id,
-                workspace_id=tenant["workspace_id"],
-                repository="acme/calc-e2e",
-                branch="feat/autonomous",
-                base_sha=base_sha,
-                workspace_revision="1",
-            )
-        )
+        final_head = git_adapter._worker.head()
         assert final_head != base_sha
         committed_calc = _git(repo, "show", f"{final_head}:calc.py")
         assert "def multiply" in committed_calc
@@ -1027,7 +1016,7 @@ def _run_dev_e2e_pg(
         assert task_body["id"] == task_id
         assert task_body["profile"] == "development"
         assert task_body["state"] == "WAITING_APPROVAL"
-        assert task_body["runState"] == "WAITING_APPROVAL"
+        assert task_body["run"]["state"] == "WAITING_APPROVAL"
 
         # Step E: Verify production hard-off remains strictly enforced
         monkeypatch.setenv("AIAGENT_PROFILE", "production")
