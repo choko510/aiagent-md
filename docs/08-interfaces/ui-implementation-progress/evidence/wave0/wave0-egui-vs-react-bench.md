@@ -66,7 +66,7 @@
 | **React (Chromium cold browser + app)** | — | **587.062** (578.854–649.582) | `[578.854, 580.765, 649.582, 648.403, 587.062]` |
 | **React (既存ブラウザ内 warm page 遷移)** | — | **60.483** (50.013–87.786) | `[87.786, 60.483, 50.013, 66.585, 50.876]` |
 
-- **評価 (P02)**: `egui (glow)` はブラウザ本体起動込みの React/Chromium（`587.062 ms`）より高速（`280.916 ms`、アプリ内部初回描画 `156.142 ms`）。`egui (wgpu)` は DX12/Vulkan デバイス初期化のため `1027.631 ms` を要した。すべて Wave 0 暫定目標（2秒以内）の範囲内（ただし `N=5` のため p95 判定は対象外）。
+- **評価 (P02)**: `egui (glow)` はブラウザ本体起動込みの React/Chromium（`587.062 ms`）より高速（`280.916 ms`、アプリ内部初回描画 `156.142 ms`）。`egui (wgpu)` は DX12/Vulkan デバイス初期化のため 5 試行 median `1027.631 ms`（build 直後初回は `2708.070 ms` と 2 秒超）を要した。すべて `N=5` のため p95 判定は対象外。
 
 ### P03: 10,000件可変長メッセージの仮想スクロール性能（150 frames/試行 × 5 試行）
 
@@ -103,8 +103,8 @@
 | Windows GUI 50–100 MiB | **PASS** (55.086 MiB) | **FAIL** (142.160 MiB) | Baseline (120.379 MiB GUI / 153.297 MiB +GPU) | `glow` なら要件達成、基準比 -54.2% |
 | Baseline 比 30%以上削減 | **PASS** (-54.2%) | **FAIL** (+18.1% vs GUI単体) | — | `wgpu` のメモリ常駐は要注意 |
 | Idle CPU <= 1% | **PASS** (0.000% med, 0.000% max) | **PASS** (0.000% med, 0.038% max) | **PASS** (0.037% med) | イベント駆動 `request_repaint` が有効 |
-| 起動 2秒以内 (p95はN<100未算出) | **PASS (N=5)** (280.916 ms) | **PASS (N=5)** (1027.631 ms) | **PASS (N=5)** (587.062 ms cold) | 本格 p95 は Wave 4 で N>=100 計測要 |
-| 10k スクロール frame p95 <= 16.7ms | **PASS** (16.572 ms) | **MARGINAL** (30.038 ms) | **MARGINAL** (16.800 ms) | `update_cpu` は ~5.4 ms だが初回スパイク要改善 |
+| 起動 2秒以内 (p95はN<100未算出) | **PASS (N=5)** (280.916 ms) | **WARN (N=5)** (1027.631 ms, 初回 2708.070 ms) | **PASS (N=5)** (587.062 ms cold) | 本格 p95 は Wave 4 で N>=100 計測要 |
+| 10k スクロール frame p95 <= 16.7ms | **PASS** (16.572 ms) | **FAIL** (30.038 ms) | **MARGINAL** (16.800 ms) | `ui()` CPU は 5.606–6.745 ms だが `wgpu` present 間隔と初回スパイク要改善 |
 | 50/s 結合キュー `<= 32` | **PASS** (max 1) | **PASS** (max 1) | **PASS** (max 1) | バックプレッシャー単体テストも合格 |
 | 日本語フォント / IME / 選択コピー | **実装・フォントロード検証** | **実装・フォントロード検証** | **DOM標準** | `NotoSansJP-VF.ttf` ロード確認。Canvas IME/Screen Reader 実操作は UI0-B / Wave 1 で継続検証。 |
 | WASM ビルド (`wasm32`) | **PARKED_EXTERNAL** | **PARKED_EXTERNAL** | **PASS** (`vite build`) | `wasm32-unknown-unknown` / `trunk` / `wasm-pack` 未導入のため未実施。 |
