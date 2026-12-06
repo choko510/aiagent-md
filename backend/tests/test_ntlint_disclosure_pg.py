@@ -111,6 +111,7 @@ def test_owner_can_inspect_but_cannot_approve_unavailable_scan(dbs, pg, tenant, 
     listed = api.get(f"/v1/tasks/{claim.task_id}", headers={"Authorization": f"Bearer {tenant['token']}"}).json()
     message = next(item for item in listed["approvals"] if item["id"] == other_approval)
     assert "disclosure" not in message and "actionAvailable" not in message and "do-not-display" not in str(listed)
+    assert message["safeArguments"] == {"to": "fixture", "body": "[redacted]"}
     sentinel = Sentinel(
         dbs["sentinel"],
         EgressConfig(

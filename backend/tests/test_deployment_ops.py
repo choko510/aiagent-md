@@ -192,24 +192,26 @@ def test_dep_t01_clean_dev_install_login_task_restart_and_idempotency(tmp_path: 
 
 
 def test_dep_t02_schema_upgrade_fail_closed_and_backup_restore_incarnation(tmp_path: Path) -> None:
-    """DEP-T02: v48 disposable upgrade, failed upgrade refuses start, backup/restore + quarantine + incarnation."""
+    """DEP-T02: next-version disposable upgrade, fail-closed migration, backup/restore + quarantine + incarnation."""
     paths = ops.DeployPaths.from_repo(REPO_ROOT, secrets_dir=tmp_path / "sec", audit_log_file=tmp_path / "audit.jsonl")
 
-    # Part A: Schema v48 -> v49 forward upgrade + broken migration rollback & fail-closed compatibility.
+    # Part A: Current schema -> next-version forward upgrade + broken migration rollback & fail-closed compatibility.
+    next_version = migrate.APP_SCHEMA_VERSION + 1
+    marker_name = f"{next_version:04d}_wave4_test_marker"
     env_up = make_database("aiagent_upg")
     try:
         mdir = tmp_path / "migrations_ok"
         shutil.copytree(migrate.default_dir(), mdir)
-        (mdir / "0049_wave4_test_marker.up.sql").write_text(
+        (mdir / f"{marker_name}.up.sql").write_text(
             "CREATE TABLE agent.wave4_upgrade_probe (id integer PRIMARY KEY);\n",
             encoding="utf-8",
         )
         dry = ops.upgrade(paths, env_up.owner, mode="rolling", dry_run=True, migrations_dir=mdir)
-        assert dry["dryRun"] is True and dry["pending"] == ["0049_wave4_test_marker"]
+        assert dry["dryRun"] is True and dry["pending"] == [marker_name]
         assert dry["readyToStartServices"] is False
 
         done = ops.upgrade(paths, env_up.owner, mode="rolling", dry_run=False, migrations_dir=mdir)
-        assert done["applied"] == [49] and done["readyToStartServices"] is True
+        assert done["applied"] == [next_version] and done["readyToStartServices"] is True
         with connect(env_up.owner) as c:
             assert c.execute("SELECT to_regclass('agent.wave4_upgrade_probe') AS t").fetchone()["t"] is not None
     finally:
@@ -219,7 +221,7 @@ def test_dep_t02_schema_upgrade_fail_closed_and_backup_restore_incarnation(tmp_p
     try:
         mdir_bad = tmp_path / "migrations_bad"
         shutil.copytree(migrate.default_dir(), mdir_bad)
-        (mdir_bad / "0049_broken.up.sql").write_text(
+        (mdir_bad / f"{next_version:04d}_broken.up.sql").write_text(
             "CREATE TABLE agent.half_applied(x int);\nSELECT * FROM nonexistent_table_xyz;\n",
             encoding="utf-8",
         )

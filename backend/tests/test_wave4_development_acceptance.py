@@ -990,8 +990,8 @@ def test_dev_t04_bounded_campaign_parallel_park_dedup_and_pressure_drain(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# DEV-T05: Fixture vs live GitHub PR boundary, production Git hard-off,
-#          protected branch rejection, and zero #112 / migration changes
+# DEV-T05: Fixture vs live GitHub PR boundary, production Git hard-off and
+#          protected branch rejection, independent of optional offline diagnostics
 # ---------------------------------------------------------------------------
 
 
@@ -1038,7 +1038,13 @@ def test_dev_t05_production_git_hard_off_and_fixture_boundary(tmp_path: Path, mo
     with pytest.raises(ValueError, match="Git commit requires verified production isolation"):
         ToolGateway(db=None, executors={}, sentinel=None, development_git_enabled=True)  # type: ignore[arg-type]
 
-    # 5) Zero PR #112 (ntlint) code imported or added in development package
-    dev_pkg = Path(__file__).resolve().parents[1] / "packages" / "development" / "src" / "aiagent_development"
-    for py_file in dev_pkg.rglob("*.py"):
-        assert "ntlint" not in py_file.name.lower()
+    # The development-only ntlint runtime stays unavailable in production,
+    # independently of the Git credential and push preflight checks above.
+    from aiagent_core.config import ConfigError
+    from aiagent_gateways.ntlint_configured_runtime import configured_ntlint_runtime
+
+    monkeypatch.delenv("AIAGENT_NTLINT_DRY_RUN_ENABLED", raising=False)
+    assert configured_ntlint_runtime(None) is None
+    monkeypatch.setenv("AIAGENT_NTLINT_DRY_RUN_ENABLED", "1")
+    with pytest.raises(ConfigError, match="unavailable in production"):
+        configured_ntlint_runtime(None)

@@ -74,6 +74,24 @@ from .browser_observe_routes import (
 )
 from .skills import skill_lifecycle_enabled
 
+_APPROVAL_PRIVATE_ARGUMENT_KEYS = frozenset({"body", "content", "message", "prompt", "query", "text"})
+
+
+def _public_approval_arguments(value: Any) -> Any:
+    """Keep approval metadata useful without returning user-authored payload text."""
+    if isinstance(value, dict):
+        return {
+            str(key): "[redacted]"
+            if str(key).casefold() in _APPROVAL_PRIVATE_ARGUMENT_KEYS
+            else _public_approval_arguments(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_public_approval_arguments(item) for item in value]
+    if isinstance(value, str):
+        return redact_secrets(value)
+    return value
+
 
 def _parse_keyring_secret(raw_json: str) -> tuple[str, bytes]:
     try:
@@ -1027,9 +1045,7 @@ def create_app(
                         "requestedAt": a["requested_at"].isoformat() if a["requested_at"] is not None else None,
                         "decidedAt": a["decided_at"].isoformat() if a["decided_at"] is not None else None,
                         "riskClass": a["risk_class"],
-                        "safeArguments": json.loads(
-                            redact_secrets(json.dumps(a["safe_arguments_json"] or {}, ensure_ascii=False))
-                        ),
+                        "safeArguments": _public_approval_arguments(a["safe_arguments_json"] or {}),
                         **(
                             {
                                 "actionAvailable": False,
