@@ -218,11 +218,48 @@ class FeedbackLearningStore:
         return [a for a in self._applications if a.consumer_task_id == consumer_task_id]
 
 
+def format_feedback_prompt(entries: dict[str, FeedbackEntry]) -> str:
+    """Formats deterministic active user feedback into a bounded system-prompt block for ModelGateway."""
+    if not entries:
+        return ""
+    lines = ["[Active User Feedback Preferences — deterministic scope-resolved]"]
+    for key in sorted(entries):
+        e = entries[key]
+        lines.append(f"- ({e.scope.value}/{e.intent.value}) {e.key}: {json.dumps(e.value, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
 class PostgresFeedbackLearningStore:
-    """PostgreSQL-backed authoritative Feedback Learning store (Migration 0053, RLS + CAS + Undo)."""
+    """PostgreSQL-backed authoritative Feedback Learning store with strict tenant+owner+workspace isolation (R2-03)."""
 
     def __init__(self, conn: Any) -> None:
         self._conn = conn
+
+    def validate_scope_ownership(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        scope: FeedbackScope,
+        scope_id: str,
+    ) -> None:
+        """Enforces that a principal can only write/undo feedback within scopes they own."""
+        if scope == FeedbackScope.USER and scope_id != owner_user_id:
+            raise PermissionError("cannot access another user's feedback scope")
+        if scope == FeedbackScope.WORKSPACE and scope_id != workspace_id:
+            raise PermissionError("cannot access another workspace's feedback scope")
+        if scope == FeedbackScope.TASK:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM agent.tasks
+                 WHERE tenant_id = %s::uuid AND id = %s::uuid
+                   AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+                """,
+                (tenant_id, scope_id, owner_user_id, workspace_id),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("task scope not owned by caller")
 
     def record(
         self,
@@ -248,16 +285,25 @@ class PostgresFeedbackLearningStore:
         if not key.strip() or not scope_id.strip():
             raise FeedbackError("key and scope_id must be non-empty")
 
+        self.validate_scope_ownership(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            scope=scope,
+            scope_id=scope_id,
+        )
+
         digest = FeedbackLearningStore._hash_payload(intent, key, value)
         row = self._conn.execute(
             """
             SELECT entry_id::text, version, active, content_hash, prior_version
               FROM agent.feedback_learning_entries
-             WHERE tenant_id = %s::uuid AND scope = %s AND scope_id = %s AND entry_key = %s
+             WHERE tenant_id = %s::uuid AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+               AND scope = %s AND scope_id = %s AND entry_key = %s
              ORDER BY version DESC
              LIMIT 1
             """,
-            (tenant_id, scope.value, scope_id, key),
+            (tenant_id, owner_user_id, workspace_id, scope.value, scope_id, key),
         ).fetchone()
         cur_ver = int(row["version"]) if row is not None else 0
         if expected_version is not None and expected_version != cur_ver:
@@ -311,7 +357,7 @@ class PostgresFeedbackLearningStore:
                 ),
             )
         except Exception as exc:
-            raise FeedbackError(f"CAS conflict inserting feedback version {new_ver}: {exc}") from exc
+            raise FeedbackError("CAS conflict writing feedback revision") from exc
 
         return FeedbackEntry(
             entry_id=entry_id,
@@ -340,15 +386,24 @@ class PostgresFeedbackLearningStore:
     ) -> FeedbackEntry | None:
         import uuid
 
+        self.validate_scope_ownership(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            scope=scope,
+            scope_id=scope_id,
+        )
+
         rows = self._conn.execute(
             """
             SELECT entry_id::text, version, intent, value_json, content_hash, active
               FROM agent.feedback_learning_entries
-             WHERE tenant_id = %s::uuid AND scope = %s AND scope_id = %s AND entry_key = %s
+             WHERE tenant_id = %s::uuid AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+               AND scope = %s AND scope_id = %s AND entry_key = %s
              ORDER BY version DESC
              LIMIT 2
             """,
-            (tenant_id, scope.value, scope_id, key),
+            (tenant_id, owner_user_id, workspace_id, scope.value, scope_id, key),
         ).fetchall()
         if not rows:
             raise FeedbackError(f"no feedback entry found for {key!r}")
@@ -428,6 +483,8 @@ class PostgresFeedbackLearningStore:
         self,
         *,
         tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
         scopes: dict[FeedbackScope, str],
     ) -> dict[str, FeedbackEntry]:
         resolved: dict[str, FeedbackEntry] = {}
@@ -439,10 +496,11 @@ class PostgresFeedbackLearningStore:
                   entry_id::text, owner_user_id::text, entry_key, version, intent, value_json,
                   content_hash, active, prior_version, source_task_id, evidence_id, reason
                   FROM agent.feedback_learning_entries
-                 WHERE tenant_id = %s::uuid AND scope = %s AND scope_id = %s
+                 WHERE tenant_id = %s::uuid AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+                   AND scope = %s AND scope_id = %s
                  ORDER BY entry_key, version DESC
                 """,
-                (tenant_id, scope.value, scope_id),
+                (tenant_id, owner_user_id, workspace_id, scope.value, scope_id),
             ).fetchall()
             for r in rows:
                 k = str(r["entry_key"])

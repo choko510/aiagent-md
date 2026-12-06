@@ -235,28 +235,3 @@ async def build_system_status(
     }
     ops.assert_secret_free_payload(payload)
     return payload
-
-
-def build_preflight_and_cost_projection(
-    *,
-    profile: str,
-    kvm_attested: bool,
-    sentinel_reachable: bool,
-    rls_enabled: bool,
-    production_hard_off_intact: bool = True,
-) -> dict[str, Any]:
-    from aiagent_core.recovery_observability import ObservabilityCostTracer, evaluate_production_preflight
-
-    preflight = evaluate_production_preflight(
-        profile=profile,
-        kvm_attested=kvm_attested,
-        sentinel_reachable=sentinel_reachable,
-        rls_enabled=rls_enabled,
-        production_hard_off_intact=production_hard_off_intact,
-    )
-    return {
-        "preflightPassed": preflight.passed,
-        "environment": preflight.environment,
-        "missingRequirements": list(preflight.missing_requirements),
-        "costSummary": ObservabilityCostTracer().summary(),
-    }

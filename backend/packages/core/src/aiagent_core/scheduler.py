@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from aiagent_domain import uuid7
@@ -208,7 +209,77 @@ class Scheduler:
                     " updated_at=now() WHERE tenant_id=%s AND id=%s",
                     (nxt, last, s["tenant_id"], s["id"]),
                 )
+            self._tick_persistent_goals(c, now, fired)
         return fired
+
+    def _tick_persistent_goals(self, c: Any, now: datetime, fired: list[Fired]) -> None:
+        """Automatically claims due agent.persistent_goals and mints canonical Tasks via create_task_tx (R2-C)."""
+        goals = c.execute(
+            """
+            SELECT id, tenant_id, owner_user_id, workspace_id, objective,
+                   budget_micro_usd, reserved_micro_usd, spent_micro_usd,
+                   progress, revision, deadline_at, completed_cycles
+              FROM agent.persistent_goals
+             WHERE state = 'active'
+               AND active_task_id IS NULL
+               AND next_eval_at <= now()
+               AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+             ORDER BY priority DESC, next_eval_at ASC
+             LIMIT %s
+             FOR UPDATE SKIP LOCKED
+            """,
+            (self.batch,),
+        ).fetchall()
+        for g in goals:
+            tid, gid = str(g["tenant_id"]), str(g["id"])
+            uid, wid = str(g["owner_user_id"]), str(g["workspace_id"])
+            if not scope_active(c, tid, uid, wid):
+                c.execute(
+                    "UPDATE agent.persistent_goals SET state='cancelled', lease_expires_at=NULL, updated_at=now() WHERE tenant_id=%s AND id=%s",
+                    (g["tenant_id"], g["id"]),
+                )
+                continue
+            if g["deadline_at"] is not None and g["deadline_at"] <= now:
+                c.execute(
+                    "UPDATE agent.persistent_goals SET state='cancelled', lease_expires_at=NULL, updated_at=now() WHERE tenant_id=%s AND id=%s",
+                    (g["tenant_id"], g["id"]),
+                )
+                continue
+            if float(g["progress"]) >= 1.0:
+                c.execute(
+                    "UPDATE agent.persistent_goals SET state='completed', lease_expires_at=NULL, updated_at=now() WHERE tenant_id=%s AND id=%s",
+                    (g["tenant_id"], g["id"]),
+                )
+                continue
+            if int(g["spent_micro_usd"]) + int(g["reserved_micro_usd"]) >= int(g["budget_micro_usd"]):
+                c.execute(
+                    "UPDATE agent.persistent_goals SET state='sleeping_budget', lease_expires_at=NULL, updated_at=now() WHERE tenant_id=%s AND id=%s",
+                    (g["tenant_id"], g["id"]),
+                )
+                continue
+            out = create_task_tx(
+                c,
+                tenant_id=tid,
+                owner_user_id=uid,
+                workspace_id=wid,
+                goal=str(g["objective"]),
+                actor={"type": "service", "id": "scheduler"},
+                trigger_key=f"goal:{gid}:cycle:{int(g['completed_cycles']) + 1}:r{int(g['revision'])}",
+            )
+            c.execute(
+                """
+                UPDATE agent.persistent_goals
+                   SET active_task_id = %s,
+                       lease_owner = 'scheduler',
+                       lease_token = lease_token + 1,
+                       lease_expires_at = now() + interval '60 seconds',
+                       next_eval_at = now() + interval '60 seconds',
+                       updated_at = now()
+                 WHERE tenant_id = %s AND id = %s
+                """,
+                (out["taskId"], g["tenant_id"], g["id"]),
+            )
+            fired.append(Fired(gid, now, out["taskId"]))
 
     def disable(self, tenant_id: str, schedule_id: str) -> bool:
         with self.db.tx(tenant=tenant_id) as c:

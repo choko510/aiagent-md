@@ -18,13 +18,6 @@ from typing import Any
 from aiagent_core import config
 from aiagent_domain import sha256_hex
 
-from .advanced_factory import (
-    CloudEnvironmentTemplateRegistry,
-    CrossRepoCoordinator,
-    ParallelPatchTournament,
-    PerformanceRegressionGuard,
-    ReviewPreferenceLearner,
-)
 from .browser_debugger import DebugReport
 from .contracts import (
     Cycle,
@@ -643,14 +636,3 @@ class AutonomousDevelopmentOrchestrator:
             events=log.all(),
             final_status=final_status,
         )
-
-
-class AdvancedFactorySuite:
-    """Production wiring of DEV-15..DEV-19 onto AutonomousDevelopmentOrchestrator."""
-
-    def __init__(self, *, allowed_repos: frozenset[str] = frozenset()) -> None:
-        self.tournament = ParallelPatchTournament()
-        self.cross_repo = CrossRepoCoordinator(allowed_repos=allowed_repos)
-        self.review_preferences = ReviewPreferenceLearner()
-        self.env_templates = CloudEnvironmentTemplateRegistry()
-        self.perf_guard = PerformanceRegressionGuard()

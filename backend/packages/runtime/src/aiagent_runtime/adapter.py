@@ -239,6 +239,59 @@ class DeepAgentsRuntime:
         raw = res.get("tools")
         return [dict(item) for item in raw] if isinstance(raw, list) else []
 
+    def _load_feedback_prompt(self, claim: Claim) -> str:
+        """Deterministically loads active user/workspace/task feedback from PostgreSQL for ModelGateway context (R2-B)."""
+        try:
+            with self.db.conn() as c:
+                t_row = c.execute(
+                    "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id = %s::uuid AND id = %s::uuid",
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if t_row is None:
+                    return ""
+                ws_id = str(t_row["workspace_id"])
+                rows = c.execute(
+                    """
+                    SELECT scope, scope_id, entry_key, intent, value_json, active, version
+                      FROM (
+                        SELECT DISTINCT ON (scope, scope_id, entry_key)
+                          scope, scope_id, entry_key, intent, value_json, active, version
+                          FROM agent.feedback_learning_entries
+                         WHERE tenant_id = %s::uuid
+                           AND owner_user_id = %s::uuid
+                           AND workspace_id = %s::uuid
+                           AND (
+                             (scope = 'user' AND scope_id = %s)
+                             OR (scope = 'workspace' AND scope_id = %s)
+                             OR (scope = 'task' AND scope_id = %s)
+                           )
+                         ORDER BY scope, scope_id, entry_key, version DESC
+                      ) latest
+                     WHERE active = true
+                     ORDER BY CASE scope WHEN 'user' THEN 1 WHEN 'workspace' THEN 2 ELSE 5 END, entry_key
+                    """,
+                    (
+                        claim.tenant_id,
+                        claim.owner_user_id,
+                        ws_id,
+                        claim.owner_user_id,
+                        ws_id,
+                        claim.task_id,
+                    ),
+                ).fetchall()
+        except Exception:
+            return ""
+        if not rows:
+            return ""
+        resolved: dict[str, tuple[str, str, Any]] = {}
+        for r in rows:
+            resolved[str(r["entry_key"])] = (str(r["scope"]), str(r["intent"]), r["value_json"])
+        lines = ["[Active User Feedback Preferences — deterministic scope-resolved]"]
+        for k in sorted(resolved):
+            sc, intent, val = resolved[k]
+            lines.append(f"- ({sc}/{intent}) {k}: {val}")
+        return "\n".join(lines)
+
     def _run_model(self, claim: Claim) -> str:
         try:
             with self.db.conn() as c:
@@ -323,9 +376,11 @@ class DeepAgentsRuntime:
             *([STUBS["connector_invoke_readonly"]] if connectors else []),
             *(STUBS[name] for name in cap_tools if name in STUBS),
         ]
+        feedback_prompt = self._load_feedback_prompt(claim)
         prompt_parts = [
             p
             for p in (
+                feedback_prompt,
                 format_skill_catalog(skills) if skills else "",
                 format_multimodal_catalog(artifacts) if artifacts else "",
                 format_connector_catalog(connectors) if connectors else "",

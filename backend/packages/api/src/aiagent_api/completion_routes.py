@@ -1,13 +1,18 @@
-"""Additive authenticated API routes wiring Durable Feedback Learning, Persistent Goals, Notification Intelligence, and Telegram into create_app() (R1-1)."""
+"""Hardened authenticated API routes with strict tenant/owner/workspace isolation, canonical Task/Outbox wiring,
+and durable PostgreSQL Telegram pairing & replay defense (R2-03, R2-04, R2-C, R2-3)."""
 
+import hashlib
+import hmac
 import os
+import secrets
 from collections.abc import Callable
 from typing import Annotated, Any
 
 from aiagent_automation.persistent_goal import PostgresPersistentGoalStore
-from aiagent_connectors.telegram_adapter import TelegramAuthError, TelegramBidirectionalAdapter
-from aiagent_core.commands import Scope
+from aiagent_core import commands, config, notifications
+from aiagent_core.commands import CommandError, Scope
 from aiagent_event_ingestion.notification_intelligence import (
+    DeliveryAction,
     NotificationCandidate,
     NotificationIntent,
     PostgresNotificationDigestStore,
@@ -31,7 +36,7 @@ class FeedbackRecordIn(BaseModel):
     expected_version: int | None = None
     source_task_id: str | None = None
     evidence_id: str | None = None
-    reason: str = ""
+    reason: str = Field(default="", max_length=512)
 
 
 class FeedbackUndoIn(BaseModel):
@@ -43,18 +48,16 @@ class FeedbackUndoIn(BaseModel):
 
 class GoalCreateIn(BaseModel):
     objective: str = Field(min_length=1, max_length=4000)
-    constraints: list[str] = Field(default_factory=list)
-    budget_micro_usd: int = Field(default=1_000_000, ge=0)
-    priority: int = 50
+    constraints: list[str] = Field(default_factory=list, max_length=32)
+    budget_micro_usd: int = Field(default=1_000_000, ge=0, le=100_000_000_000)
+    priority: int = Field(default=50, ge=0, le=100)
     deadline_iso: str | None = None
 
 
-class GoalHeartbeatIn(BaseModel):
-    worker_id: str = Field(min_length=1, max_length=128)
-    state_fingerprint: str = Field(min_length=1, max_length=256)
-    logical_event_key: str | None = None
-    reserve_micro_usd: int = Field(default=0, ge=0)
-    lease_seconds: int = Field(default=30, ge=1, le=300)
+class GoalReviseIn(BaseModel):
+    expected_revision: int = Field(ge=1)
+    objective: str | None = Field(default=None, min_length=1, max_length=4000)
+    budget_micro_usd: int | None = Field(default=None, ge=0, le=100_000_000_000)
 
 
 class NotificationEvalIn(BaseModel):
@@ -68,6 +71,18 @@ class NotificationEvalIn(BaseModel):
     now_epoch: float = 0.0
     local_hour: int = Field(default=12, ge=0, le=23)
     learned_suppress_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    binding_id: str | None = None
+
+
+class TelegramChallengeOut(BaseModel):
+    nonce: str
+    token: str
+
+
+class TelegramPairIn(BaseModel):
+    chat_id: int
+    nonce: str = Field(min_length=8, max_length=128)
+    token: str = Field(min_length=16, max_length=128)
 
 
 class TelegramInboundIn(BaseModel):
@@ -76,17 +91,30 @@ class TelegramInboundIn(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
 
+def _telegram_secret() -> bytes:
+    raw = os.environ.get("AIAGENT_TELEGRAM_PAIRING_SECRET", "").strip()
+    if len(raw) >= 16:
+        return raw.encode("utf-8")
+    if config.profile() == "production":
+        raise HTTPException(status_code=503, detail="telegram pairing secret not configured")
+    # Non-production ephemeral per-process fallback (never hardcoded in production)
+    return _DEV_EPHEMERAL_TG_SECRET
+
+
+_DEV_EPHEMERAL_TG_SECRET = secrets.token_bytes(32)
+
+
+def _sign_tg_challenge(secret: bytes, tenant_id: str, user_id: str, workspace_id: str, nonce: str) -> str:
+    msg = f"{tenant_id}|{user_id}|{workspace_id}|{nonce}".encode()
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
 def build_completion_router(
     get_db: Callable[[], Any],
     scope_dep: Callable[..., Any],
-    *,
-    telegram_adapter: TelegramBidirectionalAdapter | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["backend-completion"])
     S = Annotated[Scope, Depends(scope_dep)]
-    tg = telegram_adapter or TelegramBidirectionalAdapter(
-        pairing_secret=os.environ.get("AIAGENT_TELEGRAM_PAIRING_SECRET", "dev-only-telegram-pairing-key-00")
-    )
 
     @router.post("/v1/feedback-learning")
     async def record_feedback(body: FeedbackRecordIn, sc: S) -> dict[str, Any]:
@@ -107,6 +135,8 @@ def build_completion_router(
                     evidence_id=body.evidence_id,
                     reason=body.reason,
                 )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
             except FeedbackError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
@@ -123,19 +153,30 @@ def build_completion_router(
     async def resolve_feedback(
         sc: S,
         task_id: str | None = None,
-        project_id: str | None = None,
     ) -> dict[str, Any]:
         scopes: dict[FeedbackScope, str] = {
             FeedbackScope.USER: str(sc.user_id),
             FeedbackScope.WORKSPACE: str(sc.workspace_id),
         }
-        if project_id:
-            scopes[FeedbackScope.PROJECT] = project_id
-        if task_id:
-            scopes[FeedbackScope.TASK] = task_id
         with get_db().tx(tenant=sc.tenant_id) as conn:
-            resolved = PostgresFeedbackLearningStore(conn).resolve_deterministic(
-                tenant_id=str(sc.tenant_id), scopes=scopes
+            store = PostgresFeedbackLearningStore(conn)
+            if task_id:
+                try:
+                    store.validate_scope_ownership(
+                        tenant_id=str(sc.tenant_id),
+                        owner_user_id=str(sc.user_id),
+                        workspace_id=str(sc.workspace_id),
+                        scope=FeedbackScope.TASK,
+                        scope_id=task_id,
+                    )
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+                scopes[FeedbackScope.TASK] = task_id
+            resolved = store.resolve_deterministic(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                scopes=scopes,
             )
         return {
             "entries": {
@@ -164,6 +205,8 @@ def build_completion_router(
                     key=body.key,
                     expected_version=body.expected_version,
                 )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
             except FeedbackError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
@@ -175,7 +218,7 @@ def build_completion_router(
     @router.post("/v1/goals")
     async def create_goal(body: GoalCreateIn, sc: S) -> dict[str, Any]:
         with get_db().tx(tenant=sc.tenant_id) as conn:
-            goal = PostgresPersistentGoalStore(conn).create_goal(
+            return PostgresPersistentGoalStore(conn).create_goal(
                 tenant_id=str(sc.tenant_id),
                 owner_user_id=str(sc.user_id),
                 workspace_id=str(sc.workspace_id),
@@ -185,52 +228,81 @@ def build_completion_router(
                 priority=body.priority,
                 deadline_iso=body.deadline_iso,
             )
-        return goal
 
     @router.get("/v1/goals/{goal_id}")
     async def get_goal(goal_id: str, sc: S) -> dict[str, Any]:
         with get_db().tx(tenant=sc.tenant_id) as conn:
-            goal = PostgresPersistentGoalStore(conn).get_goal(tenant_id=str(sc.tenant_id), goal_id=goal_id)
+            goal = PostgresPersistentGoalStore(conn).get_goal(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                goal_id=goal_id,
+            )
         if goal is None:
             raise HTTPException(status_code=404, detail="goal not found")
         return goal
 
-    @router.post("/v1/goals/{goal_id}/heartbeat")
-    async def goal_heartbeat(goal_id: str, body: GoalHeartbeatIn, sc: S) -> dict[str, Any]:
+    @router.patch("/v1/goals/{goal_id}")
+    async def revise_goal(goal_id: str, body: GoalReviseIn, sc: S) -> dict[str, Any]:
         with get_db().tx(tenant=sc.tenant_id) as conn:
-            store = PostgresPersistentGoalStore(conn)
-            token = store.acquire_atomic_lease(
+            updated = PostgresPersistentGoalStore(conn).revise_goal(
                 tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
                 goal_id=goal_id,
-                worker_id=body.worker_id,
-                lease_seconds=body.lease_seconds,
+                expected_revision=body.expected_revision,
+                objective=body.objective,
+                budget_micro_usd=body.budget_micro_usd,
             )
-            if token is None:
-                return {"action": "noop_idle", "llmCalls": 0, "reason": "lease held by another worker"}
-            dec = store.evaluate_and_dispatch(
+        if updated is None:
+            raise HTTPException(status_code=409, detail="goal not found, terminal, or revision mismatch")
+        return updated
+
+    @router.post("/v1/goals/{goal_id}/pause")
+    async def pause_goal(goal_id: str, sc: S) -> dict[str, Any]:
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            ok = PostgresPersistentGoalStore(conn).pause_goal(
                 tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
                 goal_id=goal_id,
-                worker_id=body.worker_id,
-                lease_token=token,
-                state_fingerprint=body.state_fingerprint,
-                logical_event_key=body.logical_event_key,
-                reserve_micro_usd=body.reserve_micro_usd,
             )
-        return {
-            "action": dec.action.value,
-            "llmCalls": dec.llm_calls,
-            "taskId": dec.task_id,
-            "leaseToken": token,
-            "reason": dec.reason,
-        }
+        if not ok:
+            raise HTTPException(status_code=404, detail="goal not found or not active")
+        return {"paused": True, "goalId": goal_id}
+
+    @router.post("/v1/goals/{goal_id}/resume")
+    async def resume_goal(goal_id: str, sc: S) -> dict[str, Any]:
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            ok = PostgresPersistentGoalStore(conn).resume_goal(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                goal_id=goal_id,
+            )
+        if not ok:
+            raise HTTPException(status_code=404, detail="goal not found or not resumable")
+        return {"resumed": True, "goalId": goal_id}
 
     @router.post("/v1/goals/{goal_id}/cancel")
     async def cancel_goal(goal_id: str, sc: S) -> dict[str, Any]:
         with get_db().tx(tenant=sc.tenant_id) as conn:
-            ok = PostgresPersistentGoalStore(conn).cancel_goal(tenant_id=str(sc.tenant_id), goal_id=goal_id)
+            ok, active_task_id = PostgresPersistentGoalStore(conn).cancel_goal(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                goal_id=goal_id,
+            )
         if not ok:
             raise HTTPException(status_code=404, detail="goal not found")
-        return {"cancelled": True, "goalId": goal_id}
+        propagated = False
+        if active_task_id:
+            try:
+                commands.cancel(get_db(), sc, active_task_id)
+                propagated = True
+            except CommandError:
+                propagated = False
+        return {"cancelled": True, "goalId": goal_id, "activeTaskCancelled": propagated}
 
     @router.post("/v1/notifications/evaluate")
     async def evaluate_notification(body: NotificationEvalIn, sc: S) -> dict[str, Any]:
@@ -246,6 +318,7 @@ def build_completion_router(
             user_required=body.user_required,
             learned_suppress_score=body.learned_suppress_score,
         )
+        enqueued_intent_id: str | None = None
         with get_db().tx(tenant=sc.tenant_id) as conn:
             dec = PostgresNotificationDigestStore(conn).enqueue(
                 candidate=cand,
@@ -253,28 +326,123 @@ def build_completion_router(
                 now_epoch=body.now_epoch,
                 local_hour=body.local_hour,
             )
+            if dec.action == DeliveryAction.DELIVER_NOW and body.binding_id:
+                res = notifications.enqueue_notification_tx(
+                    conn,
+                    tenant_id=str(sc.tenant_id),
+                    user_id=str(sc.user_id),
+                    workspace_id=str(sc.workspace_id),
+                    binding_id=body.binding_id,
+                    semantic_event_key=body.dedup_key,
+                    source_kind="system",
+                    source_ref=body.notification_id,
+                    title=body.title,
+                    summary_text=body.body,
+                    priority="critical" if body.user_required else "standard",
+                )
+                enqueued_intent_id = str(res["notificationId"])
         return {
             "action": dec.action.value,
             "priority": dec.priority,
             "suppressionReason": dec.suppression_reason,
+            "enqueuedNotificationId": enqueued_intent_id,
+            "delivered": False,  # Delivery is confirmed only by NotificationDeliveryWorker receipt
         }
+
+    @router.post("/v1/channels/telegram/pairing/challenge", response_model=TelegramChallengeOut)
+    async def telegram_pairing_challenge(sc: S) -> TelegramChallengeOut:
+        secret = _telegram_secret()
+        nonce = secrets.token_hex(16)
+        token = _sign_tg_challenge(secret, str(sc.tenant_id), str(sc.user_id), str(sc.workspace_id), nonce)
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            conn.execute(
+                """
+                INSERT INTO agent.telegram_pairing_challenges (tenant_id, nonce, owner_user_id, workspace_id, expires_at)
+                VALUES (%s::uuid, %s, %s::uuid, %s::uuid, now() + interval '10 minutes')
+                """,
+                (str(sc.tenant_id), nonce, str(sc.user_id), str(sc.workspace_id)),
+            )
+        return TelegramChallengeOut(nonce=nonce, token=token)
+
+    @router.post("/v1/channels/telegram/pairing/complete")
+    async def telegram_pairing_complete(body: TelegramPairIn, sc: S) -> dict[str, Any]:
+        secret = _telegram_secret()
+        expected = _sign_tg_challenge(secret, str(sc.tenant_id), str(sc.user_id), str(sc.workspace_id), body.nonce)
+        if not hmac.compare_digest(expected, body.token):
+            raise HTTPException(status_code=403, detail="invalid pairing token")
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            ch = conn.execute(
+                """
+                UPDATE agent.telegram_pairing_challenges
+                   SET consumed_at = now()
+                 WHERE tenant_id = %s::uuid AND nonce = %s
+                   AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+                   AND consumed_at IS NULL AND expires_at > now()
+                RETURNING nonce
+                """,
+                (str(sc.tenant_id), body.nonce, str(sc.user_id), str(sc.workspace_id)),
+            ).fetchone()
+            if ch is None:
+                raise HTTPException(status_code=403, detail="pairing challenge expired, unknown, or already consumed")
+            conn.execute(
+                """
+                INSERT INTO agent.telegram_pairings (tenant_id, chat_id, owner_user_id, workspace_id, active, paired_at, revoked_at)
+                VALUES (%s::uuid, %s, %s::uuid, %s::uuid, true, now(), NULL)
+                ON CONFLICT (tenant_id, chat_id) DO UPDATE
+                   SET owner_user_id = EXCLUDED.owner_user_id,
+                       workspace_id = EXCLUDED.workspace_id,
+                       active = true,
+                       revoked_at = NULL
+                """,
+                (str(sc.tenant_id), body.chat_id, str(sc.user_id), str(sc.workspace_id)),
+            )
+        return {"paired": True, "chatId": body.chat_id}
 
     @router.post("/v1/channels/telegram/inbound")
     async def telegram_inbound(body: TelegramInboundIn, sc: S) -> dict[str, Any]:
-        try:
-            cmd = tg.handle_inbound(update_id=body.update_id, chat_id=body.chat_id, text=body.text)
-        except TelegramAuthError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if cmd.tenant_id != str(sc.tenant_id):
-            raise HTTPException(status_code=403, detail="telegram chat tenant mismatch")
-        return {
-            "kind": cmd.kind.value,
-            "targetId": cmd.target_id,
-            "text": cmd.text,
-            "tenantId": cmd.tenant_id,
-            "userId": cmd.user_id,
-        }
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            pairing = conn.execute(
+                """
+                SELECT owner_user_id::text, workspace_id::text, active
+                  FROM agent.telegram_pairings
+                 WHERE tenant_id = %s::uuid AND chat_id = %s
+                   AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+                """,
+                (str(sc.tenant_id), body.chat_id, str(sc.user_id), str(sc.workspace_id)),
+            ).fetchone()
+            if pairing is None or not bool(pairing["active"]):
+                raise HTTPException(status_code=403, detail="telegram chat not paired or revoked")
+            ins = conn.execute(
+                """
+                INSERT INTO agent.telegram_seen_updates (tenant_id, chat_id, update_id)
+                VALUES (%s::uuid, %s, %s)
+                ON CONFLICT DO NOTHING
+                RETURNING update_id
+                """,
+                (str(sc.tenant_id), body.chat_id, body.update_id),
+            ).fetchone()
+            if ins is None:
+                raise HTTPException(status_code=409, detail="duplicate telegram update_id")
+
+        parts = body.text.strip().split(maxsplit=1)
+        head = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if head == "/task":
+            if not rest:
+                raise HTTPException(status_code=400, detail="/task requires goal text")
+            created = commands.submit_task(
+                get_db(), sc, goal=rest, idempotency_key=f"tg:{body.chat_id}:{body.update_id}"
+            )
+            return {"executed": True, "kind": "task", "taskId": created["taskId"], "runId": created["runId"]}
+        if head == "/cancel":
+            if not rest:
+                raise HTTPException(status_code=400, detail="/cancel requires task_id")
+            try:
+                res = commands.cancel(get_db(), sc, rest.split()[0])
+            except CommandError as exc:
+                raise HTTPException(status_code=exc.http, detail=exc.code) from exc
+            return {"executed": True, "kind": "cancel", "result": res}
+        raise HTTPException(status_code=400, detail="unsupported telegram command")
 
     return router

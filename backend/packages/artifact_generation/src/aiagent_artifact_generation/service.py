@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from aiagent_domain import uuid7
@@ -551,20 +550,3 @@ class ArtifactGenerationService:
             "createdAt": job.created_at,
             "updatedAt": job.updated_at,
         }
-
-
-def build_artifact_versioning_and_deckcraft(
-    *, binary_path: Path | None = None, expected_sha256: str | None = None
-) -> dict[str, Any]:
-    """Connects pinned DeckCraft binary verification, ArtifactVersionStore, and quality repair loop."""
-    from .versioning_and_deckcraft import (
-        ArtifactVersionStore,
-        inspect_and_repair_artifact,
-        verify_deckcraft_binary,
-    )
-
-    return {
-        "deckcraft": verify_deckcraft_binary(binary_path=binary_path, expected_sha256=expected_sha256),
-        "versionStore": ArtifactVersionStore(),
-        "inspectAndRepair": inspect_and_repair_artifact,
-    }

@@ -7,7 +7,6 @@ operations with optimistic concurrency; a failed update leaves the previous acti
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
 
 from .contracts import DesiredState, InstallationState, ReleaseState, SkillInstallation, SkillRelease
 from .errors import LifecycleConflict, ReleaseRevoked, StaleRevision
@@ -382,10 +381,3 @@ def assert_update_allowed(installation: SkillInstallation, current: SkillRelease
 def assert_rollback_history(history: tuple[str, ...], target_release_id: str) -> None:
     if target_release_id not in history:
         raise LifecycleConflict("rollback target is not in this installation history")
-
-
-def build_self_improvement_engine() -> tuple[Any, Any]:
-    """Connects SelfImprovingSkillEngine and BoundedHookDispatcher to canonical Skill Lifecycle."""
-    from .self_improvement import BoundedHookDispatcher, SelfImprovingSkillEngine
-
-    return SelfImprovingSkillEngine(), BoundedHookDispatcher()

@@ -1107,17 +1107,3 @@ class WebExtractionService:
         if finished.status != "SUCCEEDED" or finished.result is None:
             raise WebExtractionError(finished.error_code or "WORKER_CRASH", "extraction job did not succeed")
         return finished.result
-
-
-def probe_optional_browser_adapters() -> dict[str, Any]:
-    """Exposes SearchRouter, LightpandaAdapter, and ScraplingAdapter from WebExtractionService."""
-    from .search_and_adapters import LightpandaAdapter, ScraplingAdapter, SearchProviderSpec, SearchRouter
-
-    lp = LightpandaAdapter().probe()
-    sc = ScraplingAdapter()
-    router = SearchRouter([SearchProviderSpec("default", priority=1)])
-    return {
-        "lightpanda": lp.status,
-        "scraplingEnabled": sc.enabled,
-        "searchRouterReady": router is not None,
-    }
