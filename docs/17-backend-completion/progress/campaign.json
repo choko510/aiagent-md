@@ -3,13 +3,13 @@
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
   "db_schema_version": 52,
-  "current_wave": 3,
+  "current_wave": 4,
   "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "wave_status": {
     "wave-00": "CODE_ACCEPTED",
     "wave-01": "CODE_ACCEPTED",
     "wave-02": "CODE_ACCEPTED",
-    "wave-03": "PENDING",
+    "wave-03": "CODE_ACCEPTED",
     "wave-04": "PENDING",
     "wave-05": "PENDING",
     "wave-06": "PENDING",
@@ -53,13 +53,13 @@
     "BE-13": "CODE_ACCEPTED",
     "BE-14": "CODE_ACCEPTED",
     "BE-15": "CODE_ACCEPTED",
-    "BE-16": "SPEC_ONLY",
-    "BE-17": "SPEC_ONLY",
-    "BE-18": "PARTIAL",
-    "BE-19": "INTEGRATION_VERIFIED",
-    "BE-20": "PARTIAL",
-    "BE-21": "PARTIAL",
-    "BE-22": "PARTIAL",
+    "BE-16": "CODE_ACCEPTED",
+    "BE-17": "CODE_ACCEPTED",
+    "BE-18": "CODE_ACCEPTED",
+    "BE-19": "CODE_ACCEPTED",
+    "BE-20": "CODE_ACCEPTED",
+    "BE-21": "CODE_ACCEPTED",
+    "BE-22": "CODE_ACCEPTED",
     "BE-23": "SPEC_ONLY",
     "BE-24": "SPEC_ONLY",
     "BE-25": "SPEC_ONLY",
@@ -395,7 +395,8 @@
   "active_branches": [
     "integration/be-wave0-audit",
     "integration/be-wave1-runtime",
-    "integration/be-wave2-learning"
+    "integration/be-wave2-learning",
+    "integration/be-wave3-autonomy"
   ],
   "pull_requests": [],
   "review_findings": [],
@@ -433,7 +434,8 @@
     "docs/17-backend-completion/baseline/baseline-metrics.json",
     "docs/17-backend-completion/waves/wave-00.md",
     "docs/17-backend-completion/waves/wave-01.md",
-    "docs/17-backend-completion/waves/wave-02.md"
+    "docs/17-backend-completion/waves/wave-02.md",
+    "docs/17-backend-completion/waves/wave-03.md"
   ],
   "external_blockers": [
     {
