@@ -1,6 +1,6 @@
 # aiagent-md — Spaces V8 実装 Orchestrator 指示書
 
-Status: UI owner approved V8 visual/interaction direction; research #149 remains provisional. This document authorizes staged implementation in development branches, not a production release or a framework/contract lock.
+Status: UI owner approved V8 visual/interaction direction; research #149 remains provisional. This document authorizes an autonomous, sequential implementation campaign from UI Wave 0 through UI Wave 4 in development branches, not a production release or a framework/contract lock. Wave 5 is excluded.
 
 ## 0. 開始命令・固定入力
 
@@ -12,7 +12,7 @@ Status: UI owner approved V8 visual/interaction direction; research #149 remains
 - UX基準: [spaces-v8.html](./spaces-v8.html)、75,146 bytes、SHA-256 `5e90de33d7da4030f54fbedd08e4f3e0589060ecf12b2d9651707adc9fd4e5b1`、Git blob `1477d026e6f3f2b70421cb970c5f6e785033d606`。参照用HTMLは改変しない。hashを確認しブラウザでPC/モバイルを操作し、基準画像・操作トレースを取得する。
 - `AGENTS.md`、現行ADR・spec-index・REST/SSE・web-chat-interface・Task/Run/Approval・artifact・Watch/Automation・Marketplace・Device・Runtime Cell/Sentinelを読む。#112のntlint UI/契約も現行機能一覧に含める。
 - #149は調査・設計資料として維持し、独立した実装Draft PRを作る。参照PRと既存PRを無断更新しない。実装は最新mainをbaseにし、参照HTMLと本書は固定refから参照可能。main直接push、force-push、勝手なマージ、既存branch削除、本番解禁は禁止。
-- 同時最大3 Subagent（reviewer・孫agentを含む）。Orchestratorは統合、仕様境界、shared fixture、進捗・証拠管理を担当。Wave内で依存が解消した作業だけを進める。各担当独立worktree。各Waveの受入を満たしてから次へ。初回はUI Wave0のみを実行し、次Wave用の具体的な実装計画とADR候補まで提出する。後続Waveはownerの移行判断を経て同じ本書を使用。未検証の採用や本番許可を自動で行わない。
+- 同時最大3 Subagent（reviewer・孫agentを含む）。Orchestratorは統合、仕様境界、shared fixture、進捗・証拠管理を担当。Wave内で依存が解消した作業だけを進める。各担当独立worktree。UI Wave 0→1→2→3→4 を一つの自律実装キャンペーンとして実行する。各Waveの適用受入ゲートと独立レビューを通過したら、ownerへの中間報告や追加指示を待たず、次Waveを自動開始する。Wave 0のPoCだけで終了してはならない。Wave 5は着手禁止。未検証の採用・正式contract lock・本番許可は行わない。
 
 ## 1. 固定UX契約（勝手に再設計しない）
 
@@ -51,7 +51,7 @@ V8は外観・情報階層・操作の基準であり、mock JS/localStorageや�
 
 ## 2. データ所有権と安全境界
 
-- Personal Chat、Space、Channel、Thread、Message、Note、Artifact、Task/Runの関係を現行正本と照合する。SpaceはUX上の整理単位であり既存security Workspaceと無条件に同一視しない。reuse/mapping/new contractの比較表を先に作る。新規backend domainが必要ならowner審査、canonical JSON Schema→生成Rust/TS/Pydantic、scope・RLS・CAS・idempotency・削除/retain・migration expand/rollback testを設計。既存Migration 0001–0052を変更しない。Wave0/1では新DB migration禁止。Wave2以降の新規migrationも別承認後。
+- Personal Chat、Space、Channel、Thread、Message、Note、Artifact、Task/Runの関係を現行正本と照合する。SpaceはUX上の整理単位であり既存security Workspaceと無条件に同一視しない。reuse/mapping/new contractの比較表を先に作る。新規backend domainが必要なら既存owner契約との整合を独立レビューし、canonical JSON Schema→生成Rust/TS/Pydantic、scope・RLS・CAS・idempotency・削除/retain・migration expand/rollback testを設計。開始時点までの全既存Migration（少なくとも0001–0052）を変更しない。Wave0/1では新DB migration禁止。Wave2以降は必要最小限の後方互換な追加MigrationをDraft PR上で実装し、ローカル・CIの使い捨てDBで検証してよい（番号衝突・適用順・down/restore・旧client互換を確認）。これは共有契約の正式LOCK、本番DBへの適用、破壊的変更、権限拡大を承認するものではない。これらが不可避なら該当経路をBLOCKED_OWNERとし、独立部分を継続する。
 - API/Backendを正本、clientはview projectionとローカル表示state。履歴/SSE cursorのdurabilityとreconnect/duplicate/out-of-order/410/snapshotを既存契約で処理。account switch/logoutでcache・draft・subscriptionを分離/消去。secret/raw sensitive payloadをlocalStorageへ保存しない。mock persistenceは本番データ層に持ち込まない。
 - Python-firstを維持。Rust UIは候補。既存React/Tauri/Device Agentを撤去しない。Device Agentは独立の鍵・IPC・Stop・認可。UIクラッシュをRun停止とみなさない。現行React fallbackは独立起動可能。
 - 生成UIはdata-only有限IR。任意JS/Rust/HTML/CSS/shader/remote component import禁止。schema+semantic validation（duplicate keys/IDs、unknown kinds、cycle、depth、node/byte、aggregate update caps、NaN/Inf、overflow、path/ref）とimmutable validated surface。projection allowlist、typed action intent、host scope/revision/epoch、server認可。外部effectは既存Gateway/Sentinel/approval/ledger経由。
@@ -60,9 +60,47 @@ V8は外観・情報階層・操作の基準であり、mock JS/localStorageや�
 
 ## 3. 実装Waveと担当
 
-各Waveは最大3並列、共通契約は1人が所有。担当branchから統合branchへのDraft PR。Wave0は `integration/ui-wave0-feasibility`。Wave1以降は `integration/ui-wave<N>-<topic>`。同名があれば履歴を確認し再利用/新規を判断。実行済み旧PoCがあれば再利用し、重複実装を避ける。最初から全Waveを同時に起動しない。
+各Waveは最大3並列、共通契約は1人が所有。担当branchから統合branchへのDraft PR。同名があれば履歴・base・ownerを確認し安全に再利用/新規を判断。実行済み旧PoCがあれば再利用し、重複実装を避ける。最初から全Waveを同時に起動しない。
 
-### Wave 0 — V8を使った実用PoC・採用判断（今回実行）
+### 3.1 自律キャンペーン制御（必須・全Wave共通）
+
+**開始から終了まで1回の指示で進める。** 以下を実行ループとし、計画や報告を書いただけで終了しない。実行環境が停止した場合は保存済み状態から再開可能にする（実行基盤にないバックグラウンド能力を仮定しない）。
+
+1. 最新mainを取得し基準SHA、既存migration一覧、参照HTML hash、各PRの現況を固定。キャンペーン状態台帳を作成する。
+2. Wave Nの担当・依存・変更パス所有者・受入試験を確定し、最大3並列で実装する。共通契約・fixtureを先に公開し、依存タスクを順に起動する。孫Agentとreviewerも上限に含め、レビュー枠が空くまで待機する。
+3. ローカルで変更に対応した試験、既存回帰、build、lint、typecheckを実行し、成功した修正をまとめてpush。担当PRを独立レビューし、適用ゲートを満たす同一SHAだけを統合branchへ通常mergeする。
+4. 統合HEADでCIと独立レビューを実施し、各ゲートの証拠・外部制約・未検証範囲を記録する。担当の自己申告だけでPASSにしない。P0/P1を解消してから当該経路を受入れる。
+5. PASSまたは下記の部分受入規則を満たしたら、次Waveを自動開始する。中間報告は停止条件ではない。承認待ちを繰り返して全開発を停止させない。
+6. Wave4終了時に最終統合Draft PRと全Wave報告を提出し停止。Wave5、main merge、production activation、実課金、実外部作用は実行しない。
+
+**ブランチ累積規則**
+
+| Wave | 統合branch | 開始点 |
+|---|---|---|
+| 0 | integration/ui-wave0-feasibility | 固定main |
+| 1 | integration/ui-wave1-ui-engine | Wave0受入済み統合HEAD |
+| 2 | integration/ui-wave2-product-client | Wave1受入済み統合HEAD |
+| 3 | integration/ui-wave3-customization | Wave2受入済み統合HEAD |
+| 4 | integration/ui-wave4-cross-platform | Wave3受入済み統合HEAD |
+
+各Waveの統合Draft PRは原則直前Waveの統合branchをbaseとし、Wave0はmainをbaseとする。最終Wave4では固定mainを基準とする全Wave累積差分のDraft PRを別途作成（同一head/baseのPR重複は避け、必要なら最終PRをmainへretargetし旧baseとレビューSHAを記録）。子branchの統合はこのキャンペーン内の受入済み変更に限り許可する。mainへのmerge禁止。過去Waveの未受入変更を次Waveに混入させない。外部main更新が必要な場合は通常mergeし、差分・CI・受入SHAを再確認する。force-push禁止。
+
+**自動判定・外部ゲート・停止条件**
+
+- Wave0 renderer判断: eguiが必須の操作、CJK入力、選択・copy、a11y、同条件測定の適用基準を満たしたplatformは暫定native候補として進める。未達・未測定ならReact DOMを共通機能実装の既定にし、nativeをexperimental/disabledのままにする。nativeの実機不足でWave1–3の共有IR・React実装を止めない。Wave4で必要なtargetを再検証する。性能目標や安全条件を勝手に緩めず、採用根拠と反証をADR候補に残す。
+- 契約判断: 現行仕様と矛盾しない後方互換の実装・暫定ADR・新規schemaの提案/試験は独立レビューを通して自動進行可能。PRODUCT_FIXED/LOCKED契約変更、信頼境界変更、権限拡大、破壊的migration、実課金/署名鍵利用・ストア提出等は別途明示承認が必要。承認を擬造しない。
+- 状態区分: PASS（適用試験成功）、PARKED_EXTERNAL（SDK/実機/署名/外部環境などが不足）、BLOCKED_OWNER（上記明示承認が必要）、BLOCKED_DEPENDENCY（前提未受入）、FAIL（試験失敗）、NOT_RUN、NOT_APPLICABLE（理由必須）。未実施をPASSに変換しない。
+- 部分受入: 未検証機能・platformをfeature flag等で無効化し、未検証部分に依存しない縦切り機能が実際に動作し、回帰・安全・共有契約ゲートが全てPASSなら、その独立経路を受入れて次Waveの独立作業へ進む。PARKED_EXTERNAL/BLOCKED_OWNERの依存閉包を台帳に記録する。共通基盤のP0/P1、認証/承認/Stop/データ分離破損、既存CI失敗を残したまま当該経路を統合しない。全経路がブロックされた場合のみキャンペーン停止。
+- 再修正の上限: 1つのブロッカーにつき最大3修正・独立レビューラウンド（初回実装後）。同一原因のCI再実行は最大1回、環境障害の場合のみ。ローカル再現→根本原因修正→対象+関連試験→まとめてpush。上限超過はFAIL/BLOCKEDとして依存経路を隔離、独立経路は継続。無限ループ、gate削除、架空の検証は禁止。
+- Wave4の署名/配布は開発用のビルド・パッケージング・検証まで。利用可能なローカル/CI SDKでbuild/testを実施し、実機や正規署名鍵がない場合はPARKED_EXTERNAL。鍵取得やストア提出を自動で行わない。
+
+**永続台帳・再開**
+
+統合branchの `docs/08-interfaces/ui-implementation-progress/` に campaign.md と wave-0.md〜wave-4.md（必要に応じて機械可読JSONも）を残す。状態・依存・担当・base/HEAD・PR/CI・試験結果・raw evidence path・残件・修正回数・次の操作をWave終了時および中断時に記録する。再開時はGitHub/ローカルの実態と照合し、完了済みタスクを重複実行しない。台帳更新後の最終HEADでも変更スコープに応じたCIを確認する。秘密や個人データを記録しない。時間/利用枠/実行環境の制約で中断する場合は再開コマンド・次タスクを記録して正確に報告する。
+
+最終判定は `UI_WAVE4_CODE_ACCEPTED`（Wave0–4の適用開発ゲート全通過）、`UI_WAVE4_WITH_EXTERNAL_GATES`（Wave4まで独立経路を受入、外部制約等で無効化中の機能を明示）、`CAMPAIGN_BLOCKED`（共有前提または全実行可能経路が失敗）のいずれか。後二者を全機能完成と呼ばない。release/production-readyとは別判定。
+
+### Wave 0 — V8を使った実用PoC・採用判断
 
 **A / UI0-A / feat/ui0-a-chat-poc**: egui/eframe native Windows + WASMの第一候補PoC。V8のrail、hover履歴、個人チャット、スペース/チャンネル、右panel、activityを代表fixtureで描画。新規chat→初回送信、履歴選択、space直接main、thread、fake run/approval read projectionを一通り操作できる。100/10k可変長履歴、Markdown/code/table、text selection/copy、50 updates/s、CJK、scroll anchor、repaint抑制、bounded caches。既存Reactの同等fixture baselineを計測。TauriがDevice simulatorなら無関係なバイナリのRAM比を出さず、同等WebView2 harnessまたは比較不能を報告。独立experiments workspaceを優先、既存device-clientにPoC依存を追加しない。
 
@@ -70,13 +108,13 @@ V8は外観・情報階層・操作の基準であり、mock JS/localStorageや�
 
 **C / UI0-C / feat/ui0-c-contract-mapping**: 最新mainのWeb API/client/components、Task/Run、auth/CSRF、SSE、artifact、Watch、Marketplace、ntlint、Deviceを実コード棚卸し。UX-01–06ごとに既存endpoint/event/type/owner/不足/gateの表を作る。Spaceとsecurity Workspaceの対応、共有fixture（stable ID, revision, mock data、render/intent expected、悪性cases）を早期公開。A2UI公式version/catalog/surface/data/action mapping、AG-UI/MCP Appsの別軸、canonical IR案、protected shell、feature flags、ADR候補。#149の旧main記述の差分を記録。正式schemaや本番backend変更は行わない。
 
-Wave0 gate: V8代表操作の実行可能PoC、比較fixture、実測raw evidence、IME/a11y結果、API mapping、次Wave ADR候補。eguiは採用候補であって確定ではない。実機/性能欠落があれば該当targetの採用保留。既存Reactはfallbackとして維持。判定は POC_READY_FOR_DECISION / POC_READY_WITH_EXTERNAL_GATES / RENDERER_NOT_ACCEPTED。ownerへ結果提出して次Waveのrenderer/contract判断を待つ。
+Wave0 gate: V8代表操作の実行可能PoC、比較fixture、実測raw evidence、IME/a11y結果、API mapping、次Wave ADR候補。eguiは採用候補であって確定ではない。実機/性能欠落があれば該当targetの採用保留。既存Reactはfallbackとして維持。判定は POC_READY_FOR_DECISION / POC_READY_WITH_EXTERNAL_GATES / RENDERER_NOT_ACCEPTED。§3.1の自動判定に従い、実証済み範囲の暫定実装ADRを記録してWave1へ進む。eguiの不採用や実機不足だけを理由に全キャンペーンを停止しない。
 
 ### Wave 1 — 共通UI基盤（採用判断後）
-A canonical IR/schema/semantic validator + typed intents + parity fixture、B React renderer/fallbackおよびV8 shell、C 選択済みnative renderer/catalog。A2UI subsetを早期固定、生成型、malformed/aggregate cap、fallback、safe-start。初版はchat surface/基本catalogとread/local interactions。実effectはまだ無効。正式ADR/contractはowner承認後。egui不適合ならReact DOMを先行しnativeはoptional。
+A canonical IR/schema/semantic validator + typed intents + parity fixture、B React renderer/fallbackおよびV8 shell、C 選択済みnative renderer/catalog。A2UI subsetを早期固定、生成型、malformed/aggregate cap、fallback、safe-start。初版はchat surface/基本catalogとread/local interactions。実effectはまだ無効。既存owner境界と整合する後方互換な暫定契約（PROVISIONAL）として実装・試験を進める。正式ADR/contractのLOCKは別途owner承認後。egui不適合ならReact DOMを先行しnativeはoptional。
 
 ### Wave 2 — 実用V8クライアント
-A chat/space/channel/thread/note persistenceとAPI/SSE adapter（不足契約は別承認）、B V8 shell/composer/history/model/attachments/テーマと復旧、C Activity/approval/artifact/Run/Watch/既存Console機能統合。既存認証、承認、停止、ntlint、Device、Marketplaceを保持。feature flagで新旧切替、実Backend dev E2E。製品機能はmockで合格扱いしない。必要な機能が実装不能なら理由とdisabled状態を表示。初回利用可能版は適用gateを満たしたplatformのみ。
+A chat/space/channel/thread/note persistenceとAPI/SSE adapter（不足契約は§2・§3.1に従い、後方互換なDraft実装を独立レビュー）、B V8 shell/composer/history/model/attachments/テーマと復旧、C Activity/approval/artifact/Run/Watch/既存Console機能統合。既存認証、承認、停止、ntlint、Device、Marketplaceを保持。feature flagで新旧切替、実Backend dev E2E。製品機能はmockで合格扱いしない。必要な機能が実装不能なら理由とdisabled状態を表示。初回利用可能版は適用gateを満たしたplatformのみ。
 
 ### Wave 3 — AI Customization Studio
 A space/channel提案・AI IR生成とbounded repair、B preview/editor・theme/design tokens・LKG/safe-start、C persistent widget/Marketplace lifecycle・revoke/rollback。AI生成物自動有効化禁止。既存Skill/MCP能力とclient表示能力を区別。T07–10/T14/T19/T22と適用T01–06/T11を実施。
@@ -117,11 +155,11 @@ A isolated WASM worker/ABIとhost/guest両予算、B A2UI/AG-UI/MCP Apps adapter
 
 テストfixtureはサンプルのみ。Playwright/ChromiumでPC 1440px/mobile 390px/360px、必要ならFirefox/Edge/Safari/native。各screenのbaselineと実装画像、操作assertion、差異と理由。画素差だけの合格禁止。実際のiOS/Android/Windowsでの入力・swipe・GPU・a11yはブラウザサイズ模擬と区別する。ログに秘密/生chatを含めない。
 
-## 6. CI・統合・最終報告
+## 6. CI・統合・最終報告（Wave4終了時）
 
 - 既存CIを弱めず、ui path-specific build/testを用意。Web build必須試験はE2E shard、Core/E2Eのcoverage重複/欠落を確認。skip/continue-on-errorでgreenにしない。依存pin/lock・license/SBOM、他OSSコードは権利確認前にコピーしない。
 - ローカルでformat/lint/typecheck/unit/build/対象E2Eをまとめて検証してからpush。CIを1エラーずつのデバッガーにしない。既存React `npm --prefix web ci && npm --prefix web run build` と変更に応じた既存CI。CI job成功と実機/本番安全を分ける。
-- 最終報告: base/HEAD/個別PR/祖先包含、git diffと不変条件、全適用CI run/job links、V8-T01–15/CUI-T/P01–12のstatus、各platform SOURCE_READ/BUILD/EMULATOR/REAL_DEVICE/NOT_RUN、raw performance evidence、screenshots、P0/P1/P2、API gap/外部ゲート、採用ADR候補・次Wave依存。P0/P1未解決でproduct-ready宣言禁止。CODE_ACCEPTED / ACTIVATION_READY / VERIFIED_LIVEを区別。
+- 最終報告: base/HEAD/個別PR/祖先包含、git diffと不変条件、全適用CI run/job links、V8-T01–15/CUI-T/P01–12のstatus、各platform SOURCE_READ/BUILD/EMULATOR/REAL_DEVICE/NOT_RUN、raw performance evidence、screenshots、P0/P1/P2、API gap/外部ゲート、採用ADR候補・次Wave依存。Wave0〜4の累積差分・受入HEAD・残存ゲート一覧、最終キャンペーン判定、platform別の利用可能機能と未検証/disabled機能を併記。P0/P1未解決でproduct-ready宣言禁止。CODE_ACCEPTED / ACTIVATION_READY / VERIFIED_LIVEを区別。
 - main merge、本番解禁、実課金、live external actions、force-push、既存branch削除を行わない。backend AI-10残存実行境界は別issueとして記録し、UIから迂回しない。
 
 最終目的は、個人チャットの手軽さ、Discord風Spaceの整理力、自律Agentの実行・承認・成果物を統合すること。V8はUXの基準、既存Agent Harnessは権限と実行の正本。両者を安全に結ぶ。
