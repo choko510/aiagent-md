@@ -18,8 +18,8 @@
 | Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | `7245bedacc332b10d01ba71902835e431fca0e89` | [#160](https://github.com/choko510/aiagent-md/pull/160) | `POC_READY_WITH_EXTERNAL_GATES` | React DOM 主系 + Windows egui(glow) 実験候補; iOS/Android/WASM PARKED_EXTERNAL |
 | Wave 1 | `integration/ui-wave1-ui-engine` | `7245bedacc332b10d01ba71902835e431fca0e89` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | [#161](https://github.com/choko510/aiagent-md/pull/161) | `PASS` | Canonical IR v1 / React & egui 19種カタログ / Safe-Start / パリティ全通過 |
 | Wave 2 | `integration/ui-wave2-product-client` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` (code `62b88582`) | [#164](https://github.com/choko510/aiagent-md/pull/164) | `PASS_LOCAL_PENDING_PG_CI` | 実Backend接続 Spaces V8 Client (`0053` 追加、28 passed / 3 PG-skipped) |
-| Wave 3 | `integration/ui-wave3-customization` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` | TBD | TBD | `IN_PROGRESS` | AI Customization Studio (Tier 0/1) |
-| Wave 4 | `integration/ui-wave4-cross-platform` | TBD | TBD | TBD | `PENDING` | Cross-Platform Packaging / Optimization / Final PR |
+| Wave 3 | `integration/ui-wave3-customization` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` | `21ed8f47a0fb3fac91adfdabb5c27c130f2475f6` | Pending PR creation | `PASS_LOCAL_PENDING_PG_CI` | AI Customization Studio (Tier 0/1, `0054` 追加, 37 passed / 5 PG-skipped) |
+| Wave 4 | `integration/ui-wave4-cross-platform` | `21ed8f47a0fb3fac91adfdabb5c27c130f2475f6` | TBD | TBD | `IN_PROGRESS` | Cross-Platform Packaging / Optimization / Final PR |
 
 ## 現在の次アクション
-- Wave 2 Draft PR 作成後、`UI3-A` により追加 Migration `0054` と AI Customization Studio / Marketplace ライフサイクル Backend を実装し、続いて `UI3-B` と `UI3-C` を並列実行する。
+- Wave 3 Draft PR 作成後、`UI4-A` (Windows egui 実験パッケージ + 実測ベンチ)・`UI4-B` (Mobile Web 最適化 / CUI-T18 WASM 排除監査 / PARKED_EXTERNAL 整理)・`UI4-C` (Web 10k 仮想スクロール + 50/s 結合 + スクリーンショット + CI) を 3 並列で実行する。

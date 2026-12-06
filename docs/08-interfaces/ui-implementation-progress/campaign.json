@@ -20,7 +20,7 @@
     "android_native": "PARKED_EXTERNAL",
     "egui_wasm": "PARKED_EXTERNAL"
   },
-  "current_wave": 3,
+  "current_wave": 4,
   "waves": {
     "0": {
       "branch": "integration/ui-wave0-feasibility",
@@ -59,8 +59,27 @@
         "UI2-C": { "branch": "feat/ui2-c-activity-panel-console", "sha": "1035cd842e5171cc37f0459a80ae6ecf6bcde5e6", "status": "PASS", "repair_rounds": 1 }
       }
     },
-    "3": { "branch": "integration/ui-wave3-customization", "base_sha": "62b88582f1a924729a9c42e79ce8674b8ff48c2a", "status": "IN_PROGRESS" },
-    "4": { "branch": "integration/ui-wave4-cross-platform", "status": "PENDING" }
+    "3": {
+      "branch": "integration/ui-wave3-customization",
+      "base_sha": "9a55647be257c3c0c1ec6e10e6138b51530bd7f4",
+      "accepted_code_head": "21ed8f47a0fb3fac91adfdabb5c27c130f2475f6",
+      "status": "PASS_LOCAL_PENDING_PG_CI",
+      "tasks": {
+        "UI3-A": { "branch": "feat/ui3-a-ai-studio-generator", "sha": "e3d313e9233c9093d0cb03010ce4eda1f63742f9", "status": "PASS", "repair_rounds": 0 },
+        "UI3-B": { "branch": "feat/ui3-b-preview-theme-lkg", "sha": "b2c4da03a49bfdefc8cffb72098d5b49341cac03", "status": "PASS", "repair_rounds": 1 },
+        "UI3-C": { "branch": "feat/ui3-c-widget-marketplace-lifecycle", "sha": "c01adc150e3e0d94fc6e3ab9ebe727eaa82adad3", "status": "PASS", "repair_rounds": 1 }
+      }
+    },
+    "4": {
+      "branch": "integration/ui-wave4-cross-platform",
+      "base_sha": "21ed8f47a0fb3fac91adfdabb5c27c130f2475f6",
+      "status": "IN_PROGRESS",
+      "tasks": {
+        "UI4-A": { "branch": "feat/ui4-a-windows-packaging", "status": "IN_PROGRESS", "repair_rounds": 0 },
+        "UI4-B": { "branch": "feat/ui4-b-mobile-policy-audit", "status": "IN_PROGRESS", "repair_rounds": 0 },
+        "UI4-C": { "branch": "feat/ui4-c-web-perf-ci", "status": "IN_PROGRESS", "repair_rounds": 0 }
+      }
+    }
   },
   "external_gates": [
     "iOS native build/simulator/real device/signing (no Xcode on Windows)",
