@@ -16,10 +16,10 @@
 | Wave | 統合ブランチ | Base SHA | 受入統合 HEAD | Draft PR | 状態 | 備考 |
 |---|---|---|---|---|---|---|
 | Wave 0 | `integration/ui-wave0-feasibility` | `9665cdcc4337afbf6ab425970a7fbdc2769b0282` | `7245bedacc332b10d01ba71902835e431fca0e89` | [#160](https://github.com/choko510/aiagent-md/pull/160) | `POC_READY_WITH_EXTERNAL_GATES` | React DOM 主系 + Windows egui(glow) 実験候補; iOS/Android/WASM PARKED_EXTERNAL |
-| Wave 1 | `integration/ui-wave1-ui-engine` | `7245bedacc332b10d01ba71902835e431fca0e89` | `WAVE1_ACCEPTED_HEAD` | `PENDING_CREATE` | `PASS` | Canonical IR v1 / React & egui 19種カタログ / Safe-Start / パリティ全通過 |
-| Wave 2 | `integration/ui-wave2-product-client` | TBD | TBD | TBD | `IN_PROGRESS_NEXT` | 実Backend接続 Spaces V8 Client |
+| Wave 1 | `integration/ui-wave1-ui-engine` | `7245bedacc332b10d01ba71902835e431fca0e89` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | [#161](https://github.com/choko510/aiagent-md/pull/161) | `PASS` | Canonical IR v1 / React & egui 19種カタログ / Safe-Start / パリティ全通過 |
+| Wave 2 | `integration/ui-wave2-product-client` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | TBD | TBD | `IN_PROGRESS` | 実Backend接続 Spaces V8 Client |
 | Wave 3 | `integration/ui-wave3-customization` | TBD | TBD | TBD | `PENDING` | AI Customization Studio (Tier 0/1) |
 | Wave 4 | `integration/ui-wave4-cross-platform` | TBD | TBD | TBD | `PENDING` | Cross-Platform Packaging / Optimization / Final PR |
 
 ## 現在の次アクション
-- Wave 1 統合ブランチを push し、Draft PR (`integration/ui-wave0-feasibility` 宛) を作成後、`integration/ui-wave2-product-client` を開始する。
+- `UI2-A` (`feat/ui2-a-spaces-backend-sse`) により追加 Migration `0053` と `/v1/ui/*` FastAPI エンドポイントを実装・レビュー後、`UI2-B` と `UI2-C` を並列実行する。

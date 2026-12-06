@@ -20,7 +20,7 @@
     "android_native": "PARKED_EXTERNAL",
     "egui_wasm": "PARKED_EXTERNAL"
   },
-  "current_wave": 1,
+  "current_wave": 2,
   "waves": {
     "0": {
       "branch": "integration/ui-wave0-feasibility",
@@ -37,6 +37,8 @@
     "1": {
       "branch": "integration/ui-wave1-ui-engine",
       "base_sha": "7245bedacc332b10d01ba71902835e431fca0e89",
+      "accepted_head": "8368d5f057f8a8e98dfdc55e5529c315de94f84c",
+      "pr_number": 161,
       "status": "PASS",
       "tasks": {
         "UI1-A": { "branch": "feat/ui1-a-ir-schema-validator", "sha": "d314e5391215cb9a849da85a788ce43476b6768b", "status": "PASS", "repair_rounds": 0 },
@@ -44,7 +46,16 @@
         "UI1-C": { "branch": "feat/ui1-c-egui-catalog", "sha": "41646729ee2674c3f1a3a6f165bf7a7220908538", "status": "PASS", "repair_rounds": 0 }
       }
     },
-    "2": { "branch": "integration/ui-wave2-product-client", "status": "PENDING" },
+    "2": {
+      "branch": "integration/ui-wave2-product-client",
+      "base_sha": "8368d5f057f8a8e98dfdc55e5529c315de94f84c",
+      "status": "IN_PROGRESS",
+      "tasks": {
+        "UI2-A": { "branch": "feat/ui2-a-spaces-backend-sse", "status": "IN_PROGRESS", "repair_rounds": 0 },
+        "UI2-B": { "branch": "feat/ui2-b-v8-shell-composer", "status": "BLOCKED_DEPENDENCY", "repair_rounds": 0 },
+        "UI2-C": { "branch": "feat/ui2-c-activity-panel-console", "status": "BLOCKED_DEPENDENCY", "repair_rounds": 0 }
+      }
+    },
     "3": { "branch": "integration/ui-wave3-customization", "status": "PENDING" },
     "4": { "branch": "integration/ui-wave4-cross-platform", "status": "PENDING" }
   },
