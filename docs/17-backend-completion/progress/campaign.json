@@ -1,0 +1,466 @@
+{
+  "campaign_id": "BACKEND-COMPLETION",
+  "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
+  "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
+  "db_schema_version": 52,
+  "current_wave": 1,
+  "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
+  "wave_status": {
+    "wave-00": "CODE_ACCEPTED",
+    "wave-01": "PENDING",
+    "wave-02": "PENDING",
+    "wave-03": "PENDING",
+    "wave-04": "PENDING",
+    "wave-05": "PENDING",
+    "wave-06": "PENDING",
+    "wave-07": "PENDING",
+    "wave-08": "PENDING",
+    "wave-09": "PENDING"
+  },
+  "work_packages": {
+    "BE0-A": {
+      "wave": 0,
+      "status": "CODE_ACCEPTED",
+      "owner": "orchestrator",
+      "summary": "Full 125-spec & 20-package requirement traceability audit"
+    },
+    "BE0-B": {
+      "wave": 0,
+      "status": "CODE_ACCEPTED",
+      "owner": "orchestrator",
+      "summary": "Architecture, composition root, feature flag, and wiring audit"
+    },
+    "BE0-C": {
+      "wave": 0,
+      "status": "CODE_ACCEPTED",
+      "owner": "orchestrator",
+      "summary": "Baseline test, static check, and environment measurement"
+    }
+  },
+  "requirement_status": {
+    "BE-01": "PARTIAL",
+    "BE-02": "SPEC_ONLY",
+    "BE-03": "PARTIAL",
+    "BE-04": "INTEGRATION_VERIFIED",
+    "BE-05": "INTEGRATION_VERIFIED",
+    "BE-06": "PARTIAL",
+    "BE-07": "PARTIAL",
+    "BE-08": "SPEC_ONLY",
+    "BE-09": "SPEC_ONLY",
+    "BE-10": "SPEC_ONLY",
+    "BE-11": "SPEC_ONLY",
+    "BE-12": "SPEC_ONLY",
+    "BE-13": "INTEGRATION_VERIFIED",
+    "BE-14": "PARTIAL",
+    "BE-15": "SPEC_ONLY",
+    "BE-16": "SPEC_ONLY",
+    "BE-17": "SPEC_ONLY",
+    "BE-18": "PARTIAL",
+    "BE-19": "INTEGRATION_VERIFIED",
+    "BE-20": "PARTIAL",
+    "BE-21": "PARTIAL",
+    "BE-22": "PARTIAL",
+    "BE-23": "SPEC_ONLY",
+    "BE-24": "SPEC_ONLY",
+    "BE-25": "SPEC_ONLY",
+    "BE-26": "PARTIAL",
+    "BE-27": "INTEGRATION_VERIFIED",
+    "BE-28": "INTEGRATION_VERIFIED",
+    "BE-29": "PARTIAL",
+    "BE-30": "PARTIAL",
+    "BE-31": "PARTIAL",
+    "BE-32": "PARTIAL",
+    "BE-33": "INTEGRATION_VERIFIED",
+    "BE-34": "INTEGRATION_VERIFIED",
+    "BE-35": "INTEGRATION_VERIFIED",
+    "BE-36": "PARTIAL",
+    "BE-37": "PARTIAL",
+    "BE-38": "PARTIAL",
+    "BE-39": "PARTIAL",
+    "BE-40": "INTEGRATION_VERIFIED",
+    "BE-41": "INTEGRATION_VERIFIED",
+    "BE-42": "INTEGRATION_VERIFIED",
+    "BE-43": "INTEGRATION_VERIFIED",
+    "BE-44": "INTEGRATION_VERIFIED",
+    "BE-45": "SPEC_ONLY",
+    "BE-46": "SPEC_ONLY",
+    "BE-47": "SPEC_ONLY",
+    "BE-48": "SPEC_ONLY",
+    "BE-49": "SPEC_ONLY",
+    "BE-50": "INTEGRATION_VERIFIED",
+    "BE-51": "INTEGRATION_VERIFIED",
+    "BE-52": "PARTIAL",
+    "BE-53": "SPEC_ONLY",
+    "BE-54": "PARTIAL",
+    "BE-55": "INTEGRATION_VERIFIED",
+    "BE-56": "PARTIAL",
+    "BE-57": "INTEGRATION_VERIFIED",
+    "BE-58": "PARTIAL",
+    "BE-59": "PARTIAL",
+    "BE-60": "UNASSESSED",
+    "BE-61": "PARTIAL",
+    "BE-62": "PARTIAL"
+  },
+  "dependency_graph": {
+    "BE-01": [],
+    "BE-02": [
+      "BE-01"
+    ],
+    "BE-03": [
+      "BE-01"
+    ],
+    "BE-04": [],
+    "BE-05": [
+      "BE-04"
+    ],
+    "BE-06": [
+      "BE-01"
+    ],
+    "BE-07": [
+      "BE-06"
+    ],
+    "BE-08": [
+      "BE-05"
+    ],
+    "BE-09": [
+      "BE-01",
+      "BE-08"
+    ],
+    "BE-10": [
+      "BE-08"
+    ],
+    "BE-11": [
+      "BE-10"
+    ],
+    "BE-12": [
+      "BE-06",
+      "BE-11"
+    ],
+    "BE-13": [
+      "BE-08"
+    ],
+    "BE-14": [
+      "BE-08",
+      "BE-13"
+    ],
+    "BE-15": [
+      "BE-08",
+      "BE-09",
+      "BE-10"
+    ],
+    "BE-16": [
+      "BE-01",
+      "BE-08"
+    ],
+    "BE-17": [
+      "BE-16"
+    ],
+    "BE-18": [
+      "BE-16",
+      "BE-17"
+    ],
+    "BE-19": [
+      "BE-17"
+    ],
+    "BE-20": [
+      "BE-17",
+      "BE-19"
+    ],
+    "BE-21": [
+      "BE-08",
+      "BE-17"
+    ],
+    "BE-22": [
+      "BE-17",
+      "BE-21"
+    ],
+    "BE-23": [
+      "BE-09"
+    ],
+    "BE-24": [
+      "BE-27"
+    ],
+    "BE-25": [
+      "BE-26"
+    ],
+    "BE-26": [
+      "BE-04"
+    ],
+    "BE-27": [],
+    "BE-28": [
+      "BE-27"
+    ],
+    "BE-29": [
+      "BE-28"
+    ],
+    "BE-30": [
+      "BE-33"
+    ],
+    "BE-31": [
+      "BE-33"
+    ],
+    "BE-32": [
+      "BE-33"
+    ],
+    "BE-33": [],
+    "BE-34": [
+      "BE-33"
+    ],
+    "BE-35": [
+      "BE-10",
+      "BE-11"
+    ],
+    "BE-36": [
+      "BE-20",
+      "BE-33"
+    ],
+    "BE-37": [
+      "BE-34"
+    ],
+    "BE-38": [
+      "BE-37"
+    ],
+    "BE-39": [
+      "BE-38"
+    ],
+    "BE-40": [],
+    "BE-41": [
+      "BE-40"
+    ],
+    "BE-42": [
+      "BE-40",
+      "BE-41"
+    ],
+    "BE-43": [
+      "BE-01",
+      "BE-03"
+    ],
+    "BE-44": [
+      "BE-27",
+      "BE-43"
+    ],
+    "BE-45": [
+      "BE-43"
+    ],
+    "BE-46": [
+      "BE-43"
+    ],
+    "BE-47": [
+      "BE-08",
+      "BE-43"
+    ],
+    "BE-48": [
+      "BE-43"
+    ],
+    "BE-49": [
+      "BE-43"
+    ],
+    "BE-50": [
+      "BE-43"
+    ],
+    "BE-51": [
+      "BE-43",
+      "BE-50"
+    ],
+    "BE-52": [
+      "BE-04"
+    ],
+    "BE-53": [
+      "BE-52"
+    ],
+    "BE-54": [
+      "BE-52",
+      "BE-53"
+    ],
+    "BE-55": [
+      "BE-07",
+      "BE-28",
+      "BE-34"
+    ],
+    "BE-56": [
+      "BE-07",
+      "BE-22"
+    ],
+    "BE-57": [
+      "BE-07",
+      "BE-17",
+      "BE-56"
+    ],
+    "BE-58": [
+      "BE-57"
+    ],
+    "BE-59": [
+      "BE-56",
+      "BE-57"
+    ],
+    "BE-60": [
+      "BE-01",
+      "BE-02",
+      "BE-03",
+      "BE-04",
+      "BE-05",
+      "BE-06",
+      "BE-07",
+      "BE-08",
+      "BE-09",
+      "BE-10",
+      "BE-11",
+      "BE-12",
+      "BE-13",
+      "BE-14",
+      "BE-15",
+      "BE-16",
+      "BE-17",
+      "BE-18",
+      "BE-19",
+      "BE-20",
+      "BE-21",
+      "BE-22",
+      "BE-23",
+      "BE-24",
+      "BE-25",
+      "BE-26",
+      "BE-27",
+      "BE-28",
+      "BE-29",
+      "BE-30",
+      "BE-31",
+      "BE-32",
+      "BE-33",
+      "BE-34",
+      "BE-35",
+      "BE-36",
+      "BE-37",
+      "BE-38",
+      "BE-39",
+      "BE-40",
+      "BE-41",
+      "BE-42",
+      "BE-43",
+      "BE-44",
+      "BE-45",
+      "BE-46",
+      "BE-47",
+      "BE-48",
+      "BE-49",
+      "BE-50",
+      "BE-51",
+      "BE-52",
+      "BE-53",
+      "BE-54",
+      "BE-55",
+      "BE-56",
+      "BE-57",
+      "BE-58",
+      "BE-59"
+    ],
+    "BE-61": [],
+    "BE-62": [
+      "BE-60"
+    ]
+  },
+  "path_owners": {
+    "ui_exclusive": [
+      "web/",
+      "ui-shared/",
+      "ui-experiments/",
+      "docs/08-interfaces/ui-reference/",
+      "docs/08-interfaces/ui-implementation-progress/"
+    ],
+    "backend_primary": [
+      "backend/packages/",
+      "backend/device_gateway/",
+      "backend/marketplace/",
+      "backend/tests/",
+      "deploy/",
+      "conformance/",
+      "docs/17-backend-completion/"
+    ],
+    "shared_coordinated": [
+      "contracts/domain/",
+      "backend/migrations/",
+      "backend/packages/domain/",
+      "backend/packages/api/",
+      ".github/workflows/",
+      ".github/ci/"
+    ]
+  },
+  "migration_reservations": {
+    "immutable_existing": "0001..0052",
+    "ui_unmerged_migrations": [],
+    "next_available": 53,
+    "reserved_by_backend": [],
+    "coordinator": "orchestrator"
+  },
+  "active_branches": [
+    "integration/be-wave0-audit"
+  ],
+  "pull_requests": [],
+  "review_findings": [],
+  "repair_attempts": {},
+  "test_results": {
+    "total_collected": 1140,
+    "isolated_packages_run": {
+      "passed": 648,
+      "failed": 1,
+      "skipped": 3,
+      "elapsed_s": 58.53,
+      "note": "1 failure: test_unavailable_and_process_timeout due to noexec /tmp in sandbox"
+    },
+    "wave4_local_and_marketplace_run": {
+      "passed": 50,
+      "failed": 0,
+      "skipped": 4,
+      "elapsed_s": 18.06
+    },
+    "postgresql_integration_local": "NOT_RUN (no local postgres binary; verified via GitHub Actions postgres:16 service)",
+    "kvm_two_vm_topology": "NOT_RUN (no /dev/kvm in sandbox)",
+    "live_llm_provider_cost_latency": "NOT_RUN (baseline captured offline with deterministic fakes)"
+  },
+  "ci_results": {
+    "backend": "success (run 47656812087)",
+    "agent-runtime-conformance": "success (run 47656812228)",
+    "package-isolation": "success (run 47656812075)",
+    "spec-audit": "success (run 47656812064)"
+  },
+  "benchmark_results": {
+    "wave-00": "docs/17-backend-completion/baseline/baseline-metrics.json"
+  },
+  "evidence_paths": [
+    "docs/17-backend-completion/requirements-traceability.json",
+    "docs/17-backend-completion/baseline/baseline-metrics.json",
+    "docs/17-backend-completion/waves/wave-00.md"
+  ],
+  "external_blockers": [
+    {
+      "id": "EXT-01",
+      "scope": "BE-55",
+      "reason": "No /dev/kvm hardware virtualization in sandbox or hosted CI"
+    },
+    {
+      "id": "EXT-02",
+      "scope": "BE-54",
+      "reason": "No physical Windows/Android/USB host devices in sandbox"
+    },
+    {
+      "id": "EXT-03",
+      "scope": "BE-30..32,36",
+      "reason": "No live commercial credentials for Amazon/Keepa/X/Hotel/Telegram"
+    },
+    {
+      "id": "EXT-04",
+      "scope": "BE-24",
+      "reason": "Lightpanda binary availability in container environment"
+    },
+    {
+      "id": "EXT-05",
+      "scope": "BE-60",
+      "reason": "24h/72h production soak requires dedicated long-lived host"
+    }
+  ],
+  "owner_blockers": [],
+  "parked_tasks": [],
+  "next_actions": [
+    "Complete Wave 0 Gate, push integration/be-wave0-audit, open Draft PR, proceed to BE Wave 1 (BE-01..BE-07)."
+  ]
+}
