@@ -58,6 +58,17 @@
   opacity: 1 !important;
   visibility: visible !important;
   border: 2px solid var(--v8-warning, #e1ab69);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.v8-trusted-approval-dialog code,
+.v8-trusted-approval-dialog .v8-approval-meta,
+.v8-trusted-approval-dialog .v8-approval-meta span,
+.v8-trusted-approval-dialog .v8-dialog-meta {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
 }
 
 .v8-protected-approve {

@@ -268,7 +268,12 @@ export default function WorkspaceRightPanel({
     setThreads([]);
     setLocalThreadId(null);
     setThreadMessages([]);
+    setNewThreadTitle("");
+    setThreadReply("");
     setNotes([]);
+    setNoteTitle("");
+    setNoteBody("");
+    setNoteShareScope("private");
     setArtifacts([]);
     setPreviewState({ status: "idle" });
     setPanelError(null);
@@ -396,7 +401,8 @@ export default function WorkspaceRightPanel({
       setPreviewState({ status: "loading", artifactId: artifact.id });
 
       try {
-        if (artifact.artifactKind === "generated") {
+        const artKind = String(artifact.artifactKind);
+        if (artKind === "generated") {
           const res = await apiFetch<GeneratedArtifactPreviewResponse>(
             `/v1/artifacts/generated/${encodeURIComponent(artifact.id)}/preview`,
           );
@@ -454,7 +460,7 @@ export default function WorkspaceRightPanel({
           return;
         }
 
-        if (artifact.artifactKind === "multimodal") {
+        if (artKind === "multimodal" || artKind === "mmi") {
           const [detail, ctx] = await Promise.all([
             apiFetch<Record<string, unknown>>(`/v1/multimodal/artifacts/${encodeURIComponent(artifact.id)}`),
             apiFetch<{ chunks?: Array<{ text: string }> }>(
@@ -1096,12 +1102,15 @@ export default function WorkspaceRightPanel({
                   </div>
                 )}
 
-                {artifacts.map((art) => (
+                {artifacts.map((art) => {
+                  const artKind = String(art.artifactKind);
+                  const displayKind = artKind === "mmi" ? "multimodal" : artKind;
+                  return (
                   <div key={art.id} className="v8-side-card" data-testid={`artifact-item-${art.id}`}>
                     <div className="v8-side-card-head">
                       <strong>{art.title}</strong>
                       <span className="v8-ir-badge v8-ir-badge-info">
-                        {art.artifactKind} · {art.format}
+                        {displayKind} · {art.format}
                       </span>
                     </div>
                     <div className="v8-muted">
@@ -1116,7 +1125,7 @@ export default function WorkspaceRightPanel({
                       >
                         プレビュー
                       </button>
-                      {art.artifactKind === "generated" && (
+                      {artKind === "generated" && (
                         <button
                           type="button"
                           className="v8-pill-btn"
@@ -1128,7 +1137,8 @@ export default function WorkspaceRightPanel({
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
 
                 {previewState.status !== "idle" && (
                   <div className="v8-side-card" data-testid="artifact-preview-box">
@@ -1201,23 +1211,38 @@ export default function WorkspaceRightPanel({
               <>
                 {runsLoading && <div className="v8-muted">タスク詳細を取得中...</div>}
 
-                {taskDetail && (
+                {taskDetail && (() => {
+                  const hasUnknownEffect = Boolean(
+                    taskDetail.effects?.some((ef) => ef.status === "UNKNOWN" || ef.status === "SENDING"),
+                  );
+                  const needsReconcile =
+                    taskDetail.state === "WAITING_RECONCILIATION" ||
+                    taskDetail.run?.state === "WAITING_RECONCILIATION" ||
+                    hasUnknownEffect;
+                  const stateBadgeClass =
+                    needsReconcile || taskDetail.state === "FAILED"
+                      ? "v8-ir-badge-danger"
+                      : taskDetail.state === "SUCCEEDED"
+                        ? "v8-ir-badge-success"
+                        : "v8-ir-badge-warning";
+                  return (
                   <div className="v8-side-card" data-testid="runs-task-detail">
                     <div className="v8-side-card-head">
                       <strong>Task {taskDetail.id.slice(0, 8)}</strong>
                       <span
-                        className={`v8-ir-badge ${
-                          taskDetail.state === "SUCCEEDED"
-                            ? "v8-ir-badge-success"
-                            : taskDetail.state === "WAITING_RECONCILIATION" || taskDetail.state === "FAILED"
-                              ? "v8-ir-badge-danger"
-                              : "v8-ir-badge-warning"
-                        }`}
+                        className={`v8-ir-badge ${stateBadgeClass}`}
                         data-testid="runs-task-state"
                       >
-                        {taskDetail.state}
+                        {needsReconcile && taskDetail.state === "SUCCEEDED"
+                          ? "WAITING_RECONCILIATION"
+                          : taskDetail.state}
                       </span>
                     </div>
+                    {needsReconcile && (
+                      <div className="v8-panel-banner v8-panel-banner-warn" data-testid="runs-reconcile-warning">
+                        未確定効果 (UNKNOWN/SENDING) または要調停状態があります。自動再試行・成功扱いは行いません。
+                      </div>
+                    )}
                     {taskDetail.goalText && <p className="v8-note-body">{taskDetail.goalText}</p>}
                     <div className="v8-muted">
                       run={taskDetail.run.state ?? "none"} / SSE={sseState}
@@ -1295,7 +1320,8 @@ export default function WorkspaceRightPanel({
                       </div>
                     )}
                   </div>
-                )}
+                  );
+                })()}
 
                 <div className="v8-side-card" data-testid="runs-sse-panel">
                   <div className="v8-side-card-head">

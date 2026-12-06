@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { ApiClient, ApiStatusResponse, SessionInfo } from "../api/client";
 import type { SubTab } from "../ConsoleView";
 import type { ConsoleToolTarget } from "./contracts";
@@ -61,6 +61,39 @@ export default function ConsoleToolDrawer({
   onClose,
 }: ConsoleToolDrawerProps) {
   const [requestedSubTab, setRequestedSubTab] = useState<{ tab: SubTab; seq: number } | null>(null);
+  const savedUrlRef = useRef<string | null>(null);
+  const authenticatedRef = useRef(Boolean(session?.authenticated));
+  authenticatedRef.current = Boolean(session?.authenticated);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (open) {
+      if (savedUrlRef.current === null) {
+        savedUrlRef.current = window.location.href;
+      }
+      return;
+    }
+    if (savedUrlRef.current !== null) {
+      const prevUrl = savedUrlRef.current;
+      savedUrlRef.current = null;
+      try {
+        if (authenticatedRef.current) {
+          window.history.replaceState(null, "", prevUrl);
+        } else {
+          const url = new URL(window.location.href);
+          url.searchParams.set("ui", "v8");
+          url.searchParams.delete("sub");
+          url.searchParams.delete("task");
+          url.searchParams.delete("chat");
+          url.searchParams.delete("space");
+          url.searchParams.delete("channel");
+          window.history.replaceState(null, "", url.toString());
+        }
+      } catch {
+        // ignore history restrictions
+      }
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
