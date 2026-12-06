@@ -20,6 +20,8 @@ import {
 import {
   BUILTIN_THEME_LIST,
   type BuiltInThemeId,
+  DEFAULT_THEME_ID,
+  isBuiltInThemeId,
   readSystemAccessibilityPreferences,
   resolveActiveTheme,
   themeToCssVars,
@@ -65,6 +67,20 @@ import ConsoleToolDrawer from "./ConsoleToolDrawer";
 import HomeFlyout from "./HomeFlyout";
 import MessageFeed from "./MessageFeed";
 import SettingsModal from "./SettingsModal";
+import CustomizationStudioModal from "./studio/CustomizationStudioModal";
+import type { StudioReleaseDto, StudioStateResponse } from "./studio/contracts";
+import {
+  clearStudioLkgStorage,
+  markStudioRenderCompleted,
+  reconcileStudioThemeActivation,
+} from "./studio/lkgManager";
+import {
+  disableStudioRelease,
+  fetchStudioState,
+  generateStudioArtifact,
+  listStudioReleases,
+  quarantineStudioRelease,
+} from "./studio/studioApi";
 import TrustedApprovalDialog from "./TrustedApprovalDialog";
 import WorkspaceRightPanel from "./WorkspaceRightPanel";
 import "../ui-engine/v8.css";
@@ -242,6 +258,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const [newSpaceIcon, setNewSpaceIcon] = useState("");
   const [newSpaceDesc, setNewSpaceDesc] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioState, setStudioState] = useState<StudioStateResponse | null>(null);
+  const [studioReleases, setStudioReleases] = useState<StudioReleaseDto[]>([]);
+  const [studioSafeModeOverride, setStudioSafeModeOverride] = useState(false);
+  const [emergencyStudioDisabled, setEmergencyStudioDisabled] = useState(false);
+  const quarantinedReportedRef = useRef<Set<string>>(new Set());
+  const lastCompletedRenderRef = useRef<string | null>(null);
   const [consoleDrawerOpen, setConsoleDrawerOpen] = useState(false);
   const [consoleTarget, setConsoleTarget] = useState<ConsoleToolTarget>("tasks");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -307,6 +330,14 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setNewSpaceIcon("");
     setNewSpaceDesc("");
     setSettingsOpen(false);
+    setStudioOpen(false);
+    setStudioState(null);
+    setStudioReleases([]);
+    setStudioSafeModeOverride(false);
+    setEmergencyStudioDisabled(false);
+    quarantinedReportedRef.current.clear();
+    lastCompletedRenderRef.current = null;
+    clearStudioLkgStorage();
     setConsoleDrawerOpen(false);
     setMobileNavOpen(false);
     setAuthTokenInput("");
@@ -414,6 +445,23 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     }
   }, [apiFetch, applyAuthenticatedSession]);
 
+  const refreshStudio = useCallback(async () => {
+    if (!sessionRef.current?.authenticated) return;
+    const myEpoch = authEpochRef.current;
+    try {
+      const [st, rels] = await Promise.all([
+        fetchStudioState(apiFetch),
+        listStudioReleases(apiFetch),
+      ]);
+      if (authEpochRef.current !== myEpoch) return;
+      setStudioState(st);
+      setStudioReleases(rels);
+    } catch (err) {
+      if (authEpochRef.current !== myEpoch) return;
+      setBannerMsg(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+    }
+  }, [apiFetch]);
+
   // Theme & Safe-Start actions
   const handleSelectTheme = useCallback(
     (themeId: BuiltInThemeId) => {
@@ -422,6 +470,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         builtInId: nextState.activeThemeId,
         accessibility: a11yPrefs,
       });
+      setStudioSafeModeOverride(false);
+      setEmergencyStudioDisabled(false);
       setSafeSession((prev) => ({
         ...prev,
         safeMode: false,
@@ -429,8 +479,14 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         themeResult,
         recoveryBanner: null,
       }));
+      const activeCustomId = studioState?.activeThemeRelease?.id;
+      if (sessionRef.current?.authenticated && activeCustomId) {
+        void disableStudioRelease(apiFetch, activeCustomId)
+          .then(() => refreshStudio())
+          .catch(() => undefined);
+      }
     },
-    [a11yPrefs],
+    [a11yPrefs, apiFetch, refreshStudio, studioState?.activeThemeRelease?.id],
   );
 
   const handleCycleTheme = useCallback(() => {
@@ -443,9 +499,42 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
   const handleEmergencyReset = useCallback(() => {
     const reset = performEmergencyReset({ accessibility: a11yPrefs });
+    clearStudioLkgStorage();
+    lastCompletedRenderRef.current = null;
+    setStudioSafeModeOverride(false);
+    setEmergencyStudioDisabled(true);
     setSafeSession(reset);
     setEmergencyStopped(false);
   }, [a11yPrefs]);
+
+  const handleToggleSafeMode = useCallback(() => {
+    if (emergencyStudioDisabled) {
+      setEmergencyStudioDisabled(false);
+      setStudioSafeModeOverride(false);
+      setSafeSession((prev) => ({
+        ...prev,
+        safeMode: false,
+        recoveryBanner: null,
+      }));
+      return;
+    }
+    const currentlySafe = safeSession.safeMode || studioSafeModeOverride;
+    if (currentlySafe) {
+      setStudioSafeModeOverride(false);
+      setSafeSession((prev) => ({
+        ...prev,
+        safeMode: false,
+        recoveryBanner: null,
+      }));
+    } else {
+      setStudioSafeModeOverride(true);
+      setSafeSession((prev) => ({
+        ...prev,
+        safeMode: true,
+        recoveryBanner: "Safe-Start モード有効: カスタムテーマとウィジェットを一時停止しています。",
+      }));
+    }
+  }, [emergencyStudioDisabled, safeSession.safeMode, studioSafeModeOverride]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -578,6 +667,99 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       }
     })();
   }, [session?.authenticated, session?.userId, session?.tenantId, session?.workspaceId, apiFetch]);
+
+  useEffect(() => {
+    if (!session?.authenticated) return;
+    void refreshStudio();
+  }, [session?.authenticated, session?.userId, session?.tenantId, session?.workspaceId, refreshStudio]);
+
+  const builtInThemeId: BuiltInThemeId = isBuiltInThemeId(safeSession.themeResult.theme.id)
+    ? safeSession.themeResult.theme.id
+    : DEFAULT_THEME_ID;
+
+  const studioThemeReconciled = useMemo(() => {
+    if (!session?.authenticated || !studioState) return null;
+    return reconcileStudioThemeActivation({
+      studioState: {
+        activeThemeRelease: studioState.activeThemeRelease,
+        lkgThemeRelease: studioState.lkgThemeRelease,
+        revocationEpoch: studioState.revocationEpoch,
+      },
+      builtInFallbackId: builtInThemeId,
+      accessibility: a11yPrefs,
+      forceSafeMode: safeSession.safeMode || studioSafeModeOverride || emergencyStudioDisabled,
+    });
+  }, [
+    session?.authenticated,
+    studioState,
+    builtInThemeId,
+    a11yPrefs,
+    safeSession.safeMode,
+    studioSafeModeOverride,
+    emergencyStudioDisabled,
+  ]);
+
+  const effectiveThemeResult = studioThemeReconciled
+    ? studioThemeReconciled.themeResult
+    : safeSession.themeResult;
+  const effectiveSafeMode = Boolean(
+    safeSession.safeMode ||
+      studioSafeModeOverride ||
+      (!emergencyStudioDisabled && studioThemeReconciled?.safeMode),
+  );
+  const effectiveRecoveryBanner = studioThemeReconciled?.banner ?? safeSession.recoveryBanner;
+
+  useEffect(() => {
+    if (!session?.authenticated || !studioThemeReconciled?.quarantinedReleaseId) return;
+    const qId = studioThemeReconciled.quarantinedReleaseId;
+    if (quarantinedReportedRef.current.has(qId)) return;
+    quarantinedReportedRef.current.add(qId);
+    void quarantineStudioRelease(apiFetch, qId, {
+      faultCode: "CLIENT_RENDER_FAULT",
+      reason: studioThemeReconciled.faultReason ?? "Crash loop or invalid studio theme quarantined",
+    })
+      .then(() => refreshStudio())
+      .catch(() => undefined);
+  }, [
+    session?.authenticated,
+    studioThemeReconciled?.quarantinedReleaseId,
+    studioThemeReconciled?.faultReason,
+    apiFetch,
+    refreshStudio,
+  ]);
+
+  useEffect(() => {
+    if (
+      !session?.authenticated ||
+      effectiveSafeMode ||
+      !studioThemeReconciled?.activeReleaseId ||
+      studioThemeReconciled.quarantinedReleaseId
+    ) {
+      return;
+    }
+    const activeRelId = studioThemeReconciled.activeReleaseId;
+    if (lastCompletedRenderRef.current === activeRelId) return;
+    lastCompletedRenderRef.current = activeRelId;
+    markStudioRenderCompleted(activeRelId);
+  }, [
+    session?.authenticated,
+    effectiveSafeMode,
+    studioThemeReconciled?.activeReleaseId,
+    studioThemeReconciled?.quarantinedReleaseId,
+  ]);
+
+  const handleQuarantineWidget = useCallback(
+    (releaseId: string, reason: string) => {
+      if (!sessionRef.current?.authenticated) return;
+      void quarantineStudioRelease(apiFetch, releaseId, {
+        faultCode: "WIDGET_RENDER_FAULT",
+        reason,
+      })
+        .then(() => refreshStudio())
+        .catch(() => undefined);
+    },
+    [apiFetch, refreshStudio],
+  );
 
   useEffect(() => {
     if (!session?.authenticated) return;
@@ -906,12 +1088,33 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         return;
       }
 
-      const res = await postChannelMessage(apiFetch, targetChannelId, {
-        content: content || "添付ファイルを解析してください。",
-        model: selectedModel || null,
-        artifactIds: uploadedArtifactIds,
-        dispatchTask: true,
-      });
+      let res: {
+        message: UiMessageDto;
+        replayed: boolean;
+        taskDispatchError: { code: string; message: string } | null;
+      };
+      if (content.startsWith("/ui-reply ")) {
+        const replyPrompt = content.slice("/ui-reply ".length).trim() || "サマリーカード";
+        const gen = await generateStudioArtifact(apiFetch, {
+          packageKind: "ephemeral-reply",
+          prompt: replyPrompt,
+          targetScope: targetChannelId,
+        });
+        if (authEpochRef.current !== myEpoch) return;
+        res = await postChannelMessage(apiFetch, targetChannelId, {
+          content: replyPrompt,
+          role: "assistant",
+          uiSurface: gen.status === "PREVIEW_READY" ? gen.artifact : null,
+          dispatchTask: false,
+        });
+      } else {
+        res = await postChannelMessage(apiFetch, targetChannelId, {
+          content: content || "添付ファイルを解析してください。",
+          model: selectedModel || null,
+          artifactIds: uploadedArtifactIds,
+          dispatchTask: true,
+        });
+      }
       if (authEpochRef.current !== myEpoch) return;
 
       setDraftsMap((prev) => ({ ...prev, [sourceKey]: "" }));
@@ -1087,8 +1290,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       : activeChat?.title ?? "新しいチャット";
 
   const themeVars = useMemo(
-    () => themeToCssVars(safeSession.themeResult.theme, safeSession.themeResult.componentTokens),
-    [safeSession.themeResult],
+    () => themeToCssVars(effectiveThemeResult.theme, effectiveThemeResult.componentTokens),
+    [effectiveThemeResult],
   );
 
   const flyVisible = flyOpen || flyPinned;
@@ -1107,9 +1310,10 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       className={appClasses}
       style={themeVars as React.CSSProperties}
       data-testid="v8-shell-root"
-      data-theme-id={safeSession.themeResult.theme.id}
-      data-theme-base={safeSession.themeResult.theme.base}
-      data-safe-mode={safeSession.safeMode ? "true" : "false"}
+      data-theme-id={effectiveThemeResult.theme.id}
+      data-theme-base={effectiveThemeResult.theme.base}
+      data-safe-mode={effectiveSafeMode ? "true" : "false"}
+      data-studio-theme-release-id={studioThemeReconciled?.activeReleaseId ?? ""}
       onTouchStart={(e) => {
         const t = e.touches[0];
         if (t) touchStartRef.current = { x: t.clientX, y: t.clientY };
@@ -1434,7 +1638,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
             <span className="v8-trusted-badge" data-testid="v8-auth-status-badge">
               {session?.authenticated ? "AUTHENTICATED" : "未認証"}
             </span>
-            {safeSession.safeMode && (
+            {effectiveSafeMode && (
               <span className="v8-trusted-badge v8-trusted-badge-warn" data-testid="v8-safemode-pill">
                 SAFE_MODE
               </span>
@@ -1464,6 +1668,16 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
               onClick={() => void handleTrustedEmergencyStop()}
             >
               {emergencyStopped ? "緊急停止中" : "緊急停止"}
+            </button>
+
+            <button
+              type="button"
+              className="v8-protected-control v8-protected-btn"
+              data-testid="v8-trusted-studio-btn"
+              disabled={!session?.authenticated}
+              onClick={() => setStudioOpen(true)}
+            >
+              UI Studio
             </button>
 
             <button
@@ -1513,9 +1727,9 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           </div>
         </div>
 
-        {safeSession.recoveryBanner && (
+        {effectiveRecoveryBanner && (
           <div className="v8-safestart-banner" role="alert" data-testid="v8-safestart-banner">
-            <span>{safeSession.recoveryBanner}</span>
+            <span>{effectiveRecoveryBanner}</span>
             <button
               type="button"
               className="v8-protected-control v8-protected-btn"
@@ -1756,7 +1970,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         )}
       </main>
 
-      {/* Collapsible 4-tab Right Panel */}
+      {/* Collapsible 4-tab + Extensions Right Panel */}
       <WorkspaceRightPanel
         open={Boolean(session?.authenticated) && rightPanelOpen}
         activeTab={rightPanelTab}
@@ -1770,6 +1984,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         pendingThreadOrigin={pendingThreadOrigin}
         pendingNoteSource={pendingNoteSource}
         refreshSeq={rightPanelRefreshSeq}
+        activeWidgetReleases={studioState?.activeWidgetReleases ?? []}
+        safeMode={effectiveSafeMode || emergencyStudioDisabled}
+        revocationEpoch={studioState?.revocationEpoch ?? 0}
+        onQuarantineWidget={handleQuarantineWidget}
+        onActionIntent={(intent: ActionIntentV1) => {
+          setBannerMsg(`UI ActionIntent を受信しました: ${intent.actionId}`);
+        }}
         onSelectTab={setRightPanelTab}
         onClose={() => setRightPanelOpen(false)}
         onSelectThreadId={setSelectedThreadId}
@@ -1872,10 +2093,16 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         open={settingsOpen}
         session={session}
         apiFetch={apiFetch}
-        themeId={(safeSession.themeResult.theme.id as BuiltInThemeId) || "builtin.dark"}
-        safeMode={safeSession.safeMode}
+        themeId={builtInThemeId}
+        safeMode={effectiveSafeMode || emergencyStudioDisabled}
+        activeCustomThemeName={studioState?.activeThemeRelease?.title ?? null}
         onSelectTheme={handleSelectTheme}
         onEmergencyResetTheme={handleEmergencyReset}
+        onToggleSafeMode={handleToggleSafeMode}
+        onOpenStudio={() => {
+          setSettingsOpen(false);
+          setStudioOpen(true);
+        }}
         onOpenClassicMode={onSwitchToClassic}
         onOpenConsoleTool={(tool) => {
           setSettingsOpen(false);
@@ -1886,6 +2113,34 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         onLogout={handleLogout}
         onRefreshSession={refreshSession}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* AI Customization Studio & Marketplace Lifecycle Modal */}
+      <CustomizationStudioModal
+        open={studioOpen}
+        authenticated={Boolean(session?.authenticated)}
+        apiFetch={apiFetch}
+        studioState={studioState}
+        releases={studioReleases}
+        currentTheme={effectiveThemeResult.theme}
+        safeMode={effectiveSafeMode || emergencyStudioDisabled}
+        currentSpaceName={activeSpace?.name ?? null}
+        recentMessages={messages.map((m) => ({ content: m.content }))}
+        onRefreshStudio={refreshStudio}
+        onSendEphemeralReply={
+          location.channelId
+            ? async (replyText, surface) => {
+                await postChannelMessage(apiFetch, location.channelId!, {
+                  content: replyText,
+                  role: "assistant",
+                  uiSurface: surface,
+                  dispatchTask: false,
+                });
+                await refreshMessages();
+              }
+            : undefined
+        }
+        onClose={() => setStudioOpen(false)}
       />
 
       {/* Console & Harness Tool Drawer */}
