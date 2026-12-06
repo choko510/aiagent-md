@@ -549,7 +549,9 @@ class _DevCycleFakeProvider(FakeModelProvider):
         elif stage == "review":
             diff_text = str(req.get("diff") or "")
             role = str(req.get("role") or "")
-            if role == "security" and "eval(" in diff_text:
+            if role == "security" and any(
+                ln.startswith("+") and not ln.startswith("+++") and "eval(" in ln for ln in diff_text.splitlines()
+            ):
                 reply = json.dumps({"findings": [{"finding_id": "sec-model-eval-detected", "severity": "P1"}]})
             else:
                 reply = json.dumps({"findings": []})
