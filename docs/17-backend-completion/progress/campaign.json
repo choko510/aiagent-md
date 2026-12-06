@@ -3,11 +3,11 @@
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
   "db_schema_version": 52,
-  "current_wave": 1,
+  "current_wave": 2,
   "current_integration_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "wave_status": {
     "wave-00": "CODE_ACCEPTED",
-    "wave-01": "PENDING",
+    "wave-01": "CODE_ACCEPTED",
     "wave-02": "PENDING",
     "wave-03": "PENDING",
     "wave-04": "PENDING",
@@ -38,13 +38,13 @@
     }
   },
   "requirement_status": {
-    "BE-01": "PARTIAL",
-    "BE-02": "SPEC_ONLY",
-    "BE-03": "PARTIAL",
-    "BE-04": "INTEGRATION_VERIFIED",
-    "BE-05": "INTEGRATION_VERIFIED",
-    "BE-06": "PARTIAL",
-    "BE-07": "PARTIAL",
+    "BE-01": "CODE_ACCEPTED",
+    "BE-02": "CODE_ACCEPTED",
+    "BE-03": "CODE_ACCEPTED",
+    "BE-04": "CODE_ACCEPTED",
+    "BE-05": "CODE_ACCEPTED",
+    "BE-06": "CODE_ACCEPTED",
+    "BE-07": "CODE_ACCEPTED",
     "BE-08": "SPEC_ONLY",
     "BE-09": "SPEC_ONLY",
     "BE-10": "SPEC_ONLY",
@@ -393,7 +393,8 @@
     "coordinator": "orchestrator"
   },
   "active_branches": [
-    "integration/be-wave0-audit"
+    "integration/be-wave0-audit",
+    "integration/be-wave1-runtime"
   ],
   "pull_requests": [],
   "review_findings": [],
@@ -429,7 +430,8 @@
   "evidence_paths": [
     "docs/17-backend-completion/requirements-traceability.json",
     "docs/17-backend-completion/baseline/baseline-metrics.json",
-    "docs/17-backend-completion/waves/wave-00.md"
+    "docs/17-backend-completion/waves/wave-00.md",
+    "docs/17-backend-completion/waves/wave-01.md"
   ],
   "external_blockers": [
     {
