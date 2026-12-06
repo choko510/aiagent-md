@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiClientError,
   type ApiClient,
@@ -10,6 +10,8 @@ import {
 } from "../api/client";
 import BrowserLiveObservationPanel from "../components/BrowserLiveObservationPanel";
 import SafeMarkdown from "../components/SafeMarkdown";
+import SurfaceRenderer from "../ui-engine/SurfaceRenderer";
+import type { ActionIntentV1 } from "../ui-engine/types";
 import {
   controlTask,
   createNote,
@@ -34,6 +36,47 @@ import type {
   UiNoteDto,
   UiThreadDto,
 } from "./contracts";
+import type { StudioReleaseDto } from "./studio/contracts";
+import { evaluateWidgetSurfaceWithQuarantine } from "./studio/lkgManager";
+
+class WidgetErrorBoundary extends Component<
+  { releaseId: string; onCrash: (releaseId: string, reason: string) => void; children: ReactNode },
+  { crashed: boolean; message: string | null }
+> {
+  constructor(props: { releaseId: string; onCrash: (releaseId: string, reason: string) => void; children: ReactNode }) {
+    super(props);
+    this.state = { crashed: false, message: null };
+  }
+
+  static getDerivedStateFromError(error: Error): { crashed: boolean; message: string } {
+    return { crashed: true, message: error.message || "Widget render error" };
+  }
+
+  override componentDidCatch(error: Error): void {
+    this.props.onCrash(this.props.releaseId, error.message || "Widget render error");
+  }
+
+  override componentDidUpdate(prevProps: { releaseId: string }): void {
+    if (prevProps.releaseId !== this.props.releaseId && this.state.crashed) {
+      this.setState({ crashed: false, message: null });
+    }
+  }
+
+  override render(): ReactNode {
+    if (this.state.crashed) {
+      return (
+        <div
+          className="v8-panel-banner v8-panel-banner-warn"
+          role="alert"
+          data-testid={`v8-studio-widget-blocked-${this.props.releaseId}`}
+        >
+          ウィジェット描画エラーにより隔離されました: {this.state.message}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export type WorkspaceRightPanelProps = {
   open: boolean;
@@ -48,6 +91,11 @@ export type WorkspaceRightPanelProps = {
   pendingThreadOrigin?: UiMessageDto | null;
   pendingNoteSource?: UiMessageDto | null;
   refreshSeq?: number;
+  activeWidgetReleases?: readonly StudioReleaseDto[];
+  safeMode?: boolean;
+  revocationEpoch?: number;
+  onQuarantineWidget?: (releaseId: string, reason: string) => void;
+  onActionIntent?: (intent: ActionIntentV1) => void;
   onSelectTab: (tab: RightPanelTab) => void;
   onClose: () => void;
   onSelectThreadId?: (threadId: string | null) => void;
@@ -198,6 +246,11 @@ export default function WorkspaceRightPanel({
   pendingThreadOrigin = null,
   pendingNoteSource = null,
   refreshSeq = 0,
+  activeWidgetReleases = [],
+  safeMode = false,
+  revocationEpoch = 0,
+  onQuarantineWidget,
+  onActionIntent,
   onSelectTab,
   onClose,
   onSelectThreadId,
@@ -251,6 +304,40 @@ export default function WorkspaceRightPanel({
 
   const [panelError, setPanelError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showExtensionsTab, setShowExtensionsTab] = useState(false);
+  const reportedQuarantinesRef = useRef<Set<string>>(new Set());
+
+  const evaluatedWidgets = useMemo(
+    () =>
+      activeWidgetReleases.map((release) => ({
+        release,
+        evaluation: evaluateWidgetSurfaceWithQuarantine(release, safeMode, revocationEpoch),
+      })),
+    [activeWidgetReleases, safeMode, revocationEpoch],
+  );
+
+  useEffect(() => {
+    if (!authenticated) {
+      reportedQuarantinesRef.current.clear();
+      setShowExtensionsTab(false);
+    }
+  }, [authenticated]);
+
+  useEffect(() => {
+    if (!authenticated || !onQuarantineWidget) return;
+    for (const { release, evaluation } of evaluatedWidgets) {
+      const shouldQuarantine =
+        evaluation.quarantined ||
+        (!evaluation.allowed &&
+          !safeMode &&
+          Boolean(evaluation.reason) &&
+          evaluation.reason !== "SAFE_MODE_ACTIVE");
+      if (shouldQuarantine && !reportedQuarantinesRef.current.has(release.id)) {
+        reportedQuarantinesRef.current.add(release.id);
+        onQuarantineWidget(release.id, evaluation.reason ?? "Widget surface validation rejected");
+      }
+    }
+  }, [authenticated, evaluatedWidgets, onQuarantineWidget, safeMode]);
 
   const revokePreviewUrl = useCallback(() => {
     if (previewObjectUrlRef.current) {
@@ -866,14 +953,27 @@ export default function WorkspaceRightPanel({
             key={t.id}
             type="button"
             role="tab"
-            aria-selected={activeTab === t.id}
-            className={`v8-side-tab ${activeTab === t.id ? "active" : ""}`}
+            aria-selected={!showExtensionsTab && activeTab === t.id}
+            className={`v8-side-tab ${!showExtensionsTab && activeTab === t.id ? "active" : ""}`}
             data-testid={`right-panel-tab-${t.id}`}
-            onClick={() => onSelectTab(t.id)}
+            onClick={() => {
+              setShowExtensionsTab(false);
+              onSelectTab(t.id);
+            }}
           >
             {t.label}
           </button>
         ))}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={showExtensionsTab}
+          className={`v8-side-tab ${showExtensionsTab ? "active" : ""}`}
+          data-testid="right-panel-tab-extensions"
+          onClick={() => setShowExtensionsTab(true)}
+        >
+          拡張{evaluatedWidgets.length > 0 ? ` (${evaluatedWidgets.length})` : ""}
+        </button>
       </div>
 
       <div className="v8-side-content">
@@ -884,7 +984,7 @@ export default function WorkspaceRightPanel({
         )}
 
         {/* 1. Threads */}
-        {activeTab === "threads" && (
+        {!showExtensionsTab && activeTab === "threads" && (
           <div className="v8-side-list" data-testid="right-panel-threads">
             {!location.channelId ? (
               <div className="v8-side-card">
@@ -990,7 +1090,7 @@ export default function WorkspaceRightPanel({
         )}
 
         {/* 2. Notes */}
-        {activeTab === "notes" && (
+        {!showExtensionsTab && activeTab === "notes" && (
           <div className="v8-side-list" data-testid="right-panel-notes">
             {!noteAndArtifactScope ? (
               <div className="v8-side-card">
@@ -1083,7 +1183,7 @@ export default function WorkspaceRightPanel({
         )}
 
         {/* 3. Artifacts */}
-        {activeTab === "artifacts" && (
+        {!showExtensionsTab && activeTab === "artifacts" && (
           <div className="v8-side-list" data-testid="right-panel-artifacts">
             {!noteAndArtifactScope ? (
               <div className="v8-side-card">
@@ -1201,7 +1301,7 @@ export default function WorkspaceRightPanel({
         )}
 
         {/* 4. Runs & Execution */}
-        {activeTab === "runs" && (
+        {!showExtensionsTab && activeTab === "runs" && (
           <div className="v8-side-list" data-testid="right-panel-runs">
             {!activeTaskId ? (
               <div className="v8-side-card" data-testid="runs-empty">
@@ -1380,6 +1480,77 @@ export default function WorkspaceRightPanel({
               </>
             )}
           </div>
+        )}
+
+        {/* 5. Active Studio Widgets (Tier 1 Declarative Extensions) */}
+        {(showExtensionsTab || evaluatedWidgets.length > 0) && (
+          <section
+            className="v8-side-list"
+            aria-label="有効なカスタムウィジェット"
+            data-testid="v8-studio-widgets-panel"
+            style={!showExtensionsTab ? { marginTop: 12 } : undefined}
+          >
+            <div className="v8-side-card-head">
+              <strong>拡張ウィジェット ({evaluatedWidgets.length})</strong>
+              {safeMode && (
+                <span className="v8-ir-badge v8-ir-badge-warning">SAFE_MODE 停止中</span>
+              )}
+            </div>
+
+            {evaluatedWidgets.length === 0 ? (
+              <div className="v8-side-card" data-testid="v8-studio-widgets-empty">
+                <span className="v8-muted">現在アクティブな Tier 1 ウィジェットはありません。</span>
+              </div>
+            ) : (
+              evaluatedWidgets.map(({ release, evaluation }) => (
+                <div
+                  key={release.id}
+                  className="v8-side-card"
+                  data-testid={`v8-studio-widget-${release.id}`}
+                >
+                  <div className="v8-side-card-head">
+                    <strong>{release.title}</strong>
+                    <span className="v8-ir-badge v8-ir-badge-info">
+                      {release.version} · epoch {revocationEpoch}
+                    </span>
+                  </div>
+                  {evaluation.allowed ? (
+                    <WidgetErrorBoundary
+                      releaseId={release.id}
+                      onCrash={(rid, reason) => {
+                        if (!safeMode && !reportedQuarantinesRef.current.has(rid)) {
+                          reportedQuarantinesRef.current.add(rid);
+                          onQuarantineWidget?.(rid, reason);
+                        }
+                      }}
+                    >
+                      <SurfaceRenderer
+                        rawSurface={release.artifact}
+                        safeMode={safeMode}
+                        onActionIntent={onActionIntent}
+                        onValidationFailure={(info) => {
+                          if (!safeMode && !reportedQuarantinesRef.current.has(release.id)) {
+                            reportedQuarantinesRef.current.add(release.id);
+                            onQuarantineWidget?.(release.id, `${info.code}: ${info.message}`);
+                          }
+                        }}
+                        testId={`v8-studio-widget-surface-${release.id}`}
+                      />
+                    </WidgetErrorBoundary>
+                  ) : (
+                    <div
+                      className="v8-panel-banner v8-panel-banner-warn"
+                      role="alert"
+                      data-testid={`v8-studio-widget-blocked-${release.id}`}
+                    >
+                      ウィジェットは安全なフォールバック状態です (
+                      {evaluation.reason ?? (safeMode ? "SAFE_MODE_ACTIVE" : "BLOCKED")})
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </section>
         )}
       </div>
     </aside>

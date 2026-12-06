@@ -20,21 +20,30 @@ const CONSOLE_TOOL_ITEMS: ReadonlyArray<{
   { tool: "tasks", label: "Tasks", desc: "タスク一覧・承認キュー" },
 ];
 
+type ExtendedSettingsModalProps = SettingsModalProps & {
+  activeCustomThemeName?: string | null;
+  onToggleSafeMode?: () => void;
+  onOpenStudio?: () => void;
+};
+
 export default function SettingsModal({
   open,
   session,
   apiFetch,
   themeId,
   safeMode,
+  activeCustomThemeName = null,
   onSelectTheme,
   onEmergencyResetTheme,
+  onToggleSafeMode,
+  onOpenStudio,
   onOpenClassicMode,
   onOpenConsoleTool,
   onLogin,
   onLogout,
   onRefreshSession,
   onClose,
-}: SettingsModalProps) {
+}: ExtendedSettingsModalProps) {
   const [tokenInput, setTokenInput] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -250,6 +259,13 @@ export default function SettingsModal({
 
         <section className="v8-settings-section" aria-label="テーマとSafe-Start">
           <h3>テーマ &amp; Safe-Start</h3>
+          {activeCustomThemeName && (
+            <div className="v8-dialog-meta" data-testid="v8-settings-active-custom-theme">
+              <span>
+                アクティブなカスタムテーマ: <strong>{activeCustomThemeName}</strong>
+              </span>
+            </div>
+          )}
           <div className="v8-theme-picker" role="group" aria-label="テーマ選択">
             {BUILTIN_THEME_LIST.map((t) => (
               <button
@@ -266,6 +282,27 @@ export default function SettingsModal({
           </div>
 
           <div className="v8-settings-btn-row">
+            {onOpenStudio && (
+              <button
+                type="button"
+                className="v8-pill-btn"
+                disabled={!session?.authenticated}
+                data-testid="v8-settings-open-studio"
+                onClick={onOpenStudio}
+              >
+                UI カスタマイズ Studio / 拡張管理
+              </button>
+            )}
+            {onToggleSafeMode && (
+              <button
+                type="button"
+                className="v8-pill-btn"
+                data-testid="v8-settings-toggle-safemode"
+                onClick={onToggleSafeMode}
+              >
+                {safeMode ? "Safe-Start 解除" : "Safe-Start 有効化"}
+              </button>
+            )}
             <button
               type="button"
               className="v8-protected-control v8-protected-btn"
