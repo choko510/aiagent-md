@@ -15,7 +15,7 @@
     "wave-06": "CODE_ACCEPTED",
     "wave-07": "CODE_ACCEPTED",
     "wave-08": "CODE_ACCEPTED",
-    "wave-09": "PENDING"
+    "wave-09": "CODE_ACCEPTED"
   },
   "work_packages": {
     "BE0-A": {
@@ -97,9 +97,9 @@
     "BE-57": "CODE_ACCEPTED",
     "BE-58": "CODE_ACCEPTED",
     "BE-59": "CODE_ACCEPTED",
-    "BE-60": "UNASSESSED",
+    "BE-60": "CODE_ACCEPTED",
     "BE-61": "PARTIAL",
-    "BE-62": "PARTIAL"
+    "BE-62": "CODE_ACCEPTED"
   },
   "dependency_graph": {
     "BE-01": [],
@@ -401,7 +401,8 @@
     "integration/be-wave5-integrations",
     "integration/be-wave6-development",
     "integration/be-wave7-device",
-    "integration/be-wave8-infrastructure"
+    "integration/be-wave8-infrastructure",
+    "integration/be-wave9-final"
   ],
   "pull_requests": [],
   "review_findings": [],
@@ -445,7 +446,9 @@
     "docs/17-backend-completion/waves/wave-05.md",
     "docs/17-backend-completion/waves/wave-06.md",
     "docs/17-backend-completion/waves/wave-07.md",
-    "docs/17-backend-completion/waves/wave-08.md"
+    "docs/17-backend-completion/waves/wave-08.md",
+    "docs/17-backend-completion/waves/wave-09.md",
+    "docs/17-backend-completion/production-activation-checklist.md"
   ],
   "external_blockers": [
     {
@@ -477,6 +480,9 @@
   "owner_blockers": [],
   "parked_tasks": [],
   "next_actions": [
-    "Complete Wave 0 Gate, push integration/be-wave0-audit, open Draft PR, proceed to BE Wave 1 (BE-01..BE-07)."
-  ]
+    "Review Final Integrated Draft PR and GitHub Actions CI (including postgres:16 integration shard).",
+    "Execute PARKED_EXTERNAL host/credential gates (KVM, physical Windows/Android/USB, Lightpanda binary, 24h/72h soak) before production unlock."
+  ],
+  "final_verdict": "BACKEND_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "merge_recommendation": "MERGE_READY_WITH_EXPLICIT_GATES"
 }
