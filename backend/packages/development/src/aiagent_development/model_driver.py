@@ -531,6 +531,7 @@ class DevelopmentCycleRunner:
         self._model = model
         self._governor = governor
         self._boundary_factory = boundary_factory
+        self.last_outcome: Any = None
 
     def _execute_sync(self, claim: control.Claim, dev_cycle: dict[str, Any]) -> DevelopmentRunOutcome:
         if config.profile() == "production":
@@ -738,7 +739,8 @@ class DevelopmentCycleRunner:
         except control.StaleGoal:
             return SegmentOutcome("STALEGOAL", detail="STALE_GOAL")
         except Exception as exc:  # noqa: BLE001
-            return SegmentOutcome("ERROR", detail=f"{type(exc).__name__}:{str(exc)[:40]}")
+            self.last_outcome = SegmentOutcome("ERROR", detail=f"{type(exc).__name__}:{exc}")
+            return self.last_outcome
 
         if outcome.cycle.phase == Phase.CODE_READY:
             sha = outcome.cycle.commit.commit_sha if outcome.cycle.commit is not None else ""

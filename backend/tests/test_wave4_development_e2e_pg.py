@@ -843,7 +843,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 cycle_store_db=dbs["tool_gateway"],
             )
 
-        async def _run_worker_once() -> int:
+        async def _run_worker_once() -> tuple[int, Any]:
             await model_server.start()
             try:
                 monkeypatch.setenv("AIAGENT_MODEL_GATEWAY_ENDPOINT", f"tcp:127.0.0.1:{model_server.port}")
@@ -857,7 +857,8 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 worker, worker_db, worker_rt = build_runtime_worker_from_env(dev_boundary_factory=_boundary_factory)
                 await worker_rt.launch()
                 try:
-                    return await worker.run(asyncio.Event(), max_jobs=50, idle_exit=True)
+                    done = await worker.run(asyncio.Event(), max_jobs=50, idle_exit=True)
+                    return done, getattr(worker_rt.dev_runner, 'last_outcome', None)
                 finally:
                     await worker_rt.close()
                     worker_db.close()
@@ -866,8 +867,9 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
 
         relayed = OutboxRelay(dbs["relay"], "dev-e2e-relay").run_once()
         assert relayed >= 1
-        jobs_done = asyncio.run(_run_worker_once())
+        jobs_done, last_outcome = asyncio.run(_run_worker_once())
         assert jobs_done >= 1
+        assert last_outcome is None, f'DevelopmentCycleRunner failed: {last_outcome}'
 
         # Verify 11 authenticated ModelGateway RPC calls (3 proposals -> build -> 3 reviews -> repair -> 3 reviews)
         assert fake_provider.stages_called == [
