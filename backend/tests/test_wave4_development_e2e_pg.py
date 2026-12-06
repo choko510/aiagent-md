@@ -25,13 +25,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 from aiagent_api.app import create_app
-from aiagent_core import control
+from aiagent_core import admin, control
 from aiagent_core.db import Database
 from aiagent_core.relay import OutboxRelay
 from aiagent_development.contracts import (
@@ -65,9 +65,6 @@ from aiagent_gateways.model_gateway import ModelGateway, Route
 from aiagent_gateways.providers import FakeModelProvider, ProviderEvent
 from aiagent_gateways.servers import build_model_server
 from aiagent_runtime.worker import build_from_env as build_runtime_worker_from_env
-from collections.abc import Iterator
-
-from aiagent_core import admin
 from conftest import PG, PgEnv, drop_database, make_database
 from fastapi.testclient import TestClient
 
