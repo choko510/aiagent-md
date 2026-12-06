@@ -1,0 +1,36 @@
+{
+  "campaign": "spaces-v8-ui-wave0-to-wave4",
+  "repository": "choko510/aiagent-md",
+  "pinned": {
+    "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
+    "v8_reference_commit": "bcc632743465fc9565a16f36976dfaede9dab40e",
+    "research_pr149_commit": "a15492eeb071444b28be976ff65bf2360fa0c8ad",
+    "spaces_v8_html": {
+      "bytes": 75146,
+      "git_blob": "1477d026e6f3f2b70421cb970c5f6e785033d606",
+      "sha256": "5e90de33d7da4030f54fbedd08e4f3e0589060ecf12b2d9651707adc9fd4e5b1"
+    },
+    "existing_migrations_range": "0001-0052"
+  },
+  "current_wave": 0,
+  "waves": {
+    "0": {
+      "branch": "integration/ui-wave0-feasibility",
+      "base_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
+      "accepted_head": null,
+      "pr_number": null,
+      "status": "IN_PROGRESS",
+      "tasks": {
+        "UI0-C": { "branch": "feat/ui0-c-contract-mapping", "status": "PENDING", "repair_rounds": 0 },
+        "UI0-A": { "branch": "feat/ui0-a-chat-poc", "status": "PENDING", "repair_rounds": 0 },
+        "UI0-B": { "branch": "feat/ui0-b-mobile-feasibility", "status": "PENDING", "repair_rounds": 0 }
+      }
+    },
+    "1": { "branch": "integration/ui-wave1-ui-engine", "status": "PENDING" },
+    "2": { "branch": "integration/ui-wave2-product-client", "status": "PENDING" },
+    "3": { "branch": "integration/ui-wave3-customization", "status": "PENDING" },
+    "4": { "branch": "integration/ui-wave4-cross-platform", "status": "PENDING" }
+  },
+  "external_gates": [],
+  "final_verdict": null
+}
