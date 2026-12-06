@@ -1,0 +1,349 @@
+/* Spaces V8 Mobile Responsive, Safe-Area, Touch Target & A11y Styles (UI4-B)
+ * Works alongside spaces-v8.css / spaces-v8-panel.css / studio-modal.css.
+ * Enforces:
+ * - Safe-area insets (env(safe-area-inset-*)) across shell, drawers, composer, panels, and dialogs
+ * - >= 44px touch targets on @media (max-width: 768px) and coarse pointers
+ * - Zero horizontal overflow (scrollWidth <= clientWidth) on portrait (360x800, 390x844),
+ *   landscape (844x390), and tablet (768x1024)
+ * - High-contrast :focus-visible ring for keyboard and switch-access navigation
+ */
+
+.v8-app.v8-mobile-safe-root {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  max-width: 100vw;
+  overflow-x: hidden;
+}
+
+.v8-app.v8-mobile-safe-root .v8-rail > * {
+  flex-shrink: 0;
+}
+
+.v8-app.v8-mobile-safe-root .v8-rail-spacer {
+  flex: 1 0 4px;
+}
+
+.v8-app.v8-mobile-safe-root .v8-rail {
+  padding-top: max(12px, env(safe-area-inset-top, 0px));
+  padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+}
+
+.v8-app.v8-mobile-safe-root .v8-main,
+.v8-app.v8-mobile-safe-root .v8-workspace-body,
+.v8-app.v8-mobile-safe-root .v8-feed-container,
+.v8-app.v8-mobile-safe-root .v8-feed,
+.v8-app.v8-mobile-safe-root .v8-feed-inner,
+.v8-app.v8-mobile-safe-root .v8-feed-inner-800,
+.v8-app.v8-mobile-safe-root .v8-composer-wrap,
+.v8-app.v8-mobile-safe-root .v8-composer,
+.v8-app.v8-mobile-safe-root .v8-header,
+.v8-app.v8-mobile-safe-root .v8-trusted-bar,
+.v8-app.v8-mobile-safe-root .v8-trusted-group,
+.v8-app.v8-mobile-safe-root .v8-trusted-actions,
+.v8-app.v8-mobile-safe-root .v8-msg-body,
+.v8-app.v8-mobile-safe-root .v8-msg-surface,
+.v8-app.v8-mobile-safe-root .v8-side-card,
+.v8-app.v8-mobile-safe-root .v8-activity-card,
+.v8-app.v8-mobile-safe-root .v8-studio-section,
+.v8-app.v8-mobile-safe-root .v8-studio-release-card,
+.v8-app.v8-mobile-safe-root .v8-studio-cap-item,
+.v8-app.v8-mobile-safe-root .v8-model-select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.v8-app.v8-mobile-safe-root .v8-msg-body,
+.v8-app.v8-mobile-safe-root .v8-studio-wasm-badge,
+.v8-app.v8-mobile-safe-root .v8-trusted-badge,
+.v8-app.v8-mobile-safe-root .v8-ir-badge,
+.v8-app.v8-mobile-safe-root .v8-side-card,
+.v8-app.v8-mobile-safe-root .v8-activity-card {
+  overflow-wrap: anywhere;
+}
+
+.v8-app.v8-mobile-safe-root .v8-studio-wasm-badge {
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.v8-app.v8-mobile-safe-root .v8-msg-body pre,
+.v8-app.v8-mobile-safe-root .v8-msg-body table,
+.v8-app.v8-mobile-safe-root .v8-msg-surface pre,
+.v8-app.v8-mobile-safe-root .v8-msg-surface table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.v8-app.v8-mobile-safe-root .v8-composer-wrap,
+.v8-app.v8-mobile-safe-root .v8-composer-wrap.is-centered {
+  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+}
+
+.v8-app.v8-mobile-safe-root .v8-dialog-backdrop,
+.v8-app.v8-mobile-safe-root .v8-studio-backdrop,
+.v8-app.v8-mobile-safe-root .v8-console-drawer-backdrop {
+  padding: max(12px, env(safe-area-inset-top, 0px))
+    max(12px, env(safe-area-inset-right, 0px))
+    max(12px, env(safe-area-inset-bottom, 0px))
+    max(12px, env(safe-area-inset-left, 0px));
+}
+
+.v8-app.v8-mobile-safe-root :is(button, a, input, textarea, select, [tabindex]):focus-visible {
+  outline: max(2px, var(--v8-focus-width, 2px)) solid var(--v8-focus, #aaa8fa);
+  outline-offset: 2px;
+}
+
+/* Tablet overlay right panel safe-area */
+@media (max-width: 1100px) {
+  .v8-app.v8-mobile-safe-root .v8-side.open {
+    top: env(safe-area-inset-top, 0px);
+    bottom: env(safe-area-inset-bottom, 0px);
+    width: min(340px, 100vw);
+    max-width: 100vw;
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    overflow-x: hidden;
+  }
+}
+
+/* Touch target enforcement (>= 44px) on <= 768px viewports and coarse pointers */
+@media (max-width: 768px), (pointer: coarse) {
+  .v8-app.v8-mobile-safe-root .v8-space-btn {
+    min-width: 48px;
+    min-height: 48px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-rail-util {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-touch-target,
+  .v8-app.v8-mobile-safe-root #v8-mobile-nav-toggle,
+  .v8-app.v8-mobile-safe-root [data-testid="v8-toggle-right-panel"],
+  .v8-app.v8-mobile-safe-root [data-testid="v8-composer-send"],
+  .v8-app.v8-mobile-safe-root .v8-icon-btn,
+  .v8-app.v8-mobile-safe-root .v8-chan-add-btn,
+  .v8-app.v8-mobile-safe-root .v8-protected-control,
+  .v8-app.v8-mobile-safe-root .v8-attach-btn,
+  .v8-app.v8-mobile-safe-root .v8-send-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-pill-btn,
+  .v8-app.v8-mobile-safe-root .v8-chan-row,
+  .v8-app.v8-mobile-safe-root .v8-flyout-row,
+  .v8-app.v8-mobile-safe-root .v8-flyout-new-btn,
+  .v8-app.v8-mobile-safe-root .v8-flyout-search,
+  .v8-app.v8-mobile-safe-root .v8-menu-item,
+  .v8-app.v8-mobile-safe-root .v8-model-select,
+  .v8-app.v8-mobile-safe-root .v8-msg-action-btn,
+  .v8-app.v8-mobile-safe-root .v8-code-copy-btn,
+  .v8-app.v8-mobile-safe-root .v8-task-badge,
+  .v8-app.v8-mobile-safe-root .v8-artifact-pill,
+  .v8-app.v8-mobile-safe-root .v8-jump-latest-btn,
+  .v8-app.v8-mobile-safe-root .v8-theme-chip,
+  .v8-app.v8-mobile-safe-root .v8-console-tool-btn,
+  .v8-app.v8-mobile-safe-root .v8-ir-input,
+  .v8-app.v8-mobile-safe-root .v8-side-tab,
+  .v8-app.v8-mobile-safe-root .v8-studio-cap-item {
+    min-height: 44px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-msg-toolbar {
+    opacity: 1;
+  }
+}
+
+/* Tablet <= 768px (768x1024): clean 2/3-pane + single-column studio/console grids */
+@media (max-width: 768px) {
+  .v8-app.v8-mobile-safe-root,
+  .v8-app.v8-mobile-safe-root.is-home,
+  .v8-app.v8-mobile-safe-root.is-home.panel-open {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+
+  .v8-app.v8-mobile-safe-root.is-space,
+  .v8-app.v8-mobile-safe-root.is-space.panel-closed,
+  .v8-app.v8-mobile-safe-root.is-space.panel-open {
+    grid-template-columns: 64px 210px minmax(0, 1fr);
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-console-tools-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Mobile Portrait <= 600px (390x844, 360x800) */
+@media (max-width: 600px) {
+  .v8-app.v8-mobile-safe-root,
+  .v8-app.v8-mobile-safe-root.is-home,
+  .v8-app.v8-mobile-safe-root.is-home.panel-open,
+  .v8-app.v8-mobile-safe-root.is-space,
+  .v8-app.v8-mobile-safe-root.is-space.panel-closed,
+  .v8-app.v8-mobile-safe-root.is-space.panel-open {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-mobile-only {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .v8-app.v8-mobile-safe-root.nav-open .v8-rail {
+    display: flex;
+    position: fixed;
+    left: 0;
+    top: env(safe-area-inset-top, 0px);
+    bottom: env(safe-area-inset-bottom, 0px);
+    width: calc(72px + env(safe-area-inset-left, 0px));
+    padding-left: env(safe-area-inset-left, 0px);
+    z-index: 60;
+  }
+
+  .v8-app.v8-mobile-safe-root.nav-open .v8-channels,
+  .v8-app.v8-mobile-safe-root.nav-open .v8-channels.mobile-open {
+    display: flex;
+    position: fixed;
+    left: calc(72px + env(safe-area-inset-left, 0px));
+    top: env(safe-area-inset-top, 0px);
+    bottom: env(safe-area-inset-bottom, 0px);
+    width: min(260px, calc(100vw - 72px - env(safe-area-inset-left, 0px)));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    z-index: 61;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-side.open {
+    left: 0;
+    right: 0;
+    width: 100vw;
+    max-width: 100vw;
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    z-index: 65;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-side-tabs {
+    padding: 0 4px;
+    overflow-x: auto;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-side-tab {
+    padding: 8px 4px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-header {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-trusted-bar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-composer-wrap,
+  .v8-app.v8-mobile-safe-root .v8-composer-wrap.is-centered {
+    padding: 8px 10px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-composer-controls,
+  .v8-app.v8-mobile-safe-root .v8-composer-submit-group {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-model-select {
+    width: 100%;
+    max-width: 100%;
+    flex: 1 1 100%;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-backdrop {
+    padding: env(safe-area-inset-top, 0px)
+      env(safe-area-inset-right, 0px)
+      env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-dialog {
+    width: 100%;
+    max-width: 100vw;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-head,
+  .v8-app.v8-mobile-safe-root .v8-studio-status-bar,
+  .v8-app.v8-mobile-safe-root .v8-studio-body,
+  .v8-app.v8-mobile-safe-root .v8-studio-section {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Mobile Landscape (e.g. 844x390): keep short-viewport modals & sidebars scrollable without overflow */
+@media (max-height: 500px) and (max-width: 920px) {
+  .v8-app.v8-mobile-safe-root .v8-rail {
+    padding: max(6px, env(safe-area-inset-top, 0px)) 0 max(6px, env(safe-area-inset-bottom, 0px));
+    gap: 6px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-trusted-bar {
+    padding: 4px 10px;
+    gap: 6px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-header {
+    min-height: 48px;
+    padding: 6px 12px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-composer-wrap,
+  .v8-app.v8-mobile-safe-root .v8-composer-wrap.is-centered {
+    padding: 6px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-composer textarea {
+    min-height: 36px;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-dialog,
+  .v8-app.v8-mobile-safe-root .v8-dialog,
+  .v8-app.v8-mobile-safe-root .v8-console-drawer {
+    max-height: calc(100dvh - 8px);
+    overflow-y: auto;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-head,
+  .v8-app.v8-mobile-safe-root .v8-studio-status-bar {
+    flex-shrink: 0;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-studio-body {
+    flex: none;
+    overflow-y: visible;
+  }
+
+  .v8-app.v8-mobile-safe-root .v8-side.open {
+    width: min(360px, 100vw);
+  }
+}

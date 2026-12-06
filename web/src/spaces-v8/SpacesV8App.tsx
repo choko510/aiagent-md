@@ -89,6 +89,7 @@ import "./spaces-v8-panel.css";
 
 // Eagerly load UI2-B's spaces-v8.css when present without breaking pre-merge builds.
 import.meta.glob("./spaces-v8.css", { eager: true });
+import "./spaces-v8-mobile.css";
 
 const UPLOAD_CHUNK_BYTES = 512 * 1024;
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -1361,6 +1362,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const flyVisible = flyOpen || flyPinned;
   const appClasses = [
     "v8-app",
+    "v8-mobile-safe-root",
     location.mode === "home" ? "is-home" : "is-space",
     rightPanelOpen ? "panel-open" : "panel-closed",
     mobileNavOpen ? "nav-open" : "",
@@ -1638,7 +1640,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       {location.mode === "home" && mobileNavOpen && (
         <nav
           id="v8-channels"
-          className="v8-channels"
+          className="v8-channels mobile-open"
           aria-label="ホーム会話一覧"
           data-testid="v8-channels-home-mobile"
         >
@@ -1647,7 +1649,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
             <button
               type="button"
               id="v8-close-nav"
-              className="v8-icon-btn"
+              className="v8-icon-btn v8-touch-target"
               data-testid="v8-close-nav"
               aria-label="戻る"
               onClick={() => setMobileNavOpen(false)}
@@ -1690,7 +1692,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       )}
 
       {/* Main Column */}
-      <main id="v8-main" className="v8-main" data-testid="v8-main">
+      <main id="v8-main" className="v8-main" aria-label="メインワークスペース" data-testid="v8-main">
         {/* Non-overridable Trusted Shell Control Bar */}
         <div
           className="v8-trusted-bar"
@@ -1809,10 +1811,11 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           <button
             type="button"
             id="v8-mobile-nav-toggle"
-            className="v8-mobile-only v8-pill-btn"
+            className="v8-mobile-only v8-pill-btn v8-touch-target"
             data-testid="v8-mobile-nav-toggle"
-            aria-label="ナビゲーションを開く"
+            aria-label={mobileNavOpen ? "ナビゲーションを閉じる" : "ナビゲーションを開く"}
             aria-expanded={mobileNavOpen}
+            aria-controls="v8-rail v8-channels"
             onClick={() => setMobileNavOpen((o) => !o)}
           >
             ☰ メニュー
@@ -1830,9 +1833,10 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           <div className="v8-header-actions">
             <button
               type="button"
-              className={`v8-pill-btn ${rightPanelOpen ? "on" : ""}`}
+              className={`v8-pill-btn v8-touch-target ${rightPanelOpen ? "on" : ""}`}
               data-testid="v8-toggle-right-panel"
               aria-expanded={rightPanelOpen}
+              aria-controls="v8-side"
               disabled={!session?.authenticated}
               onClick={() => setRightPanelOpen((o) => !o)}
             >
