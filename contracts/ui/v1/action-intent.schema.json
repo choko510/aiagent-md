@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/choko510/aiagent-md/contracts/ui/v1/action-intent.schema.json",
+  "title": "ActionIntentV1",
+  "description": "Typed client UI action intent (Provisional v1). Client-asserted authority claims (tenantId, userId, ownerUserId, workspaceId, approvalGrant, approved) are strictly forbidden.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "surfaceId",
+    "revision",
+    "actionId",
+    "kind",
+    "idempotencyKey",
+    "payload"
+  ],
+  "properties": {
+    "surfaceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "actionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "LocalSelect",
+        "LocalToggle",
+        "ReadProjection",
+        "SubmitForm",
+        "ProposeToolIntent"
+      ]
+    },
+    "idempotencyKey": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "payload": {
+      "type": "object"
+    }
+  }
+}
