@@ -772,7 +772,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
     model_server = build_model_server(
         dbs["model_gateway"],
         {"runtime": model_rpc_key},
-        "tcp://127.0.0.1:0",
+        "tcp:127.0.0.1:0",
         model_gateway,
     )
 
@@ -844,8 +844,8 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         async def _run_worker_once() -> int:
             await model_server.start()
             try:
-                monkeypatch.setenv("AIAGENT_MODEL_GATEWAY_ENDPOINT", f"tcp://127.0.0.1:{model_server.port}")
-                monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", "tcp://127.0.0.1:1")
+                monkeypatch.setenv("AIAGENT_MODEL_GATEWAY_ENDPOINT", f"tcp:127.0.0.1:{model_server.port}")
+                monkeypatch.setenv("AIAGENT_TOOL_GATEWAY_ENDPOINT", "tcp:127.0.0.1:1")
                 monkeypatch.setenv("AIAGENT_RUNTIME_MODEL_RPC_KEY", model_rpc_key.hex())
                 monkeypatch.setenv("AIAGENT_RUNTIME_TOOL_RPC_KEY", tool_rpc_key.hex())
                 monkeypatch.setenv("AIAGENT_RUNTIME_DSN", pg.dsn["runtime"])
