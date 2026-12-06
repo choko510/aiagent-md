@@ -504,6 +504,27 @@ def build_completion_router(
             ).fetchone()
             # Server-verified canonical consent from agent.memory_consents (NEVER trust client-supplied consent_granted!)
             server_consent = bool(consent_row["ok"]) if consent_row is not None else False
+            # Server-verified source_ref ownership in agent.tasks (R5-3: NEVER hardcode trusted_source=True!)
+            import uuid as _uuid
+
+            server_trusted_source = False
+            try:
+                _uuid.UUID(body.source_ref)
+                task_row = conn.execute(
+                    """
+                    SELECT 1
+                      FROM agent.tasks
+                     WHERE tenant_id = %s::uuid
+                       AND id = %s::uuid
+                       AND owner_user_id = %s::uuid
+                       AND workspace_id = %s::uuid
+                     LIMIT 1
+                    """,
+                    (str(sc.tenant_id), body.source_ref, str(sc.user_id), str(sc.workspace_id)),
+                ).fetchone()
+                server_trusted_source = task_row is not None
+            except ValueError:
+                server_trusted_source = False
             candidates = extractor.extract_candidates(
                 tenant_id=str(sc.tenant_id),
                 owner_user_id=str(sc.user_id),
@@ -513,7 +534,7 @@ def build_completion_router(
                 source_ref=body.source_ref,
                 source_revision=body.source_revision,
                 consent_granted=server_consent,
-                trusted_source=True,
+                trusted_source=server_trusted_source,
                 raw_facts=body.facts,
                 existing_entries=existing,
             )

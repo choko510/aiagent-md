@@ -126,27 +126,107 @@ def require_isolation(component: str) -> None:
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
+def _is_valid_http_endpoint(raw: str) -> bool:
+    from urllib.parse import urlparse
+
+    val = raw.strip()
+    if not val:
+        return False
+    parsed = urlparse(val)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _decode_key_bytes(raw: str) -> bytes | None:
+    import base64
+
+    val = raw.strip()
+    if not val:
+        return None
+    if ":" in val and not val.endswith("="):
+        # Support "key_id:key_material" format
+        val = val.split(":", 1)[1].strip()
+    # Try hex first (64 hex chars = 32 bytes)
+    if len(val) >= 64 and all(ch in "0123456789abcdefABCDEF" for ch in val):
+        try:
+            return bytes.fromhex(val)
+        except ValueError:
+            pass
+    # Try standard / urlsafe base64
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            padded = val + ("=" * (-len(val) % 4))
+            decoded = decoder(padded.encode("ascii"))
+            if len(decoded) >= 32:
+                return decoded
+        except (ValueError, UnicodeEncodeError):
+            pass
+    return None
+
+
+def _has_valid_32byte_encryption_key() -> bool:
+    raw = os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEY", "").strip()
+    if raw:
+        return _decode_key_bytes(raw) is not None
+    keys_raw = os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS", "").strip()
+    if not keys_raw:
+        keys_file = os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS_FILE", "").strip()
+        if keys_file and os.path.isfile(keys_file):
+            try:
+                keys_raw = Path(keys_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                return False
+    if not keys_raw:
+        return False
+    return any(_decode_key_bytes(part) is not None for part in keys_raw.split(",") if part.strip())
+
+
+def _is_valid_isolation_attestation() -> bool:
+    from datetime import UTC, datetime
+
+    att_path = os.environ.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
+    if not att_path or not os.path.isfile(att_path):
+        return False
+    att = isolation_attestation()
+    if not att:
+        return False
+    if not all(att.get(k) is True for k in REQUIRED_ATTESTATION):
+        return False
+    exp_raw = att.get("expiresAt") if "expiresAt" in att else att.get("expires_at")
+    if exp_raw is not None:
+        if not isinstance(exp_raw, str) or not exp_raw.strip():
+            return False
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=UTC)
+        if exp_dt <= datetime.now(UTC):
+            return False
+    return True
+
+
 def verify_mem0_production_preconditions() -> tuple[bool, tuple[str, ...]]:
-    """Derives Mem0 production activation preconditions from server environment & attestation file (R4-5)."""
+    """Derives Mem0 production activation preconditions from server environment & canonical attestation (R5-1)."""
     missing: list[str] = []
     if os.environ.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
         missing.append("operator_opt_in")
-    att_path = os.environ.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
-    if not att_path or not os.path.isfile(att_path):
+    if not _is_valid_isolation_attestation():
         missing.append("kvm_isolation_attestation")
     if os.environ.get("MEM0_TELEMETRY", "false").strip().lower() not in {"false", "0", "off", "no"}:
         missing.append("telemetry_disabled")
-    if not (
-        os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEY", "").strip()
-        or os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS", "").strip()
-        or os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS_FILE", "").strip()
-    ):
+    if not _has_valid_32byte_encryption_key():
         missing.append("encryption_key_configured")
-    if not os.environ.get("AIAGENT_SENTINEL_ENDPOINT", "").strip():
+    if not _is_valid_http_endpoint(os.environ.get("AIAGENT_SENTINEL_ENDPOINT", "")):
         missing.append("sentinel_egress_enabled")
-    if not os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "").strip():
+    if not _is_valid_http_endpoint(os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "")):
         missing.append("model_gateway_configured")
-    if not os.environ.get("AIAGENT_RUN_MAX_MICRO_USD", "").strip():
+    budget_raw = os.environ.get("AIAGENT_RUN_MAX_MICRO_USD", "").strip()
+    try:
+        budget_ok = int(budget_raw) > 0
+    except ValueError:
+        budget_ok = False
+    if not budget_ok:
         missing.append("budget_cap_configured")
     return len(missing) == 0, tuple(missing)
 

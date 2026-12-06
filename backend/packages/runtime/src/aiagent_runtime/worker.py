@@ -278,6 +278,22 @@ class RuntimeWorker:
                 ).fetchone()
                 if g is None:
                     return
+                # R5-4: NEVER finalize UNKNOWN cost usage as 0 spend; defer to pending_settlements for reconciliation!
+                unk_row = c.execute(
+                    "SELECT agent.run_has_unknown_usage(%s::uuid, %s::uuid) AS has_unknown",
+                    (claim.tenant_id, claim.run_id),
+                ).fetchone()
+                if unk_row is not None and bool(unk_row["has_unknown"]):
+                    c.execute(
+                        """
+                        INSERT INTO agent.persistent_goal_pending_settlements (
+                          tenant_id, goal_id, run_id, task_id, terminal_status, error_reason
+                        ) VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, 'UNKNOWN_COST_USAGE_PENDING_RECONCILIATION')
+                        ON CONFLICT (tenant_id, goal_id, run_id) DO NOTHING
+                        """,
+                        (claim.tenant_id, str(g["id"]), claim.run_id, claim.task_id, terminal_status),
+                    )
+                    return
                 # Read REAL verified spend from canonical agent.cost_usage_records via narrow SECURITY DEFINER function
                 spend_row = c.execute(
                     "SELECT agent.verified_run_spend_micro_usd(%s::uuid, %s::uuid) AS spent",
@@ -308,7 +324,10 @@ class RuntimeWorker:
                     return
                 was_cancelled = str(g["state"]) == "cancelled"
                 kind = str(g["goal_kind"])
-                next_cycles = int(g["completed_cycles"]) + 1
+                # R5-4: Only SUCCEEDED runs increment completed_cycles (never FAILED/CANCELLED/BUDGET_EXHAUSTED)!
+                next_cycles = int(g["completed_cycles"]) + (
+                    1 if (terminal_status == "SUCCEEDED" and not was_cancelled) else 0
+                )
                 target_cycles = int(g["target_cycles"]) if g["target_cycles"] is not None else None
                 # Completion depends strictly on goal_kind — NEVER auto-complete continuous/until_stopped goals after 4 runs!
                 achieved = False
@@ -395,7 +414,7 @@ class RuntimeWorker:
             )
 
     def reconcile_pending_goal_settlements(self) -> int:
-        """Reconciles durable pending goal settlements after worker crash/restart (R4-6)."""
+        """Reconciles durable pending & SIGKILL-orphaned terminal goal settlements after worker crash/restart (R5-4)."""
         reconciled = 0
         with self.db.conn() as c:
             pending = c.execute(
@@ -407,7 +426,29 @@ class RuntimeWorker:
                  LIMIT 50
                 """
             ).fetchall()
-        for row in pending:
+            orphaned = c.execute(
+                """
+                SELECT g.tenant_id::text AS tenant_id,
+                       g.id::text AS goal_id,
+                       r.id::text AS run_id,
+                       g.active_task_id AS task_id,
+                       r.status_code AS terminal_status
+                  FROM agent.persistent_goals g
+                  JOIN agent.runs r
+                    ON r.tenant_id = g.tenant_id
+                   AND r.task_id::text = g.active_task_id
+                 WHERE g.active_task_id IS NOT NULL
+                   AND r.status_code IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'BUDGET_EXHAUSTED')
+                 ORDER BY r.created_at ASC
+                 LIMIT 50
+                """
+            ).fetchall()
+        seen: set[tuple[str, str, str]] = set()
+        for row in (*pending, *orphaned):
+            key = (str(row["tenant_id"]), str(row["goal_id"]), str(row["run_id"]))
+            if key in seen:
+                continue
+            seen.add(key)
             fake_claim = control.Claim(
                 tenant_id=str(row["tenant_id"]),
                 owner_user_id="",

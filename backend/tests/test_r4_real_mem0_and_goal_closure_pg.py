@@ -42,18 +42,25 @@ def _client(pg: PgEnv) -> tuple[TestClient, Database]:
     return c, db
 
 
-def test_r4_mt01_mt07_mt08_real_conversation_gateway_extraction_and_canonical_consent(pg: PgEnv) -> None:
+def test_r4_mt01_mt07_mt08_real_conversation_gateway_extraction_and_canonical_consent(memory_pg: PgEnv) -> None:
     """R4-MT01/MT07/MT08: Spoofed client consent_granted=True rejected without agent.memory_consents; real conversation -> Gateway extraction works with canonical consent."""
-    t_a = admin.provision_tenant(pg.owner)
-    client, api_db = _client(pg)
-    owner_db = Database(pg.owner)
+    t_a = admin.provision_tenant(memory_pg.owner)
+    client, api_db = _client(memory_pg)
+    owner_db = Database(memory_pg.owner)
     try:
+        # Create a real owned Task so source_ref is trusted and the rejection is strictly due to missing consent!
+        t_resp = client.post(
+            "/v1/tasks", headers=auth(t_a), json={"schemaVersion": "1.0", "goal": "Check consent gate"}
+        )
+        assert t_resp.status_code in (200, 201), t_resp.text
+        owned_task_id = t_resp.json()["taskId"]
+
         # Spoofed consent_granted=True in request body WITHOUT canonical agent.memory_consents row -> 0 saved!
         r_spoof = client.post(
             "/v1/memory/managed/extract",
             headers=auth(t_a),
             json={
-                "source_ref": "conv-1",
+                "source_ref": owned_task_id,
                 "consent_granted": True,
                 "mode": "CONSENTED_AUTOSAVE",
                 "facts": [{"key": "home_city", "kind": "personal_fact", "value": "Osaka"}],
@@ -162,11 +169,25 @@ def test_r4_mt12_mt13_unified_server_derived_production_activation_and_revocatio
     monkeypatch.delenv("AIAGENT_ISOLATION_ATTESTATION_FILE", raising=False)
     assert config.semantic_memory_availability_decision() == (False, "MEMORY_SEMANTIC_PRODUCTION_PRECONDITIONS_UNMET")
 
+    import base64
+    import secrets
+    from datetime import UTC, datetime, timedelta
+
     att = tmp_path / "kvm-attestation.json"
-    att.write_text('{"verified": true}')
+    att.write_text(
+        json.dumps(
+            {
+                "trusted_control_vm": True,
+                "untrusted_execution_vm_separate_kernel": True,
+                "egress_only_via_sentinel": True,
+                "no_docker_socket": True,
+                "expiresAt": (datetime.now(UTC) + timedelta(hours=12)).isoformat(),
+            }
+        )
+    )
     monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att))
     monkeypatch.setenv("MEM0_TELEMETRY", "false")
-    monkeypatch.setenv("AIAGENT_CONTEXT_ARTIFACT_KEY", "test-key-material")
+    monkeypatch.setenv("AIAGENT_CONTEXT_ARTIFACT_KEY", base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
     monkeypatch.setenv("AIAGENT_SENTINEL_ENDPOINT", "http://127.0.0.1:8081")
     monkeypatch.setenv("AIAGENT_MODEL_GATEWAY_ENDPOINT", "http://127.0.0.1:8082")
     monkeypatch.setenv("AIAGENT_RUN_MAX_MICRO_USD", "1000000")

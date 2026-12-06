@@ -45,7 +45,11 @@ def semantic_memory_availability_decision(
     enabled: bool | None = None,
     production_ctx: ProductionMem0ActivationContext | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed availability gate: default-off; production requires explicit opt-in + all 16 verified preconditions (R3-5)."""
+    """Unified fail-closed availability gate: delegates to aiagent_core.config when production_ctx is omitted (R5-1)."""
+    if production_ctx is None:
+        from aiagent_core import config as core_config
+
+        return core_config.semantic_memory_availability_decision(profile=profile, enabled=enabled)
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if enabled is None:
         enabled = os.environ.get("AIAGENT_MEMORY_SEMANTIC_ENABLED", "0").strip().lower() in _TRUTHY

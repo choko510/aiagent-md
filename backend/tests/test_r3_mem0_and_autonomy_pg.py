@@ -132,20 +132,27 @@ def test_m0_t01_t17_t20_t21_t24_mem0_pinned_prompts_and_conditional_production_a
 
 
 def test_m0_t02_through_t19_managed_mem0_pg_extraction_consent_conflict_injection_retrieval_and_isolation(
-    pg: PgEnv,
+    memory_pg: PgEnv,
 ) -> None:
     """M0-T02..T19 PRODUCT_E2E: Managed Mem0 extraction, consent, dedup, conflict, injection block, hybrid retrieval, Undo, and isolation."""
-    owner_a = admin.provision_tenant(pg.owner)
-    owner_b = admin.add_user(pg.owner, owner_a["tenantId"])
-    client, api_db = _client(pg)
-    rt_db = Database(pg.dsn["runtime"])
+    owner_a = admin.provision_tenant(memory_pg.owner)
+    owner_b = admin.add_user(memory_pg.owner, owner_a["tenantId"])
+    client, api_db = _client(memory_pg)
+    rt_db = Database(memory_pg.dsn["runtime"])
     try:
+        # Create a real owned Task in agent.tasks for verified source_ref (R5-3)
+        t_resp = client.post(
+            "/v1/tasks", headers=auth(owner_a), json={"schemaVersion": "1.0", "goal": "Track city preference"}
+        )
+        assert t_resp.status_code in (200, 201), t_resp.text
+        owned_task_id = t_resp.json()["taskId"]
+
         # M0-T04: Without consent, CONSENTED_AUTOSAVE persists 0 records
         r_no_consent = client.post(
             "/v1/memory/managed/extract",
             headers=auth(owner_a),
             json={
-                "source_ref": "chat-1",
+                "source_ref": owned_task_id,
                 "consent_granted": False,
                 "mode": "CONSENTED_AUTOSAVE",
                 "facts": [{"key": "city", "kind": "personal_fact", "value": "Osaka", "confidence": 0.9}],
@@ -160,12 +167,12 @@ def test_m0_t02_through_t19_managed_mem0_pg_extraction_consent_conflict_injectio
             json={"schemaVersion": "1.0", "basis": "user_explicit"},
         )
         assert rc.status_code in (200, 201), rc.text
-        # M0-T02/T03/T18: With canonical consent, valid fact saved while prompt-injection & secret blocked
+        # M0-T02/T03/T18: With canonical consent + owned task source_ref, valid fact saved while prompt-injection & secret blocked
         r_save = client.post(
             "/v1/memory/managed/extract",
             headers=auth(owner_a),
             json={
-                "source_ref": "chat-2",
+                "source_ref": owned_task_id,
                 "consent_granted": True,
                 "mode": "CONSENTED_AUTOSAVE",
                 "facts": [
@@ -192,7 +199,7 @@ def test_m0_t02_through_t19_managed_mem0_pg_extraction_consent_conflict_injectio
             "/v1/memory/managed/extract",
             headers=auth(owner_a),
             json={
-                "source_ref": "chat-3",
+                "source_ref": owned_task_id,
                 "consent_granted": True,
                 "mode": "CONSENTED_AUTOSAVE",
                 "facts": [{"key": "preferred_city", "kind": "preference", "value": "Toyonaka Osaka"}],
@@ -205,7 +212,7 @@ def test_m0_t02_through_t19_managed_mem0_pg_extraction_consent_conflict_injectio
             "/v1/memory/managed/extract",
             headers=auth(owner_a),
             json={
-                "source_ref": "chat-4",
+                "source_ref": owned_task_id,
                 "consent_granted": True,
                 "mode": "CONSENTED_AUTOSAVE",
                 "facts": [{"key": "preferred_city", "kind": "personal_fact", "value": "Tokyo"}],
@@ -237,7 +244,7 @@ def test_m0_t02_through_t19_managed_mem0_pg_extraction_consent_conflict_injectio
         )
         assert rtask.status_code in (200, 201, 202)
         tj = rtask.json()
-        rt = DeepAgentsRuntime(rt_db, pg.dsn["checkpointer"], None)  # type: ignore[arg-type]
+        rt = DeepAgentsRuntime(rt_db, memory_pg.dsn["checkpointer"], None)  # type: ignore[arg-type]
         claim = control.Claim(
             tenant_id=owner_a["tenantId"],
             owner_user_id=owner_a["userId"],
