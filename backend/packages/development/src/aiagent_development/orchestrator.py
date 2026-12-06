@@ -493,6 +493,11 @@ class AutonomousDevelopmentOrchestrator:
         self._workflow = workflow
         self._runner = MultiReviewerRunner(workflow, reviewer_specs)
         self._resource_governor = resource_governor
+        self.patch_tournament = ParallelPatchTournament()
+        self.cross_repo = CrossRepoCoordinator(allowed_repos=frozenset())
+        self.review_preferences = ReviewPreferenceLearner()
+        self.env_templates = CloudEnvironmentTemplateRegistry()
+        self.perf_guard = PerformanceRegressionGuard()
 
     def run_cycle(
         self,
