@@ -21,11 +21,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from aiagent_core import config, control
-from aiagent_core.db import Database
 from aiagent_domain.canonical import sha256_hex
+
+if TYPE_CHECKING:
+    from aiagent_core import control
+    from aiagent_core.db import Database
+
+    from .factory import ReviewerCheckSpec
+    from .orchestrator import DevelopmentRunOutcome, ProposalRecord
 
 from .contracts import (
     Cycle,
@@ -41,15 +46,7 @@ from .contracts import (
     ScopeDenied,
     StaleReference,
 )
-from .factory import ReviewerCheckSpec
-from .orchestrator import (
-    AutonomousDevelopmentOrchestrator,
-    DevelopmentRunConfig,
-    DevelopmentRunOutcome,
-    ProposalRecord,
-)
 from .paths import safe_relative_path, validate_manifest_paths
-from .pg_store import PostgresCycleStore, PostgresRunAuthority, PostgresWorkspacePort
 from .ports import (
     GatewayAuthorizationPort,
     GitProviderPort,
@@ -95,7 +92,7 @@ class DevelopmentExecutionBoundary:
     cycle_store_db: Database | None = None
 
 
-BoundaryFactory = Callable[[control.Claim, ProjectScope, dict[str, Any]], DevelopmentExecutionBoundary]
+BoundaryFactory = Callable[["control.Claim", ProjectScope, dict[str, Any]], DevelopmentExecutionBoundary]
 
 
 def _invoke_model_gateway_sync(
@@ -203,6 +200,8 @@ def generate_proposals_via_model_gateway(
     branch: str,
 ) -> tuple[ProposalRecord, ProposalRecord, ProposalRecord]:
     """Generate 3 independent development proposals through ModelGateway."""
+    from .orchestrator import ProposalRecord  # noqa: PLC0415
+
     records: list[ProposalRecord] = []
     for idx, (role, guidance) in enumerate(_MODEL_CALL_PROPOSAL_ROLES, start=1):
         raw = _invoke_model_gateway_sync(
@@ -322,6 +321,8 @@ def build_model_gateway_reviewers(
       - Missing/failed/timed-out/truncated required tests -> P1 OPEN finding (`passed=False`).
       - Unsafe dynamic execution patterns in added diff lines -> P1 OPEN finding (`passed=False`).
     """
+    from .factory import ReviewerCheckSpec  # noqa: PLC0415
+
     specs: list[ReviewerCheckSpec] = []
     req_set = set(required_tests)
 
@@ -486,6 +487,8 @@ def build_model_gateway_reviewers(
 
 def _run_stop_requested(db: Database, claim: control.Claim, cycle_id: str) -> bool:
     """Check canonical Run cancel/pause flags and dev_cycles BLOCKED state."""
+    from aiagent_core import control  # noqa: PLC0415
+
     with db.conn() as c:
         run_row = c.execute(
             "SELECT cancel_requested, pause_requested, status_code FROM agent.runs WHERE tenant_id=%s AND id=%s",
@@ -534,6 +537,11 @@ class DevelopmentCycleRunner:
         self.last_outcome: Any = None
 
     def _execute_sync(self, claim: control.Claim, dev_cycle: dict[str, Any]) -> DevelopmentRunOutcome:
+        from aiagent_core import config  # noqa: PLC0415
+
+        from .orchestrator import AutonomousDevelopmentOrchestrator, DevelopmentRunConfig  # noqa: PLC0415
+        from .pg_store import PostgresCycleStore, PostgresRunAuthority, PostgresWorkspacePort  # noqa: PLC0415
+
         if config.profile() == "production":
             raise ScopeDenied("PRODUCTION_DEVELOPMENT_DISABLED")
         if self._boundary_factory is None:
@@ -718,6 +726,7 @@ class DevelopmentCycleRunner:
 
     async def run_cycle_segment(self, claim: control.Claim, dev_cycle: dict[str, Any]) -> Any:  # noqa: PLR0911, PLR0912
         """Execute a claimed development cycle inside RuntimeWorker and return a SegmentOutcome."""
+        from aiagent_core import config, control  # noqa: PLC0415
         from aiagent_runtime.adapter import SegmentOutcome  # noqa: PLC0415
 
         if config.profile() == "production":
@@ -774,6 +783,8 @@ def build_development_runner_from_env(
     Returns None in `production` (hard-off). Never falls back to untrusted subprocesses or
     fixture credentials when an authorized Execution Cell / Git Provider boundary is absent.
     """
+    from aiagent_core import config  # noqa: PLC0415
+
     if config.profile() == "production":
         return None
     return DevelopmentCycleRunner(
