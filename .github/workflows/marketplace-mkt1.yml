@@ -3,12 +3,14 @@ on:
   pull_request:
     paths:
       - "backend/marketplace/**"
-      - "web/**"
       - ".github/workflows/marketplace-mkt1.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+concurrency:
+  group: marketplace-mkt1-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   backend:
@@ -29,18 +31,11 @@ jobs:
           uv run --project backend/marketplace --locked --extra test python -m compileall -q backend/marketplace/src
           uv run --project backend/marketplace --locked --extra test python -m pytest backend/marketplace/tests -q
 
-  web:
-    name: Marketplace UI TypeScript build
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           node-version: "22"
-      - name: Install lockfile-pinned dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Strict typecheck and build
-        run: npm run build
+      - name: Marketplace UI lockfile-pinned build (manual only)
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build

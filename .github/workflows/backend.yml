@@ -4,10 +4,10 @@ name: backend
 # and the Compose network-isolation gate. KVM two-VM topology tests are NOT run here (no /dev/kvm on hosted runners).
 on:
   pull_request:
-    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml']
+    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
   push:
     branches: [main]
-    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml']
+    paths: ['backend/**', 'contracts/**', 'web/**', 'deploy/**', '.github/workflows/backend.yml', '.github/ci/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,11 +21,28 @@ env:
   UV_PYTHON_DOWNLOADS: automatic
 
 jobs:
-  static:
+  scope:
+    name: Static checks and change scope
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      matrix: ${{ steps.scope.outputs.matrix }}
+      compat_smoke: ${{ steps.scope.outputs.compat_smoke }}
+      smoke_groups: ${{ steps.scope.outputs.smoke_groups }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Determine scope (unknown changes require full validation)
+        id: scope
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 ../.github/ci/scope.py backend --base "$PR_BASE"
+      - name: Scope policy regression tests
+        working-directory: .github/ci
+        run: python3 -m unittest -v test_scope.py
+
       - uses: astral-sh/setup-uv@v6
         with: {version: '0.12.3'}
       - run: uv sync --locked
@@ -36,13 +53,14 @@ jobs:
       - run: uv run mypy packages/domain/src packages/core/src packages/gateways/src packages/sentinel/src packages/api/src packages/sandbox/src packages/runtime/src packages/browser/src packages/context/src packages/memory/src packages/development/src packages/automation/src packages/mcp_adapter/src packages/skills/src packages/multimodal/src packages/web_extraction/src packages/artifact_generation/src packages/connectors/src packages/intelligence/src packages/event_ingestion/src ../deploy/kvm
 
   integration:
-    name: integration (py${{ matrix.python }})
+    needs: scope
+    name: integration (py${{ matrix.python }}, ${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.13', '3.12']
+        include: ${{ fromJSON(needs.scope.outputs.matrix) }}
     services:
       postgres:
         image: postgres:16
@@ -54,9 +72,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
+        if: matrix.suite != 'core'
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Build Web UI bundle for Playwright UI E2E
+        if: matrix.suite != 'core'
         working-directory: web
         run: npm ci --no-audit --no-fund && npm run build
       - uses: astral-sh/setup-uv@v6
@@ -67,18 +89,106 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           uv run --python ${{ matrix.python }} python -m playwright install --with-deps chromium
       - name: STEP 4 isolated mock and fixture tests (not production integration)
+        if: matrix.suite == 'core'
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"
         run: uv run --python ${{ matrix.python }} pytest -q -rs -p no:cacheprovider packages/context/tests packages/memory/tests packages/development/tests packages/automation/tests packages/browser/tests packages/sandbox/tests packages/skills/tests packages/web_extraction/tests packages/artifact_generation/tests packages/connectors/tests packages/intelligence/tests packages/event_ingestion/tests
-      - name: Contracts, migrations, Run control, QueuePort/Outbox/Scheduler, gateways, Sentinel, E2E, production gates
+      - name: Run integration partitions (separate pytest processes and databases)
         env:
           AIAGENT_REQUIRE_CHROMIUM: "1"
-        run: >
-          uv run --python ${{ matrix.python }} pytest -q -rA -p no:cacheprovider tests
-          --ignore=tests/test_runtime_faults.py --ignore=tests/linux --ignore=tests/test_compose_isolation.py
-          --ignore=tests/test_cell_e2e.py
+          TEST_SUITE: ${{ matrix.suite }}
+          TEST_PYTHON: ${{ matrix.python }}
+          FULL_GATES: ${{ needs.scope.outputs.full }}
+        run: |
+          shopt -s nullglob
+          # Known multi-process/E2E-heavy modules run together. Everything else,
+          # including new test modules and nested directories, remains in core.
+          candidates=(
+            tests/test_phase[567]_integration.py
+            tests/test_browser*.py
+            tests/test_gateways.py
+            tests/test_sentinel_egress.py
+            tests/test_context_worker_e2e.py
+            tests/test_e2e.py
+            tests/test_runtime_pause_revocation.py
+            tests/test_reconciliation_recovery.py
+            tests/test_queue_outbox_scheduler.py
+            tests/test_dev_and_automation_integration.py
+            tests/test_integration_hardening.py
+          )
+          selected=()
+          for path in "${candidates[@]}"; do
+            if [[ -f "$path" ]]; then selected+=("$path"); fi
+          done
+          if (( ${#selected[@]} == 0 )); then
+            echo "E2E shard has no tests" >&2
+            exit 1
+          fi
+          # Pytest directory discovery uses sorted file order. Preserve that order
+          # in this shard: queue/restore tests mutate session-scoped PostgreSQL state.
+          # In particular, the campaign worker test must precede queue limit tests.
+          mapfile -t selected < <(printf '%s\n' "${selected[@]}" | LC_ALL=C sort -u)
+          context_file=tests/test_context_worker_e2e.py
+          if [[ ! -f "$context_file" ]]; then
+            echo "Context Worker shard file is missing" >&2
+            exit 1
+          fi
+          if [[ "$TEST_SUITE" == "e2e" ]]; then
+            targets=()
+            for path in "${selected[@]}"; do
+              if [[ "$path" != "$context_file" ]]; then targets+=("$path"); fi
+            done
+            if (( ${#targets[@]} == 0 )); then
+              echo "E2E shard has no remaining tests" >&2
+              exit 1
+            fi
+          elif [[ "$TEST_SUITE" == "core" ]]; then
+            targets=(tests --ignore=tests/test_runtime_faults.py --ignore=tests/linux
+                     --ignore=tests/test_compose_isolation.py --ignore=tests/test_cell_e2e.py)
+            for path in "${selected[@]}"; do targets+=("--ignore=$path"); done
+            # The runtime/host job runs this exact suite on Python 3.13.
+            # Keep it here on 3.12, or when the dedicated job is not scheduled.
+            if [[ "$TEST_PYTHON" == "3.13" && "$FULL_GATES" == "true" ]]; then
+              targets+=(--ignore=tests/host_verification)
+            fi
+          else
+            echo "Unknown test suite: $TEST_SUITE" >&2
+            exit 1
+          fi
+          uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 "${targets[@]}"
+
+      - name: Context Worker integration (separate pytest process and database)
+        if: matrix.suite != 'core'
+        env:
+          TEST_PYTHON: ${{ matrix.python }}
+          AIAGENT_REQUIRE_CHROMIUM: "1"
+        run: uv run --python "$TEST_PYTHON" pytest -q -rA -p no:cacheprovider --durations=25 tests/test_context_worker_e2e.py
+
+      - name: Changed standalone package imports (dependency-only environments)
+        if: matrix.python == '3.13' && matrix.suite == 'core' && needs.scope.outputs.smoke_groups != '[]'
+        env:
+          SMOKE_GROUPS: ${{ needs.scope.outputs.smoke_groups }}
+        run: uv run --locked --python 3.13 python ../.github/ci/package_smoke.py "$SMOKE_GROUPS"
+      - name: Python 3.12 lower-bound compatibility smoke (ordinary backend PR)
+        if: matrix.python == '3.13' && matrix.suite == 'core' && needs.scope.outputs.compat_smoke == 'true'
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/aiagent-compat-312
+          AIAGENT_PROFILE: test
+          AIAGENT_MEMORY_SEMANTIC_ENABLED: '0'
+        run: |
+          uv sync --locked --python 3.12
+          uv run --locked --python 3.12 python -I ../.github/ci/compat_smoke.py
+          uv run --locked --python 3.12 pytest -q -rA -p no:cacheprovider tests/test_contracts.py
+      - name: Exercise compatibility smoke on the full Python 3.12 matrix
+        if: matrix.python == '3.12' && matrix.suite == 'core'
+        env:
+          AIAGENT_PROFILE: test
+          AIAGENT_MEMORY_SEMANTIC_ENABLED: '0'
+        run: uv run --locked --python 3.12 python -I ../.github/ci/compat_smoke.py
 
   runtime-faults:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -93,26 +203,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with: {version: '0.12.3'}
-      - run: uv sync --locked
+      - run: uv sync --locked --python 3.13
       - name: PYRT-T on the formal stack (real gateway/Sentinel processes, worker kills)
-        run: uv run pytest -q -rA -p no:cacheprovider tests/test_runtime_faults.py
-
-  host-verification:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env: {POSTGRES_PASSWORD: ci}
-        ports: ['5432:5432']
-        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with: {version: '0.12.3'}
-      - run: uv sync --locked
-      - name: Host verification unit & fail-closed gate suite
-        run: uv run pytest -q -rA -p no:cacheprovider tests/host_verification
+        run: uv run pytest -q -rA -p no:cacheprovider --durations=25 tests/test_runtime_faults.py
+      - name: Host verification unit & fail-closed gate suite (no unexpected skips)
+        run: |
+          uv run --python 3.13 pytest -q -rA -p no:cacheprovider tests/host_verification --junitxml="$RUNNER_TEMP/host-verification.xml"
+          uv run --python 3.13 python ../.github/ci/require_executed_junit.py "$RUNNER_TEMP/host-verification.xml"
       - name: KVM capability, static topology, and dynamic probe (fail-closed without /dev/kvm)
         run: |
           uv run python - <<'PY'
@@ -154,6 +251,8 @@ jobs:
           uv run python ../deploy/kvm/restore_probe.py --inspect
 
   cell-and-compose:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -193,16 +292,40 @@ jobs:
             -v "$PWD:/w:ro" -w /w "$fixture_image" python -m pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/test_command_supervisor_fixture.py
       - name: Development Adapter command integration (test-only Docker Cell)
         run: AIAGENT_COMMAND_E2E=1 uv run pytest -q -rA -p no:cacheprovider tests/test_command_adapter_e2e.py
+
       - name: Authenticated Git worker fixture (test-only Docker, simulated authority)
         run: AIAGENT_GIT_WORKER_E2E=1 uv run pytest -q -rA -p no:cacheprovider tests/test_git_worker_docker.py
       - name: Git Gateway, CAS fence, and recovery E2E (test-only Docker)
         run: AIAGENT_GIT_GATEWAY_E2E=1 uv run pytest -q -rA -p no:cacheprovider tests/test_git_gateway_e2e.py
-      - name: Build images
+
+  compose-isolation:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The Compose stack provisions its own pinned PostgreSQL; no runner DB is needed.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: {version: '0.12.3'}
+      - run: uv sync --locked
+      - name: Allow unprivileged user namespaces for the cell's network namespace (Ubuntu 24.04 AppArmor default)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build backend and Cell images concurrently (local load)
+        uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6
+        env:
+          DOCKER_BUILD_SUMMARY: 'false'
+        with:
+          source: .
+          files: .github/ci/backend-images.hcl
+          targets: ci
+          load: true
+          push: false
+      - name: Require both local images before starting Compose
         working-directory: .
-        run: |
-          docker build -q -f deploy/docker/Dockerfile --target runtime-base \
-            --build-arg PACKAGES="aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime" -t aiagent/all:dev .
-          docker build -q -f deploy/docker/Dockerfile.cell -t aiagent/cell:dev .
+        run: docker image inspect aiagent/all:dev aiagent/cell:dev >/dev/null
       - name: Pinned nihongo bundle is verified, embedded as Lite and served read-only
         working-directory: .
         run: |
@@ -278,7 +401,31 @@ jobs:
           docker run --rm --user 0:0 -v "$AIAGENT_MEMORY_TOMBSTONE_VOLUME:/data" aiagent/all:dev chown 10001:10001 /data
           docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml \
             run --rm --no-deps --entrypoint python migrate -m aiagent_core.admin memory-tombstone-init
-          docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml up -d --wait
+          # CI-only readiness polling: identical health commands and start periods.
+          # API and edge override the inherited healthcheck in the base YAML,
+          # so they have Docker defaults (30s * 3 retries) and no start_period.
+          # Do not set start_interval there: Docker requires a nonzero start_period.
+          # Preserve the nominal failure budgets (90s and 60s respectively).
+          health_override="$(mktemp)"
+          trap 'rm -f "$health_override"' EXIT
+          cat > "$health_override" <<'YAML'
+          services:
+            api:
+              healthcheck: {interval: 2s, retries: 45}
+            edge:
+              healthcheck: {interval: 2s, retries: 45}
+            relay:
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
+            runtime:
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
+            model-gateway:
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
+            tool-gateway:
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
+            sentinel:
+              healthcheck: {interval: 2s, start_period: 20s, start_interval: 1s, retries: 30}
+          YAML
+          docker compose -p aiagentdev -f deploy/compose/compose.yaml -f deploy/compose/compose.dev.yaml -f "$health_override" up -d --wait
           cd backend && AIAGENT_COMPOSE_PROJECT=aiagentdev uv run pytest -q -rA -p no:cacheprovider tests/test_compose_isolation.py
       - name: Compose logs on failure
         if: failure()
