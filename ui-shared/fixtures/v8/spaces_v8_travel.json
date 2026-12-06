@@ -1,0 +1,532 @@
+{
+  "schemaVersion": "1.0",
+  "fixtureId": "spaces_v8_travel",
+  "isMockFixture": true,
+  "authorizesExecution": false,
+  "disclaimer": "サンプルの旅行・開発フィクスチャです。実際の予報・予約・エージェント実行・承認結果を表現するものではありません。",
+  "activeSpaceId": "space-hokuriku",
+  "activeChannelId": "ch-main",
+  "activeThreadId": null,
+  "themeId": "builtin.dark",
+  "home": {
+    "spaceId": "home",
+    "name": "ホーム",
+    "icon": "home",
+    "desc": "いつでも、ここから会話を始められます。",
+    "chats": [
+      {
+        "id": "chat-hokuriku-plan",
+        "title": "北陸・雪道ドライブ計画",
+        "pinned": true,
+        "archived": false,
+        "revision": 3,
+        "updatedAt": "2026-12-06T10:15:00.000Z",
+        "linkedSpaceId": "space-hokuriku",
+        "messages": [
+          {
+            "id": "msg-h1-01",
+            "role": "user",
+            "authorName": "あなた",
+            "timestamp": "2026-12-06T10:10:00.000Z",
+            "displayTime": "10:10",
+            "text": "年末年始に北陸を車で回りたい。雪道も考慮して旅程と予算を組もう。",
+            "revision": 1
+          },
+          {
+            "id": "msg-h1-02",
+            "role": "assistant",
+            "authorName": "aiagent",
+            "timestamp": "2026-12-06T10:11:00.000Z",
+            "displayTime": "10:11",
+            "text": "この話題は長く続きそうですね。日程・移動ルート・雪道対策・宿泊予算を整理するため、専用スペースにまとめることもできます。\n※この提案はサンプル構成です。実際の気象予報や予約は自動実行されません。",
+            "revision": 1,
+            "spaceProposal": {
+              "proposalId": "prop-hokuriku-001",
+              "idempotencyKey": "proposal-hokuriku-v8-001",
+              "status": "ACCEPTED",
+              "suggestedSpaceName": "北陸・雪道ドライブ",
+              "suggestedIcon": "plane",
+              "previewChannels": [
+                "メイン",
+                "ルート・旅程",
+                "雪・道路状況",
+                "宿泊先・予算"
+              ],
+              "createdSpaceId": "space-hokuriku",
+              "copiesOnlyAuthorizedMessages": true,
+              "replaysSideEffects": false
+            }
+          }
+        ],
+        "notes": [
+          {
+            "id": "note-h1-01",
+            "title": "出発前提",
+            "text": "スタッドレス装着必須、チェーン携帯。",
+            "sourceLabel": "北陸・雪道ドライブ計画",
+            "revision": 1
+          }
+        ]
+      },
+      {
+        "id": "chat-ui-dev",
+        "title": "aiagent-md UI開発",
+        "pinned": false,
+        "archived": false,
+        "revision": 2,
+        "updatedAt": "2026-12-06T09:30:00.000Z",
+        "linkedSpaceId": "space-dev",
+        "messages": [
+          {
+            "id": "msg-h2-01",
+            "role": "user",
+            "authorName": "あなた",
+            "timestamp": "2026-12-06T09:04:00.000Z",
+            "displayTime": "09:04",
+            "text": "Spaces V8 を既存 Agent Harness に安全に接続したい。",
+            "revision": 1
+          },
+          {
+            "id": "msg-h2-02",
+            "role": "assistant",
+            "authorName": "aiagent",
+            "timestamp": "2026-12-06T09:05:00.000Z",
+            "displayTime": "09:05",
+            "text": "UX上の Space とセキュリティ上の workspace_id を分離して設計しましょう。",
+            "revision": 1,
+            "spaceProposal": {
+              "proposalId": "prop-dev-002",
+              "idempotencyKey": "proposal-dev-v8-002",
+              "status": "PENDING",
+              "suggestedSpaceName": "UI統合プロジェクト",
+              "suggestedIcon": "code",
+              "previewChannels": [
+                "メイン",
+                "設計・計画",
+                "調査・実装",
+                "レビュー"
+              ],
+              "createdSpaceId": null,
+              "copiesOnlyAuthorizedMessages": true,
+              "replaysSideEffects": false
+            }
+          }
+        ],
+        "notes": []
+      },
+      {
+        "id": "chat-car-comfort",
+        "title": "車の乗り心地改善メモ",
+        "pinned": false,
+        "archived": false,
+        "revision": 1,
+        "updatedAt": "2026-12-05T18:20:00.000Z",
+        "linkedSpaceId": null,
+        "messages": [
+          {
+            "id": "msg-h3-01",
+            "role": "user",
+            "authorName": "あなた",
+            "timestamp": "2026-12-05T18:18:00.000Z",
+            "displayTime": "昨日",
+            "text": "長距離運転時のロードノイズと突き上げを減らしたい。",
+            "revision": 1
+          },
+          {
+            "id": "msg-h3-02",
+            "role": "assistant",
+            "authorName": "aiagent",
+            "timestamp": "2026-12-05T18:20:00.000Z",
+            "displayTime": "昨日",
+            "text": "まず空気圧・タイヤ銘柄・発生速度域を切り分けて整理しましょう。",
+            "revision": 1
+          }
+        ],
+        "notes": []
+      },
+      {
+        "id": "chat-archived-old",
+        "title": "昨年の荷物チェックリスト",
+        "pinned": false,
+        "archived": true,
+        "revision": 1,
+        "updatedAt": "2026-11-20T12:00:00.000Z",
+        "linkedSpaceId": null,
+        "messages": [
+          {
+            "id": "msg-h4-01",
+            "role": "user",
+            "authorName": "あなた",
+            "timestamp": "2026-11-20T12:00:00.000Z",
+            "displayTime": "11/20",
+            "text": "防寒具と解氷スプレーの一覧を保存。",
+            "revision": 1
+          }
+        ],
+        "notes": []
+      }
+    ]
+  },
+  "spaces": [
+    {
+      "id": "space-hokuriku",
+      "name": "北陸・雪道ドライブ",
+      "icon": "plane",
+      "themeVariant": "travel",
+      "desc": "12月29日〜1月3日（仮）・北陸ドライブ計画",
+      "revision": 4,
+      "originChatId": "chat-hokuriku-plan",
+      "channels": [
+        {
+          "id": "ch-main",
+          "name": "メイン",
+          "isDefault": true,
+          "desc": "北陸・雪道ドライブの全体調整と出発前チェック",
+          "revision": 3,
+          "messages": [
+            {
+              "id": "msg-sp1-m1",
+              "role": "user",
+              "authorName": "あなた",
+              "timestamp": "2026-12-06T10:15:00.000Z",
+              "displayTime": "10:15",
+              "text": "金沢・白川郷・富山を回る4泊5日案を詰めたい。高速道路の冬タイヤ規制も合わせて確認したい。",
+              "revision": 1,
+              "threadIds": [
+                "th-kanazawa"
+              ]
+            },
+            {
+              "id": "msg-sp1-m2",
+              "role": "assistant",
+              "authorName": "aiagent",
+              "timestamp": "2026-12-06T10:16:00.000Z",
+              "displayTime": "10:16",
+              "text": "全体スケジュール案を作成し、詳細な検討を各チャンネルへ整理しました。\n- ルート・旅程: 日ごとの走行距離と休憩地\n- 雪・道路状況: 北陸道・東海北陸道の規制確認手順\n- 宿泊先・予算: 金沢・富山の宿泊候補と概算",
+              "revision": 1,
+              "channelLinks": [
+                "ch-route",
+                "ch-snow",
+                "ch-stay"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ch-route",
+          "name": "ルート・旅程",
+          "isDefault": false,
+          "desc": "日ごとの移動ルート、走行時間、立ち寄り先",
+          "revision": 2,
+          "messages": [
+            {
+              "id": "msg-sp1-r1",
+              "role": "assistant",
+              "authorName": "aiagent",
+              "timestamp": "2026-12-06T10:18:00.000Z",
+              "displayTime": "10:18",
+              "text": "### 行程たたき台（サンプル）\n| 日程 | 区間 | 目安時間 | 備考 |\n|---|---|---|---|\n| 12/29 | 東京 → 金沢 | 約6時間 | 夜間降雪時は上信越道回避を検討 |\n| 12/30 | 金沢市内観光 | - | 公共交通併用で駐車場リスク低減 |\n| 12/31 | 金沢 → 白川郷 → 富山 | 約3.5時間 | トンネル出口の路面凍結に注意 |",
+              "revision": 1,
+              "threadIds": [
+                "th-ev-charging"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ch-snow",
+          "name": "雪・道路状況",
+          "isDefault": false,
+          "desc": "冬用タイヤ・チェーン規制・気象注意報の備え",
+          "revision": 2,
+          "messages": [
+            {
+              "id": "msg-sp1-sn1",
+              "role": "assistant",
+              "authorName": "aiagent",
+              "timestamp": "2026-12-06T10:20:00.000Z",
+              "displayTime": "10:20",
+              "text": "大雪時の予防的通行止めに備え、出発前夜と毎朝7:00に公式道路情報を確認する想定です。\n```text\n装備チェック:\n- スタッドレス残溝 50%以上\n- 金属/非金属チェーン（タイヤサイズ適合確認済み）\n- スコップ・牽引ロープ・解氷スプレー・毛布\n```",
+              "revision": 1,
+              "threadIds": [
+                "th-tire"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ch-stay",
+          "name": "宿泊先・予算",
+          "isDefault": false,
+          "desc": "宿泊候補（屋内駐車場付き）と交通費・食費の上限管理",
+          "revision": 1,
+          "messages": [
+            {
+              "id": "msg-sp1-st1",
+              "role": "user",
+              "authorName": "あなた",
+              "timestamp": "2026-12-06T10:22:00.000Z",
+              "displayTime": "10:22",
+              "text": "金沢は立体または屋内駐車場のあるホテルを優先、1泊2名3万円以内で候補を並べたい。",
+              "revision": 1
+            }
+          ]
+        }
+      ],
+      "threads": [
+        {
+          "id": "th-kanazawa",
+          "channelId": "ch-main",
+          "name": "金沢〜白川郷区間",
+          "originMessageId": "msg-sp1-m1",
+          "originPreview": "金沢・白川郷・富山を回る4泊5日案を詰めたい。",
+          "revision": 1,
+          "messages": [
+            {
+              "id": "msg-th1-01",
+              "role": "assistant",
+              "authorName": "aiagent",
+              "timestamp": "2026-12-06T10:17:00.000Z",
+              "displayTime": "10:17",
+              "text": "東海北陸道は急勾配と長大トンネルが続くため、チェーン装着場の位置も事前に控えておきましょう。",
+              "revision": 1
+            }
+          ]
+        },
+        {
+          "id": "th-ev-charging",
+          "channelId": "ch-route",
+          "name": "冬期の給油・SA休憩計画",
+          "originMessageId": "msg-sp1-r1",
+          "originPreview": "行程たたき台（サンプル）",
+          "revision": 1,
+          "messages": [
+            {
+              "id": "msg-th2-01",
+              "role": "user",
+              "authorName": "あなた",
+              "timestamp": "2026-12-06T10:19:00.000Z",
+              "displayTime": "10:19",
+              "text": "立ち往生対策として燃料は半分を切らないよう給油しよう。",
+              "revision": 1
+            }
+          ]
+        },
+        {
+          "id": "th-tire",
+          "channelId": "ch-snow",
+          "name": "タイヤ・チェーン適合確認",
+          "originMessageId": "msg-sp1-sn1",
+          "originPreview": "大雪時の予防的通行止めに備え...",
+          "revision": 1,
+          "messages": [
+            {
+              "id": "msg-th3-01",
+              "role": "assistant",
+              "authorName": "aiagent",
+              "timestamp": "2026-12-06T10:21:00.000Z",
+              "displayTime": "10:21",
+              "text": "トランク内で装着練習を1回済ませておくと吹雪時に安全です。",
+              "revision": 1
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "id": "note-sp1-01",
+          "title": "旅行日程（仮）",
+          "text": "12/29〜1/3（4泊5日・北陸周遊）",
+          "sourceLabel": "メイン",
+          "scope": "space",
+          "revision": 1
+        },
+        {
+          "id": "note-sp1-02",
+          "title": "雪道安全ルール",
+          "text": "予防的通行止め発令時は即座に迂回または延泊。無理な夜間走行をしない。",
+          "sourceLabel": "雪・道路状況",
+          "scope": "space",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "id": "space-dev",
+      "name": "aiagent-md 開発",
+      "icon": "code",
+      "themeVariant": "default",
+      "desc": "軽量クライアント・宣言型UI・安全境界検証",
+      "revision": 2,
+      "originChatId": "chat-ui-dev",
+      "channels": [
+        {
+          "id": "ch-dev-main",
+          "name": "メイン",
+          "isDefault": true,
+          "desc": "Wave 0〜4 実装・契約整合",
+          "revision": 1,
+          "messages": [
+            {
+              "id": "msg-sp2-m1",
+              "role": "user",
+              "authorName": "あなた",
+              "timestamp": "2026-12-06T14:20:00.000Z",
+              "displayTime": "14:20",
+              "text": "Wave 0 で UI/API 棚卸しと共有フィクスチャを確定させたい。",
+              "revision": 1
+            },
+            {
+              "id": "msg-sp2-m2",
+              "role": "assistant",
+              "authorName": "aiagent",
+              "timestamp": "2026-12-06T14:21:00.000Z",
+              "displayTime": "14:21",
+              "text": "既存 API と DB Migration (0001..0052) を保持しつつ、React と egui の両検証を同一 fixture で進めます。",
+              "revision": 1
+            }
+          ]
+        }
+      ],
+      "threads": [],
+      "notes": [
+        {
+          "id": "note-sp2-01",
+          "title": "安全境界",
+          "text": "AI生成UIは Auth / Approval / Stop / Safe-Start を上書き不可。",
+          "sourceLabel": "メイン",
+          "scope": "space",
+          "revision": 1
+        }
+      ]
+    }
+  ],
+  "activityProjections": [
+    {
+      "id": "proj-run-snow-route",
+      "kind": "RUN",
+      "isMockProjection": true,
+      "authoritativeTaskId": "01941234-0000-7000-8000-000000000101",
+      "authoritativeRunId": "01941234-0000-7000-8000-000000000201",
+      "spaceId": "space-hokuriku",
+      "channelId": "ch-route",
+      "chatId": null,
+      "title": "北陸ルートとSA間隔の下調べ",
+      "backendState": "RUNNING",
+      "uiStatus": "running",
+      "detail": "経路候補と冬期閉鎖実績を照合中（モック投影）",
+      "progressPct": 64,
+      "updatedAt": "2026-12-06T10:23:00.000Z",
+      "steps": [
+        { "label": "経路区間を分割", "state": "done" },
+        { "label": "冬期規制の公式案内を取得", "state": "running" },
+        { "label": "所要時間サマリーを作成", "state": "pending" }
+      ],
+      "actions": {
+        "canOpenOrigin": true,
+        "canCancel": true,
+        "canApprove": false
+      }
+    },
+    {
+      "id": "proj-watch-hokuriku-snow",
+      "kind": "WATCH",
+      "isMockProjection": true,
+      "authoritativeWatchId": "01941234-0000-7000-8000-000000000301",
+      "spaceId": "space-hokuriku",
+      "channelId": "ch-snow",
+      "chatId": null,
+      "title": "北陸道・東海北陸道の積雪・規制監視",
+      "backendState": "ACTIVE",
+      "uiStatus": "watch",
+      "detail": "毎朝 07:00 JST · 次回予定 2026-12-07T07:00:00+09:00（モック）",
+      "progressPct": null,
+      "schedule": {
+        "timezoneId": "Asia/Tokyo",
+        "localHour": 7,
+        "localMinute": 0
+      },
+      "updatedAt": "2026-12-06T07:00:00.000Z",
+      "actions": {
+        "canOpenOrigin": true,
+        "canPause": true,
+        "canRetire": true
+      }
+    },
+    {
+      "id": "proj-approval-stay-booking",
+      "kind": "APPROVAL",
+      "isMockProjection": true,
+      "authoritativeTaskId": "01941234-0000-7000-8000-000000000102",
+      "authoritativeRunId": "01941234-0000-7000-8000-000000000202",
+      "authoritativeApprovalId": "01941234-0000-7000-8000-000000000401",
+      "spaceId": "space-hokuriku",
+      "channelId": "ch-stay",
+      "chatId": null,
+      "title": "金沢ホテル仮予約リクエストの送信確認",
+      "backendState": "WAITING_APPROVAL",
+      "uiStatus": "approval",
+      "riskClass": "external_irreversible",
+      "toolKey": "connector.hotel_inquiry",
+      "requestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "goalRevision": "2",
+      "recordVersion": "1",
+      "expiresAt": "2026-12-06T12:00:00.000Z",
+      "detail": "外部サイトへの予約照会送信前にオーナー承認が必要です（モック）",
+      "safeSummary": "対象: サンプル宿（金沢駅西・屋内駐車場）\n日程: 2026-12-30〜12-31 / 1室2名\n注意: モックであり実際の予約・課金は発生しません。",
+      "updatedAt": "2026-12-06T10:24:00.000Z",
+      "actions": {
+        "canOpenOrigin": true,
+        "canApprove": true,
+        "canReject": true
+      }
+    },
+    {
+      "id": "proj-unknown-effect-reconcile",
+      "kind": "RUN",
+      "isMockProjection": true,
+      "authoritativeTaskId": "01941234-0000-7000-8000-000000000103",
+      "authoritativeRunId": "01941234-0000-7000-8000-000000000203",
+      "spaceId": "space-dev",
+      "channelId": "ch-dev-main",
+      "chatId": null,
+      "title": "外部PR作成の状態再照合待ち (UNKNOWN)",
+      "backendState": "WAITING_RECONCILIATION",
+      "uiStatus": "unknown",
+      "detail": "応答タイムアウトにより副作用結果が不明です。自動再試行せず再照合が必要です。",
+      "progressPct": null,
+      "updatedAt": "2026-12-06T14:25:00.000Z",
+      "actions": {
+        "canOpenOrigin": true,
+        "canCancel": true,
+        "canAutoRetry": false
+      }
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art-hokuriku-plan-md",
+      "spaceId": "space-hokuriku",
+      "channelId": "ch-main",
+      "chatId": null,
+      "fileName": "北陸雪道ドライブ計画_案.md",
+      "format": "md",
+      "mimeType": "text/markdown",
+      "byteSize": 318,
+      "verificationStatus": "MOCK_SAMPLE",
+      "previewText": "# 北陸・雪道ドライブ計画（サンプル）\n\n- 期間: 12/29〜1/3（仮）\n- チャンネル: メイン / ルート・旅程 / 雪・道路状況 / 宿泊先・予算\n- 注意: 実際の天気予報・道路規制・宿泊予約ではありません。"
+    },
+    {
+      "id": "art-v8-mapping-summary",
+      "spaceId": "space-dev",
+      "channelId": "ch-dev-main",
+      "chatId": null,
+      "fileName": "v8_contract_notes.md",
+      "format": "md",
+      "mimeType": "text/markdown",
+      "byteSize": 204,
+      "verificationStatus": "MOCK_SAMPLE",
+      "previewText": "# V8 Contract Notes\n\n- Space != security workspace_id\n- Trusted Shell owns Auth / Approval / Stop / Safe-Start."
+    }
+  ]
+}

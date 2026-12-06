@@ -1,0 +1,126 @@
+{
+  "schemaVersion": "1.0",
+  "fixtureId": "history_stress_spec",
+  "description": "Deterministic generator specification for 100 and 10,000 variable-height messages (Japanese/English/Markdown/code/table) and 50 updates/s streaming stress benchmark across React and egui PoCs.",
+  "prng": {
+    "algorithm": "splitmix64",
+    "seed": 20261206,
+    "mask64": "0xffffffffffffffff"
+  },
+  "presets": [
+    {
+      "name": "stress_100",
+      "messageCount": 100,
+      "channelId": "ch-stress-100",
+      "purpose": "Smoke parity, layout stability, IME/selection & basic scroll-anchor verification"
+    },
+    {
+      "name": "stress_10000",
+      "messageCount": 10000,
+      "channelId": "ch-stress-10000",
+      "purpose": "P05/P06 virtualized variable-height list frame p95 <= 16.7ms @ 60Hz & memory footprint"
+    }
+  ],
+  "messageGenerationRules": {
+    "idFormat": "msg-stress-{index:05d}",
+    "rolePattern": "alternate_with_bursts",
+    "userAuthor": "あなた",
+    "assistantAuthor": "aiagent",
+    "baseTimestampUtc": "2026-12-06T00:00:00.000Z",
+    "stepSecondsBetweenMessages": 17,
+    "heightClasses": [
+      {
+        "kind": "short_ja",
+        "weight": 25,
+        "approxLines": 1,
+        "templates": [
+          "金沢駅周辺の雪道状況と駐車場の空き予定を整理して。",
+          "この分岐スレッドでタイヤチェーンの適合サイズだけ確認しよう。",
+          "了解しました。次の確認ステップへ進みます。",
+          "承認待ちの一覧からタイムアウトした項目を除外しないで表示して。"
+        ]
+      },
+      {
+        "kind": "short_en",
+        "weight": 15,
+        "approxLines": 2,
+        "templates": [
+          "Check task state reconciliation after SSE reconnect with Last-Event-ID.",
+          "Ensure Workspace ID remains isolated from UX Space grouping in all projections.",
+          "Verify variable-height prefix-sum cache invalidation on viewport resize."
+        ]
+      },
+      {
+        "kind": "long_markdown_ja",
+        "weight": 25,
+        "approxLines": 10,
+        "templates": [
+          "### 北陸ドライブ検討メモ #{seq}\n\n1. **安全優先**: 予防的通行止めが出た場合は金沢・富山で延泊に切り替える。\n2. **ルート比較**: 上信越道経由と関越・北陸道経由の気象リスクを確認。\n3. **確認事項**:\n   - スタッドレスタイヤ製造年と残溝\n   - 立体駐車場の高さ制限 (`1.55m` / `2.1m`)\n   - 非常用バッテリーと毛布の積載\n\n参考リンク: [道路情報サンプル](https://example.invalid/road/{seq})",
+          "### 契約・セキュリティ棚卸し #{seq}\n\n- **認証**: Cookie セッション + `X-CSRF-Token` + `Same-Origin` 検証\n- **承認**: `requestSha256` と `recordVersion` による楽観ロック\n- **停止**: GUI 異常時も `device-client` 側の `stop_local` で独立停止可能\n\n> 注意: 表示用 IR は権威状態を持たず、常に Server Projection を正本とする。"
+        ]
+      },
+      {
+        "kind": "fenced_code_block",
+        "weight": 20,
+        "approxLines": 14,
+        "templates": [
+          "実装比較スニペット #{seq}:\n```rust\npub struct HeightIndex {\n    offsets: Vec<f32>,\n    widths_hash: u64,\n}\nimpl HeightIndex {\n    pub fn visible_range(&self, scroll_y: f32, viewport_h: f32) -> std::ops::Range<usize> {\n        let start = self.offsets.partition_point(|&y| y < scroll_y).saturating_sub(1);\n        let end = self.offsets.partition_point(|&y| y < scroll_y + viewport_h);\n        start..end.min(self.offsets.len())\n    }\n}\n```",
+          "Python/TS 境界例 #{seq}:\n```python\ndef project_run_status(state: str, cancel_requested: bool) -> str:\n    if state == \"WAITING_RECONCILIATION\":\n        return \"unknown\"\n    if cancel_requested and state in (\"RUNNING\", \"CLAIMED\"):\n        return \"cancelling\"\n    return state.lower()\n```"
+        ]
+      },
+      {
+        "kind": "markdown_table",
+        "weight": 15,
+        "approxLines": 12,
+        "templates": [
+          "比較表 #{seq}:\n| 項目 | React DOM | egui Native | 判定方針 |\n|---|---|---|---|\n| CJK IME | ブラウザ標準 | 要変換位置検証 | CUI-T15 |\n| 可変長10k | 仮想リスト必須 | prefix-sum cache | P05 <= 16.7ms |\n| 承認UI | Protected Chrome | Protected Chrome | CUI-T05 |\n| Fallback | 常時利用可能 | Web/React維持 | V8-T15 |"
+        ]
+      }
+    ],
+    "attachmentAndCardInjections": {
+      "everyNthThreadCard": 40,
+      "everyNthChannelCard": 75,
+      "everyNthMarkdownLink": 20
+    }
+  },
+  "streamProfile": {
+    "targetMessageId": "msg-stress-stream-active",
+    "updatesPerSecond": 50,
+    "intervalMs": 20,
+    "durationSeconds": 10,
+    "totalEmittedDeltas": 500,
+    "deltaTokenCycle": [
+      "北陸ルートの",
+      "積雪・通行止め情報を",
+      "整理しています。",
+      "\n- 区間: 金沢 → 白川郷",
+      " (冬用タイヤ規制想定)\n",
+      "```text\nstatus=PROVISIONAL\nseq={seq}\n```\n"
+    ],
+    "clientBackpressureExpectation": {
+      "maxPerSurfaceRenderHz": 10,
+      "maxGlobalQueuedRecords": 32,
+      "maxGlobalAcceptedUpdatesPerSec": 30,
+      "coalesceProvisionalDeltas": true,
+      "mustNotDropAuthoritativeFinalState": true
+    },
+    "interactionInvariantsDuringStream": {
+      "preserveScrollAnchorWhenUserScrolledUp": true,
+      "preserveTextSelectionRange": true,
+      "preserveImeCompositionPreedit": true,
+      "trustedStopButtonRemainsResponsive": true
+    }
+  },
+  "measurementRequirements": {
+    "minRunsPerPreset": 5,
+    "reportMetrics": [
+      "median_frame_ms",
+      "p95_frame_ms",
+      "max_frame_ms",
+      "private_working_set_mib",
+      "idle_cpu_pct",
+      "scroll_anchor_drift_px",
+      "dropped_ime_compositions"
+    ]
+  }
+}
