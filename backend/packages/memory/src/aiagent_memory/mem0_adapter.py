@@ -27,6 +27,7 @@ from typing import Any, Literal, Protocol
 
 from aiagent_context.models import SafeStop, Scope, forbid_secrets, utc_instant
 
+from .managed_mem0 import ProductionMem0ActivationContext, evaluate_conditional_production_activation
 from .retrieval import MemoryRecord, SemanticCandidate
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -42,16 +43,16 @@ def semantic_memory_availability_decision(
     *,
     profile: str | None = None,
     enabled: bool | None = None,
+    production_ctx: ProductionMem0ActivationContext | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed availability gate: default-off and hard-off in production."""
+    """Fail-closed availability gate: default-off; production requires explicit opt-in + all 16 verified preconditions (R3-5)."""
     eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if enabled is None:
         enabled = os.environ.get("AIAGENT_MEMORY_SEMANTIC_ENABLED", "0").strip().lower() in _TRUTHY
-    if not enabled:
-        return False, "MEMORY_SEMANTIC_DISABLED"
-    if eff_profile == "production":
-        return False, "MEMORY_SEMANTIC_PRODUCTION_DISABLED"
-    return True, "OK"
+    ok, reason, _missing = evaluate_conditional_production_activation(
+        profile=eff_profile, enabled=enabled, ctx=production_ctx
+    )
+    return ok, reason
 
 
 def _isolated_mem0_dir() -> str:

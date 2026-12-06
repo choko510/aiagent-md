@@ -263,24 +263,101 @@ class RuntimeWorker:
         assert row is not None
         return str(row["profile_code"])
 
+    def _settle_bound_persistent_goal(self, claim: control.Claim, terminal_status: str) -> None:
+        """Automatically settles any persistent_goal bound to claim.task_id upon terminal Run completion (R3-1)."""
+        try:
+            with self.db.tx() as c:
+                g = c.execute(
+                    """
+                    SELECT id::text, state, lease_token, reserved_micro_usd
+                      FROM agent.persistent_goals
+                     WHERE tenant_id = %s::uuid AND active_task_id = %s
+                     FOR UPDATE
+                    """,
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if g is None:
+                    return
+                # Respect least-privilege DB grants for aiagent_runtime (never widen cost_usage_records privileges)
+                actual_spend = max(0, int(g["reserved_micro_usd"]))
+                settlement_key = f"run:{claim.run_id}:{terminal_status}"
+                ins = c.execute(
+                    """
+                    INSERT INTO agent.persistent_goal_settlements (
+                      tenant_id, goal_id, settlement_key, task_id, lease_token,
+                      released_reservation_micro_usd, actual_spend_micro_usd
+                    ) VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_id, goal_id, settlement_key) DO NOTHING
+                    RETURNING settlement_key
+                    """,
+                    (
+                        claim.tenant_id,
+                        str(g["id"]),
+                        settlement_key,
+                        claim.task_id,
+                        max(1, int(g["lease_token"])),
+                        max(0, int(g["reserved_micro_usd"])),
+                        max(0, actual_spend),
+                    ),
+                ).fetchone()
+                if ins is None:
+                    return
+                was_cancelled = str(g["state"]) == "cancelled"
+                progress_delta = 0.25 if (terminal_status == "SUCCEEDED" and not was_cancelled) else 0.0
+                c.execute(
+                    """
+                    UPDATE agent.persistent_goals
+                       SET active_task_id = NULL,
+                           lease_expires_at = NULL,
+                           reserved_micro_usd = 0,
+                           spent_micro_usd = spent_micro_usd + %s,
+                           progress = CASE WHEN %s THEN progress ELSE LEAST(1.0, progress + %s) END,
+                           completed_cycles = completed_cycles + 1,
+                           state = CASE
+                             WHEN %s THEN 'cancelled'
+                             WHEN progress + %s >= 1.0 THEN 'completed'
+                             ELSE state
+                           END,
+                           updated_at = now()
+                     WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (
+                        max(0, actual_spend),
+                        was_cancelled,
+                        progress_delta,
+                        was_cancelled,
+                        progress_delta,
+                        claim.tenant_id,
+                        str(g["id"]),
+                    ),
+                )
+        except Exception:
+            log(logger, logging.WARNING, "bound persistent goal auto-settlement skipped", task_id=claim.task_id)
+
     def _finish(self, claim: control.Claim, o: SegmentOutcome, last_attempt: bool = False) -> str:
         fault("worker_before_finish")
         try:
             if o.status == "FINAL":
-                return control.finish_segment(self.db, claim, "SUCCEEDED", result_text=o.text)
+                res = control.finish_segment(self.db, claim, "SUCCEEDED", result_text=o.text)
+                self._settle_bound_persistent_goal(claim, "SUCCEEDED")
+                return res
             if o.status == "AWAITING_APPROVAL":
                 return control.finish_segment(self.db, claim, "WAITING_APPROVAL")
             if o.status == "UNKNOWN_EFFECT":
                 return control.finish_segment(self.db, claim, "WAITING_RECONCILIATION", error_code="UNKNOWN_EFFECT")
             if o.status == "CANCELLED":
-                return control.finish_segment(self.db, claim, "CANCELLED")
+                res = control.finish_segment(self.db, claim, "CANCELLED")
+                self._settle_bound_persistent_goal(claim, "CANCELLED")
+                return res
             if o.status == "PAUSED":
                 return control.finish_segment(self.db, claim, "PAUSED")
             if o.status == "REVOKED":
                 state = control.settle_stopped(self.db, claim.tenant_id, claim.run_id, revoked=True)
                 return "RETRY" if state == "SCOPE_RESTORED" else state
             if o.status == "BUDGET":
-                return control.finish_segment(self.db, claim, "BUDGET_EXHAUSTED", error_code="BUDGET_EXHAUSTED")
+                res = control.finish_segment(self.db, claim, "BUDGET_EXHAUSTED", error_code="BUDGET_EXHAUSTED")
+                self._settle_bound_persistent_goal(claim, "BUDGET_EXHAUSTED")
+                return res
             if o.status == "STALEGOAL":
                 control.release(self.db, claim)
                 return "STALE_GOAL"

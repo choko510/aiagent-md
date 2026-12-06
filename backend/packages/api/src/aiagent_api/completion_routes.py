@@ -23,6 +23,12 @@ from aiagent_memory.feedback_learning import (
     FeedbackScope,
     PostgresFeedbackLearningStore,
 )
+from aiagent_memory.managed_mem0 import (
+    HybridMemoryRetriever,
+    ManagedMem0Extractor,
+    MemoryPolicyMode,
+    RetrievalItem,
+)
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -83,6 +89,25 @@ class TelegramPairIn(BaseModel):
     chat_id: int
     nonce: str = Field(min_length=8, max_length=128)
     token: str = Field(min_length=16, max_length=128)
+
+
+class ManagedMemoryExtractIn(BaseModel):
+    scope: FeedbackScope = FeedbackScope.USER
+    scope_id: str | None = None
+    source_ref: str = Field(min_length=1, max_length=256)
+    source_revision: int = Field(default=1, ge=1)
+    consent_granted: bool = False
+    trusted_source: bool = True
+    mode: MemoryPolicyMode = MemoryPolicyMode.EXTRACT_CANDIDATES
+    explicit_human_approved: bool = False
+    facts: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+
+
+class ManagedMemoryRetrieveIn(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
+    query_entities: list[str] = Field(default_factory=list, max_length=16)
+    top_k: int = Field(default=5, ge=1, le=20)
+    max_tokens: int = Field(default=512, ge=32, le=4096)
 
 
 class TelegramInboundIn(BaseModel):
@@ -444,5 +469,100 @@ def build_completion_router(
                 raise HTTPException(status_code=exc.http, detail=exc.code) from exc
             return {"executed": True, "kind": "cancel", "result": res}
         raise HTTPException(status_code=400, detail="unsupported telegram command")
+
+    @router.post("/v1/memory/managed/extract")
+    async def managed_memory_extract(body: ManagedMemoryExtractIn, sc: S) -> dict[str, Any]:
+        target_scope_id = body.scope_id or (
+            str(sc.user_id) if body.scope == FeedbackScope.USER else str(sc.workspace_id)
+        )
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            fb_store = PostgresFeedbackLearningStore(conn)
+            try:
+                fb_store.validate_scope_ownership(
+                    tenant_id=str(sc.tenant_id),
+                    owner_user_id=str(sc.user_id),
+                    workspace_id=str(sc.workspace_id),
+                    scope=body.scope,
+                    scope_id=target_scope_id,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            existing = fb_store.resolve_deterministic(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                scopes={FeedbackScope.USER: str(sc.user_id), FeedbackScope.WORKSPACE: str(sc.workspace_id)},
+            )
+            extractor = ManagedMem0Extractor(mode=body.mode)
+            candidates = extractor.extract_candidates(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                scope=body.scope,
+                scope_id=target_scope_id,
+                source_ref=body.source_ref,
+                source_revision=body.source_revision,
+                consent_granted=body.consent_granted,
+                trusted_source=body.trusted_source,
+                raw_facts=body.facts,
+                existing_entries=existing,
+            )
+            saved = extractor.apply_consented_candidates_to_pg(
+                conn=conn,
+                candidates=candidates,
+                explicit_human_approved=body.explicit_human_approved,
+            )
+        return {
+            "candidateCount": len(candidates),
+            "savedCount": len(saved),
+            "candidates": [
+                {
+                    "key": c.key,
+                    "kind": c.kind.value,
+                    "op": c.proposed_op.value,
+                    "rejectedReason": c.rejection_reason,
+                }
+                for c in candidates
+            ],
+            "savedKeys": [e.key for e in saved],
+        }
+
+    @router.post("/v1/memory/managed/retrieve")
+    async def managed_memory_retrieve(body: ManagedMemoryRetrieveIn, sc: S) -> dict[str, Any]:
+        with get_db().tx(tenant=sc.tenant_id) as conn:
+            resolved = PostgresFeedbackLearningStore(conn).resolve_deterministic(
+                tenant_id=str(sc.tenant_id),
+                owner_user_id=str(sc.user_id),
+                workspace_id=str(sc.workspace_id),
+                scopes={FeedbackScope.USER: str(sc.user_id), FeedbackScope.WORKSPACE: str(sc.workspace_id)},
+            )
+        items = [
+            RetrievalItem(
+                entry_id=e.entry_id,
+                key=e.key,
+                value=e.value,
+                scope=e.scope,
+                intent=e.intent,
+                version=e.version,
+                score=0.0,
+                explicit_preference=(e.intent == FeedbackIntent.PREFERENCE),
+                active=e.active,
+            )
+            for e in resolved.values()
+        ]
+        ranked, fallback = HybridMemoryRetriever().retrieve(
+            query=body.query,
+            query_entities=tuple(body.query_entities),
+            canonical_items=items,
+            top_k=body.top_k,
+            max_tokens=body.max_tokens,
+        )
+        return {
+            "usedKeywordFallback": fallback,
+            "items": [
+                {"entryId": i.entry_id, "key": i.key, "value": i.value, "score": i.score, "scope": i.scope.value}
+                for i in ranked
+            ],
+        }
 
     return router
