@@ -1009,14 +1009,18 @@ def _run_dev_e2e_pg(
         assert cyc["taskId"] == task_id
         assert cyc["runId"] == run_id
         assert cyc["roundNumber"] == 2
-        assert len(cyc["reviews"]) == 3
+        reviews = cyc["reviews"]
+        assert len(reviews) == 3
+        assert {r["reviewer_role"] for r in reviews} == {"functional", "security", "ui-e2e"}
+        assert all(r["target_sha"] == final_head for r in reviews)
+        assert all(r["passed"] is True for r in reviews)
 
         task_resp = client.get(f"/v1/tasks/{task_id}", headers=hdr)
         assert task_resp.status_code == 200, task_resp.text
         task_body = task_resp.json()
         assert task_body["id"] == task_id
         assert task_body["profile"] == "development"
-        assert task_body["state"] == "WAITING_APPROVAL"
+        assert task_body["state"] == "WAITING_INPUT"
         assert task_body["run"]["state"] == "WAITING_APPROVAL"
 
         # Step E: Verify production hard-off remains strictly enforced
