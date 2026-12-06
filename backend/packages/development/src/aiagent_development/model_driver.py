@@ -92,6 +92,7 @@ class DevelopmentExecutionBoundary:
     build_argv: tuple[str, ...] = ("python3", "-m", "py_compile")
     test_argv: tuple[str, ...] = ("python3", "-m", "unittest", "discover", "-s", "tests")
     toolchain_digest: str | None = None
+    cycle_store_db: Database | None = None
 
 
 BoundaryFactory = Callable[[control.Claim, ProjectScope, dict[str, Any]], DevelopmentExecutionBoundary]
@@ -590,14 +591,15 @@ class DevelopmentCycleRunner:
             worker_ref=claim.worker_ref,
         )
 
+        store_db = boundary.cycle_store_db or self._db
         workflow = DevelopmentWorkflow(
-            runs=PostgresRunAuthority(self._db),
+            runs=PostgresRunAuthority(store_db),
             reviewers=boundary.review_attestation,
-            workspaces=PostgresWorkspacePort(self._db),
+            workspaces=PostgresWorkspacePort(store_db),
             gateway=boundary.gateway_auth,
             sandbox=boundary.sandbox_port,
             git=boundary.git_port,
-            store=PostgresCycleStore(self._db),
+            store=PostgresCycleStore(store_db),
         )
         model_gw = getattr(self._gateways, "model", self._gateways)
         reviewers = build_model_gateway_reviewers(

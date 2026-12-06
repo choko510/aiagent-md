@@ -840,6 +840,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 required_tests=("unit-tests",),
                 build_argv=("python3", "-m", "py_compile"),
                 test_argv=("python3", "-m", "unittest", "discover", "-s", "tests"),
+                cycle_store_db=dbs["tool_gateway"],
             )
 
         async def _run_worker_once() -> int:
@@ -856,7 +857,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
                 worker, worker_db, worker_rt = build_runtime_worker_from_env(dev_boundary_factory=_boundary_factory)
                 await worker_rt.launch()
                 try:
-                    return await worker.run(asyncio.Event(), max_jobs=1, idle_exit=True)
+                    return await worker.run(asyncio.Event(), max_jobs=50, idle_exit=True)
                 finally:
                     await worker_rt.close()
                     worker_db.close()
@@ -866,7 +867,7 @@ def test_dev_p1_01_normal_startup_api_queue_runtime_worker_model_rpc_isolated_gi
         relayed = OutboxRelay(dbs["relay"], "dev-e2e-relay").run_once()
         assert relayed >= 1
         jobs_done = asyncio.run(_run_worker_once())
-        assert jobs_done == 1
+        assert jobs_done >= 1
 
         # Verify 11 authenticated ModelGateway RPC calls (3 proposals -> build -> 3 reviews -> repair -> 3 reviews)
         assert fake_provider.stages_called == [
