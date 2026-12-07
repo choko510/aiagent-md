@@ -336,17 +336,18 @@ def evaluate_features(
             }
         )
 
-    sem_ok, sem_reason = config.semantic_memory_availability_decision(profile=profile)
+    sem_ok, sem_reason = config.semantic_memory_availability_decision(profile=profile, env=eff_env)
+    sem_state = "READY_CONDITIONAL_PRODUCTION" if (sem_ok and is_prod) else ("READY_DEV" if sem_ok else "DISABLED")
     add(
         "semantic_memory",
         enabled=sem_ok,
-        state="READY_DEV" if sem_ok else "DISABLED",
+        state=sem_state,
         reason=sem_reason,
-        production_allowed=False,
+        production_allowed=(sem_ok and is_prod),
         env_flag="AIAGENT_MEMORY_SEMANTIC_ENABLED",
     )
 
-    auto_ok, auto_reason = config.semantic_autosave_availability_decision(profile=profile)
+    auto_ok, auto_reason = config.semantic_autosave_availability_decision(profile=profile, env=eff_env)
     add(
         "semantic_autosave",
         enabled=auto_ok,
@@ -1028,9 +1029,11 @@ def start_services(
 
     if is_prod:
         verify_production_preflight(paths, env=eff_env, owner_dsn=owner_dsn)
-        # Ensure production hard-offs are never overridden via compose env.
+        # Ensure production hard-offs are never overridden via compose env (R6-A A-05: semantic_memory is conditional on opt-in + verified preconditions).
+        sem_ok, _ = config.semantic_memory_availability_decision(profile=prof, env=eff_env)
+        if not sem_ok:
+            eff_env["AIAGENT_MEMORY_SEMANTIC_ENABLED"] = "0"
         for hard_off in (
-            "AIAGENT_MEMORY_SEMANTIC_ENABLED",
             "AIAGENT_MEMORY_AUTOSAVE_ENABLED",
             "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED",
             "AIAGENT_EVENT_INGESTION_ENABLED",

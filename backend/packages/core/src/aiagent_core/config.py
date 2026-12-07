@@ -163,13 +163,14 @@ def _decode_key_bytes(raw: str) -> bytes | None:
     return None
 
 
-def _has_valid_32byte_encryption_key() -> bool:
-    raw = os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEY", "").strip()
+def _has_valid_32byte_encryption_key(env: dict[str, str] | None = None) -> bool:
+    e = env if env is not None else os.environ
+    raw = e.get("AIAGENT_CONTEXT_ARTIFACT_KEY", "").strip()
     if raw:
         return _decode_key_bytes(raw) is not None
-    keys_raw = os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS", "").strip()
+    keys_raw = e.get("AIAGENT_CONTEXT_ARTIFACT_KEYS", "").strip()
     if not keys_raw:
-        keys_file = os.environ.get("AIAGENT_CONTEXT_ARTIFACT_KEYS_FILE", "").strip()
+        keys_file = e.get("AIAGENT_CONTEXT_ARTIFACT_KEYS_FILE", "").strip()
         if keys_file and os.path.isfile(keys_file):
             try:
                 keys_raw = Path(keys_file).read_text(encoding="utf-8").strip()
@@ -180,13 +181,21 @@ def _has_valid_32byte_encryption_key() -> bool:
     return any(_decode_key_bytes(part) is not None for part in keys_raw.split(",") if part.strip())
 
 
-def _is_valid_isolation_attestation() -> bool:
+def _is_valid_isolation_attestation(env: dict[str, str] | None = None) -> bool:
+    import json
     from datetime import UTC, datetime
 
-    att_path = os.environ.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
+    e = env if env is not None else os.environ
+    att_path = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
     if not att_path or not os.path.isfile(att_path):
         return False
-    att = isolation_attestation()
+    try:
+        with open(att_path, encoding="utf-8") as f:
+            att = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(att, dict):
+        return False
     if not att:
         return False
     if not all(att.get(k) is True for k in REQUIRED_ATTESTATION):
@@ -206,22 +215,23 @@ def _is_valid_isolation_attestation() -> bool:
     return True
 
 
-def verify_mem0_production_preconditions() -> tuple[bool, tuple[str, ...]]:
-    """Derives Mem0 production activation preconditions from server environment & canonical attestation (R5-1)."""
+def verify_mem0_production_preconditions(env: dict[str, str] | None = None) -> tuple[bool, tuple[str, ...]]:
+    """Derives Mem0 production activation preconditions from server environment & canonical attestation (R5-1/R6-A)."""
+    e = env if env is not None else os.environ
     missing: list[str] = []
-    if os.environ.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
+    if e.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
         missing.append("operator_opt_in")
-    if not _is_valid_isolation_attestation():
+    if not _is_valid_isolation_attestation(env):
         missing.append("kvm_isolation_attestation")
-    if os.environ.get("MEM0_TELEMETRY", "false").strip().lower() not in {"false", "0", "off", "no"}:
+    if e.get("MEM0_TELEMETRY", "false").strip().lower() not in {"false", "0", "off", "no"}:
         missing.append("telemetry_disabled")
-    if not _has_valid_32byte_encryption_key():
+    if not _has_valid_32byte_encryption_key(env):
         missing.append("encryption_key_configured")
-    if not _is_valid_http_endpoint(os.environ.get("AIAGENT_SENTINEL_ENDPOINT", "")):
+    if not _is_valid_http_endpoint(e.get("AIAGENT_SENTINEL_ENDPOINT", "")):
         missing.append("sentinel_egress_enabled")
-    if not _is_valid_http_endpoint(os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "")):
+    if not _is_valid_http_endpoint(e.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "")):
         missing.append("model_gateway_configured")
-    budget_raw = os.environ.get("AIAGENT_RUN_MAX_MICRO_USD", "").strip()
+    budget_raw = e.get("AIAGENT_RUN_MAX_MICRO_USD", "").strip()
     try:
         budget_ok = int(budget_raw) > 0
     except ValueError:
@@ -235,17 +245,19 @@ def semantic_memory_availability_decision(
     *,
     profile: str | None = None,
     enabled: bool | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Unified fail-closed gate for Mem0 semantic memory: default-off; conditional production activation via server preconditions (R4-5)."""
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
+    """Unified fail-closed gate for Mem0 semantic memory: default-off; conditional production activation via server preconditions (R6-A)."""
+    e = env if env is not None else os.environ
+    eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "production")).strip().lower()
     if enabled is None:
-        enabled = os.environ.get("AIAGENT_MEMORY_SEMANTIC_ENABLED", "0").strip().lower() in _TRUTHY
+        enabled = e.get("AIAGENT_MEMORY_SEMANTIC_ENABLED", "0").strip().lower() in _TRUTHY
     if not enabled:
         return False, "MEMORY_SEMANTIC_DISABLED"
     if eff_profile == "production":
-        if os.environ.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
+        if e.get("AIAGENT_MEMORY_PRODUCTION_OPT_IN", "0").strip().lower() not in _TRUTHY:
             return False, "MEMORY_SEMANTIC_PRODUCTION_DISABLED"
-        ok, _missing = verify_mem0_production_preconditions()
+        ok, _missing = verify_mem0_production_preconditions(env=env)
         if not ok:
             return False, "MEMORY_SEMANTIC_PRODUCTION_PRECONDITIONS_UNMET"
         return True, "OK_CONDITIONAL_PRODUCTION"
@@ -256,13 +268,15 @@ def memory_extraction_availability_decision(
     *,
     profile: str | None = None,
     enabled: bool | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Independent per-feature gate for Managed Mem0 Candidate Extraction (R4-5)."""
-    sem_ok, sem_reason = semantic_memory_availability_decision(profile=profile)
+    """Independent per-feature gate for Managed Mem0 Candidate Extraction (R6-A)."""
+    e = env if env is not None else os.environ
+    sem_ok, sem_reason = semantic_memory_availability_decision(profile=profile, env=env)
     if not sem_ok:
         return False, sem_reason
     if enabled is None:
-        enabled = os.environ.get("AIAGENT_MEMORY_EXTRACTION_ENABLED", "0").strip().lower() in _TRUTHY
+        enabled = e.get("AIAGENT_MEMORY_EXTRACTION_ENABLED", "0").strip().lower() in _TRUTHY
     if not enabled:
         return False, "MEMORY_EXTRACTION_DISABLED"
     return True, "OK"
@@ -272,13 +286,18 @@ def semantic_autosave_availability_decision(
     *,
     profile: str | None = None,
     enabled: bool | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Auto-save for semantic memory is default-off and hard-off in production."""
-    sem_ok, sem_reason = semantic_memory_availability_decision(profile=profile)
+    """Auto-save for semantic memory is default-off and hard-off in production (R6-A A-05)."""
+    e = env if env is not None else os.environ
+    sem_ok, sem_reason = semantic_memory_availability_decision(profile=profile, env=env)
     if not sem_ok:
         return False, sem_reason
+    eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "production")).strip().lower()
+    if eff_profile == "production":
+        return False, "MEMORY_AUTOSAVE_PRODUCTION_DISABLED"
     if enabled is None:
-        enabled = os.environ.get("AIAGENT_MEMORY_AUTOSAVE_ENABLED", "0").strip().lower() in _TRUTHY
+        enabled = e.get("AIAGENT_MEMORY_AUTOSAVE_ENABLED", "0").strip().lower() in _TRUTHY
     if not enabled:
         return False, "MEMORY_AUTOSAVE_DISABLED"
     return True, "OK"

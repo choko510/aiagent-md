@@ -218,7 +218,8 @@ class Scheduler:
             """
             SELECT id, tenant_id, owner_user_id, workspace_id, objective,
                    budget_micro_usd, reserved_micro_usd, spent_micro_usd,
-                   progress, revision, deadline_at, completed_cycles
+                   progress, revision, deadline_at, completed_cycles,
+                   goal_kind, eval_interval_seconds
               FROM agent.persistent_goals
              WHERE state = 'active'
                AND active_task_id IS NULL
@@ -251,12 +252,19 @@ class Scheduler:
                     (g["tenant_id"], g["id"]),
                 )
                 continue
-            if int(g["spent_micro_usd"]) + int(g["reserved_micro_usd"]) >= int(g["budget_micro_usd"]):
+            remaining_micro_usd = int(g["budget_micro_usd"]) - int(g["spent_micro_usd"]) - int(g["reserved_micro_usd"])
+            if remaining_micro_usd <= 0:
                 c.execute(
                     "UPDATE agent.persistent_goals SET state='sleeping_budget', lease_expires_at=NULL, updated_at=now() WHERE tenant_id=%s AND id=%s",
                     (g["tenant_id"], g["id"]),
                 )
                 continue
+            reservation_id = uuid7()
+            interval_s = (
+                int(g["eval_interval_seconds"])
+                if g["eval_interval_seconds"] is not None
+                else (300 if g["goal_kind"] == "periodic" else 60)
+            )
             out = create_task_tx(
                 c,
                 tenant_id=tid,
@@ -265,19 +273,32 @@ class Scheduler:
                 goal=str(g["objective"]),
                 actor={"type": "service", "id": "scheduler"},
                 trigger_key=f"goal:{gid}:cycle:{int(g['completed_cycles']) + 1}:r{int(g['revision'])}",
+                max_cost_micro_usd=remaining_micro_usd,
             )
             c.execute(
                 """
                 UPDATE agent.persistent_goals
                    SET active_task_id = %s,
+                       active_reservation_id = %s::uuid,
+                       active_reservation_micro_usd = %s,
+                       active_goal_revision = revision,
+                       reserved_micro_usd = reserved_micro_usd + %s,
                        lease_owner = 'scheduler',
                        lease_token = lease_token + 1,
                        lease_expires_at = now() + interval '60 seconds',
-                       next_eval_at = now() + interval '60 seconds',
+                       next_eval_at = now() + make_interval(secs => %s),
                        updated_at = now()
                  WHERE tenant_id = %s AND id = %s
                 """,
-                (out["taskId"], g["tenant_id"], g["id"]),
+                (
+                    out["taskId"],
+                    reservation_id,
+                    remaining_micro_usd,
+                    remaining_micro_usd,
+                    interval_s,
+                    g["tenant_id"],
+                    g["id"],
+                ),
             )
             fired.append(Fired(gid, now, out["taskId"]))
 

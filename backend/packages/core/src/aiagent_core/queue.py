@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from .db import Database, Row
 
-QUEUES = frozenset({"run"})
+QUEUES = frozenset({"run", "memory_extract"})
 MAX_PAYLOAD = 8192
 
 
@@ -64,7 +64,17 @@ def enqueue(
     priority: int = 0,
 ) -> int | None:
     """Insert unless (queue, dedupe_key) exists. Returns the new job id or None for a duplicate."""
+    import os
+
     _check(queue, payload)
+    max_pending_raw = os.environ.get("AIAGENT_QUEUE_MAX_PENDING", "").strip()
+    if max_pending_raw.isdigit() and int(max_pending_raw) > 0:
+        cnt_row = c.execute(
+            "SELECT count(*) AS n FROM queue.jobs WHERE queue_name=%s AND status IN ('READY', 'CLAIMED')",
+            (queue,),
+        ).fetchone()
+        if cnt_row is not None and int(cnt_row["n"]) >= int(max_pending_raw):
+            raise QueueError("QUEUE_BACKPRESSURE_LIMIT_EXCEEDED")
     row = c.execute(
         "INSERT INTO queue.jobs(queue_name, tenant_id, dedupe_key, payload, payload_sha256, max_attempts, priority,"
         " run_after) SELECT %s,%s,%s,%s,%s, q.max_attempts, %s, now() + make_interval(secs => %s)"

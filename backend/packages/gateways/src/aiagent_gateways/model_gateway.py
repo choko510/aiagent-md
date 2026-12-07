@@ -602,8 +602,18 @@ class ModelGateway:
                 return "CAPABILITY"
         return None
 
-    def _cost_budget_exceeded(self, c: Any, req: SealedModelRequest, route: Route, est_tokens: int) -> bool:
-        if self.run_micro_usd_limit is None and self.daily_micro_usd_limit is None:
+    def _cost_budget_exceeded(
+        self,
+        c: Any,
+        req: SealedModelRequest,
+        route: Route,
+        est_tokens: int,
+        *,
+        run_max_cost_micro_usd: int | None = None,
+    ) -> bool:
+        limits = [x for x in (self.run_micro_usd_limit, run_max_cost_micro_usd) if x is not None]
+        effective_run_limit = min(limits) if limits else None
+        if effective_run_limit is None and self.daily_micro_usd_limit is None:
             return False
         rate = self.catalog.resolve_rate(req.model, route, self.route_rates)
         if rate is None:
@@ -626,14 +636,14 @@ class ModelGateway:
                     total += r_rate.estimate_micro_usd(int(r["tokens_reserved"] or 0), 0) or 0
             return total
 
-        if self.run_micro_usd_limit is not None:
+        if effective_run_limit is not None:
             run_rows = c.execute(
                 "SELECT model_key, provider_key, status_code, usage_quality,"
                 " input_tokens, output_tokens, tokens_reserved"
                 " FROM agent.model_attempts WHERE tenant_id=%s AND run_id=%s",
                 (req.claim.tenant_id, req.claim.run_id),
             ).fetchall()
-            if _sum_attempts_cost(run_rows) + est_cost > self.run_micro_usd_limit:
+            if _sum_attempts_cost(run_rows) + est_cost > effective_run_limit:
                 return True
         if self.daily_micro_usd_limit is not None:
             day_rows = c.execute(
@@ -772,7 +782,9 @@ class ModelGateway:
                         if not cached and (
                             run["model_calls"] + 1 > run["max_model_calls"]
                             or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
-                            or self._cost_budget_exceeded(c, req, chosen_route, est_tokens)
+                            or self._cost_budget_exceeded(
+                                c, req, chosen_route, est_tokens, run_max_cost_micro_usd=run.get("max_cost_micro_usd")
+                            )
                         ):
                             reason = "BUDGET_EXHAUSTED"
                 if reason is None and nli is not None:

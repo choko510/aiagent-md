@@ -60,6 +60,9 @@ class GoalCreateIn(BaseModel):
     deadline_iso: str | None = None
     goal_kind: str = "until_stopped"
     target_cycles: int | None = None
+    eval_interval_seconds: int | None = Field(default=None, ge=10, le=86400 * 30)
+    cron_expr: str | None = Field(default=None, min_length=9, max_length=128)
+    achievement_criteria: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
 
 
 class GoalReviseIn(BaseModel):
@@ -256,6 +259,9 @@ def build_completion_router(
                 deadline_iso=body.deadline_iso,
                 goal_kind=body.goal_kind,
                 target_cycles=body.target_cycles,
+                eval_interval_seconds=body.eval_interval_seconds,
+                cron_expr=body.cron_expr,
+                achievement_criteria=body.achievement_criteria,
             )
 
     @router.get("/v1/goals/{goal_id}")
@@ -508,11 +514,12 @@ def build_completion_router(
             import uuid as _uuid
 
             server_trusted_source = False
+            server_source_revision = 1
             try:
                 _uuid.UUID(body.source_ref)
                 task_row = conn.execute(
                     """
-                    SELECT 1
+                    SELECT goal_revision
                       FROM agent.tasks
                      WHERE tenant_id = %s::uuid
                        AND id = %s::uuid
@@ -522,7 +529,9 @@ def build_completion_router(
                     """,
                     (str(sc.tenant_id), body.source_ref, str(sc.user_id), str(sc.workspace_id)),
                 ).fetchone()
-                server_trusted_source = task_row is not None
+                if task_row is not None:
+                    server_trusted_source = True
+                    server_source_revision = max(1, int(task_row["goal_revision"]))
             except ValueError:
                 server_trusted_source = False
             candidates = extractor.extract_candidates(
@@ -532,16 +541,17 @@ def build_completion_router(
                 scope=body.scope,
                 scope_id=target_scope_id,
                 source_ref=body.source_ref,
-                source_revision=body.source_revision,
+                source_revision=server_source_revision,
                 consent_granted=server_consent,
                 trusted_source=server_trusted_source,
                 raw_facts=body.facts,
                 existing_entries=existing,
             )
+            # R6-A A-06: NEVER trust client-supplied explicit_human_approved boolean!
             saved = extractor.apply_consented_candidates_to_pg(
                 conn=conn,
                 candidates=candidates,
-                explicit_human_approved=body.explicit_human_approved,
+                explicit_human_approved=False,
             )
         return {
             "candidateCount": len(candidates),

@@ -248,6 +248,9 @@ class PostgresPersistentGoalStore:
         deadline_iso: str | None = None,
         goal_kind: str = "until_stopped",
         target_cycles: int | None = None,
+        eval_interval_seconds: int | None = None,
+        cron_expr: str | None = None,
+        achievement_criteria: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         import json
         import uuid
@@ -257,14 +260,16 @@ class PostgresPersistentGoalStore:
             """
             INSERT INTO agent.persistent_goals (
               tenant_id, id, owner_user_id, workspace_id, objective, constraints_json,
-              budget_micro_usd, priority, deadline_at, goal_kind, target_cycles
+              budget_micro_usd, priority, deadline_at, goal_kind, target_cycles,
+              eval_interval_seconds, cron_expr, achievement_criteria_json
             ) VALUES (
               %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s::jsonb,
-              %s, %s, %s::timestamptz, %s, %s
+              %s, %s, %s::timestamptz, %s, %s, %s, %s, %s::jsonb
             )
             RETURNING id::text, tenant_id::text, owner_user_id::text, workspace_id::text,
                       objective, budget_micro_usd, reserved_micro_usd, spent_micro_usd,
-                      progress, revision, state, goal_kind, target_cycles, lease_token, completed_cycles
+                      progress, revision, state, goal_kind, target_cycles,
+                      eval_interval_seconds, cron_expr, lease_token, completed_cycles
             """,
             (
                 tenant_id,
@@ -278,6 +283,9 @@ class PostgresPersistentGoalStore:
                 deadline_iso,
                 goal_kind,
                 target_cycles,
+                eval_interval_seconds,
+                cron_expr,
+                json.dumps(achievement_criteria or []),
             ),
         ).fetchone()
         return dict(row)
@@ -287,8 +295,9 @@ class PostgresPersistentGoalStore:
             """
             SELECT id::text, tenant_id::text, owner_user_id::text, workspace_id::text,
                    objective, constraints_json, budget_micro_usd, reserved_micro_usd, spent_micro_usd,
-                   progress, revision, state, active_task_id, last_state_fingerprint,
-                   lease_owner, lease_token, completed_cycles, deadline_at, next_eval_at
+                   progress, revision, state, goal_kind, target_cycles, eval_interval_seconds,
+                   active_task_id, active_reservation_id::text, active_reservation_micro_usd,
+                   last_state_fingerprint, lease_owner, lease_token, completed_cycles, deadline_at, next_eval_at
               FROM agent.persistent_goals
              WHERE tenant_id = %s::uuid AND owner_user_id = %s::uuid
                AND workspace_id = %s::uuid AND id = %s::uuid
@@ -573,11 +582,14 @@ class PostgresPersistentGoalStore:
             """
             UPDATE agent.persistent_goals
                SET active_task_id = NULL,
+                   active_reservation_id = NULL,
+                   active_reservation_micro_usd = 0,
+                   active_goal_revision = NULL,
                    lease_expires_at = NULL,
-                   reserved_micro_usd = GREATEST(0, reserved_micro_usd - %s),
+                   reserved_micro_usd = GREATEST(0, reserved_micro_usd - GREATEST(active_reservation_micro_usd, %s)),
                    spent_micro_usd = spent_micro_usd + %s,
                    progress = CASE WHEN %s THEN progress ELSE LEAST(1.0, progress + %s) END,
-                   completed_cycles = completed_cycles + 1,
+                   completed_cycles = completed_cycles + CASE WHEN %s THEN 0 ELSE 1 END,
                    state = CASE
                      WHEN %s THEN 'cancelled'
                      WHEN progress + %s >= 1.0 THEN 'completed'
@@ -591,6 +603,7 @@ class PostgresPersistentGoalStore:
                 max(0, actual_spend_micro_usd),
                 was_cancelled,
                 max(0.0, progress_delta),
+                was_cancelled,
                 was_cancelled,
                 max(0.0, progress_delta),
                 tenant_id,

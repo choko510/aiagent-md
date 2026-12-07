@@ -445,6 +445,81 @@ class HybridMemoryRetriever:
 ModelGatewayCompleteFn = Callable[[str, str], str]
 
 
+_PREF_MARKERS = ("prefer", "like", "dislike", "favorite", "always", "never", "好み", "優先", "苦手", "好き", "嫌い")
+
+
+def normalize_mem0_raw_output(raw_output: str, *, max_facts: int = 20) -> list[dict[str, Any]]:
+    """Normalizes both official mem0ai==2.2.1 string-array {"facts": ["..."]} and typed dict outputs (R6-A A-03)."""
+    import json
+
+    text = raw_output.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+            except ValueError:
+                return []
+        else:
+            return []
+    if not isinstance(parsed, dict):
+        return []
+    raw_facts = parsed.get("facts", [])
+    if not isinstance(raw_facts, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    valid_kinds = {k.value for k in MemoryKind}
+    for item in raw_facts[:max_facts]:
+        if isinstance(item, str):
+            val_str = item.strip()
+            if not val_str or len(val_str) > 1000:
+                continue
+            digest = hashlib.sha256(val_str.casefold().encode("utf-8")).hexdigest()[:12]
+            lowered = val_str.lower()
+            kind = (
+                MemoryKind.PREFERENCE.value
+                if any(m in lowered for m in _PREF_MARKERS)
+                else MemoryKind.PERSONAL_FACT.value
+            )
+            normalized.append(
+                {
+                    "key": f"mem0.fact.{digest}",
+                    "value": val_str,
+                    "kind": kind,
+                    "confidence": 0.75,
+                    "entities": [],
+                }
+            )
+        elif isinstance(item, dict):
+            val = item.get("value", item.get("fact", item.get("text", item.get("memory"))))
+            if val is None or (isinstance(val, str) and not val.strip()):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                digest = hashlib.sha256(str(val).casefold().encode("utf-8")).hexdigest()[:12]
+                key = f"mem0.fact.{digest}"
+            raw_kind = str(item.get("kind") or MemoryKind.PERSONAL_FACT.value).strip().lower()
+            kind = raw_kind if raw_kind in valid_kinds else MemoryKind.PERSONAL_FACT.value
+            try:
+                conf = max(0.0, min(1.0, float(item.get("confidence", 0.8))))
+            except (TypeError, ValueError):
+                conf = 0.8
+            ents = item.get("entities")
+            ent_list = [str(e).strip().lower() for e in ents[:16] if str(e).strip()] if isinstance(ents, list) else []
+            normalized.append({"key": key, "value": val, "kind": kind, "confidence": conf, "entities": ent_list})
+    return normalized
+
+
 def extract_from_conversation_via_gateway(
     *,
     extractor: ManagedMem0Extractor,
@@ -462,15 +537,12 @@ def extract_from_conversation_via_gateway(
     existing_entries: dict[str, FeedbackEntry],
     extraction_cost_micro_usd: int = 0,
 ) -> list[ManagedMemoryCandidate]:
-    """Real Mem0 conversation extraction via Model Gateway using pinned mem0ai==2.2.1 prompts (R4-1)."""
-    import json
-
+    """Real Mem0 conversation extraction via Model Gateway using pinned mem0ai==2.2.1 prompts (R4-1/R6-A)."""
     prompts = load_pinned_mem0_prompts(enabled=True)
     system_prompt = prompts["user_extraction"]
     raw_output = model_gateway_complete(system_prompt, conversation_text)
-    parsed = json.loads(raw_output)
-    raw_facts = parsed.get("facts", []) if isinstance(parsed, dict) else []
-    if not isinstance(raw_facts, list):
+    normalized = normalize_mem0_raw_output(raw_output)
+    if not normalized:
         return []
     return extractor.extract_candidates(
         tenant_id=tenant_id,
@@ -482,7 +554,7 @@ def extract_from_conversation_via_gateway(
         source_revision=source_revision,
         consent_granted=server_verified_consent,
         trusted_source=server_verified_trusted_source,
-        raw_facts=[f for f in raw_facts if isinstance(f, dict)],
+        raw_facts=normalized,
         existing_entries=existing_entries,
         extraction_cost_micro_usd=extraction_cost_micro_usd,
     )
