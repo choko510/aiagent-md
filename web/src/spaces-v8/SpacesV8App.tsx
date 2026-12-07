@@ -511,6 +511,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setStudioSafeModeOverride(false);
     setEmergencyStudioDisabled(true);
     setStudioRecoveryBanner(null);
+    setStudioThemeReconciled(null);
     setSafeSession(reset);
     setEmergencyStopped(false);
   }, [a11yPrefs]);
@@ -734,9 +735,10 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     emergencyStudioDisabled,
   ]);
 
-  const effectiveThemeResult = studioThemeReconciled
-    ? studioThemeReconciled.themeResult
-    : safeSession.themeResult;
+  const effectiveThemeResult =
+    !emergencyStudioDisabled && studioThemeReconciled
+      ? studioThemeReconciled.themeResult
+      : safeSession.themeResult;
   const effectiveSafeMode = Boolean(
     safeSession.safeMode ||
       studioSafeModeOverride ||
