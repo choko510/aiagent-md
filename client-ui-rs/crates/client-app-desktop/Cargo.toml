@@ -1,0 +1,21 @@
+[package]
+name = "client-app-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+client-ui-model = { path = "../client-ui-model" }
+client-theme = { path = "../client-theme" }
+client-render-egui = { path = "../client-render-egui" }
+client-transport = { path = "../client-transport" }
+egui.workspace = true
+eframe = { version = "0.38.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "links",
+    "glow",
+] }
+serde.workspace = true
+serde_json.workspace = true
