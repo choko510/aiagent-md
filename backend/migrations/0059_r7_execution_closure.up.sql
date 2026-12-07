@@ -7,7 +7,7 @@
 GRANT USAGE ON SCHEMA queue TO aiagent_model_gateway;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA queue TO aiagent_model_gateway;
 GRANT SELECT, UPDATE ON queue.jobs, queue.queues TO aiagent_model_gateway;
-GRANT SELECT, INSERT ON queue.job_attempts, queue.dead_letters TO aiagent_model_gateway;
+GRANT SELECT, INSERT, UPDATE ON queue.job_attempts, queue.dead_letters TO aiagent_model_gateway;
 
 CREATE FUNCTION agent.memory_extract_fetch_run_context(
   p_tenant uuid,
