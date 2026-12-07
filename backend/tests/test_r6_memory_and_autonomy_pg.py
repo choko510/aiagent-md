@@ -383,20 +383,20 @@ def test_r6a_a01_a02_memory_extraction_worker_persists_canonical_memory_records_
 
         OutboxRelay(relay_db, owner="r6a-e2e-relay").run_once()
 
-        ring = KeyRing(active_id="k1", keys={"k1": secrets.token_bytes(32)})
+        ring = KeyRing(active="k1", keys={"k1": secrets.token_bytes(32)})
         ingest = MemoryIngest(gw_db, ring)
 
         def _ingest_put(text: str, tid: str, loc: str) -> str:
-            res = ingest.put_source(
+            return ingest.put_source(
                 tenant_id=t_a["tenantId"],
-                owner_user_id=t_a["userId"],
+                owner_id=t_a["userId"],
                 workspace_id=t_a["workspaceId"],
                 task_id=tid,
-                run_id=run_id,
-                text=text,
-                locator=loc,
+                source_ref=tid,
+                locator_ref=loc,
+                observed_at=datetime.now(UTC).isoformat(),
+                body=text.encode("utf-8"),
             )
-            return str(res["artifactId"])
 
         def _llm_extract(sys_p: str, conv: str) -> str:
             del sys_p, conv
