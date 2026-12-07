@@ -114,3 +114,8 @@ $$;
 REVOKE ALL ON FUNCTION agent.run_cost_settlement_summary(uuid, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION agent.run_cost_settlement_summary(uuid, uuid)
   TO aiagent_runtime, aiagent_relay, aiagent_ops;
+
+ALTER TABLE agent.outbox_messages DROP CONSTRAINT IF EXISTS outbox_messages_topic_check;
+ALTER TABLE agent.outbox_messages
+  ADD CONSTRAINT outbox_messages_topic_check
+  CHECK (topic IN ('run', 'notification', 'sse', 'memory_extract'));

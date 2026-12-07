@@ -1,3 +1,9 @@
+DELETE FROM agent.outbox_messages WHERE topic = 'memory_extract';
+ALTER TABLE agent.outbox_messages DROP CONSTRAINT IF EXISTS outbox_messages_topic_check;
+ALTER TABLE agent.outbox_messages
+  ADD CONSTRAINT outbox_messages_topic_check
+  CHECK (topic IN ('run', 'notification', 'sse'));
+
 DROP FUNCTION IF EXISTS agent.run_cost_settlement_summary(uuid, uuid);
 DROP INDEX IF EXISTS agent.persistent_goal_pending_due_idx;
 
