@@ -63,7 +63,9 @@
       "branch": "integration/ui-wave3-customization",
       "base_sha": "9a55647be257c3c0c1ec6e10e6138b51530bd7f4",
       "accepted_code_head": "21ed8f47a0fb3fac91adfdabb5c27c130f2475f6",
-      "status": "PASS_LOCAL_PENDING_PG_CI",
+      "accepted_head": "2bbb90ad6b5b85f95ad4977376c15274700602da",
+      "pr_number": 165,
+      "status": "PASS",
       "tasks": {
         "UI3-A": { "branch": "feat/ui3-a-ai-studio-generator", "sha": "e3d313e9233c9093d0cb03010ce4eda1f63742f9", "status": "PASS", "repair_rounds": 0 },
         "UI3-B": { "branch": "feat/ui3-b-preview-theme-lkg", "sha": "b2c4da03a49bfdefc8cffb72098d5b49341cac03", "status": "PASS", "repair_rounds": 1 },
@@ -72,19 +74,21 @@
     },
     "4": {
       "branch": "integration/ui-wave4-cross-platform",
-      "base_sha": "21ed8f47a0fb3fac91adfdabb5c27c130f2475f6",
-      "status": "IN_PROGRESS",
+      "base_sha": "2bbb90ad6b5b85f95ad4977376c15274700602da",
+      "accepted_code_head": "476b7696d15eeeebfc71fc0f546c5844c019f197",
+      "status": "PASS_LOCAL_PENDING_PG_CI",
       "tasks": {
-        "UI4-A": { "branch": "feat/ui4-a-windows-packaging", "status": "IN_PROGRESS", "repair_rounds": 0 },
-        "UI4-B": { "branch": "feat/ui4-b-mobile-policy-audit", "status": "IN_PROGRESS", "repair_rounds": 0 },
-        "UI4-C": { "branch": "feat/ui4-c-web-perf-ci", "status": "IN_PROGRESS", "repair_rounds": 0 }
+        "UI4-A": { "branch": "feat/ui4-a-windows-packaging", "sha": "9ef70c874e2e0c1bbd9ab65f27ab0a439abddb88", "status": "EXPERIMENTAL", "repair_rounds": 1 },
+        "UI4-B": { "branch": "feat/ui4-b-mobile-policy-audit", "sha": "51ef384afba0197a7ac32d720afb6319508a4a28", "status": "PASS", "repair_rounds": 0 },
+        "UI4-C": { "branch": "feat/ui4-c-web-perf-ci", "sha": "ce1292410055c1eb2b52739a226ea9246576e654", "status": "PASS", "repair_rounds": 0 }
       }
     }
   },
   "external_gates": [
     "iOS native build/simulator/real device/signing (no Xcode on Windows)",
     "Android native real device & release signing (no physical device connected)",
-    "Rust wasm32-unknown-unknown build (target/trunk/wasm-pack not installed)"
+    "Rust wasm32-unknown-unknown build (target/trunk/wasm-pack not installed; Wave 5 excluded)",
+    "Windows Authenticode code-signing certificate (PORTABLE unsigned bundle with SHA256SUMS.txt & SBOM.json)"
   ],
-  "final_verdict": null
+  "final_verdict": "PENDING_FINAL_DRAFT_PR_CI"
 }
