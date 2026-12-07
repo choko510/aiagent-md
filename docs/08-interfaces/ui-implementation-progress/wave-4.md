@@ -4,7 +4,7 @@
 - **Base Branch / SHA**: `integration/ui-wave3-customization` (`2bbb90ad6b5b85f95ad4977376c15274700602da`, PR [#165](https://github.com/choko510/aiagent-md/pull/165) — 7/7 CI PASS)
 - **コード確定 SHA**: `476b7696d15eeeebfc71fc0f546c5844c019f197` (最終統合独立レビュー `VERDICT: ACCEPT`, 0 P0 / 0 P1 / 2 P2 non-blocking)
 - **DB Migration 状態**: `0001`–`0052` 不変、`0053_ui_spaces_v8` (Wave 2) + `0054_ui_customization_releases` (Wave 3) 追加のみ、`APP_SCHEMA_VERSION = 54`
-- **Wave 4 判定**: **`UI_WAVE4_LOCAL_PASS_PENDING_FINAL_PR_CI`** (ローカル全検証通過。累積最終 Draft PR の GitHub Actions CI 実行・全件確認待ち)
+- **Wave 4 判定**: **`UI_WAVE4_WITH_EXTERNAL_GATES`** (ローカル全検証 + 累積最終 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) GitHub Actions CI **12/12 PASS**。外部依存プラットフォームおよび Wave 5 は `PARKED_EXTERNAL` / `EXCLUDED_BY_SCOPE` として誠実分離)
 
 ## 1. ワークストリーム受入状況
 
@@ -63,4 +63,17 @@
 - `uv run --directory backend pytest -v -rs ...` (UI Backend + Wave 2/3/4 Playwright E2E 統合): **39 passed, 5 skipped (`AIAGENT_TEST_PG_URL not set`), 0 failed in 43.38s**（ローカル未設定のため PG 5件はスキップ。最終累積 Draft PR 上の GitHub Actions `postgres:16` で実行検証する）
 
 ## 6. 最終累積 Draft PR & GitHub Actions CI
-- 作成後に PR 番号・URL・各 CI ジョブ結果を追記する。
+- **Draft PR**: [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`, code SHA `476b7696d15eeeebfc71fc0f546c5844c019f197`, CI 検証 SHA `ee6326ae46e7ff99d26dcb8f44f34ee904fac932`)
+- **GitHub Actions CI (`12 / 12 PASS`)**:
+  - `backend.yml` / `Static checks and change scope`: **PASS** (`19s`)
+  - `backend.yml` / `integration (py3.12, core)`: **PASS** (`4m13s`, PostgreSQL 16 `0001`–`0054`)
+  - `backend.yml` / `integration (py3.12, e2e)`: **PASS** (`4m49s`)
+  - `backend.yml` / `integration (py3.13, core)`: **PASS** (`3m49s`, PostgreSQL 16 `0001`–`0054`)
+  - `backend.yml` / `integration (py3.13, e2e)`: **PASS** (`4m28s`)
+  - `backend.yml` / `runtime-faults`: **PASS** (`3m24s`)
+  - `backend.yml` / `cell-and-compose`: **PASS** (`3m3s`)
+  - `backend.yml` / `compose-isolation`: **PASS** (`5m32s`)
+  - `static-contracts`: **PASS** (`10s`)
+  - `ui-spaces-v8.yml` / `Web UI typecheck, Vite build & IR validator parity`: **PASS** (`21s`)
+  - `ui-spaces-v8.yml` / `Rust egui workspace test, clippy & Linux build check`: **PASS** (`4m36s`)
+  - `ui-spaces-v8.yml` / `Rust egui Windows release & packaging smoke`: **PASS** (`4m37s`)

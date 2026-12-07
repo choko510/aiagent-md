@@ -76,7 +76,11 @@
       "branch": "integration/ui-wave4-cross-platform",
       "base_sha": "2bbb90ad6b5b85f95ad4977376c15274700602da",
       "accepted_code_head": "476b7696d15eeeebfc71fc0f546c5844c019f197",
-      "status": "PASS_LOCAL_PENDING_PG_CI",
+      "ci_verified_head": "ee6326ae46e7ff99d26dcb8f44f34ee904fac932",
+      "pr_number": 166,
+      "pr_url": "https://github.com/choko510/aiagent-md/pull/166",
+      "ci_checks_passed": "12/12",
+      "status": "UI_WAVE4_WITH_EXTERNAL_GATES",
       "tasks": {
         "UI4-A": { "branch": "feat/ui4-a-windows-packaging", "sha": "9ef70c874e2e0c1bbd9ab65f27ab0a439abddb88", "status": "EXPERIMENTAL", "repair_rounds": 1 },
         "UI4-B": { "branch": "feat/ui4-b-mobile-policy-audit", "sha": "51ef384afba0197a7ac32d720afb6319508a4a28", "status": "PASS", "repair_rounds": 0 },
@@ -90,5 +94,5 @@
     "Rust wasm32-unknown-unknown build (target/trunk/wasm-pack not installed; Wave 5 excluded)",
     "Windows Authenticode code-signing certificate (PORTABLE unsigned bundle with SHA256SUMS.txt & SBOM.json)"
   ],
-  "final_verdict": "PENDING_FINAL_DRAFT_PR_CI"
+  "final_verdict": "UI_WAVE4_WITH_EXTERNAL_GATES"
 }
