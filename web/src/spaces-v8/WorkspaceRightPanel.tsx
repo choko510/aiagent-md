@@ -913,7 +913,7 @@ export default function WorkspaceRightPanel({
 
   useEffect(() => {
     if (open && activeTab === "threads" && activeThreadId && authenticated) {
-      void loadThreadMsgs(activeThreadId);
+      void loadThreadMsgs(activeThreadId, { preserveOlder: true });
     } else {
       activeThreadIdRef.current = activeThreadId;
       threadFetchSeqRef.current += 1;

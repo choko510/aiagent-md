@@ -524,9 +524,9 @@ export default function VirtualizedMessageList({
           const curOffset = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
           const diff = curOffset - targetOffset;
           if (Math.abs(diff) > 0.5) {
-            onProgrammaticScroll?.();
             scrollEl.scrollTop += diff;
             lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+            onProgrammaticScroll?.();
           }
         }
         pendingExactAnchorRef.current = null;
@@ -540,9 +540,9 @@ export default function VirtualizedMessageList({
             0,
             listOffsetTop + treeRef.current.prefixSum(newAnchorIdx) - targetOffset,
           );
-          onProgrammaticScroll?.();
           scrollEl.scrollTop = desiredScrollTop;
           lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+          onProgrammaticScroll?.();
           pendingExactAnchorRef.current = {
             id: anchorId,
             offsetFromContainerTop: targetOffset,
@@ -565,9 +565,9 @@ export default function VirtualizedMessageList({
           const curOffset = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
           const diff = curOffset - pending.offsetFromContainerTop;
           if (Math.abs(diff) > 0.5) {
-            onProgrammaticScroll?.();
             scrollEl.scrollTop += diff;
             lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+            onProgrammaticScroll?.();
           }
         }
       }
@@ -709,9 +709,9 @@ export default function VirtualizedMessageList({
           const curOffset = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
           const diff = curOffset - pending.offsetFromContainerTop;
           if (Math.abs(diff) > 0.5) {
-            onProgrammaticScroll?.();
             scrollEl.scrollTop += diff;
             lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+            onProgrammaticScroll?.();
           }
           adjustedExact = true;
         }
@@ -720,9 +720,9 @@ export default function VirtualizedMessageList({
       }
 
       if (!adjustedExact && scrollEl && anchorDeltaAboveViewport !== 0 && !isNearBottomRef.current) {
-        onProgrammaticScroll?.();
         scrollEl.scrollTop += anchorDeltaAboveViewport;
         lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+        onProgrammaticScroll?.();
       }
 
       if (anyUpdated) {
