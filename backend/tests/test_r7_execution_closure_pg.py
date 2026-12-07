@@ -23,7 +23,6 @@ from aiagent_api.app import create_app
 from aiagent_browser.service import BrowserSessionService
 from aiagent_core import admin, config, control
 from aiagent_core.db import Database
-from aiagent_core.queue import QueuePort
 from aiagent_core.relay import OutboxRelay
 from aiagent_core.scheduler import Scheduler
 from aiagent_domain import uuid7
@@ -342,4 +341,3 @@ def test_r7_07_learned_browser_actions_pg_and_skill_unverified_rejected(memory_p
             )
     finally:
         rt_db.close()
-        del QueuePort
