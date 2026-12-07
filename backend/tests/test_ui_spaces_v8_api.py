@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import threading
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -581,14 +584,63 @@ def test_activity_and_artifacts_projections_watch_vs_run_unknown_and_badges() ->
         art_gen_id = uuid7()
         art_other_owner_id = uuid7()
 
+        # 5) Artifacts (owned + other-owner that must NOT leak)
+        store.artifacts.append(
+            {
+                "id": art_gen_id,
+                "tenant_id": t_id,
+                "owner_user_id": u_id,
+                "workspace_id": w_id,
+                "task_id": task_unknown_id,
+                "run_id": run_unknown_id,
+                "artifact_kind": "generated",
+                "file_name": "report.pdf",
+                "format": "pdf",
+                "mime_type": "application/pdf",
+                "byte_length": 4096,
+                "status": "verified",
+                "storage_key": "should-never-appear",
+                "created_at": now,
+                "expires_at": now + timedelta(days=7),
+            }
+        )
+        store.artifacts.append(
+            {
+                "id": art_other_owner_id,
+                "tenant_id": t_id,
+                "owner_user_id": users["b_same_tenant"]["user_id"],
+                "workspace_id": users["b_same_tenant"]["workspace_id"],
+                "task_id": None,
+                "run_id": None,
+                "artifact_kind": "generated",
+                "file_name": "secret-other.pdf",
+                "format": "pdf",
+                "mime_type": "application/pdf",
+                "byte_length": 1024,
+                "status": "verified",
+                "created_at": now,
+                "expires_at": now + timedelta(days=7),
+            }
+        )
+
+        # Foreign artifact attachment MUST fail closed with 404 ARTIFACT_NOT_FOUND
+        m_foreign = client.post(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            json={"content": "Should reject foreign artifact", "artifactIds": [art_gen_id, art_other_owner_id]},
+        )
+        assert m_foreign.status_code == 404
+        assert m_foreign.json()["detail"]["error"] == "ARTIFACT_NOT_FOUND"
+
         m_r = client.post(
             f"/v1/ui/channels/{ch_id}/messages",
             headers=h_a,
-            json={"content": "Run deployment check", "artifactIds": [art_gen_id, art_other_owner_id]},
+            json={"content": "Run deployment check", "artifactIds": [art_gen_id]},
         )
         assert m_r.status_code == 201
         store.messages[m_r.json()["message"]["id"]]["task_id"] = task_unknown_id
         store.messages[m_r.json()["message"]["id"]]["run_id"] = run_unknown_id
+        store.messages[m_r.json()["message"]["id"]]["artifact_ids_json"] = [art_gen_id, art_other_owner_id]
 
         # Seed: 1) Task with UNKNOWN tool intent (must stay reconciliation/running, never masked as completed!)
         store.tasks.append(
@@ -672,44 +724,7 @@ def test_activity_and_artifacts_projections_watch_vs_run_unknown_and_badges() ->
                 "updated_at": now - timedelta(minutes=1),
             }
         )
-        # 5) Artifacts (owned + other-owner that must NOT leak)
-        store.artifacts.append(
-            {
-                "id": art_gen_id,
-                "tenant_id": t_id,
-                "owner_user_id": u_id,
-                "workspace_id": w_id,
-                "task_id": task_unknown_id,
-                "run_id": run_unknown_id,
-                "artifact_kind": "generated",
-                "file_name": "report.pdf",
-                "format": "pdf",
-                "mime_type": "application/pdf",
-                "byte_length": 4096,
-                "status": "verified",
-                "storage_key": "should-never-appear",
-                "created_at": now,
-                "expires_at": now + timedelta(days=7),
-            }
-        )
-        store.artifacts.append(
-            {
-                "id": art_other_owner_id,
-                "tenant_id": t_id,
-                "owner_user_id": users["b_same_tenant"]["user_id"],
-                "workspace_id": users["b_same_tenant"]["workspace_id"],
-                "task_id": None,
-                "run_id": None,
-                "artifact_kind": "generated",
-                "file_name": "secret-other.pdf",
-                "format": "pdf",
-                "mime_type": "application/pdf",
-                "byte_length": 1024,
-                "status": "verified",
-                "created_at": now,
-                "expires_at": now + timedelta(days=7),
-            }
-        )
+        # 5) Artifacts already seeded above before posting message
 
         # Activity: all
         act_all = client.get("/v1/ui/activity", headers=h_a, params={"filter": "all"})
@@ -889,3 +904,517 @@ def test_migration_0053_structure_rls_and_down_order() -> None:
 
     drop_positions = [down_sql.index(f"DROP TABLE IF EXISTS agent.{tbl};") for tbl in reversed(tables)]
     assert drop_positions == sorted(drop_positions), "down.sql must drop tables in reverse dependency order"
+
+
+def test_role_anti_spoofing_and_studio_reply_endpoint() -> None:
+    _, _, client, users = _make_env()
+    with client:
+        h_a = _hdr(users["a"])
+        h_b = _hdr(users["b_same_tenant"])
+        ch_id = client.post("/v1/ui/chats", headers=h_a, json={"title": "Spoof Check"}).json()["chat"][
+            "defaultChannelId"
+        ]
+        th_id = client.post(f"/v1/ui/channels/{ch_id}/threads", headers=h_a, json={"title": "T1"}).json()["thread"][
+            "id"
+        ]
+
+        # 1. Client cannot post role=assistant or role=system on /messages (channel or thread)
+        for bad_role in ("assistant", "system", "ASSISTANT"):
+            r_ch = client.post(
+                f"/v1/ui/channels/{ch_id}/messages",
+                headers=h_a,
+                json={"content": "spoofed reply", "role": bad_role},
+            )
+            assert r_ch.status_code == 403
+            assert r_ch.json()["detail"]["error"] == "ROLE_FORBIDDEN"
+
+            r_th = client.post(
+                f"/v1/ui/threads/{th_id}/messages",
+                headers=h_a,
+                json={"content": "spoofed thread reply", "role": bad_role},
+            )
+            assert r_th.status_code == 403
+            assert r_th.json()["detail"]["error"] == "ROLE_FORBIDDEN"
+
+        # Invalid role -> 422 INVALID_ROLE
+        for inv in ("admin", "", 123):
+            r_inv = client.post(
+                f"/v1/ui/channels/{ch_id}/messages",
+                headers=h_a,
+                json={"content": "invalid role", "role": inv},
+            )
+            assert r_inv.status_code == 422
+            assert r_inv.json()["detail"]["error"] == "INVALID_ROLE"
+
+        # Default or explicit role=user succeeds
+        r_user = client.post(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            json={"content": "legit user message", "role": "user"},
+        )
+        assert r_user.status_code == 201
+        msg_u = r_user.json()["message"]
+        assert msg_u["role"] == "user"
+        assert msg_u["deliveryStatus"] == "final"
+        assert msg_u["replyToMessageId"] is None
+        assert msg_u["updatedAt"]
+
+        # 2. Server-authorized POST /studio-reply
+        # Missing uiSurface -> 422
+        assert (
+            client.post(
+                f"/v1/ui/channels/{ch_id}/studio-reply", headers=h_a, json={"content": "no surface"}
+            ).status_code
+            == 422
+        )
+        # Disallowed action in uiSurface -> 422
+        bad_surface = _valid_surface()
+        bad_surface["actions"] = [{"id": "a1", "kind": "ApproveToolIntent", "label": "Approve"}]
+        assert (
+            client.post(
+                f"/v1/ui/channels/{ch_id}/studio-reply",
+                headers=h_a,
+                json={"uiSurface": bad_surface},
+            ).status_code
+            == 422
+        )
+
+        # Valid studio-reply with omitted content derives default and ignores any spoofed role in body
+        r_sr = client.post(
+            f"/v1/ui/channels/{ch_id}/studio-reply",
+            headers=h_a,
+            json={
+                "idempotencyKey": "sr-1",
+                "role": "system",
+                "uiSurface": _valid_surface(),
+                "draftId": uuid7(),
+                "releaseId": uuid7(),
+            },
+        )
+        assert r_sr.status_code == 201
+        sr_msg = r_sr.json()["message"]
+        assert sr_msg["role"] == "assistant"
+        assert sr_msg["deliveryStatus"] == "final"
+        assert sr_msg["taskId"] is None
+        assert sr_msg["runId"] is None
+        assert sr_msg["content"] == "Summary fallback"
+        assert sr_msg["uiSurface"] is not None
+
+        # Idempotent replay on studio-reply
+        r_sr2 = client.post(
+            f"/v1/ui/channels/{ch_id}/studio-reply",
+            headers=h_a,
+            json={"idempotencyKey": "sr-1", "uiSurface": _valid_surface()},
+        )
+        assert r_sr2.status_code == 201
+        assert r_sr2.json()["replayed"] is True
+        assert r_sr2.json()["message"]["id"] == sr_msg["id"]
+
+        # Cross-owner isolation -> 404
+        assert (
+            client.post(
+                f"/v1/ui/channels/{ch_id}/studio-reply",
+                headers=h_b,
+                json={"uiSurface": _valid_surface()},
+            ).status_code
+            == 404
+        )
+
+
+def test_channel_stream_sse_active_runs_and_reconciliation() -> None:
+    def _dispatcher(
+        _s: Scope, _goal: str, *, profile: str, model: str | None, idempotency_key: str | None
+    ) -> dict[str, str]:
+        del profile, model, idempotency_key
+        return {"taskId": uuid7(), "runId": uuid7()}
+
+    _, store, client, users = _make_env(task_dispatcher=_dispatcher)
+    with client:
+        h_a = _hdr(users["a"])
+        h_b = _hdr(users["b_same_tenant"])
+        t_id = users["a"]["tenant_id"]
+        u_id = users["a"]["user_id"]
+        w_id = users["a"]["workspace_id"]
+        ch_id = client.post("/v1/ui/chats", headers=h_a, json={"title": "Stream Chat"}).json()["chat"][
+            "defaultChannelId"
+        ]
+
+        r_post = client.post(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            json={"content": "Stream me a reply", "dispatchTask": True},
+        )
+        assert r_post.status_code == 201
+        u_msg = r_post.json()["message"]
+        task_id = u_msg["taskId"]
+        run_id = u_msg["runId"]
+        assert task_id and run_id
+
+        store.tasks.append(
+            {
+                "id": task_id,
+                "tenant_id": t_id,
+                "owner_user_id": u_id,
+                "workspace_id": w_id,
+                "status_code": "RUNNING",
+                "profile_code": "default",
+                "goal_revision": 1,
+                "active_run_id": run_id,
+                "run_state": "RUNNING",
+                "goal_text": "Stream me a reply",
+                "created_at": datetime.now(UTC),
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        store.stream_chunks[run_id] = [
+            {"seq": 0, "text_delta": "Hello "},
+            {"seq": 1, "text_delta": "streaming world!"},
+        ]
+
+        # GET /messages returns activeRuns with provisionalContent, chunkIds, and nextCursor before completion
+        list1 = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a)
+        assert list1.status_code == 200
+        d1 = list1.json()
+        assert len(d1["items"]) == 1
+        assert len(d1["activeRuns"]) == 1
+        assert d1["activeRuns"][0]["runId"] == run_id
+        assert d1["activeRuns"][0]["replyToMessageId"] == u_msg["id"]
+        assert d1["activeRuns"][0]["provisionalContent"] == "Hello streaming world!"
+        assert d1["activeRuns"][0]["chunkIds"] == [f"{run_id}:0", f"{run_id}:1"]
+        assert d1["activeRuns"][0]["nextCursor"]
+
+        # GET /stream with follow=false emits both deltas (with chunkId & opaque cursor) and run.state
+        sse1 = client.get(
+            f"/v1/ui/channels/{ch_id}/stream",
+            headers=h_a,
+            params={"taskId": task_id, "follow": "false"},
+        )
+        assert sse1.status_code == 200
+        assert "event: message.delta" in sse1.text
+        assert "Hello " in sse1.text
+        assert "streaming world!" in sse1.text
+        assert "event: run.state" in sse1.text
+        sse_ids = [ln[3:].strip() for ln in sse1.text.splitlines() if ln.startswith("id:")]
+        assert len(sse_ids) == 2
+
+        # Resume via Last-Event-ID opaque cursor skips first chunk and emits only second chunk
+        sse_resume = client.get(
+            f"/v1/ui/channels/{ch_id}/stream",
+            headers={**h_a, "Last-Event-ID": sse_ids[0]},
+            params={"taskId": task_id, "follow": "false"},
+        )
+        assert sse_resume.status_code == 200
+        assert "Hello " not in sse_resume.text
+        assert "streaming world!" in sse_resume.text
+
+        # Resume via afterCursor query parameter also skips first chunk
+        sse_cursor = client.get(
+            f"/v1/ui/channels/{ch_id}/stream",
+            headers=h_a,
+            params={"taskId": task_id, "afterCursor": sse_ids[0], "follow": "false"},
+        )
+        assert sse_cursor.status_code == 200
+        assert "Hello " not in sse_cursor.text
+        assert "streaming world!" in sse_cursor.text
+
+        # Cross-owner stream access -> 404
+        assert client.get(f"/v1/ui/channels/{ch_id}/stream", headers=h_b).status_code == 404
+
+        # Complete the task -> SSE emits message.final and GET /messages reconciles final assistant row
+        store.tasks[-1]["status_code"] = "SUCCEEDED"
+        store.tasks[-1]["run_state"] = "SUCCEEDED"
+        store.tasks[-1]["result_text"] = "Hello streaming world! (final)"
+
+        sse_final = client.get(
+            f"/v1/ui/channels/{ch_id}/stream",
+            headers=h_a,
+            params={"taskId": task_id, "afterSeq": 2, "follow": "false"},
+        )
+        assert sse_final.status_code == 200
+        assert "event: message.final" in sse_final.text
+        assert "Hello streaming world! (final)" in sse_final.text
+
+        list2 = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a).json()
+        assert list2["activeRuns"] == []
+        assert len(list2["items"]) == 2
+        asst = list2["items"][1]
+        assert asst["role"] == "assistant"
+        assert asst["replyToMessageId"] == u_msg["id"]
+        assert asst["deliveryStatus"] == "final"
+        assert asst["content"] == "Hello streaming world! (final)"
+
+        # Thread dispatch + isolation + reconciliation
+        th_id = client.post(f"/v1/ui/channels/{ch_id}/threads", headers=h_a, json={"title": "Thread"}).json()["thread"][
+            "id"
+        ]
+        th_post = client.post(
+            f"/v1/ui/threads/{th_id}/messages",
+            headers=h_a,
+            json={"content": "Thread question", "dispatchTask": True},
+        )
+        assert th_post.status_code == 201
+        th_msg = th_post.json()["message"]
+        store.tasks.append(
+            {
+                "id": th_msg["taskId"],
+                "tenant_id": t_id,
+                "owner_user_id": u_id,
+                "workspace_id": w_id,
+                "status_code": "SUCCEEDED",
+                "profile_code": "default",
+                "goal_revision": 1,
+                "active_run_id": th_msg["runId"],
+                "run_state": "SUCCEEDED",
+                "result_text": "Thread answer",
+                "created_at": datetime.now(UTC),
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        th_list = client.get(f"/v1/ui/threads/{th_id}/messages", headers=h_a).json()
+        assert [m["content"] for m in th_list["items"]] == ["Thread question", "Thread answer"]
+        assert th_list["items"][1]["threadId"] == th_id
+        # Main channel messages remain isolated from thread reply
+        assert len(client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a).json()["items"]) == 2
+
+
+def test_channel_stream_multi_run_interleaving_cursor_and_reload_dedup() -> None:
+    def _dispatcher(
+        _s: Scope, _goal: str, *, profile: str, model: str | None, idempotency_key: str | None
+    ) -> dict[str, str]:
+        del profile, model, idempotency_key
+        return {"taskId": uuid7(), "runId": uuid7()}
+
+    _, store, client, users = _make_env(task_dispatcher=_dispatcher)
+    with client:
+        h_a = _hdr(users["a"])
+        t_id = users["a"]["tenant_id"]
+        u_id = users["a"]["user_id"]
+        w_id = users["a"]["workspace_id"]
+        ch_id = client.post("/v1/ui/chats", headers=h_a, json={"title": "Multi Run Stream"}).json()["chat"][
+            "defaultChannelId"
+        ]
+
+        m1 = client.post(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            json={"content": "Run A prompt", "dispatchTask": True},
+        ).json()["message"]
+        m2 = client.post(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            json={"content": "Run B prompt", "dispatchTask": True},
+        ).json()["message"]
+        run_a, task_a = m1["runId"], m1["taskId"]
+        run_b, task_b = m2["runId"], m2["taskId"]
+
+        t0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+        store.tasks.extend(
+            [
+                {
+                    "id": task_a,
+                    "tenant_id": t_id,
+                    "owner_user_id": u_id,
+                    "workspace_id": w_id,
+                    "status_code": "RUNNING",
+                    "profile_code": "default",
+                    "goal_revision": 1,
+                    "active_run_id": run_a,
+                    "run_state": "RUNNING",
+                    "created_at": t0,
+                    "updated_at": t0,
+                },
+                {
+                    "id": task_b,
+                    "tenant_id": t_id,
+                    "owner_user_id": u_id,
+                    "workspace_id": w_id,
+                    "status_code": "RUNNING",
+                    "profile_code": "default",
+                    "goal_revision": 1,
+                    "active_run_id": run_b,
+                    "run_state": "RUNNING",
+                    "created_at": t0,
+                    "updated_at": t0,
+                },
+            ]
+        )
+
+        store.stream_chunks[run_a] = [
+            {"seq": 0, "text_delta": "A0 ", "created_at": t0 + timedelta(seconds=1)},
+            {"seq": 1, "text_delta": "A1", "created_at": t0 + timedelta(seconds=3)},
+        ]
+        store.stream_chunks[run_b] = [
+            {"seq": 0, "text_delta": "B0 ", "created_at": t0 + timedelta(seconds=2)},
+            {"seq": 1, "text_delta": "B1", "created_at": t0 + timedelta(seconds=4)},
+        ]
+
+        # 1. Reload activeRuns exposes deterministic chunkIds + nextCursor for both runs
+        msg_view = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a).json()
+        by_run = {r["runId"]: r for r in msg_view["activeRuns"]}
+        assert set(by_run.keys()) == {run_a, run_b}
+        assert by_run[run_a]["chunkIds"] == [f"{run_a}:0", f"{run_a}:1"]
+        assert by_run[run_b]["chunkIds"] == [f"{run_b}:0", f"{run_b}:1"]
+        assert by_run[run_a]["nextCursor"] and by_run[run_b]["nextCursor"]
+
+        # 2. Stream without taskId orders across interleaved runs by (created_at, model_attempt_id, seq)
+        sse_all = client.get(f"/v1/ui/channels/{ch_id}/stream", headers=h_a, params={"follow": "false"})
+        assert sse_all.status_code == 200
+        deltas = [
+            json.loads(ln[5:].strip()) for ln in sse_all.text.splitlines() if ln.startswith("data:") and "chunkId" in ln
+        ]
+        assert [d["delta"] for d in deltas] == ["A0 ", "B0 ", "A1", "B1"]
+        assert [d["chunkId"] for d in deltas] == [f"{run_a}:0", f"{run_b}:0", f"{run_a}:1", f"{run_b}:1"]
+
+        # 3. Late concurrent chunk inserted with earlier timestamp preserves all existing chunkIds
+        store.stream_chunks[run_b].append(
+            {"seq": 99, "text_delta": "B_late ", "created_at": t0 + timedelta(seconds=1, microseconds=500000)}
+        )
+        sse_after_a0 = client.get(
+            f"/v1/ui/channels/{ch_id}/stream",
+            headers=h_a,
+            params={"afterCursor": deltas[0]["cursor"], "follow": "false"},
+        )
+        resumed_deltas = [
+            json.loads(ln[5:].strip())
+            for ln in sse_after_a0.text.splitlines()
+            if ln.startswith("data:") and "chunkId" in ln
+        ]
+        assert [d["delta"] for d in resumed_deltas] == ["B_late ", "B0 ", "A1", "B1"]
+        assert [d["chunkId"] for d in resumed_deltas] == [
+            f"{run_b}:99",
+            f"{run_b}:0",
+            f"{run_a}:1",
+            f"{run_b}:1",
+        ]
+
+        # 4. Invalid cursor fails closed with 422
+        assert (
+            client.get(
+                f"/v1/ui/channels/{ch_id}/stream",
+                headers=h_a,
+                params={"afterCursor": "not-base64!!!", "follow": "false"},
+            ).status_code
+            == 422
+        )
+
+        # 5. Live follow=true SSE emits message.final for runA, keeps polling while runB is active, then closes on runB final
+        def _finish_sequentially() -> None:
+            time.sleep(0.12)
+            store.tasks[0]["status_code"] = "SUCCEEDED"
+            store.tasks[0]["run_state"] = "SUCCEEDED"
+            store.tasks[0]["result_text"] = "Run A final"
+            time.sleep(0.3)
+            store.tasks[1]["status_code"] = "SUCCEEDED"
+            store.tasks[1]["run_state"] = "SUCCEEDED"
+            store.tasks[1]["result_text"] = "Run B final"
+
+        worker = threading.Thread(target=_finish_sequentially, daemon=True)
+        worker.start()
+        sse_live = client.get(
+            f"/v1/ui/channels/{ch_id}/stream",
+            headers=h_a,
+            params={"follow": "true", "maxPolls": 10},
+        )
+        worker.join(timeout=5)
+        assert sse_live.status_code == 200
+        finals = [
+            json.loads(ln[5:].strip())["message"]["content"]
+            for ln in sse_live.text.splitlines()
+            if ln.startswith("data:") and '"message"' in ln
+        ]
+        assert finals == ["Run A final", "Run B final"]
+        # Dedup check: chunk A0 emitted at most once across polls
+        live_chunk_ids = [
+            json.loads(ln[5:].strip())["chunkId"]
+            for ln in sse_live.text.splitlines()
+            if ln.startswith("data:") and "chunkId" in ln
+        ]
+        assert len(live_chunk_ids) == len(set(live_chunk_ids))
+
+
+def test_message_idempotency_key_full_request_equivalence_409() -> None:
+    dispatched: list[dict[str, Any]] = []
+
+    def _catalog(_tenant_id: str) -> dict[str, Any]:
+        return {
+            "schemaVersion": "1.0",
+            "gatewayConnected": True,
+            "models": [
+                {"model": "claude-sonnet-5-5", "selectable": True, "enabled": True},
+                {"model": "gpt-5-mini", "selectable": True, "enabled": True},
+            ],
+        }
+
+    def _dispatcher(
+        _s: Scope, goal: str, *, profile: str, model: str | None, idempotency_key: str | None
+    ) -> dict[str, str]:
+        dispatched.append({"goal": goal, "profile": profile, "model": model, "idem": idempotency_key})
+        return {"taskId": uuid7(), "runId": uuid7()}
+
+    _, store, client, users = _make_env(model_catalog_provider=_catalog, task_dispatcher=_dispatcher)
+    with client:
+        h_a = _hdr(users["a"])
+        art1 = uuid7()
+        art2 = uuid7()
+        for aid, name in ((art1, "doc1.txt"), (art2, "doc2.txt")):
+            store.artifacts.append(
+                {
+                    "id": aid,
+                    "tenant_id": users["a"]["tenant_id"],
+                    "owner_user_id": users["a"]["user_id"],
+                    "workspace_id": users["a"]["workspace_id"],
+                    "original_filename": name,
+                    "detected_format": "txt",
+                    "created_at": datetime.now(UTC),
+                }
+            )
+        ch_id = client.post("/v1/ui/chats", headers=h_a, json={"title": "Idem Eq"}).json()["chat"]["defaultChannelId"]
+
+        base_payload: dict[str, Any] = {
+            "idempotencyKey": "idem-eq-1",
+            "content": "Analyze attached file",
+            "artifactIds": [art1],
+            "dispatchTask": True,
+            "model": "claude-sonnet-5-5",
+        }
+        r1 = client.post(f"/v1/ui/channels/{ch_id}/messages", headers=h_a, json=base_payload)
+        assert r1.status_code == 201
+        assert r1.json()["replayed"] is False
+        assert len(dispatched) == 1
+
+        # Exact replay returns replayed=True and never dispatches twice
+        r_rep = client.post(f"/v1/ui/channels/{ch_id}/messages", headers=h_a, json=base_payload)
+        assert r_rep.status_code == 201
+        assert r_rep.json()["replayed"] is True
+        assert r_rep.json()["message"]["id"] == r1.json()["message"]["id"]
+        assert len(dispatched) == 1
+
+        # Differing artifactIds, uiSurface, dispatchTask, or model MUST fail with 409 IDEMPOTENCY_KEY_REUSED
+        mutations: list[dict[str, Any]] = [
+            {**base_payload, "artifactIds": [art2]},
+            {**base_payload, "artifactIds": []},
+            {**base_payload, "uiSurface": _valid_surface()},
+            {**base_payload, "dispatchTask": False},
+            {**base_payload, "model": "gpt-5-mini"},
+        ]
+        for mutated in mutations:
+            r_conf = client.post(f"/v1/ui/channels/{ch_id}/messages", headers=h_a, json=mutated)
+            assert r_conf.status_code == 409
+            assert r_conf.json()["detail"]["error"] == "IDEMPOTENCY_KEY_REUSED"
+
+        # Same check on POST /studio-reply when uiSurface differs
+        sr1 = client.post(
+            f"/v1/ui/channels/{ch_id}/studio-reply",
+            headers=h_a,
+            json={"idempotencyKey": "sr-eq-1", "uiSurface": _valid_surface()},
+        )
+        assert sr1.status_code == 201
+        alt_surface = _valid_surface()
+        alt_surface["surfaceId"] = "other-card"
+        sr_conf = client.post(
+            f"/v1/ui/channels/{ch_id}/studio-reply",
+            headers=h_a,
+            json={"idempotencyKey": "sr-eq-1", "uiSurface": alt_surface},
+        )
+        assert sr_conf.status_code == 409
+        assert sr_conf.json()["detail"]["error"] == "IDEMPOTENCY_KEY_REUSED"

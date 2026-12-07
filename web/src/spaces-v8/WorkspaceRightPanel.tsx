@@ -18,11 +18,12 @@ import {
   createThread,
   deleteNote,
   fetchFullTask,
+  fetchThreadMessages,
   listArtifacts,
   listNotes,
-  listThreadMessages,
   listThreads,
   postThreadMessage,
+  streamChannelMessages,
 } from "./api";
 import type {
   ActiveLocation,
@@ -31,6 +32,7 @@ import type {
   RightPanelTab,
   SseConnectionState,
   TaskExecutionEventItem,
+  UiActiveRunStreamDto,
   UiArtifactProjection,
   UiMessageDto,
   UiNoteDto,
@@ -263,6 +265,11 @@ export default function WorkspaceRightPanel({
   const scopeEpochRef = useRef(0);
   const taskEpochRef = useRef(0);
   const taskAbortRef = useRef<AbortController | null>(null);
+  const threadStreamEpochRef = useRef(0);
+  const threadStreamAbortRef = useRef<AbortController | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+  const seenThreadChunkIdsRef = useRef<Set<string>>(new Set());
+  const threadFetchSeqRef = useRef(0);
   const previewObjectUrlRef = useRef<string | null>(null);
   const onTaskUpdatedRef = useRef(onTaskUpdated);
   onTaskUpdatedRef.current = onTaskUpdated;
@@ -276,7 +283,9 @@ export default function WorkspaceRightPanel({
   const [threads, setThreads] = useState<UiThreadDto[]>([]);
   const [localThreadId, setLocalThreadId] = useState<string | null>(null);
   const activeThreadId = controlledThreadId ?? localThreadId;
+  activeThreadIdRef.current = activeThreadId;
   const [threadMessages, setThreadMessages] = useState<UiMessageDto[]>([]);
+  const [streamingThreadMessages, setStreamingThreadMessages] = useState<UiMessageDto[]>([]);
   const [newThreadTitle, setNewThreadTitle] = useState("");
   const [threadReply, setThreadReply] = useState("");
   const [threadsLoading, setThreadsLoading] = useState(false);
@@ -350,11 +359,18 @@ export default function WorkspaceRightPanel({
   useEffect(() => {
     scopeEpochRef.current += 1;
     taskEpochRef.current += 1;
+    threadStreamEpochRef.current += 1;
+    threadFetchSeqRef.current += 1;
     taskAbortRef.current?.abort();
+    threadStreamAbortRef.current?.abort();
+    threadStreamAbortRef.current = null;
+    activeThreadIdRef.current = null;
+    seenThreadChunkIdsRef.current.clear();
     revokePreviewUrl();
     setThreads([]);
     setLocalThreadId(null);
     setThreadMessages([]);
+    setStreamingThreadMessages([]);
     setNewThreadTitle("");
     setThreadReply("");
     setNotes([]);
@@ -376,6 +392,7 @@ export default function WorkspaceRightPanel({
 
   useEffect(() => () => {
     taskAbortRef.current?.abort();
+    threadStreamAbortRef.current?.abort();
     revokePreviewUrl();
   }, [revokePreviewUrl]);
 
@@ -424,20 +441,215 @@ export default function WorkspaceRightPanel({
     }
   }, [apiFetch, authenticated, location.channelId]);
 
-  const loadThreadMsgs = useCallback(
-    async (threadId: string) => {
+  const startThreadStream = useCallback(
+    async (
+      channelId: string,
+      threadId: string,
+      taskId: string | null,
+      seedRuns?: readonly UiActiveRunStreamDto[],
+    ) => {
       if (!authenticated) return;
-      const myEpoch = scopeEpochRef.current;
-      try {
-        const msgs = await listThreadMessages(apiFetch, threadId);
-        if (scopeEpochRef.current !== myEpoch) return;
-        setThreadMessages(msgs);
-      } catch (err) {
-        if (scopeEpochRef.current !== myEpoch) return;
-        setPanelError(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+      const myScopeEpoch = scopeEpochRef.current;
+      const myStreamEpoch = ++threadStreamEpochRef.current;
+      threadStreamAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      threadStreamAbortRef.current = ctrl;
+      seenThreadChunkIdsRef.current.clear();
+
+      const pendingRunIds = new Set<string>();
+      const finalizedRunIds = new Set<string>();
+      if (seedRuns && seedRuns.length > 0) {
+        const nowIso = new Date().toISOString();
+        for (const r of seedRuns) {
+          pendingRunIds.add(r.runId);
+          for (const cid of r.chunkIds ?? []) {
+            seenThreadChunkIdsRef.current.add(cid);
+          }
+        }
+        setStreamingThreadMessages(
+          seedRuns.map((r) => ({
+            id: `stream-${r.runId}`,
+            spaceId: "",
+            channelId,
+            threadId,
+            role: "assistant",
+            content: r.provisionalContent,
+            taskId: r.taskId,
+            runId: r.runId,
+            artifactIds: [],
+            uiSurface: null,
+            proposalId: null,
+            idempotencyKey: null,
+            replyToMessageId: r.replyToMessageId,
+            deliveryStatus: "streaming",
+            createdAt: nowIso,
+          })),
+        );
+      }
+
+      const isStale = () =>
+        ctrl.signal.aborted ||
+        scopeEpochRef.current !== myScopeEpoch ||
+        threadStreamEpochRef.current !== myStreamEpoch ||
+        activeThreadIdRef.current !== threadId;
+
+      const isComplete = () => finalizedRunIds.size > 0 && pendingRunIds.size === 0;
+
+      let afterSeq = 0;
+      let afterCursor: string | null =
+        seedRuns && seedRuns.length === 1 ? (seedRuns[0].nextCursor ?? null) : null;
+      for (let attempt = 0; attempt < 15 && !isStale() && !isComplete(); attempt += 1) {
+        try {
+          const res = await streamChannelMessages(channelId, {
+            threadId,
+            taskId,
+            afterSeq,
+            afterCursor,
+            follow: true,
+            maxPolls: 40,
+            signal: ctrl.signal,
+            onDelta: (ev) => {
+              if (isStale() || !ev.runId) return;
+              if (ev.chunkId) {
+                if (seenThreadChunkIdsRef.current.has(ev.chunkId)) return;
+                seenThreadChunkIdsRef.current.add(ev.chunkId);
+              }
+              if (!taskId && !finalizedRunIds.has(ev.runId)) {
+                pendingRunIds.add(ev.runId);
+              }
+              setStreamingThreadMessages((prev) => {
+                const idx = prev.findIndex((m) => m.runId === ev.runId);
+                if (idx >= 0) {
+                  const next = prev.slice();
+                  next[idx] = { ...next[idx], content: next[idx].content + ev.delta, deliveryStatus: "streaming" };
+                  return next;
+                }
+                return [
+                  ...prev,
+                  {
+                    id: `stream-${ev.runId}`,
+                    spaceId: "",
+                    channelId,
+                    threadId,
+                    role: "assistant",
+                    content: ev.delta,
+                    taskId: ev.taskId,
+                    runId: ev.runId,
+                    artifactIds: [],
+                    uiSurface: null,
+                    proposalId: null,
+                    idempotencyKey: null,
+                    replyToMessageId: ev.replyToMessageId,
+                    deliveryStatus: "streaming",
+                    createdAt: new Date().toISOString(),
+                  },
+                ];
+              });
+            },
+            onState: (ev) => {
+              if (isStale() || !ev.runId) return;
+              if (!taskId && !finalizedRunIds.has(ev.runId)) {
+                pendingRunIds.add(ev.runId);
+              }
+            },
+            onFinal: (finalMsg) => {
+              if (isStale()) return;
+              if (finalMsg.runId) {
+                finalizedRunIds.add(finalMsg.runId);
+                pendingRunIds.delete(finalMsg.runId);
+              } else if (taskId) {
+                pendingRunIds.clear();
+              }
+              setStreamingThreadMessages((prev) => prev.filter((m) => m.runId !== finalMsg.runId));
+              setThreadMessages((prev) => {
+                if (prev.some((m) => m.id === finalMsg.id)) {
+                  return prev.map((m) => (m.id === finalMsg.id ? finalMsg : m));
+                }
+                return [...prev, finalMsg];
+              });
+              onTaskUpdatedRef.current?.();
+            },
+          });
+          afterSeq = Math.max(afterSeq, res.lastSeq);
+          for (const rid of res.finalRunIds) {
+            finalizedRunIds.add(rid);
+            pendingRunIds.delete(rid);
+          }
+          if (pendingRunIds.size <= 1 && res.lastCursor) {
+            afterCursor = res.lastCursor;
+          } else if (pendingRunIds.size > 1) {
+            afterCursor = null;
+          }
+          if (res.unauthorized) break;
+          if (!isComplete() && !isStale()) {
+            const refreshed = await fetchThreadMessages(apiFetch, threadId);
+            if (isStale()) break;
+            setThreadMessages(refreshed.items);
+            if (refreshed.activeRuns.length === 0) {
+              pendingRunIds.clear();
+              setStreamingThreadMessages([]);
+              break;
+            }
+            for (const r of refreshed.activeRuns) {
+              if (!finalizedRunIds.has(r.runId)) {
+                pendingRunIds.add(r.runId);
+              }
+            }
+          }
+        } catch (err) {
+          if (isStale() || (err instanceof DOMException && err.name === "AbortError")) break;
+          await new Promise((r) => setTimeout(r, 300));
+        }
       }
     },
     [apiFetch, authenticated],
+  );
+
+  const loadThreadMsgs = useCallback(
+    async (threadId: string) => {
+      if (!authenticated) return null;
+      activeThreadIdRef.current = threadId;
+      const myEpoch = scopeEpochRef.current;
+      const myFetchSeq = ++threadFetchSeqRef.current;
+      threadStreamEpochRef.current += 1;
+      threadStreamAbortRef.current?.abort();
+      threadStreamAbortRef.current = null;
+      seenThreadChunkIdsRef.current.clear();
+      setStreamingThreadMessages([]);
+      try {
+        const res = await fetchThreadMessages(apiFetch, threadId);
+        if (
+          scopeEpochRef.current !== myEpoch ||
+          threadFetchSeqRef.current !== myFetchSeq ||
+          activeThreadIdRef.current !== threadId
+        ) {
+          return null;
+        }
+        setThreadMessages(res.items);
+        if (res.activeRuns.length > 0 && location.channelId) {
+          void startThreadStream(
+            location.channelId,
+            threadId,
+            res.activeRuns.length === 1 ? res.activeRuns[0].taskId : null,
+            res.activeRuns,
+          );
+        } else {
+          setStreamingThreadMessages([]);
+        }
+        return res;
+      } catch (err) {
+        if (
+          scopeEpochRef.current !== myEpoch ||
+          threadFetchSeqRef.current !== myFetchSeq ||
+          activeThreadIdRef.current !== threadId
+        ) {
+          return null;
+        }
+        setPanelError(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+        return null;
+      }
+    },
+    [apiFetch, authenticated, location.channelId, startThreadStream],
   );
 
   const loadScopedNotes = useCallback(async () => {
@@ -610,6 +822,14 @@ export default function WorkspaceRightPanel({
   useEffect(() => {
     if (open && activeTab === "threads" && activeThreadId && authenticated) {
       void loadThreadMsgs(activeThreadId);
+    } else {
+      activeThreadIdRef.current = activeThreadId;
+      threadFetchSeqRef.current += 1;
+      threadStreamEpochRef.current += 1;
+      threadStreamAbortRef.current?.abort();
+      threadStreamAbortRef.current = null;
+      seenThreadChunkIdsRef.current.clear();
+      setStreamingThreadMessages([]);
     }
   }, [open, activeTab, activeThreadId, authenticated, refreshSeq, loadThreadMsgs]);
 
@@ -817,13 +1037,39 @@ export default function WorkspaceRightPanel({
     setBusy(true);
     setPanelError(null);
     try {
-      await postThreadMessage(apiFetch, activeThreadId, {
+      const res = await postThreadMessage(apiFetch, activeThreadId, {
         content: threadReply.trim(),
         model: selectedModel || null,
         dispatchTask: true,
       });
       setThreadReply("");
-      await loadThreadMsgs(activeThreadId);
+      if (res.taskDispatchError) {
+        setPanelError(`タスク投入警告 (${res.taskDispatchError.code}): ${res.taskDispatchError.message}`);
+      }
+      const loaded = await loadThreadMsgs(activeThreadId);
+      const alreadyFinalized = Boolean(
+        res.message.runId &&
+          loaded?.items.some((m) => m.role === "assistant" && m.runId === res.message.runId),
+      );
+      if (
+        loaded &&
+        loaded.activeRuns.length === 0 &&
+        res.message.taskId &&
+        res.message.runId &&
+        !alreadyFinalized &&
+        location.channelId
+      ) {
+        void startThreadStream(location.channelId, activeThreadId, res.message.taskId, [
+          {
+            runId: res.message.runId,
+            taskId: res.message.taskId,
+            replyToMessageId: res.message.id,
+            status: "RUNNING",
+            provisionalContent: "",
+          },
+        ]);
+      }
+      onTaskUpdated?.();
     } catch (err) {
       setPanelError(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
     } finally {
@@ -919,6 +1165,14 @@ export default function WorkspaceRightPanel({
     { id: "artifacts", label: "成果物" },
     { id: "runs", label: "実行" },
   ];
+
+  const mergedThreadMessages = useMemo(() => {
+    const finalizedRuns = new Set(
+      threadMessages.filter((m) => m.role === "assistant" && m.runId).map((m) => m.runId!),
+    );
+    const pending = streamingThreadMessages.filter((m) => !m.runId || !finalizedRuns.has(m.runId));
+    return pending.length > 0 ? [...threadMessages, ...pending] : threadMessages;
+  }, [threadMessages, streamingThreadMessages]);
 
   const taskBrowserSessions = useMemo(
     () => (activeTaskId ? browserSessions.filter((s) => s.taskId === activeTaskId) : []),
@@ -1053,14 +1307,16 @@ export default function WorkspaceRightPanel({
 
                 {activeThreadId && (
                   <div className="v8-side-card" data-testid="thread-detail-box">
-                    <strong>スレッド内メッセージ ({threadMessages.length})</strong>
+                    <strong>スレッド内メッセージ ({mergedThreadMessages.length})</strong>
                     <div className="v8-thread-messages">
-                      {threadMessages.map((m) => (
+                      {mergedThreadMessages.map((m) => (
                         <div key={m.id} className="v8-thread-msg" data-testid={`thread-msg-${m.id}`}>
                           <div className="v8-muted">
-                            {m.role} · {new Date(m.createdAt).toLocaleTimeString()}
+                            {m.role}
+                            {m.deliveryStatus === "streaming" ? " (生成中...)" : m.deliveryStatus === "failed" ? " (失敗)" : ""} ·{" "}
+                            {new Date(m.createdAt).toLocaleTimeString()}
                           </div>
-                          <SafeMarkdown text={m.content} />
+                          <SafeMarkdown text={m.content || (m.deliveryStatus === "streaming" ? "思考中..." : "")} />
                         </div>
                       ))}
                     </div>

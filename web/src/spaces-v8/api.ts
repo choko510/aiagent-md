@@ -7,6 +7,7 @@ import {
   type ModelCatalogResponse,
 } from "../api/client";
 import type {
+  UiActiveRunStreamDto,
   UiActivityFilter,
   UiActivityResponse,
   UiArtifactProjection,
@@ -104,11 +105,20 @@ export async function createChannel(
   return res.channel;
 }
 
-export async function listChannelMessages(api: ApiClient, channelId: string, limit = 200): Promise<UiMessageDto[]> {
-  const res = await api<{ items: UiMessageDto[] }>(
+export async function fetchChannelMessages(
+  api: ApiClient,
+  channelId: string,
+  limit = 200,
+): Promise<{ items: UiMessageDto[]; activeRuns: UiActiveRunStreamDto[] }> {
+  const res = await api<{ items: UiMessageDto[]; activeRuns?: UiActiveRunStreamDto[] }>(
     `/v1/ui/channels/${encodeURIComponent(channelId)}/messages?limit=${limit}`,
   );
-  return res.items ?? [];
+  return { items: res.items ?? [], activeRuns: res.activeRuns ?? [] };
+}
+
+export async function listChannelMessages(api: ApiClient, channelId: string, limit = 200): Promise<UiMessageDto[]> {
+  const res = await fetchChannelMessages(api, channelId, limit);
+  return res.items;
 }
 
 export async function postChannelMessage(
@@ -117,7 +127,6 @@ export async function postChannelMessage(
   body: {
     idempotencyKey?: string;
     content: string;
-    role?: "user" | "assistant" | "system";
     model?: string | null;
     profile?: string;
     artifactIds?: string[];
@@ -132,6 +141,187 @@ export async function postChannelMessage(
       ...body,
     }),
   });
+}
+
+export async function postStudioReply(
+  api: ApiClient,
+  channelId: string,
+  body: {
+    idempotencyKey?: string;
+    content?: string;
+    uiSurface: Record<string, unknown>;
+    threadId?: string | null;
+    releaseId?: string | null;
+    draftId?: string | null;
+  },
+): Promise<{ message: UiMessageDto; replayed: boolean }> {
+  return api(`/v1/ui/channels/${encodeURIComponent(channelId)}/studio-reply`, {
+    method: "POST",
+    body: JSON.stringify({
+      idempotencyKey: body.idempotencyKey ?? makeIdempotencyKey("studio-reply"),
+      ...body,
+    }),
+  });
+}
+
+export type ChannelStreamDeltaEvent = {
+  runId: string;
+  taskId: string | null;
+  replyToMessageId: string | null;
+  chunkId: string;
+  cursor: string;
+  seq: number;
+  delta: string;
+};
+
+export type ChannelStreamRunStateEvent = {
+  runId: string;
+  taskId: string;
+  state: string;
+};
+
+export async function streamChannelMessages(
+  channelId: string,
+  opts: {
+    threadId?: string | null;
+    taskId?: string | null;
+    afterSeq?: number;
+    afterCursor?: string | null;
+    follow?: boolean;
+    maxPolls?: number;
+    signal?: AbortSignal;
+    onDelta?: (ev: ChannelStreamDeltaEvent) => void;
+    onState?: (ev: ChannelStreamRunStateEvent) => void;
+    onFinal?: (message: UiMessageDto) => void;
+  },
+): Promise<{
+  lastSeq: number;
+  lastCursor: string | null;
+  sawFinal: boolean;
+  finalRunIds: string[];
+  unauthorized: boolean;
+}> {
+  const qs = new URLSearchParams();
+  if (opts.threadId) qs.set("threadId", opts.threadId);
+  if (opts.taskId) qs.set("taskId", opts.taskId);
+  const startSeq = Math.max(0, opts.afterSeq ?? 0);
+  const startCursor = opts.afterCursor && opts.afterCursor.trim() ? opts.afterCursor.trim() : null;
+  if (startCursor) {
+    qs.set("afterCursor", startCursor);
+  } else if (startSeq > 0) {
+    qs.set("afterSeq", String(startSeq));
+  }
+  qs.set("follow", String(opts.follow ?? true));
+  qs.set("maxPolls", String(opts.maxPolls ?? 40));
+
+  const headers: Record<string, string> = {};
+  if (startCursor) {
+    headers["Last-Event-ID"] = startCursor;
+  } else if (startSeq > 0) {
+    headers["Last-Event-ID"] = String(startSeq);
+  }
+  const resp = await fetch(`/v1/ui/channels/${encodeURIComponent(channelId)}/stream?${qs.toString()}`, {
+    credentials: "include",
+    headers,
+    signal: opts.signal,
+  });
+  if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+    return {
+      lastSeq: startSeq,
+      lastCursor: startCursor,
+      sawFinal: false,
+      finalRunIds: [],
+      unauthorized: resp.status === 401,
+    };
+  }
+  if (!resp.ok || !resp.body) {
+    throw new ApiClientError(resp.status, `STREAM_HTTP_${resp.status}`);
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let lastSeq = startSeq;
+  let lastCursor: string | null = startCursor;
+  let sawFinal = false;
+  const finalRunIds: string[] = [];
+
+  const processFrames = (flush: boolean) => {
+    const parts = buf.split(/\r?\n\r?\n/);
+    buf = flush ? "" : (parts.pop() ?? "");
+    for (const frame of parts) {
+      const trimmed = frame.trim();
+      if (!trimmed) continue;
+      let idStr = "";
+      let eventKind = "";
+      const dataLines: string[] = [];
+      for (const ln of trimmed.split(/\r?\n/)) {
+        if (ln.startsWith(":")) continue;
+        if (ln.startsWith("id:")) idStr = ln.slice(3).trim();
+        else if (ln.startsWith("event:")) eventKind = ln.slice(6).trim();
+        else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
+      }
+      const rawData = dataLines.join("\n");
+      if (!rawData) continue;
+      try {
+        const parsed = JSON.parse(rawData) as Record<string, unknown>;
+        if (eventKind === "message.delta") {
+          const seqVal = typeof parsed.seq === "number" ? parsed.seq : Number(idStr) || 0;
+          if (seqVal > lastSeq) lastSeq = seqVal;
+          const cursorVal =
+            typeof parsed.cursor === "string" && parsed.cursor
+              ? parsed.cursor
+              : idStr && !/^\d+$/.test(idStr)
+                ? idStr
+                : "";
+          if (cursorVal) lastCursor = cursorVal;
+          const runIdVal = String(parsed.runId ?? "");
+          const chunkIdVal =
+            typeof parsed.chunkId === "string" && parsed.chunkId ? parsed.chunkId : `${runIdVal}:${seqVal}`;
+          opts.onDelta?.({
+            runId: runIdVal,
+            taskId: typeof parsed.taskId === "string" ? parsed.taskId : null,
+            replyToMessageId: typeof parsed.replyToMessageId === "string" ? parsed.replyToMessageId : null,
+            chunkId: chunkIdVal,
+            cursor: cursorVal,
+            seq: seqVal,
+            delta: String(parsed.delta ?? ""),
+          });
+        } else if (eventKind === "run.state") {
+          opts.onState?.({
+            runId: String(parsed.runId ?? ""),
+            taskId: String(parsed.taskId ?? ""),
+            state: String(parsed.state ?? ""),
+          });
+        } else if (eventKind === "message.final") {
+          const msg = parsed.message as UiMessageDto | undefined;
+          if (msg && msg.id) {
+            sawFinal = true;
+            if (msg.runId) {
+              finalRunIds.push(msg.runId);
+            }
+            opts.onFinal?.(msg);
+          }
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    if (chunk) {
+      buf += chunk;
+      processFrames(false);
+    }
+  }
+  buf += decoder.decode();
+  processFrames(true);
+
+  return { lastSeq, lastCursor, sawFinal, finalRunIds, unauthorized: false };
 }
 
 export async function listThreads(api: ApiClient, channelId: string): Promise<UiThreadDto[]> {
@@ -151,11 +341,20 @@ export async function createThread(
   return res.thread;
 }
 
-export async function listThreadMessages(api: ApiClient, threadId: string, limit = 200): Promise<UiMessageDto[]> {
-  const res = await api<{ items: UiMessageDto[] }>(
+export async function fetchThreadMessages(
+  api: ApiClient,
+  threadId: string,
+  limit = 200,
+): Promise<{ items: UiMessageDto[]; activeRuns: UiActiveRunStreamDto[] }> {
+  const res = await api<{ items: UiMessageDto[]; activeRuns?: UiActiveRunStreamDto[] }>(
     `/v1/ui/threads/${encodeURIComponent(threadId)}/messages?limit=${limit}`,
   );
-  return res.items ?? [];
+  return { items: res.items ?? [], activeRuns: res.activeRuns ?? [] };
+}
+
+export async function listThreadMessages(api: ApiClient, threadId: string, limit = 200): Promise<UiMessageDto[]> {
+  const res = await fetchThreadMessages(api, threadId, limit);
+  return res.items;
 }
 
 export async function postThreadMessage(

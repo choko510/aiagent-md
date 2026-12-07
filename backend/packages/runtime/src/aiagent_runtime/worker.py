@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import os
 import socket
@@ -191,8 +192,22 @@ class RuntimeWorker:
                     outcome = SegmentOutcome("REVOKED", detail="SCOPE_REVOKED")
                 else:
                     outcome = SegmentOutcome("CANCELLED")
+                    streamed_chunks = 0
+
+                    def _on_delta(delta: str) -> None:
+                        nonlocal streamed_chunks
+                        if delta:
+                            streamed_chunks += 1
+
+                    sig = inspect.signature(self.runtime.run_segment)
+                    accepts_on_delta = "on_delta" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
                     for _ in range(MAX_REBUILDS + 1):
-                        outcome = await self.runtime.run_segment(claim, profile)
+                        if accepts_on_delta:
+                            outcome = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
+                        else:
+                            outcome = await self.runtime.run_segment(claim, profile)
                         if outcome.status != "REBUILD":
                             break
                         log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)

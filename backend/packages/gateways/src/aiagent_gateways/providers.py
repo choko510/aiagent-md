@@ -218,6 +218,7 @@ def _consume_read_pages(pages: list[dict[str, Any]], start: int) -> tuple[int, i
 
 
 _NIHONGO_FIXTURE_SOCIAL = re.compile(r"(?<![a-z0-9])(?:lp|sns)(?![a-z0-9])")
+_ARTIFACT_UUID_RE = re.compile(r"id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 
 
 def _fake_nihongo_references(first: str) -> tuple[list[tuple[str, str]], str]:
@@ -405,6 +406,37 @@ def fake_policy(stream: str, messages: list[dict[str, Any]], tools: list[str]) -
         if "search" in r:
             return {"content": "The widget price is 42."}
         return _call("search", query="widget price")
+    user_indices = [i for i, m in enumerate(messages) if m.get("kind") == "user"]
+    user_msgs = [str(messages[i].get("content", "")) for i in user_indices]
+    latest_user = user_msgs[-1] if user_msgs else ""
+    latest_lower = latest_user.lower()
+    if stream == "main" and "ingest_file_readonly" in tools and "[attached artifacts" in latest_lower:
+        last_user_idx = user_indices[-1]
+        after_latest = _results(messages[last_user_idx + 1 :])
+        if "ingest_file_readonly" not in after_latest:
+            aid_match = _ARTIFACT_UUID_RE.search(latest_user)
+            if aid_match is not None:
+                question = latest_user.split("[Attached Artifacts", 1)[0].strip()[:200] or "Summarize attached file"
+                return _call("ingest_file_readonly", artifactId=aid_match.group(1).lower(), question=question)
+        else:
+            res = after_latest["ingest_file_readonly"]
+            raw_grounded = res.get("grounded")
+            grounded: dict[str, Any] = raw_grounded if isinstance(raw_grounded, dict) else {}
+            grounded_ans = str(grounded.get("answer") or "")
+            chunk_texts = " ".join(
+                str(ch.get("text") or "") for ch in (res.get("chunks") or []) if isinstance(ch, dict)
+            ).strip()
+            if grounded.get("status") in ("answered", "conditional") and grounded_ans:
+                snippet = grounded_ans
+            elif chunk_texts:
+                snippet = chunk_texts[:200]
+            else:
+                snippet = grounded_ans or str(res.get("artifactId") or "parsed")
+            return {"content": f"answer (artifact={res.get('artifactId', '')}): {snippet}"}
+    if len(user_msgs) > 1:
+        prior_snippet = " ".join(user_msgs[-2].split())[:60]
+        latest_snippet = " ".join(latest_user.split())[:120]
+        return {"content": f"answer (ctx={prior_snippet}): {latest_snippet}"}
     return {"content": f"answer: {first[:80]}"}
 
 

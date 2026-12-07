@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -49,16 +50,65 @@ class MultimodalToolExecutor:
                 workspace_id = str(task["workspace_id"])
                 if not control.scope_active(c, claim.tenant_id, claim.owner_user_id, workspace_id):
                     return []
-                rows = c.execute(
+                msg_rows = c.execute(
+                    "SELECT artifact_ids_json FROM agent.ui_messages"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND task_id=%s"
+                    " ORDER BY created_at DESC LIMIT 10",
+                    (claim.tenant_id, claim.owner_user_id, workspace_id, claim.task_id),
+                ).fetchall()
+                attached_ids: list[str] = []
+                seen_attached: set[str] = set()
+                for mr in msg_rows:
+                    for aid in mr.get("artifact_ids_json") or []:
+                        if isinstance(aid, str):
+                            try:
+                                norm = str(uuid.UUID(aid)).lower()
+                            except ValueError:
+                                continue
+                            if norm not in seen_attached:
+                                seen_attached.add(norm)
+                                attached_ids.append(norm)
+
+                attached_rows: list[dict[str, Any]] = []
+                if attached_ids:
+                    raw_attached = c.execute(
+                        "SELECT a.id, a.original_filename, a.detected_format, a.expires_at"
+                        " FROM agent.mmi_artifacts a"
+                        " WHERE a.tenant_id=%s AND a.owner_user_id=%s AND a.workspace_id=%s"
+                        " AND a.id = ANY(%s::uuid[])"
+                        " AND a.quarantine_state='admitted' AND a.expires_at > clock_timestamp()"
+                        " AND EXISTS ("
+                        "   SELECT 1 FROM agent.mmi_parse_jobs j"
+                        "   WHERE j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
+                        "   AND j.status='succeeded' AND j.expires_at > clock_timestamp() AND j.outcome_json IS NOT NULL"
+                        " )",
+                        (claim.tenant_id, claim.owner_user_id, workspace_id, attached_ids),
+                    ).fetchall()
+                    by_id = {str(r["id"]): r for r in raw_attached}
+                    attached_rows = [by_id[aid] for aid in attached_ids if aid in by_id]
+
+                ws_rows = c.execute(
                     "SELECT a.id, a.original_filename, a.detected_format, a.expires_at"
                     " FROM agent.mmi_artifacts a"
-                    " JOIN agent.mmi_parse_jobs j ON j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
                     " WHERE a.tenant_id=%s AND a.owner_user_id=%s AND a.workspace_id=%s"
                     " AND a.quarantine_state='admitted' AND a.expires_at > clock_timestamp()"
-                    " AND j.status='succeeded' AND j.expires_at > clock_timestamp() AND j.outcome_json IS NOT NULL"
+                    " AND EXISTS ("
+                    "   SELECT 1 FROM agent.mmi_parse_jobs j"
+                    "   WHERE j.tenant_id=a.tenant_id AND j.artifact_id=a.id"
+                    "   AND j.status='succeeded' AND j.expires_at > clock_timestamp() AND j.outcome_json IS NOT NULL"
+                    " )"
                     " ORDER BY a.created_at DESC LIMIT 20",
                     (claim.tenant_id, claim.owner_user_id, workspace_id),
                 ).fetchall()
+                rows: list[dict[str, Any]] = []
+                seen_ids: set[str] = set()
+                for r in [*attached_rows, *ws_rows]:
+                    rid = str(r["id"])
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        rows.append(r)
+                    if len(rows) >= 20:
+                        break
         except control.ControlError:
             return []
         return [
