@@ -2313,7 +2313,10 @@ class ModelGateway:
         from .context_artifacts import artifact_aad
 
         q_tokens = _tokenize(query)
-        ring = getattr(self, "context_keys", None) or getattr(self, "ring", None)
+        raw_key = (
+            getattr(self, "context_key", None) or getattr(self, "context_keys", None) or getattr(self, "ring", None)
+        )
+        ring: KeyRing | None = KeyRing.single(raw_key) if isinstance(raw_key, bytes) else raw_key
         if ring is None:
             return []
         fallback_items: list[dict[str, Any]] = []

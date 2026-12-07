@@ -102,7 +102,7 @@ def test_r8_p1_01_p1_04_composition_root_extraction_worker_idempotency_and_autos
         gw = ModelGateway(
             gw_db,
             providers={"fake": provider},
-            routes={"fake-gateway": [Route(provider="fake", model="fake-gateway")]},
+            routes={"fake-gateway": [Route(provider="fake", provider_model="fake-gateway")]},
             context_key=ring,
         )
         ingest = MemoryIngest(gw_db, ring)
