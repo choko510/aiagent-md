@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/client-ui-model",
     "crates/client-theme",
+    "crates/client-core",
+    "crates/client-view-model",
     "crates/client-render-egui",
     "crates/client-transport",
     "crates/client-app-desktop",

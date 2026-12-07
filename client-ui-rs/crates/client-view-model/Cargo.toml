@@ -5,8 +5,6 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 # Standalone workspace boundary until Orchestrator integrates into client-ui-rs/Cargo.toml.
-[workspace]
-
 [dependencies]
 client-theme = { path = "../client-theme" }
 client-ui-model = { path = "../client-ui-model" }
