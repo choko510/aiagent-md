@@ -1,0 +1,96 @@
+name: ui-spaces-v8
+# Additive CI gates for Spaces V8 Web UI, Canonical IR parity, and Rust/egui client workspace.
+on:
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'client-ui-rs/**'
+      - 'contracts/ui/**'
+      - 'ui-shared/**'
+      - '.github/workflows/ui-spaces-v8.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'client-ui-rs/**'
+      - 'contracts/ui/**'
+      - 'ui-shared/**'
+      - '.github/workflows/ui-spaces-v8.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-spaces-v8-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-ui-and-parity:
+    name: Web UI typecheck, Vite build & IR validator parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Web UI dependencies
+        run: npm --prefix web ci --no-audit --no-fund
+      - name: TypeScript check
+        run: npm --prefix web run check
+      - name: Vite production build
+        run: npm --prefix web run build
+      - name: Canonical UI IR validator parity check
+        run: node web/src/ui-engine/validator.parity.mjs
+
+  rust-egui-client:
+    name: Rust egui workspace test, clippy & Linux build check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cargo workspace test
+        run: cargo test --workspace --manifest-path client-ui-rs/Cargo.toml
+      - name: Cargo workspace clippy
+        run: cargo clippy --workspace --all-targets --manifest-path client-ui-rs/Cargo.toml -- -D warnings
+      - name: Cargo release check/build
+        run: |
+          if grep -q "client-app-desktop" client-ui-rs/Cargo.toml; then
+            cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
+          else
+            cargo build --release --workspace --manifest-path client-ui-rs/Cargo.toml
+          fi
+
+  rust-egui-windows-smoke:
+    name: Rust egui Windows release & packaging smoke
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cargo workspace test (Windows)
+        run: cargo test --workspace --manifest-path client-ui-rs/Cargo.toml
+      - name: Cargo workspace clippy (Windows)
+        run: cargo clippy --workspace --all-targets --manifest-path client-ui-rs/Cargo.toml -- -D warnings
+      - name: Cargo release / Windows package smoke
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -Raw "client-ui-rs/Cargo.toml"
+          if ($manifest -match "client-app-desktop") {
+            cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
+          } else {
+            cargo build --release --workspace --manifest-path client-ui-rs/Cargo.toml
+          }
+          if (Test-Path "client-ui-rs/scripts/package-windows.ps1") {
+            & client-ui-rs/scripts/package-windows.ps1
+          } elseif (Test-Path "scripts/package-windows.ps1") {
+            & scripts/package-windows.ps1
+          }
