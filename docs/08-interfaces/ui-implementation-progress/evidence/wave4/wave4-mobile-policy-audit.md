@@ -18,7 +18,7 @@
 
 | プラットフォーム / 対象 | ステータス | 根拠 / 実測環境・制約 |
 |---|---|---|
-| **Web Desktop (React DOM)** | `PASS` | 実ヘッドレス Chromium 上の Vite ビルド済み `web/dist/?ui=v8` + 実 FastAPI (`InMemoryUiSpacesStore` + `InMemoryUiCustomizationStore`) にて検証済み。`tsc --noEmit` + `vite build` (87 modules) 通過。 |
+| **Web Desktop (React DOM)** | `PASS` | 実ヘッドレス Chromium 上の Vite ビルド済み `web/dist/?ui=v8` + 実 FastAPI (`InMemoryUiSpacesStore` + `InMemoryUiCustomizationStore`) にて検証済み。`tsc --noEmit` + `vite build` (Wave 4 UI4-B 時点 `87 modules` -> 是正後 `caa8729` で `89 modules`) 通過。 |
 | **Mobile Web (`360x800` / `390x844` / `844x390` / `768x1024`, Chromium Mobile Viewport)** | `PASS` | `backend/tests/test_ui_wave4_mobile_and_policy_e2e.py` により実ヘッドレス Chromium (`has_touch=True`, `locale="ja-JP"`) 上で全 4 ビューポート × 4 画面状態 (Home / Nav Drawer or Left Rail / Space Channel / Right Panel 5タブ) の `scrollWidth <= clientWidth`、safe-area CSS (`env(safe-area-inset-*)`)、`>= 44px` タッチターゲット、日本語 IME CDP ガード、ARIA ランドマーク、`:focus-visible` を実測検証済み。 |
 | **Windows Native (`Rust egui glow`)** | `EXPERIMENTAL` | `UI4-A` にてパッケージング・実験的提供として扱う（UI4-B の変更対象外）。 |
 | **Windows Native (`wgpu`)** | `FAIL_MEMORY_AND_SCROLL_WAVE0` | Wave 0 ベンチマークにてメモリ使用量およびスクロール／描画要件で不合格と記録済み。 |
@@ -85,7 +85,7 @@
   - `xcodebuild` / `trunk` / `wasm-pack`: いずれも未導入（Windows ホスト）
   - `adb devices`: `List of devices attached`（接続デバイス `0` 台）
 - **静的型検査・ビルド**:
-  - `npm --prefix web run check && npm --prefix web run build`: `PASS` (`tsc --noEmit` + `vite build`, 87 modules)
+  - `npm --prefix web run check && npm --prefix web run build`: `PASS` (`tsc --noEmit` + `vite build`, UI4-B 時点 87 modules / 最終統合 `caa8729` 時点 89 modules)
 - **Lint / Format**:
   - `uv run --directory backend ruff format tests/test_ui_wave4_mobile_and_policy_e2e.py`: `PASS`
   - `uv run --directory backend ruff check tests/test_ui_wave4_mobile_and_policy_e2e.py`: `PASS` (`All checks passed!`)

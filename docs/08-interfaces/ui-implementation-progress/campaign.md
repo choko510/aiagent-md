@@ -2,7 +2,7 @@
 
 - **Repository**: `choko510/aiagent-md`
 - **固定 `origin/main` SHA**: `9665cdcc4337afbf6ab425970a7fbdc2769b0282` (PR #148 Wave4 + PR #112 ntlint マージ済み)
-- **既存 DB Migration ベースライン**: `0001` – `0052` (不変)
+- **既存 DB Migration ベースライン**: `0001` – `0052` (既存不変; Wave 2 で `0053`, Wave 3 で `0054`, 是正で後方互換 `0055` を追加)
 - **実装仕様書 Ref**: `origin/docs/ui-v8-reference` (`bcc632743465fc9565a16f36976dfaede9dab40e`)
 - **UI研究資料 Ref (PR #149)**: `origin/docs/cross-platform-generative-ui-research` (`a15492eeb071444b28be976ff65bf2360fa0c8ad`)
 - **承認済みUX基準 (`spaces-v8.html`)**:
@@ -19,8 +19,8 @@
 | Wave 1 | `integration/ui-wave1-ui-engine` | `7245bedacc332b10d01ba71902835e431fca0e89` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | [#161](https://github.com/choko510/aiagent-md/pull/161) | `PASS` | Canonical IR v1 / React & egui 19種カタログ / Safe-Start / パリティ全通過 |
 | Wave 2 | `integration/ui-wave2-product-client` | `8368d5f057f8a8e98dfdc55e5529c315de94f84c` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` (code `62b88582`) | [#164](https://github.com/choko510/aiagent-md/pull/164) | `PASS_LOCAL_PENDING_PG_CI` | 実Backend接続 Spaces V8 Client (`0053` 追加、28 passed / 3 PG-skipped) |
 | Wave 3 | `integration/ui-wave3-customization` | `9a55647be257c3c0c1ec6e10e6138b51530bd7f4` | `2bbb90ad6b5b85f95ad4977376c15274700602da` (code `21ed8f47`) | [#165](https://github.com/choko510/aiagent-md/pull/165) | `PASS` | AI Customization Studio (Tier 0/1, `0054` 追加, GH Actions 7/7 CI PASS incl. `postgres:16` + E2E) |
-| Wave 4 | `integration/ui-wave4-cross-platform` | `2bbb90ad6b5b85f95ad4977376c15274700602da` | `476b7696d15eeeebfc71fc0f546c5844c019f197` (ledger `ee6326ae46e7ff99d26dcb8f44f34ee904fac932`) | [#166](https://github.com/choko510/aiagent-md/pull/166) | `UI_WAVE4_WITH_EXTERNAL_GATES` | Windows egui `glow` 実験パッケージ (`EXPERIMENTAL`), Mobile Web / CUI-T18 WASM 排除, 10k 仮想スクロール + 55Hz 結合, 5試行実測ベンチ, スクリーンショット, **GH Actions 12/12 CI PASS** |
+| Wave 4 | `integration/ui-wave4-cross-platform` | `2bbb90ad6b5b85f95ad4977376c15274700602da` | `caa87295d15de618ae65b9c4fcad2b74edb8ed62` (初期 `476b7696` / 初期CI `25ec0eaf`) | [#166](https://github.com/choko510/aiagent-md/pull/166) | `UI_WAVE4_WITH_EXTERNAL_GATES` | Windows egui `glow` 実験パッケージ (`EXPERIMENTAL`), Mobile Web / CUI-T18 WASM 排除, 10k 仮想スクロール + 55Hz 結合, P1-01 実チャット/SSE/添付, P1-02 AI Studio Gateway RPC, P1-03 10k Keyset カーソル (`0055`), P2 ベンチゲート・台帳整合 (`ACCEPT`) |
 
 ## キャンペーン完了状況
-- **Wave 0 – Wave 4 完了**: 累積最終 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`) で GitHub Actions 12/12 PASS（`backend.yml` PostgreSQL 16 + E2E + Compose Isolation / `static-contracts` / `ui-spaces-v8.yml`）。Wave 5 は未着手・明示除外。
+- **Wave 0 – Wave 4 完了 + レビュー是正適用済み**: 累積最終 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`) に P1-01 / P1-02 / P1-03 / P2 修正（`caa87295d15de618ae65b9c4fcad2b74edb8ed62`）を統合し、ローカル全体試験通過・最終独立統合レビュー `ACCEPT`。Push 後 GitHub Actions 全チェックを実行確認する。Wave 5 は未着手・明示除外。
 - **残存外部ゲート (`PARKED_EXTERNAL`)**: iOS Native/Simulator（macOS/Xcode 不在）、Android 実機・署名鍵（実機未接続）、Windows Authenticode 署名証明書。

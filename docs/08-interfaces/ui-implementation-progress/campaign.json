@@ -76,15 +76,28 @@
       "branch": "integration/ui-wave4-cross-platform",
       "base_sha": "2bbb90ad6b5b85f95ad4977376c15274700602da",
       "accepted_code_head": "476b7696d15eeeebfc71fc0f546c5844c019f197",
-      "ci_verified_head": "ee6326ae46e7ff99d26dcb8f44f34ee904fac932",
+      "initial_pr166_ci_head": "25ec0eafacc64bee6e4375ac3fb0caac01340482",
+      "remediated_code_head": "caa87295d15de618ae65b9c4fcad2b74edb8ed62",
+      "web_vite_modules": 89,
+      "perf_metric_id_scheme": {
+        "web": "W-P01..W-P12 (maps to P* in bench_web_wave4.json)",
+        "windows_native": "N-P01..N-P11 (maps to P* in bench_windows_wave4.json)"
+      },
       "pr_number": 166,
       "pr_url": "https://github.com/choko510/aiagent-md/pull/166",
-      "ci_checks_passed": "12/12",
+      "ci_checks_passed": "pending_remediated_push (baseline 12/12 PASS on 25ec0eaf)",
       "status": "UI_WAVE4_WITH_EXTERNAL_GATES",
       "tasks": {
         "UI4-A": { "branch": "feat/ui4-a-windows-packaging", "sha": "9ef70c874e2e0c1bbd9ab65f27ab0a439abddb88", "status": "EXPERIMENTAL", "repair_rounds": 1 },
         "UI4-B": { "branch": "feat/ui4-b-mobile-policy-audit", "sha": "51ef384afba0197a7ac32d720afb6319508a4a28", "status": "PASS", "repair_rounds": 0 },
         "UI4-C": { "branch": "feat/ui4-c-web-perf-ci", "sha": "ce1292410055c1eb2b52739a226ea9246576e654", "status": "PASS", "repair_rounds": 0 }
+      },
+      "remediation": {
+        "MIGRATION_0055": { "sha": "d8dad0fb6c453fddf8a3139c17882ecb81edfcdf", "status": "PASS" },
+        "FIX-B_P1-02": { "sha": "7b1ac16ca557956f139cedd39bbfb016d09a7023", "merge_sha": "50ff86822ac4eee02f9d5b0d959767768fc88840", "status": "ACCEPT", "repair_rounds": 1 },
+        "FIX-A_P1-01": { "sha": "54c5e9ba0a9d0c131bba17dce12b84fea3fce7eb", "merge_sha": "eebaf6ec5d65132d09c4db2a0d38d64024f50d08", "status": "ACCEPT", "repair_rounds": 1 },
+        "FIX-C_P1-03_P2-1": { "sha": "1db8a1ec5d2435670754864541f088c3253f6015", "merge_sha": "aa160f78ed64627ad8019123e07017d8e452b1b2", "status": "ACCEPT", "repair_rounds": 0 },
+        "P2_POLISH_AND_FINAL_REVIEW": { "sha": "caa87295d15de618ae65b9c4fcad2b74edb8ed62", "status": "ACCEPT", "p0": 0, "p1": 0, "p2_non_blocking": 3 }
       }
     }
   },
