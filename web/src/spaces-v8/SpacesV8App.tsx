@@ -38,13 +38,15 @@ import {
   deleteChat,
   dismissSpaceProposal,
   fetchAllowedModels,
+  fetchChannelMessages,
   fetchFullTask,
   getActivity,
-  listChannelMessages,
   listChannels,
   listChats,
   listSpaces,
   postChannelMessage,
+  postStudioReply,
+  streamChannelMessages,
   updateChat,
 } from "./api";
 import ChannelSidebar from "./ChannelSidebar";
@@ -54,6 +56,7 @@ import type {
   ApprovalDialogTarget,
   ConsoleToolTarget,
   RightPanelTab,
+  UiActiveRunStreamDto,
   UiActivityBadgeCounts,
   UiActivityItem,
   UiChannelDto,
@@ -202,6 +205,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const [spaces, setSpaces] = useState<UiSpaceDto[]>([]);
   const [channelsBySpace, setChannelsBySpace] = useState<Record<string, UiChannelDto[]>>({});
   const [messages, setMessages] = useState<UiMessageDto[]>([]);
+  const [streamingMessages, setStreamingMessages] = useState<UiMessageDto[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [proposalsByChannel, setProposalsByChannel] = useState<Record<string, UiProposalDto[]>>({});
 
@@ -254,6 +258,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const activeChannelIdRef = useRef<string | null>(location.channelId);
   activeChannelIdRef.current = location.channelId;
   const messagesFetchSeqRef = useRef(0);
+  const channelStreamEpochRef = useRef(0);
+  const channelStreamAbortRef = useRef<AbortController | null>(null);
 
   // Modals / Drawers / Mobile touch swipe
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
@@ -294,6 +300,9 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setAuthEpoch((e) => e + 1);
     chatsFetchSeqRef.current += 1;
     messagesFetchSeqRef.current += 1;
+    channelStreamEpochRef.current += 1;
+    channelStreamAbortRef.current?.abort();
+    channelStreamAbortRef.current = null;
     deepLinkAppliedRef.current = false;
     for (const ctrl of uploadAbortRef.current.values()) {
       ctrl.abort();
@@ -309,6 +318,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setSpaces([]);
     setChannelsBySpace({});
     setMessages([]);
+    setStreamingMessages([]);
     setMessagesLoading(false);
     setProposalsByChannel({});
     setModels([]);
@@ -855,20 +865,150 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     })();
   }, [session?.authenticated, location, apiFetch]);
 
+  useEffect(() => () => {
+    channelStreamAbortRef.current?.abort();
+  }, []);
+
+  const startChannelStream = useCallback(
+    async (
+      targetChannelId: string,
+      taskId: string | null,
+      seedRuns?: readonly UiActiveRunStreamDto[],
+    ) => {
+      if (!sessionRef.current?.authenticated) return;
+      const myEpoch = authEpochRef.current;
+      const myStreamEpoch = ++channelStreamEpochRef.current;
+      channelStreamAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      channelStreamAbortRef.current = ctrl;
+
+      if (seedRuns && seedRuns.length > 0) {
+        const nowIso = new Date().toISOString();
+        setStreamingMessages(
+          seedRuns.map((r) => ({
+            id: `stream-${r.runId}`,
+            spaceId: "",
+            channelId: targetChannelId,
+            threadId: null,
+            role: "assistant",
+            content: r.provisionalContent,
+            taskId: r.taskId,
+            runId: r.runId,
+            artifactIds: [],
+            uiSurface: null,
+            proposalId: null,
+            idempotencyKey: null,
+            replyToMessageId: r.replyToMessageId,
+            deliveryStatus: "streaming",
+            createdAt: nowIso,
+          })),
+        );
+      }
+
+      const isStale = () =>
+        ctrl.signal.aborted ||
+        authEpochRef.current !== myEpoch ||
+        channelStreamEpochRef.current !== myStreamEpoch ||
+        activeChannelIdRef.current !== targetChannelId;
+
+      let afterSeq = 0;
+      let sawFinal = false;
+      for (let attempt = 0; attempt < 20 && !isStale() && !sawFinal; attempt += 1) {
+        try {
+          const res = await streamChannelMessages(targetChannelId, {
+            taskId,
+            afterSeq,
+            follow: true,
+            maxPolls: 40,
+            signal: ctrl.signal,
+            onDelta: (ev) => {
+              if (isStale() || !ev.runId) return;
+              setStreamingMessages((prev) => {
+                const idx = prev.findIndex((m) => m.runId === ev.runId);
+                if (idx >= 0) {
+                  const next = prev.slice();
+                  next[idx] = { ...next[idx], content: next[idx].content + ev.delta, deliveryStatus: "streaming" };
+                  return next;
+                }
+                return [
+                  ...prev,
+                  {
+                    id: `stream-${ev.runId}`,
+                    spaceId: "",
+                    channelId: targetChannelId,
+                    threadId: null,
+                    role: "assistant",
+                    content: ev.delta,
+                    taskId: ev.taskId,
+                    runId: ev.runId,
+                    artifactIds: [],
+                    uiSurface: null,
+                    proposalId: null,
+                    idempotencyKey: null,
+                    replyToMessageId: ev.replyToMessageId,
+                    deliveryStatus: "streaming",
+                    createdAt: new Date().toISOString(),
+                  },
+                ];
+              });
+            },
+            onFinal: (finalMsg) => {
+              if (isStale()) return;
+              sawFinal = true;
+              setStreamingMessages((prev) => prev.filter((m) => m.runId !== finalMsg.runId));
+              setMessages((prev) => {
+                if (prev.some((m) => m.id === finalMsg.id)) {
+                  return prev.map((m) => (m.id === finalMsg.id ? finalMsg : m));
+                }
+                return [...prev, finalMsg];
+              });
+              void refreshActivityBadges();
+              setRightPanelRefreshSeq((s) => s + 1);
+            },
+          });
+          afterSeq = Math.max(afterSeq, res.lastSeq);
+          sawFinal = sawFinal || res.sawFinal;
+          if (res.unauthorized) break;
+          if (!sawFinal && !isStale()) {
+            const refreshed = await fetchChannelMessages(apiFetch, targetChannelId);
+            if (isStale()) break;
+            setMessages(refreshed.items);
+            if (refreshed.activeRuns.length === 0) {
+              setStreamingMessages([]);
+              void refreshActivityBadges();
+              setRightPanelRefreshSeq((s) => s + 1);
+              break;
+            }
+          }
+        } catch (err) {
+          if (isStale() || (err instanceof DOMException && err.name === "AbortError")) break;
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+    },
+    [apiFetch, refreshActivityBadges],
+  );
+
   // Load channel messages when active channel changes
   const refreshMessages = useCallback(async () => {
     if (!sessionRef.current?.authenticated || !location.channelId) {
       messagesFetchSeqRef.current += 1;
+      channelStreamEpochRef.current += 1;
+      channelStreamAbortRef.current?.abort();
       setMessages([]);
+      setStreamingMessages([]);
       setMessagesLoading(false);
       return;
     }
     const myEpoch = authEpochRef.current;
     const targetChannelId = location.channelId;
     const seq = ++messagesFetchSeqRef.current;
+    channelStreamEpochRef.current += 1;
+    channelStreamAbortRef.current?.abort();
+    setStreamingMessages([]);
     setMessagesLoading(true);
     try {
-      const items = await listChannelMessages(apiFetch, targetChannelId);
+      const res = await fetchChannelMessages(apiFetch, targetChannelId);
       if (
         authEpochRef.current !== myEpoch ||
         messagesFetchSeqRef.current !== seq ||
@@ -876,7 +1016,14 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       ) {
         return;
       }
-      setMessages(items);
+      setMessages(res.items);
+      if (res.activeRuns.length > 0) {
+        void startChannelStream(
+          targetChannelId,
+          res.activeRuns.length === 1 ? res.activeRuns[0].taskId : null,
+          res.activeRuns,
+        );
+      }
     } catch (err) {
       if (
         authEpochRef.current !== myEpoch ||
@@ -895,12 +1042,15 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         setMessagesLoading(false);
       }
     }
-  }, [apiFetch, location.channelId]);
+  }, [apiFetch, location.channelId, startChannelStream]);
 
   useEffect(() => {
     if (!session?.authenticated || !location.channelId) {
       messagesFetchSeqRef.current += 1;
+      channelStreamEpochRef.current += 1;
+      channelStreamAbortRef.current?.abort();
       setMessages([]);
+      setStreamingMessages([]);
       setMessagesLoading(false);
       return;
     }
@@ -1024,6 +1174,36 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           `/v1/multimodal/uploads/${encodeURIComponent(started.uploadId)}/complete`,
           { method: "POST", signal: ctrl.signal, body: "{}" },
         );
+        if (authEpochRef.current !== myEpoch || ctrl.signal.aborted) return;
+
+        // Best-effort parse job so Runtime ingest_file_readonly can inspect attached files immediately.
+        try {
+          const job = await apiFetch<{ jobId?: string }>(
+            `/v1/multimodal/artifacts/${encodeURIComponent(completed.artifactId)}/jobs`,
+            {
+              method: "POST",
+              signal: ctrl.signal,
+              body: JSON.stringify({
+                requestedFields: ["summary", "text"],
+                allowLocalOcr: false,
+                idempotencyKey: `v8-parse-${completed.artifactId}`,
+              }),
+            },
+          );
+          if (authEpochRef.current !== myEpoch || ctrl.signal.aborted) return;
+          if (job?.jobId) {
+            await apiFetch(`/v1/multimodal/jobs/${encodeURIComponent(job.jobId)}/run`, {
+              method: "POST",
+              signal: ctrl.signal,
+              body: "{}",
+            });
+          }
+        } catch (parseErr) {
+          if (ctrl.signal.aborted || (parseErr instanceof DOMException && parseErr.name === "AbortError")) {
+            throw parseErr;
+          }
+          // Gracefully continue when multimodal parser is disabled (503) or unsupported format
+        }
         if (authEpochRef.current !== myEpoch || ctrl.signal.aborted) return;
 
         updateTargetAttachment(targetKey, localId, (x) => ({
@@ -1155,11 +1335,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         return;
       }
 
-      let res: {
-        message: UiMessageDto;
-        replayed: boolean;
-        taskDispatchError: { code: string; message: string } | null;
-      };
+      let postedMessage: UiMessageDto;
+      let taskDispatchError: { code: string; message: string } | null = null;
       if (content.startsWith("/ui-reply ")) {
         const replyPrompt = content.slice("/ui-reply ".length).trim() || "サマリーカード";
         const gen = await generateStudioArtifact(apiFetch, {
@@ -1168,33 +1345,40 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           targetScope: targetChannelId,
         });
         if (authEpochRef.current !== myEpoch) return;
-        res = await postChannelMessage(apiFetch, targetChannelId, {
+        if (gen.status !== "PREVIEW_READY" || !gen.artifact) {
+          setBannerMsg(`Studio reply の生成に失敗しました: ${gen.errorLog[0] ?? gen.status}`);
+          return;
+        }
+        const studioRes = await postStudioReply(apiFetch, targetChannelId, {
           content: replyPrompt,
-          role: "assistant",
-          uiSurface: gen.status === "PREVIEW_READY" ? gen.artifact : null,
-          dispatchTask: false,
+          uiSurface: gen.artifact,
+          draftId: gen.draft?.id ?? undefined,
+          releaseId: gen.release?.id ?? undefined,
         });
+        postedMessage = studioRes.message;
       } else {
-        res = await postChannelMessage(apiFetch, targetChannelId, {
+        const res = await postChannelMessage(apiFetch, targetChannelId, {
           content: content || "添付ファイルを解析してください。",
           model: selectedModel || null,
           artifactIds: uploadedArtifactIds,
           dispatchTask: true,
         });
+        postedMessage = res.message;
+        taskDispatchError = res.taskDispatchError;
       }
       if (authEpochRef.current !== myEpoch) return;
 
       setDraftsMap((prev) => ({ ...prev, [sourceKey]: "" }));
       setAttachmentsByTarget((prev) => ({ ...prev, [sourceKey]: [] }));
-      if (res.taskDispatchError) {
-        setBannerMsg(`タスク投入警告 (${res.taskDispatchError.code}): ${res.taskDispatchError.message}`);
+      if (taskDispatchError) {
+        setBannerMsg(`タスク投入警告 (${taskDispatchError.code}): ${taskDispatchError.message}`);
       }
-      if (res.message.taskId) {
-        setActiveTaskId(res.message.taskId);
+      if (postedMessage.taskId) {
+        setActiveTaskId(postedMessage.taskId);
       }
 
       const msgFetchSeq = ++messagesFetchSeqRef.current;
-      const msgs = await listChannelMessages(apiFetch, targetChannelId);
+      const fetched = await fetchChannelMessages(apiFetch, targetChannelId);
       if (authEpochRef.current !== myEpoch) return;
       if (createdChat) {
         activeChannelIdRef.current = targetChannelId;
@@ -1204,7 +1388,28 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         messagesFetchSeqRef.current === msgFetchSeq &&
         activeChannelIdRef.current === targetChannelId
       ) {
-        setMessages(msgs);
+        setMessages(fetched.items);
+        const alreadyFinalized = Boolean(
+          postedMessage.runId &&
+            fetched.items.some((m) => m.role === "assistant" && m.runId === postedMessage.runId),
+        );
+        if (fetched.activeRuns.length > 0) {
+          void startChannelStream(
+            targetChannelId,
+            fetched.activeRuns.length === 1 ? fetched.activeRuns[0].taskId : null,
+            fetched.activeRuns,
+          );
+        } else if (postedMessage.taskId && postedMessage.runId && !alreadyFinalized) {
+          void startChannelStream(targetChannelId, postedMessage.taskId, [
+            {
+              runId: postedMessage.runId,
+              taskId: postedMessage.taskId,
+              replyToMessageId: postedMessage.id,
+              status: "RUNNING",
+              provisionalContent: "",
+            },
+          ]);
+        }
       }
       void refreshActivityBadges();
       setRightPanelRefreshSeq((s) => s + 1);
@@ -1222,6 +1427,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     refreshActivityBadges,
     selectedModel,
     sendingMessage,
+    startChannelStream,
   ]);
 
   const handleOpenSpaceById = useCallback(
@@ -1348,6 +1554,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       : null;
   const activeChat = location.mode === "home" && location.chatId ? chats.find((c) => c.id === location.chatId) ?? null : null;
   const activeProposals = location.channelId ? (proposalsByChannel[location.channelId] ?? []) : [];
+  const mergedMessages = useMemo(() => {
+    const finalizedRuns = new Set(
+      messages.filter((m) => m.role === "assistant" && m.runId).map((m) => m.runId!),
+    );
+    const pending = streamingMessages.filter((m) => !m.runId || !finalizedRuns.has(m.runId));
+    return pending.length > 0 ? [...messages, ...pending] : messages;
+  }, [messages, streamingMessages]);
 
   const feedMode: "home_empty" | "chat" | "space_channel" =
     location.mode === "space" ? "space_channel" : location.chatId ? "chat" : "home_empty";
@@ -1918,7 +2131,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
             <MessageFeed
               mode={feedMode}
               title={feedTitle}
-              messages={messages}
+              messages={mergedMessages}
               loading={messagesLoading}
               proposals={activeProposals}
               onBranchThread={(msg) => {
@@ -2032,7 +2245,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
               onCancelAttachment={handleCancelAttachment}
               onRemoveAttachment={handleRemoveAttachment}
               sending={sendingMessage}
-              centered={feedMode === "home_empty" && messages.length === 0}
+              centered={feedMode === "home_empty" && mergedMessages.length === 0}
               placeholder="メッセージを入力..."
               onSubmit={handleSubmitComposer}
             />
@@ -2202,11 +2415,9 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         onSendEphemeralReply={
           location.channelId
             ? async (replyText, surface) => {
-                await postChannelMessage(apiFetch, location.channelId!, {
+                await postStudioReply(apiFetch, location.channelId!, {
                   content: replyText,
-                  role: "assistant",
                   uiSurface: surface,
-                  dispatchTask: false,
                 });
                 await refreshMessages();
               }

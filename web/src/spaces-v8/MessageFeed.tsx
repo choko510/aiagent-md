@@ -584,6 +584,8 @@ export default function MessageFeed({
   const renderMessageCard = (msg: UiMessageDto, _idx: number, showDateSeparator: boolean) => {
     const isAssistant = msg.role === "assistant";
     const isSystem = msg.role === "system";
+    const isStreaming = msg.deliveryStatus === "streaming";
+    const isFailed = msg.deliveryStatus === "failed";
     const authorName = isAssistant ? "AI" : isSystem ? "システム" : "あなた";
     const avatarGlyph = isAssistant ? "AI" : isSystem ? "SYS" : "あ";
     const codeBlocks = codeBlocksByMsgId.get(msg.id) ?? [];
@@ -616,6 +618,16 @@ export default function MessageFeed({
               <div className="v8-msg-author">
                 <span>{authorName}</span>
                 {isAssistant && <span className="v8-bot-tag">APP</span>}
+                {isStreaming && (
+                  <span className="v8-ir-badge v8-ir-badge-info" data-testid={`v8-msg-streaming-${msg.id}`}>
+                    生成中...
+                  </span>
+                )}
+                {isFailed && (
+                  <span className="v8-ir-badge v8-ir-badge-warn" data-testid={`v8-msg-failed-${msg.id}`}>
+                    失敗
+                  </span>
+                )}
                 <time dateTime={msg.createdAt}>{formatTimeLabel(msg.createdAt)}</time>
               </div>
 
@@ -664,7 +676,7 @@ export default function MessageFeed({
               </div>
             </div>
 
-            <SafeMarkdown text={msg.content} testId={`v8-msg-md-${msg.id}`} />
+            <SafeMarkdown text={msg.content || (isStreaming ? "思考中..." : "")} testId={`v8-msg-md-${msg.id}`} />
 
             {codeBlocks.length > 0 && (
               <div className="v8-msg-code-actions" data-testid={`v8-msg-code-actions-${msg.id}`}>

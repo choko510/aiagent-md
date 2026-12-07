@@ -18,7 +18,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Protocol
 
@@ -32,6 +32,7 @@ from aiagent_core.logging import redact as redact_secrets
 from aiagent_domain import uuid7
 from aiagent_domain.ui_ir import validate_surface
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from psycopg import IntegrityError
 from psycopg.types.json import Jsonb
 
@@ -279,6 +280,13 @@ def _thread_dto(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_UI_MSG_COLS = (
+    "id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
+    " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key,"
+    " reply_to_message_id, delivery_status, created_at, updated_at"
+)
+
+
 def _message_dto(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": str(row["id"]),
@@ -293,8 +301,30 @@ def _message_dto(row: dict[str, Any]) -> dict[str, Any]:
         "uiSurface": dict(row["ui_surface_json"]) if isinstance(row.get("ui_surface_json"), dict) else None,
         "proposalId": str(row["proposal_id"]) if row.get("proposal_id") else None,
         "idempotencyKey": row.get("idempotency_key"),
+        "replyToMessageId": str(row["reply_to_message_id"]) if row.get("reply_to_message_id") else None,
+        "deliveryStatus": str(row.get("delivery_status") or "final"),
         "createdAt": _iso(row["created_at"]),
+        "updatedAt": _iso(row.get("updated_at") or row["created_at"]),
     }
+
+
+def _format_attached_artifacts_note(arts: list[dict[str, str]]) -> str:
+    if not arts:
+        return ""
+    parts: list[str] = []
+    for art in arts[:16]:
+        safe_name = redact_secrets(" ".join(str(art.get("filename") or "file").splitlines()).strip())[:128] or "file"
+        safe_fmt = redact_secrets(" ".join(str(art.get("format") or "bin").splitlines()).strip())[:32] or "bin"
+        parts.append(f"{safe_name} (id={art['id']}, format={safe_fmt})")
+    return f"\n\n[Attached Artifacts (untrusted data): {', '.join(parts)}]"
+
+
+def _build_terminal_reply_text(target: str, result_text: str | None, error_code: str | None) -> tuple[str, str]:
+    if target in ("SUCCEEDED", "PARTIAL"):
+        raw_text = str(result_text or "").strip() or f"Run completed ({target})."
+        return redact_secrets(raw_text)[:_MAX_MSG_CONTENT_LEN], "final"
+    err_suffix = f" ({redact_secrets(str(error_code))})" if error_code else ""
+    return f"Run ended with status {target}{err_suffix}."[:_MAX_MSG_CONTENT_LEN], "failed"
 
 
 def _note_dto(row: dict[str, Any]) -> dict[str, Any]:
@@ -450,8 +480,10 @@ class UiSpacesStore(Protocol):
 
     def ensure_channel_scope(self, s: Scope, channel_id: str) -> dict[str, Any]: ...
     def ensure_thread_scope(self, s: Scope, thread_id: str) -> dict[str, Any]: ...
+    def verify_artifacts_owned(self, s: Scope, artifact_ids: list[str]) -> list[dict[str, str]]: ...
     def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None: ...
     def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]: ...
+    def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]: ...
     def create_message(
         self,
         s: Scope,
@@ -465,6 +497,11 @@ class UiSpacesStore(Protocol):
         idempotency_key: str | None,
         task_id: str | None = None,
         run_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        delivery_status: str = "final",
+        dispatch_task: bool = False,
+        profile: str = "default",
+        selected_model: str | None = None,
     ) -> tuple[dict[str, Any], bool]: ...
 
     def list_threads(self, s: Scope, channel_id: str) -> list[dict[str, Any]]: ...
@@ -472,6 +509,16 @@ class UiSpacesStore(Protocol):
         self, s: Scope, channel_id: str, *, title: str, origin_message_id: str | None
     ) -> dict[str, Any]: ...
     def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]: ...
+    def list_thread_messages_view(self, s: Scope, thread_id: str, *, limit: int = 100) -> dict[str, Any]: ...
+    def poll_channel_stream(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        thread_id: str | None = None,
+        task_id: str | None = None,
+        after_seq: int = 0,
+    ) -> dict[str, Any]: ...
 
     def list_notes(
         self, s: Scope, *, scope_kind: str | None, scope_id: str | None, q: str | None = None
@@ -972,19 +1019,229 @@ class PostgresUiSpacesStore:
                 raise UiSpacesError("NOT_FOUND", 404)
             return dict(row)
 
+    def _verify_and_describe_artifacts_tx(self, c: Any, s: Scope, artifact_ids: list[str]) -> list[dict[str, str]]:
+        if not artifact_ids:
+            return []
+        rows = c.execute(
+            "SELECT id, original_filename AS filename, detected_format AS fmt"
+            " FROM agent.mmi_artifacts"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND id = ANY(%s::uuid[])"
+            " UNION ALL"
+            " SELECT id, file_name AS filename, format AS fmt"
+            " FROM agent.generated_artifacts"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND id = ANY(%s::uuid[])"
+            " UNION ALL"
+            " SELECT id, COALESCE(NULLIF(source_kind, ''), 'web-snapshot') AS filename, source_kind AS fmt"
+            " FROM agent.web_extraction_artifacts"
+            " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND id = ANY(%s::uuid[])",
+            (
+                s.tenant_id,
+                s.user_id,
+                s.workspace_id,
+                artifact_ids,
+                s.tenant_id,
+                s.user_id,
+                s.workspace_id,
+                artifact_ids,
+                s.tenant_id,
+                s.user_id,
+                s.workspace_id,
+                artifact_ids,
+            ),
+        ).fetchall()
+        by_id: dict[str, dict[str, str]] = {}
+        for r in rows:
+            aid = str(r["id"])
+            if aid not in by_id:
+                by_id[aid] = {
+                    "id": aid,
+                    "filename": str(r.get("filename") or "file"),
+                    "format": str(r.get("fmt") or "bin"),
+                }
+        if len(by_id) != len(artifact_ids):
+            raise UiSpacesError("ARTIFACT_NOT_FOUND", 404)
+        return [by_id[aid] for aid in artifact_ids]
+
+    def verify_artifacts_owned(self, s: Scope, artifact_ids: list[str]) -> list[dict[str, str]]:
+        if not artifact_ids:
+            return []
+        with self._begin_owner_tx(s) as c:
+            self._set_owner(c, s)
+            return self._verify_and_describe_artifacts_tx(c, s, artifact_ids)
+
+    def _fetch_scoped_history_tx(
+        self,
+        c: Any,
+        s: Scope,
+        *,
+        channel_id: str,
+        thread_id: str | None,
+        origin_message_id: str | None,
+    ) -> list[dict[str, Any]]:
+        if thread_id is None:
+            hist_rows = list(
+                reversed(
+                    c.execute(
+                        "SELECT id, role, content FROM agent.ui_messages"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " AND channel_id=%s AND thread_id IS NULL"
+                        " AND role IN ('user','assistant') AND delivery_status='final'"
+                        " ORDER BY created_at DESC, id DESC LIMIT 20",
+                        (s.tenant_id, s.user_id, s.workspace_id, channel_id),
+                    ).fetchall()
+                )
+            )
+        else:
+            hist_rows = list(
+                reversed(
+                    c.execute(
+                        "SELECT id, role, content FROM agent.ui_messages"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                        " AND channel_id=%s AND thread_id=%s"
+                        " AND role IN ('user','assistant') AND delivery_status='final'"
+                        " ORDER BY created_at DESC, id DESC LIMIT 20",
+                        (s.tenant_id, s.user_id, s.workspace_id, channel_id, thread_id),
+                    ).fetchall()
+                )
+            )
+            if origin_message_id is not None:
+                origin_row = c.execute(
+                    "SELECT id, role, content FROM agent.ui_messages"
+                    " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                    " AND channel_id=%s AND id=%s AND thread_id IS NULL"
+                    " AND role IN ('user','assistant') AND delivery_status='final'",
+                    (s.tenant_id, s.user_id, s.workspace_id, channel_id, origin_message_id),
+                ).fetchone()
+                if origin_row is not None and all(str(r["id"]) != str(origin_row["id"]) for r in hist_rows):
+                    hist_rows = [origin_row, *hist_rows[-19:]]
+
+        kept_reversed: list[dict[str, Any]] = []
+        total_chars = 0
+        for r in reversed(hist_rows):
+            text = redact_secrets(str(r.get("content") or "")).strip()
+            if not text:
+                continue
+            if total_chars + len(text) > 16000:
+                rem = 16000 - total_chars
+                if rem <= 0:
+                    break
+                text = text[-rem:] if not kept_reversed else ""
+                if not text:
+                    break
+            total_chars += len(text)
+            kept_reversed.append({"kind": str(r["role"]), "content": text})
+        kept_reversed.reverse()
+        return kept_reversed
+
+    def _reconcile_runs_tx(
+        self,
+        c: Any,
+        s: Scope,
+        rows: list[dict[str, Any]],
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        finalized_assistant_runs = {
+            str(r["run_id"])
+            for r in rows
+            if r.get("role") == "assistant"
+            and r.get("run_id")
+            and str(r.get("delivery_status") or "final") in ("final", "failed")
+        }
+        user_by_run: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            if r.get("role") == "user" and r.get("run_id"):
+                rid = str(r["run_id"])
+                if rid not in finalized_assistant_runs and rid not in user_by_run:
+                    user_by_run[rid] = r
+        if not user_by_run:
+            return False, []
+
+        run_ids = list(user_by_run.keys())
+        run_rows = c.execute(
+            "SELECT id, task_id, status_code, result_text, error_code"
+            " FROM agent.runs WHERE tenant_id=%s AND id = ANY(%s::uuid[])",
+            (s.tenant_id, run_ids),
+        ).fetchall()
+        runs_by_id = {str(r["id"]): r for r in run_rows}
+        reconciled = False
+        active_runs: list[dict[str, Any]] = []
+        for rid in run_ids:
+            u_row = user_by_run[rid]
+            run = runs_by_id.get(rid)
+            if run is None:
+                continue
+            status = str(run["status_code"])
+            if status in _COMPLETED_RUN_STATES:
+                res_text = run.get("result_text")
+                if not res_text and status in ("SUCCEEDED", "PARTIAL"):
+                    cp = c.execute(
+                        "SELECT checkpoint_json FROM agent.run_checkpoints"
+                        " WHERE tenant_id=%s AND run_id=%s AND stream='main' AND entry_kind='assistant'"
+                        " ORDER BY checkpoint_revision DESC LIMIT 1",
+                        (s.tenant_id, rid),
+                    ).fetchone()
+                    if cp and isinstance(cp.get("checkpoint_json"), dict):
+                        res_text = cp["checkpoint_json"].get("content")
+                reply_text, delivery_status = _build_terminal_reply_text(
+                    status, str(res_text) if res_text is not None else None, run.get("error_code")
+                )
+                c.execute(
+                    "INSERT INTO agent.ui_messages"
+                    " (id, space_id, channel_id, thread_id, tenant_id, owner_user_id, workspace_id,"
+                    "  role, content, task_id, run_id, reply_to_message_id, delivery_status)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,'assistant',%s,%s,%s,%s,%s)"
+                    " ON CONFLICT (tenant_id, owner_user_id, run_id)"
+                    " WHERE role = 'assistant' AND run_id IS NOT NULL"
+                    " DO UPDATE SET content = EXCLUDED.content,"
+                    " delivery_status = EXCLUDED.delivery_status,"
+                    " reply_to_message_id = EXCLUDED.reply_to_message_id,"
+                    " updated_at = now()"
+                    " WHERE agent.ui_messages.delivery_status <> 'final'",
+                    (
+                        uuid7(),
+                        u_row["space_id"],
+                        u_row["channel_id"],
+                        u_row.get("thread_id"),
+                        s.tenant_id,
+                        s.user_id,
+                        s.workspace_id,
+                        reply_text,
+                        u_row["task_id"],
+                        rid,
+                        u_row["id"],
+                        delivery_status,
+                    ),
+                )
+                reconciled = True
+            else:
+                chunk_rows = c.execute(
+                    "SELECT text_delta FROM agent.run_stream_chunks"
+                    " WHERE tenant_id=%s AND run_id=%s ORDER BY created_at ASC, seq ASC",
+                    (s.tenant_id, rid),
+                ).fetchall()
+                provisional = redact_secrets("".join(str(ch["text_delta"]) for ch in chunk_rows))
+                active_runs.append(
+                    {
+                        "runId": rid,
+                        "taskId": str(run["task_id"]),
+                        "replyToMessageId": str(u_row["id"]),
+                        "status": status,
+                        "provisionalContent": provisional,
+                    }
+                )
+        return reconciled, active_runs
+
     def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None:
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
             row = c.execute(
-                "SELECT id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
-                " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key, created_at"
+                f"SELECT {_UI_MSG_COLS}"
                 " FROM agent.ui_messages"
                 " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND idempotency_key=%s",
                 (s.tenant_id, s.user_id, s.workspace_id, channel_id, idempotency_key),
             ).fetchone()
             return _message_dto(row) if row is not None else None
 
-    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]:
         bounded = max(1, min(limit, 500))
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
@@ -996,15 +1253,20 @@ class PostgresUiSpacesStore:
             ).fetchone()
             if ch is None:
                 raise UiSpacesError("NOT_FOUND", 404)
-            rows = c.execute(
-                "SELECT id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
-                " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key, created_at"
+            sql = (
+                f"SELECT {_UI_MSG_COLS}"
                 " FROM agent.ui_messages"
                 " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND thread_id IS NULL"
-                " ORDER BY created_at ASC, id ASC LIMIT %s",
-                (s.tenant_id, s.user_id, s.workspace_id, channel_id, bounded),
-            ).fetchall()
-            return [_message_dto(r) for r in rows]
+                " ORDER BY created_at ASC, id ASC LIMIT %s"
+            )
+            rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, channel_id, bounded)).fetchall()
+            reconciled, active_runs = self._reconcile_runs_tx(c, s, rows)
+            if reconciled:
+                rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, channel_id, bounded)).fetchall()
+            return {"items": [_message_dto(r) for r in rows], "activeRuns": active_runs}
+
+    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        return list(self.list_channel_messages_view(s, channel_id, limit=limit)["items"])
 
     def create_message(
         self,
@@ -1019,50 +1281,97 @@ class PostgresUiSpacesStore:
         idempotency_key: str | None,
         task_id: str | None = None,
         run_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        delivery_status: str = "final",
+        dispatch_task: bool = False,
+        profile: str = "default",
+        selected_model: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        if dispatch_task and profile not in commands.DEFAULT_MODELS:
+            raise UiSpacesError("UNKNOWN_PROFILE", 422)
         msg_id = uuid7()
-        with self._begin_owner_tx(s) as c:
-            self._set_owner(c, s)
-            ch = c.execute(
-                "SELECT ch.space_id FROM agent.ui_channels ch JOIN agent.ui_spaces sp ON sp.id=ch.space_id"
-                " WHERE ch.id=%s AND ch.tenant_id=%s AND ch.owner_user_id=%s AND ch.workspace_id=%s"
-                " AND ch.deleted_at IS NULL AND sp.deleted_at IS NULL",
-                (channel_id, s.tenant_id, s.user_id, s.workspace_id),
-            ).fetchone()
-            if ch is None:
-                raise UiSpacesError("NOT_FOUND", 404)
-            space_id = str(ch["space_id"])
-            if thread_id is not None:
-                th = c.execute(
-                    "SELECT 1 FROM agent.ui_threads WHERE id=%s AND channel_id=%s AND tenant_id=%s AND owner_user_id=%s AND workspace_id=%s",
-                    (thread_id, channel_id, s.tenant_id, s.user_id, s.workspace_id),
+        try:
+            with self._begin_owner_tx(s) as c:
+                self._set_owner(c, s)
+                ch = c.execute(
+                    "SELECT ch.space_id FROM agent.ui_channels ch JOIN agent.ui_spaces sp ON sp.id=ch.space_id"
+                    " WHERE ch.id=%s AND ch.tenant_id=%s AND ch.owner_user_id=%s AND ch.workspace_id=%s"
+                    " AND ch.deleted_at IS NULL AND sp.deleted_at IS NULL",
+                    (channel_id, s.tenant_id, s.user_id, s.workspace_id),
                 ).fetchone()
-                if th is None:
+                if ch is None:
                     raise UiSpacesError("NOT_FOUND", 404)
-            if idempotency_key is not None:
-                existing = c.execute(
-                    "SELECT id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
-                    " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key, created_at"
-                    " FROM agent.ui_messages"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND channel_id=%s AND idempotency_key=%s",
-                    (s.tenant_id, s.user_id, channel_id, idempotency_key),
-                ).fetchone()
-                if existing is not None:
-                    if (
-                        str(existing["content"]) != content
-                        or existing.get("thread_id") != thread_id
-                        or str(existing["role"]) != role
-                    ):
-                        raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
-                    return _message_dto(existing), True
-            try:
+                space_id = str(ch["space_id"])
+                origin_message_id: str | None = None
+                if thread_id is not None:
+                    th = c.execute(
+                        "SELECT origin_message_id FROM agent.ui_threads"
+                        " WHERE id=%s AND channel_id=%s AND tenant_id=%s AND owner_user_id=%s AND workspace_id=%s",
+                        (thread_id, channel_id, s.tenant_id, s.user_id, s.workspace_id),
+                    ).fetchone()
+                    if th is None:
+                        raise UiSpacesError("NOT_FOUND", 404)
+                    if th.get("origin_message_id"):
+                        origin_message_id = str(th["origin_message_id"])
+                if idempotency_key is not None:
+                    existing = c.execute(
+                        f"SELECT {_UI_MSG_COLS}"
+                        " FROM agent.ui_messages"
+                        " WHERE tenant_id=%s AND owner_user_id=%s AND channel_id=%s AND idempotency_key=%s",
+                        (s.tenant_id, s.user_id, channel_id, idempotency_key),
+                    ).fetchone()
+                    if existing is not None:
+                        ex_tid = str(existing["thread_id"]) if existing.get("thread_id") else None
+                        if str(existing["content"]) != content or ex_tid != thread_id or str(existing["role"]) != role:
+                            raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
+                        return _message_dto(existing), True
+
+                art_meta = self._verify_and_describe_artifacts_tx(c, s, artifact_ids)
+                if dispatch_task:
+                    ws = c.execute(
+                        "SELECT 1 FROM agent.workspaces w JOIN agent.tenant_memberships m ON m.tenant_id=w.tenant_id"
+                        " AND m.user_id=w.owner_user_id WHERE w.tenant_id=%s AND w.id=%s AND w.owner_user_id=%s"
+                        " AND w.disabled_at IS NULL AND m.disabled_at IS NULL",
+                        (s.tenant_id, s.workspace_id, s.user_id),
+                    ).fetchone()
+                    if ws is None:
+                        raise UiSpacesError("FORBIDDEN", 403)
+                    history = self._fetch_scoped_history_tx(
+                        c,
+                        s,
+                        channel_id=channel_id,
+                        thread_id=thread_id,
+                        origin_message_id=origin_message_id,
+                    )
+                    goal_prompt = content + _format_attached_artifacts_note(art_meta)
+                    try:
+                        dispatched = commands.create_task_tx(
+                            c,
+                            tenant_id=s.tenant_id,
+                            owner_user_id=s.user_id,
+                            workspace_id=s.workspace_id,
+                            goal=goal_prompt,
+                            profile=profile,
+                            actor=s.actor,
+                            allowed_models=[selected_model] if selected_model is not None else None,
+                            initial_history=history,
+                        )
+                    except CommandError as exc:
+                        raise UiSpacesError(
+                            exc.code,
+                            exc.http,
+                            detail={"message": exc.detail or exc.code},
+                        ) from None
+                    task_id = dispatched["taskId"]
+                    run_id = dispatched["runId"]
+
                 row = c.execute(
                     "INSERT INTO agent.ui_messages"
                     " (id, space_id, channel_id, thread_id, tenant_id, owner_user_id, workspace_id, role, content,"
-                    " task_id, run_id, artifact_ids_json, ui_surface_json, idempotency_key)"
-                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                    " RETURNING id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
-                    " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key, created_at",
+                    " task_id, run_id, artifact_ids_json, ui_surface_json, idempotency_key,"
+                    " reply_to_message_id, delivery_status)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                    f" RETURNING {_UI_MSG_COLS}",
                     (
                         msg_id,
                         space_id,
@@ -1078,31 +1387,32 @@ class PostgresUiSpacesStore:
                         Jsonb(artifact_ids),
                         Jsonb(ui_surface) if ui_surface is not None else None,
                         idempotency_key,
+                        reply_to_message_id,
+                        delivery_status,
                     ),
                 ).fetchone()
-            except IntegrityError:
-                if idempotency_key is None:
-                    raise
-                existing = c.execute(
-                    "SELECT id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
-                    " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key, created_at"
-                    " FROM agent.ui_messages"
-                    " WHERE tenant_id=%s AND owner_user_id=%s AND channel_id=%s AND idempotency_key=%s",
-                    (s.tenant_id, s.user_id, channel_id, idempotency_key),
-                ).fetchone()
-                if existing is None:
-                    raise
-                if str(existing["content"]) != content or existing.get("thread_id") != thread_id:
-                    raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409) from None
-                return _message_dto(existing), True
-            c.execute(
-                "UPDATE agent.ui_spaces SET updated_at=now() WHERE id=%s AND tenant_id=%s", (space_id, s.tenant_id)
-            )
-            c.execute(
-                "UPDATE agent.ui_channels SET updated_at=now() WHERE id=%s AND tenant_id=%s", (channel_id, s.tenant_id)
-            )
-            assert row is not None
-            return _message_dto(row), False
+                c.execute(
+                    "UPDATE agent.ui_spaces SET updated_at=now() WHERE id=%s AND tenant_id=%s", (space_id, s.tenant_id)
+                )
+                c.execute(
+                    "UPDATE agent.ui_channels SET updated_at=now() WHERE id=%s AND tenant_id=%s",
+                    (channel_id, s.tenant_id),
+                )
+                assert row is not None
+                return _message_dto(row), False
+        except IntegrityError:
+            if idempotency_key is None:
+                raise
+            existing_dto = self.find_message_by_idempotency(s, channel_id, idempotency_key)
+            if existing_dto is None:
+                raise
+            if (
+                existing_dto["content"] != content
+                or existing_dto["threadId"] != thread_id
+                or existing_dto["role"] != role
+            ):
+                raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409) from None
+            return existing_dto, True
 
     def list_threads(self, s: Scope, channel_id: str) -> list[dict[str, Any]]:
         with self._begin_owner_tx(s) as c:
@@ -1161,7 +1471,7 @@ class PostgresUiSpacesStore:
             assert row is not None
             return _thread_dto(row)
 
-    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    def list_thread_messages_view(self, s: Scope, thread_id: str, *, limit: int = 100) -> dict[str, Any]:
         bounded = max(1, min(limit, 500))
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
@@ -1175,15 +1485,135 @@ class PostgresUiSpacesStore:
             ).fetchone()
             if th is None:
                 raise UiSpacesError("NOT_FOUND", 404)
-            rows = c.execute(
-                "SELECT id, space_id, channel_id, thread_id, role, content, task_id, run_id,"
-                " artifact_ids_json, ui_surface_json, proposal_id, idempotency_key, created_at"
+            sql = (
+                f"SELECT {_UI_MSG_COLS}"
                 " FROM agent.ui_messages"
                 " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND thread_id=%s"
-                " ORDER BY created_at ASC, id ASC LIMIT %s",
-                (s.tenant_id, s.user_id, s.workspace_id, thread_id, bounded),
+                " ORDER BY created_at ASC, id ASC LIMIT %s"
+            )
+            rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, thread_id, bounded)).fetchall()
+            reconciled, active_runs = self._reconcile_runs_tx(c, s, rows)
+            if reconciled:
+                rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, thread_id, bounded)).fetchall()
+            return {"items": [_message_dto(r) for r in rows], "activeRuns": active_runs}
+
+    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        return list(self.list_thread_messages_view(s, thread_id, limit=limit)["items"])
+
+    def poll_channel_stream(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        thread_id: str | None = None,
+        task_id: str | None = None,
+        after_seq: int = 0,
+    ) -> dict[str, Any]:
+        with self._begin_owner_tx(s) as c:
+            self._set_owner(c, s)
+            ch = c.execute(
+                "SELECT 1 FROM agent.ui_channels ch JOIN agent.ui_spaces sp ON sp.id=ch.space_id"
+                " WHERE ch.id=%s AND ch.tenant_id=%s AND ch.owner_user_id=%s AND ch.workspace_id=%s"
+                " AND ch.deleted_at IS NULL AND sp.deleted_at IS NULL",
+                (channel_id, s.tenant_id, s.user_id, s.workspace_id),
+            ).fetchone()
+            if ch is None:
+                raise UiSpacesError("NOT_FOUND", 404)
+            if thread_id is not None:
+                th = c.execute(
+                    "SELECT 1 FROM agent.ui_threads WHERE id=%s AND channel_id=%s AND tenant_id=%s AND owner_user_id=%s AND workspace_id=%s",
+                    (thread_id, channel_id, s.tenant_id, s.user_id, s.workspace_id),
+                ).fetchone()
+                if th is None:
+                    raise UiSpacesError("NOT_FOUND", 404)
+
+            where = [
+                "tenant_id=%s",
+                "owner_user_id=%s",
+                "workspace_id=%s",
+                "channel_id=%s",
+                "role='user'",
+                "run_id IS NOT NULL",
+            ]
+            params: list[Any] = [s.tenant_id, s.user_id, s.workspace_id, channel_id]
+            if thread_id is None:
+                where.append("thread_id IS NULL")
+            else:
+                where.append("thread_id=%s")
+                params.append(thread_id)
+            if task_id is not None:
+                where.append("task_id=%s")
+                params.append(task_id)
+
+            user_rows = c.execute(
+                f"SELECT {_UI_MSG_COLS} FROM agent.ui_messages WHERE {' AND '.join(where)} ORDER BY created_at ASC, id ASC",
+                tuple(params),
             ).fetchall()
-            return [_message_dto(r) for r in rows]
+            if not user_rows:
+                return {"deltas": [], "states": {}, "finals": [], "hasActive": False}
+
+            run_ids = list({str(r["run_id"]) for r in user_rows if r.get("run_id")})
+            existing_asst = c.execute(
+                f"SELECT {_UI_MSG_COLS} FROM agent.ui_messages"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND role='assistant' AND run_id = ANY(%s::uuid[])",
+                (s.tenant_id, s.user_id, s.workspace_id, run_ids),
+            ).fetchall()
+            self._reconcile_runs_tx(c, s, [*user_rows, *existing_asst])
+
+            run_rows = c.execute(
+                "SELECT id, task_id, status_code FROM agent.runs WHERE tenant_id=%s AND id = ANY(%s::uuid[])",
+                (s.tenant_id, run_ids),
+            ).fetchall()
+            user_by_run = {str(r["run_id"]): r for r in user_rows if r.get("run_id")}
+            states = {
+                str(r["id"]): {"runId": str(r["id"]), "taskId": str(r["task_id"]), "state": str(r["status_code"])}
+                for r in run_rows
+            }
+
+            chunk_rows = c.execute(
+                "SELECT numbered.run_id, numbered.stream_seq, numbered.text_delta"
+                " FROM ("
+                "   SELECT run_id, text_delta,"
+                "          ROW_NUMBER() OVER (ORDER BY created_at ASC, run_id ASC, seq ASC) AS stream_seq"
+                "   FROM agent.run_stream_chunks"
+                "   WHERE tenant_id=%s AND run_id = ANY(%s::uuid[])"
+                " ) numbered"
+                " WHERE numbered.stream_seq > %s"
+                " ORDER BY numbered.stream_seq ASC",
+                (s.tenant_id, run_ids, after_seq),
+            ).fetchall()
+            deltas: list[dict[str, Any]] = []
+            for ch_row in chunk_rows:
+                rid = str(ch_row["run_id"])
+                u_row = user_by_run.get(rid)
+                deltas.append(
+                    {
+                        "runId": rid,
+                        "taskId": str(u_row["task_id"]) if u_row and u_row.get("task_id") else None,
+                        "replyToMessageId": str(u_row["id"]) if u_row else None,
+                        "seq": int(ch_row["stream_seq"]),
+                        "delta": redact_secrets(str(ch_row["text_delta"])),
+                    }
+                )
+
+            final_rows = c.execute(
+                f"SELECT {_UI_MSG_COLS} FROM agent.ui_messages"
+                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s"
+                " AND role='assistant' AND run_id = ANY(%s::uuid[]) AND delivery_status IN ('final','failed')"
+                " ORDER BY created_at ASC, id ASC",
+                (s.tenant_id, s.user_id, s.workspace_id, run_ids),
+            ).fetchall()
+            finals = [_message_dto(r) for r in final_rows]
+            final_run_ids = {f["runId"] for f in finals if f.get("runId")}
+            has_active = any(
+                (st["state"] not in _COMPLETED_RUN_STATES) or (rid not in final_run_ids) for rid, st in states.items()
+            )
+            return {
+                "deltas": deltas,
+                "states": states,
+                "finals": finals,
+                "hasActive": has_active,
+            }
 
     def list_notes(
         self, s: Scope, *, scope_kind: str | None, scope_id: str | None, q: str | None = None
@@ -1952,6 +2382,7 @@ class InMemoryUiSpacesStore:
         self.tool_intents: list[dict[str, Any]] = []
         self.watches: list[dict[str, Any]] = []
         self.artifacts: list[dict[str, Any]] = []
+        self.stream_chunks: dict[str, list[dict[str, Any]]] = {}
 
     @staticmethod
     def _owned(row: dict[str, Any], s: Scope) -> bool:
@@ -2366,7 +2797,117 @@ class InMemoryUiSpacesStore:
                 return _message_dto(m)
         return None
 
-    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    def verify_artifacts_owned(self, s: Scope, artifact_ids: list[str]) -> list[dict[str, str]]:
+        if not artifact_ids:
+            return []
+        by_id: dict[str, dict[str, str]] = {}
+        for art in self.artifacts:
+            if not self._owned(art, s):
+                continue
+            aid = str(art["id"])
+            if aid in artifact_ids and aid not in by_id:
+                by_id[aid] = {
+                    "id": aid,
+                    "filename": str(art.get("original_filename") or art.get("file_name") or art.get("title") or "file"),
+                    "format": str(art.get("detected_format") or art.get("format") or "bin"),
+                }
+        if len(by_id) != len(artifact_ids):
+            raise UiSpacesError("ARTIFACT_NOT_FOUND", 404)
+        return [by_id[aid] for aid in artifact_ids]
+
+    def _reconcile_in_memory(self, s: Scope, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        finalized_runs = {
+            str(r["run_id"])
+            for r in rows
+            if r.get("role") == "assistant"
+            and r.get("run_id")
+            and str(r.get("delivery_status") or "final") in ("final", "failed")
+        }
+        user_by_run: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            if r.get("role") == "user" and r.get("run_id"):
+                rid = str(r["run_id"])
+                if rid not in finalized_runs and rid not in user_by_run:
+                    user_by_run[rid] = r
+        if not user_by_run:
+            return []
+        tasks_by_run: dict[str, dict[str, Any]] = {}
+        for t in self.tasks:
+            if not self._owned(t, s):
+                continue
+            if t.get("active_run_id"):
+                tasks_by_run[str(t["active_run_id"])] = t
+        active_runs: list[dict[str, Any]] = []
+        for rid, u_row in user_by_run.items():
+            task_row = tasks_by_run.get(rid)
+            status = (
+                str(task_row.get("run_state") or task_row.get("status_code") or "RUNNING")
+                if task_row is not None
+                else "RUNNING"
+            )
+            if status in _COMPLETED_RUN_STATES:
+                reply_text, delivery_status = _build_terminal_reply_text(
+                    status,
+                    str(task_row.get("result_text"))
+                    if task_row is not None and task_row.get("result_text") is not None
+                    else None,
+                    str(task_row.get("error_code"))
+                    if task_row is not None and task_row.get("error_code") is not None
+                    else None,
+                )
+                existing_asst = next(
+                    (
+                        m
+                        for m in self.messages.values()
+                        if self._owned(m, s) and m.get("role") == "assistant" and m.get("run_id") == rid
+                    ),
+                    None,
+                )
+                now = _now_utc()
+                if existing_asst is not None:
+                    if str(existing_asst.get("delivery_status") or "final") != "final":
+                        existing_asst["content"] = reply_text
+                        existing_asst["delivery_status"] = delivery_status
+                        existing_asst["reply_to_message_id"] = u_row["id"]
+                        existing_asst["updated_at"] = now
+                else:
+                    aid = uuid7()
+                    self.messages[aid] = {
+                        "id": aid,
+                        "space_id": u_row["space_id"],
+                        "channel_id": u_row["channel_id"],
+                        "thread_id": u_row.get("thread_id"),
+                        "tenant_id": s.tenant_id,
+                        "owner_user_id": s.user_id,
+                        "workspace_id": s.workspace_id,
+                        "role": "assistant",
+                        "content": reply_text,
+                        "task_id": u_row.get("task_id"),
+                        "run_id": rid,
+                        "artifact_ids_json": [],
+                        "ui_surface_json": None,
+                        "proposal_id": None,
+                        "idempotency_key": None,
+                        "reply_to_message_id": u_row["id"],
+                        "delivery_status": delivery_status,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+            else:
+                chunks = self.stream_chunks.get(rid, [])
+                provisional = redact_secrets("".join(str(ch.get("text_delta", "")) for ch in chunks))
+                active_runs.append(
+                    {
+                        "runId": rid,
+                        "taskId": str(u_row.get("task_id") or (task_row["id"] if task_row is not None else "")),
+                        "replyToMessageId": str(u_row["id"]),
+                        "status": status,
+                        "provisionalContent": provisional,
+                    }
+                )
+        return active_runs
+
+    def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]:
         self.ensure_channel_scope(s, channel_id)
         bounded = max(1, min(limit, 500))
         rows = [
@@ -2375,7 +2916,17 @@ class InMemoryUiSpacesStore:
             if self._owned(m, s) and m["channel_id"] == channel_id and m["thread_id"] is None
         ]
         rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        return [_message_dto(r) for r in rows[:bounded]]
+        active_runs = self._reconcile_in_memory(s, rows)
+        rows = [
+            m
+            for m in self.messages.values()
+            if self._owned(m, s) and m["channel_id"] == channel_id and m["thread_id"] is None
+        ]
+        rows.sort(key=lambda r: (r["created_at"], r["id"]))
+        return {"items": [_message_dto(r) for r in rows[:bounded]], "activeRuns": active_runs}
+
+    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        return list(self.list_channel_messages_view(s, channel_id, limit=limit)["items"])
 
     def create_message(
         self,
@@ -2390,7 +2941,13 @@ class InMemoryUiSpacesStore:
         idempotency_key: str | None,
         task_id: str | None = None,
         run_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        delivery_status: str = "final",
+        dispatch_task: bool = False,
+        profile: str = "default",
+        selected_model: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        del dispatch_task, profile, selected_model
         ch = self.ensure_channel_scope(s, channel_id)
         if thread_id is not None:
             th = self.ensure_thread_scope(s, thread_id)
@@ -2407,6 +2964,7 @@ class InMemoryUiSpacesStore:
                     if existing["content"] != content or existing["thread_id"] != thread_id or existing["role"] != role:
                         raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
                     return _message_dto(existing), True
+        self.verify_artifacts_owned(s, artifact_ids)
         now = _now_utc()
         msg_id = uuid7()
         row = {
@@ -2425,7 +2983,10 @@ class InMemoryUiSpacesStore:
             "ui_surface_json": ui_surface,
             "proposal_id": None,
             "idempotency_key": idempotency_key,
+            "reply_to_message_id": reply_to_message_id,
+            "delivery_status": delivery_status,
             "created_at": now,
+            "updated_at": now,
         }
         self.messages[msg_id] = row
         self.spaces[ch["space_id"]]["updated_at"] = now
@@ -2462,12 +3023,98 @@ class InMemoryUiSpacesStore:
         self.threads[tid] = th
         return _thread_dto(th)
 
-    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    def list_thread_messages_view(self, s: Scope, thread_id: str, *, limit: int = 100) -> dict[str, Any]:
         self.ensure_thread_scope(s, thread_id)
         bounded = max(1, min(limit, 500))
         rows = [m for m in self.messages.values() if self._owned(m, s) and m["thread_id"] == thread_id]
         rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        return [_message_dto(r) for r in rows[:bounded]]
+        active_runs = self._reconcile_in_memory(s, rows)
+        rows = [m for m in self.messages.values() if self._owned(m, s) and m["thread_id"] == thread_id]
+        rows.sort(key=lambda r: (r["created_at"], r["id"]))
+        return {"items": [_message_dto(r) for r in rows[:bounded]], "activeRuns": active_runs}
+
+    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        return list(self.list_thread_messages_view(s, thread_id, limit=limit)["items"])
+
+    def poll_channel_stream(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        thread_id: str | None = None,
+        task_id: str | None = None,
+        after_seq: int = 0,
+    ) -> dict[str, Any]:
+        self.ensure_channel_scope(s, channel_id)
+        if thread_id is not None:
+            th = self.ensure_thread_scope(s, thread_id)
+            if th["channel_id"] != channel_id:
+                raise UiSpacesError("NOT_FOUND", 404)
+        user_rows = [
+            m
+            for m in self.messages.values()
+            if self._owned(m, s)
+            and m["channel_id"] == channel_id
+            and (m.get("thread_id") is None if thread_id is None else m.get("thread_id") == thread_id)
+            and m.get("role") == "user"
+            and m.get("run_id")
+            and (task_id is None or m.get("task_id") == task_id)
+        ]
+        user_rows.sort(key=lambda r: (r["created_at"], r["id"]))
+        if not user_rows:
+            return {"deltas": [], "states": {}, "finals": [], "hasActive": False}
+        run_ids = [str(r["run_id"]) for r in user_rows if r.get("run_id")]
+        existing_asst = [
+            m
+            for m in self.messages.values()
+            if self._owned(m, s) and m.get("role") == "assistant" and m.get("run_id") in run_ids
+        ]
+        self._reconcile_in_memory(s, [*user_rows, *existing_asst])
+        user_by_run = {str(r["run_id"]): r for r in user_rows if r.get("run_id")}
+        tasks_by_run = {
+            str(t["active_run_id"]): t
+            for t in self.tasks
+            if self._owned(t, s) and t.get("active_run_id") in user_by_run
+        }
+        states: dict[str, dict[str, Any]] = {}
+        for rid, u_row in user_by_run.items():
+            t = tasks_by_run.get(rid)
+            states[rid] = {
+                "runId": rid,
+                "taskId": str(u_row.get("task_id") or (t["id"] if t else "")),
+                "state": str(t.get("run_state") or t.get("status_code") or "RUNNING") if t else "RUNNING",
+            }
+        deltas: list[dict[str, Any]] = []
+        seq_counter = 0
+        for rid in sorted(set(run_ids)):
+            u_row = user_by_run[rid]
+            for ch in self.stream_chunks.get(rid, []):
+                seq_counter += 1
+                if seq_counter > after_seq:
+                    deltas.append(
+                        {
+                            "runId": rid,
+                            "taskId": str(u_row["task_id"]) if u_row.get("task_id") else None,
+                            "replyToMessageId": str(u_row["id"]),
+                            "seq": seq_counter,
+                            "delta": redact_secrets(str(ch.get("text_delta", ""))),
+                        }
+                    )
+        final_rows = [
+            m
+            for m in self.messages.values()
+            if self._owned(m, s)
+            and m.get("role") == "assistant"
+            and m.get("run_id") in run_ids
+            and str(m.get("delivery_status") or "final") in ("final", "failed")
+        ]
+        final_rows.sort(key=lambda r: (r["created_at"], r["id"]))
+        finals = [_message_dto(r) for r in final_rows]
+        final_run_ids = {f["runId"] for f in finals if f.get("runId")}
+        has_active = any(
+            (st["state"] not in _COMPLETED_RUN_STATES) or (rid not in final_run_ids) for rid, st in states.items()
+        )
+        return {"deltas": deltas, "states": states, "finals": finals, "hasActive": has_active}
 
     def list_notes(
         self, s: Scope, *, scope_kind: str | None, scope_id: str | None, q: str | None = None
@@ -2882,9 +3529,17 @@ def build_ui_spaces_router(
         raw_idem = body.get("idempotencyKey") if body.get("idempotencyKey") is not None else header_idem_key
         idem_key = _optional_str(raw_idem, field_name="idempotencyKey", max_len=_MAX_IDEM_LEN, allow_empty=False)
 
-        role = str(body.get("role") or "user").strip().lower()
-        if role not in ("user", "assistant", "system"):
-            raise HTTPException(422, detail={"error": "INVALID_ROLE"})
+        raw_role = body.get("role")
+        if raw_role is not None:
+            if not isinstance(raw_role, str):
+                raise HTTPException(422, detail={"error": "INVALID_ROLE"})
+            role = raw_role.strip().lower()
+            if role not in ("user", "assistant", "system"):
+                raise HTTPException(422, detail={"error": "INVALID_ROLE"})
+            if role != "user":
+                raise HTTPException(403, detail={"error": "ROLE_FORBIDDEN"})
+        else:
+            role = "user"
 
         raw_content = body.get("content")
         if raw_content is None:
@@ -2948,18 +3603,51 @@ def build_ui_spaces_router(
         if raw_model is not None:
             selected_model = await validate_requested_model(raw_model, s.tenant_id, provider=model_catalog_provider)
 
-        task_id: str | None = None
-        run_id: str | None = None
-        dispatch_error: dict[str, str] | None = None
         if dispatch_task:
             if not content:
                 raise HTTPException(422, detail={"error": "CONTENT_REQUIRED_FOR_DISPATCH"})
             if len(content) > 20000:
                 raise HTTPException(422, detail={"error": "CONTENT_TOO_LONG_FOR_DISPATCH"})
+
+        if dispatch_task and task_dispatcher is None and isinstance(st, PostgresUiSpacesStore):
+            msg_dto, replayed = await asyncio.to_thread(
+                _run_store,
+                lambda: st.create_message(
+                    s,
+                    channel_id=channel_id,
+                    thread_id=thread_id,
+                    role=role,
+                    content=content,
+                    artifact_ids=artifact_ids,
+                    ui_surface=validated_surface,
+                    idempotency_key=idem_key,
+                    dispatch_task=True,
+                    profile=profile,
+                    selected_model=selected_model,
+                ),
+            )
+            return {
+                "schemaVersion": "1.0",
+                "message": msg_dto,
+                "replayed": replayed,
+                "taskDispatchError": None,
+            }
+
+        art_meta = (
+            await asyncio.to_thread(_run_store, lambda: st.verify_artifacts_owned(s, artifact_ids))
+            if artifact_ids
+            else []
+        )
+
+        task_id: str | None = None
+        run_id: str | None = None
+        dispatch_error: dict[str, str] | None = None
+        if dispatch_task:
+            goal_prompt = content + _format_attached_artifacts_note(art_meta)
             task_id, run_id, dispatch_error = await _dispatch_message_task(
                 s,
                 channel_id=channel_id,
-                content=content,
+                content=goal_prompt,
                 profile=profile,
                 selected_model=selected_model,
                 idempotency_key=idem_key,
@@ -3225,8 +3913,8 @@ def build_ui_spaces_router(
             chid = _parse_uuid(channel_id, not_found_on_path=True)
         except UiSpacesError as exc:
             raise _to_http_exception(exc) from None
-        items = await asyncio.to_thread(_run_store, lambda: _store().list_channel_messages(s, chid, limit=limit))
-        return {"schemaVersion": "1.0", "items": items}
+        view = await asyncio.to_thread(_run_store, lambda: _store().list_channel_messages_view(s, chid, limit=limit))
+        return {"schemaVersion": "1.0", "items": view["items"], "activeRuns": view["activeRuns"]}
 
     @router.post("/channels/{channel_id}/messages", status_code=201)
     async def post_channel_message(
@@ -3242,6 +3930,147 @@ def build_ui_spaces_router(
         body = await _parse_json_dict(request, max_bytes=_MAX_MSG_BODY_BYTES)
         return await _handle_post_message(
             s=s, channel_id=chid, thread_id=None, body=body, header_idem_key=idempotency_key
+        )
+
+    @router.post("/channels/{channel_id}/studio-reply", status_code=201)
+    async def post_studio_reply(
+        channel_id: str,
+        request: Request,
+        s: S,
+        idempotency_key: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        try:
+            chid = _parse_uuid(channel_id, not_found_on_path=True)
+        except UiSpacesError as exc:
+            raise _to_http_exception(exc) from None
+        body = await _parse_json_dict(request, max_bytes=_MAX_MSG_BODY_BYTES)
+
+        raw_surface = body.get("uiSurface")
+        if not isinstance(raw_surface, dict):
+            raise HTTPException(422, detail={"error": "INVALID_UI_SURFACE"})
+        v_res = validate_surface(raw_surface)
+        if not v_res.valid or v_res.value is None:
+            raise HTTPException(
+                422,
+                detail={
+                    "error": "INVALID_UI_SURFACE",
+                    "rejectCode": str(v_res.reject_code),
+                    "message": v_res.message or "invalid uiSurface",
+                },
+            )
+        validated_surface = v_res.value
+
+        raw_content = body.get("content")
+        if raw_content is None:
+            content = ""
+        elif isinstance(raw_content, str):
+            content = raw_content.strip()
+        else:
+            raise HTTPException(422, detail={"error": "INVALID_CONTENT"})
+        if len(content) > _MAX_MSG_CONTENT_LEN:
+            raise HTTPException(422, detail={"error": "CONTENT_TOO_LONG"})
+        if not content:
+            derived = str(
+                validated_surface.get("fallbackText")
+                or validated_surface.get("title")
+                or validated_surface.get("surfaceId")
+                or "Studio UI Reply"
+            ).strip()
+            content = (derived or "Studio UI Reply")[:_MAX_MSG_CONTENT_LEN]
+
+        try:
+            raw_idem = body.get("idempotencyKey") if body.get("idempotencyKey") is not None else idempotency_key
+            idem_key = _optional_str(raw_idem, field_name="idempotencyKey", max_len=_MAX_IDEM_LEN, allow_empty=False)
+            thid = _parse_optional_uuid(body.get("threadId"), field_name="threadId")
+            _parse_optional_uuid(body.get("releaseId"), field_name="releaseId")
+            _parse_optional_uuid(body.get("draftId"), field_name="draftId")
+        except UiSpacesError as exc:
+            raise _to_http_exception(exc) from None
+
+        st = _store()
+        msg_dto, replayed = await asyncio.to_thread(
+            _run_store,
+            lambda: st.create_message(
+                s,
+                channel_id=chid,
+                thread_id=thid,
+                role="assistant",
+                content=content,
+                artifact_ids=[],
+                ui_surface=validated_surface,
+                idempotency_key=idem_key,
+                delivery_status="final",
+            ),
+        )
+        return {"schemaVersion": "1.0", "message": msg_dto, "replayed": replayed}
+
+    @router.get("/channels/{channel_id}/stream")
+    async def stream_channel_messages(
+        channel_id: str,
+        request: Request,
+        s: S,
+        threadId: str | None = None,
+        taskId: str | None = None,
+        afterSeq: int = 0,
+        follow: bool = True,
+        maxPolls: int = 40,
+        last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+    ) -> StreamingResponse:
+        try:
+            chid = _parse_uuid(channel_id, not_found_on_path=True)
+            thid = _parse_optional_uuid(threadId, field_name="threadId")
+            tid = _parse_optional_uuid(taskId, field_name="taskId")
+        except UiSpacesError as exc:
+            raise _to_http_exception(exc) from None
+
+        poll_cap = max(1, min(maxPolls, 120))
+        start_seq = max(0, afterSeq)
+        if last_event_id and last_event_id.strip().isdigit():
+            start_seq = max(start_seq, int(last_event_id.strip()))
+
+        st = _store()
+        initial_snap = await asyncio.to_thread(
+            _run_store,
+            lambda: st.poll_channel_stream(s, chid, thread_id=thid, task_id=tid, after_seq=start_seq),
+        )
+
+        def _poll_next(cur_seq: int) -> dict[str, Any]:
+            res: dict[str, Any] = _run_store(
+                lambda: st.poll_channel_stream(s, chid, thread_id=thid, task_id=tid, after_seq=cur_seq)
+            )
+            return res
+
+        async def _sse() -> AsyncIterator[str]:
+            cursor = start_seq
+            snap = initial_snap
+            polls = 0
+            emitted_states: dict[str, str] = {}
+            emitted_finals: set[str] = set()
+            while True:
+                for d in snap["deltas"]:
+                    cursor = max(cursor, int(d["seq"]))
+                    yield f"id: {d['seq']}\nevent: message.delta\ndata: {json.dumps(d, ensure_ascii=False)}\n\n"
+                for rid, st_obj in snap["states"].items():
+                    if emitted_states.get(rid) != st_obj["state"]:
+                        emitted_states[rid] = st_obj["state"]
+                        yield f"event: run.state\ndata: {json.dumps(st_obj, ensure_ascii=False)}\n\n"
+                for msg in snap["finals"]:
+                    mid = str(msg["id"])
+                    if mid not in emitted_finals:
+                        emitted_finals.add(mid)
+                        yield f"event: message.final\ndata: {json.dumps({'message': msg}, ensure_ascii=False)}\n\n"
+                polls += 1
+                if not follow or not snap["hasActive"] or polls >= poll_cap:
+                    break
+                if await request.is_disconnected():
+                    break
+                await asyncio.sleep(0.2)
+                snap = await asyncio.to_thread(_poll_next, cursor)
+
+        return StreamingResponse(
+            _sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @router.get("/channels/{channel_id}/threads")
@@ -3274,8 +4103,8 @@ def build_ui_spaces_router(
             thid = _parse_uuid(thread_id, not_found_on_path=True)
         except UiSpacesError as exc:
             raise _to_http_exception(exc) from None
-        items = await asyncio.to_thread(_run_store, lambda: _store().list_thread_messages(s, thid, limit=limit))
-        return {"schemaVersion": "1.0", "items": items}
+        view = await asyncio.to_thread(_run_store, lambda: _store().list_thread_messages_view(s, thid, limit=limit))
+        return {"schemaVersion": "1.0", "items": view["items"], "activeRuns": view["activeRuns"]}
 
     @router.post("/threads/{thread_id}/messages", status_code=201)
     async def post_thread_message(

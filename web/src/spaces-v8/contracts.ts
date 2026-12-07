@@ -71,7 +71,18 @@ export type UiMessageDto = {
   uiSurface: Record<string, unknown> | null;
   proposalId: string | null;
   idempotencyKey: string | null;
+  replyToMessageId?: string | null;
+  deliveryStatus?: "pending" | "streaming" | "final" | "failed";
   createdAt: string;
+  updatedAt?: string;
+};
+
+export type UiActiveRunStreamDto = {
+  runId: string;
+  taskId: string;
+  replyToMessageId: string | null;
+  status: string;
+  provisionalContent: string;
 };
 
 export type UiNoteDto = {

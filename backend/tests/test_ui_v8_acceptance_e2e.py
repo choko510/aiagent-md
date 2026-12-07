@@ -1568,3 +1568,108 @@ def test_v8_e2e_ui2b_integrated_flows() -> None:
         srv.should_exit = True
         th.join(timeout=5)
         sock.close()
+
+
+def test_v8_chat_streaming_and_reload_recovery_e2e() -> None:
+    """Non-PG Chromium test for real-time SSE streaming, message.final replacement, reload recovery, and thread dispatch."""
+    playwright_async = pytest.importorskip("playwright.async_api")
+    async_playwright = playwright_async.async_playwright
+    dist_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+    assert (dist_dir / "index.html").is_file(), "Run `npm --prefix web run build` before Playwright tests"
+
+    app, state = _build_v8_e2e_app(dist_dir)
+    store: InMemoryUiSpacesStore = state["store"]
+    port, srv, th, sock = _start_uvicorn_thread(app)
+    base_url = f"http://127.0.0.1:{port}"
+
+    async def _drive() -> None:
+        page_errors: list[str] = []
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
+            page = await context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            try:
+                await page.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+                await page.get_by_test_id("v8-login-token-input").fill(state["owner_a"]["token"])
+                await page.get_by_test_id("v8-login-submit-btn").click()
+                await page.get_by_test_id("v8-auth-status-badge").get_by_text("AUTHENTICATED").wait_for(timeout=10000)
+
+                # 1. Send message -> stream delta -> final replacement without duplicates
+                await page.get_by_test_id("v8-composer-input").fill("Stream test turn 1")
+                async with page.expect_response(
+                    lambda r: "/v1/ui/channels/" in r.url and r.url.endswith("/messages") and r.request.method == "POST"
+                ) as resp_info:
+                    await page.get_by_test_id("v8-composer-send").click()
+                resp_json = await (await resp_info.value).json()
+                run1_id = resp_json["message"]["runId"]
+                assert run1_id
+
+                feed = page.get_by_test_id("v8-feed")
+                await feed.get_by_text("Stream test turn 1").wait_for(timeout=10000)
+                await page.wait_for_function("() => window.location.search.includes('chat=')")
+
+                store.stream_chunks[run1_id] = [
+                    {"seq": 0, "text_delta": "Streaming chunk 1 "},
+                    {"seq": 1, "text_delta": "and chunk 2"},
+                ]
+                await feed.get_by_text("Streaming chunk 1 and chunk 2").wait_for(timeout=10000)
+
+                # Mark task SUCCEEDED -> message.final replaces streaming bubble cleanly
+                t1_rec = next(t for t in store.tasks if t.get("active_run_id") == run1_id)
+                t1_rec["status_code"] = "SUCCEEDED"
+                t1_rec["run_state"] = "SUCCEEDED"
+                t1_rec["result_text"] = "Final authoritative reply 1"
+                await feed.get_by_text("Final authoritative reply 1").wait_for(timeout=10000)
+                assert await feed.get_by_text("Final authoritative reply 1").count() == 1
+
+                # 2. Send Turn 2 -> complete while page reloads -> UI recovers persisted reply
+                await page.get_by_test_id("v8-composer-input").fill("Reload recovery turn 2")
+                async with page.expect_response(
+                    lambda r: "/v1/ui/channels/" in r.url and r.url.endswith("/messages") and r.request.method == "POST"
+                ) as resp2_info:
+                    await page.get_by_test_id("v8-composer-send").click()
+                run2_id = (await (await resp2_info.value).json())["message"]["runId"]
+                t2_rec = next(t for t in store.tasks if t.get("active_run_id") == run2_id)
+                t2_rec["status_code"] = "SUCCEEDED"
+                t2_rec["run_state"] = "SUCCEEDED"
+                t2_rec["result_text"] = "Recovered reply after reload 2"
+
+                await page.reload(wait_until="networkidle")
+                await feed.get_by_text("Recovered reply after reload 2").wait_for(timeout=10000)
+
+                # 3. Thread dispatch & streaming in Right Panel
+                if not await page.get_by_test_id("right-panel-tab-threads").is_visible():
+                    await page.get_by_test_id("v8-toggle-right-panel").click()
+                await page.get_by_test_id("right-panel-tab-threads").click()
+                await page.get_by_test_id("thread-create-input").fill("Live Thread")
+                await page.get_by_test_id("thread-create-btn").click()
+                await page.get_by_test_id("thread-detail-box").wait_for(timeout=10000)
+
+                await page.get_by_test_id("thread-reply-input").fill("Thread live question")
+                async with page.expect_response(
+                    lambda r: "/v1/ui/threads/" in r.url and r.url.endswith("/messages") and r.request.method == "POST"
+                ) as th_resp_info:
+                    await page.get_by_test_id("thread-reply-send-btn").click()
+                th_run_id = (await (await th_resp_info.value).json())["message"]["runId"]
+                th_rec = next(t for t in store.tasks if t.get("active_run_id") == th_run_id)
+                th_rec["status_code"] = "SUCCEEDED"
+                th_rec["run_state"] = "SUCCEEDED"
+                th_rec["result_text"] = "Thread streamed answer"
+
+                await (
+                    page.get_by_test_id("thread-detail-box")
+                    .get_by_text("Thread streamed answer")
+                    .wait_for(timeout=10000)
+                )
+                assert page_errors == [], f"Unexpected browser pageerrors: {page_errors}"
+            finally:
+                await context.close()
+                await browser.close()
+
+    try:
+        _run(_drive())
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        sock.close()
