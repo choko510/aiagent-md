@@ -1418,3 +1418,183 @@ def test_message_idempotency_key_full_request_equivalence_409() -> None:
         )
         assert sr_conf.status_code == 409
         assert sr_conf.json()["detail"]["error"] == "IDEMPOTENCY_KEY_REUSED"
+
+
+def test_message_cursor_pagination_validation_and_tiebreak() -> None:
+    import base64
+
+    _, store, client, users = _make_env()
+    with client:
+        h_a = _hdr(users["a"])
+        chat = client.post("/v1/ui/chats", headers=h_a, json={"title": "Cursor Chat"}).json()["chat"]
+        ch_id = chat["defaultChannelId"]
+        space_id = chat["id"]
+
+        # Seed 150 messages including a 65-message identical-timestamp cluster spanning page boundary (limit=50)
+        base_dt = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
+        cluster_dt = base_dt + timedelta(minutes=10)
+        expected_order: list[tuple[datetime, str]] = []
+
+        for idx in range(150):
+            ts = cluster_dt if 40 <= idx < 105 else base_dt + timedelta(seconds=idx)
+            mid = uuid7()
+            store.messages[mid] = {
+                "id": mid,
+                "space_id": space_id,
+                "channel_id": ch_id,
+                "thread_id": None,
+                "tenant_id": users["a"]["tenant_id"],
+                "owner_user_id": users["a"]["user_id"],
+                "workspace_id": users["a"]["workspace_id"],
+                "role": "user" if idx % 2 == 0 else "assistant",
+                "content": f"msg-{idx}",
+                "task_id": None,
+                "run_id": None,
+                "artifact_ids_json": [],
+                "ui_surface_json": None,
+                "proposal_id": None,
+                "idempotency_key": None,
+                "reply_to_message_id": None,
+                "delivery_status": "final",
+                "created_at": ts,
+                "updated_at": ts,
+            }
+            expected_order.append((ts, mid))
+
+        expected_order.sort(key=lambda pair: (pair[0], pair[1]))
+        expected_ids = [pair[1] for pair in expected_order]
+
+        # 1. Fail-closed 422 validation on malformed, corrupted, unpadded cursors and before+after
+        bad_cursors = [
+            "",
+            "not-base64!!!",
+            "YWJj",  # valid base64, invalid JSON
+            base64.urlsafe_b64encode(b'{"a":1}').decode("ascii"),
+            base64.urlsafe_b64encode(b'["not-iso","019a2bc3-4d5e-7abc-8def-123456789001"]').decode("ascii"),
+            base64.urlsafe_b64encode(b'["2026-12-01T10:00:00","019a2bc3-4d5e-7abc-8def-123456789001"]').decode("ascii"),
+            base64.urlsafe_b64encode(b'["2026-12-01T10:00:00+00:00","not-a-uuid"]').decode("ascii"),
+        ]
+        for bad in bad_cursors:
+            r_bad = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a, params={"before": bad})
+            assert r_bad.status_code == 422, f"Expected 422 for {bad!r}, got {r_bad.status_code}"
+            assert r_bad.json()["detail"]["error"] == "INVALID_CURSOR"
+
+        # Fetch page 1 (latest 50)
+        p1 = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a, params={"limit": 50}).json()
+        assert len(p1["items"]) == 50
+        assert p1["pageInfo"]["limit"] == 50
+        assert p1["pageInfo"]["hasMoreOlder"] is True
+        assert p1["pageInfo"]["hasMoreNewer"] is False
+        assert p1["pageInfo"]["nextBeforeCursor"] == p1["pageInfo"]["oldestCursor"]
+        assert p1["pageInfo"]["nextAfterCursor"] is None
+
+        # Strip padding from a real valid cursor -> MUST fail closed with 422 INVALID_CURSOR
+        valid_cursor = p1["pageInfo"]["nextBeforeCursor"]
+        unpadded_cursor = valid_cursor.rstrip("=")
+        if len(unpadded_cursor) != len(valid_cursor):
+            r_unpad = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h_a, params={"before": unpadded_cursor})
+            assert r_unpad.status_code == 422
+            assert r_unpad.json()["detail"]["error"] == "INVALID_CURSOR"
+
+        # Both before and after -> 422 INVALID_CURSOR_COMBINATION
+        r_both = client.get(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            params={"before": valid_cursor, "after": p1["pageInfo"]["newestCursor"]},
+        )
+        assert r_both.status_code == 422
+        assert r_both.json()["detail"]["error"] == "INVALID_CURSOR_COMBINATION"
+
+        # 2. Walk backward while appending 12 new tail messages mid-walk -> 0 duplicates, 0 skips
+        collected_backward: list[str] = [m["id"] for m in p1["items"]]
+        cursor = p1["pageInfo"]["nextBeforeCursor"]
+        initial_newest_cursor = p1["pageInfo"]["newestCursor"]
+
+        appended_ids: list[str] = []
+        for extra_idx in range(12):
+            post_res = client.post(
+                f"/v1/ui/channels/{ch_id}/messages",
+                headers=h_a,
+                json={"content": f"tail-extra-{extra_idx}"},
+            )
+            assert post_res.status_code == 201
+            appended_ids.append(post_res.json()["message"]["id"])
+
+        while cursor:
+            pg_res = client.get(
+                f"/v1/ui/channels/{ch_id}/messages", headers=h_a, params={"limit": 50, "before": cursor}
+            ).json()
+            assert pg_res["pageInfo"]["hasMoreNewer"] is True
+            page_ids = [m["id"] for m in pg_res["items"]]
+            collected_backward = page_ids + collected_backward
+            cursor = pg_res["pageInfo"]["nextBeforeCursor"]
+
+        assert len(collected_backward) == 150
+        assert len(set(collected_backward)) == 150
+        assert collected_backward == expected_ids
+
+        # 3. Walk forward via after=<initial_newest_cursor> retrieves exact 12 appended rows
+        after_res = client.get(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h_a,
+            params={"limit": 50, "after": initial_newest_cursor},
+        ).json()
+        assert [m["id"] for m in after_res["items"]] == appended_ids
+        assert after_res["pageInfo"]["hasMoreOlder"] is True
+        assert after_res["pageInfo"]["hasMoreNewer"] is False
+
+        # 4. Thread cursor pagination + invalid cursor checks
+        th = client.post(f"/v1/ui/channels/{ch_id}/threads", headers=h_a, json={"title": "Cursor Thread"}).json()[
+            "thread"
+        ]
+        th_id = th["id"]
+        th_expected: list[tuple[datetime, str]] = []
+        for idx in range(75):
+            ts = cluster_dt if 20 <= idx < 55 else base_dt + timedelta(seconds=idx)
+            mid = uuid7()
+            store.messages[mid] = {
+                "id": mid,
+                "space_id": space_id,
+                "channel_id": ch_id,
+                "thread_id": th_id,
+                "tenant_id": users["a"]["tenant_id"],
+                "owner_user_id": users["a"]["user_id"],
+                "workspace_id": users["a"]["workspace_id"],
+                "role": "user",
+                "content": f"th-msg-{idx}",
+                "task_id": None,
+                "run_id": None,
+                "artifact_ids_json": [],
+                "ui_surface_json": None,
+                "proposal_id": None,
+                "idempotency_key": None,
+                "reply_to_message_id": None,
+                "delivery_status": "final",
+                "created_at": ts,
+                "updated_at": ts,
+            }
+            th_expected.append((ts, mid))
+        th_expected.sort(key=lambda pair: (pair[0], pair[1]))
+
+        th_collected: list[str] = []
+        th_cursor: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 25}
+            if th_cursor:
+                params["before"] = th_cursor
+            res = client.get(f"/v1/ui/threads/{th_id}/messages", headers=h_a, params=params).json()
+            th_collected = [m["id"] for m in res["items"]] + th_collected
+            th_cursor = res["pageInfo"]["nextBeforeCursor"]
+            if not th_cursor:
+                break
+        assert th_collected == [pair[1] for pair in th_expected]
+
+        assert client.get(f"/v1/ui/threads/{th_id}/messages", headers=h_a, params={"before": "bad"}).status_code == 422
+        assert (
+            client.get(
+                f"/v1/ui/threads/{th_id}/messages",
+                headers=h_a,
+                params={"before": valid_cursor, "after": initial_newest_cursor},
+            ).status_code
+            == 422
+        )

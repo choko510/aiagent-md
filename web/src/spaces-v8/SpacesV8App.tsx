@@ -51,6 +51,7 @@ import {
 } from "./api";
 import ChannelSidebar from "./ChannelSidebar";
 import ComposerBox from "./ComposerBox";
+import { mergeMessagesById } from "./messageMerge";
 import type {
   ActiveLocation,
   ApprovalDialogTarget,
@@ -207,6 +208,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const [messages, setMessages] = useState<UiMessageDto[]>([]);
   const [streamingMessages, setStreamingMessages] = useState<UiMessageDto[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [proposalsByChannel, setProposalsByChannel] = useState<Record<string, UiProposalDto[]>>({});
 
   // Models & Multimodal capability
@@ -258,6 +261,12 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const activeChannelIdRef = useRef<string | null>(location.channelId);
   activeChannelIdRef.current = location.channelId;
   const messagesFetchSeqRef = useRef(0);
+  const olderFetchSeqRef = useRef(0);
+  const nextBeforeCursorRef = useRef<string | null>(null);
+  const hasMoreOlderRef = useRef(false);
+  hasMoreOlderRef.current = hasMoreOlder;
+  const loadingOlderRef = useRef(false);
+  const hasLoadedOlderRef = useRef(false);
   const channelStreamEpochRef = useRef(0);
   const channelStreamAbortRef = useRef<AbortController | null>(null);
   const seenChannelChunkIdsRef = useRef<Set<string>>(new Set());
@@ -302,6 +311,11 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setAuthEpoch((e) => e + 1);
     chatsFetchSeqRef.current += 1;
     messagesFetchSeqRef.current += 1;
+    olderFetchSeqRef.current += 1;
+    nextBeforeCursorRef.current = null;
+    hasMoreOlderRef.current = false;
+    loadingOlderRef.current = false;
+    hasLoadedOlderRef.current = false;
     channelStreamEpochRef.current += 1;
     channelStreamAbortRef.current?.abort();
     channelStreamAbortRef.current = null;
@@ -324,6 +338,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     seenChannelChunkIdsRef.current.clear();
     skipNextChannelAutoRefreshRef.current = null;
     setMessagesLoading(false);
+    setHasMoreOlder(false);
+    setLoadingOlder(false);
     setProposalsByChannel({});
     setModels([]);
     setGatewayConnected(false);
@@ -991,12 +1007,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
                 pendingRunIds.clear();
               }
               setStreamingMessages((prev) => prev.filter((m) => m.runId !== finalMsg.runId));
-              setMessages((prev) => {
-                if (prev.some((m) => m.id === finalMsg.id)) {
-                  return prev.map((m) => (m.id === finalMsg.id ? finalMsg : m));
-                }
-                return [...prev, finalMsg];
-              });
+              setMessages((prev) => mergeMessagesById(prev, [finalMsg]));
               void refreshActivityBadges();
               setRightPanelRefreshSeq((s) => s + 1);
             },
@@ -1013,9 +1024,13 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
           }
           if (res.unauthorized) break;
           if (!isComplete() && !isStale()) {
-            const refreshed = await fetchChannelMessages(apiFetch, targetChannelId);
+            const refreshed = await fetchChannelMessages(apiFetch, targetChannelId, { limit: 50 });
             if (isStale()) break;
-            setMessages(refreshed.items);
+            setMessages((prev) => mergeMessagesById(prev, refreshed.items));
+            if (!hasLoadedOlderRef.current) {
+              setHasMoreOlder(refreshed.pageInfo.hasMoreOlder);
+              nextBeforeCursorRef.current = refreshed.pageInfo.nextBeforeCursor;
+            }
             if (refreshed.activeRuns.length === 0) {
               pendingRunIds.clear();
               setStreamingMessages([]);
@@ -1042,24 +1057,38 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const refreshMessages = useCallback(async () => {
     if (!sessionRef.current?.authenticated || !location.channelId) {
       messagesFetchSeqRef.current += 1;
+      olderFetchSeqRef.current += 1;
+      nextBeforeCursorRef.current = null;
+      hasMoreOlderRef.current = false;
+      loadingOlderRef.current = false;
+      hasLoadedOlderRef.current = false;
       channelStreamEpochRef.current += 1;
       channelStreamAbortRef.current?.abort();
       seenChannelChunkIdsRef.current.clear();
       setMessages([]);
       setStreamingMessages([]);
       setMessagesLoading(false);
+      setHasMoreOlder(false);
+      setLoadingOlder(false);
       return;
     }
     const myEpoch = authEpochRef.current;
     const targetChannelId = location.channelId;
     const seq = ++messagesFetchSeqRef.current;
+    olderFetchSeqRef.current += 1;
+    nextBeforeCursorRef.current = null;
+    hasMoreOlderRef.current = false;
+    loadingOlderRef.current = false;
+    hasLoadedOlderRef.current = false;
     channelStreamEpochRef.current += 1;
     channelStreamAbortRef.current?.abort();
     seenChannelChunkIdsRef.current.clear();
     setStreamingMessages([]);
+    setHasMoreOlder(false);
+    setLoadingOlder(false);
     setMessagesLoading(true);
     try {
-      const res = await fetchChannelMessages(apiFetch, targetChannelId);
+      const res = await fetchChannelMessages(apiFetch, targetChannelId, { limit: 50 });
       if (
         authEpochRef.current !== myEpoch ||
         messagesFetchSeqRef.current !== seq ||
@@ -1068,6 +1097,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         return;
       }
       setMessages(res.items);
+      setHasMoreOlder(res.pageInfo.hasMoreOlder);
+      nextBeforeCursorRef.current = res.pageInfo.nextBeforeCursor;
       if (res.activeRuns.length > 0) {
         void startChannelStream(
           targetChannelId,
@@ -1095,16 +1126,77 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     }
   }, [apiFetch, location.channelId, startChannelStream]);
 
+  const loadOlderMessages = useCallback(async () => {
+    if (!sessionRef.current?.authenticated || !location.channelId) return;
+    if (loadingOlderRef.current || !hasMoreOlderRef.current) return;
+    const beforeCursor = nextBeforeCursorRef.current;
+    if (!beforeCursor) return;
+
+    const myEpoch = authEpochRef.current;
+    const targetChannelId = location.channelId;
+    const myScopeSeq = messagesFetchSeqRef.current;
+    const myOlderSeq = ++olderFetchSeqRef.current;
+
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const res = await fetchChannelMessages(apiFetch, targetChannelId, {
+        limit: 50,
+        before: beforeCursor,
+      });
+      if (
+        authEpochRef.current !== myEpoch ||
+        messagesFetchSeqRef.current !== myScopeSeq ||
+        olderFetchSeqRef.current !== myOlderSeq ||
+        activeChannelIdRef.current !== targetChannelId
+      ) {
+        return;
+      }
+      hasLoadedOlderRef.current = true;
+      if (res.items.length > 0) {
+        setMessages((prev) => mergeMessagesById(prev, res.items));
+      }
+      setHasMoreOlder(res.pageInfo.hasMoreOlder);
+      nextBeforeCursorRef.current = res.pageInfo.nextBeforeCursor;
+    } catch (err) {
+      if (
+        authEpochRef.current === myEpoch &&
+        messagesFetchSeqRef.current === myScopeSeq &&
+        olderFetchSeqRef.current === myOlderSeq &&
+        activeChannelIdRef.current === targetChannelId
+      ) {
+        setBannerMsg(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+      }
+    } finally {
+      if (
+        authEpochRef.current === myEpoch &&
+        messagesFetchSeqRef.current === myScopeSeq &&
+        olderFetchSeqRef.current === myOlderSeq &&
+        activeChannelIdRef.current === targetChannelId
+      ) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  }, [apiFetch, location.channelId]);
+
   useEffect(() => {
     if (!session?.authenticated || !location.channelId) {
       skipNextChannelAutoRefreshRef.current = null;
       messagesFetchSeqRef.current += 1;
+      olderFetchSeqRef.current += 1;
+      nextBeforeCursorRef.current = null;
+      hasMoreOlderRef.current = false;
+      loadingOlderRef.current = false;
+      hasLoadedOlderRef.current = false;
       channelStreamEpochRef.current += 1;
       channelStreamAbortRef.current?.abort();
       seenChannelChunkIdsRef.current.clear();
       setMessages([]);
       setStreamingMessages([]);
       setMessagesLoading(false);
+      setHasMoreOlder(false);
+      setLoadingOlder(false);
       return;
     }
     if (skipNextChannelAutoRefreshRef.current === location.channelId) {
@@ -1436,18 +1528,32 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       }
 
       const msgFetchSeq = ++messagesFetchSeqRef.current;
-      const fetched = await fetchChannelMessages(apiFetch, targetChannelId);
+      const fetched = await fetchChannelMessages(apiFetch, targetChannelId, { limit: 50 });
       if (authEpochRef.current !== myEpoch) return;
       if (createdChat) {
         skipNextChannelAutoRefreshRef.current = targetChannelId;
         activeChannelIdRef.current = targetChannelId;
+        olderFetchSeqRef.current += 1;
+        hasLoadedOlderRef.current = false;
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
         setLocation({ mode: "home", chatId: createdChat.id, channelId: targetChannelId });
       }
       if (
         messagesFetchSeqRef.current === msgFetchSeq &&
         activeChannelIdRef.current === targetChannelId
       ) {
-        setMessages(fetched.items);
+        if (createdChat) {
+          setMessages(fetched.items);
+          setHasMoreOlder(fetched.pageInfo.hasMoreOlder);
+          nextBeforeCursorRef.current = fetched.pageInfo.nextBeforeCursor;
+        } else {
+          setMessages((prev) => mergeMessagesById(prev, fetched.items));
+          if (!hasLoadedOlderRef.current) {
+            setHasMoreOlder(fetched.pageInfo.hasMoreOlder);
+            nextBeforeCursorRef.current = fetched.pageInfo.nextBeforeCursor;
+          }
+        }
         const alreadyFinalized = Boolean(
           postedMessage.runId &&
             fetched.items.some((m) => m.role === "assistant" && m.runId === postedMessage.runId),
@@ -2188,10 +2294,14 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         ) : (
           <div className="v8-workspace-body" data-testid="v8-workspace-body">
             <MessageFeed
+              scopeKey={location.channelId ?? "home_empty"}
               mode={feedMode}
               title={feedTitle}
               messages={mergedMessages}
               loading={messagesLoading}
+              hasMoreOlder={hasMoreOlder}
+              loadingOlder={loadingOlder}
+              onLoadOlder={() => void loadOlderMessages()}
               proposals={activeProposals}
               onBranchThread={(msg) => {
                 setPendingThreadOrigin(msg);
@@ -2474,11 +2584,14 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         onSendEphemeralReply={
           location.channelId
             ? async (replyText, surface) => {
-                await postStudioReply(apiFetch, location.channelId!, {
+                const targetChId = location.channelId!;
+                const studioRes = await postStudioReply(apiFetch, targetChId, {
                   content: replyText,
                   uiSurface: surface,
                 });
-                await refreshMessages();
+                if (activeChannelIdRef.current === targetChId) {
+                  setMessages((prev) => mergeMessagesById(prev, [studioRes.message]));
+                }
               }
             : undefined
         }

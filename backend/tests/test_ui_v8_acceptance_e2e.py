@@ -1736,3 +1736,210 @@ def test_v8_chat_streaming_and_reload_recovery_e2e() -> None:
         srv.should_exit = True
         th.join(timeout=5)
         sock.close()
+
+
+def test_v8_history_cursor_pagination_and_bench_gate_e2e() -> None:
+    """Chromium E2E for P1-03 real cursor pagination, scroll anchor, streaming coexistence & P2-1 bench gate."""
+    playwright_async = pytest.importorskip("playwright.async_api")
+    async_playwright = playwright_async.async_playwright
+    dist_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+    assert (dist_dir / "index.html").is_file(), "Run `npm --prefix web run build` before Playwright tests"
+
+    app, state = _build_v8_e2e_app(dist_dir)
+    store: InMemoryUiSpacesStore = state["store"]
+    owner_a = state["owner_a"]
+    scope_a = Scope(owner_a["tenant_id"], owner_a["user_id"], owner_a["workspace_id"])
+    chat_obj = store.create_chat(
+        scope_a, title="History 135 Chat", icon=None, accent=None, description="", pinned=False
+    )
+    ch_id = chat_obj["defaultChannelId"]
+    space_id = chat_obj["id"]
+
+    # Seed 135 real server messages with strictly ordered timestamps
+    base_dt = dt.datetime(2026, 12, 1, 9, 0, 0, tzinfo=dt.UTC)
+    for idx in range(1, 136):
+        ts = base_dt + dt.timedelta(seconds=idx * 10)
+        mid = uuid7()
+        store.messages[mid] = {
+            "id": mid,
+            "space_id": space_id,
+            "channel_id": ch_id,
+            "thread_id": None,
+            "tenant_id": owner_a["tenant_id"],
+            "owner_user_id": owner_a["user_id"],
+            "workspace_id": owner_a["workspace_id"],
+            "role": "user" if idx % 2 == 1 else "assistant",
+            "content": f"HIST_MSG_{idx:03d}: Real cursor pagination item {idx}",
+            "task_id": None,
+            "run_id": None,
+            "artifact_ids_json": [],
+            "ui_surface_json": None,
+            "proposal_id": None,
+            "idempotency_key": None,
+            "reply_to_message_id": None,
+            "delivery_status": "final",
+            "created_at": ts,
+            "updated_at": ts,
+        }
+
+    port, srv, th, sock = _start_uvicorn_thread(app)
+    base_url = f"http://127.0.0.1:{port}"
+
+    async def _drive() -> None:
+        page_errors: list[str] = []
+        before_requests: list[str] = []
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
+            page = await context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "request",
+                lambda req: (
+                    before_requests.append(req.url)
+                    if f"/v1/ui/channels/{ch_id}/messages" in req.url and "before=" in req.url
+                    else None
+                ),
+            )
+            try:
+                # 1. P2-1 Gate: normal /?ui=v8 MUST NOT expose window.__v8FeedBench
+                await page.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+                assert await page.evaluate("() => typeof window.__v8FeedBench") == "undefined"
+
+                await page.get_by_test_id("v8-login-token-input").fill(owner_a["token"])
+                await page.get_by_test_id("v8-login-submit-btn").click()
+                await page.get_by_test_id("v8-auth-status-badge").get_by_text("AUTHENTICATED").wait_for(timeout=10000)
+
+                assert await page.evaluate("() => typeof window.__v8FeedBench") == "undefined"
+
+                # Open the 135-message chat via Home flyout
+                await page.get_by_test_id("v8-rail-home").click()
+                await page.get_by_test_id(f"v8-flyout-chat-{space_id}").click()
+
+                feed = page.get_by_test_id("v8-feed")
+                # Initial load renders latest page (HIST_MSG_086..HIST_MSG_135) at bottom, NOT HIST_MSG_001
+                await feed.get_by_text("HIST_MSG_135:").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-load-older-messages").wait_for(timeout=10000)
+                initial_count = await page.locator('[data-testid="v8-messages"]').get_attribute("data-total-count")
+                assert initial_count == "50"
+                assert await feed.get_by_text("HIST_MSG_001:").count() == 0
+
+                # Verify initial scroll is near bottom
+                scroll_info_0 = await page.evaluate(
+                    """() => {
+                      const f = document.querySelector('[data-testid="v8-feed"]');
+                      return { top: f.scrollTop, height: f.scrollHeight, client: f.clientHeight };
+                    }"""
+                )
+                assert scroll_info_0["top"] > 0
+                assert (scroll_info_0["height"] - scroll_info_0["top"] - scroll_info_0["client"]) <= 80
+
+                # 2. Scroll to top (< 120px) to trigger real API ?before=... pagination (page 2 -> 100 messages)
+                async with page.expect_response(
+                    lambda r: f"/v1/ui/channels/{ch_id}/messages" in r.url and "before=" in r.url
+                ):
+                    await page.evaluate("() => { document.querySelector('[data-testid=\"v8-feed\"]').scrollTop = 0; }")
+
+                await page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"v8-messages\"]')?.getAttribute('data-total-count') === '100'",
+                    timeout=10000,
+                )
+                assert len(before_requests) >= 1
+
+                # Anchor preserved cleanly: scrollTop MUST NOT snap to 0 or jump to bottom!
+                scroll_info_1 = await page.evaluate(
+                    """() => {
+                      const f = document.querySelector('[data-testid="v8-feed"]');
+                      return { top: f.scrollTop, height: f.scrollHeight, client: f.clientHeight };
+                    }"""
+                )
+                assert scroll_info_1["top"] > 200, f"Scroll snapped near top after prepend: {scroll_info_1}"
+                assert (scroll_info_1["height"] - scroll_info_1["top"] - scroll_info_1["client"]) > 200, (
+                    f"Scroll jumped to bottom after prepend: {scroll_info_1}"
+                )
+
+                # 3. Load final older page (page 3 -> all 135 messages) via scroll-up
+                async with page.expect_response(
+                    lambda r: f"/v1/ui/channels/{ch_id}/messages" in r.url and "before=" in r.url
+                ):
+                    await page.evaluate("() => { document.querySelector('[data-testid=\"v8-feed\"]').scrollTop = 0; }")
+
+                await page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"v8-messages\"]')?.getAttribute('data-total-count') === '135'",
+                    timeout=10000,
+                )
+                # hasMoreOlder is now False -> load-older button hidden
+                assert await page.get_by_test_id("v8-load-older-messages").count() == 0
+
+                # Scroll to very top to verify HIST_MSG_001 is reachable
+                await page.evaluate("() => { document.querySelector('[data-testid=\"v8-feed\"]').scrollTop = 0; }")
+                await feed.get_by_text("HIST_MSG_001:").wait_for(timeout=10000)
+
+                # 4. Send & stream a new message while all 135 older messages are loaded -> older pages MUST stay intact!
+                await page.get_by_test_id("v8-composer-input").fill("Tail turn after history load")
+                async with page.expect_response(
+                    lambda r: f"/v1/ui/channels/{ch_id}/messages" in r.url and r.request.method == "POST"
+                ) as post_info:
+                    await page.get_by_test_id("v8-composer-send").click()
+                tail_run_id = (await (await post_info.value).json())["message"]["runId"]
+                tail_task = next(t for t in store.tasks if t.get("active_run_id") == tail_run_id)
+                tail_task["status_code"] = "SUCCEEDED"
+                tail_task["run_state"] = "SUCCEEDED"
+                tail_task["result_text"] = "Tail streamed reply preserved history"
+
+                await page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"v8-messages\"]')?.getAttribute('data-total-count') === '137'",
+                    timeout=10000,
+                )
+                await page.get_by_test_id("v8-jump-latest").click()
+                await feed.get_by_text("Tail streamed reply preserved history").wait_for(timeout=10000)
+
+                # 5. P2-1 Gate enabled via ?v8Bench=1 + virtualization threshold crossing (30 -> 55)
+                await page.goto(f"{base_url}/?ui=v8&v8Bench=1", wait_until="networkidle")
+                await page.wait_for_function("() => Boolean(window.__v8FeedBench)", timeout=10000)
+                threshold_res = await page.evaluate(
+                    """() => new Promise((resolve) => {
+                      window.__v8FeedBench.loadSyntheticMessages(30, { scrollTo: 'top' });
+                      requestAnimationFrame(() => requestAnimationFrame(() => {
+                        const feedEl = document.querySelector('[data-testid="v8-feed"]');
+                        feedEl.scrollTop = 120;
+                        requestAnimationFrame(() => requestAnimationFrame(() => {
+                          const feedRect = feedEl.getBoundingClientRect();
+                          const msgs = Array.from(document.querySelectorAll('.v8-msg'));
+                          const anchor = msgs.find(el => el.getBoundingClientRect().top >= feedRect.top) || msgs[0];
+                          const anchorTestId = anchor.getAttribute('data-testid');
+                          const topBefore = anchor.getBoundingClientRect().top;
+                          window.__v8FeedBench.prependSyntheticMessages(25);
+                          requestAnimationFrame(() => requestAnimationFrame(() => {
+                            const st = window.__v8FeedBench.getFeedState();
+                            const afterEl = document.querySelector(`[data-testid="${anchorTestId}"]`);
+                            const topAfter = afterEl ? afterEl.getBoundingClientRect().top : null;
+                            resolve({
+                              virtualized: st.virtualized,
+                              totalCount: st.totalCount,
+                              scrollTop: st.scrollTop,
+                              topBefore,
+                              topAfter,
+                              drift: topAfter === null ? null : Math.abs(topAfter - topBefore),
+                            });
+                          }));
+                        }));
+                      }));
+                    })"""
+                )
+                assert threshold_res["virtualized"] is True
+                assert threshold_res["totalCount"] == 55
+                assert threshold_res["scrollTop"] > 200
+                assert threshold_res["drift"] is not None and threshold_res["drift"] < 8.0
+
+                assert page_errors == [], f"Unexpected browser pageerrors: {page_errors}"
+            finally:
+                await context.close()
+                await browser.close()
+
+    try:
+        _run(_drive())
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        sock.close()
