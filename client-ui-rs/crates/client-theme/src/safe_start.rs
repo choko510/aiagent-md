@@ -1,15 +1,18 @@
 use crate::builtins::builtin_dark;
 use crate::sha256::sha256_hex;
 use crate::snapshot::{ThemeSnapshot, parse_and_validate_theme};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::storage::FsThemeStorage;
+use crate::storage::{MemoryThemeStorage, ThemeStorage};
 use client_ui_model::RejectCode;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-const LKG_FILE: &str = "lkg.json";
-const ATTEMPT_FILE: &str = "startup_attempt.json";
-const QUARANTINE_FILE: &str = "quarantine.json";
+pub const LKG_STORAGE_KEY: &str = "lkg.json";
+pub const ATTEMPT_STORAGE_KEY: &str = "startup_attempt.json";
+pub const QUARANTINE_STORAGE_KEY: &str = "quarantine.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LkgPointer {
@@ -40,7 +43,8 @@ pub struct QuarantineRecord {
     pub reason: QuarantineReason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SafeStartSource {
     Requested,
     LastKnownGood,
@@ -58,66 +62,70 @@ pub struct SafeStartOutcome {
 
 /// Manages atomic Last-Known-Good (LKG) pointers, startup crash-detection markers,
 /// and quarantine recovery back to validated LKG or built-in Safe-Start themes.
+///
+/// Backed by any [`ThemeStorage`] implementation (`FsThemeStorage` on Desktop,
+/// `MemoryThemeStorage` or custom Web/Mobile storage adapters on WASM/Mobile).
 #[derive(Debug, Clone)]
 pub struct SafeStartController {
+    storage: Arc<dyn ThemeStorage>,
+    #[cfg(not(target_arch = "wasm32"))]
     state_dir: PathBuf,
 }
 
 impl SafeStartController {
+    /// Creates a filesystem-backed controller (backward-compatible Desktop constructor).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        let dir = state_dir.into();
+        let storage: Arc<dyn ThemeStorage> = Arc::new(FsThemeStorage::new(dir.clone()));
         Self {
-            state_dir: state_dir.into(),
+            storage,
+            state_dir: dir,
         }
     }
 
+    /// Creates a controller backed by an arbitrary [`ThemeStorage`] implementation.
+    ///
+    /// Works identically across Desktop, WASM, Android, and iOS targets.
+    pub fn with_storage(storage: Arc<dyn ThemeStorage>) -> Self {
+        Self {
+            storage,
+            #[cfg(not(target_arch = "wasm32"))]
+            state_dir: PathBuf::new(),
+        }
+    }
+
+    /// Creates a controller backed by a fresh [`MemoryThemeStorage`].
+    pub fn in_memory() -> Self {
+        Self::with_storage(Arc::new(MemoryThemeStorage::new()))
+    }
+
+    pub fn storage(&self) -> &Arc<dyn ThemeStorage> {
+        &self.storage
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
 
-    fn lkg_path(&self) -> PathBuf {
-        self.state_dir.join(LKG_FILE)
-    }
-
-    fn attempt_path(&self) -> PathBuf {
-        self.state_dir.join(ATTEMPT_FILE)
-    }
-
-    fn quarantine_path(&self) -> PathBuf {
-        self.state_dir.join(QUARANTINE_FILE)
-    }
-
-    fn atomic_write(&self, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        fs::create_dir_all(&self.state_dir)?;
-        let file_name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("state");
-        let tmp = self.state_dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, target)?;
-        Ok(())
+    fn read_utf8(&self, key: &str) -> Option<String> {
+        let bytes = self.storage.read(key).ok()??;
+        String::from_utf8(bytes).ok()
     }
 
     pub fn read_lkg(&self) -> Option<LkgPointer> {
-        let raw = fs::read_to_string(self.lkg_path()).ok()?;
+        let raw = self.read_utf8(LKG_STORAGE_KEY)?;
         serde_json::from_str::<LkgPointer>(&raw).ok()
     }
 
     pub fn read_attempt_marker(&self) -> Option<StartupAttemptMarker> {
-        let raw = fs::read_to_string(self.attempt_path()).ok()?;
+        let raw = self.read_utf8(ATTEMPT_STORAGE_KEY)?;
         serde_json::from_str::<StartupAttemptMarker>(&raw).ok()
     }
 
     pub fn read_quarantine(&self) -> Vec<QuarantineRecord> {
-        let Ok(raw) = fs::read_to_string(self.quarantine_path()) else {
+        let Some(raw) = self.read_utf8(QUARANTINE_STORAGE_KEY) else {
             return Vec::new();
         };
         serde_json::from_str::<Vec<QuarantineRecord>>(&raw).unwrap_or_default()
@@ -125,7 +133,9 @@ impl SafeStartController {
 
     fn write_quarantine(&self, records: &[QuarantineRecord]) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(records).unwrap_or_else(|_| b"[]".to_vec());
-        self.atomic_write(&self.quarantine_path(), &json)
+        self.storage
+            .write_atomic(QUARANTINE_STORAGE_KEY, &json)
+            .map_err(std::io::Error::from)
     }
 
     fn add_quarantine(
@@ -148,10 +158,9 @@ impl SafeStartController {
     }
 
     pub fn clear_quarantine(&self) -> std::io::Result<()> {
-        if self.quarantine_path().exists() {
-            fs::remove_file(self.quarantine_path())?;
-        }
-        Ok(())
+        self.storage
+            .remove(QUARANTINE_STORAGE_KEY)
+            .map_err(std::io::Error::from)
     }
 
     fn is_quarantined(&self, records: &[QuarantineRecord], sha256: &str) -> bool {
@@ -166,7 +175,9 @@ impl SafeStartController {
             pending: true,
         };
         let json = serde_json::to_vec_pretty(&marker).unwrap_or_default();
-        self.atomic_write(&self.attempt_path(), &json)
+        self.storage
+            .write_atomic(ATTEMPT_STORAGE_KEY, &json)
+            .map_err(std::io::Error::from)
     }
 
     pub fn begin_startup(&self, requested_theme_json: Option<&str>) -> SafeStartOutcome {
@@ -175,7 +186,7 @@ impl SafeStartController {
         let mut recovered_from_crash = false;
 
         // 1. Detect unfinished previous startup attempt marker -> crash recovery & quarantine
-        if let Ok(raw_marker) = fs::read_to_string(self.attempt_path()) {
+        if let Some(raw_marker) = self.read_utf8(ATTEMPT_STORAGE_KEY) {
             match serde_json::from_str::<StartupAttemptMarker>(&raw_marker) {
                 Ok(marker) if marker.pending => {
                     recovered_from_crash = true;
@@ -196,7 +207,7 @@ impl SafeStartController {
                 }
                 Ok(_) => {}
             }
-            let _ = fs::remove_file(self.attempt_path());
+            let _ = self.storage.remove(ATTEMPT_STORAGE_KEY);
         }
 
         // 2. Try requested theme if present and not quarantined
@@ -222,7 +233,9 @@ impl SafeStartController {
                     Err(err) => {
                         let maybe_id = serde_json::from_str::<serde_json::Value>(raw_req)
                             .ok()
-                            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(ToString::to_string));
+                            .and_then(|v| {
+                                v.get("id").and_then(|i| i.as_str()).map(ToString::to_string)
+                            });
                         warnings.push(format!(
                             "requested theme rejected ({:?}: {}); quarantined",
                             err.code, err.message
@@ -239,7 +252,7 @@ impl SafeStartController {
         }
 
         // 3. Fallback to validated atomic LKG pointer
-        if let Ok(raw_lkg) = fs::read_to_string(self.lkg_path()) {
+        if let Some(raw_lkg) = self.read_utf8(LKG_STORAGE_KEY) {
             match serde_json::from_str::<LkgPointer>(&raw_lkg) {
                 Ok(lkg) => {
                     let actual_sha = sha256_hex(lkg.manifest_json.as_bytes());
@@ -252,7 +265,9 @@ impl SafeStartController {
                             QuarantineReason::CorruptedLkgPointer,
                         );
                     } else if self.is_quarantined(&quarantine, &lkg.manifest_sha256) {
-                        warnings.push("LKG theme is quarantined; using built-in safe-start".to_string());
+                        warnings.push(
+                            "LKG theme is quarantined; using built-in safe-start".to_string(),
+                        );
                     } else {
                         match parse_and_validate_theme(&lkg.manifest_json) {
                             Ok(snap) => {
@@ -282,7 +297,8 @@ impl SafeStartController {
                     }
                 }
                 Err(_) => {
-                    warnings.push("corrupted LKG pointer JSON; using built-in safe-start".to_string());
+                    warnings
+                        .push("corrupted LKG pointer JSON; using built-in safe-start".to_string());
                     self.add_quarantine(
                         &mut quarantine,
                         None,
@@ -307,16 +323,17 @@ impl SafeStartController {
     }
 
     pub fn mark_startup_succeeded(&self, snapshot: &ThemeSnapshot) -> std::io::Result<()> {
-        if self.attempt_path().exists() {
-            fs::remove_file(self.attempt_path())?;
-        }
+        self.storage
+            .remove(ATTEMPT_STORAGE_KEY)
+            .map_err(std::io::Error::from)?;
         let lkg = LkgPointer {
             theme_id: snapshot.id.clone(),
             manifest_sha256: snapshot.manifest_sha256.clone(),
             manifest_json: snapshot.manifest_json.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&lkg).unwrap_or_default();
-        self.atomic_write(&self.lkg_path(), &bytes)?;
-        Ok(())
+        self.storage
+            .write_atomic(LKG_STORAGE_KEY, &bytes)
+            .map_err(std::io::Error::from)
     }
 }
