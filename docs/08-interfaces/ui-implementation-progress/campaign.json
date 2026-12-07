@@ -78,6 +78,7 @@
       "accepted_code_head": "476b7696d15eeeebfc71fc0f546c5844c019f197",
       "initial_pr166_ci_head": "25ec0eafacc64bee6e4375ac3fb0caac01340482",
       "remediated_code_head": "caa87295d15de618ae65b9c4fcad2b74edb8ed62",
+      "ci_verified_head": "98004040cc7ad6a05fdaac29809a774a71fb37c9",
       "web_vite_modules": 89,
       "perf_metric_id_scheme": {
         "web": "W-P01..W-P12 (maps to P* in bench_web_wave4.json)",
@@ -85,7 +86,7 @@
       },
       "pr_number": 166,
       "pr_url": "https://github.com/choko510/aiagent-md/pull/166",
-      "ci_checks_passed": "pending_remediated_push (baseline 12/12 PASS on 25ec0eaf)",
+      "ci_checks_passed": "13/13",
       "status": "UI_WAVE4_WITH_EXTERNAL_GATES",
       "tasks": {
         "UI4-A": { "branch": "feat/ui4-a-windows-packaging", "sha": "9ef70c874e2e0c1bbd9ab65f27ab0a439abddb88", "status": "EXPERIMENTAL", "repair_rounds": 1 },

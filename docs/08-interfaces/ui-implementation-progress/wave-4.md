@@ -5,7 +5,7 @@
 - **初期 Wave 4 コード SHA**: `476b7696d15eeeebfc71fc0f546c5844c019f197` (初期統合 `ACCEPT`, PR #166 初期 CI `25ec0eafacc64bee6e4375ac3fb0caac01340482`)
 - **レビュー是正後コード確定 SHA**: `caa87295d15de618ae65b9c4fcad2b74edb8ed62` (最終統合独立レビュー `VERDICT: ACCEPT`, 0 P0 / 0 P1 / 3 P2 non-blocking)
 - **DB Migration 状態**: `0001`–`0054` 不変、`0055_ui_chat_runtime_and_cursor` 追加のみ（後方互換の加法変更、`APP_SCHEMA_VERSION = 55`）
-- **Wave 4 判定**: **`UI_WAVE4_WITH_EXTERNAL_GATES`** (ローカル全検証通過 + 最終累積 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) へ是正反映・CI 検証進行中。外部依存プラットフォームおよび Wave 5 は `PARKED_EXTERNAL` / `EXCLUDED_BY_SCOPE` として誠実分離)
+- **Wave 4 判定**: **`UI_WAVE4_WITH_EXTERNAL_GATES`** (ローカル全検証 + 最終累積 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) 是正済みコミット `98004040cc7ad6a05fdaac29809a774a71fb37c9` 上で GitHub Actions CI **13/13 PASS**（PostgreSQL 16 + Playwright E2E + Conformance + Compose Isolation 含む）。外部依存プラットフォームおよび Wave 5 は `PARKED_EXTERNAL` / `EXCLUDED_BY_SCOPE` として誠実分離)
 
 ## 1. ワークストリーム受入状況
 
@@ -71,4 +71,18 @@
 - `uv run --directory backend pytest -v -rs ...` (16ファイル対象統合・Playwright E2E・回帰スイート): **95 passed, 31 skipped (`AIAGENT_TEST_PG_URL not set`), 0 failed in 68.90s**（ローカル未設定のため PG 31件はスキップ。最終累積 Draft PR #166 上の GitHub Actions `postgres:16` で `test_ui_chat_runtime_pg_e2e.py` / `test_ui_customization_pg.py` / `test_ui_spaces_v8_pg.py` を含む全PG検証を実行する）
 
 ## 6. 最終累積 Draft PR & GitHub Actions CI
-- **Draft PR**: [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`, 初期 CI 検証 SHA `25ec0eafacc64bee6e4375ac3fb0caac01340482` 時点 **12/12 PASS**、是正後コード SHA `caa87295d15de618ae65b9c4fcad2b74edb8ed62` を push して全 CI 実行待ち)
+- **Draft PR**: [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`, 是正コード確定 SHA `caa87295d15de618ae65b9c4fcad2b74edb8ed62`, CI 検証 SHA `98004040cc7ad6a05fdaac29809a774a71fb37c9`)
+- **GitHub Actions CI (`13 / 13 PASS`)**:
+  - `backend.yml` / `Static checks and change scope`: **PASS** (`32s`)
+  - `backend.yml` / `integration (py3.12, core)`: **PASS** (`4m11s`, PostgreSQL 16 `0001`–`0055`, `800 passed, 74 skipped`; `test_ui_messages_pg_cursor_pagination_10050_rows`, `test_ui_customization_llm_gateway_rpc_on_pg` 等すべて `PASSED`)
+  - `backend.yml` / `integration (py3.12, e2e)`: **PASS** (`5m31s`, `214 passed` + `19 passed`; `test_pg_chat_runtime_multi_turn_thread_isolation_spoof_idempotency_and_multimodal`, `test_pg_playwright_chat_reload_recovery_and_multi_turn`, `test_v8_history_cursor_pagination_and_bench_gate_e2e` すべて `PASSED`)
+  - `backend.yml` / `integration (py3.13, core)`: **PASS** (`4m24s`, PostgreSQL 16 `0001`–`0055`)
+  - `backend.yml` / `integration (py3.13, e2e)`: **PASS** (`5m21s`)
+  - `backend.yml` / `runtime-faults`: **PASS** (`3m25s`)
+  - `backend.yml` / `cell-and-compose`: **PASS** (`3m20s`)
+  - `backend.yml` / `compose-isolation`: **PASS** (`5m23s`)
+  - `conformance (b)`: **PASS** (`2m52s`)
+  - `static-contracts`: **PASS** (`14s`)
+  - `ui-spaces-v8.yml` / `Web UI typecheck, Vite build & IR validator parity`: **PASS** (`27s`)
+  - `ui-spaces-v8.yml` / `Rust egui workspace test, clippy & Linux build check`: **PASS** (`7m1s`)
+  - `ui-spaces-v8.yml` / `Rust egui Windows release & packaging smoke`: **PASS** (`6m56s`)

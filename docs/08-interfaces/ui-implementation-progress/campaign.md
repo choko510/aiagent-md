@@ -22,5 +22,5 @@
 | Wave 4 | `integration/ui-wave4-cross-platform` | `2bbb90ad6b5b85f95ad4977376c15274700602da` | `caa87295d15de618ae65b9c4fcad2b74edb8ed62` (初期 `476b7696` / 初期CI `25ec0eaf`) | [#166](https://github.com/choko510/aiagent-md/pull/166) | `UI_WAVE4_WITH_EXTERNAL_GATES` | Windows egui `glow` 実験パッケージ (`EXPERIMENTAL`), Mobile Web / CUI-T18 WASM 排除, 10k 仮想スクロール + 55Hz 結合, P1-01 実チャット/SSE/添付, P1-02 AI Studio Gateway RPC, P1-03 10k Keyset カーソル (`0055`), P2 ベンチゲート・台帳整合 (`ACCEPT`) |
 
 ## キャンペーン完了状況
-- **Wave 0 – Wave 4 完了 + レビュー是正適用済み**: 累積最終 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`) に P1-01 / P1-02 / P1-03 / P2 修正（`caa87295d15de618ae65b9c4fcad2b74edb8ed62`）を統合し、ローカル全体試験通過・最終独立統合レビュー `ACCEPT`。Push 後 GitHub Actions 全チェックを実行確認する。Wave 5 は未着手・明示除外。
+- **Wave 0 – Wave 4 完了 + レビュー是正完了**: 累積最終 Draft PR [#166](https://github.com/choko510/aiagent-md/pull/166) (`integration/ui-wave4-cross-platform` -> `main`) に P1-01 / P1-02 / P1-03 / P2 修正（`caa87295d15de618ae65b9c4fcad2b74edb8ed62`）を統合し、最終独立統合レビュー `ACCEPT` のうえ CI 検証 SHA `98004040cc7ad6a05fdaac29809a774a71fb37c9` で **GitHub Actions 13/13 PASS**（PostgreSQL 16 実E2E・10,050行カーソル・Studio Gateway RPC・Compose Isolation 含む）を確認済み。Wave 5 は未着手・明示除外。
 - **残存外部ゲート (`PARKED_EXTERNAL`)**: iOS Native/Simulator（macOS/Xcode 不在）、Android 実機・署名鍵（実機未接続）、Windows Authenticode 署名証明書。
