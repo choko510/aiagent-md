@@ -29,10 +29,14 @@ from aiagent_core.ui_customization import (
     UiCustomizationError,
     UiCustomizationStore,
     assert_safe_customization_text,
-    generate_bounded_artifact,
-    generate_space_proposal,
+    generate_bounded_artifact_via_gateway,
+    generate_space_proposal_via_gateway,
+    resolve_studio_invoker,
+    studio_generation_policy,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request
+
+from .model_routes import fetch_model_catalog
 
 _MAX_STUDIO_BODY_BYTES = 64 * 1024
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
@@ -113,6 +117,8 @@ def build_ui_customization_router(
     scope_dep: Callable[..., Any],
     *,
     store: UiCustomizationStore | None = None,
+    model_catalog_provider: Any = None,
+    model_studio_invoker: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/ui/studio", tags=["ui-studio"])
     S = Annotated[Scope, Depends(scope_dep)]  # type: ignore[valid-type]
@@ -130,7 +136,23 @@ def build_ui_customization_router(
 
     @router.get("/state")
     async def get_studio_state(s: S) -> dict[str, Any]:
-        return await asyncio.to_thread(_run_store, lambda: _store().get_state(s))
+        state: dict[str, Any] = dict(await asyncio.to_thread(_run_store, lambda: _store().get_state(s)))
+        catalog = await fetch_model_catalog(s.tenant_id, provider=model_catalog_provider)
+        invoker = resolve_studio_invoker(
+            model_catalog_provider=model_catalog_provider,
+            model_studio_invoker=model_studio_invoker,
+        )
+        gen_policy = studio_generation_policy(catalog, invoker is not None)
+        base_policy = dict(state.get("policy") or {})
+        base_policy.update(
+            {
+                "wasmEnabled": False,
+                "tier2DisabledReason": "WASM_DISABLED_WAVE5",
+                "generation": gen_policy,
+            }
+        )
+        state["policy"] = base_policy
+        return state
 
     @router.get("/releases")
     async def list_studio_releases(
@@ -182,8 +204,17 @@ def build_ui_customization_router(
         if raw_options is not None and not isinstance(raw_options, dict):
             raise HTTPException(422, detail={"error": "INVALID_OPTIONS"})
 
+        generation_mode = _optional_str(body.get("generationMode"), field_name="generationMode", max_len=32) or "auto"
+        requested_model = _optional_str(body.get("model"), field_name="model", max_len=128)
+        catalog = await fetch_model_catalog(s.tenant_id, provider=model_catalog_provider)
+        invoker = resolve_studio_invoker(
+            model_catalog_provider=model_catalog_provider,
+            model_studio_invoker=model_studio_invoker,
+        )
+
         try:
-            gen = generate_bounded_artifact(
+            gen = await generate_bounded_artifact_via_gateway(
+                scope=s,
                 package_kind=package_kind,
                 prompt=prompt,
                 extension_id=extension_id,
@@ -191,6 +222,10 @@ def build_ui_customization_router(
                 requested_capabilities=body.get("requestedCapabilities"),
                 simulate_failure_attempts=raw_sim,
                 options=raw_options,
+                generation_mode=generation_mode,
+                model=requested_model,
+                invoker=invoker,
+                catalog=catalog,
             )
         except UiCustomizationError as exc:
             raise _to_http_exception(exc) from None
@@ -227,22 +262,39 @@ def build_ui_customization_router(
             "repairAttempts": gen["repairAttempts"],
             "errorLog": gen["errorLog"],
             "budgetUsed": gen["budgetUsed"],
+            "generationMode": gen["generationMode"],
+            "aiGenerated": gen["aiGenerated"],
+            "modelUsed": gen["modelUsed"],
+            "provider": gen["provider"],
+            "usage": gen["usage"],
+            "fallbackReason": gen.get("fallbackReason"),
         }
 
     @router.post("/space-proposal")
     async def generate_studio_space_proposal(request: Request, s: S) -> dict[str, Any]:
-        del s
         body = await _parse_json_dict(request)
         prompt = _optional_str(body.get("prompt"), field_name="prompt", max_len=4000)
         current_space_name = _optional_str(body.get("currentSpaceName"), field_name="currentSpaceName", max_len=128)
         raw_messages = body.get("messages")
         if raw_messages is not None and not isinstance(raw_messages, list):
             raise HTTPException(422, detail={"error": "INVALID_MESSAGES"})
+        generation_mode = _optional_str(body.get("generationMode"), field_name="generationMode", max_len=32) or "auto"
+        requested_model = _optional_str(body.get("model"), field_name="model", max_len=128)
+        catalog = await fetch_model_catalog(s.tenant_id, provider=model_catalog_provider)
+        invoker = resolve_studio_invoker(
+            model_catalog_provider=model_catalog_provider,
+            model_studio_invoker=model_studio_invoker,
+        )
         try:
-            res = generate_space_proposal(
+            res = await generate_space_proposal_via_gateway(
+                scope=s,
                 prompt=prompt,
                 messages=raw_messages,
                 current_space_name=current_space_name,
+                generation_mode=generation_mode,
+                model=requested_model,
+                invoker=invoker,
+                catalog=catalog,
             )
         except UiCustomizationError as exc:
             raise _to_http_exception(exc) from None

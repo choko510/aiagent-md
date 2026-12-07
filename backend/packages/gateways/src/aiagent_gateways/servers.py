@@ -169,6 +169,40 @@ def build_model_server(
 
     srv.register("model.embed_info", embed_info, {"api", "runtime"})
 
+    async def studio_complete(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        try:
+            tenant_id = str(body["tenantId"]).strip()
+            owner_user_id = str(body["ownerUserId"]).strip()
+            workspace_id = str(body["workspaceId"]).strip()
+            system = str(body.get("system") or "")
+            messages = body["messages"]
+            if not tenant_id or not owner_user_id or not workspace_id or not isinstance(messages, list):
+                raise ValueError("invalid studio_complete request")
+            model = body.get("model")
+            if model is not None:
+                model = str(model)
+            max_output_tokens = body.get("maxOutputTokens", 2048)
+            timeout_ms = body.get("timeoutMs", 15_000)
+            max_cost_micro_usd = body.get("maxCostMicroUsd", 50_000)
+            if type(max_output_tokens) is not int or type(timeout_ms) is not int or type(max_cost_micro_usd) is not int:
+                raise ValueError("invalid studio_complete numeric bounds")
+        except (KeyError, TypeError, ValueError):
+            raise RpcError("BAD_REQUEST") from None
+        return await gw.studio_complete(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            model=model,
+            system=system,
+            messages=messages,
+            max_output_tokens=max_output_tokens,
+            timeout_ms=timeout_ms,
+            max_cost_micro_usd=max_cost_micro_usd,
+        )
+
+    srv.register("model.studio_complete", studio_complete, {"api"})
+
     if ingest is not None:
         srv.register("memory.artifact.put", ingest_handler(ingest), {"api"}, streaming=False)
     return srv

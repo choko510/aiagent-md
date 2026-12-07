@@ -2014,6 +2014,261 @@ class ModelGateway:
             if self.governor is not None and emb_lease is not None:
                 self.governor.release(emb_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
 
+    async def studio_complete(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        model: str | None = None,
+        system: str,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int = 2048,
+        timeout_ms: int = 15_000,
+        max_cost_micro_usd: int = 50_000,
+    ) -> dict[str, Any]:
+        """Bounded, tool-free Model Gateway completion for AI Customization Studio."""
+        from aiagent_context.models import SafeStop, forbid_secrets
+        from aiagent_core.logging import redact as redact_secrets
+
+        started = time.monotonic()
+        if (
+            not isinstance(tenant_id, str)
+            or not tenant_id.strip()
+            or not isinstance(owner_user_id, str)
+            or not owner_user_id.strip()
+            or not isinstance(workspace_id, str)
+            or not workspace_id.strip()
+        ):
+            raise RpcError("BAD_REQUEST", "scope")
+        if not isinstance(system, str) or len(system) > 16_000:
+            raise RpcError("BAD_REQUEST", "system")
+        if not isinstance(messages, list) or not messages or len(messages) > 20:
+            raise RpcError("BAD_REQUEST", "messages")
+
+        clean_messages: list[dict[str, Any]] = []
+        msg_chars = len(system)
+        try:
+            forbid_secrets(system)
+            for m in messages:
+                if not isinstance(m, dict) or m.get("kind") not in ("user", "assistant"):
+                    raise RpcError("BAD_REQUEST", "message kind")
+                content = _coerce_message_content(m.get("content"))
+                forbid_secrets(content)
+                msg_chars += len(content)
+                if msg_chars > 32_000:
+                    raise RpcError("BAD_REQUEST", "messages too large")
+                clean_messages.append({"kind": m["kind"], "content": content, "tool_calls": []})
+        except SafeStop as exc:
+            raise RpcError(exc.code) from None
+        except TypeError:
+            raise RpcError("BAD_REQUEST", "message content") from None
+
+        if type(max_output_tokens) is not int or max_output_tokens < 1:
+            raise RpcError("BAD_REQUEST", "maxOutputTokens")
+        if type(timeout_ms) is not int or timeout_ms < 1:
+            raise RpcError("BAD_REQUEST", "timeoutMs")
+        if type(max_cost_micro_usd) is not int or max_cost_micro_usd < 0:
+            raise RpcError("BAD_REQUEST", "maxCostMicroUsd")
+
+        eff_max_output = min(max_output_tokens, 2048)
+        eff_timeout_ms = max(100, min(timeout_ms, 15_000))
+        eff_max_cost = min(max(1, int(max_cost_micro_usd)), 50_000)
+
+        def _check_scope_and_daily_spend() -> int:
+            with self.db.conn() as c:
+                if not control.scope_active(c, tenant_id, owner_user_id, workspace_id):
+                    raise RpcError("SCOPE_REVOKED")
+                if self.daily_micro_usd_limit is None:
+                    return 0
+                day_rows = c.execute(
+                    "SELECT model_key, provider_key, status_code, usage_quality,"
+                    " input_tokens, output_tokens, tokens_reserved"
+                    " FROM agent.model_attempts"
+                    " WHERE tenant_id=%s AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')",
+                    (tenant_id,),
+                ).fetchall()
+                spent = 0
+                for r in day_rows:
+                    mk = str(r["model_key"])
+                    pk = str(r["provider_key"] or "")
+                    r_rate = self.route_rates.get(mk) or (self.route_rates.get(f"{pk}:{mk}") if pk else None)
+                    if r_rate is None:
+                        continue
+                    if r["status_code"] == "COMPLETED" and r["usage_quality"] != "UNKNOWN":
+                        spent += r_rate.estimate_micro_usd(r["input_tokens"] or 0, r["output_tokens"] or 0) or 0
+                    elif r["status_code"] in ("RESERVED", "STREAMING") or (
+                        r["status_code"] == "FAILED" and r["usage_quality"] == "UNKNOWN"
+                    ):
+                        spent += r_rate.estimate_micro_usd(int(r["tokens_reserved"] or 0), 0) or 0
+                return spent
+
+        eff_profile = config.profile()
+        daily_spent = 0
+        if getattr(self, "db", None) is not None:
+            daily_spent = await asyncio.to_thread(_check_scope_and_daily_spend)
+        elif eff_profile == "production":
+            raise RpcError("SCOPE_REVOKED")
+        if model is not None:
+            if not isinstance(model, str) or not model.strip():
+                raise RpcError("BAD_REQUEST", "model")
+            chosen_model = model.strip()
+        else:
+            projected = self.catalog.project_for_user(
+                tenant_id=tenant_id,
+                profile=eff_profile,
+                providers=self.providers,
+                routes=self.routes,
+                consent=self.consent,
+                route_rates=self.route_rates,
+                breaker=self._breaker,
+                require_known_rates=self.require_known_rates,
+            )
+            selectable = [str(item["model"]) for item in projected if item.get("selectable") is True]
+            if not selectable:
+                raise RpcError("MODEL_POLICY", "NO_SELECTABLE_MODEL")
+            chosen_model = (
+                "fake-gateway" if eff_profile != "production" and "fake-gateway" in selectable else selectable[0]
+            )
+
+        entry = self.catalog.models_meta.get(chosen_model)
+        if entry is not None and not entry.enabled:
+            raise RpcError("MODEL_DISABLED")
+        routes_for_model = self.routes.get(chosen_model, [])
+        if not routes_for_model:
+            raise RpcError("MODEL_POLICY")
+
+        usable_routes: list[Route] = []
+        first_rejection: str | None = None
+        req_known = self.require_known_rates or (entry.require_known_rate if entry is not None else False)
+        req_hard_cap = self.require_provider_hard_cap or (
+            entry.require_provider_hard_cap if entry is not None else False
+        )
+        for candidate in routes_for_model:
+            rate = self.catalog.resolve_rate(chosen_model, candidate, self.route_rates)
+            rej = route_rejection_reason(
+                candidate,
+                self.providers,
+                self.consent,
+                tenant_id=tenant_id,
+                requires_tools=False,
+                context_chars=msg_chars,
+                requested_max_output_tokens=eff_max_output,
+                route_rate=rate,
+                require_known_rates=req_known,
+                require_provider_hard_cap=req_hard_cap,
+            )
+            if (
+                rej is None
+                and eff_profile == "production"
+                and type(self.providers.get(candidate.provider)) is FakeModelProvider
+            ):
+                rej = "FAKE_DISABLED_IN_PRODUCTION"
+            if rej is None:
+                usable_routes.append(candidate)
+            elif first_rejection is None:
+                first_rejection = rej
+
+        if not usable_routes:
+            raise RpcError(first_rejection or "MODEL_POLICY")
+
+        ordered_routes = select_ordered_routes(usable_routes, self._breaker)
+        prompt_text_for_est = system + "".join(m["content"] for m in clean_messages)
+
+        last_err: ProviderError | None = None
+        for route in ordered_routes:
+            rate = self.catalog.resolve_rate(chosen_model, route, self.route_rates)
+            est_in_tokens = (
+                _TOKEN_ESTIMATOR.count_tokens(
+                    prompt_text_for_est,
+                    model_id=route.provider_model,
+                    tokenizer_id=tokenizer_for_model(route.provider_model),
+                )
+                + 8 * len(clean_messages)
+                + 16
+            )
+            if rate is not None:
+                est_cost = rate.estimate_micro_usd(est_in_tokens, eff_max_output) or 0
+                if est_cost > eff_max_cost:
+                    raise RpcError("BUDGET_EXHAUSTED", "STUDIO_COST_CAP_EXCEEDED")
+                if self.daily_micro_usd_limit is not None and daily_spent + est_cost > self.daily_micro_usd_limit:
+                    raise RpcError("BUDGET_EXHAUSTED", "TENANT_DAILY_BUDGET_EXCEEDED")
+
+            provider = self.providers[route.provider]
+            gate = StreamPrivacyGate({}, self.secrets)
+            emitted = False
+
+            async def _run_route(
+                active_provider: Any = provider,
+                active_route: Route = route,
+                active_gate: StreamPrivacyGate = gate,
+            ) -> None:
+                nonlocal emitted
+                async for ev in active_provider.stream(
+                    active_route.provider_model,
+                    system,
+                    clean_messages,
+                    [],
+                    stream="studio",
+                    max_output_tokens=eff_max_output,
+                ):
+                    public = active_gate.feed(ev)
+                    if public:
+                        emitted = True
+                        if len(active_gate.result.text.encode("utf-8")) > 32_768:
+                            raise RpcError("OUTPUT_TOO_LARGE", "studio output exceeds 32768 bytes")
+
+            remaining_s = (eff_timeout_ms / 1000.0) - (time.monotonic() - started)
+            if remaining_s <= 0:
+                raise RpcError("MODEL_TIMEOUT")
+            try:
+                await asyncio.wait_for(_run_route(), timeout=remaining_s)
+            except TimeoutError:
+                self._breaker.record_failure(route)
+                raise RpcError("MODEL_TIMEOUT") from None
+            except ProviderError as exc:
+                last_err = exc
+                self._breaker.record_failure(route)
+                if exc.code == "OUTCOME_UNKNOWN" or not exc.retryable or emitted:
+                    raise RpcError(f"PROVIDER_{exc.code}") from None
+                continue
+
+            self._breaker.record_success(route)
+            result = gate.finish()
+            raw_out = result.text
+            if len(raw_out.encode("utf-8")) > 32_768:
+                raise RpcError("OUTPUT_TOO_LARGE", "studio output exceeds 32768 bytes")
+            try:
+                forbid_secrets(raw_out)
+            except SafeStop as exc:
+                raise RpcError(exc.code) from None
+            clean_out = redact_secrets(raw_out)
+
+            in_tokens = int(result.usage.get("input_tokens") or est_in_tokens)
+            out_tokens = int(result.usage.get("output_tokens") or (len(clean_out) // 4 + 1))
+            actual_cost = (rate.estimate_micro_usd(in_tokens, out_tokens) or 0) if rate is not None else 0
+            if actual_cost > eff_max_cost:
+                raise RpcError("BUDGET_EXHAUSTED", "STUDIO_COST_CAP_EXCEEDED")
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return {
+                "schemaVersion": "1.0",
+                "text": clean_out,
+                "model": chosen_model,
+                "provider": route.provider,
+                "usage": {
+                    "inputTokens": in_tokens,
+                    "outputTokens": out_tokens,
+                    "totalTokens": in_tokens + out_tokens,
+                    "estimatedCostMicroUsd": actual_cost,
+                    "durationMs": duration_ms,
+                    "provider": route.provider,
+                    "model": chosen_model,
+                },
+            }
+
+        raise RpcError(f"PROVIDER_{last_err.code if last_err else 'UNAVAILABLE'}")
+
     # -------------------------------------------------------------------- read-only catalog & health
     def catalog_snapshot(self, tenant_id: str = "*", *, profile: str | None = None) -> dict[str, Any]:
         """Safe non-secret catalog projection of models, capabilities, routes, and rates."""

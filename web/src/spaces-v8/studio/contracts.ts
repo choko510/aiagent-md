@@ -2,6 +2,28 @@ import type { CanonicalUiSurfaceV1, ThemeManifestV1 } from "../../ui-engine/type
 
 export type StudioPackageKind = "client-theme" | "client-ui" | "ephemeral-reply";
 export type StudioReleaseKind = "client-theme" | "client-ui";
+export type StudioGenerationMode = "auto" | "llm" | "template";
+export type StudioResolvedGenerationMode = "llm_gateway" | "template";
+export type StudioPolicyMode = "llm_gateway" | "template_fallback" | "unavailable";
+
+export interface StudioUsageDto {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly estimatedCostMicroUsd: number;
+  readonly durationMs: number;
+  readonly provider: string | null;
+  readonly model: string | null;
+}
+
+export interface StudioGenerationPolicyDto {
+  readonly mode: StudioPolicyMode;
+  readonly llmAvailable: boolean;
+  readonly gatewayConnected: boolean;
+  readonly defaultModel: string | null;
+  readonly reason: string | null;
+  readonly templateFallbackAllowed: boolean;
+}
 
 export type StudioReleaseStatus =
   | "DRAFT"
@@ -76,6 +98,7 @@ export interface StudioQuarantineEventDto {
 export interface StudioPolicyDto {
   readonly wasmEnabled: boolean;
   readonly tier2DisabledReason: string;
+  readonly generation?: StudioGenerationPolicyDto;
 }
 
 export interface StudioStateResponse {
@@ -93,14 +116,21 @@ export interface StudioGenerateResponse {
   readonly status: StudioReleaseStatus;
   readonly draft: StudioDraftDto;
   readonly release: StudioReleaseDto | null;
-  readonly artifact: Record<string, unknown>;
+  readonly artifact: Record<string, unknown> | null;
   readonly artifactSha256: string | null;
   readonly requestedCapabilities: readonly string[];
   readonly repairAttempts: number;
-  readonly errorLog: readonly string[];
+  readonly errorLog: readonly (string | Record<string, unknown>)[];
+  readonly generationMode?: StudioResolvedGenerationMode;
+  readonly aiGenerated?: boolean;
+  readonly modelUsed?: string | null;
+  readonly provider?: string | null;
+  readonly fallbackReason?: string | null;
+  readonly usage?: StudioUsageDto | null;
   readonly budgetUsed: {
     readonly maxRepairAttempts: number;
-    readonly attemptsUsed: number;
+    readonly attemptsUsed?: number;
+    readonly repairAttempts?: number;
     readonly bytes: number;
     readonly maxBytes: number;
     readonly durationMs: number;
@@ -118,6 +148,13 @@ export interface StudioSpaceProposalResponse {
   readonly schemaVersion: "1.0";
   readonly readOnly: true;
   readonly mutated: false;
+  readonly generationMode?: StudioResolvedGenerationMode;
+  readonly aiGenerated?: boolean;
+  readonly modelUsed?: string | null;
+  readonly provider?: string | null;
+  readonly fallbackReason?: string | null;
+  readonly repairAttempts?: number;
+  readonly usage?: StudioUsageDto | null;
   readonly proposal: {
     readonly suggestedSpaceName: string;
     readonly suggestedIcon: string;

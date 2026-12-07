@@ -2,6 +2,7 @@ import type { ApiClient } from "../../api/client";
 import type {
   StudioExportBundle,
   StudioGenerateResponse,
+  StudioGenerationMode,
   StudioInstallSlotDto,
   StudioPackageKind,
   StudioReleaseDto,
@@ -40,6 +41,8 @@ export async function generateStudioArtifact(
     requestedCapabilities?: string[];
     simulateFailureAttempts?: number;
     options?: Record<string, unknown>;
+    generationMode?: StudioGenerationMode;
+    model?: string;
   },
 ): Promise<StudioGenerateResponse> {
   return api<StudioGenerateResponse>("/v1/ui/studio/generate", {
@@ -54,6 +57,8 @@ export async function generateStudioSpaceProposal(
     prompt?: string;
     currentSpaceName?: string | null;
     messages?: Array<{ content: string } | string>;
+    generationMode?: StudioGenerationMode;
+    model?: string;
   },
 ): Promise<StudioSpaceProposalResponse> {
   return api<StudioSpaceProposalResponse>("/v1/ui/studio/space-proposal", {
