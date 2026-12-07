@@ -512,7 +512,7 @@ class MemoryIndexWorker:
 
 
 class MemoryExtractionWorker:
-    """Consumes durable 'memory_extract' queue jobs without claim forgery and persists via canonical Memory Writer (R6-A A-01/A-02)."""
+    """Consumes durable 'memory_extract' queue jobs under least-privilege aiagent_model_gateway role (R7-01/R7-02)."""
 
     def __init__(
         self,
@@ -520,17 +520,18 @@ class MemoryExtractionWorker:
         *,
         worker_id: str = "mem0-extractor",
         complete_fn: Callable[[str, str], str] | None = None,
-        ingest_put_fn: Callable[[str, str, str], str] | None = None,
+        ingest_put_fn: Callable[[str, str, str, str, str, str], str] | None = None,
+        poll_interval_s: float = 1.0,
     ) -> None:
         self.db = db
         self.worker_id = worker_id
         self.complete_fn = complete_fn
         self.ingest_put_fn = ingest_put_fn
+        self.poll_interval_s = max(0.1, float(poll_interval_s))
 
     def run_once(self) -> int:
-        from aiagent_core.commands import Scope
-        from aiagent_core.memory_writer import persist_candidates_to_canonical_memory
         from aiagent_core.queue import QueuePort
+        from aiagent_domain import uuid7
         from aiagent_memory.feedback_learning import FeedbackScope
         from aiagent_memory.managed_mem0 import (
             ManagedMem0Extractor,
@@ -544,6 +545,9 @@ class MemoryExtractionWorker:
         job = q.dequeue("memory_extract", self.worker_id)
         if job is None:
             return 0
+        if self.complete_fn is None:
+            q.nack(job, "EXTRACTION_PROVIDER_UNCONFIGURED", retryable=True)
+            return 0
         try:
             payload = job.payload
             tenant_id = str(payload.get("tenantId", ""))
@@ -553,8 +557,9 @@ class MemoryExtractionWorker:
             expected_inc = int(payload.get("restoreIncarnation", 0) or 0)
             with self.db.conn() as c:
                 src = c.execute(
-                    "SELECT workspace_id::text, goal_revision, result_text, consent_ok, restore_incarnation"
-                    " FROM agent.memory_extract_fetch_run_source(%s::uuid, %s::uuid, %s::uuid, %s::uuid)",
+                    "SELECT workspace_id::text, goal_revision, goal_text, transcript_json, result_text,"
+                    " consent_ok, restore_incarnation"
+                    " FROM agent.memory_extract_fetch_run_context(%s::uuid, %s::uuid, %s::uuid, %s::uuid)",
                     (tenant_id, owner_id, task_id, run_id),
                 ).fetchone()
             if src is None or not bool(src["consent_ok"]):
@@ -564,16 +569,31 @@ class MemoryExtractionWorker:
                 q.ack(job, "STALE_RESTORE_INCARNATION")
                 return 0
             ws_id = str(src["workspace_id"])
+            lines: list[str] = []
+            goal_text = str(src["goal_text"] or "").strip()
+            if goal_text:
+                lines.append(f"user: {goal_text}")
+            tx_items = src["transcript_json"] if isinstance(src["transcript_json"], list) else []
+            for entry in tx_items[-12:]:
+                if isinstance(entry, dict):
+                    kind = str(entry.get("kind", ""))
+                    content = str(entry.get("content") or "").strip()
+                    if kind in ("user", "assistant") and content:
+                        lines.append(f"{kind}: {content}")
             result_text = str(src["result_text"] or "").strip()
-            if not result_text or self.complete_fn is None:
-                q.ack(job, "SKIP_NO_CONTENT_OR_PROVIDER")
+            if result_text:
+                lines.append(f"assistant: {result_text}")
+            conversation_text = "\n".join(lines)[:8000].strip()
+            if not conversation_text:
+                q.ack(job, "SKIP_EMPTY_CONVERSATION")
                 return 0
+
             autosave_ok, _ = config.semantic_autosave_availability_decision(profile=config.profile())
             mode = MemoryPolicyMode.CONSENTED_AUTOSAVE if autosave_ok else MemoryPolicyMode.EXTRACT_CANDIDATES
             ext = ManagedMem0Extractor(mode=mode)
             cands = extract_from_conversation_via_gateway(
                 extractor=ext,
-                conversation_text=result_text,
+                conversation_text=conversation_text,
                 model_gateway_complete=self.complete_fn,
                 tenant_id=tenant_id,
                 owner_user_id=owner_id,
@@ -588,19 +608,59 @@ class MemoryExtractionWorker:
             )
             saved_count = 0
             if autosave_ok and cands and self.ingest_put_fn is not None:
-                scope = Scope(tenant_id=tenant_id, user_id=owner_id, workspace_id=ws_id)
-                persisted = persist_candidates_to_canonical_memory(
-                    self.db,
-                    scope,
-                    task_id=task_id,
-                    recipient="managed_mem0",
-                    candidates=cands,
-                    ingest_put_fn=self.ingest_put_fn,
-                )
-                saved_count = len(persisted)
+                _, model_version, _ = config.configured_embedding_provider_and_model()
+                sem_ok = config.semantic_memory_availability_decision(profile=config.profile())[0]
+                now = datetime.now(UTC)
+                expires = now + timedelta(days=365)
+                for cand in cands:
+                    if (
+                        cand.rejection_reason is not None
+                        or cand.proposed_op.value == "NOOP"
+                        or not cand.consent_granted
+                    ):
+                        continue
+                    fact_text = f"{cand.key}: {cand.value}".strip()
+                    if not fact_text:
+                        continue
+                    art_id = str(
+                        self.ingest_put_fn(tenant_id, owner_id, ws_id, task_id, fact_text, f"mem0:{cand.content_hash}")
+                    )
+                    mem_id = str(uuid7())
+                    with self.db.tx() as c:
+                        c.execute(
+                            "SELECT * FROM agent.memory_extract_commit_canonical("
+                            "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid,"
+                            " %s, %s, %s, %s, %s, %s)",
+                            (
+                                tenant_id,
+                                owner_id,
+                                ws_id,
+                                task_id,
+                                mem_id,
+                                art_id,
+                                "managed_mem0",
+                                "approved_setting",
+                                now,
+                                expires,
+                                model_version,
+                                sem_ok,
+                            ),
+                        )
+                    saved_count += 1
             q.ack(job, f"EXTRACTED:{saved_count}")
             return saved_count
         except Exception as exc:
             _LOG.warning("memory extraction job failed: %s", type(exc).__name__)
             q.nack(job, "EXTRACTION_ERROR", retryable=True)
             return 0
+
+    async def run_loop(self, stopping: asyncio.Event) -> None:
+        while not stopping.is_set():
+            try:
+                await asyncio.to_thread(self.run_once)
+            except Exception as exc:
+                _LOG.warning("memory extraction loop error: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stopping.wait(), timeout=self.poll_interval_s)
+            except TimeoutError:
+                pass

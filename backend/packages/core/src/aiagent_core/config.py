@@ -133,7 +133,7 @@ def _is_valid_http_endpoint(raw: str) -> bool:
     if not val:
         return False
     parsed = urlparse(val)
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    return parsed.scheme in ("http", "https", "tcp") and bool(parsed.netloc)
 
 
 def _decode_key_bytes(raw: str) -> bytes | None:
@@ -294,7 +294,7 @@ def semantic_autosave_availability_decision(
     if not sem_ok:
         return False, sem_reason
     eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "production")).strip().lower()
-    if eff_profile == "production":
+    if eff_profile == "production" and e.get("AIAGENT_MEMORY_AUTOSAVE_OPT_IN", "0").strip().lower() not in _TRUTHY:
         return False, "MEMORY_AUTOSAVE_PRODUCTION_DISABLED"
     if enabled is None:
         enabled = e.get("AIAGENT_MEMORY_AUTOSAVE_ENABLED", "0").strip().lower() in _TRUTHY

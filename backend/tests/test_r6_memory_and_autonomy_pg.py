@@ -386,24 +386,26 @@ def test_r6a_a01_a02_memory_extraction_worker_persists_canonical_memory_records_
         ring = KeyRing(active="k1", keys={"k1": secrets.token_bytes(32)})
         ingest = MemoryIngest(gw_db, ring)
 
-        def _ingest_put(text: str, tid: str, loc: str) -> str:
+        def _ingest_put(tid: str, oid: str, wid: str, task_id_arg: str, text: str, loc: str) -> str:
             return ingest.put_source(
-                tenant_id=t_a["tenantId"],
-                owner_id=t_a["userId"],
-                workspace_id=t_a["workspaceId"],
-                task_id=tid,
-                source_ref=tid,
+                tenant_id=tid,
+                owner_id=oid,
+                workspace_id=wid,
+                task_id=task_id_arg,
+                source_ref=task_id_arg,
                 locator_ref=loc,
                 observed_at=datetime.now(UTC).isoformat(),
                 body=text.encode("utf-8"),
             )
 
         def _llm_extract(sys_p: str, conv: str) -> str:
-            del sys_p, conv
+            del sys_p
+            assert "Remember Osaka lunch" in conv or "Toyonaka" in conv
             return '{"facts": ["User prefers lunch in Toyonaka Osaka"]}'
 
+        # R7-01: Runs under least-privilege aiagent_model_gateway role (gw_db), NEVER owner_db!
         worker = MemoryExtractionWorker(
-            owner_db, worker_id="w-extract-1", complete_fn=_llm_extract, ingest_put_fn=_ingest_put
+            gw_db, worker_id="w-extract-1", complete_fn=_llm_extract, ingest_put_fn=_ingest_put
         )
         saved = 0
         for _ in range(10):

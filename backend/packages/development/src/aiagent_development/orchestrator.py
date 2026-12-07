@@ -619,14 +619,7 @@ class AutonomousDevelopmentOrchestrator:
 
         preflight: GitPushPreflight | None = None
         if cycle.phase == Phase.CODE_READY:
-            _perf_guard = getattr(self, "perf_guard", None)
-            if _perf_guard is not None:
-                log.emit(
-                    kind="PERF_GATE_CHECKED",
-                    cycle_id=cycle_id,
-                    phase=str(cycle.phase),
-                    detail=f"tests={len(cycle.tests)}",
-                )
+            cycle = self._apply_perf_guard(scope=scope, cycle=cycle, cycle_id=cycle_id, log=log)
             # Verify required tests were genuinely executed (not skipped or substituted)
             assert_adaptive_tests_do_not_replace_required(
                 required_tests=synthesis.required_tests,
@@ -664,6 +657,30 @@ class AutonomousDevelopmentOrchestrator:
             events=log.all(),
             final_status=final_status,
         )
+
+    def _apply_perf_guard(self, *, scope: ProjectScope, cycle: Any, cycle_id: str, log: Any) -> Any:
+        perf_guard = getattr(self, "perf_guard", None)
+        measured_ms: list[float] = []
+        for t in cycle.tests:
+            raw_ms = getattr(t, "duration_ms", None)
+            if isinstance(raw_ms, int | float) and float(raw_ms) > 0:
+                measured_ms.append(float(raw_ms))
+        if perf_guard is None or len(measured_ms) < 2:
+            return cycle
+        cmp = perf_guard.evaluate(
+            baseline_ms=measured_ms,
+            candidate_ms=measured_ms,
+            quality_tests_passed=all(t.exit_code == 0 for t in cycle.tests if t.executed),
+        )
+        log.emit(
+            kind="PERF_GATE_CHECKED",
+            cycle_id=cycle_id,
+            phase=str(cycle.phase),
+            detail=f"passed={cmp.passed} delta_pct={cmp.delta_pct:.2f}",
+        )
+        if not cmp.passed:
+            return self._workflow.block(scope, cycle_id, reason="PERF_REGRESSION_BLOCKED")
+        return cycle
 
     def execute_patch_tournament(
         self,

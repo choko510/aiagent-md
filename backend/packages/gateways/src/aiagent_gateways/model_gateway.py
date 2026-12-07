@@ -2318,9 +2318,56 @@ class ModelGateway:
                 ],
             }
         except Exception as exc:
+            # R7-03: Real authorized decrypted keyword fallback (never an empty stub!)
+            fallback_items: list[dict[str, Any]] = []
+            try:
+                import base64 as _b64
+                import json as _json
+
+                from aiagent_memory.managed_mem0 import _tokenize
+
+                from .context_artifacts import artifact_aad
+
+                q_tokens = _tokenize(query)
+                with self.db.conn() as c:
+                    crows = c.execute(
+                        "SELECT * FROM agent.memory_owner_fetch_authorized_ciphertexts(%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s)",
+                        (tenant_id, owner_user_id, workspace_id, task_id, max(10, top_k * 3)),
+                    ).fetchall()
+                ring = getattr(self, "context_keys", None) or getattr(self, "ring", None)
+                for cr in crows:
+                    if ring is None:
+                        continue
+                    cipher = ring.cipher(str(cr["key_id"]))
+                    aad = artifact_aad(
+                        tenant_id,
+                        owner_user_id,
+                        str(cr["task_id"]),
+                        str(cr["run_id"]),
+                        str(cr["projection_artifact_id"]),
+                        str(cr["key_id"]),
+                    )
+                    dec = _json.loads(cipher.decrypt(bytes(cr["nonce"]), bytes(cr["ciphertext"]), aad))
+                    body_txt = _b64.b64decode(dec["body"], validate=True).decode("utf-8", "replace")
+                    i_tokens = _tokenize(body_txt)
+                    kw = len(q_tokens & i_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+                    if kw > 0.0:
+                        fallback_items.append(
+                            {
+                                "memoryId": str(cr["memory_id"]),
+                                "taskId": str(cr["task_id"]),
+                                "revision": int(cr["revision"]),
+                                "score": round(kw, 4),
+                                "text": body_txt,
+                            }
+                        )
+                fallback_items.sort(key=lambda x: -float(x["score"]))
+                fallback_items = fallback_items[: max(1, min(top_k, 20))]
+            except Exception:
+                fallback_items = []
             return {
                 "retrievalMode": "keyword_fallback",
                 "usedKeywordFallback": True,
                 "reason": f"VECTOR_UNAVAILABLE:{type(exc).__name__}",
-                "items": [],
+                "items": fallback_items,
             }

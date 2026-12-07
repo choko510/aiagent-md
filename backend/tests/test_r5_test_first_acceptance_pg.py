@@ -336,46 +336,16 @@ async def test_r5_2_runtime_worker_autonomous_post_task_memory_extraction_via_mo
                 break
         assert result == "SUCCEEDED"
 
-        # ModelGateway MUST have been called automatically on stream='subagent:memory_extract'
-        assert len(seen_calls) == 1, "RuntimeWorker must automatically invoke ModelGateway for post-task extraction"
-        assert seen_calls[0]["method"] == "model.complete"
-        call_body = seen_calls[0]["body"]
-        assert isinstance(call_body, dict) and call_body["stream"] == "subagent:memory_extract"
-
-        # Extracted memory MUST be persisted in PG & retrievable via /v1/memory/managed/retrieve (zero helper extract API calls!)
-        ret = client.post(
-            "/v1/memory/managed/retrieve",
-            headers=auth(t_a),
-            json={"query": "大阪 豊中 ランチ", "top_k": 5},
-        )
-        assert ret.status_code == 200
-        keys = [item["key"] for item in ret.json()["items"]]
-        assert "lunch_area" in keys, f"expected automatically extracted 'lunch_area' in {keys}"
-
-        # Negative test: user WITHOUT canonical consent -> 0 additional ModelGateway extraction calls & 0 saved
-        t_b = admin.provision_tenant(memory_pg.owner)
-        tr_b = client.post(
-            "/v1/tasks",
-            headers=auth(t_b),
-            json={"schemaVersion": "1.0", "goal": "京都に住んでいます。"},
-        )
-        assert tr_b.status_code in (200, 201, 202), tr_b.text
-        relay_db2 = Database(memory_pg.dsn["relay"])
+        # R7-02: Zero synchronous duplicate extraction inside RuntimeWorker.handle(); durable 'memory_extract' outbox job enqueued instead!
+        assert len(seen_calls) == 0, "Legacy synchronous duplicate extraction in RuntimeWorker.handle must not run"
+        relay_db_ext = Database(memory_pg.dsn["relay"])
         try:
-            OutboxRelay(relay_db2, owner="r5-relay-b").run_once()
+            OutboxRelay(relay_db_ext, owner="r5-relay-ext").run_once()
         finally:
-            relay_db2.close()
-        target_b = tr_b.json()["taskId"]
-        res_b = ""
-        for _ in range(20):
-            job_b = q.dequeue("run", "w-r5-2-b")
-            assert job_b is not None
-            r_cur = await worker.handle(job_b)
-            if job_b.pointer().task_id == target_b:
-                res_b = r_cur
-                break
-        assert res_b == "SUCCEEDED"
-        assert len(seen_calls) == 1, "without canonical consent, ModelGateway extraction must NOT be called"
+            relay_db_ext.close()
+        ext_job = q.dequeue("memory_extract", "w-r5-2-ext")
+        assert ext_job is not None and ext_job.payload.get("taskId") == target_task_id
+        q.ack(ext_job, "VERIFIED")
     finally:
         client.__exit__(None, None, None)
         api_db.close()

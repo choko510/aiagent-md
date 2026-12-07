@@ -217,9 +217,9 @@ class Scheduler:
         goals = c.execute(
             """
             SELECT id, tenant_id, owner_user_id, workspace_id, objective,
-                   budget_micro_usd, reserved_micro_usd, spent_micro_usd,
-                   progress, revision, deadline_at, completed_cycles,
-                   goal_kind, eval_interval_seconds
+                   constraints_json, budget_micro_usd, reserved_micro_usd, spent_micro_usd,
+                   progress, revision, deadline_at, completed_cycles, lease_token,
+                   goal_kind, eval_interval_seconds, cron_expr
               FROM agent.persistent_goals
              WHERE state = 'active'
                AND active_task_id IS NULL
@@ -265,15 +265,24 @@ class Scheduler:
                 if g["eval_interval_seconds"] is not None
                 else (300 if g["goal_kind"] == "periodic" else 60)
             )
+            constraints_list = g["constraints_json"] if isinstance(g["constraints_json"], list) else []
+            goal_prompt = str(g["objective"])
+            if constraints_list:
+                goal_prompt = f"{goal_prompt}\nConstraints: " + "; ".join(str(x) for x in constraints_list)
+            dispatch_seq = int(g["lease_token"]) + 1
+            next_eval = (
+                next_after(str(g["cron_expr"]), "UTC", now) if g["cron_expr"] else (now + timedelta(seconds=interval_s))
+            )
             out = create_task_tx(
                 c,
                 tenant_id=tid,
                 owner_user_id=uid,
                 workspace_id=wid,
-                goal=str(g["objective"]),
+                goal=goal_prompt,
                 actor={"type": "service", "id": "scheduler"},
-                trigger_key=f"goal:{gid}:cycle:{int(g['completed_cycles']) + 1}:r{int(g['revision'])}",
+                trigger_key=f"goal:{gid}:dispatch:{dispatch_seq}:r{int(g['revision'])}",
                 max_cost_micro_usd=remaining_micro_usd,
+                deadline_at=g["deadline_at"],
             )
             c.execute(
                 """
@@ -286,7 +295,7 @@ class Scheduler:
                        lease_owner = 'scheduler',
                        lease_token = lease_token + 1,
                        lease_expires_at = now() + interval '60 seconds',
-                       next_eval_at = now() + make_interval(secs => %s),
+                       next_eval_at = %s,
                        updated_at = now()
                  WHERE tenant_id = %s AND id = %s
                 """,
@@ -295,7 +304,7 @@ class Scheduler:
                     reservation_id,
                     remaining_micro_usd,
                     remaining_micro_usd,
-                    interval_s,
+                    next_eval,
                     g["tenant_id"],
                     g["id"],
                 ),

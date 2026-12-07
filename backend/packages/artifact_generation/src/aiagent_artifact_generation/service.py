@@ -274,8 +274,14 @@ class ArtifactGenerationService:
         artifact_id = str(uuid7())
         version_group_id = parent_rec.version_group_id if parent_rec is not None else artifact_id
         _insp_fn = getattr(self, "_inspect_and_repair", None)
-        if callable(_insp_fn) and isinstance(getattr(worker_res, "inspection", None), dict):
-            _ = _insp_fn
+        if callable(_insp_fn) and worker_res.inspection is not None:
+            _summary_pages = [str(getattr(worker_res.inspection, "summary", None) or request.format)]
+            _repaired_pages, _q_report = _insp_fn(pages=_summary_pages)
+            if not _q_report.passed:
+                self.store.finish_job_failed(principal, job_id, status="failed", error_code="QUALITY_CHECK_FAILED")
+                raise ArtifactGenError(
+                    "QUALITY_CHECK_FAILED", "artifact structural quality check failed", http_status=422
+                )
         version_number = None if parent_rec is not None else 1
 
         storage_key, sha256_hex_val, byte_len = self.blobs.put_blob(principal, artifact_id, worker_res.content)

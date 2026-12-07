@@ -1108,18 +1108,44 @@ def main_model() -> None:
         governor=gov,
     )
     gw.recover_orphans(float(config.env_int("AIAGENT_ATTEMPT_ORPHAN_S", 600)))
+    ingest = MemoryIngest(db, ring, max_bytes=config.env_int("AIAGENT_MEMORY_SOURCE_MAX_BYTES", 2_000_000))
     mem_worker = None
+    extract_worker = None
+    bg_tasks: list[Any] = []
     if config.semantic_memory_availability_decision(profile=config.profile())[0]:
-        from .memory_indexer import MemoryIndexWorker
+        from .memory_indexer import MemoryExtractionWorker, MemoryIndexWorker
 
         mem_worker = MemoryIndexWorker(db, ring, embedding_providers=embedding_providers, governor=gov)
         gw.memory_index_worker = mem_worker
+        bg_tasks.append(mem_worker.run_loop)
+        if config.memory_extraction_availability_decision(profile=config.profile())[0]:
+
+            def _ingest_put_canonical(tid: str, oid: str, wid: str, task_id: str, text: str, loc: str) -> str:
+                from datetime import UTC, datetime
+
+                return ingest.put_source(
+                    tenant_id=tid,
+                    owner_id=oid,
+                    workspace_id=wid,
+                    task_id=task_id,
+                    source_ref=task_id,
+                    locator_ref=loc,
+                    observed_at=datetime.now(UTC).isoformat(),
+                    body=text.encode("utf-8"),
+                )
+
+            extract_worker = MemoryExtractionWorker(
+                db,
+                worker_id=f"mem0-extract-{os.getpid()}",
+                ingest_put_fn=_ingest_put_canonical,
+            )
+            bg_tasks.append(extract_worker.run_loop)
     srv = build_model_server(
         db,
         keys,
         config.env("AIAGENT_MODEL_GATEWAY_ENDPOINT"),
         gw,
-        ingest=MemoryIngest(db, ring, max_bytes=config.env_int("AIAGENT_MEMORY_SOURCE_MAX_BYTES", 2_000_000)),
+        ingest=ingest,
     )
     asyncio.run(
         _serve(
@@ -1127,7 +1153,7 @@ def main_model() -> None:
             srv,
             db,
             config.env_int("AIAGENT_HEALTH_PORT", 0) or None,
-            background_tasks=[mem_worker.run_loop] if mem_worker is not None else None,
+            background_tasks=bg_tasks or None,
             governor=gov,
             on_close=gw.close,
             extra_checks={"providers": build_providers_ready_check(providers, routes)},

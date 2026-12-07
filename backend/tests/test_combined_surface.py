@@ -37,8 +37,8 @@ def test_migrations_sequential_0001_to_latest() -> None:
         bucket = ups if kind == "up" else downs
         assert ver not in bucket, f"duplicate migration version {ver:04d} ({kind})"
         bucket[ver] = slug
-    assert migrate.APP_SCHEMA_VERSION == 58
-    expected = list(range(1, 59))
+    assert migrate.APP_SCHEMA_VERSION == 59
+    expected = list(range(1, 60))
     assert sorted(ups) == expected
     assert sorted(downs) == expected
     assert ups == downs

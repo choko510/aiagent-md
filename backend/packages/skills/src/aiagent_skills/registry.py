@@ -369,8 +369,8 @@ class SkillRegistry:
         task_id: str,
         skill_name: str,
         pattern: str,
+        outcome_verified: bool,
         steps: tuple[str, ...] = ("execute",),
-        outcome_verified: bool = True,
     ) -> dict[str, Any]:
         """Production entry connecting SelfImprovingSkillEngine into SkillRegistry (R6-C C-03)."""
         from .self_improvement import TaskExperience

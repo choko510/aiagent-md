@@ -813,7 +813,11 @@ class IntelligenceService:
         current_goal_revision: int | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        _ = (self.discovery_planner, self.event_ordering)
+        self.event_ordering.accept(
+            stream_id=plan.plan_id,
+            event_id=f"{plan.plan_id}:r{plan.goal_revision}",
+            sequence=int(plan.goal_revision),
+        )
         eff_adapter = adapter or SearchFetchRadarAdapter()
         outcome: DiscoveryOutcome = execute_discovery_plan(
             plan,

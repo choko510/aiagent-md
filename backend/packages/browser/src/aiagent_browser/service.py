@@ -700,3 +700,73 @@ class BrowserSessionService:
         ctrl = self._takeover_controls.get(session_id)
         if ctrl is not None:
             ctrl.assert_agent_may_act()
+
+    def save_learned_action_pg(
+        self,
+        conn: Any,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        origin: str,
+        action_name: str,
+        dom_fingerprint: str,
+        steps: list[dict[str, Any]],
+        expires_at: str | None = None,
+    ) -> str:
+        """Persists a verified learned browser action into canonical agent.learned_browser_actions (R7-07)."""
+        import json as _json
+        import uuid as _uuid
+
+        action_id = str(_uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO agent.learned_browser_actions (
+              tenant_id, id, owner_user_id, workspace_id, origin, action_name,
+              dom_fingerprint, steps_json, active, expires_at
+            ) VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s::jsonb, true, %s::timestamptz)
+            """,
+            (
+                tenant_id,
+                action_id,
+                owner_user_id,
+                workspace_id,
+                origin,
+                action_name,
+                dom_fingerprint,
+                _json.dumps(steps),
+                expires_at,
+            ),
+        )
+        return action_id
+
+    def replay_learned_action_pg(
+        self,
+        conn: Any,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        origin: str,
+        action_name: str,
+        current_dom_fingerprint: str,
+    ) -> dict[str, Any]:
+        """Replays a persisted learned browser action with DOM drift & expiry detection (R7-07)."""
+        row = conn.execute(
+            """
+            SELECT id::text, dom_fingerprint, steps_json, active,
+                   (expires_at IS NOT NULL AND expires_at <= now()) AS expired
+              FROM agent.learned_browser_actions
+             WHERE tenant_id = %s::uuid AND owner_user_id = %s::uuid AND workspace_id = %s::uuid
+               AND origin = %s AND action_name = %s AND active = true
+             ORDER BY created_at DESC LIMIT 1
+            """,
+            (tenant_id, owner_user_id, workspace_id, origin, action_name),
+        ).fetchone()
+        if row is None:
+            return {"status": "NOT_FOUND", "steps": []}
+        if bool(row["expired"]):
+            return {"status": "EXPIRED", "actionId": str(row["id"]), "steps": []}
+        if str(row["dom_fingerprint"]) != current_dom_fingerprint:
+            return {"status": "DOM_DRIFT_FALLBACK", "actionId": str(row["id"]), "steps": []}
+        return {"status": "REPLAY_READY", "actionId": str(row["id"]), "steps": list(row["steps_json"])}

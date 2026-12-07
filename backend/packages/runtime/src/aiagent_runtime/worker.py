@@ -30,7 +30,7 @@ from pydantic import ValidationError
 from .adapter import DeepAgentsRuntime, SegmentOutcome
 from .agent import Gateways, fault
 from .middleware import BudgetGuardMiddleware, MiddlewareChain, MiddlewareContext, MiddlewarePhase
-from .outcome_check import CriterionClaim, EvidenceRecord, ResultVerifier, VerificationCriterion
+from .outcome_check import ResultVerifier
 from .pipelines import PipelineCheckpoint, PipelineStep, SandboxToolPipeline
 from .planner import ExecutionPlan, ExplorationLoopGuard, GoalSpec, PlanStep
 from .subagent import SubagentCoordinator, SubagentLimits
@@ -242,41 +242,10 @@ class RuntimeWorker:
                             if outcome.status != "REBUILD":
                                 break
                             log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)
-                        if outcome.status == "FINAL":
-                            import hashlib as _hl
-
-                            text_digest = _hl.sha256((outcome.text or "").encode("utf-8")).hexdigest()[:16]
-                            self._last_verification_report = self.result_verifier.verify(
-                                criteria=[
-                                    VerificationCriterion(
-                                        criterion_id="final_output",
-                                        description="non-empty final response",
-                                        required=True,
-                                        requires_evidence=True,
-                                    )
-                                ],
-                                claims=[
-                                    CriterionClaim(
-                                        criterion_id="final_output",
-                                        satisfied=bool((outcome.text or "").strip()),
-                                        evidence_ids=(f"run:{claim.run_id}",),
-                                    )
-                                ],
-                                evidence_store={
-                                    f"run:{claim.run_id}": EvidenceRecord(
-                                        evidence_id=f"run:{claim.run_id}",
-                                        digest=text_digest,
-                                        verified=True,
-                                        source="runtime_worker",
-                                    )
-                                },
-                            )
             finally:
                 hb.cancel()
                 with contextlib.suppress(BaseException):
                     await hb
-            if outcome.status == "FINAL":
-                await self._run_post_task_memory_extraction(claim, final_text=outcome.text or "")
         finally:
             self.governor.release(run_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
         last_attempt = job.attempts >= job.max_attempts
@@ -591,7 +560,20 @@ class RuntimeWorker:
                 achieved = False
                 if ok_cycle:
                     if kind == "one_shot":
-                        achieved = bool(str(run_row["result_text"] or "").strip())
+                        res_text = str(run_row["result_text"] or "").strip()
+                        raw_criteria = (
+                            g["achievement_criteria_json"] if isinstance(g["achievement_criteria_json"], list) else []
+                        )
+                        if raw_criteria:
+                            # R7-06: Actually evaluate every required achievement criterion (never complete on mere non-empty text!)
+                            achieved = all(
+                                str(crit.get("expectedSubstring", crit.get("keyword", ""))).strip().lower()
+                                in res_text.lower()
+                                for crit in raw_criteria
+                                if isinstance(crit, dict) and crit.get("required", True)
+                            ) and bool(res_text)
+                        else:
+                            achieved = bool(res_text)
                     elif kind == "periodic" and target_cycles is not None and next_cycles >= target_cycles:
                         achieved = True
                 new_spent = int(g["spent_micro_usd"]) + max(0, actual_spend)
