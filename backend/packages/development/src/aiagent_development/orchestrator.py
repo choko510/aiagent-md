@@ -597,11 +597,12 @@ class AutonomousDevelopmentOrchestrator:
                 detail=f"tests={len(cycle.tests)}",
             )
         if cycle.reviews:
+            pref_count = len(getattr(self.review_preferences, "_prefs", ()))
             log.emit(
                 kind="REVIEWS_RECORDED",
                 cycle_id=cycle_id,
                 phase=str(cycle.phase),
-                detail=f"reviews={len(cycle.reviews)}",
+                detail=f"reviews={len(cycle.reviews)} prefs={pref_count}",
             )
 
         preview_rec: PreviewVerificationRecord | None = None

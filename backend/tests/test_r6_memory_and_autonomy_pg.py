@@ -297,3 +297,48 @@ def test_r6c_c07_queue_backpressure_enforced_when_configured(memory_pg: PgEnv, m
             q.enqueue("memory_extract", t_a["tenantId"], f"k2-{uuid7()}", {"tenantId": t_a["tenantId"]})
     finally:
         relay_db.close()
+
+
+def test_r6a_a02_finish_segment_enqueues_durable_memory_extract_outbox_and_relays_to_queue(
+    memory_pg: PgEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-A A-02: control.finish_segment(SUCCEEDED) transactionally enqueues 'memory_extract' outbox message and OutboxRelay delivers it to queue.jobs('memory_extract')."""
+    from aiagent_core.queue import QueuePort
+    from aiagent_core.relay import OutboxRelay
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_MEMORY_SEMANTIC_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MEMORY_EXTRACTION_ENABLED", "1")
+
+    t_a = admin.provision_tenant(memory_pg.owner)
+    client, api_db = _client(memory_pg)
+    relay_db = Database(memory_pg.dsn["relay"])
+    rt_db = Database(memory_pg.dsn["runtime"])
+    try:
+        tr = client.post("/v1/tasks", headers=auth(t_a), json={"schemaVersion": "1.0", "goal": "Remember Osaka"})
+        assert tr.status_code in (200, 201, 202), tr.text
+        task_id, run_id = tr.json()["taskId"], tr.json()["runId"]
+        claim = control.claim_run(rt_db, t_a["tenantId"], run_id, "w-a02", lease_s=60.0)
+        assert control.finish_segment(rt_db, claim, "SUCCEEDED", result_text="Saved") == "SUCCEEDED"
+
+        # Relay pumps 'memory_extract' outbox message into queue.jobs('memory_extract')
+        OutboxRelay(relay_db, owner="r6-a02-relay").run_once()
+        q = QueuePort(rt_db)
+        found = False
+        for _ in range(10):
+            job = q.dequeue("memory_extract", "w-mem-extract")
+            if job is None:
+                break
+            if job.payload.get("taskId") == task_id and job.payload.get("runId") == run_id:
+                found = True
+                q.ack(job, "OK")
+                break
+            q.ack(job, "SKIP")
+        assert found is True, (
+            "finish_segment(SUCCEEDED) must transactionally enqueue durable 'memory_extract' job via OutboxRelay"
+        )
+    finally:
+        client.__exit__(None, None, None)
+        api_db.close()
+        relay_db.close()
+        rt_db.close()

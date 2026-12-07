@@ -240,6 +240,8 @@ class BrowserSessionService:
         return SessionView(session_id, entry.state, entry.generation, authority.goal_revision, authority.lease_epoch)
 
     async def _operation(self, session_id: str, authority: Authority, name: str) -> _Entry:
+        if name != "observe":
+            self.assert_session_agent_allowed(session_id)
         entry = await self._check(session_id, authority, name)
         if entry.state is not State.ACTIVE:
             raise BrowserError("SESSION_NOT_ACTIVE")
