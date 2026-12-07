@@ -172,3 +172,50 @@ fn safe_start_quarantines_crashed_theme_on_next_launch() {
             && r.reason == QuarantineReason::CrashOnPreviousStartup
     }));
 }
+
+#[test]
+fn safe_start_memory_storage_supports_lkg_crash_recovery_and_quarantine() {
+    use client_theme::{LKG_STORAGE_KEY, MemoryThemeStorage, ThemeStorage};
+    use std::sync::Arc;
+
+    let mem = Arc::new(MemoryThemeStorage::new());
+    let ctrl = SafeStartController::with_storage(mem.clone());
+
+    // 1. Clean startup & LKG promotion in memory
+    let outcome = ctrl.begin_startup(Some(BUILTIN_LIGHT_JSON));
+    assert_eq!(outcome.source, SafeStartSource::Requested);
+    assert_eq!(outcome.snapshot.id, "builtin.light");
+    assert!(ctrl.read_attempt_marker().is_some_and(|m| m.pending));
+    ctrl.mark_startup_succeeded(&outcome.snapshot).unwrap();
+    assert!(ctrl.read_attempt_marker().is_none());
+    assert_eq!(ctrl.read_lkg().unwrap().theme_id, "builtin.light");
+
+    // 2. Simulate crash on custom theme -> quarantined & falls back to LKG
+    let mut custom: Value = serde_json::from_str(BUILTIN_DARK_JSON).unwrap();
+    custom["id"] = Value::String("custom.wasm_crashy".to_string());
+    let custom_json = custom.to_string();
+
+    let first = ctrl.begin_startup(Some(&custom_json));
+    assert_eq!(first.source, SafeStartSource::Requested);
+    assert_eq!(first.snapshot.id, "custom.wasm_crashy");
+
+    let second = ctrl.begin_startup(Some(&custom_json));
+    assert!(second.recovered_from_crash);
+    assert_eq!(second.source, SafeStartSource::LastKnownGood);
+    assert_eq!(second.snapshot.id, "builtin.light");
+    assert!(second.quarantined_themes.iter().any(|r| {
+        r.theme_id.as_deref() == Some("custom.wasm_crashy")
+            && r.reason == QuarantineReason::CrashOnPreviousStartup
+    }));
+    ctrl.mark_startup_succeeded(&second.snapshot).unwrap();
+
+    // 3. Corrupt LKG in memory -> falls back to builtin.dark
+    mem.write_atomic(LKG_STORAGE_KEY, b"{corrupted").unwrap();
+    let safe = ctrl.begin_startup(Some(&custom_json));
+    assert_eq!(safe.source, SafeStartSource::BuiltinSafeStart);
+    assert_eq!(safe.snapshot.id, "builtin.dark");
+
+    // 4. Clear quarantine removes quarantine entry
+    ctrl.clear_quarantine().unwrap();
+    assert!(ctrl.read_quarantine().is_empty());
+}
