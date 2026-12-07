@@ -779,8 +779,9 @@ def finish_segment(
             task_id=claim.task_id,
             run_id=claim.run_id,
         )
+        result_event_id: str | None = None
         if target in ("SUCCEEDED", "PARTIAL"):
-            append_event(
+            result_event_id = append_event(
                 c,
                 tenant_id=claim.tenant_id,
                 aggregate_type="task",
@@ -794,29 +795,36 @@ def finish_segment(
             )
         from . import config as _cfg
 
-        if target == "SUCCEEDED" and _cfg.memory_extraction_availability_decision(profile=_cfg.profile())[0]:
+        if (
+            target == "SUCCEEDED"
+            and result_event_id is not None
+            and _cfg.memory_extraction_availability_decision(profile=_cfg.profile())[0]
+        ):
+            from aiagent_domain import sha256_hex as _sha256_hex
             from psycopg.types.json import Jsonb as _Jsonb
 
             sc_row = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
             inc_val = int(sc_row["restore_incarnation"]) if sc_row is not None else claim.restore_incarnation
+            ext_body = {
+                "schemaVersion": "1.0",
+                "tenantId": claim.tenant_id,
+                "ownerUserId": str(task["owner_user_id"]),
+                "taskId": claim.task_id,
+                "runId": claim.run_id,
+                "goalRevision": claim.goal_revision,
+                "restoreIncarnation": inc_val,
+            }
             c.execute(
-                "INSERT INTO agent.outbox_messages(tenant_id, id, topic, dedupe_key, safe_payload_json, restore_incarnation)"
-                " VALUES (%s,%s,'memory_extract',%s,%s,%s) ON CONFLICT (tenant_id, topic, dedupe_key) DO NOTHING",
+                "INSERT INTO agent.outbox_messages(tenant_id, id, topic, dedupe_key, event_id, safe_payload_json,"
+                " payload_sha256, restore_incarnation) VALUES (%s,%s,'memory_extract',%s,%s,%s,%s,%s)"
+                " ON CONFLICT DO NOTHING",
                 (
                     claim.tenant_id,
                     uuid7(),
                     f"mem_extract:{claim.task_id}:{claim.run_id}",
-                    _Jsonb(
-                        {
-                            "schemaVersion": "1.0",
-                            "tenantId": claim.tenant_id,
-                            "ownerUserId": str(task["owner_user_id"]),
-                            "taskId": claim.task_id,
-                            "runId": claim.run_id,
-                            "goalRevision": claim.goal_revision,
-                            "restoreIncarnation": inc_val,
-                        }
-                    ),
+                    result_event_id,
+                    _Jsonb(ext_body),
+                    _sha256_hex(ext_body),
                     inc_val,
                 ),
             )
