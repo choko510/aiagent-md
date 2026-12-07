@@ -1,0 +1,682 @@
+use client_ui_model::CanonicalUiSurfaceV1;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Post-IME-composition grace window (ms) to suppress stray Enter key events.
+pub const DEFAULT_IME_GRACE_MS: u64 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Sending,
+    #[default]
+    Sent,
+    Streaming,
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub thread_id: Option<String>,
+    pub role: MessageRole,
+    pub content: String,
+    /// ISO-8601 UTC timestamp string used together with `id` for stable ordering.
+    pub created_at: String,
+    pub updated_at: Option<String>,
+    pub reply_to_message_id: Option<String>,
+    pub run_id: Option<String>,
+    pub delivery_status: DeliveryStatus,
+    pub artifact_ids: Vec<String>,
+    pub ui_surface: Option<CanonicalUiSurfaceV1>,
+    pub pinned: bool,
+}
+
+/// Server-returned keyset cursor page metadata (`UiMessagePageInfoDto`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeysetPageInfo {
+    pub limit: u32,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+    pub oldest_cursor: Option<String>,
+    pub newest_cursor: Option<String>,
+    pub next_before_cursor: Option<String>,
+    pub next_after_cursor: Option<String>,
+}
+
+/// Active keyset cursor state for a timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeysetCursorState {
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub oldest_cursor: Option<String>,
+    pub newest_cursor: Option<String>,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+    pub loading_before: bool,
+    pub loading_after: bool,
+}
+
+/// Per-run live streaming accumulation buffer supporting concurrent multi-run responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamingRunBuffer {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub reply_to_message_id: Option<String>,
+    pub state: String,
+    pub accumulated_text: String,
+    pub seen_chunk_ids: BTreeSet<String>,
+    pub last_seq: u64,
+    pub last_cursor: Option<String>,
+}
+
+/// Input payload for [`ChatTimelineState::apply_stream_delta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamDeltaInput {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub reply_to_message_id: Option<String>,
+    pub chunk_id: String,
+    pub cursor: Option<String>,
+    pub seq: u64,
+    pub delta: String,
+}
+
+/// Guards Enter-to-submit during and immediately after IME composition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImeCompositionGuard {
+    pub is_composing: bool,
+    pub last_composition_end_ms: Option<u64>,
+    pub grace_window_ms: u64,
+}
+
+impl Default for ImeCompositionGuard {
+    fn default() -> Self {
+        Self {
+            is_composing: false,
+            last_composition_end_ms: None,
+            grace_window_ms: DEFAULT_IME_GRACE_MS,
+        }
+    }
+}
+
+impl ImeCompositionGuard {
+    pub fn on_composition_start(&mut self) {
+        self.is_composing = true;
+    }
+
+    pub fn on_composition_end(&mut self, now_ms: u64) {
+        self.is_composing = false;
+        self.last_composition_end_ms = Some(now_ms);
+    }
+
+    /// Returns `true` when Enter must NOT submit the message (active composition or within grace window).
+    #[must_use]
+    pub fn should_suppress_enter_submit(&self, now_ms: u64) -> bool {
+        if self.is_composing {
+            return true;
+        }
+        if let Some(ended_at) = self.last_composition_end_ms
+            && now_ms.saturating_sub(ended_at) <= self.grace_window_ms
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentUploadStatus {
+    Pending,
+    Uploading,
+    Completed,
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDraft {
+    pub local_id: String,
+    pub file_name: String,
+    pub media_type: String,
+    pub byte_length: u64,
+    pub sha256: Option<String>,
+    pub upload_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub progress_bytes: u64,
+    pub status: AttachmentUploadStatus,
+    pub preview_object_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatManagementState {
+    pub search_query: String,
+    pub search_matches: Vec<String>,
+    pub pinned_message_ids: BTreeSet<String>,
+    pub rename_draft: Option<String>,
+    pub archived: bool,
+    pub deleted_message_ids: BTreeSet<String>,
+}
+
+/// Computed visible range and spacers for variable-height message virtualization.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualWindow {
+    pub start_index: usize,
+    pub end_index: usize,
+    pub total_height: f32,
+    pub top_spacer: f32,
+    pub bottom_spacer: f32,
+}
+
+/// Scroll anchor used to keep viewport stable when prepending older pages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollAnchor {
+    pub at_bottom: bool,
+    pub message_id: Option<String>,
+    pub item_offset: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedHeight {
+    height: f32,
+    measured: bool,
+}
+
+/// O(log N) variable-height timeline virtualizer capable of 10k+ messages.
+#[derive(Debug, Clone)]
+pub struct VirtualizerState {
+    entries: Vec<CachedHeight>,
+    prefix_offsets: Vec<f32>,
+    dirty: bool,
+    width_bucket: u16,
+    pub item_spacing: f32,
+}
+
+impl Default for VirtualizerState {
+    fn default() -> Self {
+        Self::new(8.0)
+    }
+}
+
+impl VirtualizerState {
+    #[must_use]
+    pub fn new(item_spacing: f32) -> Self {
+        Self {
+            entries: Vec::new(),
+            prefix_offsets: vec![0.0],
+            dirty: false,
+            width_bucket: 0,
+            item_spacing,
+        }
+    }
+
+    pub fn sync_messages(&mut self, messages: &[ChatMessage], content_width: f32) {
+        let bucket = (content_width.max(120.0) / 16.0).round() as u16;
+        let width_changed = bucket != self.width_bucket;
+        if width_changed {
+            self.width_bucket = bucket;
+        }
+
+        if self.entries.len() != messages.len() {
+            self.entries.clear();
+            self.entries.reserve(messages.len());
+            for msg in messages {
+                self.entries.push(CachedHeight {
+                    height: estimate_message_height(msg, content_width),
+                    measured: false,
+                });
+            }
+            self.dirty = true;
+        } else if width_changed {
+            for (entry, msg) in self.entries.iter_mut().zip(messages.iter()) {
+                if !entry.measured {
+                    entry.height = estimate_message_height(msg, content_width);
+                    self.dirty = true;
+                }
+            }
+        }
+
+        if self.dirty {
+            self.rebuild_offsets();
+        }
+    }
+
+    pub fn record_measured_height(&mut self, index: usize, measured_height: f32) -> f32 {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return 0.0;
+        };
+        let clamped = measured_height.max(40.0);
+        let delta = clamped - entry.height;
+        if delta.abs() > 0.5 || !entry.measured {
+            entry.height = clamped;
+            entry.measured = true;
+            self.dirty = true;
+            return delta;
+        }
+        0.0
+    }
+
+    fn ensure_offsets(&mut self) {
+        if self.dirty {
+            self.rebuild_offsets();
+        }
+    }
+
+    fn rebuild_offsets(&mut self) {
+        self.prefix_offsets.clear();
+        self.prefix_offsets.reserve(self.entries.len() + 1);
+        let mut acc = 0.0f32;
+        self.prefix_offsets.push(0.0);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            acc += entry.height;
+            if idx + 1 < self.entries.len() {
+                acc += self.item_spacing;
+            }
+            self.prefix_offsets.push(acc);
+        }
+        self.dirty = false;
+    }
+
+    #[must_use]
+    pub fn total_height(&mut self) -> f32 {
+        self.ensure_offsets();
+        *self.prefix_offsets.last().unwrap_or(&0.0)
+    }
+
+    #[must_use]
+    pub fn compute_window(
+        &mut self,
+        scroll_y: f32,
+        viewport_height: f32,
+        overscan: usize,
+    ) -> VirtualWindow {
+        self.ensure_offsets();
+        let n = self.entries.len();
+        let total_height = *self.prefix_offsets.last().unwrap_or(&0.0);
+        if n == 0 {
+            return VirtualWindow {
+                start_index: 0,
+                end_index: 0,
+                total_height: 0.0,
+                top_spacer: 0.0,
+                bottom_spacer: 0.0,
+            };
+        }
+
+        let top_y = scroll_y.max(0.0);
+        let bottom_y = (top_y + viewport_height.max(1.0)).max(top_y);
+        let first_visible = self.prefix_offsets[1..]
+            .partition_point(|&bottom| bottom <= top_y)
+            .min(n - 1);
+        let past_last = self.prefix_offsets[..n].partition_point(|&top| top < bottom_y);
+
+        let start_index = first_visible.saturating_sub(overscan);
+        let end_index = (past_last + overscan).min(n).max(start_index);
+        let top_spacer = self.prefix_offsets[start_index];
+        let end_offset = self.prefix_offsets[end_index];
+        let bottom_spacer = (total_height - end_offset).max(0.0);
+
+        VirtualWindow {
+            start_index,
+            end_index,
+            total_height,
+            top_spacer,
+            bottom_spacer,
+        }
+    }
+
+    pub fn capture_anchor(
+        &mut self,
+        messages: &[ChatMessage],
+        scroll_y: f32,
+        viewport_height: f32,
+    ) -> ScrollAnchor {
+        self.ensure_offsets();
+        let total = self.total_height();
+        let at_bottom =
+            total <= viewport_height + 4.0 || (scroll_y + viewport_height + 24.0 >= total);
+        if self.entries.is_empty() || messages.is_empty() {
+            return ScrollAnchor {
+                at_bottom: true,
+                message_id: None,
+                item_offset: 0.0,
+            };
+        }
+        let idx = self.prefix_offsets[1..]
+            .partition_point(|&bottom| bottom <= scroll_y.max(0.0))
+            .min(self.entries.len() - 1);
+        let item_top = self.prefix_offsets[idx];
+        ScrollAnchor {
+            at_bottom,
+            message_id: messages.get(idx).map(|m| m.id.clone()),
+            item_offset: (scroll_y - item_top).max(0.0),
+        }
+    }
+
+    pub fn resolve_anchor(
+        &mut self,
+        messages: &[ChatMessage],
+        anchor: &ScrollAnchor,
+        viewport_height: f32,
+    ) -> f32 {
+        self.ensure_offsets();
+        let total = self.total_height();
+        if total <= viewport_height {
+            return 0.0;
+        }
+        if anchor.at_bottom {
+            return (total - viewport_height).max(0.0);
+        }
+        if let Some(ref target_id) = anchor.message_id
+            && let Some(idx) = messages.iter().position(|m| m.id == *target_id)
+        {
+            let new_top = self.prefix_offsets.get(idx).copied().unwrap_or(0.0);
+            return (new_top + anchor.item_offset).clamp(0.0, (total - viewport_height).max(0.0));
+        }
+        0.0
+    }
+
+    pub fn purge(&mut self) {
+        self.entries.clear();
+        self.prefix_offsets.clear();
+        self.prefix_offsets.push(0.0);
+        self.dirty = false;
+        self.width_bucket = 0;
+    }
+}
+
+#[must_use]
+pub fn estimate_message_height(msg: &ChatMessage, content_width: f32) -> f32 {
+    let text_width = (content_width - 76.0).max(180.0);
+    let approx_chars_per_line = (text_width / 11.5).max(14.0);
+    let mut lines = 0.0f32;
+    let mut in_code = false;
+
+    for raw_line in msg.content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            lines += 1.2;
+            continue;
+        }
+        if in_code {
+            lines += 1.0;
+        } else {
+            let units: f32 = raw_line
+                .chars()
+                .map(|c| if c.is_ascii() { 0.6 } else { 1.15 })
+                .sum();
+            lines += (units / approx_chars_per_line).ceil().max(1.0);
+        }
+    }
+    if lines == 0.0 {
+        lines = 1.0;
+    }
+    let surface_h = if msg.ui_surface.is_some() { 180.0 } else { 0.0 };
+    (52.0 + lines * 21.0 + surface_h).max(60.0)
+}
+
+/// Complete chat timeline state with keyset paging, streaming, IME guard, and 10k+ virtualization.
+#[derive(Debug, Clone, Default)]
+pub struct ChatTimelineState {
+    pub channel_id: Option<String>,
+    pub thread_id: Option<String>,
+    /// Deduplicated messages in strict ascending `(created_at, id)` order.
+    pub messages: Vec<ChatMessage>,
+    index_by_id: BTreeMap<String, usize>,
+    pub cursor: KeysetCursorState,
+    pub active_streams: BTreeMap<String, StreamingRunBuffer>,
+    pub draft_text: String,
+    pub ime_guard: ImeCompositionGuard,
+    pub selected_model: Option<String>,
+    pub available_models: Vec<String>,
+    pub attachments: Vec<AttachmentDraft>,
+    pub management: ChatManagementState,
+    pub virtualizer: VirtualizerState,
+}
+
+impl ChatTimelineState {
+    /// Merges a keyset-paged batch of messages with ID deduplication and stable `(created_at, id)` ordering.
+    ///
+    /// When `preserve_older` is `true`, already-loaded older messages are retained alongside the
+    /// newly fetched page (matching `web/src/spaces-v8/messageMerge.ts` contract).
+    pub fn merge_page(
+        &mut self,
+        incoming: Vec<ChatMessage>,
+        page_info: KeysetPageInfo,
+        preserve_older: bool,
+    ) {
+        if !preserve_older {
+            self.messages.clear();
+            self.index_by_id.clear();
+        }
+
+        let mut merged_by_id: BTreeMap<String, ChatMessage> = BTreeMap::new();
+        for existing in self.messages.drain(..) {
+            if !self.management.deleted_message_ids.contains(&existing.id) {
+                merged_by_id.insert(existing.id.clone(), existing);
+            }
+        }
+        for msg in incoming {
+            if !self.management.deleted_message_ids.contains(&msg.id) {
+                merged_by_id.insert(msg.id.clone(), msg);
+            }
+        }
+
+        let mut ordered: Vec<ChatMessage> = merged_by_id.into_values().collect();
+        ordered.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        self.index_by_id.clear();
+        for (idx, msg) in ordered.iter().enumerate() {
+            self.index_by_id.insert(msg.id.clone(), idx);
+        }
+        self.messages = ordered;
+
+        if preserve_older {
+            let should_update_older = self.cursor.oldest_cursor.is_none()
+                || (page_info.next_before_cursor.is_some()
+                    && page_info.oldest_cursor != self.cursor.oldest_cursor);
+            if should_update_older {
+                self.cursor.oldest_cursor = page_info.oldest_cursor;
+                self.cursor.before = page_info.next_before_cursor;
+                self.cursor.has_more_before = page_info.has_more_before;
+            }
+            if page_info.newest_cursor.is_some() {
+                self.cursor.newest_cursor = page_info.newest_cursor;
+                self.cursor.after = page_info.next_after_cursor;
+                self.cursor.has_more_after = page_info.has_more_after;
+            }
+        } else {
+            self.cursor.before = page_info.next_before_cursor;
+            self.cursor.after = page_info.next_after_cursor;
+            self.cursor.oldest_cursor = page_info.oldest_cursor;
+            self.cursor.newest_cursor = page_info.newest_cursor;
+            self.cursor.has_more_before = page_info.has_more_before;
+            self.cursor.has_more_after = page_info.has_more_after;
+        }
+        self.cursor.loading_before = false;
+        self.cursor.loading_after = false;
+        self.refresh_search_matches();
+    }
+
+    /// Upserts a single message while keeping `(created_at, id)` ascending order and deduplication.
+    pub fn upsert_message(&mut self, msg: ChatMessage) {
+        if self.management.deleted_message_ids.contains(&msg.id) {
+            return;
+        }
+        if let Some(&idx) = self.index_by_id.get(&msg.id) {
+            let order_unchanged = self.messages[idx].created_at == msg.created_at;
+            self.messages[idx] = msg;
+            if order_unchanged {
+                self.refresh_search_matches();
+                return;
+            }
+        } else {
+            self.messages.push(msg);
+        }
+
+        self.messages.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.rebuild_index();
+        self.refresh_search_matches();
+    }
+
+    pub fn apply_stream_delta(&mut self, input: StreamDeltaInput) {
+        let entry = self
+            .active_streams
+            .entry(input.run_id.clone())
+            .or_insert_with(|| StreamingRunBuffer {
+                run_id: input.run_id,
+                task_id: input.task_id.clone(),
+                reply_to_message_id: input.reply_to_message_id.clone(),
+                state: "streaming".to_owned(),
+                accumulated_text: String::new(),
+                seen_chunk_ids: BTreeSet::new(),
+                last_seq: 0,
+                last_cursor: None,
+            });
+
+        if !entry.seen_chunk_ids.insert(input.chunk_id) {
+            return;
+        }
+        if entry.task_id.is_none() {
+            entry.task_id = input.task_id;
+        }
+        if entry.reply_to_message_id.is_none() {
+            entry.reply_to_message_id = input.reply_to_message_id;
+        }
+        entry.accumulated_text.push_str(&input.delta);
+        if input.seq > entry.last_seq {
+            entry.last_seq = input.seq;
+        }
+        if input.cursor.is_some() {
+            entry.last_cursor = input.cursor;
+        }
+    }
+
+    pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
+        let entry = self
+            .active_streams
+            .entry(run_id.clone())
+            .or_insert_with(|| StreamingRunBuffer {
+                run_id,
+                task_id: task_id.clone(),
+                reply_to_message_id: None,
+                state: state.clone(),
+                accumulated_text: String::new(),
+                seen_chunk_ids: BTreeSet::new(),
+                last_seq: 0,
+                last_cursor: None,
+            });
+        if entry.task_id.is_none() {
+            entry.task_id = task_id;
+        }
+        entry.state = state;
+    }
+
+    pub fn apply_message_final(&mut self, message: ChatMessage) {
+        if let Some(ref run_id) = message.run_id {
+            self.active_streams.remove(run_id);
+        }
+        self.upsert_message(message);
+    }
+
+    #[must_use]
+    pub fn can_submit_draft(&self, now_ms: u64) -> bool {
+        if self.ime_guard.should_suppress_enter_submit(now_ms) {
+            return false;
+        }
+        !self.draft_text.trim().is_empty() || !self.attachments.is_empty()
+    }
+
+    pub fn toggle_pin_message(&mut self, message_id: &str) {
+        if let Some(&idx) = self.index_by_id.get(message_id) {
+            let pinned = !self.messages[idx].pinned;
+            self.messages[idx].pinned = pinned;
+            if pinned {
+                self.management
+                    .pinned_message_ids
+                    .insert(message_id.to_owned());
+            } else {
+                self.management.pinned_message_ids.remove(message_id);
+            }
+        }
+    }
+
+    pub fn delete_message(&mut self, message_id: &str) {
+        self.management
+            .deleted_message_ids
+            .insert(message_id.to_owned());
+        self.management.pinned_message_ids.remove(message_id);
+        self.messages.retain(|m| m.id != message_id);
+        self.rebuild_index();
+        self.refresh_search_matches();
+    }
+
+    pub fn set_search_query(&mut self, query: String) {
+        self.management.search_query = query;
+        self.refresh_search_matches();
+    }
+
+    fn refresh_search_matches(&mut self) {
+        let q = self.management.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            self.management.search_matches.clear();
+            return;
+        }
+        self.management.search_matches = self
+            .messages
+            .iter()
+            .filter(|m| m.content.to_lowercase().contains(&q))
+            .map(|m| m.id.clone())
+            .collect();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index_by_id.clear();
+        for (idx, msg) in self.messages.iter().enumerate() {
+            self.index_by_id.insert(msg.id.clone(), idx);
+        }
+    }
+
+    pub fn purge(&mut self) {
+        self.channel_id = None;
+        self.thread_id = None;
+        self.messages.clear();
+        self.index_by_id.clear();
+        self.cursor = KeysetCursorState::default();
+        self.active_streams.clear();
+        self.draft_text.clear();
+        self.ime_guard = ImeCompositionGuard::default();
+        self.selected_model = None;
+        self.available_models.clear();
+        self.attachments.clear();
+        self.management = ChatManagementState::default();
+        self.virtualizer.purge();
+    }
+}
