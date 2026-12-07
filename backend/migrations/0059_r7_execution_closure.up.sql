@@ -128,11 +128,12 @@ BEGIN
     job_id := gen_random_uuid();
     INSERT INTO agent.memory_index_jobs (
       tenant_id, id, owner_user_id, task_id, memory_id, job_kind,
-      target_revision, target_source_epoch, restore_incarnation, embedding_model_version, status
+      target_revision, target_source_epoch, restore_incarnation, embedding_model_version, dedupe_key
     ) VALUES (
       p_tenant, job_id, p_owner, p_task, p_memory_id, 'upsert',
-      1, cur_epoch, cur_inc, p_model_version, 'queued'
-    );
+      1, cur_epoch, cur_inc, p_model_version,
+      left('upsert:' || p_memory_id::text || ':1:' || cur_epoch::text || ':' || cur_inc::text || ':' || p_model_version, 256)
+    ) ON CONFLICT (tenant_id, dedupe_key) DO NOTHING;
   END IF;
 
   RETURN QUERY SELECT p_memory_id, cur_epoch, true;
