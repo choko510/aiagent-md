@@ -2252,3 +2252,75 @@ class ModelGateway:
                         await res
                 except Exception:
                     pass
+
+    async def retrieve_owner_memory(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        query: str,
+        top_k: int = 5,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Owner-scoped pgvector semantic retrieval with canonical DB re-authorization and graceful keyword fallback (R6-A A-04)."""
+        allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
+        if not allowed:
+            return {"retrievalMode": "keyword_fallback", "usedKeywordFallback": True, "reason": reason, "items": []}
+        provider_name, model_version, _dims = config.configured_embedding_provider_and_model()
+        provider = self.embedding_providers.get(provider_name)
+        if provider is None:
+            return {
+                "retrievalMode": "keyword_fallback",
+                "usedKeywordFallback": True,
+                "reason": "EMBEDDING_PROVIDER_UNAVAILABLE",
+                "items": [],
+            }
+        try:
+            vec_res = await provider.embed(model_version, [query])
+            q_vec = list(vec_res.vectors[0]) if vec_res.vectors else []
+            if not q_vec:
+                return {
+                    "retrievalMode": "keyword_fallback",
+                    "usedKeywordFallback": True,
+                    "reason": "EMPTY_EMBEDDING",
+                    "items": [],
+                }
+            from psycopg.types.json import Jsonb as _Jsonb
+
+            with self.db.conn() as c:
+                rows = c.execute(
+                    "SELECT memory_id::text, task_id::text, revision, source_epoch, content_digest, score"
+                    " FROM agent.memory_semantic_candidates_owner(%s::uuid, %s::uuid, %s::uuid, %s, %s::jsonb, %s, %s::uuid)",
+                    (
+                        tenant_id,
+                        owner_user_id,
+                        workspace_id,
+                        model_version,
+                        _Jsonb(q_vec),
+                        max(1, min(top_k, 20)),
+                        task_id,
+                    ),
+                ).fetchall()
+            return {
+                "retrievalMode": "pgvector_semantic",
+                "usedKeywordFallback": False,
+                "reason": "OK",
+                "items": [
+                    {
+                        "memoryId": str(r["memory_id"]),
+                        "taskId": str(r["task_id"]),
+                        "revision": int(r["revision"]),
+                        "sourceEpoch": int(r["source_epoch"]),
+                        "score": round(float(r["score"]), 4),
+                    }
+                    for r in rows
+                ],
+            }
+        except Exception as exc:
+            return {
+                "retrievalMode": "keyword_fallback",
+                "usedKeywordFallback": True,
+                "reason": f"VECTOR_UNAVAILABLE:{type(exc).__name__}",
+                "items": [],
+            }

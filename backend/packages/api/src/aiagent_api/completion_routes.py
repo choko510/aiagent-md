@@ -600,6 +600,7 @@ def build_completion_router(
         )
         return {
             "usedKeywordFallback": fallback,
+            "retrievalMode": "keyword_fallback" if fallback else "pgvector_semantic",
             "items": [
                 {"entryId": i.entry_id, "key": i.key, "value": i.value, "score": i.score, "scope": i.scope.value}
                 for i in ranked

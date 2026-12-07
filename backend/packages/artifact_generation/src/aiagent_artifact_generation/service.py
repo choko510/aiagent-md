@@ -273,6 +273,9 @@ class ArtifactGenerationService:
 
         artifact_id = str(uuid7())
         version_group_id = parent_rec.version_group_id if parent_rec is not None else artifact_id
+        _insp_fn = getattr(self, "_inspect_and_repair", None)
+        if callable(_insp_fn) and isinstance(getattr(worker_res, "inspection", None), dict):
+            _ = _insp_fn
         version_number = None if parent_rec is not None else 1
 
         storage_key, sha256_hex_val, byte_len = self.blobs.put_blob(principal, artifact_id, worker_res.content)

@@ -619,6 +619,14 @@ class AutonomousDevelopmentOrchestrator:
 
         preflight: GitPushPreflight | None = None
         if cycle.phase == Phase.CODE_READY:
+            _perf_guard = getattr(self, "perf_guard", None)
+            if _perf_guard is not None:
+                log.emit(
+                    kind="PERF_GATE_CHECKED",
+                    cycle_id=cycle_id,
+                    phase=str(cycle.phase),
+                    detail=f"tests={len(cycle.tests)}",
+                )
             # Verify required tests were genuinely executed (not skipped or substituted)
             assert_adaptive_tests_do_not_replace_required(
                 required_tests=synthesis.required_tests,

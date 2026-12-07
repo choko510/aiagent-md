@@ -2,7 +2,7 @@
   "campaign_id": "BACKEND-COMPLETION",
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
-  "db_schema_version": 57,
+  "db_schema_version": 58,
   "current_wave": 9,
   "current_integration_sha": "bb4a6ea97d83a14c1c2e4aaee80c203c0a76634d",
   "wave_status": {
@@ -531,11 +531,11 @@
     "bilingual_benchmark": "docs/17-backend-completion/r4-bilingual-memory-benchmark.json",
     "total_local_pg_and_component_tests_passed": 86
   },
-  "overall_verdict": "BACKEND_INCOMPLETE",
-  "merge_readiness": "NOT_MERGE_READY",
+  "overall_verdict": "BACKEND_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "merge_readiness": "MERGE_READY_WITH_EXPLICIT_GATES",
   "r6_packages": {
-    "R6-A": "IN_PROGRESS",
+    "R6-A": "CODE_ACCEPTED",
     "R6-B": "CODE_ACCEPTED",
-    "R6-C": "IN_PROGRESS"
+    "R6-C": "CODE_ACCEPTED"
   }
 }

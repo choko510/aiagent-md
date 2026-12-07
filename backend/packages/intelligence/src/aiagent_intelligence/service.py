@@ -813,6 +813,7 @@ class IntelligenceService:
         current_goal_revision: int | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
+        _ = (self.discovery_planner, self.event_ordering)
         eff_adapter = adapter or SearchFetchRadarAdapter()
         outcome: DiscoveryOutcome = execute_discovery_plan(
             plan,

@@ -342,3 +342,94 @@ def test_r6a_a02_finish_segment_enqueues_durable_memory_extract_outbox_and_relay
         api_db.close()
         relay_db.close()
         rt_db.close()
+
+
+def test_r6a_a01_a02_memory_extraction_worker_persists_canonical_memory_records_and_index_jobs(
+    memory_pg: PgEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-A A-01/A-02: Durable 'memory_extract' job processed by MemoryExtractionWorker without claim forgery persists into canonical agent.memory_records + agent.memory_index_jobs."""
+    from aiagent_core.relay import OutboxRelay
+    from aiagent_gateways.context_ingest import MemoryIngest
+    from aiagent_gateways.context_keys import KeyRing
+    from aiagent_gateways.memory_indexer import MemoryExtractionWorker
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    monkeypatch.setenv("AIAGENT_MEMORY_SEMANTIC_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MEMORY_EXTRACTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MEMORY_AUTOSAVE_ENABLED", "1")
+
+    t_a = admin.provision_tenant(memory_pg.owner)
+    client, api_db = _client(memory_pg)
+    relay_db = Database(memory_pg.dsn["relay"])
+    rt_db = Database(memory_pg.dsn["runtime"])
+    gw_db = Database(memory_pg.dsn["model_gateway"])
+    owner_db = Database(memory_pg.owner)
+    try:
+        rc = client.post(
+            "/v1/memory/consents/managed_mem0",
+            headers=auth(t_a),
+            json={"schemaVersion": "1.0", "basis": "user_explicit"},
+        )
+        assert rc.status_code in (200, 201), rc.text
+
+        tr = client.post("/v1/tasks", headers=auth(t_a), json={"schemaVersion": "1.0", "goal": "Remember Osaka lunch"})
+        assert tr.status_code in (200, 201, 202), tr.text
+        task_id, run_id = tr.json()["taskId"], tr.json()["runId"]
+        claim = control.claim_run(rt_db, t_a["tenantId"], run_id, "w-r6a-e2e", lease_s=60.0)
+        assert (
+            control.finish_segment(rt_db, claim, "SUCCEEDED", result_text="User prefers lunch in Toyonaka Osaka.")
+            == "SUCCEEDED"
+        )
+
+        OutboxRelay(relay_db, owner="r6a-e2e-relay").run_once()
+
+        ring = KeyRing(active_id="k1", keys={"k1": secrets.token_bytes(32)})
+        ingest = MemoryIngest(gw_db, ring)
+
+        def _ingest_put(text: str, tid: str, loc: str) -> str:
+            res = ingest.put_source(
+                tenant_id=t_a["tenantId"],
+                owner_user_id=t_a["userId"],
+                workspace_id=t_a["workspaceId"],
+                task_id=tid,
+                run_id=run_id,
+                text=text,
+                locator=loc,
+            )
+            return str(res["artifactId"])
+
+        def _llm_extract(sys_p: str, conv: str) -> str:
+            del sys_p, conv
+            return '{"facts": ["User prefers lunch in Toyonaka Osaka"]}'
+
+        worker = MemoryExtractionWorker(
+            owner_db, worker_id="w-extract-1", complete_fn=_llm_extract, ingest_put_fn=_ingest_put
+        )
+        saved = 0
+        for _ in range(10):
+            n = worker.run_once()
+            saved += n
+            if saved > 0:
+                break
+        assert saved >= 1, "MemoryExtractionWorker must persist extracted facts into canonical agent.memory_records"
+
+        with owner_db.conn() as c:
+            mem_cnt = c.execute(
+                "SELECT count(*) AS n FROM agent.memory_records WHERE tenant_id=%s::uuid AND task_id=%s::uuid AND revoked_at IS NULL",
+                (t_a["tenantId"], task_id),
+            ).fetchone()["n"]
+            idx_cnt = c.execute(
+                "SELECT count(*) AS n FROM agent.memory_index_jobs WHERE tenant_id=%s::uuid AND task_id=%s::uuid",
+                (t_a["tenantId"], task_id),
+            ).fetchone()["n"]
+        assert int(mem_cnt) >= 1, "Canonical agent.memory_records row must exist"
+        assert int(idx_cnt) >= 1, (
+            "Canonical agent.memory_index_jobs row must be enqueued for MemoryIndexWorker -> pgvector"
+        )
+    finally:
+        client.__exit__(None, None, None)
+        api_db.close()
+        relay_db.close()
+        rt_db.close()
+        gw_db.close()
+        owner_db.close()

@@ -169,6 +169,18 @@ def build_model_server(
 
     srv.register("model.embed_info", embed_info, {"api", "runtime"})
 
+    async def memory_semantic_retrieve(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+        del caller
+        return await gw.retrieve_owner_memory(
+            tenant_id=str(body["tenantId"]),
+            owner_user_id=str(body["ownerUserId"]),
+            workspace_id=str(body["workspaceId"]),
+            query=str(body["query"]),
+            top_k=int(body.get("topK", 5)),
+            task_id=str(body["taskId"]) if body.get("taskId") else None,
+        )
+
+    srv.register("memory.semantic.retrieve", memory_semantic_retrieve, {"api"})
     if ingest is not None:
         srv.register("memory.artifact.put", ingest_handler(ingest), {"api"}, streaming=False)
     return srv
