@@ -4,6 +4,8 @@
 -- R7-03: Enforce workspace_id isolation in agent.memory_semantic_candidates_owner and add authorized
 --        owner ciphertext reader for real decrypted keyword fallback on embedding/pgvector failure.
 
+GRANT USAGE ON SCHEMA queue TO aiagent_model_gateway;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA queue TO aiagent_model_gateway;
 GRANT SELECT, UPDATE ON queue.jobs, queue.queues TO aiagent_model_gateway;
 GRANT SELECT, INSERT ON queue.job_attempts, queue.dead_letters TO aiagent_model_gateway;
 

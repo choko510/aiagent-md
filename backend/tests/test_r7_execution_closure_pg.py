@@ -145,8 +145,8 @@ def test_r7_03_cross_workspace_isolation_and_real_keyword_fallback(
         ws_b = str(uuid7())
         with owner_db.tx() as c:
             c.execute(
-                "INSERT INTO agent.workspaces(tenant_id, id, name) VALUES (%s::uuid, %s::uuid, 'ws-b')",
-                (t_a["tenantId"], ws_b),
+                "INSERT INTO agent.workspaces(tenant_id, id, owner_user_id) VALUES (%s::uuid, %s::uuid, %s::uuid)",
+                (t_a["tenantId"], ws_b, t_a["userId"]),
             )
 
         # Owning workspace A sees the authorized ciphertext
@@ -295,7 +295,7 @@ def test_r7_07_learned_browser_actions_pg_and_skill_unverified_rejected(memory_p
     t_a = admin.provision_tenant(memory_pg.owner)
     rt_db = Database(memory_pg.dsn["runtime"])
     try:
-        svc = BrowserSessionService(worker=None)  # type: ignore[arg-type]
+        svc = BrowserSessionService.__new__(BrowserSessionService)
         with rt_db.tx() as c:
             aid = svc.save_learned_action_pg(
                 c,

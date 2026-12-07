@@ -4,3 +4,5 @@ DROP FUNCTION IF EXISTS agent.memory_extract_fetch_run_context(uuid, uuid, uuid,
 
 REVOKE SELECT, INSERT ON queue.job_attempts, queue.dead_letters FROM aiagent_model_gateway;
 REVOKE SELECT, UPDATE ON queue.jobs, queue.queues FROM aiagent_model_gateway;
+REVOKE USAGE, SELECT ON ALL SEQUENCES IN SCHEMA queue FROM aiagent_model_gateway;
+REVOKE USAGE ON SCHEMA queue FROM aiagent_model_gateway;
