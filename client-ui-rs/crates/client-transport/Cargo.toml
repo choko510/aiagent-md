@@ -4,7 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Allows plaintext http:// strictly for loopback addresses (127.0.0.1, localhost, [::1])
+# in debug/test builds. Forbidden in release builds via compile_error!.
+allow-loopback-http = []
+
 [dependencies]
 client-ui-model = { path = "../client-ui-model" }
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "http2", "charset"] }
+
+[dev-dependencies]
+client-transport = { path = ".", features = ["allow-loopback-http"] }
