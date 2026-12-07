@@ -15,11 +15,13 @@ Security invariants:
 """
 
 import asyncio
+import base64
+import hashlib
 import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Protocol
 
 from aiagent_automation.change_adapters import redact_source_url
@@ -308,6 +310,81 @@ def _message_dto(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _encode_stream_cursor(created_at: datetime, model_attempt_id: str, seq: int) -> str:
+    raw = json.dumps(
+        [created_at.astimezone(UTC).isoformat(), str(model_attempt_id), int(seq)],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_stream_cursor(raw_cursor: str) -> tuple[datetime, str, int]:
+    s = raw_cursor.strip()
+    if not s or len(s) > 256:
+        raise UiSpacesError("INVALID_STREAM_CURSOR", 422)
+    try:
+        pad = "=" * (-len(s) % 4)
+        parsed = json.loads(base64.urlsafe_b64decode(s + pad).decode("utf-8"))
+        if not isinstance(parsed, list) or len(parsed) != 3:
+            raise ValueError("cursor tuple length")
+        raw_ts, raw_attempt, raw_seq = parsed
+        if (
+            not isinstance(raw_ts, str)
+            or not isinstance(raw_attempt, str)
+            or not (1 <= len(raw_attempt) <= 128)
+            or isinstance(raw_seq, bool)
+            or not isinstance(raw_seq, int)
+        ):
+            raise ValueError("cursor field types")
+        ts = datetime.fromisoformat(raw_ts)
+        ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UiSpacesError("INVALID_STREAM_CURSOR", 422) from exc
+    return ts, raw_attempt, int(raw_seq)
+
+
+def _canonical_message_request_sha256(
+    *,
+    thread_id: str | None,
+    role: str,
+    content: str,
+    artifact_ids: list[str],
+    ui_surface: dict[str, Any] | None,
+    dispatch_task: bool,
+    profile: str,
+    selected_model: str | None,
+) -> str:
+    payload = {
+        "threadId": thread_id,
+        "role": role,
+        "content": content,
+        "artifactIds": [a.lower() for a in artifact_ids],
+        "uiSurface": ui_surface,
+        "dispatchTask": bool(dispatch_task),
+        "profile": profile,
+        "model": selected_model,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _message_dto_matches_request(
+    existing: dict[str, Any],
+    *,
+    thread_id: str | None,
+    role: str,
+    content: str,
+    artifact_ids: list[str],
+    ui_surface: dict[str, Any] | None,
+) -> bool:
+    if existing["content"] != content or existing["threadId"] != thread_id or existing["role"] != role:
+        return False
+    ex_arts = [str(x).lower() for x in (existing.get("artifactIds") or [])]
+    if ex_arts != [a.lower() for a in artifact_ids]:
+        return False
+    return (existing.get("uiSurface") or None) == (ui_surface or None)
+
+
 def _format_attached_artifacts_note(arts: list[dict[str, str]]) -> str:
     if not arts:
         return ""
@@ -482,6 +559,9 @@ class UiSpacesStore(Protocol):
     def ensure_thread_scope(self, s: Scope, thread_id: str) -> dict[str, Any]: ...
     def verify_artifacts_owned(self, s: Scope, artifact_ids: list[str]) -> list[dict[str, str]]: ...
     def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None: ...
+    def find_message_by_idempotency_hash(
+        self, s: Scope, channel_id: str, idempotency_key: str
+    ) -> tuple[dict[str, Any], str | None] | None: ...
     def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]: ...
     def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]: ...
     def create_message(
@@ -502,6 +582,7 @@ class UiSpacesStore(Protocol):
         dispatch_task: bool = False,
         profile: str = "default",
         selected_model: str | None = None,
+        request_hash: str | None = None,
     ) -> tuple[dict[str, Any], bool]: ...
 
     def list_threads(self, s: Scope, channel_id: str) -> list[dict[str, Any]]: ...
@@ -518,6 +599,7 @@ class UiSpacesStore(Protocol):
         thread_id: str | None = None,
         task_id: str | None = None,
         after_seq: int = 0,
+        after_cursor: str | None = None,
     ) -> dict[str, Any]: ...
 
     def list_notes(
@@ -1214,11 +1296,22 @@ class PostgresUiSpacesStore:
                 reconciled = True
             else:
                 chunk_rows = c.execute(
-                    "SELECT text_delta FROM agent.run_stream_chunks"
-                    " WHERE tenant_id=%s AND run_id=%s ORDER BY created_at ASC, seq ASC",
+                    "SELECT model_attempt_id, seq, text_delta, created_at FROM agent.run_stream_chunks"
+                    " WHERE tenant_id=%s AND run_id=%s"
+                    " ORDER BY created_at ASC, model_attempt_id ASC, seq ASC",
                     (s.tenant_id, rid),
                 ).fetchall()
                 provisional = redact_secrets("".join(str(ch["text_delta"]) for ch in chunk_rows))
+                chunk_ids = [f"{ch['model_attempt_id']}:{int(ch['seq'])}" for ch in chunk_rows]
+                next_cursor = (
+                    _encode_stream_cursor(
+                        chunk_rows[-1]["created_at"],
+                        str(chunk_rows[-1]["model_attempt_id"]),
+                        int(chunk_rows[-1]["seq"]),
+                    )
+                    if chunk_rows
+                    else None
+                )
                 active_runs.append(
                     {
                         "runId": rid,
@@ -1226,11 +1319,15 @@ class PostgresUiSpacesStore:
                         "replyToMessageId": str(u_row["id"]),
                         "status": status,
                         "provisionalContent": provisional,
+                        "chunkIds": chunk_ids,
+                        "nextCursor": next_cursor,
                     }
                 )
         return reconciled, active_runs
 
-    def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None:
+    def find_message_by_idempotency_hash(
+        self, s: Scope, channel_id: str, idempotency_key: str
+    ) -> tuple[dict[str, Any], str | None] | None:
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
             row = c.execute(
@@ -1239,7 +1336,19 @@ class PostgresUiSpacesStore:
                 " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND idempotency_key=%s",
                 (s.tenant_id, s.user_id, s.workspace_id, channel_id, idempotency_key),
             ).fetchone()
-            return _message_dto(row) if row is not None else None
+            if row is None:
+                return None
+            idem_row = c.execute(
+                "SELECT request_sha256 FROM agent.api_idempotency"
+                " WHERE tenant_id=%s AND actor_user_id=%s AND operation_name='ui_channel_message' AND operation_key=%s",
+                (s.tenant_id, s.user_id, f"{channel_id}:{idempotency_key}"),
+            ).fetchone()
+            stored_hash = str(idem_row["request_sha256"]) if idem_row is not None else None
+            return _message_dto(row), stored_hash
+
+    def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        found = self.find_message_by_idempotency_hash(s, channel_id, idempotency_key)
+        return found[0] if found is not None else None
 
     def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]:
         bounded = max(1, min(limit, 500))
@@ -1286,9 +1395,20 @@ class PostgresUiSpacesStore:
         dispatch_task: bool = False,
         profile: str = "default",
         selected_model: str | None = None,
+        request_hash: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         if dispatch_task and profile not in commands.DEFAULT_MODELS:
             raise UiSpacesError("UNKNOWN_PROFILE", 422)
+        eff_hash = request_hash or _canonical_message_request_sha256(
+            thread_id=thread_id,
+            role=role,
+            content=content,
+            artifact_ids=artifact_ids,
+            ui_surface=ui_surface,
+            dispatch_task=dispatch_task,
+            profile=profile,
+            selected_model=selected_model,
+        )
         msg_id = uuid7()
         try:
             with self._begin_owner_tx(s) as c:
@@ -1321,10 +1441,23 @@ class PostgresUiSpacesStore:
                         (s.tenant_id, s.user_id, channel_id, idempotency_key),
                     ).fetchone()
                     if existing is not None:
-                        ex_tid = str(existing["thread_id"]) if existing.get("thread_id") else None
-                        if str(existing["content"]) != content or ex_tid != thread_id or str(existing["role"]) != role:
+                        existing_dto = _message_dto(existing)
+                        idem_row = c.execute(
+                            "SELECT request_sha256 FROM agent.api_idempotency"
+                            " WHERE tenant_id=%s AND actor_user_id=%s"
+                            " AND operation_name='ui_channel_message' AND operation_key=%s",
+                            (s.tenant_id, s.user_id, f"{channel_id}:{idempotency_key}"),
+                        ).fetchone()
+                        if not _message_dto_matches_request(
+                            existing_dto,
+                            thread_id=thread_id,
+                            role=role,
+                            content=content,
+                            artifact_ids=artifact_ids,
+                            ui_surface=ui_surface,
+                        ) or (idem_row is not None and str(idem_row["request_sha256"]) != eff_hash):
                             raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
-                        return _message_dto(existing), True
+                        return existing_dto, True
 
                 art_meta = self._verify_and_describe_artifacts_tx(c, s, artifact_ids)
                 if dispatch_task:
@@ -1398,19 +1531,32 @@ class PostgresUiSpacesStore:
                     "UPDATE agent.ui_channels SET updated_at=now() WHERE id=%s AND tenant_id=%s",
                     (channel_id, s.tenant_id),
                 )
+                if idempotency_key is not None:
+                    c.execute(
+                        "INSERT INTO agent.api_idempotency"
+                        " (tenant_id, actor_user_id, operation_name, operation_key, request_sha256,"
+                        "  response_http_status, completed_at, expires_at)"
+                        " VALUES (%s,%s,'ui_channel_message',%s,%s,201,now(),now() + interval '30 days')"
+                        " ON CONFLICT (tenant_id, actor_user_id, operation_name, operation_key) DO NOTHING",
+                        (s.tenant_id, s.user_id, f"{channel_id}:{idempotency_key}", eff_hash),
+                    )
                 assert row is not None
                 return _message_dto(row), False
         except IntegrityError:
             if idempotency_key is None:
                 raise
-            existing_dto = self.find_message_by_idempotency(s, channel_id, idempotency_key)
-            if existing_dto is None:
+            found = self.find_message_by_idempotency_hash(s, channel_id, idempotency_key)
+            if found is None:
                 raise
-            if (
-                existing_dto["content"] != content
-                or existing_dto["threadId"] != thread_id
-                or existing_dto["role"] != role
-            ):
+            existing_dto, stored_hash = found
+            if not _message_dto_matches_request(
+                existing_dto,
+                thread_id=thread_id,
+                role=role,
+                content=content,
+                artifact_ids=artifact_ids,
+                ui_surface=ui_surface,
+            ) or (stored_hash is not None and stored_hash != eff_hash):
                 raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409) from None
             return existing_dto, True
 
@@ -1508,7 +1654,16 @@ class PostgresUiSpacesStore:
         thread_id: str | None = None,
         task_id: str | None = None,
         after_seq: int = 0,
+        after_cursor: str | None = None,
     ) -> dict[str, Any]:
+        decoded_cursor: tuple[datetime, str, int] | None = None
+        if after_cursor is not None and after_cursor.strip():
+            c_ts, c_attempt, c_seq = _decode_stream_cursor(after_cursor)
+            try:
+                c_attempt_uuid = str(uuid.UUID(c_attempt)).lower()
+            except ValueError as exc:
+                raise UiSpacesError("INVALID_STREAM_CURSOR", 422) from exc
+            decoded_cursor = (c_ts, c_attempt_uuid, c_seq)
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
             ch = c.execute(
@@ -1570,28 +1725,45 @@ class PostgresUiSpacesStore:
                 for r in run_rows
             }
 
-            chunk_rows = c.execute(
-                "SELECT numbered.run_id, numbered.stream_seq, numbered.text_delta"
-                " FROM ("
-                "   SELECT run_id, text_delta,"
-                "          ROW_NUMBER() OVER (ORDER BY created_at ASC, run_id ASC, seq ASC) AS stream_seq"
-                "   FROM agent.run_stream_chunks"
-                "   WHERE tenant_id=%s AND run_id = ANY(%s::uuid[])"
-                " ) numbered"
-                " WHERE numbered.stream_seq > %s"
-                " ORDER BY numbered.stream_seq ASC",
-                (s.tenant_id, run_ids, after_seq),
-            ).fetchall()
+            if decoded_cursor is not None:
+                chunk_rows = c.execute(
+                    "SELECT run_id, model_attempt_id, seq, text_delta, created_at"
+                    " FROM agent.run_stream_chunks"
+                    " WHERE tenant_id=%s AND run_id = ANY(%s::uuid[])"
+                    " AND (created_at, model_attempt_id, seq) > (%s::timestamptz, %s::uuid, %s)"
+                    " ORDER BY created_at ASC, model_attempt_id ASC, seq ASC",
+                    (s.tenant_id, run_ids, decoded_cursor[0], decoded_cursor[1], decoded_cursor[2]),
+                ).fetchall()
+            elif after_seq > 0:
+                chunk_rows = c.execute(
+                    "SELECT run_id, model_attempt_id, seq, text_delta, created_at"
+                    " FROM agent.run_stream_chunks"
+                    " WHERE tenant_id=%s AND run_id = ANY(%s::uuid[]) AND seq > %s"
+                    " ORDER BY created_at ASC, model_attempt_id ASC, seq ASC",
+                    (s.tenant_id, run_ids, after_seq),
+                ).fetchall()
+            else:
+                chunk_rows = c.execute(
+                    "SELECT run_id, model_attempt_id, seq, text_delta, created_at"
+                    " FROM agent.run_stream_chunks"
+                    " WHERE tenant_id=%s AND run_id = ANY(%s::uuid[])"
+                    " ORDER BY created_at ASC, model_attempt_id ASC, seq ASC",
+                    (s.tenant_id, run_ids),
+                ).fetchall()
             deltas: list[dict[str, Any]] = []
             for ch_row in chunk_rows:
                 rid = str(ch_row["run_id"])
+                attempt_id = str(ch_row["model_attempt_id"])
+                seq_val = int(ch_row["seq"])
                 u_row = user_by_run.get(rid)
                 deltas.append(
                     {
                         "runId": rid,
                         "taskId": str(u_row["task_id"]) if u_row and u_row.get("task_id") else None,
                         "replyToMessageId": str(u_row["id"]) if u_row else None,
-                        "seq": int(ch_row["stream_seq"]),
+                        "chunkId": f"{attempt_id}:{seq_val}",
+                        "cursor": _encode_stream_cursor(ch_row["created_at"], attempt_id, seq_val),
+                        "seq": seq_val,
                         "delta": redact_secrets(str(ch_row["text_delta"])),
                     }
                 )
@@ -2383,6 +2555,34 @@ class InMemoryUiSpacesStore:
         self.watches: list[dict[str, Any]] = []
         self.artifacts: list[dict[str, Any]] = []
         self.stream_chunks: dict[str, list[dict[str, Any]]] = {}
+        self._idem_msg_hashes: dict[tuple[str, str, str, str], str] = {}
+        self._chunk_ts: dict[tuple[str, str, int], datetime] = {}
+        self._last_chunk_ts: datetime | None = None
+
+    def _ordered_chunks_for_run(self, rid: str) -> list[tuple[datetime, str, int, dict[str, Any]]]:
+        ordered: list[tuple[datetime, str, int, dict[str, Any]]] = []
+        for idx, ch in enumerate(self.stream_chunks.get(rid, [])):
+            attempt_id = str(ch.get("model_attempt_id") or rid)
+            seq_val = int(ch.get("seq", idx))
+            raw_ts = ch.get("created_at")
+            if isinstance(raw_ts, datetime):
+                ts = raw_ts.astimezone(UTC)
+            elif isinstance(raw_ts, str):
+                ts = parse_utc_iso(raw_ts)
+            else:
+                key = (rid, attempt_id, seq_val)
+                cached = self._chunk_ts.get(key)
+                if cached is None:
+                    now = _now_utc()
+                    if self._last_chunk_ts is not None and now <= self._last_chunk_ts:
+                        now = self._last_chunk_ts + timedelta(microseconds=1)
+                    self._last_chunk_ts = now
+                    self._chunk_ts[key] = now
+                    cached = now
+                ts = cached
+            ordered.append((ts, attempt_id, seq_val, ch))
+        ordered.sort(key=lambda item: (item[0], item[1], item[2]))
+        return ordered
 
     @staticmethod
     def _owned(row: dict[str, Any], s: Scope) -> bool:
@@ -2791,11 +2991,18 @@ class InMemoryUiSpacesStore:
             raise UiSpacesError("NOT_FOUND", 404)
         return dict(th)
 
-    def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None:
+    def find_message_by_idempotency_hash(
+        self, s: Scope, channel_id: str, idempotency_key: str
+    ) -> tuple[dict[str, Any], str | None] | None:
         for m in self.messages.values():
             if self._owned(m, s) and m["channel_id"] == channel_id and m.get("idempotency_key") == idempotency_key:
-                return _message_dto(m)
+                stored_hash = self._idem_msg_hashes.get((s.tenant_id, s.user_id, channel_id, idempotency_key))
+                return _message_dto(m), stored_hash
         return None
+
+    def find_message_by_idempotency(self, s: Scope, channel_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        found = self.find_message_by_idempotency_hash(s, channel_id, idempotency_key)
+        return found[0] if found is not None else None
 
     def verify_artifacts_owned(self, s: Scope, artifact_ids: list[str]) -> list[dict[str, str]]:
         if not artifact_ids:
@@ -2894,8 +3101,14 @@ class InMemoryUiSpacesStore:
                         "updated_at": now,
                     }
             else:
-                chunks = self.stream_chunks.get(rid, [])
-                provisional = redact_secrets("".join(str(ch.get("text_delta", "")) for ch in chunks))
+                ordered_chunks = self._ordered_chunks_for_run(rid)
+                provisional = redact_secrets("".join(str(ch.get("text_delta", "")) for _, _, _, ch in ordered_chunks))
+                chunk_ids = [f"{attempt_id}:{seq_val}" for _, attempt_id, seq_val, _ in ordered_chunks]
+                next_cursor = (
+                    _encode_stream_cursor(ordered_chunks[-1][0], ordered_chunks[-1][1], ordered_chunks[-1][2])
+                    if ordered_chunks
+                    else None
+                )
                 active_runs.append(
                     {
                         "runId": rid,
@@ -2903,6 +3116,8 @@ class InMemoryUiSpacesStore:
                         "replyToMessageId": str(u_row["id"]),
                         "status": status,
                         "provisionalContent": provisional,
+                        "chunkIds": chunk_ids,
+                        "nextCursor": next_cursor,
                     }
                 )
         return active_runs
@@ -2946,8 +3161,18 @@ class InMemoryUiSpacesStore:
         dispatch_task: bool = False,
         profile: str = "default",
         selected_model: str | None = None,
+        request_hash: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        del dispatch_task, profile, selected_model
+        eff_hash = request_hash or _canonical_message_request_sha256(
+            thread_id=thread_id,
+            role=role,
+            content=content,
+            artifact_ids=artifact_ids,
+            ui_surface=ui_surface,
+            dispatch_task=dispatch_task,
+            profile=profile,
+            selected_model=selected_model,
+        )
         ch = self.ensure_channel_scope(s, channel_id)
         if thread_id is not None:
             th = self.ensure_thread_scope(s, thread_id)
@@ -2961,9 +3186,18 @@ class InMemoryUiSpacesStore:
                     and existing["channel_id"] == channel_id
                     and existing.get("idempotency_key") == idempotency_key
                 ):
-                    if existing["content"] != content or existing["thread_id"] != thread_id or existing["role"] != role:
+                    existing_dto = _message_dto(existing)
+                    stored_hash = self._idem_msg_hashes.get((s.tenant_id, s.user_id, channel_id, idempotency_key))
+                    if not _message_dto_matches_request(
+                        existing_dto,
+                        thread_id=thread_id,
+                        role=role,
+                        content=content,
+                        artifact_ids=artifact_ids,
+                        ui_surface=ui_surface,
+                    ) or (stored_hash is not None and stored_hash != eff_hash):
                         raise UiSpacesError("IDEMPOTENCY_KEY_REUSED", 409)
-                    return _message_dto(existing), True
+                    return existing_dto, True
         self.verify_artifacts_owned(s, artifact_ids)
         now = _now_utc()
         msg_id = uuid7()
@@ -2989,6 +3223,8 @@ class InMemoryUiSpacesStore:
             "updated_at": now,
         }
         self.messages[msg_id] = row
+        if idempotency_key is not None:
+            self._idem_msg_hashes[(s.tenant_id, s.user_id, channel_id, idempotency_key)] = eff_hash
         self.spaces[ch["space_id"]]["updated_at"] = now
         self.channels[channel_id]["updated_at"] = now
         return _message_dto(row), False
@@ -3044,7 +3280,11 @@ class InMemoryUiSpacesStore:
         thread_id: str | None = None,
         task_id: str | None = None,
         after_seq: int = 0,
+        after_cursor: str | None = None,
     ) -> dict[str, Any]:
+        decoded_cursor: tuple[datetime, str, int] | None = None
+        if after_cursor is not None and after_cursor.strip():
+            decoded_cursor = _decode_stream_cursor(after_cursor)
         self.ensure_channel_scope(s, channel_id)
         if thread_id is not None:
             th = self.ensure_thread_scope(s, thread_id)
@@ -3084,22 +3324,31 @@ class InMemoryUiSpacesStore:
                 "taskId": str(u_row.get("task_id") or (t["id"] if t else "")),
                 "state": str(t.get("run_state") or t.get("status_code") or "RUNNING") if t else "RUNNING",
             }
-        deltas: list[dict[str, Any]] = []
-        seq_counter = 0
+        all_chunks: list[tuple[datetime, str, int, str, dict[str, Any]]] = []
         for rid in sorted(set(run_ids)):
+            for ts, attempt_id, seq_val, ch in self._ordered_chunks_for_run(rid):
+                all_chunks.append((ts, attempt_id, seq_val, rid, ch))
+        all_chunks.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        deltas: list[dict[str, Any]] = []
+        for ts, attempt_id, seq_val, rid, ch in all_chunks:
+            if decoded_cursor is not None:
+                if (ts, attempt_id, seq_val) <= decoded_cursor:
+                    continue
+            elif after_seq > 0 and seq_val <= after_seq:
+                continue
             u_row = user_by_run[rid]
-            for ch in self.stream_chunks.get(rid, []):
-                seq_counter += 1
-                if seq_counter > after_seq:
-                    deltas.append(
-                        {
-                            "runId": rid,
-                            "taskId": str(u_row["task_id"]) if u_row.get("task_id") else None,
-                            "replyToMessageId": str(u_row["id"]),
-                            "seq": seq_counter,
-                            "delta": redact_secrets(str(ch.get("text_delta", ""))),
-                        }
-                    )
+            deltas.append(
+                {
+                    "runId": rid,
+                    "taskId": str(u_row["task_id"]) if u_row.get("task_id") else None,
+                    "replyToMessageId": str(u_row["id"]),
+                    "chunkId": f"{attempt_id}:{seq_val}",
+                    "cursor": _encode_stream_cursor(ts, attempt_id, seq_val),
+                    "seq": seq_val,
+                    "delta": redact_secrets(str(ch.get("text_delta", ""))),
+                }
+            )
         final_rows = [
             m
             for m in self.messages.values()
@@ -3590,18 +3839,37 @@ def build_ui_spaces_router(
         if thread_id is not None:
             await asyncio.to_thread(_run_store, lambda: st.ensure_thread_scope(s, thread_id))
 
-        if idem_key is not None:
-            existing = await asyncio.to_thread(
-                _run_store, lambda: st.find_message_by_idempotency(s, channel_id, idem_key)
-            )
-            if existing is not None:
-                if existing["content"] != content or existing["threadId"] != thread_id or existing["role"] != role:
-                    raise HTTPException(409, detail={"error": "IDEMPOTENCY_KEY_REUSED"})
-                return {"schemaVersion": "1.0", "message": existing, "replayed": True, "taskDispatchError": None}
-
         selected_model: str | None = None
         if raw_model is not None:
             selected_model = await validate_requested_model(raw_model, s.tenant_id, provider=model_catalog_provider)
+
+        req_hash = _canonical_message_request_sha256(
+            thread_id=thread_id,
+            role=role,
+            content=content,
+            artifact_ids=artifact_ids,
+            ui_surface=validated_surface,
+            dispatch_task=dispatch_task,
+            profile=profile,
+            selected_model=selected_model,
+        )
+
+        if idem_key is not None:
+            existing_pair = await asyncio.to_thread(
+                _run_store, lambda: st.find_message_by_idempotency_hash(s, channel_id, idem_key)
+            )
+            if existing_pair is not None:
+                existing, stored_hash = existing_pair
+                if not _message_dto_matches_request(
+                    existing,
+                    thread_id=thread_id,
+                    role=role,
+                    content=content,
+                    artifact_ids=artifact_ids,
+                    ui_surface=validated_surface,
+                ) or (stored_hash is not None and stored_hash != req_hash):
+                    raise HTTPException(409, detail={"error": "IDEMPOTENCY_KEY_REUSED"})
+                return {"schemaVersion": "1.0", "message": existing, "replayed": True, "taskDispatchError": None}
 
         if dispatch_task:
             if not content:
@@ -3624,6 +3892,7 @@ def build_ui_spaces_router(
                     dispatch_task=True,
                     profile=profile,
                     selected_model=selected_model,
+                    request_hash=req_hash,
                 ),
             )
             return {
@@ -3666,6 +3935,7 @@ def build_ui_spaces_router(
                 idempotency_key=idem_key,
                 task_id=task_id,
                 run_id=run_id,
+                request_hash=req_hash,
             ),
         )
         return {
@@ -3988,6 +4258,16 @@ def build_ui_spaces_router(
             raise _to_http_exception(exc) from None
 
         st = _store()
+        studio_req_hash = _canonical_message_request_sha256(
+            thread_id=thid,
+            role="assistant",
+            content=content,
+            artifact_ids=[],
+            ui_surface=validated_surface,
+            dispatch_task=False,
+            profile="default",
+            selected_model=None,
+        )
         msg_dto, replayed = await asyncio.to_thread(
             _run_store,
             lambda: st.create_message(
@@ -4000,6 +4280,7 @@ def build_ui_spaces_router(
                 ui_surface=validated_surface,
                 idempotency_key=idem_key,
                 delivery_status="final",
+                request_hash=studio_req_hash,
             ),
         )
         return {"schemaVersion": "1.0", "message": msg_dto, "replayed": replayed}
@@ -4012,6 +4293,7 @@ def build_ui_spaces_router(
         threadId: str | None = None,
         taskId: str | None = None,
         afterSeq: int = 0,
+        afterCursor: str | None = None,
         follow: bool = True,
         maxPolls: int = 40,
         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
@@ -4020,36 +4302,61 @@ def build_ui_spaces_router(
             chid = _parse_uuid(channel_id, not_found_on_path=True)
             thid = _parse_optional_uuid(threadId, field_name="threadId")
             tid = _parse_optional_uuid(taskId, field_name="taskId")
+            poll_cap = max(1, min(maxPolls, 120))
+            start_seq = max(0, afterSeq)
+            start_cursor: str | None = None
+            if afterCursor is not None and afterCursor.strip():
+                _decode_stream_cursor(afterCursor)
+                start_cursor = afterCursor.strip()
+            elif last_event_id is not None and last_event_id.strip():
+                stripped_id = last_event_id.strip()
+                if stripped_id.isdigit():
+                    start_seq = max(start_seq, int(stripped_id))
+                else:
+                    _decode_stream_cursor(stripped_id)
+                    start_cursor = stripped_id
         except UiSpacesError as exc:
             raise _to_http_exception(exc) from None
-
-        poll_cap = max(1, min(maxPolls, 120))
-        start_seq = max(0, afterSeq)
-        if last_event_id and last_event_id.strip().isdigit():
-            start_seq = max(start_seq, int(last_event_id.strip()))
 
         st = _store()
         initial_snap = await asyncio.to_thread(
             _run_store,
-            lambda: st.poll_channel_stream(s, chid, thread_id=thid, task_id=tid, after_seq=start_seq),
+            lambda: st.poll_channel_stream(
+                s,
+                chid,
+                thread_id=thid,
+                task_id=tid,
+                after_seq=start_seq,
+                after_cursor=start_cursor,
+            ),
         )
 
-        def _poll_next(cur_seq: int) -> dict[str, Any]:
+        def _poll_next() -> dict[str, Any]:
             res: dict[str, Any] = _run_store(
-                lambda: st.poll_channel_stream(s, chid, thread_id=thid, task_id=tid, after_seq=cur_seq)
+                lambda: st.poll_channel_stream(
+                    s,
+                    chid,
+                    thread_id=thid,
+                    task_id=tid,
+                    after_seq=start_seq,
+                    after_cursor=start_cursor,
+                )
             )
             return res
 
         async def _sse() -> AsyncIterator[str]:
-            cursor = start_seq
             snap = initial_snap
             polls = 0
+            emitted_chunk_ids: set[str] = set()
             emitted_states: dict[str, str] = {}
             emitted_finals: set[str] = set()
             while True:
                 for d in snap["deltas"]:
-                    cursor = max(cursor, int(d["seq"]))
-                    yield f"id: {d['seq']}\nevent: message.delta\ndata: {json.dumps(d, ensure_ascii=False)}\n\n"
+                    cid = str(d["chunkId"])
+                    if cid in emitted_chunk_ids:
+                        continue
+                    emitted_chunk_ids.add(cid)
+                    yield f"id: {d['cursor']}\nevent: message.delta\ndata: {json.dumps(d, ensure_ascii=False)}\n\n"
                 for rid, st_obj in snap["states"].items():
                     if emitted_states.get(rid) != st_obj["state"]:
                         emitted_states[rid] = st_obj["state"]
@@ -4065,7 +4372,7 @@ def build_ui_spaces_router(
                 if await request.is_disconnected():
                     break
                 await asyncio.sleep(0.2)
-                snap = await asyncio.to_thread(_poll_next, cursor)
+                snap = await asyncio.to_thread(_poll_next)
 
         return StreamingResponse(
             _sse(),

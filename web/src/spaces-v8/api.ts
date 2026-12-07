@@ -168,6 +168,8 @@ export type ChannelStreamDeltaEvent = {
   runId: string;
   taskId: string | null;
   replyToMessageId: string | null;
+  chunkId: string;
+  cursor: string;
   seq: number;
   delta: string;
 };
@@ -184,6 +186,7 @@ export async function streamChannelMessages(
     threadId?: string | null;
     taskId?: string | null;
     afterSeq?: number;
+    afterCursor?: string | null;
     follow?: boolean;
     maxPolls?: number;
     signal?: AbortSignal;
@@ -191,17 +194,30 @@ export async function streamChannelMessages(
     onState?: (ev: ChannelStreamRunStateEvent) => void;
     onFinal?: (message: UiMessageDto) => void;
   },
-): Promise<{ lastSeq: number; sawFinal: boolean; unauthorized: boolean }> {
+): Promise<{
+  lastSeq: number;
+  lastCursor: string | null;
+  sawFinal: boolean;
+  finalRunIds: string[];
+  unauthorized: boolean;
+}> {
   const qs = new URLSearchParams();
   if (opts.threadId) qs.set("threadId", opts.threadId);
   if (opts.taskId) qs.set("taskId", opts.taskId);
   const startSeq = Math.max(0, opts.afterSeq ?? 0);
-  if (startSeq > 0) qs.set("afterSeq", String(startSeq));
+  const startCursor = opts.afterCursor && opts.afterCursor.trim() ? opts.afterCursor.trim() : null;
+  if (startCursor) {
+    qs.set("afterCursor", startCursor);
+  } else if (startSeq > 0) {
+    qs.set("afterSeq", String(startSeq));
+  }
   qs.set("follow", String(opts.follow ?? true));
   qs.set("maxPolls", String(opts.maxPolls ?? 40));
 
   const headers: Record<string, string> = {};
-  if (startSeq > 0) {
+  if (startCursor) {
+    headers["Last-Event-ID"] = startCursor;
+  } else if (startSeq > 0) {
     headers["Last-Event-ID"] = String(startSeq);
   }
   const resp = await fetch(`/v1/ui/channels/${encodeURIComponent(channelId)}/stream?${qs.toString()}`, {
@@ -210,7 +226,13 @@ export async function streamChannelMessages(
     signal: opts.signal,
   });
   if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
-    return { lastSeq: startSeq, sawFinal: false, unauthorized: resp.status === 401 };
+    return {
+      lastSeq: startSeq,
+      lastCursor: startCursor,
+      sawFinal: false,
+      finalRunIds: [],
+      unauthorized: resp.status === 401,
+    };
   }
   if (!resp.ok || !resp.body) {
     throw new ApiClientError(resp.status, `STREAM_HTTP_${resp.status}`);
@@ -220,7 +242,9 @@ export async function streamChannelMessages(
   const decoder = new TextDecoder();
   let buf = "";
   let lastSeq = startSeq;
+  let lastCursor: string | null = startCursor;
   let sawFinal = false;
+  const finalRunIds: string[] = [];
 
   const processFrames = (flush: boolean) => {
     const parts = buf.split(/\r?\n\r?\n/);
@@ -244,10 +268,22 @@ export async function streamChannelMessages(
         if (eventKind === "message.delta") {
           const seqVal = typeof parsed.seq === "number" ? parsed.seq : Number(idStr) || 0;
           if (seqVal > lastSeq) lastSeq = seqVal;
+          const cursorVal =
+            typeof parsed.cursor === "string" && parsed.cursor
+              ? parsed.cursor
+              : idStr && !/^\d+$/.test(idStr)
+                ? idStr
+                : "";
+          if (cursorVal) lastCursor = cursorVal;
+          const runIdVal = String(parsed.runId ?? "");
+          const chunkIdVal =
+            typeof parsed.chunkId === "string" && parsed.chunkId ? parsed.chunkId : `${runIdVal}:${seqVal}`;
           opts.onDelta?.({
-            runId: String(parsed.runId ?? ""),
+            runId: runIdVal,
             taskId: typeof parsed.taskId === "string" ? parsed.taskId : null,
             replyToMessageId: typeof parsed.replyToMessageId === "string" ? parsed.replyToMessageId : null,
+            chunkId: chunkIdVal,
+            cursor: cursorVal,
             seq: seqVal,
             delta: String(parsed.delta ?? ""),
           });
@@ -261,6 +297,9 @@ export async function streamChannelMessages(
           const msg = parsed.message as UiMessageDto | undefined;
           if (msg && msg.id) {
             sawFinal = true;
+            if (msg.runId) {
+              finalRunIds.push(msg.runId);
+            }
             opts.onFinal?.(msg);
           }
         }
@@ -282,7 +321,7 @@ export async function streamChannelMessages(
   buf += decoder.decode();
   processFrames(true);
 
-  return { lastSeq, sawFinal, unauthorized: false };
+  return { lastSeq, lastCursor, sawFinal, finalRunIds, unauthorized: false };
 }
 
 export async function listThreads(api: ApiClient, channelId: string): Promise<UiThreadDto[]> {

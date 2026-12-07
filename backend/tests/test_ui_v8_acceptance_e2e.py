@@ -1662,6 +1662,69 @@ def test_v8_chat_streaming_and_reload_recovery_e2e() -> None:
                     .get_by_text("Thread streamed answer")
                     .wait_for(timeout=10000)
                 )
+
+                # 4. Mid-stream reload dedup (provisionalContent + chunkIds -> NO duplicate concatenation!)
+                await page.get_by_test_id("v8-composer-input").fill("Reload dedup turn 3")
+                async with page.expect_response(
+                    lambda r: "/v1/ui/channels/" in r.url and r.url.endswith("/messages") and r.request.method == "POST"
+                ) as resp3_info:
+                    await page.get_by_test_id("v8-composer-send").click()
+                run3_id = (await (await resp3_info.value).json())["message"]["runId"]
+                t3_rec = next(t for t in store.tasks if t.get("active_run_id") == run3_id)
+                store.stream_chunks[run3_id] = [{"seq": 0, "text_delta": "ReloadDedupPart1 "}]
+                await feed.get_by_text("ReloadDedupPart1 ").wait_for(timeout=10000)
+
+                await page.evaluate(
+                    "() => { const u = new URL(window.location.href); u.searchParams.delete('task'); window.history.replaceState(null, '', u.toString()); }"
+                )
+                await page.reload(wait_until="domcontentloaded")
+                await feed.get_by_text("ReloadDedupPart1 ").wait_for(timeout=10000)
+                # Append a second chunk after reload while stream reconnects; Part1 MUST NOT duplicate!
+                store.stream_chunks[run3_id].append({"seq": 1, "text_delta": "Part2"})
+                await feed.get_by_text("ReloadDedupPart1 Part2").wait_for(timeout=10000)
+                assert await feed.get_by_text("ReloadDedupPart1 Part2").count() == 1
+                assert await feed.get_by_text("ReloadDedupPart1 ReloadDedupPart1").count() == 0
+                t3_rec["status_code"] = "SUCCEEDED"
+                t3_rec["run_state"] = "SUCCEEDED"
+                t3_rec["result_text"] = "ReloadDedupFinal3"
+                await feed.get_by_text("ReloadDedupFinal3").wait_for(timeout=10000)
+
+                # 5. Thread switch isolation: active stream on Thread A aborted on switch to Thread B
+                if not await page.get_by_test_id("right-panel-tab-threads").is_visible():
+                    await page.get_by_test_id("v8-toggle-right-panel").click()
+                await page.get_by_test_id("right-panel-tab-threads").click()
+                await page.get_by_test_id("thread-create-input").fill("Thread A Busy")
+                await page.get_by_test_id("thread-create-btn").click()
+                await page.get_by_test_id("thread-detail-box").wait_for(timeout=10000)
+
+                await page.get_by_test_id("thread-reply-input").fill("Busy thread question")
+                async with page.expect_response(
+                    lambda r: "/v1/ui/threads/" in r.url and r.url.endswith("/messages") and r.request.method == "POST"
+                ) as tha_resp_info:
+                    await page.get_by_test_id("thread-reply-send-btn").click()
+                tha_run_id = (await (await tha_resp_info.value).json())["message"]["runId"]
+                store.stream_chunks[tha_run_id] = [{"seq": 0, "text_delta": "ThreadA-LiveChunk "}]
+                await page.get_by_test_id("thread-detail-box").get_by_text("ThreadA-LiveChunk ").wait_for(timeout=10000)
+
+                # Create and switch to Thread B while Thread A is still streaming
+                await page.get_by_test_id("thread-create-input").fill("Thread B Clean")
+                await page.get_by_test_id("thread-create-btn").click()
+                await page.get_by_test_id("thread-detail-box").wait_for(timeout=10000)
+
+                # Emit additional slow chunks & complete Thread A -> MUST NOT contaminate Thread B
+                store.stream_chunks[tha_run_id].append({"seq": 1, "text_delta": "ThreadA-LateDelta"})
+                tha_rec = next(t for t in store.tasks if t.get("active_run_id") == tha_run_id)
+                tha_rec["status_code"] = "SUCCEEDED"
+                tha_rec["run_state"] = "SUCCEEDED"
+                tha_rec["result_text"] = "ThreadA-FinalShouldNotLeakIntoB"
+                await page.wait_for_timeout(600)
+
+                thread_box = page.get_by_test_id("thread-detail-box")
+                assert await thread_box.get_by_text("ThreadA-LiveChunk").count() == 0
+                assert await thread_box.get_by_text("ThreadA-LateDelta").count() == 0
+                assert await thread_box.get_by_text("ThreadA-FinalShouldNotLeakIntoB").count() == 0
+                assert await thread_box.get_by_text("Busy thread question").count() == 0
+
                 assert page_errors == [], f"Unexpected browser pageerrors: {page_errors}"
             finally:
                 await context.close()

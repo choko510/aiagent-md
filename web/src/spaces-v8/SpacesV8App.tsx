@@ -260,6 +260,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
   const messagesFetchSeqRef = useRef(0);
   const channelStreamEpochRef = useRef(0);
   const channelStreamAbortRef = useRef<AbortController | null>(null);
+  const seenChannelChunkIdsRef = useRef<Set<string>>(new Set());
+  const skipNextChannelAutoRefreshRef = useRef<string | null>(null);
 
   // Modals / Drawers / Mobile touch swipe
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
@@ -319,6 +321,8 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     setChannelsBySpace({});
     setMessages([]);
     setStreamingMessages([]);
+    seenChannelChunkIdsRef.current.clear();
+    skipNextChannelAutoRefreshRef.current = null;
     setMessagesLoading(false);
     setProposalsByChannel({});
     setModels([]);
@@ -881,9 +885,18 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       channelStreamAbortRef.current?.abort();
       const ctrl = new AbortController();
       channelStreamAbortRef.current = ctrl;
+      seenChannelChunkIdsRef.current.clear();
 
+      const pendingRunIds = new Set<string>();
+      const finalizedRunIds = new Set<string>();
       if (seedRuns && seedRuns.length > 0) {
         const nowIso = new Date().toISOString();
+        for (const r of seedRuns) {
+          pendingRunIds.add(r.runId);
+          for (const cid of r.chunkIds ?? []) {
+            seenChannelChunkIdsRef.current.add(cid);
+          }
+        }
         setStreamingMessages(
           seedRuns.map((r) => ({
             id: `stream-${r.runId}`,
@@ -911,18 +924,29 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
         channelStreamEpochRef.current !== myStreamEpoch ||
         activeChannelIdRef.current !== targetChannelId;
 
+      const isComplete = () => finalizedRunIds.size > 0 && pendingRunIds.size === 0;
+
       let afterSeq = 0;
-      let sawFinal = false;
-      for (let attempt = 0; attempt < 20 && !isStale() && !sawFinal; attempt += 1) {
+      let afterCursor: string | null =
+        seedRuns && seedRuns.length === 1 ? (seedRuns[0].nextCursor ?? null) : null;
+      for (let attempt = 0; attempt < 20 && !isStale() && !isComplete(); attempt += 1) {
         try {
           const res = await streamChannelMessages(targetChannelId, {
             taskId,
             afterSeq,
+            afterCursor,
             follow: true,
             maxPolls: 40,
             signal: ctrl.signal,
             onDelta: (ev) => {
               if (isStale() || !ev.runId) return;
+              if (ev.chunkId) {
+                if (seenChannelChunkIdsRef.current.has(ev.chunkId)) return;
+                seenChannelChunkIdsRef.current.add(ev.chunkId);
+              }
+              if (!taskId && !finalizedRunIds.has(ev.runId)) {
+                pendingRunIds.add(ev.runId);
+              }
               setStreamingMessages((prev) => {
                 const idx = prev.findIndex((m) => m.runId === ev.runId);
                 if (idx >= 0) {
@@ -952,9 +976,20 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
                 ];
               });
             },
+            onState: (ev) => {
+              if (isStale() || !ev.runId) return;
+              if (!taskId && !finalizedRunIds.has(ev.runId)) {
+                pendingRunIds.add(ev.runId);
+              }
+            },
             onFinal: (finalMsg) => {
               if (isStale()) return;
-              sawFinal = true;
+              if (finalMsg.runId) {
+                finalizedRunIds.add(finalMsg.runId);
+                pendingRunIds.delete(finalMsg.runId);
+              } else if (taskId) {
+                pendingRunIds.clear();
+              }
               setStreamingMessages((prev) => prev.filter((m) => m.runId !== finalMsg.runId));
               setMessages((prev) => {
                 if (prev.some((m) => m.id === finalMsg.id)) {
@@ -967,17 +1002,31 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
             },
           });
           afterSeq = Math.max(afterSeq, res.lastSeq);
-          sawFinal = sawFinal || res.sawFinal;
+          for (const rid of res.finalRunIds) {
+            finalizedRunIds.add(rid);
+            pendingRunIds.delete(rid);
+          }
+          if (pendingRunIds.size <= 1 && res.lastCursor) {
+            afterCursor = res.lastCursor;
+          } else if (pendingRunIds.size > 1) {
+            afterCursor = null;
+          }
           if (res.unauthorized) break;
-          if (!sawFinal && !isStale()) {
+          if (!isComplete() && !isStale()) {
             const refreshed = await fetchChannelMessages(apiFetch, targetChannelId);
             if (isStale()) break;
             setMessages(refreshed.items);
             if (refreshed.activeRuns.length === 0) {
+              pendingRunIds.clear();
               setStreamingMessages([]);
               void refreshActivityBadges();
               setRightPanelRefreshSeq((s) => s + 1);
               break;
+            }
+            for (const r of refreshed.activeRuns) {
+              if (!finalizedRunIds.has(r.runId)) {
+                pendingRunIds.add(r.runId);
+              }
             }
           }
         } catch (err) {
@@ -995,6 +1044,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       messagesFetchSeqRef.current += 1;
       channelStreamEpochRef.current += 1;
       channelStreamAbortRef.current?.abort();
+      seenChannelChunkIdsRef.current.clear();
       setMessages([]);
       setStreamingMessages([]);
       setMessagesLoading(false);
@@ -1005,6 +1055,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
     const seq = ++messagesFetchSeqRef.current;
     channelStreamEpochRef.current += 1;
     channelStreamAbortRef.current?.abort();
+    seenChannelChunkIdsRef.current.clear();
     setStreamingMessages([]);
     setMessagesLoading(true);
     try {
@@ -1046,14 +1097,21 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
 
   useEffect(() => {
     if (!session?.authenticated || !location.channelId) {
+      skipNextChannelAutoRefreshRef.current = null;
       messagesFetchSeqRef.current += 1;
       channelStreamEpochRef.current += 1;
       channelStreamAbortRef.current?.abort();
+      seenChannelChunkIdsRef.current.clear();
       setMessages([]);
       setStreamingMessages([]);
       setMessagesLoading(false);
       return;
     }
+    if (skipNextChannelAutoRefreshRef.current === location.channelId) {
+      skipNextChannelAutoRefreshRef.current = null;
+      return;
+    }
+    skipNextChannelAutoRefreshRef.current = null;
     void refreshMessages();
   }, [session?.authenticated, location.channelId, refreshMessages]);
 
@@ -1381,6 +1439,7 @@ export default function SpacesV8App({ onSwitchToClassic }: SpacesV8AppProps) {
       const fetched = await fetchChannelMessages(apiFetch, targetChannelId);
       if (authEpochRef.current !== myEpoch) return;
       if (createdChat) {
+        skipNextChannelAutoRefreshRef.current = targetChannelId;
         activeChannelIdRef.current = targetChannelId;
         setLocation({ mode: "home", chatId: createdChat.id, channelId: targetChannelId });
       }

@@ -83,6 +83,8 @@ export type UiActiveRunStreamDto = {
   replyToMessageId: string | null;
   status: string;
   provisionalContent: string;
+  chunkIds?: string[];
+  nextCursor?: string | null;
 };
 
 export type UiNoteDto = {
