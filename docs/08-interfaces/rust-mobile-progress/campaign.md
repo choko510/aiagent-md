@@ -1,0 +1,19 @@
+# aiagent-md — Rust-first / Mobile Productization Campaign 台帳 (R0 – R5)
+
+- **Repository**: `choko510/aiagent-md`
+- **基準 `origin/main` SHA**: `9665cdcc4337afbf6ab425970a7fbdc2769b0282` (`APP_SCHEMA_VERSION=52`)
+- **基準 PR #166 (`integration/ui-wave4-cross-platform`)**: `44f3d7b3a1ef368385d1de4ae8fd12d818ef1bf6` (Draft OPEN, `APP_SCHEMA_VERSION=55`, CI 13/13 PASS)
+- **並行 PR #162 (`integration/be-wave9-final`)**: `46c4d76878843498927626179eec354944672c7b` (Draft OPEN, `APP_SCHEMA_VERSION=60`, `0053`–`0060` 衝突あり、無断取込禁止)
+- **承認済み UX 基準 (`spaces-v8.html`)**: SHA-256 `5e90de33d7da4030f54fbedd08e4f3e0589060ecf12b2d9651707adc9fd4e5b1`, blob `1477d026e6f3f2b70421cb970c5f6e785033d606`
+- **方針**: R0 → R1 → R2 → R3 → R4 → R5 を自律実行。React は互換・緊急復旧用として維持しつつ、Rust-first 共通クライアントを Windows / Web / Android / iOS 向けに製品実装する。既存 UI Wave 5（動的 WASM 拡張）とは別キャンペーン。
+
+## フェーズ進捗
+
+| R | 累積統合ブランチ | 親 SHA | 受入 HEAD | 状態 | 概要 |
+|---|---|---|---|---|---|
+| R0 | `integration/rust-mobile-r0-feasibility` | `44f3d7b3a1ef368385d1de4ae8fd12d818ef1bf6` | *(committing)* | `PASS` | 現行棚卸し、egui 0.38.0 ソース精読、WASM/Android PoC 実ビルド、Provisional Renderer ADR、PR #162 衝突計画 |
+| R1 | `integration/rust-mobile-r1-core` | R0 HEAD | — | `PENDING` | 共有 `client-core` / 製品 `client-transport` (TLS/Auth/SSE/WS/Idempotency) / `client-view-model` |
+| R2 | `integration/rust-mobile-r2-windows` | R1 HEAD | — | `PENDING` | Windows `egui/glow` 製品クライアント（read-only 脱却、実チャット/Studio/Observe/パッケージ） |
+| R3 | `integration/rust-mobile-r3-web` | R2 HEAD | — | `PENDING` | Web Rust/WASM DOM 主系実装（独立ルート・feature flag、CUI-T18 分離、classic fallback） |
+| R4 | `integration/rust-mobile-r4-mobile` | R3 HEAD | — | `PENDING` | Android (Gradle/JNI/ローカルバンドル WebView/debug APK) & iOS (Xcode/Swift/C-FFI/ローカルバンドル WebView) |
+| R5 | `integration/rust-mobile-r5-final` | R4 HEAD | — | `PENDING` | 共通化監査、性能実測、CI/セキュリティ監査、最終累積 Draft PR |

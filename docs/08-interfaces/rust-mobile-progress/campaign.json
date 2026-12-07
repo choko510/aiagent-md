@@ -1,0 +1,40 @@
+{
+  "campaign": "rust-first-mobile-productization",
+  "repository": "choko510/aiagent-md",
+  "updated_at": "2026-12-07T23:12:00+09:00",
+  "baseline": {
+    "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
+    "main_schema_version": 52,
+    "pr166_branch": "integration/ui-wave4-cross-platform",
+    "pr166_sha": "44f3d7b3a1ef368385d1de4ae8fd12d818ef1bf6",
+    "pr166_schema_version": 55,
+    "pr162_branch": "integration/be-wave9-final",
+    "pr162_sha": "46c4d76878843498927626179eec354944672c7b",
+    "pr162_schema_version": 60,
+    "spaces_v8_html_sha256": "5e90de33d7da4030f54fbedd08e4f3e0589060ecf12b2d9651707adc9fd4e5b1"
+  },
+  "provisional_renderer_adr": {
+    "windows": "egui/eframe 0.38.0 + glow (native GPU)",
+    "web": "Rust -> WASM pure Rust DOM (wasm-bindgen + web-sys, zero React)",
+    "android": "Shared Rust core (cdylib JNI) + local-bundled Rust-authored DOM / OS WebViewAssetLoader + thin Kotlin OS bridge",
+    "ios": "Shared Rust core (staticlib/xcframework C-FFI) + local-bundled Rust-authored DOM / WKURLSchemeHandler + thin Swift OS bridge"
+  },
+  "phases": {
+    "R0": {
+      "branch": "integration/rust-mobile-r0-feasibility",
+      "base_sha": "44f3d7b3a1ef368385d1de4ae8fd12d818ef1bf6",
+      "status": "PASS",
+      "subagents": {
+        "R0-A": { "branch": "feat/rust-mobile-r0-a-inventory", "sha": "ec9a35429a53c7fa42094a9f9ab7cf0a1a5857d4" },
+        "R0-B": { "branch": "feat/rust-mobile-r0-b-renderer-poc", "sha": "6c7ce06f3f1ec5ff33de6e24f865a3c74b0ce7d9" },
+        "R0-C": { "branch": "feat/rust-mobile-r0-c-security-ci-migration", "sha": "ec88d80913c701ee56a6b2d04675ee0ea92acbe6" }
+      }
+    },
+    "R1": { "branch": "integration/rust-mobile-r1-core", "status": "PENDING" },
+    "R2": { "branch": "integration/rust-mobile-r2-windows", "status": "PENDING" },
+    "R3": { "branch": "integration/rust-mobile-r3-web", "status": "PENDING" },
+    "R4": { "branch": "integration/rust-mobile-r4-mobile", "status": "PENDING" },
+    "R5": { "branch": "integration/rust-mobile-r5-final", "status": "PENDING" }
+  },
+  "overall_verdict": "IN_PROGRESS"
+}
