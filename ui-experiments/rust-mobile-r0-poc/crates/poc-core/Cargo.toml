@@ -1,0 +1,11 @@
+[package]
+name = "poc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+client-ui-model.workspace = true
+client-theme.workspace = true
+serde.workspace = true
+serde_json.workspace = true
