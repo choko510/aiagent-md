@@ -2073,7 +2073,7 @@ class ModelGateway:
 
         eff_max_output = min(max_output_tokens, 2048)
         eff_timeout_ms = max(100, min(timeout_ms, 15_000))
-        eff_max_cost = max_cost_micro_usd
+        eff_max_cost = min(max(1, int(max_cost_micro_usd)), 50_000)
 
         def _check_scope_and_daily_spend() -> int:
             with self.db.conn() as c:
@@ -2103,11 +2103,12 @@ class ModelGateway:
                         spent += r_rate.estimate_micro_usd(int(r["tokens_reserved"] or 0), 0) or 0
                 return spent
 
+        eff_profile = config.profile()
         daily_spent = 0
         if getattr(self, "db", None) is not None:
             daily_spent = await asyncio.to_thread(_check_scope_and_daily_spend)
-
-        eff_profile = config.profile()
+        elif eff_profile == "production":
+            raise RpcError("SCOPE_REVOKED")
         if model is not None:
             if not isinstance(model, str) or not model.strip():
                 raise RpcError("BAD_REQUEST", "model")

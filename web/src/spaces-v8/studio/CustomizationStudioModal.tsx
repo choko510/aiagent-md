@@ -444,7 +444,9 @@ export default function CustomizationStudioModal({
                 >
                   {usingLlmMode
                     ? `AI LLM生成 (Model Gateway: ${defaultModel ?? "gateway"})`
-                    : "テンプレートモード (モデル未接続 — AI自由生成ではありません)"}
+                    : llmAvailable
+                      ? "テンプレートモード (手動選択 — AI自由生成ではありません)"
+                      : "テンプレートモード (モデル未接続 — AI自由生成ではありません)"}
                 </span>
                 <span className="v8-ir-badge v8-ir-badge-info">宣言的 IR のみ</span>
               </div>

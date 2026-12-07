@@ -335,4 +335,4 @@ def test_ui_customization_llm_gateway_rpc_on_pg(
             assert wasm_res.status_code == 403
             assert wasm_res.json()["detail"]["error"] == "WASM_DISABLED_WAVE5"
     finally:
-        stack.stop_all()
+        stack.close()

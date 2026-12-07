@@ -1172,3 +1172,76 @@ def test_studio_llm_fail_closed_exhaustion_malformed_wasm_and_budgets() -> None:
         raise AssertionError("expected SCOPE_REVOKED")
     except RpcError as exc:
         assert exc.code == "SCOPE_REVOKED"
+
+    # Production profile with db=None fails closed with SCOPE_REVOKED
+    import os
+
+    prev_profile = os.environ.get("AIAGENT_PROFILE")
+    try:
+        os.environ["AIAGENT_PROFILE"] = "production"
+        gw_prod, _, _, _, prod_users = _make_gateway_env(gateway_db=None)
+        try:
+            asyncio.run(
+                gw_prod.studio_complete(
+                    tenant_id=prod_users["a"]["tenant_id"],
+                    owner_user_id=prod_users["a"]["user_id"],
+                    workspace_id=prod_users["a"]["workspace_id"],
+                    system="s",
+                    messages=[{"kind": "user", "content": "hi"}],
+                )
+            )
+            raise AssertionError("expected SCOPE_REVOKED in production without DB")
+        except RpcError as exc:
+            assert exc.code == "SCOPE_REVOKED"
+    finally:
+        if prev_profile is None:
+            os.environ.pop("AIAGENT_PROFILE", None)
+        else:
+            os.environ["AIAGENT_PROFILE"] = prev_profile
+
+    # Cost cap clamping: passing max_cost_micro_usd > 50_000 still enforces 50_000 ceiling
+    gw_clamp, _, _, _, clamp_users = _make_gateway_env(
+        route_rates={"fake-gateway": RouteRates(input_micro_usd_per_1m=50_000_000, output_micro_usd_per_1m=50_000_000)}
+    )
+    try:
+        asyncio.run(
+            gw_clamp.studio_complete(
+                tenant_id=clamp_users["a"]["tenant_id"],
+                owner_user_id=clamp_users["a"]["user_id"],
+                workspace_id=clamp_users["a"]["workspace_id"],
+                system="s",
+                messages=[{"kind": "user", "content": "hi"}],
+                max_cost_micro_usd=50_000_000,
+            )
+        )
+        raise AssertionError("expected BUDGET_EXHAUSTED due to 50_000 micro-USD clamp")
+    except RpcError as exc:
+        assert exc.code == "BUDGET_EXHAUSTED"
+
+    # Strict JSON parser rejects duplicate keys -> fail-closed REJECTED with DUPLICATE_JSON_KEY
+    class _DupJsonProvider:
+        def capability(self, model: str) -> Capability:
+            del model
+            return Capability(False, True, 100_000, "dup", False, verified=True)
+
+        async def stream(self, model: str, system: str, messages: Any, tools: Any, **kw: Any):
+            del model, system, messages, tools, kw
+            yield ProviderEvent("text", text='{"schemaVersion": 1, "schemaVersion": 2}')
+            yield ProviderEvent("stop")
+
+    _, _, _, dup_client, dup_users = _make_gateway_env(
+        providers={"dup": _DupJsonProvider()},
+        routes={"fake-gateway": [Route("dup", "d")]},
+    )
+    with dup_client:
+        dup_res = dup_client.post(
+            "/v1/ui/studio/generate",
+            headers=_hdr(dup_users["a"]),
+            json={"packageKind": "client-theme", "prompt": "Dark theme", "generationMode": "llm"},
+        )
+        assert dup_res.status_code == 201
+        dj = dup_res.json()
+        assert dj["status"] == "REJECTED"
+        assert dj["artifact"] is None
+        assert dj["release"] is None
+        assert dj["errorLog"][0]["code"] == "DUPLICATE_JSON_KEY"

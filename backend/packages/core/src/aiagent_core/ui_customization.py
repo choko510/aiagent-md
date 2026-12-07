@@ -29,7 +29,7 @@ from typing import Any, Protocol
 
 from aiagent_domain import uuid7
 from aiagent_domain.rpcwire import RpcError
-from aiagent_domain.ui_ir import validate_surface, validate_theme
+from aiagent_domain.ui_ir import parse_strict_json_object, validate_surface, validate_theme
 from psycopg.types.json import Jsonb
 
 from . import config
@@ -998,6 +998,23 @@ def _strip_json_fences(raw_text: str) -> str:
     return cleaned
 
 
+def _parse_strict_studio_json(cleaned_json: str) -> tuple[dict[str, Any] | None, str, str]:
+    """Parse strict JSON object rejecting duplicate keys, NaN/Inf floats, and non-object roots."""
+    try:
+        parsed = parse_strict_json_object(cleaned_json)
+        return parsed, "", ""
+    except Exception as exc:
+        code_obj = getattr(exc, "code", None)
+        if code_obj is not None and hasattr(code_obj, "value"):
+            code = str(code_obj.value)
+        elif code_obj is not None:
+            code = str(code_obj)
+        else:
+            code = "INVALID_JSON"
+        msg = str(exc) or "model response is not a valid strict JSON object"
+        return None, code, msg
+
+
 def _validate_selected_model(
     model: str | None,
     catalog: Mapping[str, Any] | None,
@@ -1267,33 +1284,16 @@ async def generate_bounded_artifact_via_gateway(
         assert_wave5_allowed(kind, raw_text)
 
         cleaned_json = _strip_json_fences(raw_text)
-        try:
-            parsed = json.loads(cleaned_json)
-        except ValueError:
-            err_msg = "model response is not valid JSON"
-            error_log.append({"attempt": attempt, "code": "INVALID_JSON", "message": err_msg})
+        parsed, json_err_code, json_err_msg = _parse_strict_studio_json(cleaned_json)
+        if parsed is None:
+            error_log.append({"attempt": attempt, "code": json_err_code, "message": json_err_msg})
             if attempt < MAX_REPAIR_ATTEMPTS:
                 repair_attempts += 1
                 messages.append({"kind": "assistant", "content": raw_text[:2000]})
                 messages.append(
                     {
                         "kind": "user",
-                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON message={err_msg}",
-                    }
-                )
-                continue
-            break
-
-        if not isinstance(parsed, dict):
-            err_msg = "model response must be a JSON object"
-            error_log.append({"attempt": attempt, "code": "INVALID_JSON_OBJECT", "message": err_msg})
-            if attempt < MAX_REPAIR_ATTEMPTS:
-                repair_attempts += 1
-                messages.append({"kind": "assistant", "content": raw_text[:2000]})
-                messages.append(
-                    {
-                        "kind": "user",
-                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON_OBJECT message={err_msg}",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code={json_err_code} message={json_err_msg}",
                     }
                 )
                 continue
@@ -1333,6 +1333,19 @@ async def generate_bounded_artifact_via_gateway(
                 break
             err_msg = f"artifact size {cand_bytes} exceeds {MAX_GENERATION_BYTES} bytes"
             error_log.append({"attempt": attempt, "code": "GENERATION_BYTES_EXCEEDED", "message": err_msg})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                messages.append({"kind": "assistant", "content": raw_text[:2000]})
+                messages.append(
+                    {
+                        "kind": "user",
+                        "content": (
+                            f"[VALIDATOR_ERROR] attempt={attempt + 1} code=GENERATION_BYTES_EXCEEDED message={err_msg}"
+                        ),
+                    }
+                )
+                continue
+            break
         else:
             err_code = str(val_res.reject_code or "VALIDATION_FAILED")
             err_msg = str(val_res.message or "validation failed")
@@ -1595,33 +1608,16 @@ async def generate_space_proposal_via_gateway(
         assert_wave5_allowed("space-proposal", raw_text)
 
         cleaned_json = _strip_json_fences(raw_text)
-        try:
-            parsed = json.loads(cleaned_json)
-        except ValueError:
-            error_log.append(
-                {"attempt": attempt, "code": "INVALID_JSON", "message": "model response is not valid JSON"}
-            )
+        parsed, json_err_code, json_err_msg = _parse_strict_studio_json(cleaned_json)
+        if parsed is None:
+            error_log.append({"attempt": attempt, "code": json_err_code, "message": json_err_msg})
             if attempt < MAX_REPAIR_ATTEMPTS:
                 repair_attempts += 1
                 conv.append({"kind": "assistant", "content": raw_text[:2000]})
                 conv.append(
                     {
                         "kind": "user",
-                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON message=invalid JSON",
-                    }
-                )
-                continue
-            break
-
-        if not isinstance(parsed, dict):
-            error_log.append({"attempt": attempt, "code": "INVALID_JSON_OBJECT", "message": "expected JSON object"})
-            if attempt < MAX_REPAIR_ATTEMPTS:
-                repair_attempts += 1
-                conv.append({"kind": "assistant", "content": raw_text[:2000]})
-                conv.append(
-                    {
-                        "kind": "user",
-                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON_OBJECT message=expected object",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code={json_err_code} message={json_err_msg}",
                     }
                 )
                 continue

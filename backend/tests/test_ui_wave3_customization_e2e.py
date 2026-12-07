@@ -227,9 +227,9 @@ def test_wave3_customization_studio_e2e() -> None:
                 gen_mode_badge = page.get_by_test_id("v8-studio-generation-mode-badge")
                 await gen_mode_badge.get_by_text("AI LLM生成 (Model Gateway: fake-gateway)").wait_for(timeout=10000)
                 await page.get_by_test_id("v8-studio-gen-mode-select").select_option("template")
-                await gen_mode_badge.get_by_text(
-                    "テンプレートモード (モデル未接続 — AI自由生成ではありません)"
-                ).wait_for(timeout=10000)
+                await gen_mode_badge.get_by_text("テンプレートモード (手動選択 — AI自由生成ではありません)").wait_for(
+                    timeout=10000
+                )
                 await page.get_by_test_id("v8-studio-gen-mode-select").select_option("auto")
                 await gen_mode_badge.get_by_text("AI LLM生成 (Model Gateway: fake-gateway)").wait_for(timeout=10000)
 
