@@ -1,12 +1,20 @@
 use client_app_desktop::cli::CliConfig;
 use client_app_desktop::fonts::LoadedFontInfo;
 use client_app_desktop::state::{CenterView, DesktopAppState, FrameTelemetry};
+use client_render_egui::AuthStatus;
 use client_theme::{SafeStartController, SafeStartSource, builtin_light};
 use egui::RawInput;
 use serde_json::json;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn temp_state_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -174,4 +182,335 @@ fn desktop_virtualizes_10k_stress_messages_to_bounded_slice() {
     full.drop_without_applying_deltas();
 
     let _ = fs::remove_dir_all(&theme_dir);
+}
+
+fn spawn_test_http_server<F>(handler: F) -> (String, impl FnOnce())
+where
+    F: Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let handler = Arc::new(handler);
+
+    let handle = thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line.trim_end_matches(['\r', '\n']).is_empty() {
+                            break;
+                        }
+                    }
+
+                    let (status, body) = handler(path);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let shutdown = move || {
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    };
+    (origin, shutdown)
+}
+
+fn wait_for_live_sync(app: &mut DesktopAppState) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.is_live_sync_pending() && Instant::now() < deadline {
+        app.poll_live_sync();
+        if app.is_live_sync_pending() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        !app.is_live_sync_pending(),
+        "live sync did not complete within timeout"
+    );
+}
+
+#[test]
+fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_error() {
+    // 1. Unauthenticated (/v1/auth/session returns authenticated: false)
+    let (origin_unauth, shutdown_unauth) = spawn_test_http_server(|path| match path {
+        "/v1/auth/session" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "authenticated": false
+            }))
+            .unwrap(),
+        ),
+        _ => (401, b"{}".to_vec()),
+    });
+
+    let theme_dir1 = temp_state_dir("live-unauth");
+    let ctx1 = egui::Context::default();
+    let cli1 = CliConfig {
+        server_url: Some(origin_unauth.clone()),
+        theme_dir: Some(theme_dir1.clone()),
+        ..Default::default()
+    };
+    let mut app1 = DesktopAppState::new(&cli1, &ctx1, LoadedFontInfo::default());
+    // Must NOT optimistically start Authenticated or load offline sample data
+    assert!(matches!(app1.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(app1.chats.is_empty());
+    assert!(app1.spaces.is_empty());
+    assert!(app1.messages.is_empty());
+    assert!(app1.shell_state.pending_approval.is_none());
+    assert_eq!(
+        app1.trusted_web_url.as_deref(),
+        Some(format!("{origin_unauth}/activity").as_str())
+    );
+
+    wait_for_live_sync(&mut app1);
+    assert!(matches!(app1.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(app1.shell_state.pending_approval.is_none());
+    assert!(app1.chats.is_empty());
+    assert!(app1.spaces.is_empty());
+    assert!(app1.messages.is_empty());
+    shutdown_unauth();
+    let _ = fs::remove_dir_all(&theme_dir1);
+
+    // 2. Authenticated session, but studio/state fails with 500 -> error must propagate and force NeedsReauth
+    let (origin_err, shutdown_err) = spawn_test_http_server(|path| match path {
+        "/v1/auth/session" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "authenticated": true,
+                "authMode": "bearer",
+                "userId": "u1"
+            }))
+            .unwrap(),
+        ),
+        "/v1/ui/chats" | "/v1/ui/spaces" => (
+            200,
+            serde_json::to_vec(&json!({ "schemaVersion": "1.0", "items": [] })).unwrap(),
+        ),
+        "/v1/ui/activity?filter=all&limit=50" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "filter": "all",
+                "badgeCounts": { "pendingApprovals": 0, "runningRuns": 0, "activeWatches": 0 },
+                "items": []
+            }))
+            .unwrap(),
+        ),
+        "/v1/ui/studio/state" => (500, br#"{"message":"studio unavailable"}"#.to_vec()),
+        _ => (404, b"{}".to_vec()),
+    });
+
+    let theme_dir2 = temp_state_dir("live-err");
+    let ctx2 = egui::Context::default();
+    let cli2 = CliConfig {
+        server_url: Some(origin_err),
+        theme_dir: Some(theme_dir2.clone()),
+        ..Default::default()
+    };
+    let mut app2 = DesktopAppState::new(&cli2, &ctx2, LoadedFontInfo::default());
+    wait_for_live_sync(&mut app2);
+    assert!(matches!(app2.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(app2.shell_state.pending_approval.is_none());
+    assert!(app2.chats.is_empty());
+    shutdown_err();
+    let _ = fs::remove_dir_all(&theme_dir2);
+
+    // 3. Invalid server_url -> trusted_web_url must be None (never raw unvalidated cli.server_url)
+    let theme_dir3 = temp_state_dir("live-bad-url");
+    let ctx3 = egui::Context::default();
+    let cli3 = CliConfig {
+        server_url: Some("https://untrusted.example/api/../evil".to_string()),
+        theme_dir: Some(theme_dir3.clone()),
+        ..Default::default()
+    };
+    let mut app3 = DesktopAppState::new(&cli3, &ctx3, LoadedFontInfo::default());
+    assert!(app3.trusted_web_url.is_none());
+    wait_for_live_sync(&mut app3);
+    assert!(matches!(app3.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(app3.shell_state.pending_approval.is_none());
+    let _ = fs::remove_dir_all(&theme_dir3);
+}
+
+#[test]
+fn desktop_live_sync_derives_pending_approval_from_live_activity_and_redacts_cli_debug() {
+    let cli_secret = CliConfig {
+        server_url: Some("http://127.0.0.1:8080".to_string()),
+        bearer_token: Some("bearer_super_secret_123".to_string()),
+        cookie: Some("cookie_super_secret_456".to_string()),
+        csrf_token: Some("csrf_super_secret_789".to_string()),
+        ..Default::default()
+    };
+    let dbg = format!("{cli_secret:?}");
+    assert!(!dbg.contains("bearer_super_secret_123"));
+    assert!(!dbg.contains("cookie_super_secret_456"));
+    assert!(!dbg.contains("csrf_super_secret_789"));
+    assert!(dbg.contains("<REDACTED>"));
+
+    // 1. Successful live sync with NO pending approvals -> pending_approval must be None
+    let (origin_ok, shutdown_ok) = spawn_test_http_server(|path| match path {
+        "/v1/auth/session" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "authenticated": true,
+                "authMode": "bearer",
+                "userId": "operator-1"
+            }))
+            .unwrap(),
+        ),
+        "/v1/ui/chats" | "/v1/ui/spaces" => (
+            200,
+            serde_json::to_vec(&json!({ "schemaVersion": "1.0", "items": [] })).unwrap(),
+        ),
+        "/v1/ui/activity?filter=all&limit=50" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "filter": "all",
+                "badgeCounts": { "pendingApprovals": 0, "runningRuns": 0, "activeWatches": 0 },
+                "items": []
+            }))
+            .unwrap(),
+        ),
+        "/v1/ui/studio/state" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "activeThemeRelease": null,
+                "activeWidgetReleases": [],
+                "lkgThemeRelease": null,
+                "revocationEpoch": 2,
+                "quarantineEvents": [],
+                "policy": { "wasmEnabled": false, "tier2DisabledReason": "WASM_DISABLED_WAVE5" }
+            }))
+            .unwrap(),
+        ),
+        _ => (404, b"{}".to_vec()),
+    });
+
+    let theme_dir = temp_state_dir("live-ok-empty-approval");
+    let ctx = egui::Context::default();
+    let cli = CliConfig {
+        server_url: Some(origin_ok),
+        theme_dir: Some(theme_dir.clone()),
+        ..Default::default()
+    };
+    let mut app = DesktopAppState::new(&cli, &ctx, LoadedFontInfo::default());
+    wait_for_live_sync(&mut app);
+    assert_eq!(
+        app.shell_state.auth_status,
+        AuthStatus::Authenticated {
+            principal_label: "operator-1 (bearer)".to_string()
+        }
+    );
+    assert!(app.shell_state.pending_approval.is_none());
+    shutdown_ok();
+    let _ = fs::remove_dir_all(&theme_dir);
+
+    // 2. Successful live sync WITH a live pending approval -> pending_approval derived from snap.activity
+    let (origin_appr, shutdown_appr) = spawn_test_http_server(|path| match path {
+        "/v1/auth/session" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "authenticated": true,
+                "authMode": "session",
+                "userId": "operator-2"
+            }))
+            .unwrap(),
+        ),
+        "/v1/ui/chats" | "/v1/ui/spaces" => (
+            200,
+            serde_json::to_vec(&json!({ "schemaVersion": "1.0", "items": [] })).unwrap(),
+        ),
+        "/v1/ui/activity?filter=all&limit=50" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "filter": "all",
+                "badgeCounts": { "pendingApprovals": 1, "runningRuns": 0, "activeWatches": 0 },
+                "items": [{
+                    "id": "apr-live-42",
+                    "kind": "approval",
+                    "toolKey": "browser.checkout",
+                    "title": "Confirm hotel booking",
+                    "status": "PENDING",
+                    "reconciliationRequired": false,
+                    "unknownEffectCount": 0,
+                    "stale": false,
+                    "timedOut": false
+                }]
+            }))
+            .unwrap(),
+        ),
+        "/v1/ui/studio/state" => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1.0",
+                "activeThemeRelease": null,
+                "activeWidgetReleases": [],
+                "lkgThemeRelease": null,
+                "revocationEpoch": 3,
+                "quarantineEvents": [],
+                "policy": { "wasmEnabled": false, "tier2DisabledReason": "WASM_DISABLED_WAVE5" }
+            }))
+            .unwrap(),
+        ),
+        _ => (404, b"{}".to_vec()),
+    });
+
+    let theme_dir_appr = temp_state_dir("live-ok-with-approval");
+    let ctx_appr = egui::Context::default();
+    let cli_appr = CliConfig {
+        server_url: Some(origin_appr),
+        theme_dir: Some(theme_dir_appr.clone()),
+        ..Default::default()
+    };
+    let mut app_appr = DesktopAppState::new(&cli_appr, &ctx_appr, LoadedFontInfo::default());
+    wait_for_live_sync(&mut app_appr);
+    let banner = app_appr
+        .shell_state
+        .pending_approval
+        .as_ref()
+        .expect("live pending approval banner should be derived");
+    assert_eq!(banner.approval_id, "apr-live-42");
+    assert_eq!(banner.tool_key, "browser.checkout");
+    assert!(banner.summary.contains("Confirm hotel booking"));
+    shutdown_appr();
+    let _ = fs::remove_dir_all(&theme_dir_appr);
 }

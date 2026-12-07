@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 pub const EXPERIMENTAL_BADGE_TEXT: &str = "EXPERIMENTAL (Windows Native Preview)";
@@ -12,7 +13,7 @@ pub enum BenchMode {
     SmokeBench,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CliConfig {
     pub server_url: Option<String>,
     pub bearer_token: Option<String>,
@@ -24,6 +25,29 @@ pub struct CliConfig {
     pub bench_mode: BenchMode,
     pub bench_out: Option<PathBuf>,
     pub idle_hold_secs: Option<f64>,
+}
+
+impl fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("server_url", &self.server_url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("cookie", &self.cookie.as_ref().map(|_| "<REDACTED>"))
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("theme_dir", &self.theme_dir)
+            .field("theme_file", &self.theme_file)
+            .field("fixture_count", &self.fixture_count)
+            .field("bench_mode", &self.bench_mode)
+            .field("bench_out", &self.bench_out)
+            .field("idle_hold_secs", &self.idle_hold_secs)
+            .finish()
+    }
 }
 
 impl Default for CliConfig {

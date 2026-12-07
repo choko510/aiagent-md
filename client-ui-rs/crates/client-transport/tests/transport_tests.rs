@@ -129,6 +129,10 @@ fn origin_validation_rejects_unsafe_and_unsupported_urls() {
         "http://127.0.0.1:8080#frag",
         "http://127.0.0.1:0",
         "http://127.0.0.1:8080/ bad",
+        "http://127.0.0.1:8080/..",
+        "http://127.0.0.1:8080/api/../admin",
+        "http://127.0.0.1:8080/api/..",
+        "http://127.0.0.1:8080/api/%2e%2e/secret",
     ] {
         assert!(
             matches!(OriginConfig::parse(bad), Err(TransportError::InvalidOrigin(_))),
@@ -553,4 +557,97 @@ fn chunked_rest_json_and_unclosed_mock_read_work() {
     let spaces = client.list_spaces().unwrap();
     assert!(spaces.is_empty());
     shutdown();
+}
+
+#[test]
+fn chunked_body_rejects_huge_hex_chunk_lengths_without_overflow() {
+    for hex_len in ["ffffffffffffffff", "7fffffffffffffff"] {
+        let body_bytes = format!("{hex_len}\r\nhello\r\n0\r\n\r\n").into_bytes();
+        let (origin, _rec, shutdown) = spawn_mock_server(move |_m, _p, _h| {
+            (
+                200,
+                vec![
+                    ("Content-Type", "application/json".into()),
+                    ("Transfer-Encoding", "chunked".into()),
+                ],
+                body_bytes.clone(),
+            )
+        });
+
+        // Default max_response_bytes (4 MiB) -> clean ResponseTooLarge
+        let client = ReadOnlyUiClient::from_origin(&origin, AuthCredentials::None).unwrap();
+        let err = client.list_spaces().unwrap_err();
+        assert!(
+            matches!(err, TransportError::ResponseTooLarge { .. }),
+            "expected ResponseTooLarge for {hex_len}, got {err:?}"
+        );
+
+        // Even with max_response_bytes = usize::MAX, ffffffffffffffff triggers checked_add(2) cleanly
+        if hex_len == "ffffffffffffffff" {
+            let mut cfg = ClientConfig::new(
+                OriginConfig::parse(&origin).unwrap(),
+                AuthCredentials::None,
+            );
+            cfg.max_response_bytes = usize::MAX;
+            let max_client = ReadOnlyUiClient::new(cfg);
+            let err2 = max_client.list_spaces().unwrap_err();
+            assert!(
+                matches!(err2, TransportError::Protocol(_)),
+                "expected Protocol overflow error for {hex_len} with usize::MAX limit, got {err2:?}"
+            );
+        }
+
+        shutdown();
+    }
+}
+
+#[test]
+fn http_rejects_crlf_accept_header_and_disallowed_endpoint_paths() {
+    let client =
+        ReadOnlyUiClient::from_origin("http://127.0.0.1:1", AuthCredentials::None).unwrap();
+
+    for bad_accept in [
+        "application/json\r\nX-Injected: evil",
+        "application/json\nX-Injected: evil",
+        "application/json\0",
+    ] {
+        assert!(
+            matches!(
+                client.get_raw("/v1/ui/spaces", bad_accept),
+                Err(TransportError::Protocol(_))
+            ),
+            "expected Protocol error for bad Accept header {bad_accept:?}"
+        );
+    }
+
+    for bad_path in [
+        "/v1/admin/users",
+        "/etc/passwd",
+        "/v1/auth/session/extra",
+        "/v1/ui/../admin",
+        "/v1/ui/spaces#frag",
+        "v1/ui/spaces",
+    ] {
+        assert!(
+            matches!(
+                client.get_raw(bad_path, "application/json"),
+                Err(TransportError::InvalidPathSegment(_))
+            ),
+            "expected InvalidPathSegment for get_raw({bad_path:?})"
+        );
+        assert!(
+            matches!(
+                client.get_json::<serde_json::Value>(bad_path),
+                Err(TransportError::InvalidPathSegment(_))
+            ),
+            "expected InvalidPathSegment for get_json({bad_path:?})"
+        );
+        assert!(
+            matches!(
+                client.open_sse_stream(bad_path, None),
+                Err(TransportError::InvalidPathSegment(_))
+            ),
+            "expected InvalidPathSegment for open_sse_stream({bad_path:?})"
+        );
+    }
 }

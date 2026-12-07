@@ -12,8 +12,9 @@ use client_theme::{
     builtin_snapshots,
 };
 use client_transport::{
-    ActivityResponseDto, AuthCredentials, ChannelDto, MessageDto, OverflowPolicy, PersonalChatDto,
-    ReadOnlyUiClient, SpaceDto, SseCoalescingQueue, StudioStateDto,
+    ActivityResponseDto, AuthCredentials, ChannelDto, MessageDto, OriginConfig, OverflowPolicy,
+    PersonalChatDto, ReadOnlyUiClient, SpaceDto, SseCoalescingQueue, StudioStateDto,
+    TransportError,
 };
 use client_ui_model::{ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2};
@@ -49,6 +50,7 @@ pub struct LiveSyncSnapshot {
 
 pub enum LiveSyncResult {
     Ok(Box<LiveSyncSnapshot>),
+    Unauthenticated(String),
     Err(String),
 }
 
@@ -101,49 +103,73 @@ impl DesktopAppState {
         apply_theme_to_egui(ctx, &theme);
 
         let invariants = ProtectedShellInvariants::builtin_default();
-        let dataset = build_offline_dataset(cli.fixture_count);
-        let selected_space_id = dataset.spaces.first().map(|s| s.id.clone());
-        let selected_channel_id = dataset.channels.first().map(|c| c.id.clone());
-        let preview_surface_validation = validate_surface_value(&dataset.preview_surface);
+        let is_live_mode = cli.server_url.is_some();
+        let parsed_origin = cli
+            .server_url
+            .as_deref()
+            .and_then(|u| OriginConfig::parse(u).ok());
+        let trusted_web_url = parsed_origin
+            .as_ref()
+            .map(|origin| format!("{}{}", origin.origin(), origin.full_path("/activity")));
 
         let mut virtualizer = MessageVirtualizer::new(8.0);
-        virtualizer.sync_messages(&dataset.messages, 780.0);
-
-        let is_live_mode = cli.server_url.is_some();
-        let auth_status = if let Some(url) = &cli.server_url {
-            AuthStatus::Authenticated {
-                principal_label: format!("Live Read-Only ({url})"),
-            }
+        let (
+            auth_status,
+            pending_approval,
+            chats,
+            spaces,
+            channels,
+            messages,
+            activity,
+            studio,
+            selected_space_id,
+            selected_channel_id,
+            preview_surface_validation,
+        ) = if is_live_mode {
+            (
+                AuthStatus::NeedsReauth {
+                    reason: "Connecting / verifying session...".to_string(),
+                },
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                ActivityResponseDto::default(),
+                StudioStateDto::default(),
+                None,
+                None,
+                validate_surface_value(&sample_preview_surface()),
+            )
         } else {
-            AuthStatus::Authenticated {
-                principal_label: "Offline Sample (Read-Only)".to_string(),
-            }
+            let dataset = build_offline_dataset(cli.fixture_count);
+            let sel_sp = dataset.spaces.first().map(|s| s.id.clone());
+            let sel_ch = dataset.channels.first().map(|c| c.id.clone());
+            let prev_val = validate_surface_value(&dataset.preview_surface);
+            virtualizer.sync_messages(&dataset.messages, 780.0);
+            let pending = derive_pending_approval(&dataset.activity);
+            (
+                AuthStatus::Authenticated {
+                    principal_label: "Offline Sample (Read-Only)".to_string(),
+                },
+                pending,
+                dataset.chats,
+                dataset.spaces,
+                dataset.channels,
+                dataset.messages,
+                dataset.activity,
+                dataset.studio,
+                sel_sp,
+                sel_ch,
+                prev_val,
+            )
         };
-
-        let pending_approval = dataset
-            .activity
-            .items
-            .iter()
-            .find(|it| it.kind == "approval" && it.status == "PENDING")
-            .map(|it| PendingApprovalBanner {
-                approval_id: it.id.clone(),
-                tool_key: it
-                    .tool_key
-                    .clone()
-                    .unwrap_or_else(|| "approval".to_string()),
-                summary: format!("{} [Open Trusted Web UI to decide]", it.title),
-            });
 
         let shell_state = TrustedShellState {
             auth_status,
             pending_approval,
             emergency_stop_active: false,
         };
-
-        let trusted_web_url = cli
-            .server_url
-            .as_deref()
-            .map(|u| format!("{}/activity", u.trim_end_matches('/')));
 
         let mut app = Self {
             safe_start,
@@ -156,12 +182,12 @@ impl DesktopAppState {
             trusted_web_url,
             center_view: CenterView::Messages,
             show_right_panel: cli.fixture_count.is_none(),
-            chats: dataset.chats,
-            spaces: dataset.spaces,
-            channels: dataset.channels,
-            messages: dataset.messages,
-            activity: dataset.activity,
-            studio: dataset.studio,
+            chats,
+            spaces,
+            channels,
+            messages,
+            activity,
+            studio,
             selected_space_id,
             selected_channel_id,
             preview_surface_validation,
@@ -240,6 +266,10 @@ impl DesktopAppState {
         });
     }
 
+    pub fn is_live_sync_pending(&self) -> bool {
+        self.sync_rx.is_some()
+    }
+
     pub fn poll_live_sync(&mut self) {
         let Some(rx) = &self.sync_rx else {
             return;
@@ -250,10 +280,13 @@ impl DesktopAppState {
                     self.shell_state.auth_status = AuthStatus::Authenticated {
                         principal_label: snap.auth_label,
                     };
+                    self.shell_state.pending_approval = derive_pending_approval(&snap.activity);
                     self.chats = snap.chats;
                     self.spaces = snap.spaces;
                     self.channels = snap.channels;
                     self.messages = snap.messages;
+                    self.selected_space_id = self.spaces.first().map(|s| s.id.clone());
+                    self.selected_channel_id = self.channels.first().map(|c| c.id.clone());
                     self.activity = snap.activity;
                     self.studio = snap.studio;
                     self.sse_queue
@@ -269,13 +302,37 @@ impl DesktopAppState {
                     self.virtualizer
                         .sync_messages(&self.messages, self.last_content_w);
                 }
+                LiveSyncResult::Unauthenticated(reason) => {
+                    self.clear_live_projection_on_failure();
+                    self.shell_state.auth_status = AuthStatus::NeedsReauth {
+                        reason: reason.clone(),
+                    };
+                    self.status_notice = format!("Re-authentication required: {reason}");
+                }
                 LiveSyncResult::Err(err_msg) => {
-                    self.status_notice =
-                        format!("Live sync failed (staying in read-only fallback): {err_msg}");
+                    self.clear_live_projection_on_failure();
+                    self.shell_state.auth_status = AuthStatus::NeedsReauth {
+                        reason: format!("Live sync error: {err_msg}"),
+                    };
+                    self.status_notice = format!("Live sync failed: {err_msg}");
                 }
             }
             self.sync_rx = None;
         }
+    }
+
+    fn clear_live_projection_on_failure(&mut self) {
+        self.shell_state.pending_approval = None;
+        self.chats.clear();
+        self.spaces.clear();
+        self.channels.clear();
+        self.messages.clear();
+        self.selected_space_id = None;
+        self.selected_channel_id = None;
+        self.activity = ActivityResponseDto::default();
+        self.studio = StudioStateDto::default();
+        self.virtualizer
+            .sync_messages(&self.messages, self.last_content_w);
     }
 
     pub fn render_ui(&mut self, ui: &mut egui::Ui) -> FrameTelemetry {
@@ -691,63 +748,75 @@ fn default_theme_state_dir() -> PathBuf {
         .join("theme-state")
 }
 
-fn perform_live_sync(
+fn derive_pending_approval(activity: &ActivityResponseDto) -> Option<PendingApprovalBanner> {
+    activity
+        .items
+        .iter()
+        .find(|it| it.kind == "approval" && it.status == "PENDING")
+        .map(|it| PendingApprovalBanner {
+            approval_id: it.id.clone(),
+            tool_key: it
+                .tool_key
+                .clone()
+                .unwrap_or_else(|| "approval".to_string()),
+            summary: format!("{} [Open Trusted Web UI to decide]", it.title),
+        })
+}
+
+enum LiveSyncFailure {
+    Unauthenticated(String),
+    Transport(TransportError),
+}
+
+impl From<TransportError> for LiveSyncFailure {
+    fn from(value: TransportError) -> Self {
+        Self::Transport(value)
+    }
+}
+
+fn try_live_sync(
     url: &str,
     bearer: Option<String>,
     cookie: Option<String>,
     csrf: Option<String>,
-) -> LiveSyncResult {
+) -> Result<LiveSyncSnapshot, LiveSyncFailure> {
     let creds = if let Some(tok) = bearer {
-        match AuthCredentials::bearer(tok) {
-            Ok(c) => c,
-            Err(e) => return LiveSyncResult::Err(e.to_string()),
-        }
+        AuthCredentials::bearer(tok)?
     } else if let Some(ck) = cookie {
-        match AuthCredentials::session_cookie(ck, csrf) {
-            Ok(c) => c,
-            Err(e) => return LiveSyncResult::Err(e.to_string()),
-        }
+        AuthCredentials::session_cookie(ck, csrf)?
     } else {
         AuthCredentials::None
     };
 
-    let client = match ReadOnlyUiClient::from_origin(url, creds) {
-        Ok(c) => c,
-        Err(e) => return LiveSyncResult::Err(e.to_string()),
-    };
+    let client = ReadOnlyUiClient::from_origin(url, creds)?;
+    let sess = client.get_auth_session()?;
+    if !sess.authenticated {
+        return Err(LiveSyncFailure::Unauthenticated(
+            "Session is not authenticated (authenticated=false)".to_string(),
+        ));
+    }
+    let auth_label = format!(
+        "{} ({})",
+        sess.user_id.unwrap_or_else(|| "user".into()),
+        sess.auth_mode.unwrap_or_else(|| "session".into())
+    );
 
-    let auth_label = match client.get_auth_session() {
-        Ok(sess) => format!(
-            "{} ({})",
-            sess.user_id.unwrap_or_else(|| "user".into()),
-            sess.auth_mode.unwrap_or_else(|| "session".into())
-        ),
-        Err(e) => return LiveSyncResult::Err(e.to_string()),
-    };
-
-    let chats = client.list_chats().unwrap_or_default();
-    let spaces = match client.list_spaces() {
-        Ok(v) => v,
-        Err(e) => return LiveSyncResult::Err(e.to_string()),
-    };
+    let chats = client.list_chats()?;
+    let spaces = client.list_spaces()?;
     let channels = if let Some(sp) = spaces.first() {
-        client.list_space_channels(&sp.id).unwrap_or_default()
+        client.list_space_channels(&sp.id)?
     } else {
         Vec::new()
     };
     let messages = if let Some(ch) = channels.first() {
-        client
-            .list_channel_messages(&ch.id, Some(100))
-            .unwrap_or_default()
+        client.list_channel_messages(&ch.id, Some(100))?
     } else {
         Vec::new()
     };
-    let activity = client
-        .get_activity(Some("all"), Some(50))
-        .unwrap_or_default();
-    let studio = client.get_studio_state().unwrap_or_default();
+    let activity = client.get_activity(Some("all"), Some(50))?;
+    let studio = client.get_studio_state()?;
 
-    LiveSyncResult::Ok(Box::new(LiveSyncSnapshot {
+    Ok(LiveSyncSnapshot {
         auth_label,
         chats,
         spaces,
@@ -755,5 +824,18 @@ fn perform_live_sync(
         messages,
         activity,
         studio,
-    }))
+    })
+}
+
+fn perform_live_sync(
+    url: &str,
+    bearer: Option<String>,
+    cookie: Option<String>,
+    csrf: Option<String>,
+) -> LiveSyncResult {
+    match try_live_sync(url, bearer, cookie, csrf) {
+        Ok(snap) => LiveSyncResult::Ok(Box::new(snap)),
+        Err(LiveSyncFailure::Unauthenticated(reason)) => LiveSyncResult::Unauthenticated(reason),
+        Err(LiveSyncFailure::Transport(e)) => LiveSyncResult::Err(e.to_string()),
+    }
 }

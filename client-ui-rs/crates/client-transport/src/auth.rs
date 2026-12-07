@@ -188,6 +188,18 @@ impl OriginConfig {
 
         let (host, port) = parse_host_port(authority)?;
         let base_path = path_part.trim_end_matches('/').to_string();
+        if base_path.contains('\\')
+            || base_path.split('/').any(|seg| {
+                seg == ".."
+                    || seg.eq_ignore_ascii_case("%2e%2e")
+                    || seg.eq_ignore_ascii_case(".%2e")
+                    || seg.eq_ignore_ascii_case("%2e.")
+            })
+        {
+            return Err(TransportError::InvalidOrigin(
+                "base URL path must not contain '..' traversal segments".to_string(),
+            ));
+        }
         let host_fmt = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {

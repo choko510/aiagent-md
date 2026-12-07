@@ -156,6 +156,11 @@ impl ReadOnlyUiClient {
         accept: &str,
     ) -> Result<HttpResponse, TransportError> {
         validate_endpoint_path(endpoint_and_query)?;
+        if accept.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(TransportError::Protocol(
+                "Accept header contains invalid control characters".to_string(),
+            ));
+        }
         let mut stream = self.connect_tcp(Some(self.config.read_timeout))?;
         let req = self.build_get_request(endpoint_and_query, accept, &[]);
         stream.write_all(req.as_bytes()).map_err(TransportError::io)?;
@@ -547,7 +552,7 @@ fn read_to_eof(
         if n == 0 {
             break;
         }
-        if buf.len() + n > max_bytes {
+        if n > max_bytes.saturating_sub(buf.len()) {
             return Err(TransportError::ResponseTooLarge {
                 limit_bytes: max_bytes,
             });
@@ -598,13 +603,16 @@ fn read_chunked_body(
         if chunk_len == 0 {
             break;
         }
-        if out.len() + chunk_len > max_bytes {
+        if chunk_len > max_bytes.saturating_sub(out.len()) {
             return Err(TransportError::ResponseTooLarge {
                 limit_bytes: max_bytes,
             });
         }
 
-        while raw.len() - pos < chunk_len + 2 {
+        let needed = chunk_len.checked_add(2).ok_or_else(|| {
+            TransportError::Protocol("HTTP chunk length overflow".to_string())
+        })?;
+        while raw.len() - pos < needed {
             let mut tmp = [0u8; 8192];
             let n = stream.read(&mut tmp).map_err(TransportError::io)?;
             if n == 0 {
@@ -684,6 +692,8 @@ fn validate_path_id(id: &str, label: &str) -> Result<(), TransportError> {
 fn validate_endpoint_path(path: &str) -> Result<(), TransportError> {
     if !path.starts_with('/')
         || path.contains("..")
+        || path.contains('\\')
+        || path.contains('#')
         || path.contains('\r')
         || path.contains('\n')
         || path.contains('\0')
@@ -691,6 +701,15 @@ fn validate_endpoint_path(path: &str) -> Result<(), TransportError> {
     {
         return Err(TransportError::InvalidPathSegment(
             "endpoint path must start with '/' and contain no traversal or whitespace".to_string(),
+        ));
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    let allowed = path_only.starts_with("/v1/ui/")
+        || path_only == "/v1/auth/session"
+        || path_only.starts_with("/v1/tasks/");
+    if !allowed {
+        return Err(TransportError::InvalidPathSegment(
+            "endpoint path must target /v1/ui/, /v1/auth/session, or /v1/tasks/".to_string(),
         ));
     }
     Ok(())
