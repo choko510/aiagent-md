@@ -14,6 +14,8 @@ import type {
   UiChannelDto,
   UiChatDto,
   UiMessageDto,
+  UiMessageListResult,
+  UiMessagePageInfoDto,
   UiNoteDto,
   UiProposalDto,
   UiSpaceDto,
@@ -105,19 +107,57 @@ export async function createChannel(
   return res.channel;
 }
 
+export type FetchMessagesOptions = {
+  limit?: number;
+  before?: string | null;
+  after?: string | null;
+};
+
+function buildMessagesQuery(opts?: FetchMessagesOptions | number): { query: string; limit: number } {
+  const normalized: FetchMessagesOptions = typeof opts === "number" ? { limit: opts } : (opts ?? {});
+  const limit = normalized.limit ?? 50;
+  const qs = new URLSearchParams();
+  qs.set("limit", String(limit));
+  if (normalized.before) qs.set("before", normalized.before);
+  if (normalized.after) qs.set("after", normalized.after);
+  return { query: qs.toString(), limit };
+}
+
+function normalizePageInfo(
+  raw: Partial<UiMessagePageInfoDto> | undefined,
+  fallbackLimit: number,
+): UiMessagePageInfoDto {
+  return {
+    limit: raw?.limit ?? fallbackLimit,
+    hasMoreOlder: Boolean(raw?.hasMoreOlder),
+    hasMoreNewer: Boolean(raw?.hasMoreNewer),
+    oldestCursor: raw?.oldestCursor ?? null,
+    newestCursor: raw?.newestCursor ?? null,
+    nextBeforeCursor: raw?.nextBeforeCursor ?? null,
+    nextAfterCursor: raw?.nextAfterCursor ?? null,
+  };
+}
+
 export async function fetchChannelMessages(
   api: ApiClient,
   channelId: string,
-  limit = 200,
-): Promise<{ items: UiMessageDto[]; activeRuns: UiActiveRunStreamDto[] }> {
-  const res = await api<{ items: UiMessageDto[]; activeRuns?: UiActiveRunStreamDto[] }>(
-    `/v1/ui/channels/${encodeURIComponent(channelId)}/messages?limit=${limit}`,
-  );
-  return { items: res.items ?? [], activeRuns: res.activeRuns ?? [] };
+  opts?: FetchMessagesOptions | number,
+): Promise<UiMessageListResult> {
+  const { query, limit } = buildMessagesQuery(opts);
+  const res = await api<{
+    items: UiMessageDto[];
+    activeRuns?: UiActiveRunStreamDto[];
+    pageInfo?: Partial<UiMessagePageInfoDto>;
+  }>(`/v1/ui/channels/${encodeURIComponent(channelId)}/messages?${query}`);
+  return {
+    items: res.items ?? [],
+    activeRuns: res.activeRuns ?? [],
+    pageInfo: normalizePageInfo(res.pageInfo, limit),
+  };
 }
 
-export async function listChannelMessages(api: ApiClient, channelId: string, limit = 200): Promise<UiMessageDto[]> {
-  const res = await fetchChannelMessages(api, channelId, limit);
+export async function listChannelMessages(api: ApiClient, channelId: string, limit = 50): Promise<UiMessageDto[]> {
+  const res = await fetchChannelMessages(api, channelId, { limit });
   return res.items;
 }
 
@@ -344,16 +384,23 @@ export async function createThread(
 export async function fetchThreadMessages(
   api: ApiClient,
   threadId: string,
-  limit = 200,
-): Promise<{ items: UiMessageDto[]; activeRuns: UiActiveRunStreamDto[] }> {
-  const res = await api<{ items: UiMessageDto[]; activeRuns?: UiActiveRunStreamDto[] }>(
-    `/v1/ui/threads/${encodeURIComponent(threadId)}/messages?limit=${limit}`,
-  );
-  return { items: res.items ?? [], activeRuns: res.activeRuns ?? [] };
+  opts?: FetchMessagesOptions | number,
+): Promise<UiMessageListResult> {
+  const { query, limit } = buildMessagesQuery(opts);
+  const res = await api<{
+    items: UiMessageDto[];
+    activeRuns?: UiActiveRunStreamDto[];
+    pageInfo?: Partial<UiMessagePageInfoDto>;
+  }>(`/v1/ui/threads/${encodeURIComponent(threadId)}/messages?${query}`);
+  return {
+    items: res.items ?? [],
+    activeRuns: res.activeRuns ?? [],
+    pageInfo: normalizePageInfo(res.pageInfo, limit),
+  };
 }
 
-export async function listThreadMessages(api: ApiClient, threadId: string, limit = 200): Promise<UiMessageDto[]> {
-  const res = await fetchThreadMessages(api, threadId, limit);
+export async function listThreadMessages(api: ApiClient, threadId: string, limit = 50): Promise<UiMessageDto[]> {
+  const res = await fetchThreadMessages(api, threadId, { limit });
   return res.items;
 }
 

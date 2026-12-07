@@ -649,7 +649,7 @@ def _seed_showcase_workspace(spaces_store: InMemoryUiSpacesStore, scope_a: Scope
 
 
 async def _login_page(page: Any, base_url: str, secret: str) -> None:
-    await page.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+    await page.goto(f"{base_url}/?ui=v8&v8Bench=1", wait_until="networkidle")
     await page.get_by_test_id("v8-auth-gate").wait_for(timeout=15000)
     await page.get_by_test_id("v8-login-token-input").fill(secret)
     await page.get_by_test_id("v8-login-submit-btn").click()
@@ -680,7 +680,7 @@ async def _run_benchmarks_and_screenshots() -> dict[str, Any]:
 
                 # P01: Cold load / DOMContentLoaded / FCP / Auth-gate ready
                 t_nav0 = time.perf_counter()
-                await page.goto(f"{base_url}/?ui=v8", wait_until="load")
+                await page.goto(f"{base_url}/?ui=v8&v8Bench=1", wait_until="load")
                 await page.get_by_test_id("v8-auth-gate").wait_for(timeout=15000)
                 auth_gate_ms = (time.perf_counter() - t_nav0) * 1000.0
                 cold_total_ms = (time.perf_counter() - t_launch) * 1000.0

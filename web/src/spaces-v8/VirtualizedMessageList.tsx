@@ -343,6 +343,7 @@ export interface VirtualizedMessageListProps {
   virtualizeThreshold?: number;
   overscan?: number;
   renderMessageItem: (msg: UiMessageDto, index: number, showDateSeparator: boolean) => ReactNode;
+  onProgrammaticScroll?: () => void;
   onVirtualStateChange?: (info: {
     virtualized: boolean;
     startIndex: number;
@@ -360,6 +361,7 @@ export default function VirtualizedMessageList({
   virtualizeThreshold = VIRTUALIZATION_THRESHOLD,
   overscan = DEFAULT_OVERSCAN,
   renderMessageItem,
+  onProgrammaticScroll,
   onVirtualStateChange,
   onLayoutSettled,
 }: VirtualizedMessageListProps) {
@@ -374,6 +376,13 @@ export default function VirtualizedMessageList({
   const prevFirstIdRef = useRef<string | null>(null);
   const prevLastIdRef = useRef<string | null>(null);
   const prevAnchorRef = useRef<{ id: string | null; offset: number }>({ id: null, offset: 0 });
+  const visibleAnchorRef = useRef<{ id: string; offsetFromContainerTop: number } | null>(null);
+  const pendingExactAnchorRef = useRef<{
+    id: string;
+    offsetFromContainerTop: number;
+    expiresAt: number;
+  } | null>(null);
+  const lastProgrammaticScrollTopRef = useRef<number | null>(null);
   const prevCommittedRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const allowInitialAnchorAdjustRef = useRef(false);
 
@@ -454,44 +463,132 @@ export default function VirtualizedMessageList({
     setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
   }, [computeVisibleRange]);
 
+  const captureVisibleAnchor = useCallback(() => {
+    const scrollEl = scrollContainerRef.current;
+    const listEl = listRef.current;
+    if (!scrollEl || !listEl) return;
+    const feedTop = scrollEl.getBoundingClientRect().top;
+    const msgEls = listEl.querySelectorAll<HTMLElement>("[data-v8-msg-id]");
+    let fallback: { id: string; offsetFromContainerTop: number } | null = null;
+    for (const el of msgEls) {
+      const id = el.getAttribute("data-v8-msg-id");
+      if (!id) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top >= feedTop - 1) {
+        visibleAnchorRef.current = { id, offsetFromContainerTop: rect.top - feedTop };
+        return;
+      }
+      if (!fallback && rect.bottom > feedTop + 1) {
+        fallback = { id, offsetFromContainerTop: rect.top - feedTop };
+      }
+    }
+    if (fallback) {
+      visibleAnchorRef.current = fallback;
+    }
+  }, [scrollContainerRef]);
+
+  const findAnchorElement = useCallback((id: string): HTMLElement | null => {
+    const listEl = listRef.current;
+    if (!listEl) return null;
+    const msgEls = listEl.querySelectorAll<HTMLElement>("[data-v8-msg-id]");
+    for (const el of msgEls) {
+      if (el.getAttribute("data-v8-msg-id") === id) {
+        return el;
+      }
+    }
+    return null;
+  }, []);
+
   useLayoutEffect(() => {
     const firstId = messages[0]?.id ?? null;
     const lastId = messages[messages.length - 1]?.id ?? null;
     const prevFirstId = prevFirstIdRef.current;
     const prevLastId = prevLastIdRef.current;
     const isPrepend =
-      shouldVirtualize &&
       prevFirstId !== null &&
       prevFirstId !== firstId &&
       prevLastId === lastId &&
       !isNearBottomRef.current;
 
-    if (isPrepend) {
-      const scrollEl = scrollContainerRef.current;
-      const prevAnchor = prevAnchorRef.current;
-      const newAnchorIdx = prevAnchor.id ? messages.findIndex((m) => m.id === prevAnchor.id) : -1;
-      if (scrollEl) {
-        if (newAnchorIdx >= 0) {
-          const delta = treeRef.current.prefixSum(newAnchorIdx) - prevAnchor.offset;
-          if (delta !== 0) {
-            scrollEl.scrollTop += delta;
+    const scrollEl = scrollContainerRef.current;
+    const listEl = listRef.current;
+
+    if (isPrepend && scrollEl) {
+      const captured = visibleAnchorRef.current;
+      const anchorId = captured?.id ?? prevAnchorRef.current.id ?? prevFirstId;
+      const targetOffset = captured?.offsetFromContainerTop ?? 0;
+
+      if (!shouldVirtualize) {
+        const anchorEl = anchorId ? findAnchorElement(anchorId) : null;
+        if (anchorEl) {
+          const curOffset = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+          const diff = curOffset - targetOffset;
+          if (Math.abs(diff) > 0.5) {
+            onProgrammaticScroll?.();
+            scrollEl.scrollTop += diff;
+            lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
           }
-        } else {
-          const movedIdx = messages.findIndex((m) => m.id === prevFirstId);
-          if (movedIdx > 0) {
-            scrollEl.scrollTop += treeRef.current.prefixSum(movedIdx);
+        }
+        pendingExactAnchorRef.current = null;
+      } else {
+        const newAnchorIdx = anchorId ? messages.findIndex((m) => m.id === anchorId) : -1;
+        if (newAnchorIdx >= 0) {
+          const listOffsetTop = listEl
+            ? listEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop
+            : 0;
+          const desiredScrollTop = Math.max(
+            0,
+            listOffsetTop + treeRef.current.prefixSum(newAnchorIdx) - targetOffset,
+          );
+          onProgrammaticScroll?.();
+          scrollEl.scrollTop = desiredScrollTop;
+          lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+          pendingExactAnchorRef.current = {
+            id: anchorId,
+            offsetFromContainerTop: targetOffset,
+            expiresAt: (typeof performance !== "undefined" ? performance.now() : Date.now()) + 500,
+          };
+        }
+      }
+      allowInitialAnchorAdjustRef.current = true;
+    } else if (prevFirstId !== firstId || prevLastId !== lastId) {
+      allowInitialAnchorAdjustRef.current = false;
+      pendingExactAnchorRef.current = null;
+    } else if (pendingExactAnchorRef.current && scrollEl) {
+      const pending = pendingExactAnchorRef.current;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now > pending.expiresAt || isNearBottomRef.current) {
+        pendingExactAnchorRef.current = null;
+      } else {
+        const anchorEl = findAnchorElement(pending.id);
+        if (anchorEl) {
+          const curOffset = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+          const diff = curOffset - pending.offsetFromContainerTop;
+          if (Math.abs(diff) > 0.5) {
+            onProgrammaticScroll?.();
+            scrollEl.scrollTop += diff;
+            lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
           }
         }
       }
-      allowInitialAnchorAdjustRef.current = false;
-    } else if (prevFirstId !== firstId || prevLastId !== lastId) {
-      allowInitialAnchorAdjustRef.current = false;
     }
 
     prevFirstIdRef.current = firstId;
     prevLastIdRef.current = lastId;
     syncVisibleRange();
-  }, [syncVisibleRange, messages, shouldVirtualize, isNearBottomRef, scrollContainerRef]);
+    captureVisibleAnchor();
+  }, [
+    syncVisibleRange,
+    captureVisibleAnchor,
+    findAnchorElement,
+    onProgrammaticScroll,
+    messages,
+    shouldVirtualize,
+    range.start,
+    range.end,
+    isNearBottomRef,
+    scrollContainerRef,
+  ]);
 
   useLayoutEffect(() => {
     if (!shouldVirtualize) {
@@ -521,34 +618,50 @@ export default function VirtualizedMessageList({
     onLayoutSettled?.();
   }, [layoutVersion, syncVisibleRange, onLayoutSettled]);
 
-  // Attach scroll + container resize listeners for dynamic visible window updates.
+  // Attach scroll + container resize listeners for anchor tracking and dynamic visible window updates.
   useEffect(() => {
-    if (!shouldVirtualize) return;
     const scrollEl = scrollContainerRef.current;
     if (!scrollEl) return;
 
     let rafPending = false;
-    const onScrollOrResize = () => {
-      if (rafPending) return;
+    const onScroll = () => {
+      const expected = lastProgrammaticScrollTopRef.current;
+      if (expected !== null && Math.abs(scrollEl.scrollTop - expected) <= 2) {
+        lastProgrammaticScrollTopRef.current = null;
+      } else {
+        lastProgrammaticScrollTopRef.current = null;
+        pendingExactAnchorRef.current = null;
+      }
+      captureVisibleAnchor();
+      if (!shouldVirtualize || rafPending) return;
       rafPending = true;
       window.requestAnimationFrame(() => {
         rafPending = false;
         syncVisibleRange();
+        captureVisibleAnchor();
       });
     };
 
-    scrollEl.addEventListener("scroll", onScrollOrResize, { passive: true });
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
     let containerObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      containerObserver = new ResizeObserver(onScrollOrResize);
+    if (shouldVirtualize && typeof ResizeObserver !== "undefined") {
+      containerObserver = new ResizeObserver(() => {
+        if (rafPending) return;
+        rafPending = true;
+        window.requestAnimationFrame(() => {
+          rafPending = false;
+          syncVisibleRange();
+          captureVisibleAnchor();
+        });
+      });
       containerObserver.observe(scrollEl);
     }
 
     return () => {
-      scrollEl.removeEventListener("scroll", onScrollOrResize);
+      scrollEl.removeEventListener("scroll", onScroll);
       containerObserver?.disconnect();
     };
-  }, [shouldVirtualize, scrollContainerRef, syncVisibleRange]);
+  }, [shouldVirtualize, scrollContainerRef, syncVisibleRange, captureVisibleAnchor]);
 
   // Single ResizeObserver tracking rendered message slots and preserving scroll anchor.
   useEffect(() => {
@@ -587,8 +700,29 @@ export default function VirtualizedMessageList({
         }
       }
 
-      if (scrollEl && anchorDeltaAboveViewport !== 0 && !isNearBottomRef.current) {
+      const pending = pendingExactAnchorRef.current;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      let adjustedExact = false;
+      if (scrollEl && pending && now <= pending.expiresAt && !isNearBottomRef.current) {
+        const anchorEl = findAnchorElement(pending.id);
+        if (anchorEl) {
+          const curOffset = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+          const diff = curOffset - pending.offsetFromContainerTop;
+          if (Math.abs(diff) > 0.5) {
+            onProgrammaticScroll?.();
+            scrollEl.scrollTop += diff;
+            lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
+          }
+          adjustedExact = true;
+        }
+      } else if (pending && (now > pending.expiresAt || isNearBottomRef.current)) {
+        pendingExactAnchorRef.current = null;
+      }
+
+      if (!adjustedExact && scrollEl && anchorDeltaAboveViewport !== 0 && !isNearBottomRef.current) {
+        onProgrammaticScroll?.();
         scrollEl.scrollTop += anchorDeltaAboveViewport;
+        lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
       }
 
       if (anyUpdated) {
@@ -605,7 +739,7 @@ export default function VirtualizedMessageList({
       ro.disconnect();
       resizeObserverRef.current = null;
     };
-  }, [shouldVirtualize, scrollContainerRef, isNearBottomRef]);
+  }, [shouldVirtualize, scrollContainerRef, isNearBottomRef, findAnchorElement, onProgrammaticScroll]);
 
   const bindSlotRef = useCallback(
     (id: string, index: number, sig: string) => (el: HTMLDivElement | null) => {
@@ -648,7 +782,7 @@ export default function VirtualizedMessageList({
 
   if (!shouldVirtualize) {
     return (
-      <div className="v8-messages" data-testid="v8-messages">
+      <div ref={listRef} className="v8-messages" data-testid="v8-messages">
         {messages.map((msg, idx) =>
           renderMessageItem(msg, idx, dateMeta.showDateFlags[idx] === 1),
         )}

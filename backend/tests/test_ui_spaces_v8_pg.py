@@ -422,3 +422,181 @@ def test_migration_0053_down_up_roundtrip(pg: PgEnv) -> None:
     finally:
         os.environ.pop("AIAGENT_ALLOW_DOWN", None)
         drop_database(env.name)
+
+
+def test_ui_messages_pg_cursor_pagination_10050_rows(pg: PgEnv, dbs: dict[str, Database]) -> None:
+    """Real PostgreSQL 10,050+ row keyset cursor pagination with identical-timestamp clusters & mid-walk inserts."""
+    t1 = admin.provision_tenant(pg.owner)
+    h1 = _hdr(t1["token"])
+
+    app = create_app(dbs["api"])
+    with TestClient(app) as client:
+        sp_res = client.post("/v1/ui/spaces", headers=h1, json={"name": "PG Cursor 10k"})
+        assert sp_res.status_code == 201
+        space_id = sp_res.json()["space"]["id"]
+        ch_id = sp_res.json()["defaultChannel"]["id"]
+
+        th_res = client.post(f"/v1/ui/channels/{ch_id}/threads", headers=h1, json={"title": "PG Cursor Thread"})
+        assert th_res.status_code == 201
+        th_id = th_res.json()["thread"]["id"]
+
+        base_dt = datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC)
+        cluster_dt = base_dt + timedelta(minutes=30)
+
+        ch_rows_to_insert: list[tuple[Any, ...]] = []
+        ch_expected: list[tuple[datetime, str]] = []
+        for idx in range(10050):
+            # Include a 120-row identical-timestamp cluster spanning multiple limit=50 page boundaries
+            ts = cluster_dt if 5000 <= idx < 5120 else base_dt + timedelta(milliseconds=idx)
+            mid = uuid7()
+            ch_rows_to_insert.append(
+                (
+                    mid,
+                    space_id,
+                    ch_id,
+                    None,
+                    t1["tenantId"],
+                    t1["userId"],
+                    t1["workspaceId"],
+                    "user" if idx % 2 == 0 else "assistant",
+                    f"pg-msg-{idx}",
+                    ts,
+                    ts,
+                )
+            )
+            ch_expected.append((ts, mid))
+
+        th_cluster_dt = base_dt + timedelta(hours=2)
+        th_rows_to_insert: list[tuple[Any, ...]] = []
+        th_expected: list[tuple[datetime, str]] = []
+        for idx in range(115):
+            ts = th_cluster_dt if 30 <= idx < 100 else base_dt + timedelta(seconds=idx)
+            mid = uuid7()
+            th_rows_to_insert.append(
+                (
+                    mid,
+                    space_id,
+                    ch_id,
+                    th_id,
+                    t1["tenantId"],
+                    t1["userId"],
+                    t1["workspaceId"],
+                    "user",
+                    f"pg-th-msg-{idx}",
+                    ts,
+                    ts,
+                )
+            )
+            th_expected.append((ts, mid))
+
+        with dbs["owner"].conn() as oc, oc.transaction():
+            with oc.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO agent.ui_messages"
+                    " (id, space_id, channel_id, thread_id, tenant_id, owner_user_id, workspace_id,"
+                    "  role, content, created_at, updated_at)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    ch_rows_to_insert + th_rows_to_insert,
+                )
+
+        ch_expected.sort(key=lambda pair: (pair[0], pair[1]))
+        th_expected.sort(key=lambda pair: (pair[0], pair[1]))
+
+        # 1. Fetch page 1 (latest 50)
+        p1_resp = client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h1, params={"limit": 50})
+        assert p1_resp.status_code == 200
+        p1 = p1_resp.json()
+        assert len(p1["items"]) == 50
+        assert p1["pageInfo"]["hasMoreOlder"] is True
+        assert p1["pageInfo"]["hasMoreNewer"] is False
+        initial_newest_cursor = p1["pageInfo"]["newestCursor"]
+        next_before = p1["pageInfo"]["nextBeforeCursor"]
+        assert next_before == p1["pageInfo"]["oldestCursor"]
+
+        # 2. Validation checks on PG route
+        assert (
+            client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h1, params={"before": "bad-cur"}).status_code == 422
+        )
+        unpadded = next_before.rstrip("=")
+        if len(unpadded) != len(next_before):
+            assert (
+                client.get(f"/v1/ui/channels/{ch_id}/messages", headers=h1, params={"before": unpadded}).status_code
+                == 422
+            )
+        assert (
+            client.get(
+                f"/v1/ui/channels/{ch_id}/messages",
+                headers=h1,
+                params={"before": next_before, "after": initial_newest_cursor},
+            ).status_code
+            == 422
+        )
+
+        # 3. Insert 15 new tail rows mid-walk and verify backward walk has 0 duplicates & 0 skips
+        appended_ids: list[str] = []
+        for idx in range(15):
+            r_post = client.post(
+                f"/v1/ui/channels/{ch_id}/messages",
+                headers=h1,
+                json={"content": f"pg-tail-{idx}"},
+            )
+            assert r_post.status_code == 201
+            appended_ids.append(r_post.json()["message"]["id"])
+
+        collected_backward: list[str] = [m["id"] for m in p1["items"]]
+        cursor = next_before
+        pages = 1
+        while cursor:
+            pg_resp = client.get(
+                f"/v1/ui/channels/{ch_id}/messages", headers=h1, params={"limit": 50, "before": cursor}
+            )
+            assert pg_resp.status_code == 200
+            pg_json = pg_resp.json()
+            assert pg_json["pageInfo"]["hasMoreNewer"] is True
+            page_ids = [m["id"] for m in pg_json["items"]]
+            collected_backward = page_ids + collected_backward
+            cursor = pg_json["pageInfo"]["nextBeforeCursor"]
+            pages += 1
+
+        assert pages == 201  # 10,050 / 50
+        assert len(collected_backward) == 10050
+        assert len(set(collected_backward)) == 10050
+        assert collected_backward == [pair[1] for pair in ch_expected]
+
+        # 4. Forward after=<initial_newest_cursor> retrieves the exact 15 appended rows
+        after_resp = client.get(
+            f"/v1/ui/channels/{ch_id}/messages",
+            headers=h1,
+            params={"limit": 50, "after": initial_newest_cursor},
+        )
+        assert after_resp.status_code == 200
+        after_json = after_resp.json()
+        assert [m["id"] for m in after_json["items"]] == appended_ids
+        assert after_json["pageInfo"]["hasMoreOlder"] is True
+        assert after_json["pageInfo"]["hasMoreNewer"] is False
+
+        # 5. Thread backward & forward cursor pagination across identical-timestamp cluster
+        th_collected: list[str] = []
+        th_cursor: str | None = None
+        th_first_page_newest: str | None = None
+        while True:
+            th_params: dict[str, Any] = {"limit": 50}
+            if th_cursor:
+                th_params["before"] = th_cursor
+            th_page = client.get(f"/v1/ui/threads/{th_id}/messages", headers=h1, params=th_params)
+            assert th_page.status_code == 200
+            th_json = th_page.json()
+            if th_first_page_newest is None:
+                th_first_page_newest = th_json["pageInfo"]["oldestCursor"]
+            th_collected = [m["id"] for m in th_json["items"]] + th_collected
+            th_cursor = th_json["pageInfo"]["nextBeforeCursor"]
+            if not th_cursor:
+                break
+        assert th_collected == [pair[1] for pair in th_expected]
+
+        assert th_first_page_newest is not None
+        th_fwd = client.get(
+            f"/v1/ui/threads/{th_id}/messages", headers=h1, params={"limit": 50, "after": th_first_page_newest}
+        )
+        assert th_fwd.status_code == 200
+        assert [m["id"] for m in th_fwd.json()["items"]] == [pair[1] for pair in th_expected[-49:]]

@@ -16,6 +16,7 @@ Security invariants:
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import re
@@ -343,6 +344,93 @@ def _decode_stream_cursor(raw_cursor: str) -> tuple[datetime, str, int]:
     return ts, raw_attempt, int(raw_seq)
 
 
+_MESSAGE_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+
+
+def _parse_utc_dt(raw: Any) -> datetime:
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+    if isinstance(raw, str):
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    raise ValueError("invalid datetime")
+
+
+def _msg_sort_key(row: dict[str, Any]) -> tuple[datetime, str]:
+    dt = _parse_utc_dt(row["created_at"])
+    uid = str(uuid.UUID(str(row["id"]))).lower()
+    return (dt, uid)
+
+
+def _encode_message_cursor(created_at: Any, msg_id: str) -> str:
+    dt = _parse_utc_dt(created_at)
+    uid = str(uuid.UUID(str(msg_id))).lower()
+    raw = json.dumps([dt.isoformat(), uid], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_message_cursor(raw_cursor: str) -> tuple[datetime, str]:
+    if not isinstance(raw_cursor, str):
+        raise UiSpacesError("INVALID_CURSOR", 422)
+    s = raw_cursor.strip()
+    if not s or len(s) > 256 or len(s) % 4 != 0 or not _MESSAGE_CURSOR_RE.fullmatch(s):
+        raise UiSpacesError("INVALID_CURSOR", 422)
+    try:
+        decoded = base64.b64decode(s.encode("ascii"), altchars=b"-_", validate=True)
+        parsed = json.loads(decoded.decode("utf-8"))
+        if not isinstance(parsed, list) or len(parsed) != 2:
+            raise ValueError("cursor tuple length")
+        raw_ts, raw_id = parsed
+        if not isinstance(raw_ts, str) or not isinstance(raw_id, str) or not raw_ts.strip() or not raw_id.strip():
+            raise ValueError("cursor field types")
+        ts = datetime.fromisoformat(raw_ts)
+        if ts.tzinfo is None:
+            raise ValueError("cursor timestamp missing timezone")
+        ts = ts.astimezone(UTC)
+        uid_obj = uuid.UUID(raw_id)
+        if str(uid_obj).lower() != raw_id.lower():
+            raise ValueError("cursor uuid must be canonical")
+        uid = str(uid_obj).lower()
+    except (ValueError, KeyError, TypeError, binascii.Error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UiSpacesError("INVALID_CURSOR", 422) from exc
+    return ts, uid
+
+
+def _resolve_message_page_params(
+    *,
+    limit: int,
+    before: str | None,
+    after: str | None,
+) -> tuple[int, tuple[datetime, str] | None, tuple[datetime, str] | None]:
+    if before is not None and after is not None:
+        raise UiSpacesError("INVALID_CURSOR_COMBINATION", 422)
+    before_cur = _decode_message_cursor(before) if before is not None else None
+    after_cur = _decode_message_cursor(after) if after is not None else None
+    bounded = max(1, min(limit, 500))
+    return bounded, before_cur, after_cur
+
+
+def _build_page_info(
+    *,
+    bounded: int,
+    page_rows: list[dict[str, Any]],
+    has_more_older: bool,
+    has_more_newer: bool,
+) -> dict[str, Any]:
+    items = [_message_dto(r) for r in page_rows]
+    oldest_cursor = _encode_message_cursor(page_rows[0]["created_at"], str(page_rows[0]["id"])) if page_rows else None
+    newest_cursor = _encode_message_cursor(page_rows[-1]["created_at"], str(page_rows[-1]["id"])) if page_rows else None
+    return {
+        "limit": bounded,
+        "hasMoreOlder": bool(has_more_older),
+        "hasMoreNewer": bool(has_more_newer),
+        "oldestCursor": oldest_cursor,
+        "newestCursor": newest_cursor,
+        "nextBeforeCursor": oldest_cursor if (has_more_older and items) else None,
+        "nextAfterCursor": newest_cursor if (has_more_newer and items) else None,
+    }
+
+
 def _canonical_message_request_sha256(
     *,
     thread_id: str | None,
@@ -562,8 +650,24 @@ class UiSpacesStore(Protocol):
     def find_message_by_idempotency_hash(
         self, s: Scope, channel_id: str, idempotency_key: str
     ) -> tuple[dict[str, Any], str | None] | None: ...
-    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]: ...
-    def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]: ...
+    def list_channel_messages(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def list_channel_messages_view(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]: ...
     def create_message(
         self,
         s: Scope,
@@ -589,8 +693,24 @@ class UiSpacesStore(Protocol):
     def create_thread(
         self, s: Scope, channel_id: str, *, title: str, origin_message_id: str | None
     ) -> dict[str, Any]: ...
-    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]: ...
-    def list_thread_messages_view(self, s: Scope, thread_id: str, *, limit: int = 100) -> dict[str, Any]: ...
+    def list_thread_messages(
+        self,
+        s: Scope,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def list_thread_messages_view(
+        self,
+        s: Scope,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]: ...
     def poll_channel_stream(
         self,
         s: Scope,
@@ -1350,8 +1470,94 @@ class PostgresUiSpacesStore:
         found = self.find_message_by_idempotency_hash(s, channel_id, idempotency_key)
         return found[0] if found is not None else None
 
-    def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]:
-        bounded = max(1, min(limit, 500))
+    def _list_scoped_messages_page_tx(
+        self,
+        c: Any,
+        s: Scope,
+        *,
+        scope_clause: str,
+        scope_params: tuple[Any, ...],
+        bounded: int,
+        before_cur: tuple[datetime, str] | None,
+        after_cur: tuple[datetime, str] | None,
+    ) -> dict[str, Any]:
+        fetch_limit = bounded + 1
+
+        def _run_query() -> tuple[list[dict[str, Any]], bool, bool]:
+            if before_cur is not None:
+                c_ts, c_id = before_cur
+                rows = c.execute(
+                    f"SELECT {_UI_MSG_COLS}"
+                    " FROM agent.ui_messages"
+                    f" WHERE {scope_clause} AND (created_at, id) < (%s::timestamptz, %s::uuid)"
+                    " ORDER BY created_at DESC, id DESC LIMIT %s",
+                    (*scope_params, c_ts, c_id, fetch_limit),
+                ).fetchall()
+                more_older = len(rows) > bounded
+                page = list(rows[:bounded])
+                page.reverse()
+                newer_row = c.execute(
+                    "SELECT 1 FROM agent.ui_messages"
+                    f" WHERE {scope_clause} AND (created_at, id) >= (%s::timestamptz, %s::uuid)"
+                    " LIMIT 1",
+                    (*scope_params, c_ts, c_id),
+                ).fetchone()
+                return page, more_older, (newer_row is not None)
+
+            if after_cur is not None:
+                c_ts, c_id = after_cur
+                rows = c.execute(
+                    f"SELECT {_UI_MSG_COLS}"
+                    " FROM agent.ui_messages"
+                    f" WHERE {scope_clause} AND (created_at, id) > (%s::timestamptz, %s::uuid)"
+                    " ORDER BY created_at ASC, id ASC LIMIT %s",
+                    (*scope_params, c_ts, c_id, fetch_limit),
+                ).fetchall()
+                more_newer = len(rows) > bounded
+                page = list(rows[:bounded])
+                older_row = c.execute(
+                    "SELECT 1 FROM agent.ui_messages"
+                    f" WHERE {scope_clause} AND (created_at, id) <= (%s::timestamptz, %s::uuid)"
+                    " LIMIT 1",
+                    (*scope_params, c_ts, c_id),
+                ).fetchone()
+                return page, (older_row is not None), more_newer
+
+            rows = c.execute(
+                f"SELECT {_UI_MSG_COLS}"
+                " FROM agent.ui_messages"
+                f" WHERE {scope_clause}"
+                " ORDER BY created_at DESC, id DESC LIMIT %s",
+                (*scope_params, fetch_limit),
+            ).fetchall()
+            more_older = len(rows) > bounded
+            page = list(rows[:bounded])
+            page.reverse()
+            return page, more_older, False
+
+        page_rows, has_more_older, has_more_newer = _run_query()
+        reconciled, active_runs = self._reconcile_runs_tx(c, s, page_rows)
+        if reconciled:
+            page_rows, has_more_older, has_more_newer = _run_query()
+        items = [_message_dto(r) for r in page_rows]
+        page_info = _build_page_info(
+            bounded=bounded,
+            page_rows=page_rows,
+            has_more_older=has_more_older,
+            has_more_newer=has_more_newer,
+        )
+        return {"items": items, "activeRuns": active_runs, "pageInfo": page_info}
+
+    def list_channel_messages_view(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        bounded, before_cur, after_cur = _resolve_message_page_params(limit=limit, before=before, after=after)
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
             ch = c.execute(
@@ -1362,20 +1568,26 @@ class PostgresUiSpacesStore:
             ).fetchone()
             if ch is None:
                 raise UiSpacesError("NOT_FOUND", 404)
-            sql = (
-                f"SELECT {_UI_MSG_COLS}"
-                " FROM agent.ui_messages"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND thread_id IS NULL"
-                " ORDER BY created_at ASC, id ASC LIMIT %s"
+            return self._list_scoped_messages_page_tx(
+                c,
+                s,
+                scope_clause="tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND channel_id=%s AND thread_id IS NULL",
+                scope_params=(s.tenant_id, s.user_id, s.workspace_id, channel_id),
+                bounded=bounded,
+                before_cur=before_cur,
+                after_cur=after_cur,
             )
-            rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, channel_id, bounded)).fetchall()
-            reconciled, active_runs = self._reconcile_runs_tx(c, s, rows)
-            if reconciled:
-                rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, channel_id, bounded)).fetchall()
-            return {"items": [_message_dto(r) for r in rows], "activeRuns": active_runs}
 
-    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
-        return list(self.list_channel_messages_view(s, channel_id, limit=limit)["items"])
+    def list_channel_messages(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return list(self.list_channel_messages_view(s, channel_id, limit=limit, before=before, after=after)["items"])
 
     def create_message(
         self,
@@ -1617,8 +1829,16 @@ class PostgresUiSpacesStore:
             assert row is not None
             return _thread_dto(row)
 
-    def list_thread_messages_view(self, s: Scope, thread_id: str, *, limit: int = 100) -> dict[str, Any]:
-        bounded = max(1, min(limit, 500))
+    def list_thread_messages_view(
+        self,
+        s: Scope,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        bounded, before_cur, after_cur = _resolve_message_page_params(limit=limit, before=before, after=after)
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
             th = c.execute(
@@ -1631,20 +1851,26 @@ class PostgresUiSpacesStore:
             ).fetchone()
             if th is None:
                 raise UiSpacesError("NOT_FOUND", 404)
-            sql = (
-                f"SELECT {_UI_MSG_COLS}"
-                " FROM agent.ui_messages"
-                " WHERE tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND thread_id=%s"
-                " ORDER BY created_at ASC, id ASC LIMIT %s"
+            return self._list_scoped_messages_page_tx(
+                c,
+                s,
+                scope_clause="tenant_id=%s AND owner_user_id=%s AND workspace_id=%s AND thread_id=%s AND thread_id IS NOT NULL",
+                scope_params=(s.tenant_id, s.user_id, s.workspace_id, thread_id),
+                bounded=bounded,
+                before_cur=before_cur,
+                after_cur=after_cur,
             )
-            rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, thread_id, bounded)).fetchall()
-            reconciled, active_runs = self._reconcile_runs_tx(c, s, rows)
-            if reconciled:
-                rows = c.execute(sql, (s.tenant_id, s.user_id, s.workspace_id, thread_id, bounded)).fetchall()
-            return {"items": [_message_dto(r) for r in rows], "activeRuns": active_runs}
 
-    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
-        return list(self.list_thread_messages_view(s, thread_id, limit=limit)["items"])
+    def list_thread_messages(
+        self,
+        s: Scope,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return list(self.list_thread_messages_view(s, thread_id, limit=limit, before=before, after=after)["items"])
 
     def poll_channel_stream(
         self,
@@ -3122,26 +3348,75 @@ class InMemoryUiSpacesStore:
                 )
         return active_runs
 
-    def list_channel_messages_view(self, s: Scope, channel_id: str, *, limit: int = 100) -> dict[str, Any]:
-        self.ensure_channel_scope(s, channel_id)
-        bounded = max(1, min(limit, 500))
-        rows = [
-            m
-            for m in self.messages.values()
-            if self._owned(m, s) and m["channel_id"] == channel_id and m["thread_id"] is None
-        ]
-        rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        active_runs = self._reconcile_in_memory(s, rows)
-        rows = [
-            m
-            for m in self.messages.values()
-            if self._owned(m, s) and m["channel_id"] == channel_id and m["thread_id"] is None
-        ]
-        rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        return {"items": [_message_dto(r) for r in rows[:bounded]], "activeRuns": active_runs}
+    def _list_scoped_messages_page_in_memory(
+        self,
+        s: Scope,
+        *,
+        predicate: Callable[[dict[str, Any]], bool],
+        bounded: int,
+        before_cur: tuple[datetime, str] | None,
+        after_cur: tuple[datetime, str] | None,
+    ) -> dict[str, Any]:
+        def _slice_rows() -> tuple[list[dict[str, Any]], bool, bool]:
+            all_rows = [m for m in self.messages.values() if self._owned(m, s) and predicate(m)]
+            all_rows.sort(key=_msg_sort_key)
+            if before_cur is not None:
+                older = [r for r in all_rows if _msg_sort_key(r) < before_cur]
+                more_older = len(older) > bounded
+                page = older[-bounded:]
+                more_newer = any(_msg_sort_key(r) >= before_cur for r in all_rows)
+                return page, more_older, more_newer
+            if after_cur is not None:
+                newer = [r for r in all_rows if _msg_sort_key(r) > after_cur]
+                more_newer = len(newer) > bounded
+                page = newer[:bounded]
+                more_older = any(_msg_sort_key(r) <= after_cur for r in all_rows)
+                return page, more_older, more_newer
+            more_older = len(all_rows) > bounded
+            page = all_rows[-bounded:]
+            return page, more_older, False
 
-    def list_channel_messages(self, s: Scope, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
-        return list(self.list_channel_messages_view(s, channel_id, limit=limit)["items"])
+        page_rows, has_more_older, has_more_newer = _slice_rows()
+        active_runs = self._reconcile_in_memory(s, page_rows)
+        page_rows, has_more_older, has_more_newer = _slice_rows()
+        items = [_message_dto(r) for r in page_rows]
+        page_info = _build_page_info(
+            bounded=bounded,
+            page_rows=page_rows,
+            has_more_older=has_more_older,
+            has_more_newer=has_more_newer,
+        )
+        return {"items": items, "activeRuns": active_runs, "pageInfo": page_info}
+
+    def list_channel_messages_view(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        bounded, before_cur, after_cur = _resolve_message_page_params(limit=limit, before=before, after=after)
+        self.ensure_channel_scope(s, channel_id)
+        return self._list_scoped_messages_page_in_memory(
+            s,
+            predicate=lambda m: m["channel_id"] == channel_id and m["thread_id"] is None,
+            bounded=bounded,
+            before_cur=before_cur,
+            after_cur=after_cur,
+        )
+
+    def list_channel_messages(
+        self,
+        s: Scope,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return list(self.list_channel_messages_view(s, channel_id, limit=limit, before=before, after=after)["items"])
 
     def create_message(
         self,
@@ -3259,18 +3534,35 @@ class InMemoryUiSpacesStore:
         self.threads[tid] = th
         return _thread_dto(th)
 
-    def list_thread_messages_view(self, s: Scope, thread_id: str, *, limit: int = 100) -> dict[str, Any]:
+    def list_thread_messages_view(
+        self,
+        s: Scope,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        bounded, before_cur, after_cur = _resolve_message_page_params(limit=limit, before=before, after=after)
         self.ensure_thread_scope(s, thread_id)
-        bounded = max(1, min(limit, 500))
-        rows = [m for m in self.messages.values() if self._owned(m, s) and m["thread_id"] == thread_id]
-        rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        active_runs = self._reconcile_in_memory(s, rows)
-        rows = [m for m in self.messages.values() if self._owned(m, s) and m["thread_id"] == thread_id]
-        rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        return {"items": [_message_dto(r) for r in rows[:bounded]], "activeRuns": active_runs}
+        return self._list_scoped_messages_page_in_memory(
+            s,
+            predicate=lambda m: m["thread_id"] == thread_id,
+            bounded=bounded,
+            before_cur=before_cur,
+            after_cur=after_cur,
+        )
 
-    def list_thread_messages(self, s: Scope, thread_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
-        return list(self.list_thread_messages_view(s, thread_id, limit=limit)["items"])
+    def list_thread_messages(
+        self,
+        s: Scope,
+        thread_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return list(self.list_thread_messages_view(s, thread_id, limit=limit, before=before, after=after)["items"])
 
     def poll_channel_stream(
         self,
@@ -4178,13 +4470,27 @@ def build_ui_spaces_router(
 
     # ------------------------------------------------------------------ Messages & Threads
     @router.get("/channels/{channel_id}/messages")
-    async def list_channel_messages(channel_id: str, s: S, limit: int = 100) -> dict[str, Any]:
+    async def list_channel_messages(
+        channel_id: str,
+        s: S,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
         try:
             chid = _parse_uuid(channel_id, not_found_on_path=True)
+            _resolve_message_page_params(limit=limit, before=before, after=after)
         except UiSpacesError as exc:
             raise _to_http_exception(exc) from None
-        view = await asyncio.to_thread(_run_store, lambda: _store().list_channel_messages_view(s, chid, limit=limit))
-        return {"schemaVersion": "1.0", "items": view["items"], "activeRuns": view["activeRuns"]}
+        view = await asyncio.to_thread(
+            _run_store, lambda: _store().list_channel_messages_view(s, chid, limit=limit, before=before, after=after)
+        )
+        return {
+            "schemaVersion": "1.0",
+            "items": view["items"],
+            "activeRuns": view["activeRuns"],
+            "pageInfo": view["pageInfo"],
+        }
 
     @router.post("/channels/{channel_id}/messages", status_code=201)
     async def post_channel_message(
@@ -4405,13 +4711,27 @@ def build_ui_spaces_router(
         return {"schemaVersion": "1.0", "thread": th}
 
     @router.get("/threads/{thread_id}/messages")
-    async def list_thread_messages(thread_id: str, s: S, limit: int = 100) -> dict[str, Any]:
+    async def list_thread_messages(
+        thread_id: str,
+        s: S,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
         try:
             thid = _parse_uuid(thread_id, not_found_on_path=True)
+            _resolve_message_page_params(limit=limit, before=before, after=after)
         except UiSpacesError as exc:
             raise _to_http_exception(exc) from None
-        view = await asyncio.to_thread(_run_store, lambda: _store().list_thread_messages_view(s, thid, limit=limit))
-        return {"schemaVersion": "1.0", "items": view["items"], "activeRuns": view["activeRuns"]}
+        view = await asyncio.to_thread(
+            _run_store, lambda: _store().list_thread_messages_view(s, thid, limit=limit, before=before, after=after)
+        )
+        return {
+            "schemaVersion": "1.0",
+            "items": view["items"],
+            "activeRuns": view["activeRuns"],
+            "pageInfo": view["pageInfo"],
+        }
 
     @router.post("/threads/{thread_id}/messages", status_code=201)
     async def post_thread_message(

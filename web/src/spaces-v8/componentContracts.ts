@@ -44,10 +44,14 @@ export type ChannelSidebarProps = {
 };
 
 export type MessageFeedProps = {
+  scopeKey?: string;
   mode: "home_empty" | "chat" | "space_channel";
   title: string;
   messages: UiMessageDto[];
   loading: boolean;
+  hasMoreOlder?: boolean;
+  loadingOlder?: boolean;
+  onLoadOlder?: () => void;
   proposals: UiProposalDto[];
   onBranchThread: (msg: UiMessageDto) => void;
   onBranchChannel?: (msg: UiMessageDto) => void;

@@ -87,6 +87,22 @@ export type UiActiveRunStreamDto = {
   nextCursor?: string | null;
 };
 
+export type UiMessagePageInfoDto = {
+  limit: number;
+  hasMoreOlder: boolean;
+  hasMoreNewer: boolean;
+  oldestCursor: string | null;
+  newestCursor: string | null;
+  nextBeforeCursor: string | null;
+  nextAfterCursor: string | null;
+};
+
+export type UiMessageListResult = {
+  items: UiMessageDto[];
+  activeRuns: UiActiveRunStreamDto[];
+  pageInfo: UiMessagePageInfoDto;
+};
+
 export type UiNoteDto = {
   id: string;
   scopeKind: "personal_chat" | "space" | "channel" | "thread";

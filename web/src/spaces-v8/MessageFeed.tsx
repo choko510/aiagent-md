@@ -6,7 +6,6 @@ import type { UiMessageDto, UiProposalDto } from "./contracts";
 import VirtualizedMessageList, {
   type StreamDeltaItem,
   type StreamQueueStats,
-  VIRTUALIZATION_THRESHOLD,
   useStreamCoalescingQueue,
 } from "./VirtualizedMessageList";
 
@@ -160,10 +159,14 @@ async function copyTextSafely(text: string): Promise<boolean> {
 }
 
 export default function MessageFeed({
+  scopeKey,
   mode,
   title,
   messages,
   loading,
+  hasMoreOlder = false,
+  loadingOlder = false,
+  onLoadOlder,
   proposals,
   onBranchThread,
   onBranchChannel,
@@ -177,6 +180,7 @@ export default function MessageFeed({
 }: MessageFeedProps) {
   const feedRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const prevScopeKeyRef = useRef<string | undefined>(scopeKey);
   const prevScrollHeightRef = useRef(0);
   const prevFirstIdRef = useRef<string | null>(null);
   const prevLastIdRef = useRef<string | null>(null);
@@ -184,6 +188,10 @@ export default function MessageFeed({
   const prevLenRef = useRef(0);
   const prevMessagesIdentityRef = useRef<readonly UiMessageDto[] | null>(null);
   const pendingScrollTargetRef = useRef<"auto" | "top" | "bottom">("auto");
+  const programmaticScrollTargetRef = useRef<number | null>(null);
+  const programmaticNearBottomRef = useRef<boolean | null>(null);
+  const jumpingToBottomRef = useRef(false);
+  const jumpTimerRef = useRef<number | null>(null);
   const virtStateRef = useRef({
     virtualized: false,
     startIndex: 0,
@@ -271,11 +279,25 @@ export default function MessageFeed({
       if (streamTimerRef.current !== null) {
         window.clearInterval(streamTimerRef.current);
       }
+      if (jumpTimerRef.current !== null) {
+        window.clearTimeout(jumpTimerRef.current);
+      }
     };
   }, []);
 
-  // Expose deterministic bench/debug harness for headless Chromium measurement.
+  // Expose deterministic bench/debug harness ONLY in dev mode or when ?v8Bench=1 is set.
   useEffect(() => {
+    const benchEnabled =
+      import.meta.env.DEV ||
+      (typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("v8Bench") === "1");
+    if (!benchEnabled) {
+      if (typeof window !== "undefined" && "__v8FeedBench" in window) {
+        delete window.__v8FeedBench;
+      }
+      return;
+    }
+
     const api: V8FeedBenchApi = {
       loadSyntheticMessages: (count, opts) => {
         const clamped = Math.max(0, Math.min(50_000, Math.floor(count)));
@@ -407,8 +429,24 @@ export default function MessageFeed({
     };
   }, [streamQueue]);
 
+  const handleProgrammaticScroll = useCallback(() => {
+    const el = feedRef.current;
+    if (el) {
+      programmaticScrollTargetRef.current = el.scrollTop;
+      programmaticNearBottomRef.current = isNearBottomRef.current;
+    }
+  }, []);
+
   useLayoutEffect(() => {
     const el = feedRef.current;
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    if (scopeChanged) {
+      prevScopeKeyRef.current = scopeKey;
+      prevLenRef.current = 0;
+      isNearBottomRef.current = true;
+      jumpingToBottomRef.current = false;
+    }
+
     const firstId = effectiveMessages[0]?.id ?? null;
     const lastMsg = effectiveMessages[effectiveMessages.length - 1];
     const lastId = lastMsg?.id ?? null;
@@ -426,33 +464,37 @@ export default function MessageFeed({
     pendingScrollTargetRef.current = "auto";
 
     const switchedScope =
+      scopeChanged ||
+      (prevLenRef.current > 0 &&
+        effectiveMessages.length > 0 &&
+        prevFirstIdRef.current !== firstId &&
+        prevLastIdRef.current !== lastId);
+
+    const isPrepend =
       prevLenRef.current > 0 &&
-      effectiveMessages.length > 0 &&
       prevFirstIdRef.current !== firstId &&
-      prevLastIdRef.current !== lastId;
+      prevLastIdRef.current === lastId &&
+      !isNearBottomRef.current;
 
     if (effectiveMessages.length === 0) {
       isNearBottomRef.current = true;
       setShowJumpButton(false);
     } else if (explicitTarget === "top") {
       el.scrollTop = 0;
+      programmaticScrollTargetRef.current = el.scrollTop;
       isNearBottomRef.current = el.scrollHeight <= el.clientHeight + 64;
+      programmaticNearBottomRef.current = isNearBottomRef.current;
       setShowJumpButton(!isNearBottomRef.current);
     } else if (explicitTarget === "bottom" || prevLenRef.current === 0 || switchedScope) {
       el.scrollTop = el.scrollHeight;
+      programmaticScrollTargetRef.current = el.scrollTop;
       isNearBottomRef.current = true;
+      programmaticNearBottomRef.current = true;
       setShowJumpButton(false);
-    } else if (
-      prevFirstIdRef.current !== firstId &&
-      prevLastIdRef.current === lastId &&
-      !isNearBottomRef.current
-    ) {
-      if (effectiveMessages.length <= VIRTUALIZATION_THRESHOLD) {
-        const delta = el.scrollHeight - prevScrollHeightRef.current;
-        if (delta > 0) {
-          el.scrollTop += delta;
-        }
-      }
+    } else if (isPrepend) {
+      // Anchor preservation is handled by VirtualizedMessageList across both
+      // non-virtualized and virtualized modes (including threshold crossings).
+      setShowJumpButton(true);
     } else if (
       effectiveMessages.length !== prevLenRef.current ||
       prevLastIdRef.current !== lastId ||
@@ -460,6 +502,8 @@ export default function MessageFeed({
     ) {
       if (isNearBottomRef.current) {
         el.scrollTop = el.scrollHeight;
+        programmaticScrollTargetRef.current = el.scrollTop;
+        programmaticNearBottomRef.current = true;
         setShowJumpButton(false);
       } else {
         setShowJumpButton(true);
@@ -472,21 +516,67 @@ export default function MessageFeed({
     prevLastContentLenRef.current = lastContentLen;
     prevLenRef.current = effectiveMessages.length;
     prevMessagesIdentityRef.current = effectiveMessages;
-  }, [effectiveMessages, title]);
+  }, [effectiveMessages, scopeKey, title]);
 
   const handleScroll = () => {
     const el = feedRef.current;
     if (!el) return;
     prevScrollHeightRef.current = el.scrollHeight;
+
+    const progTarget = programmaticScrollTargetRef.current;
+    const progNearBottom = programmaticNearBottomRef.current;
+    programmaticScrollTargetRef.current = null;
+    programmaticNearBottomRef.current = null;
+    if (progTarget !== null && Math.abs(el.scrollTop - progTarget) <= 2) {
+      if (progNearBottom) {
+        const beforeTop = el.scrollTop;
+        el.scrollTop = el.scrollHeight;
+        if (Math.abs(el.scrollTop - beforeTop) > 1) {
+          programmaticScrollTargetRef.current = el.scrollTop;
+          programmaticNearBottomRef.current = true;
+        }
+        isNearBottomRef.current = true;
+        setShowJumpButton(false);
+      }
+      return;
+    }
+
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distFromBottom <= 64;
     isNearBottomRef.current = nearBottom;
+    if (nearBottom && jumpingToBottomRef.current) {
+      jumpingToBottomRef.current = false;
+      if (jumpTimerRef.current !== null) {
+        window.clearTimeout(jumpTimerRef.current);
+        jumpTimerRef.current = null;
+      }
+    }
     setShowJumpButton(!nearBottom && effectiveMessages.length > 0);
+
+    if (
+      hasMoreOlder &&
+      !loadingOlder &&
+      onLoadOlder &&
+      !nearBottom &&
+      !jumpingToBottomRef.current &&
+      el.scrollHeight > el.clientHeight + 120 &&
+      el.scrollTop <= 120
+    ) {
+      onLoadOlder();
+    }
   };
 
   const scrollToLatest = () => {
     const el = feedRef.current;
     if (!el) return;
+    jumpingToBottomRef.current = true;
+    if (jumpTimerRef.current !== null) {
+      window.clearTimeout(jumpTimerRef.current);
+    }
+    jumpTimerRef.current = window.setTimeout(() => {
+      jumpingToBottomRef.current = false;
+      jumpTimerRef.current = null;
+    }, 800);
     const reduceMotion =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
@@ -576,6 +666,9 @@ export default function MessageFeed({
     if (el && prevMessagesIdentityRef.current === effectiveMessagesRef.current) {
       if (isNearBottomRef.current) {
         el.scrollTop = el.scrollHeight;
+        programmaticScrollTargetRef.current = el.scrollTop;
+        programmaticNearBottomRef.current = true;
+        setShowJumpButton(false);
       }
       prevScrollHeightRef.current = el.scrollHeight;
     }
@@ -605,6 +698,7 @@ export default function MessageFeed({
         <article
           className={`v8-msg ${isAssistant ? "is-assistant" : isSystem ? "is-system" : "is-user"}`}
           data-testid={`v8-msg-${msg.id}`}
+          data-v8-msg-id={msg.id}
         >
           <div
             className={`v8-avatar ${isAssistant ? "ai" : isSystem ? "system" : ""}`}
@@ -779,12 +873,27 @@ export default function MessageFeed({
             </div>
           )}
 
+          {hasMoreOlder && effectiveMessages.length > 0 && !loading && (
+            <div className="v8-load-older-bar">
+              <button
+                type="button"
+                className="v8-pill-btn v8-load-older-btn"
+                data-testid="v8-load-older-messages"
+                disabled={loadingOlder}
+                onClick={() => onLoadOlder?.()}
+              >
+                {loadingOlder ? "過去のメッセージを読み込み中..." : "過去のメッセージを読み込む"}
+              </button>
+            </div>
+          )}
+
           {effectiveMessages.length > 0 && (
             <VirtualizedMessageList
               messages={effectiveMessages}
               scrollContainerRef={feedRef}
               isNearBottomRef={isNearBottomRef}
               renderMessageItem={renderMessageCard}
+              onProgrammaticScroll={handleProgrammaticScroll}
               onVirtualStateChange={handleVirtualStateChange}
               onLayoutSettled={handleLayoutSettled}
             />

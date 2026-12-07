@@ -1,4 +1,4 @@
-import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ApiClientError,
   type ApiClient,
@@ -25,6 +25,7 @@ import {
   postThreadMessage,
   streamChannelMessages,
 } from "./api";
+import { mergeMessagesById } from "./messageMerge";
 import type {
   ActiveLocation,
   ApprovalDialogTarget,
@@ -270,6 +271,18 @@ export default function WorkspaceRightPanel({
   const activeThreadIdRef = useRef<string | null>(null);
   const seenThreadChunkIdsRef = useRef<Set<string>>(new Set());
   const threadFetchSeqRef = useRef(0);
+  const threadOlderFetchSeqRef = useRef(0);
+  const threadNextBeforeCursorRef = useRef<string | null>(null);
+  const threadHasMoreOlderRef = useRef(false);
+  const threadLoadingOlderRef = useRef(false);
+  const threadHasLoadedOlderRef = useRef(false);
+  const threadFeedRef = useRef<HTMLDivElement | null>(null);
+  const threadPrevScrollHeightRef = useRef(0);
+  const threadPrevFirstIdRef = useRef<string | null>(null);
+  const threadPrevLastIdRef = useRef<string | null>(null);
+  const threadPrevLenRef = useRef(0);
+  const threadPrevScopeRef = useRef<string | null>(null);
+  const threadNearBottomRef = useRef(true);
   const previewObjectUrlRef = useRef<string | null>(null);
   const onTaskUpdatedRef = useRef(onTaskUpdated);
   onTaskUpdatedRef.current = onTaskUpdated;
@@ -286,6 +299,9 @@ export default function WorkspaceRightPanel({
   activeThreadIdRef.current = activeThreadId;
   const [threadMessages, setThreadMessages] = useState<UiMessageDto[]>([]);
   const [streamingThreadMessages, setStreamingThreadMessages] = useState<UiMessageDto[]>([]);
+  const [threadHasMoreOlder, setThreadHasMoreOlder] = useState(false);
+  const [threadLoadingOlder, setThreadLoadingOlder] = useState(false);
+  threadHasMoreOlderRef.current = threadHasMoreOlder;
   const [newThreadTitle, setNewThreadTitle] = useState("");
   const [threadReply, setThreadReply] = useState("");
   const [threadsLoading, setThreadsLoading] = useState(false);
@@ -361,6 +377,11 @@ export default function WorkspaceRightPanel({
     taskEpochRef.current += 1;
     threadStreamEpochRef.current += 1;
     threadFetchSeqRef.current += 1;
+    threadOlderFetchSeqRef.current += 1;
+    threadNextBeforeCursorRef.current = null;
+    threadHasMoreOlderRef.current = false;
+    threadLoadingOlderRef.current = false;
+    threadHasLoadedOlderRef.current = false;
     taskAbortRef.current?.abort();
     threadStreamAbortRef.current?.abort();
     threadStreamAbortRef.current = null;
@@ -371,6 +392,8 @@ export default function WorkspaceRightPanel({
     setLocalThreadId(null);
     setThreadMessages([]);
     setStreamingThreadMessages([]);
+    setThreadHasMoreOlder(false);
+    setThreadLoadingOlder(false);
     setNewThreadTitle("");
     setThreadReply("");
     setNotes([]);
@@ -561,12 +584,7 @@ export default function WorkspaceRightPanel({
                 pendingRunIds.clear();
               }
               setStreamingThreadMessages((prev) => prev.filter((m) => m.runId !== finalMsg.runId));
-              setThreadMessages((prev) => {
-                if (prev.some((m) => m.id === finalMsg.id)) {
-                  return prev.map((m) => (m.id === finalMsg.id ? finalMsg : m));
-                }
-                return [...prev, finalMsg];
-              });
+              setThreadMessages((prev) => mergeMessagesById(prev, [finalMsg]));
               onTaskUpdatedRef.current?.();
             },
           });
@@ -582,9 +600,13 @@ export default function WorkspaceRightPanel({
           }
           if (res.unauthorized) break;
           if (!isComplete() && !isStale()) {
-            const refreshed = await fetchThreadMessages(apiFetch, threadId);
+            const refreshed = await fetchThreadMessages(apiFetch, threadId, { limit: 50 });
             if (isStale()) break;
-            setThreadMessages(refreshed.items);
+            setThreadMessages((prev) => mergeMessagesById(prev, refreshed.items));
+            if (!threadHasLoadedOlderRef.current) {
+              setThreadHasMoreOlder(refreshed.pageInfo.hasMoreOlder);
+              threadNextBeforeCursorRef.current = refreshed.pageInfo.nextBeforeCursor;
+            }
             if (refreshed.activeRuns.length === 0) {
               pendingRunIds.clear();
               setStreamingThreadMessages([]);
@@ -606,18 +628,28 @@ export default function WorkspaceRightPanel({
   );
 
   const loadThreadMsgs = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, opts?: { preserveOlder?: boolean }) => {
       if (!authenticated) return null;
+      const preserveOlder = Boolean(opts?.preserveOlder && activeThreadIdRef.current === threadId);
       activeThreadIdRef.current = threadId;
       const myEpoch = scopeEpochRef.current;
       const myFetchSeq = ++threadFetchSeqRef.current;
+      if (!preserveOlder) {
+        threadOlderFetchSeqRef.current += 1;
+        threadNextBeforeCursorRef.current = null;
+        threadHasMoreOlderRef.current = false;
+        threadLoadingOlderRef.current = false;
+        threadHasLoadedOlderRef.current = false;
+        setThreadHasMoreOlder(false);
+        setThreadLoadingOlder(false);
+      }
       threadStreamEpochRef.current += 1;
       threadStreamAbortRef.current?.abort();
       threadStreamAbortRef.current = null;
       seenThreadChunkIdsRef.current.clear();
       setStreamingThreadMessages([]);
       try {
-        const res = await fetchThreadMessages(apiFetch, threadId);
+        const res = await fetchThreadMessages(apiFetch, threadId, { limit: 50 });
         if (
           scopeEpochRef.current !== myEpoch ||
           threadFetchSeqRef.current !== myFetchSeq ||
@@ -625,7 +657,17 @@ export default function WorkspaceRightPanel({
         ) {
           return null;
         }
-        setThreadMessages(res.items);
+        if (preserveOlder) {
+          setThreadMessages((prev) => mergeMessagesById(prev, res.items));
+          if (!threadHasLoadedOlderRef.current) {
+            setThreadHasMoreOlder(res.pageInfo.hasMoreOlder);
+            threadNextBeforeCursorRef.current = res.pageInfo.nextBeforeCursor;
+          }
+        } else {
+          setThreadMessages(res.items);
+          setThreadHasMoreOlder(res.pageInfo.hasMoreOlder);
+          threadNextBeforeCursorRef.current = res.pageInfo.nextBeforeCursor;
+        }
         if (res.activeRuns.length > 0 && location.channelId) {
           void startThreadStream(
             location.channelId,
@@ -651,6 +693,56 @@ export default function WorkspaceRightPanel({
     },
     [apiFetch, authenticated, location.channelId, startThreadStream],
   );
+
+  const loadOlderThreadMsgs = useCallback(async () => {
+    const threadId = activeThreadIdRef.current;
+    if (!authenticated || !threadId) return;
+    if (threadLoadingOlderRef.current || !threadHasMoreOlderRef.current) return;
+    const beforeCursor = threadNextBeforeCursorRef.current;
+    if (!beforeCursor) return;
+
+    const myEpoch = scopeEpochRef.current;
+    const myScopeSeq = threadFetchSeqRef.current;
+    const myOlderSeq = ++threadOlderFetchSeqRef.current;
+    threadLoadingOlderRef.current = true;
+    setThreadLoadingOlder(true);
+    try {
+      const res = await fetchThreadMessages(apiFetch, threadId, { limit: 50, before: beforeCursor });
+      if (
+        scopeEpochRef.current !== myEpoch ||
+        threadFetchSeqRef.current !== myScopeSeq ||
+        threadOlderFetchSeqRef.current !== myOlderSeq ||
+        activeThreadIdRef.current !== threadId
+      ) {
+        return;
+      }
+      threadHasLoadedOlderRef.current = true;
+      if (res.items.length > 0) {
+        setThreadMessages((prev) => mergeMessagesById(prev, res.items));
+      }
+      setThreadHasMoreOlder(res.pageInfo.hasMoreOlder);
+      threadNextBeforeCursorRef.current = res.pageInfo.nextBeforeCursor;
+    } catch (err) {
+      if (
+        scopeEpochRef.current === myEpoch &&
+        threadFetchSeqRef.current === myScopeSeq &&
+        threadOlderFetchSeqRef.current === myOlderSeq &&
+        activeThreadIdRef.current === threadId
+      ) {
+        setPanelError(err instanceof ApiClientError ? `${err.code} (HTTP ${err.status})` : String(err));
+      }
+    } finally {
+      if (
+        scopeEpochRef.current === myEpoch &&
+        threadFetchSeqRef.current === myScopeSeq &&
+        threadOlderFetchSeqRef.current === myOlderSeq &&
+        activeThreadIdRef.current === threadId
+      ) {
+        threadLoadingOlderRef.current = false;
+        setThreadLoadingOlder(false);
+      }
+    }
+  }, [apiFetch, authenticated]);
 
   const loadScopedNotes = useCallback(async () => {
     if (!authenticated || !noteAndArtifactScope) {
@@ -1046,7 +1138,7 @@ export default function WorkspaceRightPanel({
       if (res.taskDispatchError) {
         setPanelError(`タスク投入警告 (${res.taskDispatchError.code}): ${res.taskDispatchError.message}`);
       }
-      const loaded = await loadThreadMsgs(activeThreadId);
+      const loaded = await loadThreadMsgs(activeThreadId, { preserveOlder: true });
       const alreadyFinalized = Boolean(
         res.message.runId &&
           loaded?.items.some((m) => m.role === "assistant" && m.runId === res.message.runId),
@@ -1173,6 +1265,66 @@ export default function WorkspaceRightPanel({
     const pending = streamingThreadMessages.filter((m) => !m.runId || !finalizedRuns.has(m.runId));
     return pending.length > 0 ? [...threadMessages, ...pending] : threadMessages;
   }, [threadMessages, streamingThreadMessages]);
+
+  useLayoutEffect(() => {
+    const el = threadFeedRef.current;
+    const scopeChanged = threadPrevScopeRef.current !== activeThreadId;
+    if (scopeChanged) {
+      threadPrevScopeRef.current = activeThreadId;
+      threadPrevLenRef.current = 0;
+      threadNearBottomRef.current = true;
+    }
+    const firstId = mergedThreadMessages[0]?.id ?? null;
+    const lastId = mergedThreadMessages[mergedThreadMessages.length - 1]?.id ?? null;
+    if (!el) {
+      threadPrevFirstIdRef.current = firstId;
+      threadPrevLastIdRef.current = lastId;
+      threadPrevLenRef.current = mergedThreadMessages.length;
+      return;
+    }
+    const isPrepend =
+      !scopeChanged &&
+      threadPrevLenRef.current > 0 &&
+      threadPrevFirstIdRef.current !== firstId &&
+      threadPrevLastIdRef.current === lastId &&
+      !threadNearBottomRef.current;
+
+    if (mergedThreadMessages.length === 0) {
+      threadNearBottomRef.current = true;
+    } else if (scopeChanged || threadPrevLenRef.current === 0) {
+      el.scrollTop = el.scrollHeight;
+      threadNearBottomRef.current = true;
+    } else if (isPrepend) {
+      const delta = el.scrollHeight - threadPrevScrollHeightRef.current;
+      if (delta > 0) {
+        el.scrollTop += delta;
+      }
+    } else if (threadNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    threadPrevScrollHeightRef.current = el.scrollHeight;
+    threadPrevFirstIdRef.current = firstId;
+    threadPrevLastIdRef.current = lastId;
+    threadPrevLenRef.current = mergedThreadMessages.length;
+  }, [mergedThreadMessages, activeThreadId]);
+
+  const handleThreadFeedScroll = () => {
+    const el = threadFeedRef.current;
+    if (!el) return;
+    threadPrevScrollHeightRef.current = el.scrollHeight;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom <= 48;
+    threadNearBottomRef.current = nearBottom;
+    if (
+      threadHasMoreOlder &&
+      !threadLoadingOlder &&
+      !nearBottom &&
+      el.scrollHeight > el.clientHeight + 80 &&
+      el.scrollTop <= 120
+    ) {
+      void loadOlderThreadMsgs();
+    }
+  };
 
   const taskBrowserSessions = useMemo(
     () => (activeTaskId ? browserSessions.filter((s) => s.taskId === activeTaskId) : []),
@@ -1308,7 +1460,23 @@ export default function WorkspaceRightPanel({
                 {activeThreadId && (
                   <div className="v8-side-card" data-testid="thread-detail-box">
                     <strong>スレッド内メッセージ ({mergedThreadMessages.length})</strong>
-                    <div className="v8-thread-messages">
+                    <div
+                      ref={threadFeedRef}
+                      className="v8-thread-messages"
+                      data-testid="v8-thread-messages"
+                      onScroll={handleThreadFeedScroll}
+                    >
+                      {threadHasMoreOlder && (
+                        <button
+                          type="button"
+                          className="v8-pill-btn v8-load-older-btn"
+                          data-testid="v8-thread-load-older-messages"
+                          disabled={threadLoadingOlder}
+                          onClick={() => void loadOlderThreadMsgs()}
+                        >
+                          {threadLoadingOlder ? "読み込み中..." : "過去のメッセージを読み込む"}
+                        </button>
+                      )}
                       {mergedThreadMessages.map((m) => (
                         <div key={m.id} className="v8-thread-msg" data-testid={`thread-msg-${m.id}`}>
                           <div className="v8-muted">

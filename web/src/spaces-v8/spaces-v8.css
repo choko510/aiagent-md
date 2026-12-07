@@ -741,6 +741,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
 }
 
 .v8-feed-inner,
@@ -763,6 +764,17 @@
   color: var(--v8-muted, #9b9da8);
   font-size: 13px;
   text-align: center;
+}
+
+.v8-load-older-bar {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 6px;
+}
+
+.v8-load-older-btn {
+  min-height: 32px;
+  font-size: 12px;
 }
 
 .v8-welcome-hero {
