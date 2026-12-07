@@ -1033,8 +1033,10 @@ def start_services(
         sem_ok, _ = config.semantic_memory_availability_decision(profile=prof, env=eff_env)
         if not sem_ok:
             eff_env["AIAGENT_MEMORY_SEMANTIC_ENABLED"] = "0"
+        auto_ok, _ = config.semantic_autosave_availability_decision(profile=prof, env=eff_env)
+        if not auto_ok:
+            eff_env["AIAGENT_MEMORY_AUTOSAVE_ENABLED"] = "0"
         for hard_off in (
-            "AIAGENT_MEMORY_AUTOSAVE_ENABLED",
             "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED",
             "AIAGENT_EVENT_INGESTION_ENABLED",
             "AIAGENT_EVENT_INGESTION_AUTO_WORKER",

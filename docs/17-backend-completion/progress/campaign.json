@@ -2,7 +2,7 @@
   "campaign_id": "BACKEND-COMPLETION",
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
-  "db_schema_version": 59,
+  "db_schema_version": 60,
   "current_wave": 9,
   "current_integration_sha": "bb4a6ea97d83a14c1c2e4aaee80c203c0a76634d",
   "wave_status": {
@@ -547,5 +547,12 @@
     "R7-06": "CODE_ACCEPTED",
     "R7-07": "CODE_ACCEPTED",
     "R7-08": "CODE_ACCEPTED"
+  },
+  "r8_p1_items": {
+    "P1-01": "PASS_PRODUCT_E2E",
+    "P1-02": "PASS_SERVICE_INTEGRATION",
+    "P1-03": "PASS_PRODUCT_E2E",
+    "P1-04": "PASS_PRODUCT_E2E",
+    "P1-05": "PASS_PRODUCT_E2E"
   }
 }

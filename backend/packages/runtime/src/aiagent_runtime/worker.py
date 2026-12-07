@@ -454,7 +454,7 @@ class RuntimeWorker:
                         SELECT id::text, owner_user_id::text, state, goal_kind, target_cycles, completed_cycles,
                                lease_token, reserved_micro_usd, spent_micro_usd, budget_micro_usd,
                                active_task_id, active_reservation_id::text, active_reservation_micro_usd,
-                               active_goal_revision, revision, eval_interval_seconds, achievement_criteria_json
+                               active_goal_revision, revision, eval_interval_seconds, cron_expr, achievement_criteria_json
                           FROM agent.persistent_goals
                          WHERE tenant_id = %s::uuid AND id = %s::uuid
                          {lock_clause}
@@ -467,7 +467,7 @@ class RuntimeWorker:
                         SELECT id::text, owner_user_id::text, state, goal_kind, target_cycles, completed_cycles,
                                lease_token, reserved_micro_usd, spent_micro_usd, budget_micro_usd,
                                active_task_id, active_reservation_id::text, active_reservation_micro_usd,
-                               active_goal_revision, revision, eval_interval_seconds, achievement_criteria_json
+                               active_goal_revision, revision, eval_interval_seconds, cron_expr, achievement_criteria_json
                           FROM agent.persistent_goals
                          WHERE tenant_id = %s::uuid AND active_task_id = %s
                          {lock_clause}
@@ -565,13 +565,17 @@ class RuntimeWorker:
                             g["achievement_criteria_json"] if isinstance(g["achievement_criteria_json"], list) else []
                         )
                         if raw_criteria:
-                            # R7-06: Actually evaluate every required achievement criterion (never complete on mere non-empty text!)
-                            achieved = all(
-                                str(crit.get("expectedSubstring", crit.get("keyword", ""))).strip().lower()
-                                in res_text.lower()
+                            # P1-05: Reject malformed/empty criteria; never auto-complete on empty expectedSubstring!
+                            valid_required = [
+                                str(crit.get("expectedSubstring", crit.get("keyword", ""))).strip()
                                 for crit in raw_criteria
                                 if isinstance(crit, dict) and crit.get("required", True)
-                            ) and bool(res_text)
+                            ]
+                            achieved = (
+                                bool(res_text)
+                                and bool(valid_required)
+                                and all(bool(tok) and tok.lower() in res_text.lower() for tok in valid_required)
+                            )
                         else:
                             achieved = bool(res_text)
                     elif kind == "periodic" and target_cycles is not None and next_cycles >= target_cycles:
@@ -591,10 +595,20 @@ class RuntimeWorker:
                     if achieved
                     else (min(1.0, next_cycles / float(target_cycles)) if (target_cycles and ok_cycle) else 0.0)
                 )
+                from datetime import timedelta as _td
+
+                from aiagent_core.scheduler import next_after as _next_after
+
                 interval_s = (
                     int(g["eval_interval_seconds"])
                     if g["eval_interval_seconds"] is not None
                     else (300 if kind == "periodic" else 60)
+                )
+                now_utc = datetime.now(UTC)
+                next_eval_dt = (
+                    _next_after(str(g["cron_expr"]), "UTC", now_utc)
+                    if g.get("cron_expr")
+                    else (now_utc + _td(seconds=interval_s))
                 )
                 c.execute(
                     """
@@ -609,7 +623,7 @@ class RuntimeWorker:
                            progress = CASE WHEN %s THEN progress ELSE GREATEST(progress, %s) END,
                            completed_cycles = %s,
                            state = %s,
-                           next_eval_at = now() + make_interval(secs => %s),
+                           next_eval_at = %s,
                            updated_at = now()
                      WHERE tenant_id = %s::uuid AND id = %s::uuid
                     """,
@@ -620,7 +634,7 @@ class RuntimeWorker:
                         next_progress,
                         next_cycles,
                         next_state,
-                        interval_s,
+                        next_eval_dt,
                         tenant_id,
                         gid,
                     ),

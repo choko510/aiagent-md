@@ -2253,6 +2253,102 @@ class ModelGateway:
                 except Exception:
                     pass
 
+    def complete_background_extraction_sync(self, system_prompt: str, conversation_text: str) -> str:
+        """Composition-root extraction completion routed through ModelGateway providers/routes (P1-01)."""
+        import asyncio as _asyncio
+
+        from aiagent_context.models import forbid_secrets as _forbid_secrets
+
+        _forbid_secrets(conversation_text)
+        default_model = os.environ.get("AIAGENT_MODEL", "fake-gateway")
+        route_list = self.routes.get(default_model) or (next(iter(self.routes.values())) if self.routes else [])
+        if not route_list:
+            raise RuntimeError("NO_MODEL_ROUTE_CONFIGURED")
+        route = route_list[0]
+        provider = self.providers.get(route.provider)
+        if provider is None:
+            raise RuntimeError(f"MODEL_PROVIDER_NOT_FOUND:{route.provider}")
+
+        async def _call() -> str:
+            res_text = ""
+            upstream_model = str(
+                getattr(route, "provider_model", None) or getattr(route, "upstream_model", None) or default_model
+            )
+            async for ev in provider.stream(
+                upstream_model,
+                system_prompt,
+                [{"role": "user", "content": conversation_text}],
+                [],
+                max_output_tokens=512,
+            ):
+                if getattr(ev, "kind", None) == "delta" and getattr(ev, "text", None):
+                    res_text += str(ev.text)
+                elif getattr(ev, "kind", None) == "done" and getattr(ev, "text", None) and not res_text:
+                    res_text = str(ev.text)
+                elif isinstance(ev, dict):
+                    if ev.get("delta"):
+                        res_text += str(ev["delta"])
+                    elif ev.get("content") and not res_text:
+                        res_text = str(ev["content"])
+            return res_text
+
+        return _asyncio.run(_call())
+
+    def _authorized_keyword_fallback(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        query: str,
+        top_k: int,
+        task_id: str | None,
+    ) -> list[dict[str, Any]]:
+        """Real authorized decrypted CJK/ASCII keyword fallback (P1-03: never an empty stub)."""
+        import base64 as _b64
+        import json as _json
+
+        from aiagent_memory.managed_mem0 import _tokenize
+
+        from .context_artifacts import artifact_aad
+
+        q_tokens = _tokenize(query)
+        ring = getattr(self, "context_keys", None) or getattr(self, "ring", None)
+        if ring is None:
+            return []
+        fallback_items: list[dict[str, Any]] = []
+        with self.db.conn() as c:
+            crows = c.execute(
+                "SELECT * FROM agent.memory_owner_fetch_authorized_ciphertexts(%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s)",
+                (tenant_id, owner_user_id, workspace_id, task_id, max(10, top_k * 3)),
+            ).fetchall()
+        for cr in crows:
+            cipher = ring.cipher(str(cr["key_id"]))
+            aad = artifact_aad(
+                tenant_id,
+                owner_user_id,
+                str(cr["task_id"]),
+                str(cr["run_id"]),
+                str(cr["projection_artifact_id"]),
+                str(cr["key_id"]),
+            )
+            dec = _json.loads(cipher.decrypt(bytes(cr["nonce"]), bytes(cr["ciphertext"]), aad))
+            body_txt = _b64.b64decode(dec["body"], validate=True).decode("utf-8", "replace")
+            i_tokens = _tokenize(body_txt)
+            kw = len(q_tokens & i_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+            if kw > 0.0:
+                fallback_items.append(
+                    {
+                        "memoryId": str(cr["memory_id"]),
+                        "taskId": str(cr["task_id"]),
+                        "revision": int(cr["revision"]),
+                        "score": round(kw, 4),
+                        "text": body_txt,
+                    }
+                )
+        fallback_items.sort(key=lambda x: -float(x["score"]))
+        return fallback_items[: max(1, min(top_k, 20))]
+
     async def retrieve_owner_memory(
         self,
         *,
@@ -2263,28 +2359,62 @@ class ModelGateway:
         top_k: int = 5,
         task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Owner-scoped pgvector semantic retrieval with canonical DB re-authorization and graceful keyword fallback (R6-A A-04)."""
+        """Owner-scoped pgvector semantic retrieval with canonical DB re-authorization and real keyword fallback (P1-03)."""
+        from aiagent_context.models import forbid_secrets as _forbid_secrets
+
+        _forbid_secrets(query)
         allowed, reason = config.semantic_memory_availability_decision(profile=config.profile())
         if not allowed:
             return {"retrievalMode": "keyword_fallback", "usedKeywordFallback": True, "reason": reason, "items": []}
         provider_name, model_version, _dims = config.configured_embedding_provider_and_model()
+        if config.profile() == "production" and provider_name == "fake":
+            items = self._authorized_keyword_fallback(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                query=query,
+                top_k=top_k,
+                task_id=task_id,
+            )
+            return {
+                "retrievalMode": "keyword_fallback",
+                "usedKeywordFallback": True,
+                "reason": "FAKE_EMBEDDING_PRODUCTION_DISABLED",
+                "items": items,
+            }
         provider = self.embedding_providers.get(provider_name)
         if provider is None:
+            items = self._authorized_keyword_fallback(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                query=query,
+                top_k=top_k,
+                task_id=task_id,
+            )
             return {
                 "retrievalMode": "keyword_fallback",
                 "usedKeywordFallback": True,
                 "reason": "EMBEDDING_PROVIDER_UNAVAILABLE",
-                "items": [],
+                "items": items,
             }
         try:
             vec_res = await provider.embed(model_version, [query])
             q_vec = list(vec_res.vectors[0]) if vec_res.vectors else []
             if not q_vec:
+                items = self._authorized_keyword_fallback(
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    query=query,
+                    top_k=top_k,
+                    task_id=task_id,
+                )
                 return {
                     "retrievalMode": "keyword_fallback",
                     "usedKeywordFallback": True,
                     "reason": "EMPTY_EMBEDDING",
-                    "items": [],
+                    "items": items,
                 }
             from psycopg.types.json import Jsonb as _Jsonb
 
@@ -2318,51 +2448,15 @@ class ModelGateway:
                 ],
             }
         except Exception as exc:
-            # R7-03: Real authorized decrypted keyword fallback (never an empty stub!)
-            fallback_items: list[dict[str, Any]] = []
             try:
-                import base64 as _b64
-                import json as _json
-
-                from aiagent_memory.managed_mem0 import _tokenize
-
-                from .context_artifacts import artifact_aad
-
-                q_tokens = _tokenize(query)
-                with self.db.conn() as c:
-                    crows = c.execute(
-                        "SELECT * FROM agent.memory_owner_fetch_authorized_ciphertexts(%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s)",
-                        (tenant_id, owner_user_id, workspace_id, task_id, max(10, top_k * 3)),
-                    ).fetchall()
-                ring = getattr(self, "context_keys", None) or getattr(self, "ring", None)
-                for cr in crows:
-                    if ring is None:
-                        continue
-                    cipher = ring.cipher(str(cr["key_id"]))
-                    aad = artifact_aad(
-                        tenant_id,
-                        owner_user_id,
-                        str(cr["task_id"]),
-                        str(cr["run_id"]),
-                        str(cr["projection_artifact_id"]),
-                        str(cr["key_id"]),
-                    )
-                    dec = _json.loads(cipher.decrypt(bytes(cr["nonce"]), bytes(cr["ciphertext"]), aad))
-                    body_txt = _b64.b64decode(dec["body"], validate=True).decode("utf-8", "replace")
-                    i_tokens = _tokenize(body_txt)
-                    kw = len(q_tokens & i_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
-                    if kw > 0.0:
-                        fallback_items.append(
-                            {
-                                "memoryId": str(cr["memory_id"]),
-                                "taskId": str(cr["task_id"]),
-                                "revision": int(cr["revision"]),
-                                "score": round(kw, 4),
-                                "text": body_txt,
-                            }
-                        )
-                fallback_items.sort(key=lambda x: -float(x["score"]))
-                fallback_items = fallback_items[: max(1, min(top_k, 20))]
+                fallback_items = self._authorized_keyword_fallback(
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    query=query,
+                    top_k=top_k,
+                    task_id=task_id,
+                )
             except Exception:
                 fallback_items = []
             return {

@@ -589,8 +589,12 @@ class MemoryExtractionWorker:
                 return 0
 
             autosave_ok, _ = config.semantic_autosave_availability_decision(profile=config.profile())
-            mode = MemoryPolicyMode.CONSENTED_AUTOSAVE if autosave_ok else MemoryPolicyMode.EXTRACT_CANDIDATES
-            ext = ManagedMem0Extractor(mode=mode)
+            if not autosave_ok:
+                # P1-04: Never incur LLM extraction charges for candidates that would be discarded
+                q.ack(job, "SKIP_AUTOSAVE_DISABLED")
+                return 0
+            src_rev = max(1, int(src["goal_revision"]))
+            ext = ManagedMem0Extractor(mode=MemoryPolicyMode.CONSENTED_AUTOSAVE)
             cands = extract_from_conversation_via_gateway(
                 extractor=ext,
                 conversation_text=conversation_text,
@@ -601,13 +605,13 @@ class MemoryExtractionWorker:
                 scope=FeedbackScope.USER,
                 scope_id=owner_id,
                 source_ref=task_id,
-                source_revision=max(1, int(src["goal_revision"])),
+                source_revision=src_rev,
                 server_verified_consent=True,
                 server_verified_trusted_source=True,
                 existing_entries={},
             )
             saved_count = 0
-            if autosave_ok and cands and self.ingest_put_fn is not None:
+            if cands and self.ingest_put_fn is not None:
                 _, model_version, _ = config.configured_embedding_provider_and_model()
                 sem_ok = config.semantic_memory_availability_decision(profile=config.profile())[0]
                 now = datetime.now(UTC)
@@ -622,20 +626,22 @@ class MemoryExtractionWorker:
                     fact_text = f"{cand.key}: {cand.value}".strip()
                     if not fact_text:
                         continue
-                    art_id = str(
-                        self.ingest_put_fn(tenant_id, owner_id, ws_id, task_id, fact_text, f"mem0:{cand.content_hash}")
-                    )
+                    digest = cand.content_hash or sha256(fact_text.encode("utf-8")).hexdigest()[:24]
+                    art_id = str(self.ingest_put_fn(tenant_id, owner_id, ws_id, task_id, fact_text, f"mem0:{digest}"))
                     mem_id = str(uuid7())
                     with self.db.tx() as c:
-                        c.execute(
-                            "SELECT * FROM agent.memory_extract_commit_canonical("
-                            "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid,"
+                        row = c.execute(
+                            "SELECT memory_id, source_epoch, created FROM agent.memory_extract_commit_canonical_idempotent("
+                            "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s::uuid, %s::uuid,"
                             " %s, %s, %s, %s, %s, %s)",
                             (
                                 tenant_id,
                                 owner_id,
                                 ws_id,
                                 task_id,
+                                run_id,
+                                src_rev,
+                                digest,
                                 mem_id,
                                 art_id,
                                 "managed_mem0",
@@ -645,8 +651,9 @@ class MemoryExtractionWorker:
                                 model_version,
                                 sem_ok,
                             ),
-                        )
-                    saved_count += 1
+                        ).fetchone()
+                    if row is not None and bool(row["created"]):
+                        saved_count += 1
             q.ack(job, f"EXTRACTED:{saved_count}")
             return saved_count
         except Exception as exc:

@@ -132,6 +132,15 @@ def _is_valid_http_endpoint(raw: str) -> bool:
     val = raw.strip()
     if not val:
         return False
+    # Support canonical Compose RPC endpoint formats: tcp:host:port and unix:/path/to.sock (P1-02)
+    if val.startswith("tcp:") and not val.startswith("tcp://"):
+        body = val[4:]
+        if ":" not in body:
+            return False
+        host, port_s = body.rsplit(":", 1)
+        return bool(host.strip()) and port_s.isdigit() and 1 <= int(port_s) <= 65535
+    if val.startswith("unix:"):
+        return val[5:].startswith("/") and len(val[5:]) > 1
     parsed = urlparse(val)
     return parsed.scheme in ("http", "https", "tcp") and bool(parsed.netloc)
 
