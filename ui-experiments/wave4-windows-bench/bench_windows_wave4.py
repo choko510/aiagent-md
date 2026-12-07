@@ -4,10 +4,10 @@
 Reuses Wave 0 measurement methodology (`psutil` USS / Private Commit / CPU%,
 process wall cold-start + internal first_paint_ms, and 10k-message virtual scroll p95).
 """
+
 from __future__ import annotations
 
 import json
-import os
 import platform
 import shutil
 import statistics
@@ -46,10 +46,12 @@ def summarize(values: list[float]) -> dict[str, object]:
 
 def collect_env_info() -> dict[str, str]:
     rustc_ver = "unknown"
-    try:
-        rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
-    except Exception:
-        pass
+    rustc_bin = shutil.which("rustc")
+    if rustc_bin:
+        try:
+            rustc_ver = subprocess.check_output([rustc_bin, "--version"], text=True).strip()  # noqa: S603
+        except Exception:
+            pass
     return {
         "os": platform.platform(),
         "machine": platform.machine(),
@@ -66,7 +68,7 @@ def run_p01_idle(exe: Path, tmp_root: Path) -> dict[str, object]:
 
     for idx in range(1, TRIALS + 1):
         theme_dir = tmp_root / f"p01_theme_{idx}"
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # noqa: S603
             [
                 str(exe),
                 "--fixture",
@@ -118,7 +120,7 @@ def run_p02_launch(exe: Path, tmp_root: Path) -> dict[str, object]:
         out_json = tmp_root / f"p02_trial_{idx}.json"
         theme_dir = tmp_root / f"p02_theme_{idx}"
         t0 = time.perf_counter()
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [
                 str(exe),
                 "--fixture",
@@ -128,6 +130,7 @@ def run_p02_launch(exe: Path, tmp_root: Path) -> dict[str, object]:
                 "--theme-dir",
                 str(theme_dir),
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=30,
@@ -162,7 +165,7 @@ def run_p03_scroll_10k(exe: Path, tmp_root: Path) -> dict[str, object]:
     for idx in range(1, TRIALS + 1):
         out_json = tmp_root / f"p03_trial_{idx}.json"
         theme_dir = tmp_root / f"p03_theme_{idx}"
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [
                 str(exe),
                 "--bench-scroll",
@@ -170,6 +173,7 @@ def run_p03_scroll_10k(exe: Path, tmp_root: Path) -> dict[str, object]:
                 "--theme-dir",
                 str(theme_dir),
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=60,
