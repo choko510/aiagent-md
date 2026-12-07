@@ -158,6 +158,14 @@
   color: var(--v8-warning, #e1ab69);
 }
 
+.v8-studio-provenance-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--v8-muted, #9b9da8);
+}
+
 .v8-studio-preview-wrap {
   border: 1px solid var(--v8-border, #ffffff14);
   border-radius: var(--v8-radius-card, 8px);

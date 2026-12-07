@@ -115,7 +115,12 @@ class _StudioE2EDb:
 
 def _build_studio_e2e_env(
     dist_dir: Path,
+    *,
+    wired_gateway: bool = True,
 ) -> tuple[FastAPI, InMemoryUiSpacesStore, InMemoryUiCustomizationStore, dict[str, str]]:
+    from aiagent_gateways.model_gateway import ModelGateway, Route
+    from aiagent_gateways.providers import FakeModelProvider
+
     db = _StudioE2EDb()
     spaces_store = InMemoryUiSpacesStore()
     studio_store = InMemoryUiCustomizationStore()
@@ -143,30 +148,23 @@ def _build_studio_e2e_env(
         pinned=False,
     )
 
+    gw = (
+        ModelGateway(
+            None,  # type: ignore[arg-type]
+            {"fake": FakeModelProvider()},
+            {"fake-gateway": [Route("fake", "f")]},
+        )
+        if wired_gateway
+        else None
+    )
+
     app = create_app(
         db,  # type: ignore[arg-type]
         web_dist_dir=dist_dir,
         ui_spaces_store=spaces_store,
         ui_customization_store=studio_store,
-        model_catalog_provider=lambda _tid: {
-            "schemaVersion": "1.0",
-            "gatewayConnected": True,
-            "profile": "development",
-            "catalogRevision": "1",
-            "models": [
-                {
-                    "model": "fake-gateway",
-                    "enabled": True,
-                    "revision": "1",
-                    "status": "READY_DEV",
-                    "reason": "OK",
-                    "selectable": True,
-                    "externalRecipient": False,
-                    "capabilities": None,
-                    "rate": {"configured": False},
-                }
-            ],
-        },
+        model_catalog_provider=gw,
+        model_studio_invoker=gw,
     )
     return app, spaces_store, studio_store, owner_a
 
@@ -225,6 +223,16 @@ def test_wave3_customization_studio_e2e() -> None:
                 await wasm_badge.wait_for(timeout=10000)
                 assert "WASM / HTML実行 (Tier 2): Wave 5 対象外のため無効" in await wasm_badge.inner_text()
 
+                # Verify honest LLM Gateway generation badge & mode selector when wired
+                gen_mode_badge = page.get_by_test_id("v8-studio-generation-mode-badge")
+                await gen_mode_badge.get_by_text("AI LLM生成 (Model Gateway: fake-gateway)").wait_for(timeout=10000)
+                await page.get_by_test_id("v8-studio-gen-mode-select").select_option("template")
+                await gen_mode_badge.get_by_text(
+                    "テンプレートモード (モデル未接続 — AI自由生成ではありません)"
+                ).wait_for(timeout=10000)
+                await page.get_by_test_id("v8-studio-gen-mode-select").select_option("auto")
+                await gen_mode_badge.get_by_text("AI LLM生成 (Model Gateway: fake-gateway)").wait_for(timeout=10000)
+
                 wasm_resp = await page.evaluate(
                     """async () => {
                       const s = await fetch('/v1/auth/session', { credentials: 'include' }).then(r => r.json());
@@ -250,6 +258,11 @@ def test_wave3_customization_studio_e2e() -> None:
                 await page.get_by_test_id("v8-studio-generate-btn").click()
 
                 await page.get_by_test_id("v8-studio-repair-badge").get_by_text("PREVIEW_READY").wait_for(timeout=10000)
+                await (
+                    page.get_by_test_id("v8-studio-result-provenance")
+                    .get_by_text("AI LLM (fake-gateway")
+                    .wait_for(timeout=10000)
+                )
                 await page.get_by_test_id("v8-studio-preview-sandbox").wait_for(timeout=10000)
 
                 ui3b_merged = await _is_ui3b_merged(page)
@@ -278,6 +291,11 @@ def test_wave3_customization_studio_e2e() -> None:
                 await page.get_by_test_id("v8-studio-generate-btn").click()
 
                 await page.get_by_test_id("v8-studio-repair-badge").get_by_text("PREVIEW_READY").wait_for(timeout=10000)
+                await (
+                    page.get_by_test_id("v8-studio-result-provenance")
+                    .get_by_text("AI LLM (fake-gateway")
+                    .wait_for(timeout=10000)
+                )
                 await page.get_by_test_id("v8-studio-preview-sandbox").wait_for(timeout=10000)
 
                 if ui3b_merged:
@@ -522,6 +540,11 @@ def test_wave3_customization_studio_e2e() -> None:
                     .get_by_text("mutated: false")
                     .wait_for(timeout=10000)
                 )
+                await (
+                    page.get_by_test_id("v8-studio-space-proposal-provenance")
+                    .get_by_text("AI LLM (fake-gateway")
+                    .wait_for(timeout=10000)
+                )
                 assert "旅行・旅程プラン" in await proposal_box.inner_text()
                 assert len(spaces_store.spaces) == spaces_before
                 assert len(spaces_store.tasks) == tasks_before
@@ -551,6 +574,74 @@ def test_wave3_customization_studio_e2e() -> None:
                 assert "artifactSha256" not in await page.get_by_test_id("v8-studio-export-output").inner_text()
                 await page.get_by_test_id("v8-studio-close").click()
 
+                assert page_errors == [], f"Unexpected browser pageerrors: {page_errors}"
+            finally:
+                await context.close()
+                await browser.close()
+
+    try:
+        _run(_drive())
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)
+        sock.close()
+
+
+def test_wave3_customization_studio_unwired_mode_honest_badge_e2e() -> None:
+    """Verify Studio UI honestly displays template-only mode when Model Gateway is unwired."""
+    playwright_async = pytest.importorskip("playwright.async_api")
+    async_playwright = playwright_async.async_playwright
+    dist_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+    assert (dist_dir / "index.html").is_file(), "Run `npm --prefix web run build` before Playwright tests"
+
+    app, _, _, owner_a = _build_studio_e2e_env(dist_dir, wired_gateway=False)
+    port, srv, th, sock = _start_uvicorn_thread(app)
+    base_url = f"http://127.0.0.1:{port}"
+
+    async def _drive() -> None:
+        page_errors: list[str] = []
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(viewport={"width": 1366, "height": 900}, locale="ja-JP")
+            page = await context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            try:
+                await page.goto(f"{base_url}/?ui=v8", wait_until="networkidle")
+                await page.get_by_test_id("v8-login-token-input").fill(owner_a["token"])
+                await page.get_by_test_id("v8-login-submit-btn").click()
+                await page.get_by_test_id("v8-auth-status-badge").get_by_text("AUTHENTICATED").wait_for(timeout=10000)
+
+                await page.get_by_test_id("v8-trusted-studio-btn").click()
+                await page.get_by_test_id("v8-studio-modal").wait_for(timeout=10000)
+
+                gen_badge = page.get_by_test_id("v8-studio-generation-mode-badge")
+                await gen_badge.get_by_text("テンプレートモード (モデル未接続 — AI自由生成ではありません)").wait_for(
+                    timeout=10000
+                )
+                await page.get_by_test_id("v8-studio-llm-unavailable-notice").wait_for(timeout=10000)
+
+                llm_opt_disabled = await (
+                    page.get_by_test_id("v8-studio-gen-mode-select").locator("option[value='llm']").is_disabled()
+                )
+                assert llm_opt_disabled is True
+
+                await page.get_by_test_id("v8-studio-kind").select_option("client-theme")
+                await page.get_by_test_id("v8-studio-prompt").fill("Ocean dark theme")
+                await page.get_by_test_id("v8-studio-generate-btn").click()
+
+                await page.get_by_test_id("v8-studio-repair-badge").get_by_text("PREVIEW_READY").wait_for(timeout=10000)
+                await (
+                    page.get_by_test_id("v8-studio-result-provenance")
+                    .get_by_text("テンプレート生成 (AI自由生成ではありません)")
+                    .wait_for(timeout=10000)
+                )
+
+                await page.get_by_test_id("v8-studio-space-proposal-btn").click()
+                await (
+                    page.get_by_test_id("v8-studio-space-proposal-provenance")
+                    .get_by_text("テンプレート生成 (AI自由生成ではありません)")
+                    .wait_for(timeout=10000)
+                )
                 assert page_errors == [], f"Unexpected browser pageerrors: {page_errors}"
             finally:
                 await context.close()

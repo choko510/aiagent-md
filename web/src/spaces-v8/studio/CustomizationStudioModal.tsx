@@ -5,11 +5,14 @@ import { PreviewSandbox } from "./PreviewSandbox";
 import type {
   StudioExportBundle,
   StudioGenerateResponse,
+  StudioGenerationMode,
   StudioPackageKind,
   StudioReleaseDto,
   StudioReleaseKind,
+  StudioResolvedGenerationMode,
   StudioSpaceProposalResponse,
   StudioStateResponse,
+  StudioUsageDto,
   WcagContrastAuditResult,
 } from "./contracts";
 import {
@@ -39,6 +42,11 @@ type PreviewState = {
   artifactSha256?: string | null;
   repairAttempts?: number;
   errorLog?: readonly string[];
+  generationMode?: StudioResolvedGenerationMode;
+  aiGenerated?: boolean;
+  modelUsed?: string | null;
+  provider?: string | null;
+  usage?: StudioUsageDto | null;
   label: string;
 };
 
@@ -105,6 +113,7 @@ export default function CustomizationStudioModal({
   onClose,
 }: CustomizationStudioModalProps) {
   const [packageKind, setPackageKind] = useState<StudioPackageKind>("client-theme");
+  const [generationMode, setGenerationMode] = useState<StudioGenerationMode>("auto");
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [selectedCaps, setSelectedCaps] = useState<string[]>(["read_channel_summary"]);
@@ -138,6 +147,7 @@ export default function CustomizationStudioModal({
   useEffect(() => {
     if (!authenticated) {
       setPackageKind("client-theme");
+      setGenerationMode("auto");
       setTitle("");
       setPrompt("");
       setSelectedCaps(["read_channel_summary"]);
@@ -196,25 +206,39 @@ export default function CustomizationStudioModal({
         prompt: prompt.trim(),
         title: title.trim() || undefined,
         requestedCapabilities: selectedCaps.length > 0 ? selectedCaps : undefined,
+        generationMode,
       });
       setGenResult(res);
       const normalizedLog = normalizeErrorLog(res.errorLog);
-      setPreviewTarget({
-        packageKind,
-        artifact: res.artifact ?? {},
-        requestedCapabilities: res.requestedCapabilities ?? [],
-        approvedCapabilities: res.release?.approvedCapabilities ?? [],
-        artifactSha256: res.artifactSha256,
-        repairAttempts: res.repairAttempts,
-        errorLog: normalizedLog,
-        label: res.release?.title ?? (title.trim() || packageKind),
-      });
+      const hasArtifact = Boolean(res.artifact && Object.keys(res.artifact).length > 0);
+      if (res.status === "REJECTED" && !hasArtifact) {
+        setPreviewTarget(null);
+      } else {
+        setPreviewTarget({
+          packageKind,
+          artifact: res.artifact ?? {},
+          requestedCapabilities: res.requestedCapabilities ?? [],
+          approvedCapabilities: res.release?.approvedCapabilities ?? [],
+          artifactSha256: res.artifactSha256,
+          repairAttempts: res.repairAttempts,
+          errorLog: normalizedLog,
+          generationMode: res.generationMode,
+          aiGenerated: res.aiGenerated,
+          modelUsed: res.modelUsed,
+          provider: res.provider,
+          usage: res.usage,
+          label: res.release?.title ?? (title.trim() || packageKind),
+        });
+      }
       setContrastAudit(null);
       await onRefreshStudio();
+      const modeTag = res.aiGenerated
+        ? `AI LLM (${res.modelUsed ?? "gateway"})`
+        : "テンプレート (非LLM)";
       if (res.status === "REJECTED") {
-        setStudioError(`生成が拒否されました (${res.status}) · repairAttempts=${res.repairAttempts}`);
+        setStudioError(`生成が拒否されました (${res.status}) · ${modeTag} · repairAttempts=${res.repairAttempts}`);
       } else {
-        setStudioNotice(`生成完了 (${res.status}) · repairAttempts=${res.repairAttempts}`);
+        setStudioNotice(`生成完了 (${res.status}) · ${modeTag} · repairAttempts=${res.repairAttempts}`);
       }
     } catch (err) {
       setStudioError(formatErr(err));
@@ -241,9 +265,13 @@ export default function CustomizationStudioModal({
         prompt: effectivePrompt,
         currentSpaceName: currentSpaceName ?? undefined,
         messages: msgSnippets.length > 0 ? msgSnippets : undefined,
+        generationMode,
       });
       setSpaceProposal(res);
-      setStudioNotice("読み取り専用 Space Proposal を生成しました (mutated: false)");
+      const modeLabel = res.aiGenerated
+        ? `AI LLM (${res.modelUsed ?? "gateway"})`
+        : "テンプレート (非LLM)";
+      setStudioNotice(`読み取り専用 Space Proposal を生成しました (${modeLabel}, mutated: false)`);
     } catch (err) {
       setStudioError(formatErr(err));
     } finally {
@@ -321,6 +349,10 @@ export default function CustomizationStudioModal({
   if (!open) return null;
 
   const genErrorLog = genResult ? normalizeErrorLog(genResult.errorLog) : [];
+  const genPolicy = studioState?.policy?.generation;
+  const llmAvailable = genPolicy?.llmAvailable === true;
+  const defaultModel = genPolicy?.defaultModel ?? null;
+  const usingLlmMode = llmAvailable && generationMode !== "template";
 
   return (
     <div
@@ -405,8 +437,25 @@ export default function CustomizationStudioModal({
           >
             <div className="v8-studio-section-head">
               <h3>AI UI Studio (Tier 0 / Tier 1 生成 &amp; サンドボックス検証)</h3>
-              <span className="v8-ir-badge v8-ir-badge-info">宣言的 IR のみ</span>
+              <div className="v8-studio-actions-row">
+                <span
+                  className={`v8-ir-badge ${usingLlmMode ? "v8-ir-badge-success" : "v8-ir-badge-warning"}`}
+                  data-testid="v8-studio-generation-mode-badge"
+                >
+                  {usingLlmMode
+                    ? `AI LLM生成 (Model Gateway: ${defaultModel ?? "gateway"})`
+                    : "テンプレートモード (モデル未接続 — AI自由生成ではありません)"}
+                </span>
+                <span className="v8-ir-badge v8-ir-badge-info">宣言的 IR のみ</span>
+              </div>
             </div>
+
+            {!llmAvailable && (
+              <div className="v8-panel-banner v8-panel-banner-warn" data-testid="v8-studio-llm-unavailable-notice">
+                Model Gateway 未接続のため決定的なテンプレート生成で動作します（AI自由生成は利用不可
+                {genPolicy?.reason ? `: ${genPolicy.reason}` : ""}）。
+              </div>
+            )}
 
             <div className="v8-studio-form-grid">
               <label className="v8-ir-field">
@@ -425,18 +474,41 @@ export default function CustomizationStudioModal({
               </label>
 
               <label className="v8-ir-field">
-                <span className="v8-ir-field-label">タイトル (任意)</span>
-                <input
-                  type="text"
+                <span className="v8-ir-field-label">生成モード (Generation Mode)</span>
+                <select
                   className="v8-ir-input"
-                  data-testid="v8-studio-title"
-                  placeholder="例: Ocean Compact"
-                  value={title}
+                  data-testid="v8-studio-gen-mode-select"
+                  value={generationMode}
                   disabled={busy}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
+                  onChange={(e) => setGenerationMode(e.target.value as StudioGenerationMode)}
+                >
+                  <option value="auto">
+                    {llmAvailable
+                      ? `auto (AI LLM: ${defaultModel ?? "gateway"})`
+                      : "auto (モデル未接続 -> テンプレートフォールバック)"}
+                  </option>
+                  <option value="llm" disabled={!llmAvailable}>
+                    {llmAvailable
+                      ? `llm (AI LLM 必須: ${defaultModel ?? "gateway"})`
+                      : "llm (利用不可: モデル未接続)"}
+                  </option>
+                  <option value="template">template (決定的テンプレートのみ — 非AI)</option>
+                </select>
               </label>
             </div>
+
+            <label className="v8-ir-field">
+              <span className="v8-ir-field-label">タイトル (任意)</span>
+              <input
+                type="text"
+                className="v8-ir-input"
+                data-testid="v8-studio-title"
+                placeholder="例: Ocean Compact"
+                value={title}
+                disabled={busy}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </label>
 
             <label className="v8-ir-field">
               <span className="v8-ir-field-label">生成プロンプト</span>
@@ -492,6 +564,7 @@ export default function CustomizationStudioModal({
 
               {packageKind === "ephemeral-reply" &&
                 genResult?.status === "PREVIEW_READY" &&
+                genResult.artifact &&
                 onSendEphemeralReply && (
                   <button
                     type="button"
@@ -500,6 +573,7 @@ export default function CustomizationStudioModal({
                     disabled={busy}
                     onClick={() =>
                       void runReleaseAction("一時的返信UIを現在チャンネルへ投稿しました", async () => {
+                        if (!genResult.artifact) return;
                         await onSendEphemeralReply(
                           prompt.trim() || "Ephemeral UI Reply",
                           genResult.artifact,
@@ -521,6 +595,23 @@ export default function CustomizationStudioModal({
                     {genResult.budgetUsed?.maxRepairAttempts ?? 3}
                   </span>
                 </div>
+                <div className="v8-studio-provenance-row" data-testid="v8-studio-result-provenance">
+                  <span>
+                    生成方式:{" "}
+                    <strong>
+                      {genResult.aiGenerated
+                        ? `AI LLM (${genResult.modelUsed ?? "gateway"} / ${genResult.provider ?? "gateway"})`
+                        : "テンプレート生成 (AI自由生成ではありません)"}
+                    </strong>
+                  </span>
+                  <span>mode={genResult.generationMode ?? "template"}</span>
+                  {genResult.usage && (
+                    <span>
+                      tokens={genResult.usage.inputTokens}in/{genResult.usage.outputTokens}out · cost=
+                      {genResult.usage.estimatedCostMicroUsd}µUSD · {genResult.usage.durationMs}ms
+                    </span>
+                  )}
+                </div>
                 {genResult.artifactSha256 && (
                   <div className="v8-muted">SHA-256: {genResult.artifactSha256.slice(0, 16)}...</div>
                 )}
@@ -538,14 +629,26 @@ export default function CustomizationStudioModal({
               <div className="v8-studio-preview-wrap">
                 <div className="v8-studio-section-head">
                   <strong>PreviewSandbox: {previewTarget.label}</strong>
-                  {contrastAudit && (
-                    <span
-                      className={`v8-ir-badge ${contrastAudit.allPassed ? "v8-ir-badge-success" : "v8-ir-badge-danger"}`}
-                      data-testid="v8-studio-contrast-summary"
-                    >
-                      {contrastAudit.allPassed ? "WCAG AA PASS" : "WCAG AA FAIL"}
-                    </span>
-                  )}
+                  <div className="v8-studio-actions-row">
+                    {previewTarget.generationMode && (
+                      <span
+                        className={`v8-ir-badge ${previewTarget.aiGenerated ? "v8-ir-badge-success" : "v8-ir-badge-warning"}`}
+                        data-testid="v8-studio-preview-provenance-badge"
+                      >
+                        {previewTarget.aiGenerated
+                          ? `AI LLM: ${previewTarget.modelUsed ?? "gateway"}`
+                          : "テンプレート (非AI)"}
+                      </span>
+                    )}
+                    {contrastAudit && (
+                      <span
+                        className={`v8-ir-badge ${contrastAudit.allPassed ? "v8-ir-badge-success" : "v8-ir-badge-danger"}`}
+                        data-testid="v8-studio-contrast-summary"
+                      >
+                        {contrastAudit.allPassed ? "WCAG AA PASS" : "WCAG AA FAIL"}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <PreviewSandbox
                   packageKind={previewTarget.packageKind}
@@ -575,6 +678,24 @@ export default function CustomizationStudioModal({
                   >
                     readOnly: {String(spaceProposal.readOnly)} / mutated: {String(spaceProposal.mutated)}
                   </span>
+                </div>
+                <div className="v8-studio-provenance-row" data-testid="v8-studio-space-proposal-provenance">
+                  <span>
+                    生成方式:{" "}
+                    <strong>
+                      {spaceProposal.aiGenerated
+                        ? `AI LLM (${spaceProposal.modelUsed ?? "gateway"} / ${spaceProposal.provider ?? "gateway"})`
+                        : "テンプレート生成 (AI自由生成ではありません)"}
+                    </strong>
+                  </span>
+                  {typeof spaceProposal.repairAttempts === "number" && (
+                    <span>repairs={spaceProposal.repairAttempts}</span>
+                  )}
+                  {spaceProposal.usage && (
+                    <span>
+                      tokens={spaceProposal.usage.totalTokens} · cost={spaceProposal.usage.estimatedCostMicroUsd}µUSD
+                    </span>
+                  )}
                 </div>
                 <div>{spaceProposal.proposal.suggestedDescription}</div>
                 <div className="v8-muted">{spaceProposal.proposal.rationale}</div>

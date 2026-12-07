@@ -20,6 +20,7 @@ import copy
 import hashlib
 import hmac
 import json
+import os
 import re
 import time
 from collections.abc import Mapping
@@ -27,19 +28,27 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from aiagent_domain import uuid7
+from aiagent_domain.rpcwire import RpcError
 from aiagent_domain.ui_ir import validate_surface, validate_theme
 from psycopg.types.json import Jsonb
 
+from . import config
 from .commands import Scope
 from .db import Database
 from .logging import redact as redact_secrets
+from .rpc import RpcClient
 
 MAX_REPAIR_ATTEMPTS = 3
 MAX_GENERATION_BYTES = 32_768
 MAX_DURATION_MS = 2000
+MAX_LLM_DURATION_MS = 15_000
+MAX_CUMULATIVE_TOKENS = 12_000
+MAX_CUMULATIVE_COST_MICRO_USD = 50_000
 MAX_PROMPT_CHARS = 4000
 MAX_TITLE_CHARS = 256
 MAX_EXTENSION_ID_CHARS = 128
+
+GENERATION_MODES: frozenset[str] = frozenset({"auto", "llm", "template"})
 
 PACKAGE_KINDS: frozenset[str] = frozenset({"client-theme", "client-ui", "ephemeral-reply"})
 RELEASE_PACKAGE_KINDS: frozenset[str] = frozenset({"client-theme", "client-ui"})
@@ -750,8 +759,14 @@ def generate_bounded_artifact(
         "requestedCapabilities": caps,
         "repairAttempts": repair_attempts,
         "errorLog": error_log,
+        "generationMode": "template",
+        "aiGenerated": False,
+        "modelUsed": None,
+        "provider": None,
+        "usage": None,
         "budgetUsed": {
             "repairAttempts": repair_attempts,
+            "attemptsUsed": repair_attempts,
             "maxRepairAttempts": MAX_REPAIR_ATTEMPTS,
             "bytes": byte_size,
             "maxBytes": MAX_GENERATION_BYTES,
@@ -837,6 +852,11 @@ def generate_space_proposal(
     return {
         "readOnly": True,
         "mutated": False,
+        "generationMode": "template",
+        "aiGenerated": False,
+        "modelUsed": None,
+        "provider": None,
+        "usage": None,
         "proposal": {
             "suggestedSpaceName": name[:128],
             "suggestedIcon": icon,
@@ -845,6 +865,818 @@ def generate_space_proposal(
             "suggestedChannels": channels,
             "rationale": "会話トピックを専用SpaceとChannelへ分離することで、コンテキストの混線を防ぎます。",
         },
+    }
+
+
+class StudioModelInvoker(Protocol):
+    """Protocol for invoking ModelGateway.studio_complete (RPC client or in-process ModelGateway)."""
+
+    async def studio_complete(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        model: str | None = None,
+        system: str,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int = 2048,
+        timeout_ms: int = 15_000,
+        max_cost_micro_usd: int = 50_000,
+    ) -> dict[str, Any]: ...
+
+
+class RpcStudioModelInvoker:
+    """Default RPC invoker calling `model.studio_complete` on Model Gateway."""
+
+    def __init__(self, endpoint: str, key: bytes) -> None:
+        self._endpoint = endpoint
+        self._key = key
+
+    async def studio_complete(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        model: str | None = None,
+        system: str,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int = 2048,
+        timeout_ms: int = 15_000,
+        max_cost_micro_usd: int = 50_000,
+    ) -> dict[str, Any]:
+        rpc_timeout = max(2.0, min(20.0, timeout_ms / 1000.0 + 2.0))
+        client = RpcClient(self._endpoint, "api", self._key, timeout_s=rpc_timeout)
+        body: dict[str, Any] = {
+            "tenantId": tenant_id,
+            "ownerUserId": owner_user_id,
+            "workspaceId": workspace_id,
+            "system": system,
+            "messages": messages,
+            "maxOutputTokens": max_output_tokens,
+            "timeoutMs": timeout_ms,
+            "maxCostMicroUsd": max_cost_micro_usd,
+        }
+        if model is not None:
+            body["model"] = model
+        return await client.call("model.studio_complete", body)
+
+
+def resolve_studio_invoker(
+    *,
+    model_catalog_provider: Any = None,
+    model_studio_invoker: Any = None,
+) -> StudioModelInvoker | None:
+    """Resolve an active StudioModelInvoker from injection, catalog provider, or Model Gateway RPC env."""
+    if model_studio_invoker is not None and hasattr(model_studio_invoker, "studio_complete"):
+        return model_studio_invoker  # type: ignore[no-any-return]
+    if model_catalog_provider is not None and hasattr(model_catalog_provider, "studio_complete"):
+        return model_catalog_provider  # type: ignore[no-any-return]
+    endpoint = os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT", "").strip()
+    key = config.secret("AIAGENT_API_MODEL_RPC_KEY", required=False)
+    if endpoint and key is not None:
+        try:
+            key_bytes = bytes.fromhex(key.reveal())
+        except ValueError:
+            return None
+        return RpcStudioModelInvoker(endpoint, key_bytes)
+    return None
+
+
+def studio_generation_policy(
+    catalog: Mapping[str, Any] | None,
+    invoker_available: bool,
+) -> dict[str, Any]:
+    """Compute honest generation availability metadata for `/v1/ui/studio/state`."""
+    gateway_connected = bool(catalog and catalog.get("gatewayConnected"))
+    raw_models = catalog.get("models") if isinstance(catalog, Mapping) else None
+    selectable_models = [
+        str(m["model"])
+        for m in (raw_models or [])
+        if isinstance(m, Mapping) and m.get("selectable") is True and isinstance(m.get("model"), str)
+    ]
+    default_model: str | None = None
+    if selectable_models:
+        default_model = (
+            "fake-gateway"
+            if config.profile() != "production" and "fake-gateway" in selectable_models
+            else selectable_models[0]
+        )
+
+    llm_available = gateway_connected and invoker_available and default_model is not None
+    reason: str | None = None
+    if not llm_available:
+        if not gateway_connected:
+            reason = str((catalog or {}).get("reason") or "MODEL_GATEWAY_UNWIRED")
+        elif not invoker_available:
+            reason = "STUDIO_INVOKER_UNAVAILABLE"
+        else:
+            reason = "NO_SELECTABLE_MODEL"
+
+    template_fallback_allowed = True
+    mode = "llm_gateway" if llm_available else ("template_fallback" if template_fallback_allowed else "unavailable")
+    return {
+        "mode": mode,
+        "llmAvailable": llm_available,
+        "gatewayConnected": gateway_connected,
+        "defaultModel": default_model,
+        "reason": reason,
+        "templateFallbackAllowed": template_fallback_allowed,
+    }
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _validate_selected_model(
+    model: str | None,
+    catalog: Mapping[str, Any] | None,
+) -> str | None:
+    if model is None:
+        return None
+    if not isinstance(model, str) or not model.strip():
+        raise UiCustomizationError("INVALID_MODEL", 422)
+    cleaned = model.strip()
+    if isinstance(catalog, Mapping) and isinstance(catalog.get("models"), list):
+        entries = {
+            str(item.get("model")): item
+            for item in catalog["models"]
+            if isinstance(item, Mapping) and isinstance(item.get("model"), str)
+        }
+        entry = entries.get(cleaned)
+        if entry is None:
+            raise UiCustomizationError("UNKNOWN_MODEL", 422, {"model": cleaned})
+        if not bool(entry.get("selectable")):
+            raise UiCustomizationError(str(entry.get("reason") or "MODEL_NOT_ALLOWED"), 422, {"model": cleaned})
+    return cleaned
+
+
+def _map_rpc_error_to_studio(exc: RpcError) -> UiCustomizationError:
+    code = str(exc.code or "MODEL_GATEWAY_UNAVAILABLE")
+    if code in ("SCOPE_REVOKED",):
+        return UiCustomizationError(code, 403)
+    if code == "BUDGET_EXHAUSTED":
+        return UiCustomizationError(code, 429, {"reason": exc.message} if exc.message else None)
+    if code in (
+        "SECRET_DETECTED",
+        "PRICE_UNKNOWN",
+        "RECIPIENT_CONSENT",
+        "MODEL_POLICY",
+        "MODEL_DISABLED",
+        "PROVIDER_HARD_CAP_UNVERIFIED",
+        "OUTPUT_TOO_LARGE",
+        "BAD_REQUEST",
+    ):
+        return UiCustomizationError(code, 422, {"reason": exc.message} if exc.message else None)
+    return UiCustomizationError("MODEL_GATEWAY_UNAVAILABLE", 503, {"reason": code})
+
+
+def _studio_artifact_system_prompt(kind: str) -> str:
+    if kind == "client-theme":
+        return (
+            "You are the AI Customization Studio Tier 0 generator. "
+            "Output ONLY a single strict JSON object matching ThemeManifestV1 "
+            "(schemaVersion=1, id, name, base in ['dark','light','oled','high_contrast'], "
+            "18 colors with WCAG AA >= 4.5:1 text contrast, radii, spacing, typography, density, "
+            "motion, opacity, assetRefs={}, protectedShell with allowHideApprovalOrStop=false and "
+            "allowMutateLayoutShell=false). Never emit HTML, <script>, WASM, JS, or external URLs."
+        )
+    return (
+        "You are the AI Customization Studio Tier 1 generator. "
+        "Output ONLY a single strict JSON object matching CanonicalUiSurfaceV1 "
+        "(schemaVersion=1, catalog='aiagent.basic.v1', surfaceId, revision=1, root, title, fallbackText, "
+        "dataModel, actions, nodes using only aiagent.basic.v1 components). "
+        "Never emit HTML, <script>, WASM, JS, raw CSS, or external URLs."
+    )
+
+
+def _check_surface_capability_bounds(candidate: Mapping[str, Any], allowed_caps: list[str]) -> str | None:
+    actions = candidate.get("actions")
+    if not isinstance(actions, list):
+        return None
+    for act in actions:
+        if (
+            isinstance(act, Mapping)
+            and act.get("kind") == "ProposeToolIntent"
+            and "emit_action_intent" not in allowed_caps
+        ):
+            return "ProposeToolIntent action requires emit_action_intent capability"
+    return None
+
+
+async def generate_bounded_artifact_via_gateway(
+    *,
+    scope: Scope,
+    package_kind: str,
+    prompt: str,
+    extension_id: str | None = None,
+    title: str | None = None,
+    requested_capabilities: Any = None,
+    simulate_failure_attempts: int = 0,
+    options: Mapping[str, Any] | None = None,
+    generation_mode: str = "auto",
+    model: str | None = None,
+    invoker: StudioModelInvoker | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate and validate a Tier 0/1 artifact via Model Gateway with bounded repair loop."""
+    started = time.monotonic()
+    if not isinstance(package_kind, str) or not package_kind.strip():
+        raise UiCustomizationError("INVALID_PACKAGE_KIND", 422)
+    kind = package_kind.strip()
+
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise UiCustomizationError("PROMPT_REQUIRED", 422)
+    cleaned_prompt = prompt.strip()
+    if len(cleaned_prompt) > MAX_PROMPT_CHARS:
+        raise UiCustomizationError("PROMPT_TOO_LONG", 422)
+
+    assert_safe_customization_text(cleaned_prompt, field_name="prompt")
+    assert_wave5_allowed(kind, cleaned_prompt, options=options)
+
+    if kind not in PACKAGE_KINDS:
+        raise UiCustomizationError("INVALID_PACKAGE_KIND", 422, {"packageKind": kind})
+
+    if isinstance(simulate_failure_attempts, bool) or not isinstance(simulate_failure_attempts, int):
+        raise UiCustomizationError("INVALID_SIMULATE_FAILURE_ATTEMPTS", 422)
+    if simulate_failure_attempts < 0 or simulate_failure_attempts > 10:
+        raise UiCustomizationError("INVALID_SIMULATE_FAILURE_ATTEMPTS", 422)
+
+    if not isinstance(generation_mode, str) or generation_mode.strip() not in GENERATION_MODES:
+        raise UiCustomizationError("INVALID_GENERATION_MODE", 422)
+    eff_mode = generation_mode.strip()
+
+    resolved_title = (
+        title.strip() if isinstance(title, str) and title.strip() else _clean_text_for_ir(cleaned_prompt, max_len=64)
+    )
+    if len(resolved_title) > MAX_TITLE_CHARS:
+        raise UiCustomizationError("INVALID_TITLE", 422)
+    assert_safe_customization_text(resolved_title, field_name="title")
+
+    resolved_ext_id = _slugify_extension_id(extension_id, fallback_prefix=resolved_title)
+    caps = validate_requested_capabilities(requested_capabilities, package_kind=kind)
+
+    policy = studio_generation_policy(catalog, invoker is not None)
+
+    if eff_mode == "template":
+        res = generate_bounded_artifact(
+            package_kind=kind,
+            prompt=cleaned_prompt,
+            extension_id=resolved_ext_id,
+            title=resolved_title,
+            requested_capabilities=caps,
+            simulate_failure_attempts=simulate_failure_attempts,
+            options=options,
+        )
+        res["fallbackReason"] = "EXPLICIT_TEMPLATE_MODE"
+        return res
+
+    if not policy["llmAvailable"] or invoker is None:
+        if eff_mode == "llm":
+            raise UiCustomizationError(
+                "MODEL_GATEWAY_UNAVAILABLE",
+                503,
+                {"generationMode": "unavailable", "reason": policy["reason"] or "MODEL_GATEWAY_UNAVAILABLE"},
+            )
+        res = generate_bounded_artifact(
+            package_kind=kind,
+            prompt=cleaned_prompt,
+            extension_id=resolved_ext_id,
+            title=resolved_title,
+            requested_capabilities=caps,
+            simulate_failure_attempts=simulate_failure_attempts,
+            options=options,
+        )
+        res["fallbackReason"] = policy["reason"] or "MODEL_GATEWAY_UNAVAILABLE"
+        return res
+
+    target_model = _validate_selected_model(model, catalog) or policy["defaultModel"]
+
+    system_prompt = _studio_artifact_system_prompt(kind)
+    initial_user_payload = json.dumps(
+        {
+            "task": "studio_generate_artifact",
+            "packageKind": kind,
+            "extensionId": resolved_ext_id,
+            "title": resolved_title,
+            "requestedCapabilities": caps,
+            "prompt": cleaned_prompt,
+        },
+        ensure_ascii=False,
+    )
+    messages: list[dict[str, Any]] = [{"kind": "user", "content": initial_user_payload}]
+
+    error_log: list[dict[str, Any]] = []
+    repair_attempts = 0
+    validated_artifact: dict[str, Any] | None = None
+    last_raw_bytes = 0
+    cum_input_tokens = 0
+    cum_output_tokens = 0
+    cum_cost_micro_usd = 0
+    last_model: str | None = target_model
+    last_provider: str | None = None
+
+    for attempt in range(0, MAX_REPAIR_ATTEMPTS + 1):
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if elapsed_ms >= MAX_LLM_DURATION_MS:
+            error_log.append(
+                {
+                    "attempt": attempt,
+                    "code": "GENERATION_TIMEOUT_EXCEEDED",
+                    "message": f"generation exceeded {MAX_LLM_DURATION_MS} ms budget",
+                }
+            )
+            break
+
+        if cum_input_tokens + cum_output_tokens >= MAX_CUMULATIVE_TOKENS:
+            error_log.append(
+                {
+                    "attempt": attempt,
+                    "code": "TOKEN_BUDGET_EXCEEDED",
+                    "message": f"cumulative tokens exceeded {MAX_CUMULATIVE_TOKENS}",
+                }
+            )
+            break
+
+        remaining_cost = MAX_CUMULATIVE_COST_MICRO_USD - cum_cost_micro_usd
+        if remaining_cost <= 0:
+            error_log.append(
+                {
+                    "attempt": attempt,
+                    "code": "COST_BUDGET_EXCEEDED",
+                    "message": f"cumulative cost exceeded {MAX_CUMULATIVE_COST_MICRO_USD} micro-USD",
+                }
+            )
+            break
+
+        remaining_ms = max(500, MAX_LLM_DURATION_MS - elapsed_ms)
+        try:
+            rpc_res = await invoker.studio_complete(
+                tenant_id=scope.tenant_id,
+                owner_user_id=scope.user_id,
+                workspace_id=scope.workspace_id,
+                model=target_model,
+                system=system_prompt,
+                messages=messages,
+                max_output_tokens=2048,
+                timeout_ms=remaining_ms,
+                max_cost_micro_usd=remaining_cost,
+            )
+        except RpcError as exc:
+            raise _map_rpc_error_to_studio(exc) from None
+        except (OSError, EOFError, TimeoutError) as exc:
+            raise UiCustomizationError("MODEL_GATEWAY_UNAVAILABLE", 503, {"reason": type(exc).__name__}) from None
+
+        raw_usage = rpc_res.get("usage")
+        usage_obj: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+        cum_input_tokens += int(usage_obj.get("inputTokens") or 0)
+        cum_output_tokens += int(usage_obj.get("outputTokens") or 0)
+        cum_cost_micro_usd += int(usage_obj.get("estimatedCostMicroUsd") or 0)
+        last_model = str(rpc_res.get("model") or last_model or "") or last_model
+        last_provider = str(rpc_res.get("provider") or last_provider or "") or last_provider
+
+        raw_text = str(rpc_res.get("text") or "")
+        last_raw_bytes = len(raw_text.encode("utf-8"))
+        if last_raw_bytes > MAX_GENERATION_BYTES:
+            err_msg = f"model output size {last_raw_bytes} exceeds {MAX_GENERATION_BYTES} bytes"
+            error_log.append({"attempt": attempt, "code": "GENERATION_BYTES_EXCEEDED", "message": err_msg})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                messages.append({"kind": "assistant", "content": raw_text[:2000]})
+                messages.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=GENERATION_BYTES_EXCEEDED message={err_msg}",
+                    }
+                )
+                continue
+            break
+
+        # Fail closed on secrets or Wave 5 WASM / <script> / dynamic JS / CDN payloads in model output.
+        assert_safe_customization_text(raw_text, field_name="modelResponse")
+        assert_wave5_allowed(kind, raw_text)
+
+        cleaned_json = _strip_json_fences(raw_text)
+        try:
+            parsed = json.loads(cleaned_json)
+        except ValueError:
+            err_msg = "model response is not valid JSON"
+            error_log.append({"attempt": attempt, "code": "INVALID_JSON", "message": err_msg})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                messages.append({"kind": "assistant", "content": raw_text[:2000]})
+                messages.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON message={err_msg}",
+                    }
+                )
+                continue
+            break
+
+        if not isinstance(parsed, dict):
+            err_msg = "model response must be a JSON object"
+            error_log.append({"attempt": attempt, "code": "INVALID_JSON_OBJECT", "message": err_msg})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                messages.append({"kind": "assistant", "content": raw_text[:2000]})
+                messages.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON_OBJECT message={err_msg}",
+                    }
+                )
+                continue
+            break
+
+        serialized = canonical_artifact_json(parsed)
+        assert_safe_customization_text(serialized, field_name="modelResponse")
+        assert_wave5_allowed(kind, serialized)
+
+        if kind == "client-theme":
+            parsed["id"] = resolved_ext_id
+            val_res = validate_theme(parsed)
+            cap_err = None
+        else:
+            cap_err = _check_surface_capability_bounds(parsed, caps)
+            val_res = validate_surface(parsed)
+
+        if cap_err is not None:
+            error_log.append({"attempt": attempt, "code": "CAPABILITY_NOT_REQUESTED", "message": cap_err})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                messages.append({"kind": "assistant", "content": raw_text[:2000]})
+                messages.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=CAPABILITY_NOT_REQUESTED message={cap_err}",
+                    }
+                )
+                continue
+            break
+
+        if val_res.valid and val_res.value is not None:
+            cand_bytes = len(canonical_artifact_json(val_res.value).encode("utf-8"))
+            if cand_bytes <= MAX_GENERATION_BYTES:
+                validated_artifact = val_res.value
+                last_raw_bytes = cand_bytes
+                break
+            err_msg = f"artifact size {cand_bytes} exceeds {MAX_GENERATION_BYTES} bytes"
+            error_log.append({"attempt": attempt, "code": "GENERATION_BYTES_EXCEEDED", "message": err_msg})
+        else:
+            err_code = str(val_res.reject_code or "VALIDATION_FAILED")
+            err_msg = str(val_res.message or "validation failed")
+            error_log.append({"attempt": attempt, "code": err_code, "message": err_msg})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                messages.append({"kind": "assistant", "content": raw_text[:2000]})
+                messages.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code={err_code} message={err_msg}",
+                    }
+                )
+                continue
+            break
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if validated_artifact is not None:
+        artifact_sha: str | None = canonical_artifact_sha256(validated_artifact)
+        byte_size = len(canonical_artifact_json(validated_artifact).encode("utf-8"))
+        status = "PREVIEW_READY"
+        artifact_out: dict[str, Any] | None = validated_artifact
+    else:
+        artifact_sha = None
+        byte_size = last_raw_bytes
+        status = "REJECTED"
+        artifact_out = None
+
+    return {
+        "packageKind": kind,
+        "extensionId": resolved_ext_id,
+        "title": resolved_title,
+        "status": status,
+        "artifact": artifact_out,
+        "artifactSha256": artifact_sha,
+        "requestedCapabilities": caps,
+        "repairAttempts": repair_attempts,
+        "errorLog": error_log,
+        "generationMode": "llm_gateway",
+        "aiGenerated": True,
+        "modelUsed": last_model,
+        "provider": last_provider,
+        "fallbackReason": None,
+        "usage": {
+            "inputTokens": cum_input_tokens,
+            "outputTokens": cum_output_tokens,
+            "totalTokens": cum_input_tokens + cum_output_tokens,
+            "estimatedCostMicroUsd": cum_cost_micro_usd,
+            "durationMs": elapsed_ms,
+            "provider": last_provider,
+            "model": last_model,
+        },
+        "budgetUsed": {
+            "repairAttempts": repair_attempts,
+            "attemptsUsed": repair_attempts,
+            "maxRepairAttempts": MAX_REPAIR_ATTEMPTS,
+            "bytes": byte_size,
+            "maxBytes": MAX_GENERATION_BYTES,
+            "durationMs": elapsed_ms,
+            "maxDurationMs": MAX_LLM_DURATION_MS,
+        },
+    }
+
+
+def _validate_space_proposal_payload(
+    parsed: Mapping[str, Any],
+    *,
+    current_space_name: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    raw_title = parsed.get("suggestedTitle") or parsed.get("suggestedSpaceName")
+    if not isinstance(raw_title, str) or not raw_title.strip():
+        return None, "suggestedTitle must be a non-empty string"
+    clean_title = _clean_text_for_ir(raw_title.strip(), max_len=128)
+    if current_space_name and current_space_name.strip() == clean_title:
+        clean_title = f"{clean_title[:120]} (整理案)"
+
+    raw_desc = parsed.get("description") or parsed.get("suggestedDescription")
+    if not isinstance(raw_desc, str) or not raw_desc.strip():
+        return None, "description must be a non-empty string"
+    clean_desc = _clean_text_for_ir(raw_desc.strip(), max_len=500)
+
+    raw_channels = parsed.get("channels") or parsed.get("suggestedChannels")
+    if not isinstance(raw_channels, list) or not (1 <= len(raw_channels) <= 12):
+        return None, "channels must be a non-empty list (1..12)"
+    clean_channels: list[dict[str, str]] = []
+    for ch in raw_channels:
+        if not isinstance(ch, Mapping):
+            return None, "each channel must be an object"
+        ch_name = ch.get("name")
+        ch_kind = ch.get("kind")
+        ch_desc = ch.get("description")
+        if not isinstance(ch_name, str) or not ch_name.strip():
+            return None, "channel.name must be a non-empty string"
+        if ch_kind not in ("main", "channel"):
+            return None, "channel.kind must be 'main' or 'channel'"
+        if not isinstance(ch_desc, str) or not ch_desc.strip():
+            return None, "channel.description must be a non-empty string"
+        clean_channels.append(
+            {
+                "name": _clean_text_for_ir(ch_name.strip(), max_len=64),
+                "kind": str(ch_kind),
+                "description": _clean_text_for_ir(ch_desc.strip(), max_len=240),
+            }
+        )
+
+    icon_raw = parsed.get("suggestedIcon")
+    icon = str(icon_raw).strip()[:16] if isinstance(icon_raw, str) and icon_raw.strip() else "✨"
+    accent_raw = parsed.get("suggestedAccent")
+    accent = (
+        accent_raw.strip()
+        if isinstance(accent_raw, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", accent_raw.strip())
+        else "#aaa8fa"
+    )
+    rationale_raw = parsed.get("rationale")
+    rationale = (
+        _clean_text_for_ir(rationale_raw.strip(), max_len=400)
+        if isinstance(rationale_raw, str) and rationale_raw.strip()
+        else "会話コンテキストから目的別の専用SpaceとChannel構成を提案しました。"
+    )
+    return {
+        "suggestedSpaceName": clean_title,
+        "suggestedIcon": icon,
+        "suggestedAccent": accent,
+        "suggestedDescription": clean_desc,
+        "suggestedChannels": clean_channels,
+        "rationale": rationale,
+    }, None
+
+
+async def generate_space_proposal_via_gateway(
+    *,
+    scope: Scope,
+    prompt: str | None = None,
+    messages: list[Any] | None = None,
+    current_space_name: str | None = None,
+    generation_mode: str = "auto",
+    model: str | None = None,
+    invoker: StudioModelInvoker | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only Space + Channel proposal via Model Gateway with bounded validation/repair."""
+    started = time.monotonic()
+    snippets: list[str] = []
+    if prompt is not None:
+        if not isinstance(prompt, str):
+            raise UiCustomizationError("INVALID_PROMPT", 422)
+        cleaned = prompt.strip()
+        if cleaned:
+            assert_safe_customization_text(cleaned, field_name="prompt")
+            snippets.append(cleaned)
+
+    if messages is not None:
+        if not isinstance(messages, list) or len(messages) > 50:
+            raise UiCustomizationError("INVALID_MESSAGES", 422)
+        for idx, msg in enumerate(messages):
+            if isinstance(msg, str):
+                text = msg.strip()
+            elif isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                text = msg["content"].strip()
+            else:
+                raise UiCustomizationError("INVALID_MESSAGES", 422)
+            if text:
+                assert_safe_customization_text(text, field_name=f"messages[{idx}]")
+                snippets.append(text[:400])
+
+    if not snippets:
+        raise UiCustomizationError("CONTEXT_REQUIRED", 422)
+
+    if not isinstance(generation_mode, str) or generation_mode.strip() not in GENERATION_MODES:
+        raise UiCustomizationError("INVALID_GENERATION_MODE", 422)
+    eff_mode = generation_mode.strip()
+
+    policy = studio_generation_policy(catalog, invoker is not None)
+
+    if eff_mode == "template":
+        res = generate_space_proposal(prompt=prompt, messages=messages, current_space_name=current_space_name)
+        res["fallbackReason"] = "EXPLICIT_TEMPLATE_MODE"
+        return res
+
+    if not policy["llmAvailable"] or invoker is None:
+        if eff_mode == "llm":
+            raise UiCustomizationError(
+                "MODEL_GATEWAY_UNAVAILABLE",
+                503,
+                {"generationMode": "unavailable", "reason": policy["reason"] or "MODEL_GATEWAY_UNAVAILABLE"},
+            )
+        res = generate_space_proposal(prompt=prompt, messages=messages, current_space_name=current_space_name)
+        res["fallbackReason"] = policy["reason"] or "MODEL_GATEWAY_UNAVAILABLE"
+        return res
+
+    target_model = _validate_selected_model(model, catalog) or policy["defaultModel"]
+    system_prompt = (
+        "You are a read-only workspace organizer. Suggest a Space and Channel structure as strict JSON: "
+        '{"suggestedTitle": "...", "suggestedIcon": "...", "suggestedAccent": "#RRGGBB", '
+        '"description": "...", "rationale": "...", '
+        '"channels": [{"name": "...", "kind": "main"|"channel", "description": "..."}]}. '
+        "Never emit HTML, <script>, WASM, or secrets."
+    )
+    user_payload = json.dumps(
+        {
+            "task": "studio_space_proposal",
+            "packageKind": "space-proposal",
+            "currentSpaceName": current_space_name,
+            "prompt": "\n".join(snippets)[:MAX_PROMPT_CHARS],
+        },
+        ensure_ascii=False,
+    )
+    conv: list[dict[str, Any]] = [{"kind": "user", "content": user_payload}]
+
+    error_log: list[dict[str, Any]] = []
+    repair_attempts = 0
+    validated_proposal: dict[str, Any] | None = None
+    cum_input_tokens = 0
+    cum_output_tokens = 0
+    cum_cost_micro_usd = 0
+    last_model: str | None = target_model
+    last_provider: str | None = None
+
+    for attempt in range(0, MAX_REPAIR_ATTEMPTS + 1):
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if elapsed_ms >= MAX_LLM_DURATION_MS:
+            error_log.append({"attempt": attempt, "code": "GENERATION_TIMEOUT_EXCEEDED", "message": "timeout exceeded"})
+            break
+        remaining_cost = MAX_CUMULATIVE_COST_MICRO_USD - cum_cost_micro_usd
+        if cum_input_tokens + cum_output_tokens >= MAX_CUMULATIVE_TOKENS or remaining_cost <= 0:
+            error_log.append({"attempt": attempt, "code": "BUDGET_EXHAUSTED", "message": "budget exceeded"})
+            break
+
+        remaining_ms = max(500, MAX_LLM_DURATION_MS - elapsed_ms)
+        try:
+            rpc_res = await invoker.studio_complete(
+                tenant_id=scope.tenant_id,
+                owner_user_id=scope.user_id,
+                workspace_id=scope.workspace_id,
+                model=target_model,
+                system=system_prompt,
+                messages=conv,
+                max_output_tokens=1024,
+                timeout_ms=remaining_ms,
+                max_cost_micro_usd=remaining_cost,
+            )
+        except RpcError as exc:
+            raise _map_rpc_error_to_studio(exc) from None
+        except (OSError, EOFError, TimeoutError) as exc:
+            raise UiCustomizationError("MODEL_GATEWAY_UNAVAILABLE", 503, {"reason": type(exc).__name__}) from None
+
+        raw_usage = rpc_res.get("usage")
+        usage_obj: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+        cum_input_tokens += int(usage_obj.get("inputTokens") or 0)
+        cum_output_tokens += int(usage_obj.get("outputTokens") or 0)
+        cum_cost_micro_usd += int(usage_obj.get("estimatedCostMicroUsd") or 0)
+        last_model = str(rpc_res.get("model") or last_model or "") or last_model
+        last_provider = str(rpc_res.get("provider") or last_provider or "") or last_provider
+
+        raw_text = str(rpc_res.get("text") or "")
+        if len(raw_text.encode("utf-8")) > MAX_GENERATION_BYTES:
+            raise UiCustomizationError("MODEL_RESPONSE_INVALID", 502, {"reason": "OUTPUT_TOO_LARGE"})
+
+        assert_safe_customization_text(raw_text, field_name="modelResponse")
+        assert_wave5_allowed("space-proposal", raw_text)
+
+        cleaned_json = _strip_json_fences(raw_text)
+        try:
+            parsed = json.loads(cleaned_json)
+        except ValueError:
+            error_log.append(
+                {"attempt": attempt, "code": "INVALID_JSON", "message": "model response is not valid JSON"}
+            )
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                conv.append({"kind": "assistant", "content": raw_text[:2000]})
+                conv.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON message=invalid JSON",
+                    }
+                )
+                continue
+            break
+
+        if not isinstance(parsed, dict):
+            error_log.append({"attempt": attempt, "code": "INVALID_JSON_OBJECT", "message": "expected JSON object"})
+            if attempt < MAX_REPAIR_ATTEMPTS:
+                repair_attempts += 1
+                conv.append({"kind": "assistant", "content": raw_text[:2000]})
+                conv.append(
+                    {
+                        "kind": "user",
+                        "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_JSON_OBJECT message=expected object",
+                    }
+                )
+                continue
+            break
+
+        serialized = canonical_artifact_json(parsed)
+        assert_safe_customization_text(serialized, field_name="modelResponse")
+        assert_wave5_allowed("space-proposal", serialized)
+
+        proposal_obj, err_msg = _validate_space_proposal_payload(parsed, current_space_name=current_space_name)
+        if proposal_obj is not None:
+            validated_proposal = proposal_obj
+            break
+
+        error_log.append({"attempt": attempt, "code": "INVALID_PROPOSAL", "message": err_msg or "invalid proposal"})
+        if attempt < MAX_REPAIR_ATTEMPTS:
+            repair_attempts += 1
+            conv.append({"kind": "assistant", "content": raw_text[:2000]})
+            conv.append(
+                {
+                    "kind": "user",
+                    "content": f"[VALIDATOR_ERROR] attempt={attempt + 1} code=INVALID_PROPOSAL message={err_msg}",
+                }
+            )
+            continue
+        break
+
+    if validated_proposal is None:
+        raise UiCustomizationError(
+            "MODEL_RESPONSE_INVALID",
+            502,
+            {"errorLog": error_log, "repairAttempts": repair_attempts},
+        )
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    return {
+        "readOnly": True,
+        "mutated": False,
+        "generationMode": "llm_gateway",
+        "aiGenerated": True,
+        "modelUsed": last_model,
+        "provider": last_provider,
+        "fallbackReason": None,
+        "repairAttempts": repair_attempts,
+        "errorLog": error_log,
+        "usage": {
+            "inputTokens": cum_input_tokens,
+            "outputTokens": cum_output_tokens,
+            "totalTokens": cum_input_tokens + cum_output_tokens,
+            "estimatedCostMicroUsd": cum_cost_micro_usd,
+            "durationMs": elapsed_ms,
+            "provider": last_provider,
+            "model": last_model,
+        },
+        "proposal": validated_proposal,
     }
 
 
@@ -987,7 +1819,7 @@ class UiCustomizationStore(Protocol):
         status: str,
         repair_attempts: int,
         error_log: list[dict[str, Any]],
-        artifact: dict[str, Any],
+        artifact: dict[str, Any] | None,
         artifact_sha256: str | None,
         requested_capabilities: list[str],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]: ...
@@ -1160,7 +1992,7 @@ class InMemoryUiCustomizationStore:
         status: str,
         repair_attempts: int,
         error_log: list[dict[str, Any]],
-        artifact: dict[str, Any],
+        artifact: dict[str, Any] | None,
         artifact_sha256: str | None,
         requested_capabilities: list[str],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -1186,7 +2018,7 @@ class InMemoryUiCustomizationStore:
         self.drafts[draft_id] = draft
 
         release_dto: dict[str, Any] | None = None
-        if package_kind in RELEASE_PACKAGE_KINDS:
+        if package_kind in RELEASE_PACKAGE_KINDS and not (status == "REJECTED" and artifact is None):
             rel_id = uuid7()
             rel = {
                 "id": rel_id,
@@ -1199,7 +2031,7 @@ class InMemoryUiCustomizationStore:
                 "version": version,
                 "title": title,
                 "status": status,
-                "artifact_json": copy.deepcopy(artifact),
+                "artifact_json": copy.deepcopy(artifact or {}),
                 "artifact_sha256": artifact_sha256,
                 "requested_capabilities_json": list(requested_capabilities),
                 "approved_capabilities_json": [],
@@ -1714,7 +2546,7 @@ class PostgresUiCustomizationStore:
         status: str,
         repair_attempts: int,
         error_log: list[dict[str, Any]],
-        artifact: dict[str, Any],
+        artifact: dict[str, Any] | None,
         artifact_sha256: str | None,
         requested_capabilities: list[str],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -1746,7 +2578,7 @@ class PostgresUiCustomizationStore:
             ).fetchone()
             assert d_row is not None
             release_dto: dict[str, Any] | None = None
-            if package_kind in RELEASE_PACKAGE_KINDS:
+            if package_kind in RELEASE_PACKAGE_KINDS and not (status == "REJECTED" and artifact is None):
                 rel_id = uuid7()
                 r_row = c.execute(
                     "INSERT INTO agent.ui_customization_releases"
@@ -1766,7 +2598,7 @@ class PostgresUiCustomizationStore:
                         version,
                         title,
                         status,
-                        Jsonb(artifact),
+                        Jsonb(artifact or {}),
                         artifact_sha256,
                         Jsonb(requested_capabilities),
                     ),

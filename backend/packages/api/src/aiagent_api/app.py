@@ -508,6 +508,7 @@ def create_app(
     ui_spaces_store: Any = None,
     ui_customization_store: Any = None,
     ui_task_dispatcher: Any = None,
+    model_studio_invoker: Any = None,
 ) -> FastAPI:
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
@@ -703,6 +704,8 @@ def create_app(
             get_db,
             scope,
             store=ui_customization_store,
+            model_catalog_provider=model_catalog_provider,
+            model_studio_invoker=model_studio_invoker,
         )
     )
 

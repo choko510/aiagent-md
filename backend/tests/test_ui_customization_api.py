@@ -66,6 +66,21 @@ class _AuthDb:
 
         yield _Cur()
 
+    @contextmanager
+    def conn(self):
+        class _Cur:
+            def execute(self, sql: str, params: Any = None):
+                del sql, params
+                return self
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return []
+
+            def fetchone(self) -> dict[str, Any] | None:
+                return None
+
+        yield _Cur()
+
     def close(self) -> None:
         return None
 
@@ -138,7 +153,10 @@ def test_tier0_theme_lifecycle_and_tier1_widget_and_ephemeral_reply() -> None:
         init_state = client.get("/v1/ui/studio/state", headers=h_a)
         assert init_state.status_code == 200
         s_json = init_state.json()
-        assert s_json["policy"] == {"wasmEnabled": False, "tier2DisabledReason": "WASM_DISABLED_WAVE5"}
+        assert s_json["policy"]["wasmEnabled"] is False
+        assert s_json["policy"]["tier2DisabledReason"] == "WASM_DISABLED_WAVE5"
+        assert s_json["policy"]["generation"]["llmAvailable"] is False
+        assert s_json["policy"]["generation"]["mode"] == "template_fallback"
         assert s_json["revocationEpoch"] == 1
         assert s_json["activeThemeRelease"] is None
         assert s_json["activeWidgetReleases"] == []
@@ -749,3 +767,408 @@ def test_migration_0054_structure_rls_and_down_order() -> None:
 
     drop_positions = [down_sql.index(f"DROP TABLE IF EXISTS agent.{tbl};") for tbl in reversed(tables)]
     assert drop_positions == sorted(drop_positions), "down.sql must drop tables in reverse dependency order"
+
+
+def _make_gateway_env(
+    *,
+    route_rates: dict[str, Any] | None = None,
+    providers: dict[str, Any] | None = None,
+    routes: dict[str, Any] | None = None,
+    consent: set[tuple[str, str]] | None = None,
+    secrets_list: list[str] | None = None,
+    require_known_rates: bool = False,
+    gateway_db: Any = None,
+) -> tuple[Any, InMemoryUiCustomizationStore, InMemoryUiSpacesStore, TestClient, dict[str, dict[str, str]]]:
+    from aiagent_gateways.model_gateway import ModelGateway, Route
+    from aiagent_gateways.providers import FakeModelProvider
+
+    auth_db = _AuthDb()
+    studio_store = InMemoryUiCustomizationStore()
+    spaces_store = InMemoryUiSpacesStore()
+    user_a = {
+        "token": "tok_studio_llm_a_123456",
+        "tenant_id": uuid7(),
+        "user_id": uuid7(),
+        "workspace_id": uuid7(),
+    }
+    auth_db.register_token(
+        user_a["token"],
+        tenant_id=user_a["tenant_id"],
+        user_id=user_a["user_id"],
+        workspace_id=user_a["workspace_id"],
+    )
+    gw = ModelGateway(
+        gateway_db,
+        providers or {"fake": FakeModelProvider()},
+        routes or {"fake-gateway": [Route("fake", "f")]},
+        route_rates=route_rates,
+        consent=consent,
+        secrets=secrets_list,
+        require_known_rates=require_known_rates,
+    )
+    app = create_app(
+        auth_db,  # type: ignore[arg-type]
+        ui_spaces_store=spaces_store,
+        ui_customization_store=studio_store,
+        model_catalog_provider=gw,
+        model_studio_invoker=gw,
+    )
+    return gw, studio_store, spaces_store, TestClient(app), {"a": user_a}
+
+
+def test_studio_unwired_mode_honesty_and_explicit_llm_503() -> None:
+    _, _, _, client, users = _make_env()
+    h_a = _hdr(users["a"])
+    with client:
+        st = client.get("/v1/ui/studio/state", headers=h_a).json()
+        gen_pol = st["policy"]["generation"]
+        assert gen_pol["llmAvailable"] is False
+        assert gen_pol["gatewayConnected"] is False
+        assert gen_pol["mode"] == "template_fallback"
+        assert gen_pol["defaultModel"] is None
+
+        # Explicit generationMode="llm" fails closed with 503 when unwired
+        err_gen = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={"packageKind": "client-theme", "prompt": "Ocean dark", "generationMode": "llm"},
+        )
+        assert err_gen.status_code == 503
+        assert err_gen.json()["detail"]["error"] == "MODEL_GATEWAY_UNAVAILABLE"
+
+        err_prop = client.post(
+            "/v1/ui/studio/space-proposal",
+            headers=h_a,
+            json={"prompt": "Travel plan", "generationMode": "llm"},
+        )
+        assert err_prop.status_code == 503
+        assert err_prop.json()["detail"]["error"] == "MODEL_GATEWAY_UNAVAILABLE"
+
+        # Auto mode falls back to template cleanly and honestly reports aiGenerated=False
+        auto_gen = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={"packageKind": "client-theme", "prompt": "Ocean dark", "generationMode": "auto"},
+        )
+        assert auto_gen.status_code == 201
+        ag = auto_gen.json()
+        assert ag["generationMode"] == "template"
+        assert ag["aiGenerated"] is False
+        assert ag["modelUsed"] is None
+        assert ag["usage"] is None
+
+
+def test_studio_llm_gateway_generation_and_bounded_repair_loop() -> None:
+    _, _, spaces_store, client, users = _make_gateway_env()
+    h_a = _hdr(users["a"])
+    with client:
+        st = client.get("/v1/ui/studio/state", headers=h_a).json()
+        gen_pol = st["policy"]["generation"]
+        assert gen_pol["llmAvailable"] is True
+        assert gen_pol["gatewayConnected"] is True
+        assert gen_pol["mode"] == "llm_gateway"
+        assert gen_pol["defaultModel"] == "fake-gateway"
+
+        # 1. Natural-language theme generation
+        g_theme = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={
+                "packageKind": "client-theme",
+                "prompt": "Dark forest compact theme with crisp contrast",
+                "title": "Forest Compact",
+                "generationMode": "llm",
+            },
+        )
+        assert g_theme.status_code == 201
+        td = g_theme.json()
+        assert td["status"] == "PREVIEW_READY"
+        assert td["generationMode"] == "llm_gateway"
+        assert td["aiGenerated"] is True
+        assert td["modelUsed"] == "fake-gateway"
+        assert td["provider"] == "fake"
+        assert td["usage"]["inputTokens"] > 0
+        assert td["usage"]["outputTokens"] > 0
+        assert td["artifact"]["base"] == "dark"
+        assert td["artifact"]["density"] == "compact"
+        assert td["artifact"]["colors"]["accent"] == "#34d399"
+        ops.assert_secret_free_payload(td)
+
+        # 2. Natural-language client-ui with Chart + Table + Progress
+        g_ui = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={
+                "packageKind": "client-ui",
+                "prompt": "Analytics chart and progress table board",
+                "title": "Ops Analytics",
+                "requestedCapabilities": ["read_channel_summary", "emit_action_intent"],
+            },
+        )
+        assert g_ui.status_code == 201
+        ud = g_ui.json()
+        assert ud["status"] == "PREVIEW_READY"
+        assert ud["aiGenerated"] is True
+        kinds = {n["kind"] for n in ud["artifact"]["nodes"]}
+        assert {"Column", "Row", "Card", "Chart", "Table", "Progress", "Badge", "Button"} <= kinds
+
+        # 3. Natural-language ephemeral-reply
+        g_eph = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={"packageKind": "ephemeral-reply", "prompt": "Checklist table summary"},
+        )
+        assert g_eph.status_code == 201
+        ed = g_eph.json()
+        assert ed["status"] == "PREVIEW_READY"
+        assert ed["aiGenerated"] is True
+        assert ed["release"] is None
+        assert ed["artifact"]["catalog"] == "aiagent.basic.v1"
+
+        # 4. Natural-language read-only space-proposal
+        prop = client.post(
+            "/v1/ui/studio/space-proposal",
+            headers=h_a,
+            json={"prompt": "Plan winter travel itinerary and hotel shortlist"},
+        )
+        assert prop.status_code == 200
+        pd = prop.json()
+        assert pd["readOnly"] is True
+        assert pd["mutated"] is False
+        assert pd["generationMode"] == "llm_gateway"
+        assert pd["aiGenerated"] is True
+        assert pd["modelUsed"] == "fake-gateway"
+        assert pd["usage"]["totalTokens"] > 0
+        assert len(pd["proposal"]["suggestedChannels"]) >= 2
+        assert spaces_store.spaces == {}
+
+        # 5. [STUDIO_DEFECT_ONCE] -> real validator feedback repairs attempt 2 into PREVIEW_READY
+        rep1 = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={
+                "packageKind": "client-theme",
+                "prompt": "[STUDIO_DEFECT_ONCE] Ocean dark theme",
+                "generationMode": "llm",
+            },
+        )
+        assert rep1.status_code == 201
+        r1 = rep1.json()
+        assert r1["status"] == "PREVIEW_READY"
+        assert r1["repairAttempts"] == 1
+        assert len(r1["errorLog"]) == 1
+        assert r1["errorLog"][0]["code"] == "THEME_CONTRAST_TOO_LOW"
+        assert r1["release"] is not None
+
+        # 6. [STUDIO_DEFECT_TWICE] -> client-ui repairs across 2 validator errors into PREVIEW_READY
+        rep2 = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={
+                "packageKind": "client-ui",
+                "prompt": "[STUDIO_DEFECT_TWICE] Status widget",
+                "generationMode": "llm",
+            },
+        )
+        assert rep2.status_code == 201
+        r2 = rep2.json()
+        assert r2["status"] == "PREVIEW_READY"
+        assert r2["repairAttempts"] == 2
+        assert len(r2["errorLog"]) == 2
+        assert r2["errorLog"][0]["code"] == "UNKNOWN_NODE_KIND"
+
+        # 7. Space proposal repair loop
+        prop_rep = client.post(
+            "/v1/ui/studio/space-proposal",
+            headers=h_a,
+            json={"prompt": "[STUDIO_DEFECT_TWICE] Budget review space"},
+        )
+        assert prop_rep.status_code == 200
+        assert prop_rep.json()["repairAttempts"] == 2
+        assert prop_rep.json()["aiGenerated"] is True
+
+
+def test_studio_llm_fail_closed_exhaustion_malformed_wasm_and_budgets() -> None:
+    import asyncio
+
+    from aiagent_core.rpc import RpcError
+    from aiagent_gateways.model_gateway import Route, RouteRates
+    from aiagent_gateways.providers import Capability, ProviderEvent
+
+    _, studio_store, _, client, users = _make_gateway_env()
+    h_a = _hdr(users["a"])
+    with client:
+        # 1. [STUDIO_DEFECT_ALWAYS] -> bounded repair exhausted, fail-closed REJECTED, release=None, artifact=None
+        rej = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={
+                "packageKind": "client-theme",
+                "prompt": "[STUDIO_DEFECT_ALWAYS] Ocean dark theme",
+                "generationMode": "llm",
+            },
+        )
+        assert rej.status_code == 201
+        rj = rej.json()
+        assert rj["status"] == "REJECTED"
+        assert rj["artifact"] is None
+        assert rj["artifactSha256"] is None
+        assert rj["release"] is None
+        assert rj["repairAttempts"] == 3
+        assert len(rj["errorLog"]) == 4
+        scope_a = Scope(users["a"]["tenant_id"], users["a"]["user_id"], users["a"]["workspace_id"])
+        assert studio_store.list_releases(scope_a) == []
+
+        # 2. [STUDIO_MALFORMED_JSON] -> fail-closed REJECTED on /generate, 502 on /space-proposal
+        mal = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={"packageKind": "client-ui", "prompt": "[STUDIO_MALFORMED_JSON] Widget"},
+        )
+        assert mal.status_code == 201
+        mj = mal.json()
+        assert mj["status"] == "REJECTED"
+        assert mj["artifact"] is None
+        assert mj["release"] is None
+        assert mj["errorLog"][0]["code"] == "INVALID_JSON"
+
+        mal_prop = client.post(
+            "/v1/ui/studio/space-proposal",
+            headers=h_a,
+            json={"prompt": "[STUDIO_MALFORMED_JSON] Space"},
+        )
+        assert mal_prop.status_code == 502
+        assert mal_prop.json()["detail"]["error"] == "MODEL_RESPONSE_INVALID"
+
+        # 3. [STUDIO_WASM_INJECTION] -> model response with <script>/wasm fails closed with 403 WASM_DISABLED_WAVE5
+        wasm_gen = client.post(
+            "/v1/ui/studio/generate",
+            headers=h_a,
+            json={"packageKind": "client-ui", "prompt": "[STUDIO_WASM_INJECTION] Safe looking prompt"},
+        )
+        assert wasm_gen.status_code == 403
+        assert wasm_gen.json()["detail"]["error"] == "WASM_DISABLED_WAVE5"
+
+        wasm_prop = client.post(
+            "/v1/ui/studio/space-proposal",
+            headers=h_a,
+            json={"prompt": "[STUDIO_WASM_INJECTION] Safe looking space"},
+        )
+        assert wasm_prop.status_code == 403
+        assert wasm_prop.json()["detail"]["error"] == "WASM_DISABLED_WAVE5"
+
+    # 4. Cost cap enforcement via ModelGateway.studio_complete & HTTP 429
+    _, _, _, pricey_client, pricey_users = _make_gateway_env(
+        route_rates={"fake-gateway": RouteRates(input_micro_usd_per_1m=50_000_000, output_micro_usd_per_1m=50_000_000)}
+    )
+    with pricey_client:
+        cap_res = pricey_client.post(
+            "/v1/ui/studio/generate",
+            headers=_hdr(pricey_users["a"]),
+            json={"packageKind": "client-theme", "prompt": "Dark theme", "generationMode": "llm"},
+        )
+        assert cap_res.status_code == 429
+        assert cap_res.json()["detail"]["error"] == "BUDGET_EXHAUSTED"
+
+    # 5. Direct ModelGateway.studio_complete checks: output byte cap, secret blocking, timeout, scope_active=False
+    class _OversizedProvider:
+        def capability(self, model: str) -> Capability:
+            del model
+            return Capability(False, True, 100_000, "oversize", False, verified=True)
+
+        async def stream(self, model: str, system: str, messages: Any, tools: Any, **kw: Any):
+            del model, system, messages, tools, kw
+            yield ProviderEvent("text", text="x" * 35_000)
+            yield ProviderEvent("stop")
+
+    gw_big, _, _, _, big_users = _make_gateway_env(
+        providers={"oversize": _OversizedProvider()},
+        routes={"fake-gateway": [Route("oversize", "o")]},
+    )
+    try:
+        asyncio.run(
+            gw_big.studio_complete(
+                tenant_id=big_users["a"]["tenant_id"],
+                owner_user_id=big_users["a"]["user_id"],
+                workspace_id=big_users["a"]["workspace_id"],
+                system="s",
+                messages=[{"kind": "user", "content": "hi"}],
+            )
+        )
+        raise AssertionError("expected OUTPUT_TOO_LARGE")
+    except RpcError as exc:
+        assert exc.code == "OUTPUT_TOO_LARGE"
+
+    class _SecretLeakProvider:
+        def capability(self, model: str) -> Capability:
+            del model
+            return Capability(False, True, 100_000, "leak", False, verified=True)
+
+        async def stream(self, model: str, system: str, messages: Any, tools: Any, **kw: Any):
+            del model, system, messages, tools, kw
+            yield ProviderEvent("text", text='{"note": "sk-secretleak1234567890"}')
+            yield ProviderEvent("stop")
+
+    gw_leak, _, _, _, leak_users = _make_gateway_env(
+        providers={"leak": _SecretLeakProvider()},
+        routes={"fake-gateway": [Route("leak", "l")]},
+    )
+    try:
+        asyncio.run(
+            gw_leak.studio_complete(
+                tenant_id=leak_users["a"]["tenant_id"],
+                owner_user_id=leak_users["a"]["user_id"],
+                workspace_id=leak_users["a"]["workspace_id"],
+                system="s",
+                messages=[{"kind": "user", "content": "hi"}],
+            )
+        )
+        raise AssertionError("expected SECRET_DETECTED")
+    except RpcError as exc:
+        assert exc.code == "SECRET_DETECTED"
+
+    class _SlowProvider:
+        def capability(self, model: str) -> Capability:
+            del model
+            return Capability(False, True, 100_000, "slow", False, verified=True)
+
+        async def stream(self, model: str, system: str, messages: Any, tools: Any, **kw: Any):
+            del model, system, messages, tools, kw
+            await asyncio.sleep(1.5)
+            yield ProviderEvent("text", text="{}")
+            yield ProviderEvent("stop")
+
+    gw_slow, _, _, _, slow_users = _make_gateway_env(
+        providers={"slow": _SlowProvider()},
+        routes={"fake-gateway": [Route("slow", "s")]},
+    )
+    try:
+        asyncio.run(
+            gw_slow.studio_complete(
+                tenant_id=slow_users["a"]["tenant_id"],
+                owner_user_id=slow_users["a"]["user_id"],
+                workspace_id=slow_users["a"]["workspace_id"],
+                system="s",
+                messages=[{"kind": "user", "content": "hi"}],
+                timeout_ms=100,
+            )
+        )
+        raise AssertionError("expected MODEL_TIMEOUT")
+    except RpcError as exc:
+        assert exc.code == "MODEL_TIMEOUT"
+
+    # Scope revoked check when DB returns no active scope row
+    gw_revoked, _, _, _, rev_users = _make_gateway_env(gateway_db=_AuthDb())
+    try:
+        asyncio.run(
+            gw_revoked.studio_complete(
+                tenant_id=rev_users["a"]["tenant_id"],
+                owner_user_id=rev_users["a"]["user_id"],
+                workspace_id=rev_users["a"]["workspace_id"],
+                system="s",
+                messages=[{"kind": "user", "content": "hi"}],
+            )
+        )
+        raise AssertionError("expected SCOPE_REVOKED")
+    except RpcError as exc:
+        assert exc.code == "SCOPE_REVOKED"
