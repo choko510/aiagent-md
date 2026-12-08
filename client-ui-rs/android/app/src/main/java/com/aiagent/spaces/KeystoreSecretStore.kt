@@ -15,10 +15,22 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
+ * Origin-bound session credential bundle persisted exclusively in Android Keystore (AES-256-GCM).
+ */
+data class StoredSessionCredentials(
+    val origin: String,
+    val bearerToken: String?,
+    val sessionCookie: String?,
+    val csrfToken: String?
+)
+
+/**
  * Android Keystore (AES-256-GCM) encrypted secret store for session tokens and credentials.
  *
  * Plaintext SharedPreferences are strictly forbidden. Ciphertext blobs are stored under
  * `context.noBackupFilesDir` (excluded from cloud backup, paired with `android:allowBackup="false"`).
+ * Credentials are strictly bound to a single normalized backend origin; switching origins purges
+ * all previous credentials fail-closed.
  */
 class KeystoreSecretStore(
     context: Context,
@@ -84,6 +96,78 @@ class KeystoreSecretStore(
         storageDir.listFiles()?.forEach { it.delete() }
     }
 
+    /**
+     * Persists server-verified credentials bound to [normalizedOrigin].
+     * Always wipes any prior origin's secrets first so credentials can never leak across origins.
+     */
+    @Synchronized
+    fun saveVerifiedSession(
+        normalizedOrigin: String,
+        bearerToken: String?,
+        sessionCookie: String? = null,
+        csrfToken: String? = null
+    ) {
+        val originHash = originDigest(normalizedOrigin)
+        purgeAll()
+        putSecret(KEY_ACTIVE_ORIGIN, normalizedOrigin)
+        putSecret(KEY_ACTIVE_ORIGIN_HASH, originHash)
+        if (!bearerToken.isNullOrBlank()) {
+            putSecret(scopedKey(originHash, "bearer"), bearerToken)
+        }
+        if (!sessionCookie.isNullOrBlank()) {
+            putSecret(scopedKey(originHash, "cookie"), sessionCookie)
+        }
+        if (!csrfToken.isNullOrBlank()) {
+            putSecret(scopedKey(originHash, "csrf"), csrfToken)
+        }
+    }
+
+    /**
+     * Loads credentials bound to the currently stored origin.
+     * Returns null if origin metadata is absent or integrity hash mismatches.
+     */
+    @Synchronized
+    fun loadVerifiedSession(): StoredSessionCredentials? {
+        val origin = runCatching { getSecret(KEY_ACTIVE_ORIGIN) }.getOrNull()?.trim()
+        if (origin.isNullOrEmpty()) {
+            return null
+        }
+        val expectedHash = originDigest(origin)
+        val storedHash = runCatching { getSecret(KEY_ACTIVE_ORIGIN_HASH) }.getOrNull()
+        if (storedHash != expectedHash) {
+            purgeAll()
+            return null
+        }
+        val bearer = runCatching { getSecret(scopedKey(expectedHash, "bearer")) }.getOrNull()
+        val cookie = runCatching { getSecret(scopedKey(expectedHash, "cookie")) }.getOrNull()
+        val csrf = runCatching { getSecret(scopedKey(expectedHash, "csrf")) }.getOrNull()
+        if (bearer.isNullOrBlank() && cookie.isNullOrBlank()) {
+            return null
+        }
+        return StoredSessionCredentials(
+            origin = origin,
+            bearerToken = bearer,
+            sessionCookie = cookie,
+            csrfToken = csrf
+        )
+    }
+
+    /**
+     * Returns only the last configured backend origin (for pre-filling the native login form).
+     */
+    @Synchronized
+    fun getSavedOrigin(): String? {
+        return runCatching { getSecret(KEY_ACTIVE_ORIGIN) }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Purges all session secrets (used on logout or backend origin change).
+     */
+    @Synchronized
+    fun clearSessionCredentials() {
+        purgeAll()
+    }
+
     private fun getOrCreateSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(keyAlias, null) as? SecretKey
@@ -127,6 +211,17 @@ class KeystoreSecretStore(
         }
     }
 
+    private fun originDigest(origin: String): String {
+        return MessageDigest.getInstance("SHA-256")
+            .digest(origin.toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(32)
+    }
+
+    private fun scopedKey(originHash: String, suffix: String): String {
+        return "aiagent.origin.$originHash.$suffix"
+    }
+
     private fun fileForKey(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(key.toByteArray(StandardCharsets.UTF_8))
@@ -140,5 +235,8 @@ class KeystoreSecretStore(
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_IV_LENGTH_BYTES = 12
         private const val GCM_TAG_LENGTH_BITS = 128
+
+        private const val KEY_ACTIVE_ORIGIN = "aiagent.backend.origin"
+        private const val KEY_ACTIVE_ORIGIN_HASH = "aiagent.backend.origin_hash"
     }
 }

@@ -12,11 +12,35 @@ use client_transport::{
     ProductOrigin, SendMessageRequest, SseDisconnectReason, SseReconnectPolicy, TransportError,
 };
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hard maximum attachment upload size enforced on Android (25 MiB).
+pub const MAX_ATTACHMENT_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Validates a MIME type string (`type/subtype`, no control chars or whitespace).
+#[must_use]
+pub fn is_valid_attachment_mime(mime: &str) -> bool {
+    let trimmed = mime.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let Some((major, minor)) = trimmed.split_once('/') else {
+        return false;
+    };
+    if major.is_empty() || minor.is_empty() || minor.contains('/') {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'+' | b'_'))
+}
 
 /// Commands sent from the Android session into the background network worker.
 #[derive(Debug)]
@@ -66,6 +90,15 @@ pub enum WorkerCommand {
         idempotency_key: String,
         logical_op_id: String,
         now_ms: u64,
+    },
+    UploadAttachmentFile {
+        session_epoch: u64,
+        local_id: String,
+        file_path: String,
+        file_name: String,
+        mime_type: String,
+        idempotency_key: String,
+        cancel_flag: Arc<AtomicBool>,
     },
     ConnectSse {
         session_epoch: u64,
@@ -136,6 +169,20 @@ pub enum WorkerEvent {
         logical_op_id: String,
         result: ApprovalSettleResult,
         now_ms: u64,
+    },
+    AttachmentUploaded {
+        session_epoch: u64,
+        local_id: String,
+        artifact_id: String,
+        sha256: Option<String>,
+        byte_length: u64,
+        media_type: String,
+    },
+    AttachmentUploadFailed {
+        session_epoch: u64,
+        local_id: String,
+        reason: String,
+        cancelled: bool,
     },
     SseConnected {
         session_epoch: u64,
@@ -216,6 +263,23 @@ impl Drop for AndroidTransportWorker {
     }
 }
 
+/// RAII guard guaranteeing temporary SAF upload files are always deleted on exit.
+struct TempFileCleanupGuard {
+    path: PathBuf,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>) {
     let mut client: Option<Arc<ProductClient>> = None;
 
@@ -223,12 +287,14 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
         match cmd {
             WorkerCommand::Shutdown => break,
             WorkerCommand::ConfigureOrigin { origin } => {
+                // Always start a fresh ProductClient with AuthCredentials::None on origin switch.
                 let config = ProductClientConfig::new(origin, AuthCredentials::None);
                 match ProductClient::new(config) {
                     Ok(c) => {
                         client = Some(Arc::new(c));
                     }
                     Err(err) => {
+                        client = None;
                         let _ = evt_tx.send(WorkerEvent::TransportError {
                             session_epoch: 0,
                             operation: "configure_origin".to_owned(),
@@ -609,6 +675,43 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     now_ms,
                 });
             }
+            WorkerCommand::UploadAttachmentFile {
+                session_epoch,
+                local_id,
+                file_path,
+                file_name,
+                mime_type,
+                idempotency_key,
+                cancel_flag,
+            } => {
+                let Some(ref prod) = client else {
+                    let _cleanup = TempFileCleanupGuard::new(&file_path);
+                    let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                        session_epoch,
+                        local_id,
+                        reason: "backend_origin_not_configured".to_owned(),
+                        cancelled: false,
+                    });
+                    continue;
+                };
+                let prod_clone = Arc::clone(prod);
+                let tx_clone = evt_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("android-attachment-upload".to_owned())
+                    .spawn(move || {
+                        run_attachment_upload_thread(
+                            prod_clone,
+                            tx_clone,
+                            session_epoch,
+                            local_id,
+                            file_path,
+                            file_name,
+                            mime_type,
+                            idempotency_key,
+                            cancel_flag,
+                        );
+                    });
+            }
             WorkerCommand::ConnectSse {
                 session_epoch,
                 channel_id,
@@ -642,9 +745,204 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
             WorkerCommand::Logout { session_epoch } => {
                 if let Some(ref prod) = client {
                     let _ = prod.logout();
+                    let _ = prod.set_credentials(AuthCredentials::None);
                 }
                 let _ = evt_tx.send(WorkerEvent::LoggedOut { session_epoch });
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_attachment_upload_thread(
+    prod: Arc<ProductClient>,
+    evt_tx: Sender<WorkerEvent>,
+    session_epoch: u64,
+    local_id: String,
+    file_path: String,
+    file_name: String,
+    mime_type: String,
+    idempotency_key: String,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    // Always remove the temporary staged file on completion, error, or cancellation.
+    let _cleanup = TempFileCleanupGuard::new(&file_path);
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: "upload_cancelled".to_owned(),
+            cancelled: true,
+        });
+        return;
+    }
+
+    if file_name.trim().is_empty() {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: "attachment_file_name_empty".to_owned(),
+            cancelled: false,
+        });
+        return;
+    }
+
+    if !is_valid_attachment_mime(&mime_type) {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: format!("invalid_mime_type: {mime_type}"),
+            cancelled: false,
+        });
+        return;
+    }
+
+    let meta = match fs::metadata(&file_path) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                local_id,
+                reason: format!("staged_file_stat_failed: {err}"),
+                cancelled: false,
+            });
+            return;
+        }
+    };
+
+    if meta.len() == 0 {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: "attachment_file_empty".to_owned(),
+            cancelled: false,
+        });
+        return;
+    }
+
+    if meta.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: format!(
+                "attachment_exceeds_max_size: {} > {} bytes",
+                meta.len(),
+                MAX_ATTACHMENT_UPLOAD_BYTES
+            ),
+            cancelled: false,
+        });
+        return;
+    }
+
+    let file = match File::open(&file_path) {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                local_id,
+                reason: format!("staged_file_open_failed: {err}"),
+                cancelled: false,
+            });
+            return;
+        }
+    };
+
+    // Bounded chunked read enforcing the 25 MiB cap even if the file grows concurrently.
+    let mut reader = file.take(MAX_ATTACHMENT_UPLOAD_BYTES + 1);
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ATTACHMENT_UPLOAD_BYTES) as usize);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                local_id,
+                reason: "upload_cancelled".to_owned(),
+                cancelled: true,
+            });
+            return;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len() as u64 + n as u64 > MAX_ATTACHMENT_UPLOAD_BYTES {
+                    let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                        session_epoch,
+                        local_id,
+                        reason: format!(
+                            "attachment_exceeds_max_size: > {MAX_ATTACHMENT_UPLOAD_BYTES} bytes"
+                        ),
+                        cancelled: false,
+                    });
+                    return;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(err) => {
+                let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                    session_epoch,
+                    local_id,
+                    reason: format!("staged_file_read_failed: {err}"),
+                    cancelled: false,
+                });
+                return;
+            }
+        }
+    }
+
+    if bytes.is_empty() {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: "attachment_file_empty".to_owned(),
+            cancelled: false,
+        });
+        return;
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            local_id,
+            reason: "upload_cancelled".to_owned(),
+            cancelled: true,
+        });
+        return;
+    }
+
+    let byte_length = bytes.len() as u64;
+    match prod.upload_attachment_bytes(&file_name, &mime_type, &bytes, &idempotency_key) {
+        Ok(complete) => {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                    session_epoch,
+                    local_id,
+                    reason: "upload_cancelled_during_transfer".to_owned(),
+                    cancelled: true,
+                });
+                return;
+            }
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploaded {
+                session_epoch,
+                local_id,
+                artifact_id: complete.artifact_id,
+                sha256: complete.sha256,
+                byte_length: complete.byte_length.unwrap_or(byte_length),
+                media_type: complete.media_type.unwrap_or(mime_type),
+            });
+        }
+        Err(err) => {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                local_id,
+                reason: if cancelled {
+                    "upload_cancelled".to_owned()
+                } else {
+                    err.to_string()
+                },
+                cancelled,
+            });
         }
     }
 }

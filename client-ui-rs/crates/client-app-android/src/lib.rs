@@ -10,15 +10,25 @@
 //! - `onResume()`: enforces `requires_reauth = true` until real `GET /v1/auth/session` 200 OK verification completes
 //! - Observe is default hard-off in production (`production_hard_off = true`)
 //! - HTTPS-only transport origin validation (`ProductOrigin::parse`, plaintext HTTP forbidden in release)
+//! - Strict 3-way WebView bridge contract (`bridge_contract`) rejecting duplicate keys, Unicode escapes,
+//!   oversized payloads, and all privileged actions from WebView JS
+//! - Incremental DOM patching (`MobileDomPatch`) that NEVER rebuilds `#v8-composer` or `#v8-input`
+//! - Real SAF 3-step attachment uploads (`ProductClient::upload_attachment_bytes`) with 25 MiB cap and RAII cleanup
 
+pub mod bridge_contract;
 pub mod jni_bridge;
 pub mod render;
 pub mod worker;
 
-use crate::worker::{AndroidTransportWorker, WorkerCommand, WorkerEvent};
+use crate::bridge_contract::{validate_strict_bridge_json, validate_webview_bridge_json};
+use crate::render::{MobileDomPatch, MobileDomPatchTracker};
+use crate::worker::{
+    AndroidTransportWorker, MAX_ATTACHMENT_UPLOAD_BYTES, WorkerCommand, WorkerEvent,
+    is_valid_attachment_mime,
+};
 use client_core::{
-    Action, AppState, ApprovalStatus, AuthStatus, Effect, ObserveFreshness, PrimarySection,
-    RightPanel, SecretString, TakeoverTrustedState, reduce,
+    Action, AppState, ApprovalStatus, AttachmentDraft, AttachmentUploadStatus, AuthStatus, Effect,
+    ObserveFreshness, PrimarySection, RightPanel, SecretString, TakeoverTrustedState, reduce,
 };
 use client_theme::{ThemeSnapshot, builtin_dark, builtin_light, parse_and_validate_theme};
 use client_transport::{
@@ -33,6 +43,7 @@ use client_view_model::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -185,6 +196,8 @@ pub enum AndroidCommand {
     ReauthorizeSession {
         principal: String,
     },
+    /// Forbidden production Observe enable command (always rejected fail-closed).
+    EnableObserve,
     ConnectStreams,
     OpenObservePanel {
         session_id: String,
@@ -194,10 +207,11 @@ pub enum AndroidCommand {
     ValidateSurface {
         surface_json: String,
     },
-    AttachFileMetadata {
-        file_name: String,
-        mime_type: String,
-        byte_size: u64,
+    RemoveAttachmentDraft {
+        local_id: String,
+    },
+    CancelAttachmentUpload {
+        local_id: String,
     },
     Logout,
 }
@@ -228,6 +242,7 @@ pub struct AndroidStatusSnapshot {
     pub layout: AndroidMobileLayoutContract,
     pub message_count: usize,
     pub spaces_count: usize,
+    pub pending_attachments_count: usize,
     pub sse_connected: bool,
     pub observe_ws_connected: bool,
     pub observe_hard_off: bool,
@@ -239,13 +254,17 @@ pub struct AndroidStatusSnapshot {
     pub keystore_backup_excluded: bool,
 }
 
-/// Dispatch response JSON returned by `nativeDispatchJson`.
+/// Dispatch response JSON returned by `nativeDispatchJson` / `nativeDispatchWebViewJson`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AndroidDispatchResponse {
     pub ok: bool,
     pub consumed: bool,
     pub error: Option<String>,
+    #[serde(rename = "requires_reauth", alias = "requiresReauth", default)]
+    pub requires_reauth: bool,
+    #[serde(rename = "outcome_unknown", alias = "outcomeUnknown", default)]
+    pub outcome_unknown: bool,
     pub effect_count: usize,
     pub status: AndroidStatusSnapshot,
 }
@@ -256,6 +275,8 @@ pub struct AndroidDispatchResponse {
 pub struct AndroidPolledEventSummary {
     pub kind: String,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub outcome_unknown: bool,
 }
 
 /// JSON response returned by `nativePollEventsJson`.
@@ -269,7 +290,7 @@ pub struct AndroidPollEventsResponse {
 }
 
 /// Per-Activity Android session owning shared `client-core` state, background transport worker,
-/// and fail-closed security guards.
+/// incremental DOM patch tracker, and fail-closed security guards.
 #[derive(Debug)]
 pub struct AndroidAppSession {
     pub state: AppState,
@@ -282,7 +303,10 @@ pub struct AndroidAppSession {
     pub requires_reauth: bool,
     pub backend_origin: Option<ProductOrigin>,
     pub keystore_policy: AndroidKeystorePolicy,
-    pub attached_files: Vec<String>,
+    pub patch_tracker: MobileDomPatchTracker,
+    active_upload_cancels: BTreeMap<String, Arc<AtomicBool>>,
+    next_upload_seq: u64,
+    last_outcome_unknown: bool,
     sse_cancel_flag: Arc<AtomicBool>,
     worker: AndroidTransportWorker,
 }
@@ -313,7 +337,10 @@ impl AndroidAppSession {
             requires_reauth: false,
             backend_origin: None,
             keystore_policy: AndroidKeystorePolicy::default(),
-            attached_files: Vec::new(),
+            patch_tracker: MobileDomPatchTracker::default(),
+            active_upload_cancels: BTreeMap::new(),
+            next_upload_seq: 1,
+            last_outcome_unknown: false,
             sse_cancel_flag: Arc::new(AtomicBool::new(false)),
             worker: AndroidTransportWorker::spawn(),
         }
@@ -446,6 +473,19 @@ impl AndroidAppSession {
         self.sse_connected = false;
     }
 
+    fn cancel_all_active_uploads(&mut self) {
+        for flag in self.active_upload_cancels.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.active_upload_cancels.clear();
+    }
+
+    /// Computes the next minimal incremental DOM patch against the previous snapshot.
+    pub fn render_dom_patch(&mut self) -> MobileDomPatch {
+        let snap = render::snapshot_from_session(self);
+        self.patch_tracker.diff_and_commit(snap)
+    }
+
     /// Handles Android `Activity.onStop()` / background transition:
     /// - Sets `AtomicBool` SSE cancel flag to interrupt the real SSE reader immediately
     /// - Disconnects SSE and Observe WebSocket immediately
@@ -497,6 +537,137 @@ impl AndroidAppSession {
         !self.requires_reauth
             && matches!(self.state.session.status, AuthStatus::Authenticated)
             && self.backend_origin.is_some()
+    }
+
+    /// Configures a new backend origin, purging any prior scope/session/uploads if the origin changed.
+    fn configure_backend_origin(&mut self, origin_url: &str) -> Result<(), String> {
+        let origin = parse_backend_origin(origin_url).map_err(|e| e.to_string())?;
+        let origin_changed = self
+            .backend_origin
+            .as_ref()
+            .is_some_and(|prev| prev.origin() != origin.origin());
+
+        if origin_changed {
+            self.cancel_active_sse_stream();
+            self.cancel_all_active_uploads();
+            self.observe_ws_connected = false;
+            self.requires_reauth = false;
+            self.last_outcome_unknown = false;
+            self.state.browser_observe.purge();
+            let _ = self.dispatch_core(Action::LogoutAndPurge {
+                reason: Some("android_backend_origin_changed".to_owned()),
+            });
+            self.patch_tracker.reset();
+        }
+
+        self.backend_origin = Some(origin.clone());
+        self.worker.send(WorkerCommand::ConfigureOrigin { origin })
+    }
+
+    /// Native fresh-install login helper combining HTTPS origin validation, origin-change purge,
+    /// and real `POST /v1/auth/session` dispatch on the background worker.
+    pub fn login_with_origin_and_token(
+        &mut self,
+        origin_url: &str,
+        token: String,
+    ) -> AndroidDispatchResponse {
+        if token.trim().is_empty() {
+            return self.err_response("login token cannot be empty".to_owned());
+        }
+        if let Err(err) = self.configure_backend_origin(origin_url) {
+            return self.err_response(err);
+        }
+        self.state.session.status = AuthStatus::Authenticating;
+        if let Err(err) = self.worker.send(WorkerCommand::LoginWithToken {
+            token,
+            session_epoch: self.state.session.scope.session_epoch,
+        }) {
+            return self.err_response(err);
+        }
+        self.ok_response(true, 1)
+    }
+
+    /// Initiates a real 3-step SAF attachment upload from a private staged file path.
+    /// The staged file is always deleted on completion, failure, or cancellation.
+    pub fn upload_attachment_file(
+        &mut self,
+        file_path: String,
+        file_name: String,
+        mime_type: String,
+        idempotency_key: String,
+    ) -> AndroidDispatchResponse {
+        if !self.is_authenticated_and_ready() {
+            let _ = fs::remove_file(&file_path);
+            return self.err_response(
+                "session must be server-verified before uploading attachments".to_owned(),
+            );
+        }
+        if file_name.trim().is_empty() {
+            let _ = fs::remove_file(&file_path);
+            return self.err_response("attachment file name cannot be empty".to_owned());
+        }
+        if !is_valid_attachment_mime(&mime_type) {
+            let _ = fs::remove_file(&file_path);
+            return self.err_response(format!("invalid attachment MIME type: {mime_type}"));
+        }
+        if idempotency_key.trim().is_empty() {
+            let _ = fs::remove_file(&file_path);
+            return self.err_response("attachment idempotency key cannot be empty".to_owned());
+        }
+        match fs::metadata(&file_path) {
+            Ok(meta) if meta.len() == 0 => {
+                let _ = fs::remove_file(&file_path);
+                self.err_response("attachment file cannot be empty".to_owned())
+            }
+            Ok(meta) if meta.len() > MAX_ATTACHMENT_UPLOAD_BYTES => {
+                let _ = fs::remove_file(&file_path);
+                self.err_response(format!(
+                    "attachment exceeds maximum size of {} bytes",
+                    MAX_ATTACHMENT_UPLOAD_BYTES
+                ))
+            }
+            Ok(meta) => {
+                let seq = self.next_upload_seq;
+                self.next_upload_seq = self.next_upload_seq.saturating_add(1);
+                let local_id = format!("android-att-{seq}");
+                let draft = AttachmentDraft {
+                    local_id: local_id.clone(),
+                    file_name: file_name.clone(),
+                    media_type: mime_type.clone(),
+                    byte_length: meta.len(),
+                    sha256: None,
+                    upload_id: None,
+                    artifact_id: None,
+                    progress_bytes: 0,
+                    status: AttachmentUploadStatus::Uploading,
+                    preview_object_url: None,
+                };
+                let _ = self.dispatch_core(Action::AddAttachmentDraft { draft });
+
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                self.active_upload_cancels
+                    .insert(local_id.clone(), Arc::clone(&cancel_flag));
+
+                if let Err(err) = self.worker.send(WorkerCommand::UploadAttachmentFile {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    local_id: local_id.clone(),
+                    file_path: file_path.clone(),
+                    file_name,
+                    mime_type,
+                    idempotency_key,
+                    cancel_flag,
+                }) {
+                    self.active_upload_cancels.remove(&local_id);
+                    let _ = fs::remove_file(&file_path);
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&file_path);
+                self.err_response(format!("cannot read staged attachment file: {err}"))
+            }
+        }
     }
 
     fn execute_effects(&mut self, effects: &[Effect], now_ms: u64) {
@@ -695,8 +866,25 @@ impl AndroidAppSession {
                         "session must be server-verified before sending messages".to_owned(),
                     );
                 }
+                let has_uploading = self.state.chat.attachments.iter().any(|a| {
+                    matches!(
+                        a.status,
+                        AttachmentUploadStatus::Pending | AttachmentUploadStatus::Uploading
+                    )
+                });
+                if has_uploading {
+                    return self.err_response(
+                        "wait for active attachment uploads to finish before sending".to_owned(),
+                    );
+                }
                 let _ = self.dispatch_core(Action::UpdateDraft { text: text.clone() });
-                if text.trim().is_empty() {
+                let has_completed_attachments = self
+                    .state
+                    .chat
+                    .attachments
+                    .iter()
+                    .any(|a| a.artifact_id.is_some());
+                if text.trim().is_empty() && !has_completed_attachments {
                     return self.err_response("message cannot be empty".to_owned());
                 }
                 let op_id = format!("android-msg-{now_ms}-{}", self.state.chat.messages.len());
@@ -728,16 +916,9 @@ impl AndroidAppSession {
                 self.ok_response(false, 0)
             }
             AndroidCommand::SetBackendOrigin { origin_url } => {
-                match parse_backend_origin(&origin_url) {
-                    Ok(origin) => {
-                        self.backend_origin = Some(origin.clone());
-                        if let Err(err) = self.worker.send(WorkerCommand::ConfigureOrigin { origin })
-                        {
-                            return self.err_response(err);
-                        }
-                        self.ok_response(true, 0)
-                    }
-                    Err(err) => self.err_response(err.to_string()),
+                match self.configure_backend_origin(&origin_url) {
+                    Ok(()) => self.ok_response(true, 0),
+                    Err(err) => self.err_response(err),
                 }
             }
             AndroidCommand::LoginWithToken { token } => {
@@ -844,6 +1025,9 @@ impl AndroidAppSession {
                 "local authentication/reauthorization without server verification is forbidden; use login_with_token or verify_session_with_server"
                     .to_owned(),
             ),
+            AndroidCommand::EnableObserve => self.err_response(
+                "enabling Browser Observe is forbidden (production hard-off enforced)".to_owned(),
+            ),
             AndroidCommand::ConnectStreams => {
                 if self.requires_reauth {
                     return self.err_response(
@@ -910,23 +1094,27 @@ impl AndroidAppSession {
                     ))
                 }
             }
-            AndroidCommand::AttachFileMetadata {
-                file_name,
-                mime_type,
-                byte_size,
-            } => {
-                if file_name.trim().is_empty() || byte_size == 0 {
-                    return self.err_response("invalid attachment metadata".to_owned());
+            AndroidCommand::RemoveAttachmentDraft { local_id } => {
+                if let Some(flag) = self.active_upload_cancels.remove(&local_id) {
+                    flag.store(true, Ordering::SeqCst);
                 }
-                self.attached_files
-                    .push(format!("{file_name} ({mime_type}, {byte_size} bytes)"));
-                self.ok_response(true, 0)
+                let effects = self.dispatch_core(Action::RemoveAttachmentDraft { local_id });
+                self.ok_response(true, effects.len())
+            }
+            AndroidCommand::CancelAttachmentUpload { local_id } => {
+                if let Some(flag) = self.active_upload_cancels.remove(&local_id) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                let effects = self.dispatch_core(Action::RemoveAttachmentDraft { local_id });
+                self.ok_response(true, effects.len())
             }
             AndroidCommand::Logout => {
                 let current_epoch = self.state.session.scope.session_epoch;
                 self.cancel_active_sse_stream();
+                self.cancel_all_active_uploads();
                 self.observe_ws_connected = false;
                 self.requires_reauth = false;
+                self.last_outcome_unknown = false;
                 self.state.browser_observe.purge();
                 let _ = self.worker.send(WorkerCommand::Logout {
                     session_epoch: current_epoch,
@@ -934,6 +1122,7 @@ impl AndroidAppSession {
                 let effects = self.dispatch_core(Action::LogoutAndPurge {
                     reason: Some("android_user_logout".to_owned()),
                 });
+                self.patch_tracker.reset();
                 self.ok_response(true, effects.len())
             }
         }
@@ -963,6 +1152,7 @@ impl AndroidAppSession {
                         continue;
                     }
                     self.requires_reauth = false;
+                    self.last_outcome_unknown = false;
                     let _ = self.dispatch_core(Action::LoginSucceeded {
                         auth_mode,
                         principal_label: principal_label.clone(),
@@ -977,6 +1167,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "session_verified".to_owned(),
                         detail: principal_label,
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::SessionVerificationFailed {
@@ -987,6 +1178,7 @@ impl AndroidAppSession {
                         continue;
                     }
                     self.cancel_active_sse_stream();
+                    self.cancel_all_active_uploads();
                     self.observe_ws_connected = false;
                     self.requires_reauth = true;
                     let _ = self.dispatch_core(Action::AuthFailed {
@@ -995,6 +1187,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "session_verification_failed".to_owned(),
                         detail: Some(reason),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::WorkspaceLoaded {
@@ -1019,6 +1212,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "workspace_loaded".to_owned(),
                         detail: Some(format!("spaces={}", self.state.navigation.spaces.len())),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::SpaceChannelsLoaded {
@@ -1037,6 +1231,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "space_channels_loaded".to_owned(),
                         detail: Some(format!("{space_id}:{count}")),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::MessagesLoaded {
@@ -1060,6 +1255,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "messages_loaded".to_owned(),
                         detail: Some(format!("{channel_id}:{count}")),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::MessageSent {
@@ -1071,6 +1267,7 @@ impl AndroidAppSession {
                     if session_epoch != current_epoch {
                         continue;
                     }
+                    self.last_outcome_unknown = false;
                     let msg_id = message.id.clone();
                     if self.state.chat.channel_id.as_deref() == Some(channel_id.as_str())
                         || self.state.chat.channel_id.is_none()
@@ -1088,6 +1285,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "message_sent".to_owned(),
                         detail: Some(msg_id),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::MessageSendFailed {
@@ -1099,6 +1297,7 @@ impl AndroidAppSession {
                     if session_epoch != current_epoch {
                         continue;
                     }
+                    self.last_outcome_unknown = outcome_unknown;
                     if !outcome_unknown {
                         let _ = self.dispatch_core(Action::ReconcileOperation {
                             logical_op_id,
@@ -1109,6 +1308,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "message_send_failed".to_owned(),
                         detail: Some(reason),
+                        outcome_unknown,
                     });
                 }
                 WorkerEvent::ApprovalSettled {
@@ -1131,6 +1331,68 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "approval_settled".to_owned(),
                         detail: Some(approval_id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::AttachmentUploaded {
+                    session_epoch,
+                    local_id,
+                    artifact_id,
+                    sha256,
+                    byte_length,
+                    media_type,
+                } => {
+                    self.active_upload_cancels.remove(&local_id);
+                    if session_epoch != current_epoch || self.requires_reauth {
+                        continue;
+                    }
+                    if let Some(att) = self
+                        .state
+                        .chat
+                        .attachments
+                        .iter_mut()
+                        .find(|a| a.local_id == local_id)
+                    {
+                        att.artifact_id = Some(artifact_id.clone());
+                        att.sha256 = sha256;
+                        att.byte_length = byte_length;
+                        att.media_type = media_type;
+                        att.progress_bytes = byte_length;
+                        att.status = AttachmentUploadStatus::Completed;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "attachment_uploaded".to_owned(),
+                        detail: Some(artifact_id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::AttachmentUploadFailed {
+                    session_epoch,
+                    local_id,
+                    reason,
+                    cancelled,
+                } => {
+                    self.active_upload_cancels.remove(&local_id);
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    if cancelled {
+                        let _ = self.dispatch_core(Action::RemoveAttachmentDraft { local_id });
+                    } else if let Some(att) = self
+                        .state
+                        .chat
+                        .attachments
+                        .iter_mut()
+                        .find(|a| a.local_id == local_id)
+                    {
+                        att.status = AttachmentUploadStatus::Failed {
+                            reason: reason.clone(),
+                        };
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "attachment_upload_failed".to_owned(),
+                        detail: Some(reason),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::SseConnected {
@@ -1144,6 +1406,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "sse_connected".to_owned(),
                         detail: Some(channel_id),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::SseEvent {
@@ -1162,6 +1425,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "sse_event".to_owned(),
                         detail: None,
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::SseHttpStatus {
@@ -1179,6 +1443,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "sse_http_status".to_owned(),
                         detail: Some(status_code.to_string()),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::SseDisconnected {
@@ -1192,6 +1457,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "sse_disconnected".to_owned(),
                         detail: Some(reason),
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::LoggedOut { .. } => {
@@ -1200,6 +1466,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "logged_out".to_owned(),
                         detail: None,
+                        outcome_unknown: false,
                     });
                 }
                 WorkerEvent::TransportError {
@@ -1208,6 +1475,7 @@ impl AndroidAppSession {
                     summaries.push(AndroidPolledEventSummary {
                         kind: "transport_error".to_owned(),
                         detail: Some(format!("{operation}: {message}")),
+                        outcome_unknown: false,
                     });
                 }
             }
@@ -1255,6 +1523,7 @@ impl AndroidAppSession {
             layout: self.mobile_layout(),
             message_count: self.state.chat.messages.len(),
             spaces_count: self.state.navigation.spaces.len(),
+            pending_attachments_count: self.state.chat.attachments.len(),
             sse_connected: self.sse_connected,
             observe_ws_connected: self.observe_ws_connected,
             observe_hard_off: self.state.browser_observe.production_hard_off,
@@ -1281,6 +1550,8 @@ impl AndroidAppSession {
             ok: true,
             consumed,
             error: None,
+            requires_reauth: self.requires_reauth,
+            outcome_unknown: self.last_outcome_unknown,
             effect_count,
             status: self.status_snapshot(),
         }
@@ -1291,6 +1562,8 @@ impl AndroidAppSession {
             ok: false,
             consumed: false,
             error: Some(message),
+            requires_reauth: self.requires_reauth,
+            outcome_unknown: self.last_outcome_unknown,
             effect_count: 0,
             status: self.status_snapshot(),
         }
@@ -1348,23 +1621,86 @@ where
     guard.get_mut(&handle).map(f)
 }
 
-/// Dispatches a JSON [`AndroidCommand`] to the given session and returns serialized JSON.
+fn error_json_without_session(error: impl Into<String>, requires_reauth: bool) -> String {
+    serde_json::json!({
+        "ok": false,
+        "consumed": false,
+        "error": error.into(),
+        "requires_reauth": requires_reauth,
+        "outcome_unknown": false,
+    })
+    .to_string()
+}
+
+/// Dispatches a JSON [`AndroidCommand`] from native Kotlin / host tests (enforcing strict JSON validation).
 #[must_use]
 pub fn dispatch_json(handle: u64, command_json: &str) -> String {
+    if let Err(err) = validate_strict_bridge_json(command_json) {
+        return error_json_without_session(err, false);
+    }
     let parsed: Result<AndroidCommand, _> = serde_json::from_str(command_json);
     match parsed {
         Ok(cmd) => with_session(handle, |session| {
             let resp = session.execute_command(cmd);
             serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
         })
-        .unwrap_or_else(|| "{\"ok\":false,\"error\":\"unknown_session_handle\"}".to_owned()),
-        Err(err) => serde_json::json!({
-            "ok": false,
-            "consumed": false,
-            "error": format!("invalid_command_json: {err}"),
-        })
-        .to_string(),
+        .unwrap_or_else(|| error_json_without_session("unknown_session_handle", false)),
+        Err(err) => error_json_without_session(format!("invalid_command_json: {err}"), false),
     }
+}
+
+/// Dispatches a JSON command originating from the untrusted WebView JS boundary.
+/// Enforces payload size cap, duplicate-key rejection, Unicode-escape immunity,
+/// and `BridgeActionPrivilege::WebViewAllowed` contract gating.
+#[must_use]
+pub fn dispatch_webview_json(handle: u64, command_json: &str) -> String {
+    if let Err(err) = validate_webview_bridge_json(command_json) {
+        return error_json_without_session(err, false);
+    }
+    let parsed: Result<AndroidCommand, _> = serde_json::from_str(command_json);
+    match parsed {
+        Ok(cmd) => with_session(handle, |session| {
+            let resp = session.execute_command(cmd);
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+        })
+        .unwrap_or_else(|| error_json_without_session("unknown_session_handle", false)),
+        Err(err) => error_json_without_session(format!("invalid_command_json: {err}"), false),
+    }
+}
+
+/// Native-only login entrypoint validating HTTPS origin, purging prior origin scope if changed,
+/// and executing real `POST /v1/auth/session` on the background worker.
+#[must_use]
+pub fn login_with_token_json(handle: u64, origin_url: &str, token: &str) -> String {
+    with_session(handle, |session| {
+        let resp = session.login_with_origin_and_token(origin_url, token.to_owned());
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+    })
+    .unwrap_or_else(|| error_json_without_session("unknown_session_handle", false))
+}
+
+/// Native-only SAF attachment upload entrypoint backed by `ProductClient::upload_attachment_bytes`.
+#[must_use]
+pub fn upload_attachment_file_json(
+    handle: u64,
+    file_path: &str,
+    file_name: &str,
+    mime_type: &str,
+    idempotency_key: &str,
+) -> String {
+    with_session(handle, |session| {
+        let resp = session.upload_attachment_file(
+            file_path.to_owned(),
+            file_name.to_owned(),
+            mime_type.to_owned(),
+            idempotency_key.to_owned(),
+        );
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+    })
+    .unwrap_or_else(|| {
+        let _ = fs::remove_file(file_path);
+        error_json_without_session("unknown_session_handle", false)
+    })
 }
 
 /// Drains pending background transport events for the session and returns serialized JSON.
@@ -1374,10 +1710,30 @@ pub fn poll_events_json(handle: u64) -> String {
         let resp = session.poll_events();
         serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
     })
-    .unwrap_or_else(|| "{\"ok\":false,\"error\":\"unknown_session_handle\"}".to_owned())
+    .unwrap_or_else(|| error_json_without_session("unknown_session_handle", false))
 }
 
-/// Renders the local Rust-authored DOM HTML/CSS for the given session handle.
+/// Renders the static skeleton DOM HTML ONCE for initial WebView mount and resets the patch tracker.
+#[must_use]
+pub fn render_skeleton_html(handle: u64) -> String {
+    with_session(handle, |session| {
+        session.patch_tracker.reset();
+        render::render_skeleton_html(session)
+    })
+    .unwrap_or_else(|| "<div class=\"v8-error\">Session unavailable</div>".to_owned())
+}
+
+/// Computes and returns the minimal incremental [`MobileDomPatch`] JSON for the given session.
+#[must_use]
+pub fn render_patch_json(handle: u64) -> String {
+    with_session(handle, |session| {
+        let patch = session.render_dom_patch();
+        serde_json::to_string(&patch).unwrap_or_else(|_| "{}".to_owned())
+    })
+    .unwrap_or_else(|| "{\"changedRegions\":[],\"attrsChanged\":false}".to_owned())
+}
+
+/// Renders the local Rust-authored DOM HTML/CSS for the given session handle (diagnostics & tests).
 #[must_use]
 pub fn render_shell_html(handle: u64) -> String {
     with_session(handle, |session| render::render_shell_html(session))
@@ -1404,13 +1760,14 @@ pub fn on_lifecycle_resume(handle: u64) -> String {
     .unwrap_or_else(|| "{\"error\":\"unknown_session_handle\"}".to_owned())
 }
 
-/// Destroys and purges the given session handle, cancelling SSE and zeroizing Observe frames.
+/// Destroys and purges the given session handle, cancelling SSE & uploads and zeroizing Observe frames.
 pub fn destroy_session(handle: u64) {
     let mut guard = session_map()
         .lock()
         .expect("android session registry poisoned");
     if let Some(mut session) = guard.remove(&handle) {
         session.cancel_active_sse_stream();
+        session.cancel_all_active_uploads();
         session.state.browser_observe.purge();
         session.observe_ws_connected = false;
     }

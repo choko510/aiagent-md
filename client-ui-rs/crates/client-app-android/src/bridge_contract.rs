@@ -1,0 +1,458 @@
+//! Strict WebView Bridge Action Contract & JSON Hardening (`bridge_contract`).
+//!
+//! Enforces 3-way parity between:
+//! 1. `client-ui-rs/android/app/src/main/assets/spaces_v8_mobile.html`
+//! 2. `client-ui-rs/android/app/src/main/java/com/aiagent/spaces/MainActivity.kt` (`ALLOWED_WEB_ACTIONS`)
+//! 3. Rust `client-app-android` (`AndroidCommand` + `WebBridgeActionContract`)
+//!
+//! Security invariants:
+//! - Rejects duplicate JSON keys at any nesting depth (including Unicode-escaped duplicates).
+//! - Rejects Unicode-escape bypass attempts targeting privileged actions.
+//! - Rejects oversized bridge payloads (`> MAX_WEB_BRIDGE_PAYLOAD_BYTES`).
+//! - Rejects all privileged actions (`login_with_token`, `verify_session_with_server`, `logout`,
+//!   `set_backend_origin`, `enable_observe`, `authenticate_session`, `reauthorize_session`, etc.)
+//!   when invoked from WebView JS.
+
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// Maximum permitted byte length for any JSON payload sent across the WebView bridge (64 KiB).
+pub const MAX_WEB_BRIDGE_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Maximum JSON nesting depth allowed in WebView bridge payloads.
+const MAX_JSON_DEPTH: usize = 16;
+
+/// Privilege tier for an action in the Android bridge contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeActionPrivilege {
+    /// Safe UI interaction permitted from the local bundled WebView (`spaces_v8_mobile.html`).
+    WebViewAllowed,
+    /// Privileged host/auth/transport operation permitted ONLY from native Kotlin/JNI.
+    NativeOnly,
+    /// Permanently forbidden legacy or unsafe operation (rejected from all callers).
+    Forbidden,
+}
+
+/// Formal contract entry for a single bridge action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebBridgeActionContract {
+    pub action_type: &'static str,
+    pub privilege: BridgeActionPrivilege,
+    pub input_schema: &'static str,
+    pub requires_auth: bool,
+    pub requires_scope: bool,
+}
+
+/// Complete, authoritative action contract table for `client-app-android`.
+pub const BRIDGE_ACTION_CONTRACTS: &[WebBridgeActionContract] = &[
+    // --- WebViewAllowed (must match MainActivity.ALLOWED_WEB_ACTIONS and spaces_v8_mobile.html 100%) ---
+    WebBridgeActionContract {
+        action_type: "open_home",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "select_space",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{space_id: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "select_channel",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{space_id: string, channel_id: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "toggle_channel_drawer",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "close_channel_drawer",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "cycle_theme",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "update_draft",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{text: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "submit_draft",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{text: string, now_ms: u64}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "composition_start",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "composition_end",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{now_ms: u64}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "fetch_messages",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{channel_id: string, before?: string, after?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "close_right_panel",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "remove_attachment_draft",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{local_id: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "cancel_attachment_upload",
+        privilege: BridgeActionPrivilege::WebViewAllowed,
+        input_schema: "{local_id: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    // --- NativeOnly (strictly rejected from WebView JS) ---
+    WebBridgeActionContract {
+        action_type: "back_pressed",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "set_backend_origin",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{origin_url: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "login_with_token",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{token: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "verify_session_with_server",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{bearer_token?: string, session_cookie?: string, csrf_token?: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "load_workspace",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "submit_approval_decision",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{approval_id: string, approved: bool, now_ms: u64}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "connect_streams",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "open_observe_panel",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{session_id: string, task_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "set_theme_json",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{theme_json: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "validate_surface",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{surface_json: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "logout",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    // --- Forbidden (rejected from all callers) ---
+    WebBridgeActionContract {
+        action_type: "authenticate_session",
+        privilege: BridgeActionPrivilege::Forbidden,
+        input_schema: "forbidden",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "reauthorize_session",
+        privilege: BridgeActionPrivilege::Forbidden,
+        input_schema: "forbidden",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "enable_observe",
+        privilege: BridgeActionPrivilege::Forbidden,
+        input_schema: "forbidden",
+        requires_auth: false,
+        requires_scope: false,
+    },
+];
+
+/// Returns the sorted list of all action names permitted from WebView JS.
+#[must_use]
+pub fn webview_allowed_action_names() -> Vec<&'static str> {
+    BRIDGE_ACTION_CONTRACTS
+        .iter()
+        .filter(|c| c.privilege == BridgeActionPrivilege::WebViewAllowed)
+        .map(|c| c.action_type)
+        .collect()
+}
+
+/// Looks up the contract entry for an action type name.
+#[must_use]
+pub fn lookup_action_contract(action_type: &str) -> Option<&'static WebBridgeActionContract> {
+    BRIDGE_ACTION_CONTRACTS
+        .iter()
+        .find(|c| c.action_type == action_type)
+}
+
+/// Validates raw JSON input for strictness:
+/// 1. Enforces byte size limit (`<= MAX_WEB_BRIDGE_PAYLOAD_BYTES`)
+/// 2. Rejects duplicate object keys at any nesting level (including Unicode-escaped duplicates)
+/// 3. Enforces maximum nesting depth
+/// 4. Requires top-level JSON object with a string `"type"` field
+pub fn validate_strict_bridge_json(raw: &str) -> Result<String, String> {
+    if raw.len() > MAX_WEB_BRIDGE_PAYLOAD_BYTES {
+        return Err(format!(
+            "payload_too_large: {} bytes exceeds limit of {} bytes",
+            raw.len(),
+            MAX_WEB_BRIDGE_PAYLOAD_BYTES
+        ));
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let top = StrictTopLevelObject
+        .deserialize(&mut de)
+        .map_err(|e| format!("invalid_bridge_json: {e}"))?;
+    de.end()
+        .map_err(|e| format!("trailing_json_characters: {e}"))?;
+
+    top.action_type
+        .ok_or_else(|| "missing_or_non_string_action_type".to_owned())
+}
+
+/// Validates a WebView-originating bridge JSON payload against size, duplicate-key,
+/// Unicode-escape, and `WebViewAllowed` privilege rules.
+pub fn validate_webview_bridge_json(raw: &str) -> Result<&'static WebBridgeActionContract, String> {
+    let action_type = validate_strict_bridge_json(raw)?;
+    let Some(contract) = lookup_action_contract(&action_type) else {
+        return Err(format!("unknown_action_denied: {action_type}"));
+    };
+    match contract.privilege {
+        BridgeActionPrivilege::WebViewAllowed => Ok(contract),
+        BridgeActionPrivilege::NativeOnly => {
+            Err(format!("privileged_action_denied_from_webview: {action_type}"))
+        }
+        BridgeActionPrivilege::Forbidden => {
+            Err(format!("forbidden_action_denied: {action_type}"))
+        }
+    }
+}
+
+struct ParsedTopLevel {
+    action_type: Option<String>,
+}
+
+struct StrictTopLevelObject;
+
+impl<'de> DeserializeSeed<'de> for StrictTopLevelObject {
+    type Value = ParsedTopLevel;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(TopLevelMapVisitor)
+    }
+}
+
+struct TopLevelMapVisitor;
+
+impl<'de> Visitor<'de> for TopLevelMapVisitor {
+    type Value = ParsedTopLevel;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object with unique keys")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut seen = BTreeSet::new();
+        let mut action_type: Option<String> = None;
+
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(de::Error::custom(format!("duplicate JSON key: {key}")));
+            }
+            if key == "type" {
+                let val: serde_json::Value = map.next_value_seed(StrictValueSeed { depth: 1 })?;
+                if let Some(s) = val.as_str() {
+                    action_type = Some(s.to_owned());
+                } else {
+                    return Err(de::Error::custom("field 'type' must be a string"));
+                }
+            } else {
+                let _ = map.next_value_seed(StrictValueSeed { depth: 1 })?;
+            }
+        }
+
+        Ok(ParsedTopLevel { action_type })
+    }
+}
+
+struct StrictValueSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictValueSeed {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(de::Error::custom("JSON nesting depth exceeded"));
+        }
+        deserializer.deserialize_any(StrictValueVisitor { depth: self.depth })
+    }
+}
+
+struct StrictValueVisitor {
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for StrictValueVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a valid JSON value with no duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictValueSeed {
+            depth: self.depth + 1,
+        })? {
+            out.push(elem);
+        }
+        Ok(serde_json::Value::Array(out))
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut seen = BTreeSet::new();
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(de::Error::custom(format!("duplicate JSON key: {key}")));
+            }
+            let val = map.next_value_seed(StrictValueSeed {
+                depth: self.depth + 1,
+            })?;
+            out.insert(key, val);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+}

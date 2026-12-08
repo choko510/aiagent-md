@@ -1,6 +1,6 @@
 /* Spaces V8 Android local bundled stylesheet (Zero React).
  * Enforces Discord-style left vertical Space rail, left-edge channel drawer,
- * and >= 48dp minimum touch targets across all interactive controls.
+ * incremental patch regions, error banner, attachment chips, and >= 48dp touch targets.
  */
 
 :root {
@@ -45,6 +45,15 @@ body,
   background: var(--v8-color-surface, #202229);
   border-bottom: 1px solid var(--v8-color-border, rgba(255, 255, 255, 0.08));
   z-index: 1000;
+}
+
+.error-banner {
+  padding: 8px 12px;
+  background: rgba(179, 52, 52, 0.28);
+  color: #ffd4d1;
+  border-bottom: 1px solid rgba(242, 139, 130, 0.35);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .trusted-status {
@@ -188,9 +197,17 @@ body,
   min-height: 0;
 }
 
+.activity-panel:empty {
+  display: none;
+}
+
 .reauth-notice,
-.observe-banner {
-  padding: 10px 12px;
+.observe-banner,
+.activity-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
   background: rgba(240, 178, 50, 0.14);
   border-bottom: 1px solid var(--v8-color-border, rgba(255, 255, 255, 0.08));
   font-size: 13px;
@@ -200,6 +217,9 @@ body,
   flex: 1;
   overflow-y: auto;
   padding: 12px;
+}
+
+.v8-message-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -209,12 +229,47 @@ body,
   color: var(--v8-color-muted, #949ba4);
   margin: auto;
   text-align: center;
+  padding: 24px 0;
 }
 
 .message {
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--v8-color-elevated, #262932);
+}
+
+.message-attachments {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--v8-color-muted, #949ba4);
+}
+
+.attachment-drafts:empty {
+  display: none;
+}
+
+.attachment-drafts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--v8-color-surface, #202229);
+  border-top: 1px solid var(--v8-color-border, rgba(255, 255, 255, 0.08));
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 10px;
+  border-radius: 8px;
+  background: var(--v8-color-elevated, #262932);
+  font-size: 12px;
+}
+
+.attachment-chip.is-failed {
+  background: rgba(179, 52, 52, 0.25);
+  color: #ffd4d1;
 }
 
 .composer-bar {
