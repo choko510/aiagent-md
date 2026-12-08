@@ -73,3 +73,15 @@
 | RF-T16 | Classic React `/` 無改変・Fallback 共存 | PASS (`workspace_links.rs`) | **PASS (`test_rust_web_route.py` 12/12)** | PASS (React WebView ラップ禁止) | PASS (React WebView ラップ禁止) | `git diff --stat 44f3d7b..HEAD -- web/` = 0 files |
 | RF-T17 | PR #162 Migration 非干渉 (`APP_SCHEMA_VERSION=55`) | PASS | PASS | PASS | PASS | `git diff --stat 44f3d7b..HEAD -- backend/migrations/` = 0 files |
 | RF-T18 | 実ビルド・CI・実機/署名外部ゲート分離 | PASS (`windows-latest` CI PASS / 署名 `PARKED_EXTERNAL`) | **PASS (WASM+Chromium CI)** | **PASS (`app-debug.apk` 実ビルド / Emulator・署名 `PARKED_EXTERNAL`)** | `PARKED_EXTERNAL` (`aarch64-apple-ios` check PASS / `xcodebuild` macOS 必須) | `.github/workflows/rust-mobile-client-ci.yml`, `r6.md` |
+
+## R7 最終 4ターゲット製品機能マトリクス (`RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES`)
+
+| 領域 | Windows (`egui` + `client-runtime`) | Web (`Rust/WASM`) | Android (`JNI` + `Kotlin` + `APK`) | iOS (`C-FFI` + `Swift URLSession`) | 証跡 |
+| --- | --- | --- | --- | --- | --- |
+| 新規インストール認証 / Origin 紐付け / ログアウト | PASS (`Native PG15 Harness` 実検証) | **PASS (実 PG15 + Chromium UI)** | PASS (ネイティブ認証 UI + Keystore AES-256-GCM + Origin purge) | PASS (`NativeAuthView.swift` + Keychain origin 分離) | `r7-web-e2e.json`, `r7-native-backend-e2e.json` |
+| 全 15 `Effect` 網羅・黙殺ゼロ | PASS (`client-runtime`) | PASS (`browser_executor.rs`, `_ => {}` 撤去) | PASS (`worker.rs` + 14 Action 三者整合) | PASS (`AppleUrlSessionTransportQueue`, スタブ撤去) | `runtime-unification.md`, `adr-ios-transport.md` |
+| 実チャット・SSE・AI 応答永続化 | PASS (`Native PG15 Harness`: SSE 10 フレーム + assistant 永続化) | **PASS (実 PG15 + Worker + Fake Model Provider DOM 反映)** | PASS (モック HTTP 結合 + 50Hz+ 差分 DOM) | PASS (`URLSession` Adapter 往復 + 410/429/5xx 結合) | `r7-web-e2e.json`, `r7-native-backend-e2e.json` |
+| 実 3-step 添付アップロード (SHA-256) | PASS (`Native PG15 Harness` CSV 3-step + 紐付け) | **PASS (`set_input_files` 3-step + 紐付け)** | PASS (実 SAF `OpenDocument` 25 MiB 上限 + ストリーミング SHA-256 + RAII 削除) | PASS (`URLSession` 3-step Init/Chunk/Complete 往復) | `r7-web-e2e.json`, `r7-native-backend-e2e.json`, `android_bridge_tests.rs` |
+| 差分 DOM パッチ・日本語 IME 保護 | PASS (`ime_clipboard.rs`) | **PASS (実 Chromium 高負荷 Frame p95 `16.9 ms`, 1 listener bind)** | PASS (`MobileDomPatch`, `#v8-composer` 非破壊) | PASS (`SpacesWebView.swift` markedText + IME ガード) | `r7-web-performance.json`, `android_bridge_tests.rs` |
+| CUI-T18 構造化依存監査 & Observe hard-off | PASS | **PASS (実 CSP + `HARD_OFF` DOM + `tomllib`/`cargo metadata`)** | PASS (`storeSecret` JS 公開禁止 + `HARD_OFF`) | PASS (ATS + FFI 寿命安全 + `HARD_OFF`) | `r7-security-audit.json` |
+| ビルド・パッケージ・外部ゲート | `cargo check --release` PASS / GUI E2E・署名 `PARKED_EXTERNAL` | **実 WASM + PG15 + Chromium ゲート CI PASS** / 60m Soak `NOT_RUN` | **実 `app-debug.apk` (`20,106,120 B`, `apksigner` PASS)** / Emulator・署名 `PARKED_EXTERNAL` | `aarch64-apple-ios` check + C99 ヘッダ PASS / Xcode・Simulator・署名 `PARKED_EXTERNAL` | `r7-mobile-build.json`, `r7-final-acceptance.json` |

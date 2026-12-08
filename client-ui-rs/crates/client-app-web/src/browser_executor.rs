@@ -1932,17 +1932,38 @@ pub mod wasm_net {
         });
 
         spawn_local(async move {
-            let mut stream_plan = None;
-            with_ctrl(&mut |c| {
-                stream_plan = c.sse.build_stream_request(&origin, &channel_id).ok();
-            });
-            let Some(plan) = stream_plan else {
-                return;
-            };
+            let mut reconnect_attempts: u32 = 0;
+            loop {
+                let mut should_continue = false;
+                with_ctrl(&mut |c| {
+                    should_continue = matches!(c.state.session.status, AuthStatus::Authenticated)
+                        && c.state.session.scope.matches_session_epoch(session_epoch);
+                });
+                let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                if !still_current || !should_continue || reconnect_attempts >= 60 {
+                    return;
+                }
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
 
-            let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
-                return;
-            };
+                let mut stream_plan = None;
+                with_ctrl(&mut |c| {
+                    stream_plan = c.sse.build_stream_request(&origin, &channel_id).ok();
+                });
+                let Some(plan) = stream_plan else {
+                    return;
+                };
+
+                let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
+                    let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                        if let Some(win) = web_sys::window() {
+                            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 500);
+                        } else {
+                            let _ = resolve.call0(&JsValue::UNDEFINED);
+                        }
+                    });
+                    let _ = JsFuture::from(sleep_promise).await;
+                    continue;
+                };
             let status = resp.status();
             let mut action = BrowserSseAction::Connected;
             with_ctrl(&mut |c| {
@@ -2066,6 +2087,17 @@ pub mod wasm_net {
                     });
                     patch_ui();
                 }
+                let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                    if let Some(win) = web_sys::window() {
+                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 500);
+                    } else {
+                        let _ = resolve.call0(&JsValue::UNDEFINED);
+                    }
+                });
+                let _ = JsFuture::from(sleep_promise).await;
+                continue;
+            }
+            break;
             }
         });
     }

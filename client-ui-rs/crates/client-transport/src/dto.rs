@@ -664,9 +664,14 @@ pub struct AttachmentUploadInitResponse {
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentChunkAckDto {
     pub upload_id: String,
+    #[serde(default)]
     pub index: u32,
     #[serde(default)]
     pub received_bytes: usize,
+    #[serde(default)]
+    pub chunk_count: Option<u32>,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
 }

@@ -276,7 +276,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     }""",
                     timeout=15000,
                 )
-                res_w1 = await asyncio.to_thread(stack.worker)
+                res_w1 = await asyncio.to_thread(stack.worker, AIAGENT_RESOURCE_PROFILE="standard-8g")
                 assert res_w1.returncode == 0, res_w1.stderr[-2000:]
                 await page.wait_for_function(
                     """() => {
@@ -300,7 +300,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']").length >= 2""",
                     timeout=15000,
                 )
-                res_w2 = await asyncio.to_thread(stack.worker)
+                res_w2 = await asyncio.to_thread(stack.worker, AIAGENT_RESOURCE_PROFILE="standard-8g")
                 assert res_w2.returncode == 0, res_w2.stderr[-2000:]
 
                 await page.wait_for_function(
@@ -368,7 +368,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     """() => document.querySelectorAll('#v8-message-list .v8-msg .v8-msg-attachments').length >= 1""",
                     timeout=15000,
                 )
-                res_w3 = await asyncio.to_thread(stack.worker)
+                res_w3 = await asyncio.to_thread(stack.worker, AIAGENT_RESOURCE_PROFILE="standard-8g")
                 assert res_w3.returncode == 0, res_w3.stderr[-2000:]
                 await page.wait_for_function(
                     """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']").length >= 1""",

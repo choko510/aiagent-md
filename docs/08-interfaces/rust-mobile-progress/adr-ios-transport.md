@@ -7,7 +7,7 @@
 
 ## Context & Constraints
 
-1. **Zero Business State in Swift**: All authentication state, scope epochs, workspace/channel/chat/model/message/attachment/approval/artifact/activity/studio/observe state machines, HTTP status handling (`401`/`403`/`410`/`429`/`5xx`), stale generation/epoch rejection, and exponential backoff policies MUST remain in Rust (`client-core` + `client-app-ios`).
+1. **Zero Business State in Swift**: All authentication state, scope epochs, workspace/channel/chat/model/message/attachment/approval/artifact/activity/studio/observe state machines, HTTP status handling (`401`/`403`/`410`/`429`/`5xx`), stale generation/epoch rejection, and exponential backoff policies stay in the shared core (`client-core` + `client-app-ios`).
 2. **Apple OS Security & Lifecycle Compliance**: Production iOS builds must honor App Transport Security (ATS), iOS system TLS trust store (including enterprise/MDM root certificates), system proxy/VPN settings, HTTP/2 multiplexing, and immediate task cancellation on `.background`, `logout`, and `deinit`.
 3. **Linux Cross-Check & macOS XCFramework Compatibility**: CI runs `cargo check --target aarch64-apple-ios -p client-app-ios` on Linux x86_64 hosts without an Apple Xcode SDK, while macOS runners build `ClientAppIosFFI.xcframework` (`aarch64-apple-ios` + `aarch64-apple-ios-sim`).
 4. **No Production Stubs**: Cross-check-only stubs must never be compiled into `target_os = "ios"` production binaries.

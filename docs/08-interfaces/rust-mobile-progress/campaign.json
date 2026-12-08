@@ -1,7 +1,7 @@
 {
   "campaign": "rust-first-mobile-productization",
   "repository": "choko510/aiagent-md",
-  "updated_at": "2026-12-08T16:04:00+09:00",
+  "updated_at": "2026-12-08T17:45:00+09:00",
   "baseline": {
     "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
     "main_schema_version": 52,
@@ -9,15 +9,15 @@
     "pr166_sha": "44f3d7b3a1ef368385d1de4ae8fd12d818ef1bf6",
     "pr166_schema_version": 55,
     "pr162_branch": "integration/be-wave9-final",
-    "pr162_sha": "46c4d76878843498927626179eec354944672c7b",
-    "pr162_schema_version": 60,
+    "pr162_sha": "d2c8627339c9c9faaf03afc3f953b6da55938b6a",
+    "pr162_schema_version": 62,
     "spaces_v8_html_sha256": "5e90de33d7da4030f54fbedd08e4f3e0589060ecf12b2d9651707adc9fd4e5b1"
   },
   "provisional_renderer_adr": {
     "windows": "egui/eframe 0.38.0 + glow (native GPU)",
     "web": "Rust -> WASM pure Rust DOM (wasm-bindgen + web-sys, zero React)",
     "android": "Shared Rust core (cdylib JNI) + local-bundled Rust-authored DOM / OS WebViewAssetLoader + thin Kotlin OS bridge",
-    "ios": "Shared Rust core (staticlib/xcframework C-FFI) + local-bundled Rust-authored DOM / WKURLSchemeHandler + thin Swift OS bridge"
+    "ios": "Shared Rust core (staticlib/xcframework C-FFI) + Swift URLSession Transport Adapter (ADR Option 2) + local-bundled Rust-authored DOM / WKURLSchemeHandler + thin Swift OS bridge"
   },
   "phases": {
     "R0": {
@@ -104,6 +104,7 @@
     "R5": {
       "branch": "integration/rust-mobile-r5-final",
       "base_sha": "025f44a842c356372590c309bf5c87a301cb7773",
+      "head_sha": "ac3be3628c904c9610f90879637fb1f7a1f6b6c1",
       "status": "PASS",
       "artifacts": [
         ".github/workflows/rust-mobile-client-ci.yml",
@@ -115,6 +116,7 @@
       "branch": "integration/rust-mobile-r5-final",
       "pr_number": 168,
       "base_sha": "ac3be3628c904c9610f90879637fb1f7a1f6b6c1",
+      "head_sha": "575ad70e3c51b65affc9e74eee2453ef078202f7",
       "status": "PASS",
       "subagents": {
         "R6-A": {
@@ -134,7 +136,38 @@
         "docs/08-interfaces/rust-mobile-progress/r6.md",
         "docs/08-interfaces/rust-mobile-progress/evidence/r6-chromium-e2e-perf.json"
       ]
+    },
+    "R7": {
+      "branch": "integration/rust-mobile-r5-final",
+      "pr_number": 168,
+      "base_sha": "575ad70e3c51b65affc9e74eee2453ef078202f7",
+      "status": "PASS",
+      "subagents": {
+        "R7-A": {
+          "branch": "feat/rust-mobile-r7-a-ios",
+          "sha": "741d2e3687edc95574e510ebcd04f08b65acf450"
+        },
+        "R7-B": {
+          "branch": "feat/rust-mobile-r7-b-android",
+          "sha": "6dc8e159053895cd97e1d9ee87e7660643fc04d6"
+        },
+        "R7-C": {
+          "branch": "feat/rust-mobile-r7-c-web",
+          "sha": "66c39a9ccb43380eef1fbcc862f8d0ed00ec1448"
+        }
+      },
+      "evidence": [
+        "docs/08-interfaces/rust-mobile-progress/r7.md",
+        "docs/08-interfaces/rust-mobile-progress/adr-ios-transport.md",
+        "docs/08-interfaces/rust-mobile-progress/runtime-unification.md",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r7-web-e2e.json",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r7-web-performance.json",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r7-native-backend-e2e.json",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r7-mobile-build.json",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r7-security-audit.json",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r7-final-acceptance.json"
+      ]
     }
   },
-  "overall_verdict": "RUST_MOBILE_WITH_EXTERNAL_GATES"
+  "overall_verdict": "RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES"
 }

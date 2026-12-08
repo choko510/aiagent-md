@@ -142,3 +142,14 @@
 | `BLO-T01`–`11` | テナント/オーナー隔離、Agent 継続、CDP/秘密非漏洩、無権限昇格 0、機密画面全面ブロック、Revoke/Cancel 停止、Relay 障害耐性、Raw frame 非永続化、有界資源、状態表示、Auth/Origin/CSRF 保護 | `RF-T15` | **Live Viewer 有効化リリースのみ Hard Gate** |
 | `BLO-T12` | 目標 fps / 遅延 / 資源影響の実測と未達時開示 | `RF-T12`, `RF-T15` | Live Viewer 有効化時 SHOULD |
 | `BLO-T13`–`16` | Handoff 競合遮断、Revoke 送信バリア後の新規 frame 0、SPA/iframe/canvas 不明時全面ブロック、PITR 旧 `restoreIncarnation` 遮断 | `RF-T15` | **Live Viewer 有効化リリースのみ Hard Gate** |
+
+---
+
+## 5. R7 最新 4 ターゲット × 7 独立状態マトリクス (`RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES`)
+
+| ターゲット | `SOURCE_IMPLEMENTED` | `BUILD_PASS` | `APP_LAUNCH_PASS` | `BACKEND_E2E_PASS` | `SIMULATOR_OR_EMULATOR_PASS` | `REAL_DEVICE_PASS` | `SIGNED_RELEASE_READY` | R7 時点の根拠・外部ゲート境界 |
+|---|---|---|---|---|---|---|---|---|
+| **Windows** (`egui` + `client-runtime`) | `PASS` | `PASS` *(Linux release check PASS; `windows-latest` opt-in)* | `PARKED_EXTERNAL` *(Windows GUI 環境依存)* | `PASS` *(Linux-hosted Native Runtime 実 PG15 ハーネス 10/10 PASS; GUI E2E とは明確区分)* | `N/A` | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` *(Authenticode 署名鍵なし)* | `r7-native-backend-e2e.json` |
+| **Web** (`Rust/WASM`) | `PASS` | `PASS` *(`client_app_web_bg.wasm` 1.36 MiB / gzip 367 KiB)* | `PASS` *(Chromium 5 試行 Cold Boot p50 623.66 ms)* | `PASS` *(実 PG15 + Worker + Fake Model Provider + Chromium フル UI 10/10, 0 fetch shortcuts)* | `PASS` *(Headless Chromium E2E + 高負荷 Frame p95 16.9 ms; 60m Soak `NOT_RUN`)* | `PARKED_EXTERNAL` | `PASS` *(厳格 CSP + CUI-T18 構造化監査 + fail-closed CI)* | `r7-web-e2e.json`, `r7-web-performance.json` |
+| **Android** (`JNI` + `Kotlin` + `APK`) | `PASS` | `PASS` *(`arm64-v8a` + `x86_64` + `app-debug.apk` 20.1 MB + `apksigner` Debug PASS)* | `PARKED_EXTERNAL` *(Emulator KVM 不在)* | `PARTIAL` *(実 HTTP loopback 結合 13/13 PASS; Emulator 実 PG 対向は `PARKED_EXTERNAL`)* | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` *(Play Release 署名鍵なし)* | `r7-mobile-build.json` |
+| **iOS** (`C-FFI` + `Swift URLSession`) | `PASS` | `PARTIAL` *(`aarch64-apple-ios` check + C99 ヘッダ PASS; `xcodebuild` macOS 依存で `PARKED_EXTERNAL`)* | `PARKED_EXTERNAL` | `PARTIAL` *(URLSession Adapter 往復 + loopback 結合 10/10 PASS; Simulator 実 PG 対向は `PARKED_EXTERNAL`)* | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` *(Apple 署名鍵なし)* | `adr-ios-transport.md`, `r7-mobile-build.json` |

@@ -1,6 +1,6 @@
 {
   "schemaVersion": "r7-web-e2e.v1",
-  "measuredAtUtc": "2026-12-08T08:20:07.732400+00:00",
+  "measuredAtUtc": "2026-12-08T08:41:19.789081+00:00",
   "environment": {
     "backend": "PostgreSQL 15 + pgvector + FastAPI + Queue + Runtime Worker + Fake Model Provider",
     "client": "Rust/WASM client-app-web (Chromium Playwright)",
@@ -9,9 +9,9 @@
   },
   "wasmArtifact": {
     "file": "pkg/client_app_web_bg.wasm",
-    "rawBytes": 1416930,
-    "gzipBytes": 374148,
-    "sha256": "a7cab48cfb462d770060827077f597ba0bb48006c85961e92b5375b69265796a"
+    "rawBytes": 1422513,
+    "gzipBytes": 375476,
+    "sha256": "9f47cad8acc8ae44490155942c2a3e508add93955de2445ace3aa2828b1d976e"
   },
   "flows": {
     "01_unauthenticated_boot_strict_csp": "PASS",
