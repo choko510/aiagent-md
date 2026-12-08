@@ -30,9 +30,14 @@ from aiagent_core import admin
 from aiagent_core.db import Database
 from aiagent_domain import uuid7
 from aiagent_multimodal.pipeline import InProcessParserExecutor
-from conftest import PgEnv
 from psycopg.types.json import Jsonb
-from stack import Stack
+
+try:
+    from conftest import PgEnv
+    from stack import Stack
+except ModuleNotFoundError:
+    from tests.conftest import PgEnv
+    from tests.stack import Stack
 
 pytestmark = pytest.mark.pg
 
