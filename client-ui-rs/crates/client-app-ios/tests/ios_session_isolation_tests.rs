@@ -825,3 +825,958 @@ fn a08_swift_host_security_and_retain_cycle_invariants() {
     assert!(webview.contains("removeScriptMessageHandler"));
     assert!(webview.contains("startChunkedAttachmentUpload"));
 }
+
+// ============================================================================
+// R8-Final F1-01: iOS Attachment Preparation Session & Scope Isolation (11 Scenarios)
+// ============================================================================
+
+fn make_staged_temp_file(tag: &str, payload: &[u8]) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join("aiagent-ios-f1-tests");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!(
+        "op-{tag}-{}-{}.staged",
+        std::process::id(),
+        client_app_ios::next_attachment_operation_id()
+    ));
+    std::fs::write(&path, payload).expect("write staged temp file");
+    let mut hasher = client_app_ios::StreamingSha256::new();
+    hasher.update(payload);
+    (path, hasher.finalize_hex())
+}
+
+fn build_chunked_upload_action(
+    local_id: &str,
+    file_path: &std::path::Path,
+    payload_len: u64,
+    sha256: &str,
+    snapshot: &client_app_ios::AttachmentOperationSnapshot,
+) -> String {
+    serde_json::json!({
+        "type": "start_chunked_attachment_upload",
+        "local_id": local_id,
+        "filename": "report.pdf",
+        "mime_type": "application/pdf",
+        "byte_length": payload_len,
+        "sha256": sha256,
+        "file_path": file_path.to_string_lossy(),
+        "chunk_size": 1024 * 1024,
+        "chunk_sha256s": [sha256],
+        "operation_snapshot": snapshot,
+    })
+    .to_string()
+}
+
+fn authenticate_session_with_principal(
+    s: &mut IosSession,
+    token: &str,
+    user_id: &str,
+    workspace_id: &str,
+) {
+    let d = s.dispatch_json(
+        &serde_json::json!({ "type": "login_with_token", "token": token }).to_string(),
+    );
+    assert!(d.ok);
+    let polled = s.poll_transport_requests();
+    let req = polled
+        .requests
+        .into_iter()
+        .find(|r| r.url.ends_with("/v1/auth/session"))
+        .unwrap();
+    let body = serde_json::json!({
+        "authenticated": true,
+        "userId": user_id,
+        "tenantId": format!("tenant-{user_id}"),
+        "workspaceId": workspace_id,
+        "csrfToken": format!("csrf-{user_id}"),
+    })
+    .to_string();
+    let sub = s.submit_transport_response(IosTransportResponse {
+        request_id: req.request_id,
+        generation: req.generation,
+        session_epoch: Some(req.session_epoch),
+        identity: Some(req.identity),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(body),
+        error: None,
+    });
+    assert!(sub.ok && !sub.ignored_stale);
+    let evts = s.poll_events();
+    assert!(evts.events.iter().any(|e| e.kind == "session_verified"));
+}
+
+#[test]
+fn f1_01_01_logout_during_file_pick_rejects_snapshot_and_cleans_file() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+    let snap = s.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s01", b"logout-during-pick");
+
+    // Logout occurs while user is in file picker.
+    let _ = s.dispatch_json(r#"{"type":"logout_and_purge","reason":"user_logout"}"#);
+    let action = build_chunked_upload_action("att-s01", &path, 18, &sha, &snap);
+    let resp = s.dispatch_json(&action);
+    assert!(
+        !resp.ok,
+        "upload after logout during file pick must fail closed"
+    );
+    assert!(
+        !path.exists(),
+        "staged temp file must be cleaned up on rejection"
+    );
+    assert_eq!(s.app.chat.attachments.len(), 0);
+}
+
+#[test]
+fn f1_01_02_logout_during_hash_rejects_dispatch_and_cleans_staged_file() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+    let snap = s.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s02", b"logout-during-hash-bytes");
+
+    // Logout happens during background SHA-256 hashing, then user logs back in on same session.
+    let _ = s.dispatch_json(r#"{"type":"logout_and_purge","reason":"user_logout"}"#);
+    let _ = s.poll_transport_requests();
+    authenticate_session_with_principal(&mut s, "tok-a2", "user-a", "ws-a");
+
+    // Stale pre-logout snapshot arrives with old session_epoch / draft_identity.
+    let action = build_chunked_upload_action("att-s02", &path, 24, &sha, &snap);
+    let resp = s.dispatch_json(&action);
+    assert!(
+        !resp.ok,
+        "stale pre-logout snapshot must fail closed even after re-login"
+    );
+    assert!(!path.exists(), "staged temp file must be cleaned up");
+    assert_eq!(s.app.chat.attachments.len(), 0);
+}
+
+#[test]
+fn f1_01_03_origin_a_to_b_during_hash_rejects_upload_on_b_and_cleans_file() {
+    let mut sa = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut sa, "tok-a", "user-a", "ws-a");
+    let snap_a = sa.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s03", b"origin-a-to-b-payload");
+
+    let mut sb = IosSession::new("https://b.example.com").unwrap();
+    authenticate_session_with_principal(&mut sb, "tok-b", "user-b", "ws-b");
+
+    let action = build_chunked_upload_action("att-s03", &path, 21, &sha, &snap_a);
+    let resp = sb.dispatch_json(&action);
+    assert!(!resp.ok, "Origin A snapshot must never upload to Origin B");
+    assert!(!path.exists(), "staged temp file must be cleaned up");
+    assert!(sb.poll_transport_requests().requests.is_empty());
+}
+
+#[test]
+fn f1_01_04_origin_a_to_b_to_a_rejects_stale_a_attachment_snapshot() {
+    let mut sa1 = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut sa1, "tok-a1", "user-a", "ws-a");
+    let snap_a1 = sa1.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s04", b"origin-a-b-a-payload");
+
+    let _sb = IosSession::new("https://b.example.com").unwrap();
+    let mut sa2 = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut sa2, "tok-a2", "user-a", "ws-a");
+
+    let action = build_chunked_upload_action("att-s04", &path, 20, &sha, &snap_a1);
+    let resp = sa2.dispatch_json(&action);
+    assert!(
+        !resp.ok,
+        "A->B->A must reject first A's attachment snapshot via sessionInstanceId"
+    );
+    assert!(!path.exists(), "staged temp file must be cleaned up");
+    assert!(sa2.poll_transport_requests().requests.is_empty());
+}
+
+#[test]
+fn f1_01_05_principal_switch_rejects_attachment_snapshot_and_cleans_file() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-alice", "alice", "ws-alice");
+    let snap_alice = s.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s05", b"alice-secret-doc");
+
+    // Principal switches to Bob on the same origin.
+    authenticate_session_with_principal(&mut s, "tok-bob", "bob", "ws-bob");
+    let action = build_chunked_upload_action("att-s05", &path, 16, &sha, &snap_alice);
+    let resp = s.dispatch_json(&action);
+    assert!(
+        !resp.ok,
+        "Alice's attachment snapshot must be rejected under Bob's principal"
+    );
+    assert!(!path.exists(), "staged temp file must be cleaned up");
+    assert_eq!(s.app.chat.attachments.len(), 0);
+}
+
+#[test]
+fn f1_01_06_chat_channel_switch_rejects_attachment_snapshot_and_in_flight_upload() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+    let _ = s.dispatch_json(r#"{"type":"select_channel","space_id":"sp-1","channel_id":"ch-1"}"#);
+    let snap_ch1 = s.capture_attachment_operation_snapshot().unwrap();
+    let (path1, sha1) = make_staged_temp_file("s06a", b"channel-1-file");
+
+    // Case A: channel switches before dispatch.
+    let _ = s.dispatch_json(r#"{"type":"select_channel","space_id":"sp-1","channel_id":"ch-2"}"#);
+    let resp = s.dispatch_json(&build_chunked_upload_action(
+        "att-s06a", &path1, 14, &sha1, &snap_ch1,
+    ));
+    assert!(
+        !resp.ok,
+        "ch-1 snapshot must be rejected after switching to ch-2"
+    );
+    assert!(!path1.exists());
+
+    // Case B: upload starts in ch-2, then user switches to ch-3 mid-upload before init response arrives.
+    let snap_ch2 = s.capture_attachment_operation_snapshot().unwrap();
+    let (path2, sha2) = make_staged_temp_file("s06b", b"channel-2-file");
+    let start_resp = s.dispatch_json(&build_chunked_upload_action(
+        "att-s06b", &path2, 14, &sha2, &snap_ch2,
+    ));
+    assert!(start_resp.ok);
+    let polled = s.poll_transport_requests();
+    let init_req = polled
+        .requests
+        .into_iter()
+        .find(|r| r.url.ends_with("/v1/multimodal/uploads"))
+        .unwrap();
+
+    // Switch channel mid-upload -> purges mismatched attachment op & deletes staged file.
+    let _ = s.dispatch_json(r#"{"type":"select_channel","space_id":"sp-1","channel_id":"ch-3"}"#);
+    assert!(
+        !path2.exists(),
+        "mid-upload channel switch must delete staged file"
+    );
+    let sub = s.submit_transport_response(IosTransportResponse {
+        request_id: init_req.request_id,
+        generation: init_req.generation,
+        session_epoch: Some(init_req.session_epoch),
+        identity: Some(init_req.identity),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"uploadId":"up-stale"}"#.to_owned()),
+        error: None,
+    });
+    assert!(
+        sub.ignored_stale,
+        "init response after channel switch must be ignored as stale"
+    );
+    assert!(
+        !s.poll_transport_requests()
+            .requests
+            .iter()
+            .any(|r| r.url.contains("/multimodal/uploads")),
+        "no chunk upload request may be enqueued after channel switch"
+    );
+}
+
+#[test]
+fn f1_01_07_background_transition_fences_attachment_and_cleans_staged_file() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+    let snap = s.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s07", b"background-fenced");
+
+    let _ = s.on_background();
+    let resp = s.dispatch_json(&build_chunked_upload_action(
+        "att-s07", &path, 17, &sha, &snap,
+    ));
+    assert!(
+        !resp.ok,
+        "background transition must fence attachment upload"
+    );
+    assert!(
+        !path.exists(),
+        "staged temp file must be deleted on background fence rejection"
+    );
+}
+
+#[test]
+fn f1_01_08_session_recreation_rejects_old_attachment_snapshot() {
+    let mut s1 = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s1, "tok-a", "user-a", "ws-a");
+    let snap1 = s1.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s08", b"recreated-session");
+    drop(s1);
+
+    let mut s2 = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s2, "tok-a", "user-a", "ws-a");
+    let resp = s2.dispatch_json(&build_chunked_upload_action(
+        "att-s08", &path, 17, &sha, &snap1,
+    ));
+    assert!(
+        !resp.ok,
+        "recreated session must reject previous session's snapshot"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn f1_01_09_auth_revocation_before_upload_start_rejects_and_cleans_file() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+    let snap = s.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s09", b"revoked-before-start");
+
+    // Trigger 401 revocation via load_workspace response.
+    let _ = s.dispatch_json(r#"{"type":"load_workspace"}"#);
+    let req = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .next()
+        .unwrap();
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: req.request_id,
+        generation: req.generation,
+        session_epoch: Some(req.session_epoch),
+        identity: Some(req.identity),
+        status: 401,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"error":"UNAUTHORIZED"}"#.to_owned()),
+        error: None,
+    });
+    let _ = s.poll_events();
+
+    let resp = s.dispatch_json(&build_chunked_upload_action(
+        "att-s09", &path, 20, &sha, &snap,
+    ));
+    assert!(!resp.ok, "auth revocation before upload start must reject");
+    assert!(!path.exists());
+}
+
+#[test]
+fn f1_01_10_auth_revocation_mid_upload_aborts_and_cleans_staged_file() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+    let snap = s.capture_attachment_operation_snapshot().unwrap();
+    let (path, sha) = make_staged_temp_file("s10", b"revoked-mid-upload");
+
+    let start = s.dispatch_json(&build_chunked_upload_action(
+        "att-s10", &path, 18, &sha, &snap,
+    ));
+    assert!(start.ok);
+    let init_req = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .find(|r| r.url.ends_with("/v1/multimodal/uploads"))
+        .unwrap();
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: init_req.request_id,
+        generation: init_req.generation,
+        session_epoch: Some(init_req.session_epoch),
+        identity: Some(init_req.identity),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"uploadId":"up-mid-revoke"}"#.to_owned()),
+        error: None,
+    });
+    let chunk_req = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .find(|r| r.url.contains("/chunks/0"))
+        .unwrap();
+
+    // Server returns 401 mid-upload on chunk 0.
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: chunk_req.request_id,
+        generation: chunk_req.generation,
+        session_epoch: Some(chunk_req.session_epoch),
+        identity: Some(chunk_req.identity),
+        status: 401,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"error":"SESSION_REVOKED"}"#.to_owned()),
+        error: None,
+    });
+    let evts = s.poll_events();
+    assert!(
+        evts.events
+            .iter()
+            .any(|e| e.kind == "session_verification_failed")
+    );
+    assert!(s.snapshot().reauth_required);
+    assert!(
+        !path.exists(),
+        "mid-upload 401 revocation must delete staged file"
+    );
+    assert!(s.poll_transport_requests().requests.is_empty());
+}
+
+#[test]
+fn f1_01_11_stale_attachment_callback_arriving_on_new_session_discarded() {
+    let mut s1 = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s1, "tok-1", "user-1", "ws-1");
+    let snap1 = s1.capture_attachment_operation_snapshot().unwrap();
+    let (path1, sha1) = make_staged_temp_file("s11", b"stale-callback-file");
+    assert!(
+        s1.dispatch_json(&build_chunked_upload_action(
+            "att-s11", &path1, 19, &sha1, &snap1
+        ))
+        .ok
+    );
+    let init_req_1 = s1
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .find(|r| r.url.ends_with("/v1/multimodal/uploads"))
+        .unwrap();
+
+    // New session s2 is created on same origin.
+    let mut s2 = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s2, "tok-2", "user-2", "ws-2");
+
+    // Stale HTTP response from s1 arrives on s2 -> discarded cleanly.
+    let sub = s2.submit_transport_response(IosTransportResponse {
+        request_id: init_req_1.request_id,
+        generation: init_req_1.generation,
+        session_epoch: Some(init_req_1.session_epoch),
+        identity: Some(init_req_1.identity),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"uploadId":"up-from-s1"}"#.to_owned()),
+        error: None,
+    });
+    assert!(sub.ignored_stale);
+    assert_eq!(s2.app.chat.attachments.len(), 0);
+    assert!(s2.poll_transport_requests().requests.is_empty());
+    drop(s1);
+    assert!(!path1.exists(), "dropping s1 must clean up its staged file");
+}
+
+// ============================================================================
+// R8-Final F1-02: Temporary Attachment File TOCTOU & Deterministic Cleanup
+// ============================================================================
+
+#[test]
+fn f1_02_01_toctou_size_hash_and_symlink_verification_in_64kib_chunks() {
+    let payload = vec![0x5Au8; 150 * 1024]; // 150 KiB (> 2 x 64 KiB stream buffers)
+    let (path, sha) = make_staged_temp_file("toctou", &payload);
+
+    // Valid slice passes.
+    let verified = client_app_ios::verify_staged_attachment_slice(
+        &path.to_string_lossy(),
+        0,
+        payload.len() as u64,
+        payload.len() as u64,
+        &sha,
+    )
+    .expect("valid staged file slice must pass TOCTOU check");
+    assert_eq!(verified.len(), payload.len());
+
+    // Tampered hash fails closed.
+    let bad_hash = client_app_ios::verify_staged_attachment_slice(
+        &path.to_string_lossy(),
+        0,
+        payload.len() as u64,
+        payload.len() as u64,
+        &"0".repeat(64),
+    );
+    assert!(bad_hash.is_err());
+
+    // Tampered size fails closed.
+    let bad_size = client_app_ios::verify_staged_attachment_slice(
+        &path.to_string_lossy(),
+        0,
+        payload.len() as u64,
+        (payload.len() + 1) as u64,
+        &sha,
+    );
+    assert!(bad_size.is_err());
+
+    // Symlink fails closed.
+    #[cfg(unix)]
+    {
+        let link_path = path.with_extension("symlink");
+        let _ = std::fs::remove_file(&link_path);
+        std::os::unix::fs::symlink(&path, &link_path).expect("create symlink");
+        let sym_res = client_app_ios::verify_staged_attachment_slice(
+            &link_path.to_string_lossy(),
+            0,
+            payload.len() as u64,
+            payload.len() as u64,
+            &sha,
+        );
+        assert!(
+            sym_res.is_err(),
+            "symlinks must be rejected by TOCTOU verifier"
+        );
+        let _ = std::fs::remove_file(&link_path);
+    }
+
+    assert!(client_app_ios::cleanup_staged_attachment_file(
+        &path.to_string_lossy()
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
+fn f1_02_02_deterministic_cleanup_across_all_upload_lifecycle_paths() {
+    // Path 1: Normal completion deletes staged file.
+    {
+        let mut s = IosSession::new("https://a.example.com").unwrap();
+        authenticate_session_with_principal(&mut s, "tok", "u1", "ws1");
+        let snap = s.capture_attachment_operation_snapshot().unwrap();
+        let (path, sha) = make_staged_temp_file("cleanup-ok", b"hello-complete");
+        assert!(
+            s.dispatch_json(&build_chunked_upload_action(
+                "att-ok", &path, 14, &sha, &snap
+            ))
+            .ok
+        );
+        let init_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: init_req.request_id,
+            generation: init_req.generation,
+            session_epoch: Some(init_req.session_epoch),
+            identity: Some(init_req.identity),
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Some(r#"{"uploadId":"up-ok"}"#.to_owned()),
+            error: None,
+        });
+        let chunk_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: chunk_req.request_id,
+            generation: chunk_req.generation,
+            session_epoch: Some(chunk_req.session_epoch),
+            identity: Some(chunk_req.identity),
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Some(r#"{}"#.to_owned()),
+            error: None,
+        });
+        let complete_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: complete_req.request_id,
+            generation: complete_req.generation,
+            session_epoch: Some(complete_req.session_epoch),
+            identity: Some(complete_req.identity),
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Some(r#"{"artifactId":"art-ok"}"#.to_owned()),
+            error: None,
+        });
+        assert!(!path.exists(), "normal completion must delete staged file");
+    }
+
+    // Path 2: Upload init JSON error deletes staged file.
+    {
+        let mut s = IosSession::new("https://a.example.com").unwrap();
+        authenticate_session_with_principal(&mut s, "tok", "u1", "ws1");
+        let snap = s.capture_attachment_operation_snapshot().unwrap();
+        let (path, sha) = make_staged_temp_file("cleanup-init-json", b"init-json-err");
+        assert!(
+            s.dispatch_json(&build_chunked_upload_action(
+                "att-ij", &path, 13, &sha, &snap
+            ))
+            .ok
+        );
+        let init_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: init_req.request_id,
+            generation: init_req.generation,
+            session_epoch: Some(init_req.session_epoch),
+            identity: Some(init_req.identity),
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Some("not-json".to_owned()),
+            error: None,
+        });
+        assert!(
+            !path.exists(),
+            "init JSON parse error must delete staged file"
+        );
+    }
+
+    // Path 3: Upload init HTTP 400 error deletes staged file.
+    {
+        let mut s = IosSession::new("https://a.example.com").unwrap();
+        authenticate_session_with_principal(&mut s, "tok", "u1", "ws1");
+        let snap = s.capture_attachment_operation_snapshot().unwrap();
+        let (path, sha) = make_staged_temp_file("cleanup-init-400", b"init-http-err");
+        assert!(
+            s.dispatch_json(&build_chunked_upload_action(
+                "att-i4", &path, 13, &sha, &snap
+            ))
+            .ok
+        );
+        let init_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: init_req.request_id,
+            generation: init_req.generation,
+            session_epoch: Some(init_req.session_epoch),
+            identity: Some(init_req.identity),
+            status: 400,
+            headers: BTreeMap::new(),
+            body: Some(r#"{"error":"BAD_REQUEST"}"#.to_owned()),
+            error: None,
+        });
+        assert!(
+            !path.exists(),
+            "init HTTP 400 error must delete staged file"
+        );
+    }
+
+    // Path 4: Chunk upload transport error deletes staged file.
+    {
+        let mut s = IosSession::new("https://a.example.com").unwrap();
+        authenticate_session_with_principal(&mut s, "tok", "u1", "ws1");
+        let snap = s.capture_attachment_operation_snapshot().unwrap();
+        let (path, sha) = make_staged_temp_file("cleanup-chunk-err", b"chunk-err");
+        assert!(
+            s.dispatch_json(&build_chunked_upload_action(
+                "att-ce", &path, 9, &sha, &snap
+            ))
+            .ok
+        );
+        let init_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: init_req.request_id,
+            generation: init_req.generation,
+            session_epoch: Some(init_req.session_epoch),
+            identity: Some(init_req.identity),
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Some(r#"{"uploadId":"up-ce"}"#.to_owned()),
+            error: None,
+        });
+        let chunk_req = s
+            .poll_transport_requests()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = s.submit_transport_response(IosTransportResponse {
+            request_id: chunk_req.request_id,
+            generation: chunk_req.generation,
+            session_epoch: Some(chunk_req.session_epoch),
+            identity: Some(chunk_req.identity),
+            status: 0,
+            headers: BTreeMap::new(),
+            body: None,
+            error: Some("network_reset".to_owned()),
+        });
+        assert!(!path.exists(), "chunk upload error must delete staged file");
+    }
+
+    // Path 5: Explicit cancellation deletes staged file.
+    {
+        let mut s = IosSession::new("https://a.example.com").unwrap();
+        authenticate_session_with_principal(&mut s, "tok", "u1", "ws1");
+        let snap = s.capture_attachment_operation_snapshot().unwrap();
+        let (path, sha) = make_staged_temp_file("cleanup-cancel", b"cancel-me");
+        assert!(
+            s.dispatch_json(&build_chunked_upload_action(
+                "att-cancel",
+                &path,
+                9,
+                &sha,
+                &snap
+            ))
+            .ok
+        );
+        let _ = s.dispatch_json(
+            &serde_json::json!({
+                "type": "cancel_attachment_upload",
+                "local_id": "att-cancel",
+                "attachment_operation_id": snap.attachment_operation_id,
+            })
+            .to_string(),
+        );
+        assert!(
+            !path.exists(),
+            "explicit cancellation must delete staged file"
+        );
+    }
+}
+
+// ============================================================================
+// R8-Final F1-03: Swift Session Management & Attachment Staging Re-Audit Invariants
+// ============================================================================
+
+#[test]
+fn f1_03_swift_session_management_and_attachment_staging_invariants() {
+    let bridge = include_str!("../../../ios/AiAgentSpaces/RustBridge.swift");
+    let adapter = include_str!("../../../ios/AiAgentSpaces/IosTransportAdapter.swift");
+    let staging = include_str!("../../../ios/AiAgentSpaces/AttachmentStagingStore.swift");
+
+    // F1-01 & F1-02: Snapshot capture, dedicated staging subdir, 64 KiB streaming, orphan sweep, termination cleanup.
+    assert!(bridge.contains("aiagent_ios_capture_attachment_snapshot_json"));
+    assert!(bridge.contains("AttachmentStagingStore"));
+    assert!(bridge.contains("sweepOrphansOnLaunch()"));
+    assert!(bridge.contains("willTerminateNotification"));
+    assert!(staging.contains("aiagent-attachment-staging"));
+    assert!(staging.contains("64 * 1024"));
+    assert!(staging.contains("readVerifiedChunkSlice"));
+    assert!(staging.contains(".typeRegular"));
+    assert!(staging.contains("isExcludedFromBackup"));
+
+    // F1-03: Monotonic bridgeSessionEpoch + sessionInstanceId / transportInstanceId checks on MainActor callbacks.
+    assert!(bridge.contains("bridgeSessionEpoch"));
+    assert!(bridge.contains("activeSessionInstanceId"));
+    assert!(bridge.contains("activeTransportInstanceId"));
+    assert!(bridge.contains("failPendingAuthCompletion"));
+    assert!(adapter.contains("rejected_origin_identity_mismatch"));
+    assert!(adapter.contains("cancelBeforeOnStateQueue"));
+
+    // F1-05: Swift Task Control dispatch methods.
+    assert!(bridge.contains("func cancelTask("));
+    assert!(bridge.contains("func reconcileTaskStatus("));
+}
+
+// ============================================================================
+// R8-Final F1-05: iOS Task Control Real Backend Wiring & Reconciliation
+// ============================================================================
+
+#[test]
+fn f1_05_01_task_control_unauthorized_unverified_rejected_fail_closed() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    let resp = s.dispatch_json(r#"{"type":"cancel_task","task_id":"task-unauth"}"#);
+    assert!(
+        !resp.ok,
+        "unverified session must reject cancel_task fail-closed"
+    );
+    assert!(s.poll_transport_requests().requests.is_empty());
+    assert!(s.task_controls.is_empty());
+}
+
+#[test]
+fn f1_05_02_task_control_double_tap_idempotent_and_no_local_success() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+
+    let d1 = s.dispatch_json(r#"{"type":"emergency_stop_task","task_id":"task-42"}"#);
+    assert!(d1.ok);
+    assert_eq!(d1.effect_count, 1);
+    // Must be Cancelling (in-flight), NEVER Cancelled before backend confirms!
+    assert_eq!(
+        s.task_controls["task-42"].status,
+        client_app_ios::IosTaskControlStatus::Cancelling
+    );
+
+    // Double-tap while in-flight is idempotent and enqueues 0 extra HTTP requests.
+    let d2 = s.dispatch_json(r#"{"type":"cancel_task","task_id":"task-42"}"#);
+    assert!(d2.ok);
+    assert_eq!(d2.effect_count, 0);
+
+    let polled = s.poll_transport_requests();
+    assert_eq!(polled.requests.len(), 1);
+    let req = &polled.requests[0];
+    assert_eq!(req.method, "POST");
+    assert!(req.url.ends_with("/v1/tasks/task-42/cancel"));
+
+    let sub = s.submit_transport_response(IosTransportResponse {
+        request_id: req.request_id.clone(),
+        generation: req.generation,
+        session_epoch: Some(req.session_epoch),
+        identity: Some(req.identity.clone()),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"taskId":"task-42","state":"CANCELLED"}"#.to_owned()),
+        error: None,
+    });
+    assert!(sub.ok);
+    let evts = s.poll_events();
+    assert!(
+        evts.events
+            .iter()
+            .any(|e| e.kind == "task_control_confirmed")
+    );
+    assert_eq!(
+        s.task_controls["task-42"].status,
+        client_app_ios::IosTaskControlStatus::Cancelled
+    );
+
+    // Tap again after Confirmed Cancelled is still idempotent.
+    let d3 = s.dispatch_json(r#"{"type":"stop_task","task_id":"task-42"}"#);
+    assert!(d3.ok && d3.effect_count == 0);
+    assert!(s.poll_transport_requests().requests.is_empty());
+}
+
+#[test]
+fn f1_05_03_task_control_backend_403_404_rejection_never_shows_success() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+
+    // 403 rejection
+    assert!(
+        s.dispatch_json(r#"{"type":"cancel_task","task_id":"task-forbidden"}"#)
+            .ok
+    );
+    let req403 = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .next()
+        .unwrap();
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: req403.request_id,
+        generation: req403.generation,
+        session_epoch: Some(req403.session_epoch),
+        identity: Some(req403.identity),
+        status: 403,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"error":"FORBIDDEN"}"#.to_owned()),
+        error: None,
+    });
+    let evts = s.poll_events();
+    assert!(
+        evts.events
+            .iter()
+            .any(|e| e.kind == "task_control_rejected")
+    );
+    assert!(matches!(
+        s.task_controls["task-forbidden"].status,
+        client_app_ios::IosTaskControlStatus::Rejected { status: 403, .. }
+    ));
+
+    // 404 rejection (another user's task)
+    assert!(
+        s.dispatch_json(r#"{"type":"cancel_task","task_id":"task-other-user"}"#)
+            .ok
+    );
+    let req404 = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .next()
+        .unwrap();
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: req404.request_id,
+        generation: req404.generation,
+        session_epoch: Some(req404.session_epoch),
+        identity: Some(req404.identity),
+        status: 404,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"error":"NOT_FOUND"}"#.to_owned()),
+        error: None,
+    });
+    let evts = s.poll_events();
+    assert!(
+        evts.events
+            .iter()
+            .any(|e| e.kind == "task_control_rejected")
+    );
+    assert!(matches!(
+        s.task_controls["task-other-user"].status,
+        client_app_ios::IosTaskControlStatus::Rejected { status: 404, .. }
+    ));
+}
+
+#[test]
+fn f1_05_04_task_control_outcome_unknown_and_reconnect_reconciliation() {
+    let mut s = IosSession::new("https://a.example.com").unwrap();
+    authenticate_session_with_principal(&mut s, "tok-a", "user-a", "ws-a");
+
+    assert!(
+        s.dispatch_json(r#"{"type":"cancel_task","task_id":"task-uncertain"}"#)
+            .ok
+    );
+    let req = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .next()
+        .unwrap();
+    // Transport timeout -> OutcomeUnknown (NEVER Cancelled!)
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: req.request_id,
+        generation: req.generation,
+        session_epoch: Some(req.session_epoch),
+        identity: Some(req.identity),
+        status: 0,
+        headers: BTreeMap::new(),
+        body: None,
+        error: Some("NSURLErrorDomain(-1001)".to_owned()),
+    });
+    let evts = s.poll_events();
+    assert!(
+        evts.events
+            .iter()
+            .any(|e| e.kind == "task_control_outcome_unknown")
+    );
+    assert!(matches!(
+        s.task_controls["task-uncertain"].status,
+        client_app_ios::IosTaskControlStatus::OutcomeUnknown { .. }
+    ));
+
+    // Reconnect (verify_session_with_server -> 200 OK) automatically enqueues GET /v1/tasks/task-uncertain.
+    let _ = s.verify_session_with_server(Some("tok-a".to_owned()), None, None);
+    let verify_req = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .next()
+        .unwrap();
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: verify_req.request_id,
+        generation: verify_req.generation,
+        session_epoch: Some(verify_req.session_epoch),
+        identity: Some(verify_req.identity),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"authenticated":true,"userId":"user-a","tenantId":"tenant-user-a","workspaceId":"ws-a"}"#.to_owned()),
+        error: None,
+    });
+    let _ = s.poll_events();
+
+    let reconcile_req = s
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .find(|r| r.method == "GET" && r.url.ends_with("/v1/tasks/task-uncertain"))
+        .expect("reconnect must automatically enqueue GET /v1/tasks/{task_id} reconciliation");
+
+    let _ = s.submit_transport_response(IosTransportResponse {
+        request_id: reconcile_req.request_id,
+        generation: reconcile_req.generation,
+        session_epoch: Some(reconcile_req.session_epoch),
+        identity: Some(reconcile_req.identity),
+        status: 200,
+        headers: BTreeMap::new(),
+        body: Some(r#"{"schemaVersion":"1.0","id":"task-uncertain","state":"CANCELLED","run":{"state":"CANCELLED"}}"#.to_owned()),
+        error: None,
+    });
+    let rec_evts = s.poll_events();
+    assert!(
+        rec_evts
+            .events
+            .iter()
+            .any(|e| e.kind == "task_control_reconciled")
+    );
+    assert_eq!(
+        s.task_controls["task-uncertain"].status,
+        client_app_ios::IosTaskControlStatus::Cancelled
+    );
+}

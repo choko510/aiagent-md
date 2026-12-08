@@ -2,7 +2,7 @@ import Foundation
 
 /// Thin OS/ATS/TLS `URLSession` transport adapter for `client-app-ios`.
 ///
-/// Architecture & security invariants (see `adr-ios-transport.md` and R8 A-01 / A-03 / A-08):
+/// Architecture & security invariants (see `adr-ios-transport.md` and R8 A-01 / A-03 / A-08 / F1-02 / F1-03):
 /// - Holds ZERO business state (all auth, workspace, chat, approval, SSE, retry, and Observe logic
 ///   lives exclusively in Rust `client-app-ios`).
 /// - Uses a weak delegate proxy (`WeakURLSessionDelegateProxy`) so `URLSession` NEVER strongly
@@ -10,13 +10,14 @@ import Foundation
 /// - Uses `URLSessionConfiguration.ephemeral` (no disk cache, no persistent cookie storage).
 /// - Enforces strict Apple ATS & system TLS trust evaluation (NEVER bypasses TLS validation).
 /// - Forbids plaintext `http://` requests, rejects credential-bearing query strings fail-closed,
-///   and blocks ALL HTTP redirects fail-closed (`completionHandler(nil)`) so `Authorization`,
-///   `Cookie`, and `X-CSRF-Token` are never replayed or leaked across redirects.
+///   enforces `canonicalOrigin == identity.canonicalOrigin`, and blocks ALL HTTP redirects
+///   fail-closed (`completionHandler(nil)`) so `Authorization`, `Cookie`, and `X-CSRF-Token`
+///   are never replayed or leaked across redirects.
 /// - Stamps and echoes `TransportIdentityEnvelope` (`sessionInstanceId`, `transportInstanceId`,
 ///   `sessionGeneration`, `canonicalOrigin`) on every HTTP/SSE task and cancels tasks from older
 ///   session/transport instances immediately.
-/// - Supports file-slice chunk streaming (`upload_file_path` + offset + length, <= 2 MiB/chunk)
-///   for attachments up to 25 MiB without >4 MiB Base64 JSON FFI blowup.
+/// - Supports TOCTOU-verified file-slice chunk streaming (`upload_file_path` + offset + length +
+///   `X-Chunk-Sha256`, <= 2 MiB/chunk) for attachments up to 25 MiB without >4 MiB Base64 JSON FFI blowup.
 /// - Calls `urlSession.invalidateAndCancel()` explicitly on `invalidate(reason:)` (logout,
 ///   origin switch, and `deinit`).
 final class IosTransportAdapter: NSObject {
@@ -138,14 +139,17 @@ final class IosTransportAdapter: NSObject {
     private var minActiveGeneration: UInt64 = 0
     private var activeSessionInstanceId: UInt64?
     private var activeTransportInstanceId: UInt64?
+    private let stagingDirectoryPath: String?
 
     private let onSubmitResponse: ResponseSubmitHandler
     private let onSubmitSseEvent: SseSubmitHandler
 
     init(
+        stagingDirectoryPath: String? = nil,
         onSubmitResponse: @escaping ResponseSubmitHandler,
         onSubmitSseEvent: @escaping SseSubmitHandler
     ) {
+        self.stagingDirectoryPath = stagingDirectoryPath
         self.onSubmitResponse = onSubmitResponse
         self.onSubmitSseEvent = onSubmitSseEvent
         self.delegateOperationQueue = OperationQueue()
@@ -196,6 +200,8 @@ final class IosTransportAdapter: NSObject {
     }
 
     /// Processes a JSON payload returned by `aiagent_ios_poll_transport_requests_json`.
+    /// Identity fence updates, generation cancellations, and request scheduling run atomically
+    /// on `stateQueue` so no race can interleave stale requests with an invalidate/origin switch.
     func handlePolledRequestsJSON(_ json: String) {
         guard let data = json.data(using: .utf8),
               let envelope = try? JSONDecoder().decode(PollRequestsEnvelope.self, from: data),
@@ -215,32 +221,35 @@ final class IosTransportAdapter: NSObject {
                     transportInstanceId: envId.transportInstanceId
                 )
             }
-        }
 
-        if envelope.cancelled_before_generation > 0 {
-            cancelBefore(generation: envelope.cancelled_before_generation)
-        }
+            if envelope.cancelled_before_generation > self.minActiveGeneration {
+                self.cancelBeforeOnStateQueue(minGeneration: envelope.cancelled_before_generation)
+            }
 
-        for req in envelope.requests {
-            scheduleRequest(req)
+            for req in envelope.requests {
+                self.scheduleRequestOnStateQueue(req)
+            }
         }
     }
 
     /// Cancels all active HTTP & SSE tasks whose `generation < minGeneration`.
     func cancelBefore(generation minGeneration: UInt64) {
         stateQueue.async { [weak self] in
-            guard let self else { return }
-            if minGeneration > self.minActiveGeneration {
-                self.minActiveGeneration = minGeneration
-            }
-            let staleIds = self.activeTasks
-                .filter { $0.value.generation < self.minActiveGeneration }
-                .map { $0.key }
-            for taskId in staleIds {
-                self.taskByIdentifier[taskId]?.cancel()
-                self.taskByIdentifier.removeValue(forKey: taskId)
-                self.activeTasks.removeValue(forKey: taskId)
-            }
+            self?.cancelBeforeOnStateQueue(minGeneration: minGeneration)
+        }
+    }
+
+    private func cancelBeforeOnStateQueue(minGeneration: UInt64) {
+        if minGeneration > minActiveGeneration {
+            minActiveGeneration = minGeneration
+        }
+        let staleIds = activeTasks
+            .filter { $0.value.generation < minActiveGeneration }
+            .map { $0.key }
+        for taskId in staleIds {
+            taskByIdentifier[taskId]?.cancel()
+            taskByIdentifier.removeValue(forKey: taskId)
+            activeTasks.removeValue(forKey: taskId)
         }
     }
 
@@ -272,7 +281,7 @@ final class IosTransportAdapter: NSObject {
         }
     }
 
-    private func scheduleRequest(_ req: QueuedRequest) {
+    private func scheduleRequestOnStateQueue(_ req: QueuedRequest) {
         let delayMs = req.retry_after_ms ?? 0
         if delayMs > 0 {
             let deadline = DispatchTime.now() + .milliseconds(Int(min(delayMs, 30_000)))
@@ -280,9 +289,7 @@ final class IosTransportAdapter: NSObject {
                 self?.startRequestOnStateQueue(req)
             }
         } else {
-            stateQueue.async { [weak self] in
-                self?.startRequestOnStateQueue(req)
-            }
+            startRequestOnStateQueue(req)
         }
     }
 
@@ -309,6 +316,17 @@ final class IosTransportAdapter: NSObject {
             return
         }
 
+        // Enforce strict origin binding between request URL and TransportIdentityEnvelope.
+        if let expectedOriginURL = URL(string: req.identity.canonicalOrigin),
+           let expectedOrigin = Self.canonicalOrigin(for: expectedOriginURL),
+           expectedOrigin != origin {
+            submitLocalError(
+                for: req,
+                message: "rejected_origin_identity_mismatch"
+            )
+            return
+        }
+
         // Security invariant (A-08): forbid credential-bearing query parameters.
         if Self.containsForbiddenQueryToken(url: url) {
             submitLocalError(
@@ -322,8 +340,12 @@ final class IosTransportAdapter: NSObject {
         urlRequest.httpMethod = req.method
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
         urlRequest.httpShouldHandleCookies = false
+        var expectedChunkSha256: String?
         for (headerKey, headerVal) in req.headers {
             urlRequest.setValue(headerVal, forHTTPHeaderField: headerKey)
+            if headerKey.caseInsensitiveCompare("X-Chunk-Sha256") == .orderedSame {
+                expectedChunkSha256 = headerVal
+            }
         }
 
         if let filePath = req.upload_file_path,
@@ -333,8 +355,14 @@ final class IosTransportAdapter: NSObject {
                 submitLocalError(for: req, message: "invalid_upload_chunk_length")
                 return
             }
-            guard let sliceData = Self.readFileSlice(path: filePath, offset: offset, length: Int(length)) else {
-                submitLocalError(for: req, message: "failed_to_read_upload_chunk_from_file")
+            guard let sliceData = AttachmentStagingStore.readVerifiedChunkSlice(
+                path: filePath,
+                offset: offset,
+                length: Int(length),
+                expectedChunkSha256: expectedChunkSha256,
+                stagingDirectoryPath: stagingDirectoryPath
+            ) else {
+                submitLocalError(for: req, message: "failed_to_read_or_verify_upload_chunk")
                 return
             }
             urlRequest.httpBody = sliceData
@@ -577,6 +605,7 @@ final class IosTransportAdapter: NSObject {
         body: String?,
         error: String?
     ) {
+        guard !isInvalidated else { return }
         var payload: [String: Any] = [
             "request_id": requestId,
             "generation": generation,
@@ -613,6 +642,7 @@ final class IosTransportAdapter: NSObject {
         chunk: String?,
         error: String?
     ) {
+        guard !isInvalidated else { return }
         var payload: [String: Any] = [
             "request_id": requestId,
             "generation": generation,
@@ -638,22 +668,6 @@ final class IosTransportAdapter: NSObject {
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let json = String(data: data, encoding: .utf8) {
             onSubmitSseEvent(json)
-        }
-    }
-
-    private static func readFileSlice(path: String, offset: UInt64, length: Int) -> Data? {
-        guard length > 0, length <= maxUploadChunkBytes else { return nil }
-        let fileURL = URL(fileURLWithPath: path)
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
-        defer { try? handle.close() }
-        do {
-            try handle.seek(toOffset: offset)
-            guard let chunk = try handle.read(upToCount: length), chunk.count == length else {
-                return nil
-            }
-            return chunk
-        } catch {
-            return nil
         }
     }
 

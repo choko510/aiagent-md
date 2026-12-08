@@ -9,9 +9,10 @@ use crate::transport_policy::{
     IOS_APP_SCHEME, IosKeychainContract, is_allowed_webview_navigation, validate_session_origin,
 };
 use crate::worker::{
-    DEFAULT_ATTACHMENT_CHUNK_BYTES, IosPollTransportRequestsResponse, IosSseChunk,
-    IosTransportBackend, IosTransportResponse, IosTransportSubmitResult, IosWorkerCommand,
-    IosWorkerEvent, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES,
+    AttachmentOperationSnapshot, AttachmentScopeFence, DEFAULT_ATTACHMENT_CHUNK_BYTES,
+    IosPollTransportRequestsResponse, IosSseChunk, IosTransportBackend, IosTransportResponse,
+    IosTransportSubmitResult, IosWorkerCommand, IosWorkerEvent, MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENT_CHUNK_BYTES, cleanup_staged_attachment_file, next_attachment_operation_id,
 };
 use client_core::{
     Action, ActivityItemKind, AppState, ApprovalItem, ApprovalStatus, AttachmentDraft,
@@ -26,8 +27,18 @@ use client_view_model::{
     ChannelDrawerEdge, LayoutFormFactor, MobileNavigationLayout, SpaceRailOrientation,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_DRAFT_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+fn next_draft_identity() -> String {
+    format!(
+        "draft-{}",
+        NEXT_DRAFT_IDENTITY.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Apple HIG minimum touch target size in points (`>= 44pt`).
 pub const MIN_TOUCH_TARGET_PT: u32 = 44;
@@ -94,6 +105,8 @@ pub enum IosAction {
         content_base64: String,
         sha256: String,
     },
+    /// Captures an immutable attachment operation snapshot at file-picker selection time.
+    CaptureAttachmentOperationSnapshot,
     /// Uploads an attachment up to 25 MiB via the 3-step `/v1/multimodal/uploads` pipeline using
     /// file-slice chunk streaming (zero >4 MiB Base64 JSON blowup across FFI).
     StartChunkedAttachmentUpload {
@@ -106,6 +119,39 @@ pub enum IosAction {
         #[serde(default)]
         chunk_size: Option<usize>,
         chunk_sha256s: Vec<String>,
+        #[serde(default)]
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
+    },
+    /// Cancels an active attachment upload and deterministically deletes its staged temp file.
+    CancelAttachmentUpload {
+        #[serde(default)]
+        local_id: Option<String>,
+        #[serde(default)]
+        attachment_operation_id: Option<u64>,
+    },
+    /// Requests real backend cancellation of a task (`POST /v1/tasks/{task_id}/cancel`).
+    CancelTask {
+        task_id: String,
+        #[serde(default)]
+        emergency: bool,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    /// Alias for stopping a task (`POST /v1/tasks/{task_id}/cancel`).
+    StopTask {
+        task_id: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    /// Emergency stop for a task (`POST /v1/tasks/{task_id}/cancel` with emergency=true).
+    EmergencyStopTask {
+        task_id: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    /// Reconciles task status against real backend `GET /v1/tasks/{task_id}` (e.g. after OutcomeUnknown).
+    ReconcileTaskStatus {
+        task_id: String,
     },
     /// Downloads an artifact preview from `GET /v1/artifacts/generated/{id}/download`.
     DownloadArtifact {
@@ -218,6 +264,30 @@ pub struct IosSecurityInvariants {
     pub keychain: IosKeychainContract,
 }
 
+/// Task Control status tracked per task_id in [`IosSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IosTaskControlStatus {
+    Cancelling,
+    Cancelled,
+    WaitingReconciliation,
+    Rejected { status: u16, reason: String },
+    OutcomeUnknown { reason: String },
+    Reconciled { state: String },
+}
+
+/// Task Control record exposed in [`IosSessionSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct IosTaskControlRecord {
+    pub task_id: String,
+    pub status: IosTaskControlStatus,
+    pub emergency: bool,
+    pub idempotency_key: String,
+    pub last_error: Option<String>,
+    pub updated_epoch: u64,
+}
+
 /// Serializable state snapshot returned to Swift after any dispatch or poll.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +298,10 @@ pub struct IosSessionSnapshot {
     pub form_factor: LayoutFormFactor,
     pub auth_status: AuthStatus,
     pub session_epoch: u64,
+    pub revocation_epoch: u64,
+    pub principal_identity: Option<String>,
+    pub workspace_scope: String,
+    pub draft_identity: String,
     pub active_space_id: Option<String>,
     pub active_channel_id: Option<String>,
     pub spaces_count: usize,
@@ -248,6 +322,7 @@ pub struct IosSessionSnapshot {
     pub active_theme_id: String,
     pub available_models: Vec<String>,
     pub selected_model: Option<String>,
+    pub task_controls: BTreeMap<String, IosTaskControlRecord>,
     pub security_invariants: IosSecurityInvariants,
 }
 
@@ -259,6 +334,8 @@ pub struct IosDispatchResponse {
     pub error: Option<String>,
     pub navigation_allowed: Option<bool>,
     pub surface_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_operation_snapshot: Option<AttachmentOperationSnapshot>,
     pub effect_count: usize,
     pub state: IosSessionSnapshot,
 }
@@ -315,6 +392,8 @@ pub struct IosSession {
     pub pending_kv_purge_prefixes: Vec<String>,
     pub revoked_object_urls: Vec<String>,
     pub notices: Vec<String>,
+    pub task_controls: BTreeMap<String, IosTaskControlRecord>,
+    draft_identity: String,
     dom_patch_tracker: MobileDomPatchTracker,
     logged_out: bool,
     sse_cancel_flag: Arc<AtomicBool>,
@@ -363,7 +442,7 @@ impl IosSession {
         };
         worker.sync_session_epoch(app.session.scope.session_epoch);
 
-        Ok(Self {
+        let mut session = Self {
             base_url: normalized_origin,
             session_instance_id,
             app,
@@ -380,11 +459,15 @@ impl IosSession {
             pending_kv_purge_prefixes: Vec::new(),
             revoked_object_urls: Vec::new(),
             notices: Vec::new(),
+            task_controls: BTreeMap::new(),
+            draft_identity: next_draft_identity(),
             dom_patch_tracker: MobileDomPatchTracker::default(),
             logged_out: false,
             sse_cancel_flag: Arc::new(AtomicBool::new(false)),
             worker,
-        })
+        };
+        session.sync_worker_attachment_fence();
+        Ok(session)
     }
 
     /// Returns the current transport identity envelope bound to this session instance.
@@ -392,6 +475,118 @@ impl IosSession {
     pub fn identity_envelope(&self) -> TransportIdentityEnvelope {
         self.worker
             .identity_envelope(self.session_instance_id, &self.base_url)
+    }
+
+    /// Canonical principal identity string for scope isolation.
+    #[must_use]
+    pub fn principal_identity(&self) -> Option<String> {
+        let scope = &self.app.session.scope;
+        let account = scope
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let workspace = scope
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if account.is_none() && workspace.is_none() {
+            return None;
+        }
+        let tenant = scope.tenant_id.as_deref().unwrap_or("-");
+        Some(format!(
+            "{}:{}:{}",
+            tenant,
+            account.unwrap_or("-"),
+            workspace.unwrap_or("-")
+        ))
+    }
+
+    /// Canonical workspace/space/channel/chat scope string for attachment fencing.
+    #[must_use]
+    pub fn workspace_scope_key(&self) -> String {
+        match &self.app.navigation.section {
+            PrimarySection::Space {
+                space_id,
+                channel_id,
+            } => format!(
+                "space:{}/channel:{}",
+                space_id,
+                channel_id.as_deref().unwrap_or("-")
+            ),
+            PrimarySection::PersonalChat {
+                chat_id,
+                channel_id,
+            } => format!("chat:{chat_id}/channel:{channel_id}"),
+            PrimarySection::Home => match self.app.chat.channel_id.as_deref() {
+                Some(cid) => format!("home/channel:{cid}"),
+                None => "home".to_owned(),
+            },
+            other => format!("section:{other:?}"),
+        }
+    }
+
+    fn current_attachment_fence(&self) -> AttachmentScopeFence {
+        AttachmentScopeFence {
+            revocation_epoch: self.app.session.scope.revocation_epoch,
+            principal_identity: self.principal_identity(),
+            workspace_scope: self.workspace_scope_key(),
+            draft_identity: self.draft_identity.clone(),
+        }
+    }
+
+    fn sync_worker_attachment_fence(&mut self) {
+        let fence = self.current_attachment_fence();
+        self.worker.sync_attachment_fence(fence);
+    }
+
+    fn rotate_draft_identity(&mut self) {
+        self.draft_identity = next_draft_identity();
+        self.sync_worker_attachment_fence();
+    }
+
+    /// Captures an immutable [`AttachmentOperationSnapshot`] bound to the live session,
+    /// transport, auth/revocation epochs, origin, principal, workspace/channel, and draft.
+    /// Fails closed if the session is not server-verified and ready.
+    pub fn capture_attachment_operation_snapshot(
+        &self,
+    ) -> Result<AttachmentOperationSnapshot, String> {
+        if !self.is_authenticated_and_ready() {
+            return Err(
+                "session must be server-verified before capturing attachment snapshot".to_owned(),
+            );
+        }
+        let identity = self.identity_envelope();
+        Ok(AttachmentOperationSnapshot {
+            session_instance_id: identity.session_instance_id.as_u64(),
+            transport_instance_id: identity.transport_instance_id.as_u64(),
+            session_epoch: self.app.session.scope.session_epoch,
+            revocation_epoch: self.app.session.scope.revocation_epoch,
+            backend_origin: self.base_url.clone(),
+            principal_identity: self.principal_identity(),
+            workspace_scope: self.workspace_scope_key(),
+            draft_identity: self.draft_identity.clone(),
+            attachment_operation_id: next_attachment_operation_id(),
+        })
+    }
+
+    fn live_attachment_snapshot(
+        &self,
+        attachment_operation_id: u64,
+    ) -> AttachmentOperationSnapshot {
+        let identity = self.identity_envelope();
+        AttachmentOperationSnapshot {
+            session_instance_id: identity.session_instance_id.as_u64(),
+            transport_instance_id: identity.transport_instance_id.as_u64(),
+            session_epoch: self.app.session.scope.session_epoch,
+            revocation_epoch: self.app.session.scope.revocation_epoch,
+            backend_origin: self.base_url.clone(),
+            principal_identity: self.principal_identity(),
+            workspace_scope: self.workspace_scope_key(),
+            draft_identity: self.draft_identity.clone(),
+            attachment_operation_id,
+        }
     }
 
     /// Computes minimal incremental DOM patch diffs since the last applied snapshot.
@@ -439,6 +634,10 @@ impl IosSession {
             form_factor: LayoutFormFactor::Mobile,
             auth_status: self.app.session.status.clone(),
             session_epoch: self.app.session.scope.session_epoch,
+            revocation_epoch: self.app.session.scope.revocation_epoch,
+            principal_identity: self.principal_identity(),
+            workspace_scope: self.workspace_scope_key(),
+            draft_identity: self.draft_identity.clone(),
             active_space_id: self.active_space_id(),
             active_channel_id: self
                 .app
@@ -464,6 +663,7 @@ impl IosSession {
             active_theme_id: self.app.active_theme.id.clone(),
             available_models: self.available_models.clone(),
             selected_model: self.app.chat.selected_model.clone(),
+            task_controls: self.task_controls.clone(),
             security_invariants: IosSecurityInvariants {
                 https_only: self.base_url.starts_with("https://"),
                 observe_hard_off_default: true,
@@ -729,6 +929,8 @@ impl IosSession {
         self.observe_wipe_count = self.observe_wipe_count.saturating_add(1);
         self.pending_reauth_on_resume = true;
         self.reauth_required = true;
+        self.rotate_draft_identity();
+        self.worker.cleanup_all_staged_files();
 
         IosLifecycleReport {
             event: "background".to_string(),
@@ -796,6 +998,7 @@ impl IosSession {
                 error: Some("credentials required for server session verification".to_owned()),
                 navigation_allowed: None,
                 surface_valid: None,
+                attachment_operation_snapshot: None,
                 effect_count: 0,
                 state: self.snapshot(),
             };
@@ -815,6 +1018,7 @@ impl IosSession {
                 error: Some(err),
                 navigation_allowed: None,
                 surface_valid: None,
+                attachment_operation_snapshot: None,
                 effect_count: 0,
                 state: self.snapshot(),
             };
@@ -824,6 +1028,7 @@ impl IosSession {
             error: None,
             navigation_allowed: None,
             surface_valid: None,
+            attachment_operation_snapshot: None,
             effect_count: 1,
             state: self.snapshot(),
         }
@@ -839,6 +1044,7 @@ impl IosSession {
                     error: Some(format!("invalid action JSON: {err}")),
                     navigation_allowed: None,
                     surface_valid: None,
+                    attachment_operation_snapshot: None,
                     effect_count: 0,
                     state: self.snapshot(),
                 };
@@ -846,8 +1052,10 @@ impl IosSession {
         };
 
         let mut effects: Vec<Effect> = Vec::new();
+        let mut extra_effects_count: usize = 0;
         let mut navigation_allowed: Option<bool> = None;
         let mut surface_valid: Option<bool> = None;
+        let mut attachment_operation_snapshot: Option<AttachmentOperationSnapshot> = None;
         let mut error: Option<String> = None;
 
         match action {
@@ -944,6 +1152,16 @@ impl IosSession {
                     }
                 }
             }
+            IosAction::CaptureAttachmentOperationSnapshot => {
+                match self.capture_attachment_operation_snapshot() {
+                    Ok(snap) => {
+                        attachment_operation_snapshot = Some(snap);
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                    }
+                }
+            }
             IosAction::StartChunkedAttachmentUpload {
                 local_id,
                 filename,
@@ -953,16 +1171,19 @@ impl IosSession {
                 file_path,
                 chunk_size,
                 chunk_sha256s,
+                operation_snapshot,
             } => {
                 let resolved_chunk_size = chunk_size
                     .unwrap_or(DEFAULT_ATTACHMENT_CHUNK_BYTES)
                     .clamp(1, MAX_ATTACHMENT_CHUNK_BYTES);
                 let expected_chunks = byte_length.div_ceil(resolved_chunk_size as u64) as usize;
                 if !self.is_authenticated_and_ready() {
+                    cleanup_staged_attachment_file(&file_path);
                     error = Some(
                         "session must be server-verified before uploading attachments".to_owned(),
                     );
                 } else if byte_length == 0 || byte_length > MAX_ATTACHMENT_BYTES {
+                    cleanup_staged_attachment_file(&file_path);
                     error = Some(format!(
                         "attachment byte_length must be 1..={MAX_ATTACHMENT_BYTES} bytes (25 MiB cap)"
                     ));
@@ -971,42 +1192,135 @@ impl IosSession {
                 } else if chunk_sha256s.len() != expected_chunks
                     || chunk_sha256s.iter().any(|h| h.trim().len() != 64)
                 {
+                    cleanup_staged_attachment_file(&file_path);
                     error = Some(format!(
                         "chunk_sha256s count ({}) must equal expected chunks ({expected_chunks}) with 64-hex digests",
                         chunk_sha256s.len()
                     ));
                 } else {
-                    let draft = AttachmentDraft {
-                        local_id: local_id.clone(),
-                        file_name: filename.clone(),
-                        media_type: mime_type.clone(),
-                        byte_length,
-                        sha256: Some(sha256.clone()),
-                        upload_id: None,
-                        artifact_id: None,
-                        progress_bytes: 0,
-                        status: AttachmentUploadStatus::Uploading,
-                        preview_object_url: None,
+                    let verified_snapshot = match operation_snapshot {
+                        Some(snap) => {
+                            let live = self.live_attachment_snapshot(snap.attachment_operation_id);
+                            match snap.verify_matches(&live) {
+                                Ok(()) => Ok(snap),
+                                Err(mismatch) => {
+                                    Err(format!("attachment_scope_fence_rejected: {mismatch:?}"))
+                                }
+                            }
+                        }
+                        None => self.capture_attachment_operation_snapshot(),
                     };
-                    let _ = reduce(&mut self.app, Action::AddAttachmentDraft { draft });
-                    let idempotency_key = format!("ios-upload-{local_id}");
-                    if let Err(err) =
-                        self.worker
-                            .send(IosWorkerCommand::StartChunkedAttachmentUpload {
-                                session_epoch: self.app.session.scope.session_epoch,
-                                local_id,
-                                filename,
-                                mime_type,
+                    match verified_snapshot {
+                        Err(fence_err) => {
+                            cleanup_staged_attachment_file(&file_path);
+                            error = Some(fence_err);
+                        }
+                        Ok(snap) => {
+                            let draft = AttachmentDraft {
+                                local_id: local_id.clone(),
+                                file_name: filename.clone(),
+                                media_type: mime_type.clone(),
                                 byte_length,
-                                sha256,
-                                file_path,
-                                chunk_size: resolved_chunk_size,
-                                chunk_sha256s,
-                                idempotency_key,
-                            })
-                    {
-                        error = Some(err);
+                                sha256: Some(sha256.clone()),
+                                upload_id: None,
+                                artifact_id: None,
+                                progress_bytes: 0,
+                                status: AttachmentUploadStatus::Uploading,
+                                preview_object_url: None,
+                            };
+                            let _ = reduce(&mut self.app, Action::AddAttachmentDraft { draft });
+                            let idempotency_key = format!("ios-upload-{local_id}");
+                            attachment_operation_snapshot = Some(snap.clone());
+                            if let Err(err) =
+                                self.worker
+                                    .send(IosWorkerCommand::StartChunkedAttachmentUpload {
+                                        session_epoch: self.app.session.scope.session_epoch,
+                                        local_id,
+                                        filename,
+                                        mime_type,
+                                        byte_length,
+                                        sha256,
+                                        file_path: file_path.clone(),
+                                        chunk_size: resolved_chunk_size,
+                                        chunk_sha256s,
+                                        idempotency_key,
+                                        operation_snapshot: snap,
+                                    })
+                            {
+                                cleanup_staged_attachment_file(&file_path);
+                                error = Some(err);
+                            }
+                        }
                     }
+                }
+            }
+            IosAction::CancelAttachmentUpload {
+                local_id,
+                attachment_operation_id,
+            } => {
+                if let Some(ref lid) = local_id {
+                    self.app.chat.attachments.retain(|a| a.local_id != *lid);
+                }
+                let _ = self.worker.send(IosWorkerCommand::CancelAttachmentUpload {
+                    local_id,
+                    attachment_operation_id,
+                });
+            }
+            IosAction::CancelTask {
+                task_id,
+                emergency,
+                idempotency_key,
+            } => {
+                self.handle_task_cancel_action(
+                    task_id,
+                    emergency,
+                    idempotency_key,
+                    &mut extra_effects_count,
+                    &mut error,
+                );
+            }
+            IosAction::StopTask {
+                task_id,
+                idempotency_key,
+            } => {
+                self.handle_task_cancel_action(
+                    task_id,
+                    false,
+                    idempotency_key,
+                    &mut extra_effects_count,
+                    &mut error,
+                );
+            }
+            IosAction::EmergencyStopTask {
+                task_id,
+                idempotency_key,
+            } => {
+                self.handle_task_cancel_action(
+                    task_id,
+                    true,
+                    idempotency_key,
+                    &mut extra_effects_count,
+                    &mut error,
+                );
+            }
+            IosAction::ReconcileTaskStatus { task_id } => {
+                let clean = task_id.trim().to_owned();
+                if !self.is_authenticated_and_ready() {
+                    error = Some(
+                        "session must be server-verified before reconciling task status".to_owned(),
+                    );
+                } else if clean.is_empty()
+                    || clean.contains('/')
+                    || clean.chars().any(char::is_control)
+                {
+                    error = Some("invalid task_id".to_owned());
+                } else if let Err(err) = self.worker.send(IosWorkerCommand::ReconcileTaskStatus {
+                    session_epoch: self.app.session.scope.session_epoch,
+                    task_id: clean,
+                }) {
+                    error = Some(err);
+                } else {
+                    extra_effects_count = extra_effects_count.saturating_add(1);
                 }
             }
             IosAction::DownloadArtifact { artifact_id } => {
@@ -1064,12 +1378,15 @@ impl IosSession {
                 self.reauth_required = true;
                 self.pending_reauth_on_resume = true;
                 self.available_models.clear();
+                self.task_controls.clear();
                 self.app.browser_observe.wipe();
                 self.observe_wipe_count = self.observe_wipe_count.saturating_add(1);
+                self.rotate_draft_identity();
             }
             IosAction::OpenHome => {
                 effects = reduce(&mut self.app, Action::OpenHome);
                 self.mobile_layout.channel_drawer_open = false;
+                self.rotate_draft_identity();
                 self.execute_effects(&effects, 0);
             }
             IosAction::SelectSpace { space_id } => {
@@ -1082,6 +1399,7 @@ impl IosSession {
                 self.mobile_layout.space_rail_orientation = SpaceRailOrientation::LeftVertical;
                 self.mobile_layout.channel_drawer_edge = ChannelDrawerEdge::Left;
                 self.mobile_layout.channel_drawer_open = true;
+                self.rotate_draft_identity();
                 self.execute_effects(&effects, 0);
                 if self.is_authenticated_and_ready() {
                     let _ = self.worker.send(IosWorkerCommand::LoadSpaceChannels {
@@ -1102,6 +1420,7 @@ impl IosSession {
                     },
                 );
                 self.mobile_layout.channel_drawer_open = false;
+                self.rotate_draft_identity();
                 self.execute_effects(&effects, 0);
             }
             IosAction::ToggleChannelDrawer => {
@@ -1151,6 +1470,7 @@ impl IosSession {
                         },
                     );
                     self.execute_effects(&effects, now_ms);
+                    self.rotate_draft_identity();
                 }
             }
             IosAction::AttachFile {
@@ -1366,8 +1686,73 @@ impl IosSession {
             error,
             navigation_allowed,
             surface_valid,
-            effect_count: effects.len(),
+            attachment_operation_snapshot,
+            effect_count: effects.len().saturating_add(extra_effects_count),
             state: self.snapshot(),
+        }
+    }
+
+    fn handle_task_cancel_action(
+        &mut self,
+        task_id: String,
+        emergency: bool,
+        idempotency_key: Option<String>,
+        extra_effects_count: &mut usize,
+        error: &mut Option<String>,
+    ) {
+        let clean_id = task_id.trim().to_owned();
+        if !self.is_authenticated_and_ready() {
+            *error = Some("session must be server-verified before cancelling tasks".to_owned());
+            return;
+        }
+        if clean_id.is_empty() || clean_id.contains('/') || clean_id.chars().any(char::is_control) {
+            *error = Some("invalid task_id".to_owned());
+            return;
+        }
+        // Idempotent against double-tap: if a cancel for this task is already in-flight
+        // or confirmed cancelled, do not enqueue a duplicate backend request.
+        if let Some(existing) = self.task_controls.get(&clean_id)
+            && matches!(
+                existing.status,
+                IosTaskControlStatus::Cancelling | IosTaskControlStatus::Cancelled
+            )
+        {
+            return;
+        }
+        let session_epoch = self.app.session.scope.session_epoch;
+        let idem_key = idempotency_key
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| format!("ios-task-cancel-{clean_id}-{session_epoch}"));
+        // Never treat local-only mutation as stop success: mark in-flight `Cancelling` only.
+        self.task_controls.insert(
+            clean_id.clone(),
+            IosTaskControlRecord {
+                task_id: clean_id.clone(),
+                status: IosTaskControlStatus::Cancelling,
+                emergency,
+                idempotency_key: idem_key.clone(),
+                last_error: None,
+                updated_epoch: session_epoch,
+            },
+        );
+        match self.worker.send(IosWorkerCommand::CancelTask {
+            session_epoch,
+            task_id: clean_id.clone(),
+            idempotency_key: idem_key,
+            emergency,
+        }) {
+            Ok(()) => {
+                *extra_effects_count = extra_effects_count.saturating_add(1);
+            }
+            Err(err) => {
+                if let Some(rec) = self.task_controls.get_mut(&clean_id) {
+                    rec.status = IosTaskControlStatus::OutcomeUnknown {
+                        reason: err.clone(),
+                    };
+                    rec.last_error = Some(err.clone());
+                }
+                *error = Some(err);
+            }
         }
     }
 
@@ -1411,6 +1796,27 @@ impl IosSession {
                     );
                     self.worker
                         .sync_session_epoch(self.app.session.scope.session_epoch);
+                    self.sync_worker_attachment_fence();
+                    // Reconcile any tasks left in OutcomeUnknown/Cancelling upon reconnect.
+                    let to_reconcile: Vec<String> = self
+                        .task_controls
+                        .iter()
+                        .filter(|(_, rec)| {
+                            matches!(
+                                rec.status,
+                                IosTaskControlStatus::OutcomeUnknown { .. }
+                                    | IosTaskControlStatus::Cancelling
+                            )
+                        })
+                        .map(|(tid, _)| tid.clone())
+                        .collect();
+                    let new_epoch = self.app.session.scope.session_epoch;
+                    for tid in to_reconcile {
+                        let _ = self.worker.send(IosWorkerCommand::ReconcileTaskStatus {
+                            session_epoch: new_epoch,
+                            task_id: tid,
+                        });
+                    }
                     summaries.push(IosPolledEventSummary {
                         kind: "session_verified".to_owned(),
                         detail: principal_label,
@@ -1424,9 +1830,13 @@ impl IosSession {
                         continue;
                     }
                     self.cancel_active_sse_stream();
+                    self.worker.cleanup_all_staged_files();
                     self.observe_ws_connected = false;
                     self.app.browser_observe.wipe();
                     self.reauth_required = true;
+                    self.app.session.scope.revocation_epoch =
+                        self.app.session.scope.revocation_epoch.saturating_add(1);
+                    self.sync_worker_attachment_fence();
                     let _ = reduce(
                         &mut self.app,
                         Action::AuthFailed {
@@ -1666,6 +2076,7 @@ impl IosSession {
                         channel_id: channel_id.clone(),
                     };
                     self.app.chat.channel_id = Some(channel_id.clone());
+                    self.rotate_draft_identity();
                     summaries.push(IosPolledEventSummary {
                         kind: "personal_chat_created".to_owned(),
                         detail: Some(format!("{chat_id}:{channel_id}")),
@@ -1677,9 +2088,16 @@ impl IosSession {
                     upload_id,
                     uploaded_bytes,
                     total_bytes,
+                    operation_snapshot,
                 } => {
                     if session_epoch != current_epoch {
                         continue;
+                    }
+                    if let Some(ref snap) = operation_snapshot {
+                        let live = self.live_attachment_snapshot(snap.attachment_operation_id);
+                        if snap.verify_matches(&live).is_err() {
+                            continue;
+                        }
                     }
                     if let Some(att) = self
                         .app
@@ -1702,9 +2120,16 @@ impl IosSession {
                     local_id,
                     upload_id,
                     artifact_id,
+                    operation_snapshot,
                 } => {
                     if session_epoch != current_epoch {
                         continue;
+                    }
+                    if let Some(ref snap) = operation_snapshot {
+                        let live = self.live_attachment_snapshot(snap.attachment_operation_id);
+                        if snap.verify_matches(&live).is_err() {
+                            continue;
+                        }
                     }
                     if let Some(att) = self
                         .app
@@ -1727,9 +2152,16 @@ impl IosSession {
                     session_epoch,
                     local_id,
                     reason,
+                    operation_snapshot,
                 } => {
                     if session_epoch != current_epoch {
                         continue;
+                    }
+                    if let Some(ref snap) = operation_snapshot {
+                        let live = self.live_attachment_snapshot(snap.attachment_operation_id);
+                        if snap.verify_matches(&live).is_err() {
+                            continue;
+                        }
                     }
                     if let Some(att) = self
                         .app
@@ -1745,6 +2177,148 @@ impl IosSession {
                     summaries.push(IosPolledEventSummary {
                         kind: "attachment_upload_failed".to_owned(),
                         detail: Some(reason),
+                    });
+                }
+                IosWorkerEvent::TaskControlConfirmed {
+                    session_epoch,
+                    task_id,
+                    state,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let upper = state.to_ascii_uppercase();
+                    let next_status = if upper == "WAITING_RECONCILIATION" {
+                        IosTaskControlStatus::WaitingReconciliation
+                    } else if upper == "CANCELLING" {
+                        IosTaskControlStatus::Cancelling
+                    } else {
+                        IosTaskControlStatus::Cancelled
+                    };
+                    if let Some(rec) = self.task_controls.get_mut(&task_id) {
+                        rec.status = next_status;
+                        rec.last_error = None;
+                        rec.updated_epoch = current_epoch;
+                    } else {
+                        self.task_controls.insert(
+                            task_id.clone(),
+                            IosTaskControlRecord {
+                                task_id: task_id.clone(),
+                                status: next_status,
+                                emergency: false,
+                                idempotency_key: String::new(),
+                                last_error: None,
+                                updated_epoch: current_epoch,
+                            },
+                        );
+                    }
+                    summaries.push(IosPolledEventSummary {
+                        kind: "task_control_confirmed".to_owned(),
+                        detail: Some(format!("{task_id}:{state}")),
+                    });
+                }
+                IosWorkerEvent::TaskControlRejected {
+                    session_epoch,
+                    task_id,
+                    status,
+                    reason,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let rec = self
+                        .task_controls
+                        .entry(task_id.clone())
+                        .or_insert_with(|| IosTaskControlRecord {
+                            task_id: task_id.clone(),
+                            status: IosTaskControlStatus::Rejected {
+                                status,
+                                reason: reason.clone(),
+                            },
+                            emergency: false,
+                            idempotency_key: String::new(),
+                            last_error: Some(reason.clone()),
+                            updated_epoch: current_epoch,
+                        });
+                    rec.status = IosTaskControlStatus::Rejected {
+                        status,
+                        reason: reason.clone(),
+                    };
+                    rec.last_error = Some(reason.clone());
+                    rec.updated_epoch = current_epoch;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "task_control_rejected".to_owned(),
+                        detail: Some(format!("{task_id}:{status}:{reason}")),
+                    });
+                }
+                IosWorkerEvent::TaskControlOutcomeUnknown {
+                    session_epoch,
+                    task_id,
+                    reason,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let rec = self
+                        .task_controls
+                        .entry(task_id.clone())
+                        .or_insert_with(|| IosTaskControlRecord {
+                            task_id: task_id.clone(),
+                            status: IosTaskControlStatus::OutcomeUnknown {
+                                reason: reason.clone(),
+                            },
+                            emergency: false,
+                            idempotency_key: String::new(),
+                            last_error: Some(reason.clone()),
+                            updated_epoch: current_epoch,
+                        });
+                    rec.status = IosTaskControlStatus::OutcomeUnknown {
+                        reason: reason.clone(),
+                    };
+                    rec.last_error = Some(reason.clone());
+                    rec.updated_epoch = current_epoch;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "task_control_outcome_unknown".to_owned(),
+                        detail: Some(format!("{task_id}:{reason}")),
+                    });
+                }
+                IosWorkerEvent::TaskControlReconciled {
+                    session_epoch,
+                    task_id,
+                    state,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let upper = state.to_ascii_uppercase();
+                    let next_status = if upper == "CANCELLED" {
+                        IosTaskControlStatus::Cancelled
+                    } else if upper == "CANCELLING" {
+                        IosTaskControlStatus::Cancelling
+                    } else if upper == "WAITING_RECONCILIATION" {
+                        IosTaskControlStatus::WaitingReconciliation
+                    } else {
+                        IosTaskControlStatus::Reconciled {
+                            state: state.clone(),
+                        }
+                    };
+                    let rec = self
+                        .task_controls
+                        .entry(task_id.clone())
+                        .or_insert_with(|| IosTaskControlRecord {
+                            task_id: task_id.clone(),
+                            status: next_status.clone(),
+                            emergency: false,
+                            idempotency_key: String::new(),
+                            last_error: None,
+                            updated_epoch: current_epoch,
+                        });
+                    rec.status = next_status;
+                    rec.last_error = None;
+                    rec.updated_epoch = current_epoch;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "task_control_reconciled".to_owned(),
+                        detail: Some(format!("{task_id}:{state}")),
                     });
                 }
                 IosWorkerEvent::ArtifactDownloaded {

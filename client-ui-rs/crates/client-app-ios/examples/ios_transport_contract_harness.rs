@@ -358,6 +358,60 @@ fn open_sse_and_read_until_assistant_final(
     ))
 }
 
+fn create_backend_task(
+    origin: &str,
+    token: &str,
+    model: &str,
+    goal: &str,
+) -> Result<String, String> {
+    let url = format!("{}/v1/tasks", origin.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "schemaVersion": "1.0",
+        "goal": goal,
+        "model": model,
+    })
+    .to_string();
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+    headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    headers.insert("Accept".to_owned(), "application/json".to_owned());
+    let req = IosTransportRequest {
+        request_id: "harness-create-task".to_owned(),
+        generation: 1,
+        session_epoch: 0,
+        identity: client_app_ios::TransportIdentityEnvelope::new(
+            client_app_ios::SessionInstanceId::from_raw(0),
+            client_app_ios::TransportInstanceId::from_raw(0),
+            1,
+            origin.to_owned(),
+        ),
+        method: "POST".to_owned(),
+        url,
+        headers,
+        body: Some(body),
+        body_base64: None,
+        upload_file_path: None,
+        upload_file_offset: None,
+        upload_file_length: None,
+        is_sse: false,
+        retry_after_ms: None,
+    };
+    let resp = execute_http_request(&req);
+    if resp.status != 201 && resp.status != 200 {
+        return Err(format!(
+            "create_backend_task failed: status={} body={:?} err={:?}",
+            resp.status, resp.body, resp.error
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_str(resp.body.as_deref().unwrap_or("{}"))
+        .map_err(|e| format!("parse create task json: {e}"))?;
+    val.get("taskId")
+        .or_else(|| val.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("missing taskId in create_backend_task response: {val}"))
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("ios_transport_contract_harness error: {err}");
@@ -537,6 +591,182 @@ fn run() -> Result<(), String> {
         }
     }
 
+    // 5b. F1-05 Real Backend Task Control: cancel + double-tap idempotency + 403/404 rejection + OutcomeUnknown reconciliation
+    let task_a = create_backend_task(
+        &origin,
+        &token,
+        &first_model,
+        "iOS F1-05 real task cancel verification",
+    )?;
+    let d_cancel_1 = session.dispatch_json(
+        &serde_json::json!({
+            "type": "emergency_stop_task",
+            "task_id": task_a,
+        })
+        .to_string(),
+    );
+    let d_cancel_2 = session.dispatch_json(
+        &serde_json::json!({
+            "type": "cancel_task",
+            "task_id": task_a,
+        })
+        .to_string(),
+    );
+    let double_tap_idempotent = d_cancel_1.ok
+        && d_cancel_1.effect_count == 1
+        && d_cancel_2.ok
+        && d_cancel_2.effect_count == 0;
+    let no_local_success_before_backend = matches!(
+        session.task_controls.get(&task_a).map(|r| &r.status),
+        Some(client_app_ios::IosTaskControlStatus::Cancelling)
+    );
+    let cancel_polls = pump_http_queue(&mut session, &mut executed_routes);
+    let task_cancel_confirmed = cancel_polls
+        .iter()
+        .flat_map(|p| p.events.iter())
+        .any(|e| e.kind == "task_control_confirmed")
+        && matches!(
+            session.task_controls.get(&task_a).map(|r| &r.status),
+            Some(
+                client_app_ios::IosTaskControlStatus::Cancelled
+                    | client_app_ios::IosTaskControlStatus::Cancelling
+            )
+        );
+
+    // 5c. Real backend 403 rejection (tampered CSRF token on cookie-authenticated session)
+    let task_403 = create_backend_task(
+        &origin,
+        &token,
+        &first_model,
+        "iOS F1-05 403 rejection verification",
+    )?;
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "cancel_task",
+            "task_id": task_403,
+        })
+        .to_string(),
+    );
+    let mut req_403 = session
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .find(|r| r.url.ends_with(&format!("/v1/tasks/{task_403}/cancel")))
+        .ok_or_else(|| "missing queued cancel request for 403 test".to_owned())?;
+    // Force real backend CSRF rejection (HTTP 403) by replacing X-CSRF-Token and removing Bearer.
+    req_403.headers.remove("Authorization");
+    req_403.headers.insert(
+        "X-CSRF-Token".to_owned(),
+        "invalid-csrf-for-f1-05-403-check".to_owned(),
+    );
+    executed_routes.push(format!("{} {} (403-check)", req_403.method, req_403.url));
+    let resp_403 = execute_http_request(&req_403);
+    let backend_returned_403 = resp_403.status == 403;
+    let _ = session.submit_transport_response(resp_403);
+    let polls_403 = session.poll_events();
+    let task_403_rejected = backend_returned_403
+        && polls_403
+            .events
+            .iter()
+            .any(|e| e.kind == "task_control_rejected")
+        && matches!(
+            session.task_controls.get(&task_403).map(|r| &r.status),
+            Some(client_app_ios::IosTaskControlStatus::Rejected { status: 403, .. })
+        );
+
+    // Optional foreign-tenant unauthorized cancel check (real backend 404).
+    let foreign_task_rejected = if let Ok(foreign_id) = env::var("AIAGENT_LIVE_FOREIGN_TASK_ID") {
+        let _ = session.dispatch_json(
+            &serde_json::json!({
+                "type": "cancel_task",
+                "task_id": foreign_id,
+            })
+            .to_string(),
+        );
+        let polls_foreign = pump_http_queue(&mut session, &mut executed_routes);
+        polls_foreign
+            .iter()
+            .flat_map(|p| p.events.iter())
+            .any(|e| e.kind == "task_control_rejected")
+            && matches!(
+                session.task_controls.get(&foreign_id).map(|r| &r.status),
+                Some(client_app_ios::IosTaskControlStatus::Rejected { .. })
+            )
+    } else {
+        true
+    };
+
+    // 5d. OutcomeUnknown on transport uncertainty + real backend GET /v1/tasks/{task_id} reconciliation
+    let task_b = create_backend_task(
+        &origin,
+        &token,
+        &first_model,
+        "iOS F1-05 OutcomeUnknown reconciliation verification",
+    )?;
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "cancel_task",
+            "task_id": task_b,
+        })
+        .to_string(),
+    );
+    let req_b = session
+        .poll_transport_requests()
+        .requests
+        .into_iter()
+        .find(|r| r.url.ends_with(&format!("/v1/tasks/{task_b}/cancel")))
+        .ok_or_else(|| "missing queued cancel request for OutcomeUnknown test".to_owned())?;
+    executed_routes.push(format!("{} {} (outcome-unknown)", req_b.method, req_b.url));
+    // Actually execute cancel on real backend so PG15 cancels task_b, then feed transport timeout to iOS!
+    let real_b_resp = execute_http_request(&req_b);
+    if real_b_resp.status != 200 {
+        return Err(format!(
+            "expected 200 for task_b real cancel, got {}",
+            real_b_resp.status
+        ));
+    }
+    let _ = session.submit_transport_response(IosTransportResponse {
+        request_id: req_b.request_id,
+        generation: req_b.generation,
+        session_epoch: Some(req_b.session_epoch),
+        identity: Some(req_b.identity),
+        status: 0,
+        headers: BTreeMap::new(),
+        body: None,
+        error: Some("simulated_transport_timeout".to_owned()),
+    });
+    let polls_unknown = session.poll_events();
+    let marked_outcome_unknown = polls_unknown
+        .events
+        .iter()
+        .any(|e| e.kind == "task_control_outcome_unknown")
+        && matches!(
+            session.task_controls.get(&task_b).map(|r| &r.status),
+            Some(client_app_ios::IosTaskControlStatus::OutcomeUnknown { .. })
+        );
+
+    // Reconcile against real PG15 GET /v1/tasks/{task_b}
+    let _ = session.dispatch_json(
+        &serde_json::json!({
+            "type": "reconcile_task_status",
+            "task_id": task_b,
+        })
+        .to_string(),
+    );
+    let reconcile_polls = pump_http_queue(&mut session, &mut executed_routes);
+    let outcome_unknown_reconciled = marked_outcome_unknown
+        && reconcile_polls
+            .iter()
+            .flat_map(|p| p.events.iter())
+            .any(|e| e.kind == "task_control_reconciled")
+        && matches!(
+            session.task_controls.get(&task_b).map(|r| &r.status),
+            Some(
+                client_app_ios::IosTaskControlStatus::Cancelled
+                    | client_app_ios::IosTaskControlStatus::Cancelling
+            )
+        );
+
     // 6. Logout and fail-closed verification
     let _ = session.dispatch_json(r#"{"type":"logout_and_purge","reason":"contract_test_done"}"#);
     let logout_polls = pump_http_queue(&mut session, &mut executed_routes);
@@ -554,6 +784,12 @@ fn run() -> Result<(), String> {
         && message_sent
         && !artifact_id.is_empty()
         && (sse_assistant_seen || assistant_persisted)
+        && double_tap_idempotent
+        && no_local_success_before_backend
+        && task_cancel_confirmed
+        && task_403_rejected
+        && foreign_task_rejected
+        && outcome_unknown_reconciled
         && logged_out
         && post_logout_rejected;
 
@@ -571,6 +807,10 @@ fn run() -> Result<(), String> {
             "createPersonalChatAndPostMessage": personal_chat_created && message_sent,
             "chunkedAttachment3StepUpload": !artifact_id.is_empty(),
             "realSseAndAssistantReplyPersisted": sse_assistant_seen || assistant_persisted,
+            "taskControlCancelAndDoubleTapIdempotent": double_tap_idempotent && no_local_success_before_backend && task_cancel_confirmed,
+            "taskControl403RejectionVerified": task_403_rejected,
+            "taskControlForeignTenantRejected": foreign_task_rejected,
+            "taskControlOutcomeUnknownReconciled": outcome_unknown_reconciled,
             "logoutAndFailClosedVerified": logged_out && post_logout_rejected,
         }
     });

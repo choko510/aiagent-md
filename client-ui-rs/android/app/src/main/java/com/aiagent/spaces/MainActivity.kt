@@ -76,6 +76,10 @@ class MainActivity : AppCompatActivity() {
     private var eventPumpFuture: ScheduledFuture<*>? = null
 
     private val lifecycleGeneration = AtomicLong(0L)
+    private val authSessionGeneration = AtomicLong(0L)
+    private val nextSafOpId = AtomicLong(1L)
+    @Volatile
+    private var pendingPickerAuthGen: Long = 0L
 
     @Volatile
     private var sessionHandle: Long = 0L
@@ -97,15 +101,19 @@ class MainActivity : AppCompatActivity() {
     private val openDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        val pickerAuthGen = pendingPickerAuthGen
+        pendingPickerAuthGen = 0L
+        val currentAuthGen = authSessionGeneration.get()
+        val authStillValid = pickerAuthGen != 0L && pickerAuthGen == currentAuthGen
         val webCallback = pendingWebFileCallback
         pendingWebFileCallback = null
         if (webCallback != null) {
-            webCallback.onReceiveValue(if (uri != null) arrayOf(uri) else emptyArray())
+            webCallback.onReceiveValue(if (uri != null && authStillValid) arrayOf(uri) else emptyArray())
         }
         val handle = sessionHandle
         val gen = lifecycleGeneration.get()
-        if (uri != null && handle != 0L) {
-            handleSafAttachmentPicked(uri, handle, gen)
+        if (uri != null && handle != 0L && authStillValid) {
+            handleSafAttachmentPicked(uri, handle, gen, pickerAuthGen)
         }
     }
 
@@ -114,9 +122,12 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        // Sweep any orphaned temporary SAF attachment files left behind after a crash.
+        cleanupResidualSafTempFiles()
         secretStore = KeystoreSecretStore(applicationContext)
         sessionHandle = RustBridge.nativeCreateSession()
         val initialGen = lifecycleGeneration.incrementAndGet()
+        authSessionGeneration.incrementAndGet()
 
         assetLoader = WebViewAssetLoader.Builder()
             .setDomain(ASSET_DOMAIN)
@@ -273,6 +284,7 @@ class MainActivity : AppCompatActivity() {
                         ?.toTypedArray()
                         ?.takeIf { it.isNotEmpty() }
                         ?: arrayOf("*/*")
+                    pendingPickerAuthGen = authSessionGeneration.get()
                     openDocumentLauncher.launch(mimeTypes)
                     return true
                 }
@@ -465,6 +477,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val gen = lifecycleGeneration.get()
+        authSessionGeneration.incrementAndGet()
         showNativeAuthOverlay(
             statusMessage = "Authenticating with $rawOrigin...",
             errorMessage = null,
@@ -564,6 +577,9 @@ class MainActivity : AppCompatActivity() {
     private fun performNativeLogout() {
         val handle = sessionHandle
         val gen = lifecycleGeneration.incrementAndGet()
+        authSessionGeneration.incrementAndGet()
+        pendingPickerAuthGen = 0L
+        cleanupResidualSafTempFiles()
         pendingLoginOrigin = null
         pendingLoginToken = null
         workspaceRequestedForEpoch = -1L
@@ -723,9 +739,17 @@ class MainActivity : AppCompatActivity() {
      * Real SAF (`OpenDocument`) chunked streaming copy + SHA-256 + 25 MiB cap on background thread.
      * Never reads on main thread and never loads oversized files into memory.
      */
-    private fun handleSafAttachmentPicked(uri: Uri, handle: Long, expectedGen: Long) {
+    private fun handleSafAttachmentPicked(
+        uri: Uri,
+        handle: Long,
+        expectedGen: Long,
+        expectedAuthGen: Long
+    ) {
         uploadExecutor.execute {
-            if (expectedGen != lifecycleGeneration.get() || sessionHandle != handle) return@execute
+            if (expectedGen != lifecycleGeneration.get()
+                || expectedAuthGen != authSessionGeneration.get()
+                || sessionHandle != handle
+            ) return@execute
 
             var fileName = "attachment"
             var reportedSize = -1L
@@ -756,7 +780,9 @@ class MainActivity : AppCompatActivity() {
                 return@execute
             }
 
-            val tempFile = File(cacheDir, "$SAF_TEMP_PREFIX${UUID.randomUUID()}.tmp")
+            val stagingDir = File(cacheDir, SAF_STAGING_DIR).apply { mkdirs() }
+            val opId = nextSafOpId.getAndIncrement()
+            val tempFile = File(stagingDir, "${SAF_TEMP_PREFIX}op-${opId}-${UUID.randomUUID()}.staged")
             var handedOffToRust = false
             try {
                 val inputStream = contentResolver.openInputStream(uri)
@@ -776,7 +802,10 @@ class MainActivity : AppCompatActivity() {
                 inputStream.use { input ->
                     FileOutputStream(tempFile).use { output ->
                         while (true) {
-                            if (expectedGen != lifecycleGeneration.get() || sessionHandle != handle) {
+                            if (expectedGen != lifecycleGeneration.get()
+                                || expectedAuthGen != authSessionGeneration.get()
+                                || sessionHandle != handle
+                            ) {
                                 return@execute
                             }
                             val read = input.read(buffer)
@@ -810,11 +839,13 @@ class MainActivity : AppCompatActivity() {
                 val sha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
                 val idempotencyKey = "android-saf-${sha256Hex.take(16)}-${UUID.randomUUID()}"
 
-                if (expectedGen != lifecycleGeneration.get() || sessionHandle != handle) {
+                if (expectedGen != lifecycleGeneration.get()
+                    || expectedAuthGen != authSessionGeneration.get()
+                    || sessionHandle != handle
+                ) {
                     return@execute
                 }
 
-                handedOffToRust = true
                 val rawResp = RustBridge.nativeUploadAttachmentFile(
                     handle,
                     tempFile.absolutePath,
@@ -823,7 +854,9 @@ class MainActivity : AppCompatActivity() {
                     idempotencyKey
                 )
                 val resp = runCatching { JSONObject(rawResp) }.getOrNull()
-                if (resp?.optBoolean("ok", false) != true) {
+                if (resp?.optBoolean("ok", false) == true) {
+                    handedOffToRust = true
+                } else {
                     val err = resp?.optString("error", "Attachment upload rejected")
                         ?.takeIf { it.isNotBlank() }
                         ?: "Attachment upload rejected"
@@ -850,6 +883,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun cleanupResidualSafTempFiles() {
         runCatching {
+            val stagingDir = File(cacheDir, SAF_STAGING_DIR)
+            if (stagingDir.isDirectory) {
+                stagingDir.listFiles()?.forEach { it.delete() }
+            }
             cacheDir.listFiles { file ->
                 file.isFile && file.name.startsWith(SAF_TEMP_PREFIX)
             }?.forEach { it.delete() }
@@ -941,6 +978,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         lifecycleGeneration.incrementAndGet()
+        authSessionGeneration.incrementAndGet()
+        pendingPickerAuthGen = 0L
         stopEventPump()
         pendingWebFileCallback?.onReceiveValue(null)
         pendingWebFileCallback = null
@@ -1053,6 +1092,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openDocumentPicker() {
             runOnUiThread {
+                pendingPickerAuthGen = authSessionGeneration.get()
                 openDocumentLauncher.launch(arrayOf("*/*"))
             }
         }
@@ -1064,6 +1104,7 @@ class MainActivity : AppCompatActivity() {
             "https://appassets.androidplatform.net/assets/spaces_v8_mobile.html"
         private const val MAX_ATTACHMENT_BYTES: Long = 25L * 1024L * 1024L
         private const val MAX_WEB_BRIDGE_PAYLOAD_BYTES: Int = 64 * 1024
+        private const val SAF_STAGING_DIR = "attachment-staging"
         private const val SAF_TEMP_PREFIX = "saf-upload-"
 
         /**

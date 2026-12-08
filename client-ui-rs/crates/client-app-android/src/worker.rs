@@ -1199,7 +1199,10 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 };
                 match prod.create_chat(&chat_req) {
                     Ok(chat) => {
-                        let real_channel_id = chat.default_channel_id.clone().unwrap_or_else(|| chat.id.clone());
+                        let real_channel_id = chat
+                            .default_channel_id
+                            .clone()
+                            .unwrap_or_else(|| chat.id.clone());
                         let _ = evt_tx.send(WorkerEvent::PersonalChatCreated {
                             session_epoch,
                             identity: identity.clone(),
@@ -2677,7 +2680,17 @@ fn run_attachment_upload_thread(
         return;
     }
 
-    let meta = match fs::metadata(&file_path) {
+    let meta = match fs::symlink_metadata(&file_path) {
+        Ok(m) if !m.file_type().is_file() => {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                identity,
+                local_id,
+                reason: "staged_file_must_be_regular_file".to_owned(),
+                cancelled: false,
+            });
+            return;
+        }
         Ok(m) => m,
         Err(err) => {
             let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
@@ -2743,7 +2756,7 @@ fn run_attachment_upload_thread(
         file_name,
         declared_media_type: mime_type.clone(),
         byte_length,
-        sha256: total_sha256,
+        sha256: total_sha256.clone(),
         idempotency_key: idempotency_key.clone(),
     }) {
         Ok(resp) => resp,
@@ -2788,6 +2801,7 @@ fn run_attachment_upload_thread(
     let mut chunk_buf = vec![0u8; chunk_cap];
     let mut chunk_idx: u32 = 0;
     let mut uploaded_bytes: u64 = 0;
+    let mut pass2_hasher = StreamingSha256::new();
 
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -2836,6 +2850,7 @@ fn run_attachment_upload_thread(
             return;
         }
 
+        pass2_hasher.update(&chunk_buf[..filled]);
         if let Err(err) =
             prod.upload_attachment_chunk(&init.upload_id, chunk_idx, &chunk_buf[..filled])
         {
@@ -2854,6 +2869,19 @@ fn run_attachment_upload_thread(
             return;
         }
         chunk_idx = chunk_idx.saturating_add(1);
+    }
+
+    // TOCTOU verification: ensure staged file size and SHA-256 did not change between Pass 1 and Pass 2.
+    let pass2_sha256 = pass2_hasher.finalize_hex();
+    if uploaded_bytes != byte_length || pass2_sha256 != total_sha256 {
+        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+            session_epoch,
+            identity,
+            local_id,
+            reason: "staged_file_toctou_mismatch".to_owned(),
+            cancelled: false,
+        });
+        return;
     }
 
     // Step 3: Complete upload.
