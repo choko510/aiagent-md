@@ -1,17 +1,100 @@
 //! C-FFI entrypoints exposed to Swift/Objective-C via `include/client_app_ios.h`.
 //!
-//! All returned heap strings MUST be freed with [`aiagent_ios_free_string`].
-//! All session pointers MUST be destroyed with [`aiagent_ios_destroy_session`].
+//! Lifetime & concurrency guarantees:
+//! - Every [`AiAgentIosSession`] handle maps through a process-global synchronized registry to an
+//!   `Arc<SessionSlot>` (`Mutex<Option<IosSession>>` + `AtomicU64` generation + `AtomicBool` destroyed).
+//! - Concurrent `dispatch` / `poll` / `render` / `submit` / `destroy` calls and delayed callbacks
+//!   invoked after [`aiagent_ios_destroy_session`] never dereference freed memory and never double-free.
+//! - Every entrypoint is wrapped in `catch_unwind` and enforces a strict 4 MiB maximum C-string size
+//!   and UTF-8 validation.
+//! - All returned heap strings MUST be freed with [`aiagent_ios_free_string`].
 
 use crate::session::IosSession;
-use std::ffi::{CStr, CString, c_char};
+use crate::worker::{IosSseChunk, IosTransportResponse};
+use std::collections::HashMap;
+use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Maximum accepted C-string input length across the C-FFI boundary (4 MiB).
+pub const MAX_FFI_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+struct SessionSlot {
+    session: Mutex<Option<IosSession>>,
+    generation: AtomicU64,
+    destroyed: AtomicBool,
+}
 
 /// Opaque C-FFI handle to an [`IosSession`].
 pub struct AiAgentIosSession {
-    inner: Mutex<IosSession>,
+    _slot: Arc<SessionSlot>,
+}
+
+fn session_registry() -> &'static Mutex<HashMap<usize, Arc<SessionSlot>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<SessionSlot>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_session_slot(session: *mut AiAgentIosSession) -> Option<Arc<SessionSlot>> {
+    if session.is_null() {
+        return None;
+    }
+    let key = session as usize;
+    let reg = session_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let slot = reg.get(&key).cloned()?;
+    if slot.destroyed.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(slot)
+}
+
+fn with_live_session<F, R>(session: *mut AiAgentIosSession, f: F) -> Result<R, &'static str>
+where
+    F: FnOnce(&mut IosSession, u64) -> R,
+{
+    if session.is_null() {
+        return Err("session pointer is null");
+    }
+    let Some(slot) = lookup_session_slot(session) else {
+        return Err("session handle is destroyed or invalid");
+    };
+    let generation = slot.generation.load(Ordering::SeqCst);
+    let mut guard = slot.session.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.destroyed.load(Ordering::SeqCst) {
+        return Err("session handle is destroyed");
+    }
+    let Some(inner) = guard.as_mut() else {
+        return Err("session handle is destroyed");
+    };
+    Ok(f(inner, generation))
+}
+
+/// Reads a NUL-terminated UTF-8 C string with a strict upper bound (`max_bytes`).
+///
+/// # Safety
+/// `ptr` must be non-null and point to readable NUL-terminated memory (or at least `max_bytes + 1`
+/// readable bytes if not NUL-terminated within the bound).
+unsafe fn read_bounded_c_str(ptr: *const c_char, max_bytes: usize) -> Result<String, &'static str> {
+    if ptr.is_null() {
+        return Err("input pointer is null");
+    }
+    let byte_ptr = ptr.cast::<u8>();
+    let mut len = 0usize;
+    while len <= max_bytes {
+        // SAFETY: caller guarantees `ptr` points to a valid NUL-terminated C string.
+        let b = unsafe { *byte_ptr.add(len) };
+        if b == 0 {
+            // SAFETY: `len` bytes are valid non-NUL bytes before the terminator.
+            let slice = unsafe { std::slice::from_raw_parts(byte_ptr, len) };
+            return std::str::from_utf8(slice)
+                .map(str::to_owned)
+                .map_err(|_| "input is not valid UTF-8");
+        }
+        len += 1;
+    }
+    Err("input exceeds maximum allowed size (4 MiB)")
 }
 
 fn to_c_string_ptr(s: String) -> *mut c_char {
@@ -36,7 +119,7 @@ fn json_error_ptr(msg: &str) -> *mut c_char {
 
 /// Creates a new iOS session for an HTTPS-only backend `base_url`.
 ///
-/// Returns `NULL` if `base_url` is null, invalid UTF-8, or violates strict HTTPS-only validation.
+/// Returns `NULL` if `base_url` is null, oversized, invalid UTF-8, or violates strict HTTPS-only validation.
 ///
 /// # Safety
 /// `base_url` must be a valid NUL-terminated UTF-8 C string or `NULL`.
@@ -49,10 +132,19 @@ pub unsafe extern "C" fn aiagent_ios_create_session(
     }
     let result = catch_unwind(|| {
         // SAFETY: caller guarantees `base_url` is a valid NUL-terminated C string.
-        let raw = unsafe { CStr::from_ptr(base_url) };
-        let url_str = raw.to_str().ok()?;
-        let session = IosSession::new(url_str).ok()?;
-        Some(Box::into_raw(Box::new(AiAgentIosSession { inner: Mutex::new(session) })))
+        let url_str = unsafe { read_bounded_c_str(base_url, 4096) }.ok()?;
+        let session = IosSession::new(&url_str).ok()?;
+        let slot = Arc::new(SessionSlot {
+            session: Mutex::new(Some(session)),
+            generation: AtomicU64::new(1),
+            destroyed: AtomicBool::new(false),
+        });
+        let handle = Box::into_raw(Box::new(AiAgentIosSession {
+            _slot: Arc::clone(&slot),
+        }));
+        let mut reg = session_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.insert(handle as usize, slot);
+        Some(handle)
     });
     match result {
         Ok(Some(ptr)) => ptr,
@@ -65,8 +157,8 @@ pub unsafe extern "C" fn aiagent_ios_create_session(
 /// The returned string must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a valid pointer from [`aiagent_ios_create_session`], and `action_json`
-/// must be a valid NUL-terminated UTF-8 C string.
+/// `session` must be a pointer from [`aiagent_ios_create_session`] (destroyed handles are rejected safely),
+/// and `action_json` must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_dispatch_json(
     session: *mut AiAgentIosSession,
@@ -80,13 +172,15 @@ pub unsafe extern "C" fn aiagent_ios_dispatch_json(
     }
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller guarantees exclusive access to `session` and valid C string `action_json`.
-        let handle = unsafe { &*session };
-        let raw = unsafe { CStr::from_ptr(action_json) };
-        let Ok(json_str) = raw.to_str() else {
-            return json_error_ptr("action_json is not valid UTF-8");
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let json_str = match unsafe { read_bounded_c_str(action_json, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
         };
-        let response = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).dispatch_json(json_str);
+        let response = match with_live_session(session, |inner, _| inner.dispatch_json(&json_str)) {
+            Ok(resp) => resp,
+            Err(err) => return json_error_ptr(err),
+        };
         match serde_json::to_string(&response) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize response: {err}")),
@@ -96,13 +190,12 @@ pub unsafe extern "C" fn aiagent_ios_dispatch_json(
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_dispatch_json"))
 }
 
-/// Verifies Keychain-stored credentials against the real backend `GET /v1/auth/session` endpoint
-/// on the background transport worker.
+/// Verifies Keychain-stored credentials against the real backend `GET /v1/auth/session` endpoint.
 ///
 /// The returned string must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+/// `session` must be a pointer from [`aiagent_ios_create_session`].
 /// `bearer_token` and `csrf_token` may be `NULL` or valid NUL-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_verify_session(
@@ -114,25 +207,28 @@ pub unsafe extern "C" fn aiagent_ios_verify_session(
         return json_error_ptr("session pointer is null");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller guarantees exclusive access to `session` and valid optional C strings.
-        let handle = unsafe { &*session };
         let bearer = if bearer_token.is_null() {
             None
         } else {
-            match unsafe { CStr::from_ptr(bearer_token) }.to_str() {
-                Ok(s) => Some(s.to_owned()),
-                Err(_) => return json_error_ptr("bearer_token is not valid UTF-8"),
+            match unsafe { read_bounded_c_str(bearer_token, 16 * 1024) } {
+                Ok(s) => Some(s),
+                Err(err) => return json_error_ptr(err),
             }
         };
         let csrf = if csrf_token.is_null() {
             None
         } else {
-            match unsafe { CStr::from_ptr(csrf_token) }.to_str() {
-                Ok(s) => Some(s.to_owned()),
-                Err(_) => return json_error_ptr("csrf_token is not valid UTF-8"),
+            match unsafe { read_bounded_c_str(csrf_token, 16 * 1024) } {
+                Ok(s) => Some(s),
+                Err(err) => return json_error_ptr(err),
             }
         };
-        let response = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).verify_session_with_server(bearer, None, csrf);
+        let response = match with_live_session(session, |inner, _| {
+            inner.verify_session_with_server(bearer, None, csrf)
+        }) {
+            Ok(resp) => resp,
+            Err(err) => return json_error_ptr(err),
+        };
         match serde_json::to_string(&response) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize response: {err}")),
@@ -141,12 +237,12 @@ pub unsafe extern "C" fn aiagent_ios_verify_session(
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_verify_session"))
 }
 
-/// Polls pending asynchronous backend events from the background worker without blocking.
+/// Polls pending asynchronous backend events without blocking.
 ///
 /// The returned string must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+/// `session` must be a pointer from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_poll_events_json(
     session: *mut AiAgentIosSession,
@@ -155,9 +251,10 @@ pub unsafe extern "C" fn aiagent_ios_poll_events_json(
         return json_error_ptr("session pointer is null");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller guarantees exclusive access to `session`.
-        let handle = unsafe { &*session };
-        let response = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).poll_events();
+        let response = match with_live_session(session, |inner, _| inner.poll_events()) {
+            Ok(resp) => resp,
+            Err(err) => return json_error_ptr(err),
+        };
         match serde_json::to_string(&response) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize poll response: {err}")),
@@ -166,12 +263,129 @@ pub unsafe extern "C" fn aiagent_ios_poll_events_json(
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_poll_events_json"))
 }
 
+/// Polls queued HTTP/SSE transport requests for Swift `URLSession` execution.
+///
+/// Returns a JSON `IosPollTransportRequestsResponse` containing `requests`, `generation`,
+/// `session_epoch`, and `cancelled_before_generation`.
+/// Must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a pointer from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_poll_transport_requests_json(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let response = match with_live_session(session, |inner, _| inner.poll_transport_requests())
+        {
+            Ok(resp) => resp,
+            Err(err) => return json_error_ptr(err),
+        };
+        match serde_json::to_string(&response) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize transport requests: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| {
+        json_error_ptr("internal panic in aiagent_ios_poll_transport_requests_json")
+    })
+}
+
+/// Submits a raw HTTP response from Swift `URLSession` into the Rust transport state machine.
+///
+/// Must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a pointer from [`aiagent_ios_create_session`], and `response_json`
+/// must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_submit_transport_response_json(
+    session: *mut AiAgentIosSession,
+    response_json: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    if response_json.is_null() {
+        return json_error_ptr("response_json pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let json_str = match unsafe { read_bounded_c_str(response_json, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        let parsed: IosTransportResponse = match serde_json::from_str(&json_str) {
+            Ok(r) => r,
+            Err(err) => return json_error_ptr(&format!("invalid transport response JSON: {err}")),
+        };
+        let submit_res =
+            match with_live_session(session, |inner, _| inner.submit_transport_response(parsed)) {
+                Ok(resp) => resp,
+                Err(err) => return json_error_ptr(err),
+            };
+        match serde_json::to_string(&submit_res) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize submit result: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| {
+        json_error_ptr("internal panic in aiagent_ios_submit_transport_response_json")
+    })
+}
+
+/// Submits a raw SSE chunk, handshake status, or disconnect event from Swift `URLSessionDataDelegate`
+/// into the Rust Durable SSE state machine.
+///
+/// Must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a pointer from [`aiagent_ios_create_session`], and `event_json`
+/// must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_submit_sse_event_json(
+    session: *mut AiAgentIosSession,
+    event_json: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    if event_json.is_null() {
+        return json_error_ptr("event_json pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let json_str = match unsafe { read_bounded_c_str(event_json, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        let parsed: IosSseChunk = match serde_json::from_str(&json_str) {
+            Ok(ev) => ev,
+            Err(err) => return json_error_ptr(&format!("invalid SSE event JSON: {err}")),
+        };
+        let submit_res = match with_live_session(session, |inner, _| inner.submit_sse_chunk(parsed))
+        {
+            Ok(resp) => resp,
+            Err(err) => return json_error_ptr(err),
+        };
+        match serde_json::to_string(&submit_res) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize SSE submit result: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_submit_sse_event_json"))
+}
+
 /// Renders the Rust-authored zero-React shell HTML document for `aiagent-app://`.
 ///
 /// The returned string must be freed with [`aiagent_ios_free_string`].
+/// Returns `NULL` if `session` is null or destroyed.
 ///
 /// # Safety
-/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+/// `session` must be a pointer from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_render_shell_html(
     session: *mut AiAgentIosSession,
@@ -180,20 +394,21 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
         return ptr::null_mut();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller guarantees valid pointer to `AiAgentIosSession`.
-        let handle = unsafe { &*session };
-        to_c_string_ptr(handle.inner.lock().unwrap_or_else(|e| e.into_inner()).render_shell_html())
+        match with_live_session(session, |inner, _| inner.render_shell_html()) {
+            Ok(html) => to_c_string_ptr(html),
+            Err(_) => ptr::null_mut(),
+        }
     }));
     result.unwrap_or(ptr::null_mut())
 }
 
-/// Handles iOS `.background` transition: cancels SSE, disconnects Observe WS, wipes Observe frames,
-/// and marks re-authorization required on next resume.
+/// Handles iOS `.background` transition: cancels all transport tasks & SSE, disconnects Observe WS,
+/// wipes Observe frames, and marks re-authorization required on next resume.
 ///
 /// Returns a JSON lifecycle report that must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+/// `session` must be a pointer from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_on_background(
     session: *mut AiAgentIosSession,
@@ -202,9 +417,10 @@ pub unsafe extern "C" fn aiagent_ios_on_background(
         return json_error_ptr("session pointer is null");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller guarantees exclusive access to `session`.
-        let handle = unsafe { &*session };
-        let report = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).on_background();
+        let report = match with_live_session(session, |inner, _| inner.on_background()) {
+            Ok(rep) => rep,
+            Err(err) => return json_error_ptr(err),
+        };
         match serde_json::to_string(&report) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize lifecycle report: {err}")),
@@ -219,16 +435,17 @@ pub unsafe extern "C" fn aiagent_ios_on_background(
 /// Returns a JSON lifecycle report that must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+/// `session` must be a pointer from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_on_resume(session: *mut AiAgentIosSession) -> *mut c_char {
     if session.is_null() {
         return json_error_ptr("session pointer is null");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller guarantees exclusive access to `session`.
-        let handle = unsafe { &*session };
-        let report = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).on_resume();
+        let report = match with_live_session(session, |inner, _| inner.on_resume()) {
+            Ok(rep) => rep,
+            Err(err) => return json_error_ptr(err),
+        };
         match serde_json::to_string(&report) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize lifecycle report: {err}")),
@@ -237,26 +454,40 @@ pub unsafe extern "C" fn aiagent_ios_on_resume(session: *mut AiAgentIosSession) 
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_on_resume"))
 }
 
-/// Destroys an iOS session handle, cancels SSE streams, and zeroizes all sensitive in-memory buffers.
+/// Destroys an iOS session handle, cancels SSE & transport tasks, and zeroizes all sensitive in-memory state.
 ///
-/// Safe to call with `NULL` (no-op).
+/// Safe to call with `NULL` or repeatedly on an already-destroyed handle (idempotent no-op).
 ///
 /// # Safety
-/// `session` must be `NULL` or a pointer returned by [`aiagent_ios_create_session`] that has not
-/// already been destroyed.
+/// `session` must be `NULL` or a pointer returned by [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_destroy_session(session: *mut AiAgentIosSession) {
     if session.is_null() {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller transfers ownership back to Rust for destruction.
-        let boxed = unsafe { Box::from_raw(session) };
-        let mut guard = boxed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.cancel_active_sse_stream();
-        guard.app.browser_observe.wipe();
-        drop(guard);
-        drop(boxed);
+        let key = session as usize;
+        let removed = {
+            let mut reg = session_registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.remove(&key)
+        };
+        let Some(slot) = removed else {
+            return;
+        };
+        slot.destroyed.store(true, Ordering::SeqCst);
+        slot.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = slot.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut inner) = guard.take() {
+                inner.cancel_all_transport();
+                inner.app.browser_observe.wipe();
+            }
+        }
+        // SAFETY: `key` was present in `session_registry`, so this is the first and only destroy
+        // for this `Box::into_raw` allocation; no other FFI function ever dereferences `session`.
+        unsafe {
+            let _ = Box::from_raw(session);
+        }
     }));
 }
 

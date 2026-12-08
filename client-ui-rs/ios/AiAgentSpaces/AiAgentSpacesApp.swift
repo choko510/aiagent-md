@@ -2,61 +2,123 @@ import SwiftUI
 
 /// Entry point for the Rust-first Spaces V8 iOS application.
 ///
-/// Thin OS lifecycle bridge only: delegates all state, layout, transport, and security policy to
-/// `client-app-ios` via C-FFI (`RustSessionBridge`) and observes `scenePhase` to enforce
-/// immediate SSE cancellation + Observe frame wipe on `.background` and real server
-/// `GET /v1/auth/session` verification on `.active` using Keychain credentials.
+/// Thin OS lifecycle & native authentication bridge only:
+/// - Delegates all state, layout, transport, and security policy to `client-app-ios` via C-FFI
+///   (`RustSessionBridge` + `IosTransportAdapter`).
+/// - Presents `NativeAuthView` on fresh install (no Keychain credentials for the active origin)
+///   or after logout, ensuring credentials never touch WebView DOM/JS or `UserDefaults`.
+/// - Observes `scenePhase` to enforce immediate `URLSessionTask` + SSE cancellation and Observe
+///   frame wipe on `.background`, and real server `GET /v1/auth/session` verification on `.active`.
 @main
 struct AiAgentSpacesApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bridge: RustSessionBridge
-    private let keychainStore = KeychainSecretStore()
+    private let keychainStore: KeychainSecretStore
+    @State private var activeOrigin: String
+    @State private var showingOriginSwitcher: Bool = false
 
     init() {
-        let configuredURL = (Bundle.main.object(forInfoDictionaryKey: "AiAgentBackendBaseURL") as? String)
+        let store = KeychainSecretStore()
+        self.keychainStore = store
+        let defaultURL = (Bundle.main.object(forInfoDictionaryKey: "AiAgentBackendBaseURL") as? String)
             ?? "https://spaces.aiagent.example"
-        _bridge = StateObject(wrappedValue: RustSessionBridge(baseURL: configuredURL))
+        let resolvedOrigin = store.readActiveBackendOrigin()
+            ?? KeychainSecretStore.normalizeStrictHTTPSOrigin(defaultURL)
+            ?? defaultURL
+        _activeOrigin = State(initialValue: resolvedOrigin)
+        _bridge = StateObject(wrappedValue: RustSessionBridge(baseURL: resolvedOrigin))
     }
 
     var body: some Scene {
         WindowGroup {
-            GeometryReader { proxy in
-                ZStack {
-                    SpacesWebView(
+            Group {
+                if !bridge.isAuthenticated && !hasStoredCredentialsForActiveOrigin {
+                    NativeAuthView(
                         bridge: bridge,
-                        safeAreaInsets: proxy.safeAreaInsets,
-                        onRequestReauth: verifySessionFromKeychain
+                        keychainStore: keychainStore,
+                        initialOrigin: activeOrigin,
+                        onOriginChanged: { newOrigin in
+                            activeOrigin = newOrigin
+                        }
                     )
-                    .ignoresSafeArea(.container, edges: .all)
+                } else {
+                    GeometryReader { proxy in
+                        ZStack(alignment: .topTrailing) {
+                            SpacesWebView(
+                                bridge: bridge,
+                                safeAreaInsets: proxy.safeAreaInsets,
+                                onRequestReauth: verifySessionFromKeychain
+                            )
+                            .ignoresSafeArea(.container, edges: .all)
 
-                    if bridge.reauthRequired {
-                        VStack(spacing: 16) {
-                            Text("Session Verification Required")
-                                .font(.headline)
-                            Text("Verifying your session with the server before reconnecting live streams.")
-                                .font(.subheadline)
-                                .multilineTextAlignment(.center)
-                                .foregroundColor(.secondary)
-                            if bridge.isVerifyingSession {
-                                ProgressView()
-                            } else {
-                                Button("Verify & Reconnect") {
-                                    verifySessionFromKeychain()
+                            // Compact native session menu (Logout / Switch Origin) kept outside WebView JS.
+                            Menu {
+                                Button("Switch Backend Server") {
+                                    showingOriginSwitcher = true
                                 }
-                                .frame(minWidth: 44, minHeight: 44)
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityLabel("Verify session with server")
+                                Button("Sign Out", role: .destructive) {
+                                    bridge.logoutAndPurge(keychainStore: keychainStore)
+                                }
+                            } label: {
+                                Image(systemName: "person.crop.circle.badge.checkmark")
+                                    .font(.title3)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .padding(.top, max(8, proxy.safeAreaInsets.top))
+                            .padding(.trailing, 12)
+                            .accessibilityLabel("Account and server menu")
+
+                            if bridge.reauthRequired {
+                                VStack(spacing: 16) {
+                                    Text("Session Verification Required")
+                                        .font(.headline)
+                                    Text("Verifying your session with the server before reconnecting live streams.")
+                                        .font(.subheadline)
+                                        .multilineTextAlignment(.center)
+                                        .foregroundColor(.secondary)
+                                    if bridge.isVerifyingSession {
+                                        ProgressView()
+                                    } else {
+                                        Button("Verify & Reconnect") {
+                                            verifySessionFromKeychain()
+                                        }
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .buttonStyle(.borderedProminent)
+                                        .accessibilityLabel("Verify session with server")
+
+                                        Button("Sign In with Another Token / Server") {
+                                            showingOriginSwitcher = true
+                                        }
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                                .padding(24)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                                .padding()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
                         }
-                        .padding(24)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                        .padding()
                     }
                 }
             }
+            .sheet(isPresented: $showingOriginSwitcher) {
+                NativeAuthView(
+                    bridge: bridge,
+                    keychainStore: keychainStore,
+                    initialOrigin: activeOrigin,
+                    onOriginChanged: { newOrigin in
+                        activeOrigin = newOrigin
+                        showingOriginSwitcher = false
+                    }
+                )
+            }
             .task {
                 bridge.startEventPolling()
-                verifySessionFromKeychain()
+                if hasStoredCredentialsForActiveOrigin {
+                    verifySessionFromKeychain()
+                }
             }
             .onChange(of: scenePhase) { newPhase in
                 switch newPhase {
@@ -64,7 +126,9 @@ struct AiAgentSpacesApp: App {
                     bridge.handleBackgroundTransition()
                 case .active:
                     bridge.handleResumeTransition()
-                    verifySessionFromKeychain()
+                    if hasStoredCredentialsForActiveOrigin {
+                        verifySessionFromKeychain()
+                    }
                 case .inactive:
                     break
                 @unknown default:
@@ -74,10 +138,16 @@ struct AiAgentSpacesApp: App {
         }
     }
 
+    private var hasStoredCredentialsForActiveOrigin: Bool {
+        keychainStore.readSessionCredentials(origin: activeOrigin).hasCredentials
+    }
+
     private func verifySessionFromKeychain() {
-        // Read credentials exclusively from iOS Keychain (never UserDefaults) and verify with server.
-        let bearerToken = try? keychainStore.readSecret(key: KeychainSecretStore.sessionTokenKey)
-        let csrfToken = try? keychainStore.readSecret(key: KeychainSecretStore.csrfTokenKey)
-        bridge.verifySessionWithServer(bearerToken: bearerToken, csrfToken: csrfToken)
+        // Read origin-scoped credentials exclusively from iOS Keychain (never UserDefaults).
+        let creds = keychainStore.readSessionCredentials(origin: activeOrigin)
+        guard creds.hasCredentials else {
+            return
+        }
+        bridge.verifySessionWithServer(bearerToken: creds.bearerToken, csrfToken: creds.csrfToken)
     }
 }
