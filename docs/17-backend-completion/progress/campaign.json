@@ -2,7 +2,7 @@
   "campaign_id": "BACKEND-COMPLETION",
   "baseline_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
   "tree_sha": "5f6925709a3cfe8974179c994c748bcc85a26be5",
-  "db_schema_version": 61,
+  "db_schema_version": 62,
   "current_wave": 9,
   "current_integration_sha": "bb4a6ea97d83a14c1c2e4aaee80c203c0a76634d",
   "wave_status": {
@@ -563,8 +563,13 @@
     "R9-04": "PASS_SERVICE_INTEGRATION",
     "R9-05_E2E_A": "PASS_PRODUCT_E2E",
     "R9-05_E2E_B": "PASS_PRODUCT_E2E",
-    "schema_version": 61,
+    "schema_version": 62,
     "actual_five_services_readyz": true,
-    "pgvector_verified_version": "0.8.0"
+    "pgvector_verified_version": "0.8.0",
+    "final_safety_hotfix": {
+      "extraction_data_protection": "PASS_SERVICE_INTEGRATION",
+      "crash_safe_extraction": "PASS_SERVICE_INTEGRATION",
+      "background_cost_enforcement": "PASS_SERVICE_INTEGRATION"
+    }
   }
 }

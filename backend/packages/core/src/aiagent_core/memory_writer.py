@@ -661,6 +661,11 @@ def revoke_memory_consent(db: Database, scope: Scope, *, recipient: str, tombsto
             " consent_basis,actor_user_id) VALUES (%s,%s,%s,%s,'revoked',%s,%s)",
             (scope.tenant_id, scope.user_id, recipient, revision, row["consent_basis"], scope.user_id),
         )
+        if recipient == "managed_mem0":
+            c.execute(
+                "SELECT agent.memory_extract_purge_owner_facts(%s::uuid, %s::uuid)",
+                (scope.tenant_id, scope.user_id),
+            )
         record_audit(
             c,
             tenant_id=scope.tenant_id,

@@ -1069,11 +1069,13 @@ def build_memory_extraction_worker(
             body=text.encode("utf-8"),
         )
 
+    ring = getattr(ingest, "keys", None) or getattr(gw, "context_key", None)
     return MemoryExtractionWorker(
         db,
         worker_id=worker_id,
         complete_fn=gw.complete_background_extraction_sync,
         ingest_put_fn=_ingest_put_canonical,
+        key_ring=ring,
     )
 
 

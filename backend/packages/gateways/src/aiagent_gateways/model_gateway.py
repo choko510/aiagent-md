@@ -2263,6 +2263,66 @@ class ModelGateway:
                 except Exception:
                     pass
 
+    def _memory_daily_micro_usd_limit(self) -> int | None:
+        explicit = getattr(self, "memory_daily_micro_usd_limit", None)
+        if explicit is not None:
+            return int(explicit)
+        raw = os.environ.get("AIAGENT_MEMORY_DAILY_MICRO_USD_LIMIT", "").strip()
+        if raw.isdigit():
+            return int(raw)
+        return None
+
+    def _reserve_background_cost(
+        self,
+        *,
+        tenant_id: str,
+        reservation_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        task_id: str | None,
+        run_id: str | None,
+        purpose: str,
+        reserve_micro_usd: int,
+    ) -> tuple[str, str | None, str | None]:
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT decision, goal_id::text, reason_code FROM agent.background_cost_reserve("
+                "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s)",
+                (
+                    tenant_id,
+                    reservation_id,
+                    owner_user_id,
+                    workspace_id,
+                    task_id,
+                    run_id,
+                    purpose,
+                    max(0, int(reserve_micro_usd)),
+                    self._memory_daily_micro_usd_limit(),
+                    self.daily_micro_usd_limit,
+                ),
+            ).fetchone()
+        if row is None:
+            return "DENIED", None, "RESERVATION_FAILED"
+        return (
+            str(row["decision"]),
+            (str(row["goal_id"]) if row["goal_id"] else None),
+            (str(row["reason_code"]) if row["reason_code"] else None),
+        )
+
+    def _settle_background_cost(
+        self,
+        *,
+        tenant_id: str,
+        reservation_id: str,
+        action: str,
+        actual_micro_usd: int | None = None,
+    ) -> None:
+        with self.db.tx() as c:
+            c.execute(
+                "SELECT agent.background_cost_settle(%s::uuid, %s::uuid, %s, %s)",
+                (tenant_id, reservation_id, action, actual_micro_usd),
+            )
+
     def complete_background_extraction_sync(
         self,
         system_prompt: str,
@@ -2276,8 +2336,9 @@ class ModelGateway:
         source_revision: int = 1,
         timeout_s: float = 30.0,
         cancel_check: Callable[[], bool] | None = None,
+        on_dispatch: Callable[[str | None], None] | None = None,
     ) -> str:
-        """Background memory extraction routed through ModelGateway authorization, governor, attempts, and cost ledger (R9-02)."""
+        """Background memory extraction routed through ModelGateway authorization, atomic cost reservation, governor, attempts, and cost ledger."""
         from aiagent_context.models import forbid_secrets as _forbid_secrets
 
         _forbid_secrets(conversation_text)
@@ -2348,35 +2409,44 @@ class ModelGateway:
         est_tokens = est_in + est_out
         est_cost = (rate.estimate_micro_usd(est_in, est_out) or 0) if rate is not None else 0
 
-        # Daily cost limit check against agent.cost_usage_records
-        if self.daily_micro_usd_limit is not None and tenant_id:
-            with self.db.conn() as c:
-                day_row = c.execute(
-                    "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0) AS total"
-                    " FROM agent.cost_usage_records"
-                    " WHERE tenant_id = %s::uuid AND measured_at >= date_trunc('day', now())",
-                    (tenant_id,),
-                ).fetchone()
-                spent_today = int(day_row["total"]) if day_row is not None else 0
-            if spent_today + est_cost > self.daily_micro_usd_limit:
-                raise RuntimeError("DAILY_COST_LIMIT_EXCEEDED")
+        attempt_id: str | None = str(uuid7()) if (tenant_id and owner_user_id and workspace_id) else None
+        cost_reserved = False
+        has_run_anchor = bool(tenant_id and task_id and run_id)
+
+        # Atomic pre-send cost reservation bound to persistent_goals & memory/daily budget
+        if tenant_id and owner_user_id and workspace_id and attempt_id is not None:
+            dec, _gid, deny_reason = self._reserve_background_cost(
+                tenant_id=tenant_id,
+                reservation_id=attempt_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                purpose="memory_extract",
+                reserve_micro_usd=est_cost,
+            )
+            if dec != "ADMITTED":
+                raise RuntimeError(deny_reason or "BUDGET_EXHAUSTED")
+            cost_reserved = True
 
         # Governor admission (pool name MUST be "embedding", release via governor.release(gov_lease))
         gov_lease = None
         if self.governor is not None:
-            gov_lease = self.governor.admit(
-                "embedding",
-                owner_key=f"{tenant_id or 'system'}:{owner_user_id or 'memory_extract'}",
-                task_id=task_id or "memory-extract",
-                run_id=run_id or "memory-extract",
-                lease_epoch=0,
-            )
+            try:
+                gov_lease = self.governor.admit(
+                    "embedding",
+                    owner_key=f"{tenant_id or 'system'}:{owner_user_id or 'memory_extract'}",
+                    task_id=task_id or "memory-extract",
+                    run_id=run_id or "memory-extract",
+                    lease_epoch=0,
+                )
+            except Exception:
+                if cost_reserved and tenant_id and attempt_id:
+                    self._settle_background_cost(tenant_id=tenant_id, reservation_id=attempt_id, action="RELEASE")
+                raise
 
-        attempt_id: str | None = None
-        has_run_anchor = bool(tenant_id and task_id and run_id)
         try:
-            if has_run_anchor:
-                attempt_id = str(uuid7())
+            if has_run_anchor and attempt_id is not None:
                 req_identity = sha256_hex(
                     f"bg_extract:{tenant_id}:{task_id}:{run_id}:{max(1, int(source_revision))}:{sha256_hex(conversation_text)}"
                 )
@@ -2408,7 +2478,21 @@ class ModelGateway:
                             " finished_at=now() WHERE tenant_id=%s::uuid AND id=%s::uuid",
                             (tenant_id, attempt_id),
                         )
+                if cost_reserved and tenant_id and attempt_id:
+                    self._settle_background_cost(tenant_id=tenant_id, reservation_id=attempt_id, action="RELEASE")
+                    cost_reserved = False
                 raise RuntimeError("EXTRACTION_CANCELLED")
+
+            # Crash-safe boundary: durably mark DISPATCHED & STREAMING BEFORE sending to upstream provider
+            if has_run_anchor and attempt_id is not None:
+                with self.db.tx() as c:
+                    c.execute(
+                        "UPDATE agent.model_attempts SET status_code='STREAMING'"
+                        " WHERE tenant_id=%s::uuid AND id=%s::uuid",
+                        (tenant_id, attempt_id),
+                    )
+            if on_dispatch is not None:
+                on_dispatch(attempt_id)
 
             async def _call() -> tuple[str, dict[str, int]]:
                 res_text = ""
@@ -2449,10 +2533,16 @@ class ModelGateway:
             except BackgroundExtractionUnknownError:
                 self._breaker.record_failure(route)
                 self._record_bg_extraction_unknown(tenant_id, task_id, run_id, attempt_id, route.provider)
+                if cost_reserved and tenant_id and attempt_id:
+                    self._settle_background_cost(tenant_id=tenant_id, reservation_id=attempt_id, action="UNKNOWN")
+                    cost_reserved = False
                 raise
             except (TimeoutError, Exception) as exc:
                 self._breaker.record_failure(route)
                 self._record_bg_extraction_unknown(tenant_id, task_id, run_id, attempt_id, route.provider)
+                if cost_reserved and tenant_id and attempt_id:
+                    self._settle_background_cost(tenant_id=tenant_id, reservation_id=attempt_id, action="UNKNOWN")
+                    cost_reserved = False
                 raise BackgroundExtractionUnknownError(
                     f"BACKGROUND_EXTRACTION_UNKNOWN:{type(exc).__name__}", attempt_id=attempt_id
                 ) from exc
@@ -2498,6 +2588,14 @@ class ModelGateway:
                             actual_micro_usd,
                         ),
                     )
+            if cost_reserved and tenant_id and attempt_id:
+                self._settle_background_cost(
+                    tenant_id=tenant_id,
+                    reservation_id=attempt_id,
+                    action="SETTLE",
+                    actual_micro_usd=actual_micro_usd if actual_micro_usd is not None else 0,
+                )
+                cost_reserved = False
             self._last_background_extraction_meta = {
                 "attempt_id": attempt_id,
                 "cost_micro_usd": actual_micro_usd,
@@ -2637,7 +2735,7 @@ class ModelGateway:
         top_k: int = 5,
         task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Owner-scoped pgvector semantic retrieval with canonical DB re-authorization, decryption hydration, and keyword fallback (R9-02)."""
+        """Owner-scoped pgvector semantic retrieval with canonical DB re-authorization, atomic cost enforcement, decryption hydration, and keyword fallback."""
         from aiagent_context.models import forbid_secrets as _forbid_secrets
 
         _forbid_secrets(query)
@@ -2684,6 +2782,7 @@ class ModelGateway:
         external_recipient = bool(
             getattr(cap, "external_recipient", getattr(provider, "external_recipient", provider_name != "fake"))
         )
+        embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
         if external_recipient:
             if (tenant_id, provider_name) not in self.consent and ("*", provider_name) not in self.consent:
                 items = self._authorized_keyword_fallback(
@@ -2700,7 +2799,6 @@ class ModelGateway:
                     "reason": "RECIPIENT_CONSENT",
                     "items": items,
                 }
-            embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
             if self.require_known_rates and embed_rate is None:
                 items = self._authorized_keyword_fallback(
                     tenant_id=tenant_id,
@@ -2717,6 +2815,38 @@ class ModelGateway:
                     "items": items,
                 }
 
+        est_embed_tokens = max(1, len(query) // 4 + 1)
+        est_embed_cost = (embed_rate.estimate_micro_usd(est_embed_tokens, 0) or 0) if embed_rate is not None else 0
+        search_res_id = str(uuid7())
+        search_cost_reserved = False
+        dec, _gid, deny_reason = await asyncio.to_thread(
+            self._reserve_background_cost,
+            tenant_id=tenant_id,
+            reservation_id=search_res_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            run_id=None,
+            purpose="memory_search",
+            reserve_micro_usd=est_embed_cost,
+        )
+        if dec != "ADMITTED":
+            items = self._authorized_keyword_fallback(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                query=query,
+                top_k=top_k,
+                task_id=task_id,
+            )
+            return {
+                "retrievalMode": "keyword_fallback",
+                "usedKeywordFallback": True,
+                "reason": deny_reason or "MEMORY_BUDGET_EXHAUSTED",
+                "items": items,
+            }
+        search_cost_reserved = True
+
         emb_lease = None
         if self.governor is not None:
             try:
@@ -2729,6 +2859,13 @@ class ModelGateway:
                     deadline_s=3.0,
                 )
             except ResourceExhaustedError:
+                await asyncio.to_thread(
+                    self._settle_background_cost,
+                    tenant_id=tenant_id,
+                    reservation_id=search_res_id,
+                    action="RELEASE",
+                )
+                search_cost_reserved = False
                 items = self._authorized_keyword_fallback(
                     tenant_id=tenant_id,
                     owner_user_id=owner_user_id,
@@ -2744,17 +2881,57 @@ class ModelGateway:
                     "items": items,
                 }
 
+        embed_sent = False
         try:
+            embed_sent = True
             embed_out = await asyncio.wait_for(
                 provider.embed(model_name, query, purpose="memory_search"),
                 timeout=3.0,
             )
+            embed_usage: dict[str, int] = {}
             if isinstance(embed_out, tuple) and len(embed_out) >= 1 and isinstance(embed_out[0], list):
                 q_vec = [float(x) for x in embed_out[0]]
+                if len(embed_out) >= 2 and isinstance(embed_out[1], dict):
+                    embed_usage = {k: int(v) for k, v in embed_out[1].items() if isinstance(v, int)}
             elif hasattr(embed_out, "vectors") and embed_out.vectors:
                 q_vec = [float(x) for x in embed_out.vectors[0]]
             else:
                 q_vec = []
+
+            in_units = embed_usage.get("input_tokens")
+            quality = "MEASURED" if in_units is not None else "ESTIMATED"
+            eff_in = int(in_units) if in_units is not None else est_embed_tokens
+            actual_embed_cost = (embed_rate.estimate_micro_usd(eff_in, 0) or 0) if embed_rate is not None else 0
+            if search_cost_reserved:
+                await asyncio.to_thread(
+                    self._settle_background_cost,
+                    tenant_id=tenant_id,
+                    reservation_id=search_res_id,
+                    action="SETTLE",
+                    actual_micro_usd=actual_embed_cost,
+                )
+                search_cost_reserved = False
+            if task_id:
+                with self.db.tx() as c:
+                    c.execute(
+                        "INSERT INTO agent.cost_usage_records(tenant_id, id, task_id, run_id, usage_key,"
+                        " metering_kind_code, usage_kind, provider_key, logical_call_id, input_units, output_units,"
+                        " estimated_cost_micro_usd)"
+                        " VALUES (%s::uuid, %s::uuid, %s::uuid, NULL, %s, 'model_memory_search_tokens',"
+                        " %s, %s, %s, %s, 0, %s) ON CONFLICT DO NOTHING",
+                        (
+                            tenant_id,
+                            uuid7(),
+                            task_id,
+                            f"bg_search:{search_res_id}",
+                            quality,
+                            provider_name,
+                            search_res_id,
+                            eff_in,
+                            actual_embed_cost,
+                        ),
+                    )
+
             if not q_vec:
                 items = self._authorized_keyword_fallback(
                     tenant_id=tenant_id,
@@ -2796,7 +2973,7 @@ class ModelGateway:
             hydrated_items: list[dict[str, Any]] = []
             for r in rows:
                 mid = str(r["memory_id"])
-                dec = decrypted_map.get(mid)
+                dec_item = decrypted_map.get(mid)
                 item: dict[str, Any] = {
                     "memoryId": mid,
                     "taskId": str(r["task_id"]),
@@ -2804,8 +2981,8 @@ class ModelGateway:
                     "sourceEpoch": int(r["source_epoch"]),
                     "score": round(float(r["score"]), 4),
                 }
-                if dec is not None and dec.get("text"):
-                    item["text"] = str(dec["text"])
+                if dec_item is not None and dec_item.get("text"):
+                    item["text"] = str(dec_item["text"])
                 hydrated_items.append(item)
             return {
                 "retrievalMode": "pgvector_semantic",
@@ -2814,6 +2991,24 @@ class ModelGateway:
                 "items": hydrated_items,
             }
         except Exception as exc:
+            if search_cost_reserved:
+                await asyncio.to_thread(
+                    self._settle_background_cost,
+                    tenant_id=tenant_id,
+                    reservation_id=search_res_id,
+                    action="UNKNOWN" if embed_sent else "RELEASE",
+                )
+                search_cost_reserved = False
+                if embed_sent and task_id:
+                    with self.db.tx() as c:
+                        c.execute(
+                            "INSERT INTO agent.cost_usage_records(tenant_id, id, task_id, run_id, usage_key,"
+                            " metering_kind_code, usage_kind, provider_key, logical_call_id, input_units,"
+                            " output_units, estimated_cost_micro_usd)"
+                            " VALUES (%s::uuid, %s::uuid, %s::uuid, NULL, %s, 'model_memory_search_tokens',"
+                            " 'UNKNOWN', %s, %s, NULL, NULL, NULL) ON CONFLICT DO NOTHING",
+                            (tenant_id, uuid7(), task_id, f"bg_search:{search_res_id}", provider_name, search_res_id),
+                        )
             try:
                 fallback_items = self._authorized_keyword_fallback(
                     tenant_id=tenant_id,

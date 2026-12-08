@@ -56,12 +56,12 @@ def test_combined_upgrade_from_v28_to_v52_and_role_grants(pg: PgEnv) -> None:
     env = make_database("aiagent_v28_48")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 28) == list(range(61, 28, -1))
+        assert migrate.down(env.owner, 28) == list(range(62, 28, -1))
         upgraded = migrate.up(env.owner)
-        assert upgraded == list(range(29, 62))
-        assert migrate.down(env.owner, 32) == list(range(61, 32, -1))
-        assert migrate.up(env.owner) == list(range(33, 62))
-        assert migrate.APP_SCHEMA_VERSION == 61
+        assert upgraded == list(range(29, 63))
+        assert migrate.down(env.owner, 32) == list(range(62, 32, -1))
+        assert migrate.up(env.owner) == list(range(33, 63))
+        assert migrate.APP_SCHEMA_VERSION == 62
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             rows = c.execute(
@@ -101,6 +101,7 @@ def test_combined_upgrade_from_v28_to_v52_and_role_grants(pg: PgEnv) -> None:
                 (59, "r7_execution_closure"),
                 (60, "r8_idempotent_memory_commit"),
                 (61, "r9_extraction_idempotency_and_authority"),
+                (62, "r9_final_safety_hotfix"),
             ]
         # Verify least-privilege role connections succeed against the migrated schema.
         for role in ("api", "tool_gateway", "model_gateway", "runtime", "ops"):
