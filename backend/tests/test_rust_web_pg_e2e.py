@@ -1142,11 +1142,14 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                         return
                     await route.continue_()
 
-                # Open the R8 E2E Space first so its default channel does not consume fault-injector steps
+                # Open the R8 E2E Space first and scope fault injection exclusively to r8-live
                 await page.locator("#v8-space-list .v8-space-btn").first.click()
                 r8_live_btn = page.locator("#v8-channel-list .v8-channel-btn", has_text="r8-live")
                 await r8_live_btn.wait_for(timeout=15000)
-                await page.route("**/v1/ui/channels/*/stream*", _sse_fault_injector)
+                r8_live_channel_id = await r8_live_btn.get_attribute("data-channel-id")
+                assert r8_live_channel_id, "r8-live channel button missing data-channel-id"
+                r8_live_stream_pattern = f"**/v1/ui/channels/{r8_live_channel_id}/stream*"
+                await page.route(r8_live_stream_pattern, _sse_fault_injector)
                 # Trigger fresh SSE stream deterministically on r8-live
                 await r8_live_btn.click()
 
@@ -1166,7 +1169,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 # Verify duplicate/out-of-order chunk text was never duplicated into DOM
                 feed_text = await page.locator("#v8-message-list").inner_text()
                 assert "DUP-BAD-" not in feed_text
-                await page.unroute("**/v1/ui/channels/*/stream*")
+                await page.unroute(r8_live_stream_pattern)
 
                 # Mid-stream channel switch isolation: switch back to personal chat while old channel is inactive
                 await page.locator("#btn-home").click()
