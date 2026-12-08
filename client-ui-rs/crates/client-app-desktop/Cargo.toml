@@ -10,6 +10,7 @@ client-theme = { path = "../client-theme" }
 client-render-egui = { path = "../client-render-egui" }
 client-transport = { path = "../client-transport" }
 client-core = { path = "../client-core" }
+client-runtime = { path = "../client-runtime" }
 egui.workspace = true
 eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
@@ -23,5 +24,4 @@ serde_json.workspace = true
 
 [features]
 default = []
-allow-loopback-http = ["client-transport/allow-loopback-http"]
-
+allow-loopback-http = ["client-transport/allow-loopback-http", "client-runtime/allow-loopback-http"]
