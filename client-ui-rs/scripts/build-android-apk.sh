@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Build Android JNI shared libraries (`libclient_app_android.so` for arm64-v8a and x86_64)
-# via `cargo-ndk`, report exact byte sizes and SHA-256 digests, and optionally assemble
-# a debug APK when Gradle is available.
+# via `cargo-ndk`, assemble the debug APK via Gradle Wrapper (`./gradlew assembleDebug`),
+# and verify APK ABIs, AndroidManifest.xml, byte size, SHA-256, and signature status.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -24,8 +24,8 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --skip-apk       Skip Gradle assembleDebug even if Gradle is installed
-  --clean-jnilibs  Remove generated .so files after reporting sizes
+  --skip-apk       Skip Gradle assembleDebug even if Gradle Wrapper is present
+  --clean-jnilibs  Remove generated .so files after APK assembly and verification
   -h, --help       Show this help message
 EOF
 }
@@ -115,18 +115,90 @@ if [[ "${SKIP_APK}" -eq 0 ]]; then
   fi
 
   if [[ -n "${GRADLE_CMD}" ]]; then
+    # Ensure Gradle JVM has a readable CA truststore when the system JDK cacerts symlink is absent.
+    JAVA_CACERTS="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")/lib/security/cacerts"
+    if [[ ! -r "${JAVA_CACERTS}" && -r "/etc/ssl/certs/ca-certificates.crt" ]]; then
+      USER_TRUSTSTORE="${TMPDIR}/aiagent-gradle-cacerts.p12"
+      if [[ ! -f "${USER_TRUSTSTORE}" ]]; then
+        python3 - "${USER_TRUSTSTORE}" <<'PYTRUST'
+import os, subprocess, tempfile, sys
+truststore = sys.argv[1]
+java_code = r"""
+import java.io.*;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.util.Collection;
+public class MakeTrustStore {
+    public static void main(String[] args) throws Exception {
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        ks.load(null, "changeit".toCharArray());
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        try (InputStream in = new FileInputStream(args[0])) {
+            Collection<? extends Certificate> certs = cf.generateCertificates(in);
+            int i = 0;
+            for (Certificate c : certs) ks.setCertificateEntry("ca-" + (i++), c);
+        }
+        try (OutputStream out = new FileOutputStream(args[1])) {
+            ks.store(out, "changeit".toCharArray());
+        }
+    }
+}
+"""
+with tempfile.TemporaryDirectory() as td:
+    src_path = os.path.join(td, "MakeTrustStore.java")
+    with open(src_path, "w") as f:
+        f.write(java_code)
+    subprocess.run(["javac", src_path], check=True)
+    subprocess.run(["java", "-cp", td, "MakeTrustStore", "/etc/ssl/certs/ca-certificates.crt", truststore], check=True)
+PYTRUST
+      fi
+      export GRADLE_OPTS="${GRADLE_OPTS:-} -Djavax.net.ssl.trustStore=${USER_TRUSTSTORE} -Djavax.net.ssl.trustStorePassword=changeit -Djavax.net.ssl.trustStoreType=PKCS12"
+    fi
     echo "[build-android-apk] Running Gradle assembleDebug via ${GRADLE_CMD}..."
     (
       cd "${ANDROID_DIR}"
-      "${GRADLE_CMD}" assembleDebug
+      "${GRADLE_CMD}" --no-daemon assembleDebug
     )
     APK_PATH="${ANDROID_DIR}/app/build/outputs/apk/debug/app-debug.apk"
-    if [[ -f "${APK_PATH}" ]]; then
-      apk_bytes="$(wc -c < "${APK_PATH}" | tr -d '[:space:]')"
-      echo "[build-android-apk] Debug APK built: ${APK_PATH} (${apk_bytes} bytes, $(format_mib "${apk_bytes}"))"
+    if [[ ! -f "${APK_PATH}" ]]; then
+      echo "[build-android-apk] ERROR: Expected APK missing: ${APK_PATH}" >&2
+      exit 1
+    fi
+    apk_bytes="$(wc -c < "${APK_PATH}" | tr -d '[:space:]')"
+    apk_sha256="$(sha256_of "${APK_PATH}")"
+    echo "[build-android-apk] Debug APK built: ${APK_PATH}"
+    echo "  - Size   : ${apk_bytes} bytes ($(format_mib "${apk_bytes}"))"
+    echo "  - SHA-256: ${apk_sha256}"
+
+    echo "[build-android-apk] Verifying APK contents (ABIs + AndroidManifest.xml)..."
+    python3 - "${APK_PATH}" <<'PY'
+import sys, zipfile
+apk = sys.argv[1]
+required = [
+    "AndroidManifest.xml",
+    "lib/arm64-v8a/libclient_app_android.so",
+    "lib/x86_64/libclient_app_android.so",
+]
+with zipfile.ZipFile(apk, "r") as zf:
+    names = set(zf.namelist())
+    missing = [r for r in required if r not in names]
+    if missing:
+        print(f"[build-android-apk] ERROR: APK missing required entries: {missing}", file=sys.stderr)
+        sys.exit(1)
+    for r in required:
+        info = zf.getinfo(r)
+        print(f"  - APK entry OK: {r} ({info.file_size} bytes, compressed {info.compress_size} bytes)")
+PY
+
+    APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+    if [[ -x "${APKSIGNER}" ]]; then
+      echo "[build-android-apk] Verifying APK signature via apksigner..."
+      "${APKSIGNER}" verify --print-certs "${APK_PATH}"
     fi
   else
-    echo "[build-android-apk] Gradle / gradlew not installed in this environment; skipping APK assembly (native .so build succeeded)."
+    echo "[build-android-apk] ERROR: Neither ${ANDROID_DIR}/gradlew nor system gradle found." >&2
+    exit 1
   fi
 fi
 

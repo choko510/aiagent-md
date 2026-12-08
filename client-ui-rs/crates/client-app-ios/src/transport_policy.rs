@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(not(debug_assertions), not(test), feature = "allow-loopback-http"))]
+compile_error!(
+    "The `allow-loopback-http` feature is forbidden in release builds; iOS production builds must use HTTPS."
+);
+
 /// Custom WKURLSchemeHandler scheme used to serve Rust-authored local shell HTML.
 pub const IOS_APP_SCHEME: &str = "aiagent-app";
 
@@ -38,7 +43,7 @@ impl Default for IosKeychainContract {
     }
 }
 
-/// Validates and normalizes an HTTPS-only backend base URL.
+/// Validates and normalizes an HTTPS-only backend base URL (always strict HTTPS).
 ///
 /// Rejects plaintext `http://`, `ws://`, `file://`, `javascript:`, userinfo (`@`),
 /// query strings (`?`), fragments (`#`), whitespace, and control characters.
@@ -54,6 +59,24 @@ pub fn validate_https_origin(raw: &str) -> Result<String, String> {
     #[cfg(target_os = "ios")]
     {
         validate_https_origin_pure_rust(raw)
+    }
+}
+
+/// Validates a backend base URL for session initialization:
+/// strict HTTPS-only in default/release builds, allowing loopback `http://` strictly
+/// when the `allow-loopback-http` feature is enabled in debug/test builds.
+pub fn validate_session_origin(raw: &str) -> Result<String, String> {
+    #[cfg(all(not(target_os = "ios"), feature = "allow-loopback-http"))]
+    {
+        let origin = client_transport::ProductOrigin::parse_allowing_loopback_http(raw)
+            .map_err(|err| format!("invalid backend origin: {err}"))?;
+        let base_path = origin.base_path();
+        Ok(format!("{}{}", origin.origin(), base_path))
+    }
+
+    #[cfg(not(all(not(target_os = "ios"), feature = "allow-loopback-http")))]
+    {
+        validate_https_origin(raw)
     }
 }
 

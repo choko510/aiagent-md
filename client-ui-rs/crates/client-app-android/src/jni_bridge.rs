@@ -9,7 +9,8 @@ use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 
 use crate::{
     create_session, destroy_session, dispatch_json, get_status_json, on_lifecycle_background,
-    on_lifecycle_resume, render_shell_html, should_submit_on_enter, validate_origin_https_only,
+    on_lifecycle_resume, poll_events_json, render_shell_html, should_submit_on_enter,
+    validate_origin_https_only,
 };
 
 #[unsafe(no_mangle)]
@@ -34,6 +35,20 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDispatchJson<'ca
             let payload: String = action_json.try_to_string(env)?;
             let response = dispatch_json(handle as u64, &payload);
             JString::from_str(env, response)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativePollEventsJson<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let events = poll_events_json(handle as u64);
+            JString::from_str(env, events)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

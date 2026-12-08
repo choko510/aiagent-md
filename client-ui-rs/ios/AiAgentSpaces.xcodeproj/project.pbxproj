@@ -12,7 +12,7 @@
 		A10000030000000000000003 /* LocalSchemeHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000030000000000000003 /* LocalSchemeHandler.swift */; };
 		A10000040000000000000004 /* SpacesWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000040000000000000004 /* SpacesWebView.swift */; };
 		A10000050000000000000005 /* KeychainSecretStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000005 /* KeychainSecretStore.swift */; };
-		A10000060000000000000006 /* ClientAppIos.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000070000000000000007 /* ClientAppIos.xcframework */; };
+		A10000060000000000000006 /* ClientAppIosFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000070000000000000007 /* ClientAppIosFFI.xcframework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -22,7 +22,7 @@
 		A20000040000000000000004 /* SpacesWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpacesWebView.swift; sourceTree = "<group>"; };
 		A20000050000000000000005 /* KeychainSecretStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainSecretStore.swift; sourceTree = "<group>"; };
 		A20000060000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		A20000070000000000000007 /* ClientAppIos.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = ClientAppIos.xcframework; path = Frameworks/ClientAppIos.xcframework; sourceTree = "<group>"; };
+		A20000070000000000000007 /* ClientAppIosFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = ClientAppIosFFI.xcframework; path = Frameworks/ClientAppIosFFI.xcframework; sourceTree = "<group>"; };
 		A20000080000000000000008 /* AiAgentSpaces.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AiAgentSpaces.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -31,7 +31,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000060000000000000006 /* ClientAppIos.xcframework in Frameworks */,
+				A10000060000000000000006 /* ClientAppIosFFI.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -63,7 +63,7 @@
 		A40000030000000000000003 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
-				A20000070000000000000007 /* ClientAppIos.xcframework */,
+				A20000070000000000000007 /* ClientAppIosFFI.xcframework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -197,10 +197,18 @@
 					"$(PROJECT_DIR)/Frameworks",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../crates/client-app-ios/include",
+				);
 				INFOPLIST_FILE = AiAgentSpaces/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.aiagent.spaces.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -223,10 +231,18 @@
 					"$(PROJECT_DIR)/Frameworks",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../crates/client-app-ios/include",
+				);
 				INFOPLIST_FILE = AiAgentSpaces/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.aiagent.spaces.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";

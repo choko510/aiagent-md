@@ -3,8 +3,8 @@ package com.aiagent.spaces
 /**
  * Thin JNI declaration surface for `libclient_app_android.so`.
  *
- * All state management, security invariants, DOM rendering, and IME guards
- * live in the shared Rust core (`client-app-android`).
+ * All state management, security invariants, background transport workers, DOM rendering,
+ * and IME guards live in the shared Rust core (`client-app-android`).
  */
 object RustBridge {
     init {
@@ -16,6 +16,9 @@ object RustBridge {
 
     @JvmStatic
     external fun nativeDispatchJson(handle: Long, actionJson: String): String
+
+    @JvmStatic
+    external fun nativePollEventsJson(handle: Long): String
 
     @JvmStatic
     external fun nativeRenderShellHtml(handle: Long): String

@@ -95,6 +95,76 @@ pub unsafe extern "C" fn aiagent_ios_dispatch_json(
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_dispatch_json"))
 }
 
+/// Verifies Keychain-stored credentials against the real backend `GET /v1/auth/session` endpoint
+/// on the background transport worker.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+/// `bearer_token` and `csrf_token` may be `NULL` or valid NUL-terminated UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_verify_session(
+    session: *mut AiAgentIosSession,
+    bearer_token: *const c_char,
+    csrf_token: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees exclusive access to `session` and valid optional C strings.
+        let handle = unsafe { &mut *session };
+        let bearer = if bearer_token.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(bearer_token) }.to_str() {
+                Ok(s) => Some(s.to_owned()),
+                Err(_) => return json_error_ptr("bearer_token is not valid UTF-8"),
+            }
+        };
+        let csrf = if csrf_token.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(csrf_token) }.to_str() {
+                Ok(s) => Some(s.to_owned()),
+                Err(_) => return json_error_ptr("csrf_token is not valid UTF-8"),
+            }
+        };
+        let response = handle.inner.verify_session_with_server(bearer, None, csrf);
+        match serde_json::to_string(&response) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize response: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_verify_session"))
+}
+
+/// Polls pending asynchronous backend events from the background worker without blocking.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a valid pointer from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_poll_events_json(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees exclusive access to `session`.
+        let handle = unsafe { &mut *session };
+        let response = handle.inner.poll_events();
+        match serde_json::to_string(&response) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize poll response: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_poll_events_json"))
+}
+
 /// Renders the Rust-authored zero-React shell HTML document for `aiagent-app://`.
 ///
 /// The returned string must be freed with [`aiagent_ios_free_string`].
@@ -116,7 +186,7 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
     result.unwrap_or(ptr::null_mut())
 }
 
-/// Handles iOS `.background` transition: disconnects SSE & Observe WS, wipes Observe frames,
+/// Handles iOS `.background` transition: cancels SSE, disconnects Observe WS, wipes Observe frames,
 /// and marks re-authorization required on next resume.
 ///
 /// Returns a JSON lifecycle report that must be freed with [`aiagent_ios_free_string`].
@@ -142,7 +212,7 @@ pub unsafe extern "C" fn aiagent_ios_on_background(
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_on_background"))
 }
 
-/// Handles iOS `.active` resume transition: enforces re-authorization before reconnecting
+/// Handles iOS `.active` resume transition: enforces server re-verification before reconnecting
 /// SSE or Observe streams.
 ///
 /// Returns a JSON lifecycle report that must be freed with [`aiagent_ios_free_string`].
@@ -166,7 +236,7 @@ pub unsafe extern "C" fn aiagent_ios_on_resume(session: *mut AiAgentIosSession) 
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_on_resume"))
 }
 
-/// Destroys an iOS session handle and zeroizes all sensitive in-memory buffers.
+/// Destroys an iOS session handle, cancels SSE streams, and zeroizes all sensitive in-memory buffers.
 ///
 /// Safe to call with `NULL` (no-op).
 ///
@@ -181,6 +251,7 @@ pub unsafe extern "C" fn aiagent_ios_destroy_session(session: *mut AiAgentIosSes
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller transfers ownership back to Rust for destruction.
         let mut boxed = unsafe { Box::from_raw(session) };
+        boxed.inner.cancel_active_sse_stream();
         boxed.inner.app.browser_observe.wipe();
         drop(boxed);
     }));

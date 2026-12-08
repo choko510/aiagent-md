@@ -11,6 +11,7 @@ import WebKit
 /// - Safe area insets forwarded to Rust CSS custom properties
 /// - VoiceOver accessibility landmarks & labels
 /// - `UIDocumentPickerViewController` native iOS file attachment picking
+/// - Strict rejection of privileged auth/reauth/observe actions from WebView JS
 struct SpacesWebView: UIViewRepresentable {
     @ObservedObject var bridge: RustSessionBridge
     let safeAreaInsets: EdgeInsets
@@ -78,6 +79,35 @@ struct SpacesWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegate {
         static let bridgeHandlerName = "aiagentBridge"
 
+        /// Privileged actions that are strictly forbidden from untrusted WebView JS.
+        static let deniedPrivilegedActions: Set<String> = [
+            "reauthorize_session",
+            "authenticate_session",
+            "enable_observe",
+            "enable_observe_dev_override",
+            "acknowledge_reauth",
+            "login_succeeded",
+            "verify_session_with_server",
+            "login_with_token",
+        ]
+
+        /// Allowlisted UI actions permitted from WebView JS.
+        static let allowedWebActions: Set<String> = [
+            "select_space",
+            "select_channel",
+            "open_home",
+            "toggle_channel_drawer",
+            "set_channel_drawer",
+            "set_theme",
+            "update_draft",
+            "submit_draft",
+            "ime_composition_start",
+            "ime_composition_end",
+            "close_right_panel",
+            "load_workspace",
+            "fetch_messages",
+        ]
+
         let bridge: RustSessionBridge
         let onRequestReauth: () -> Void
         var schemeHandler: LocalSchemeHandler?
@@ -95,34 +125,28 @@ struct SpacesWebView: UIViewRepresentable {
             didReceive message: WKScriptMessage
         ) {
             guard message.name == Self.bridgeHandlerName,
-                  let body = message.body as? String else {
-                return
-            }
-
-            if let data = body.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let type = obj["type"] as? String {
-                if type == "open_document_picker" {
-                    presentDocumentPicker()
-                    return
-                }
-                if type == "request_native_reauth" {
-                    onRequestReauth()
-                    return
-                }
-            }
-
-            let allowedWebActions: Set<String> = [
-                "select_space", "select_channel", "open_home", "toggle_channel_drawer",
-                "set_theme", "set_draft", "submit_draft", "ime_composition"
-            ]
-            guard let data = body.data(using: .utf8),
+                  let body = message.body as? String,
+                  let data = body.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let actionType = obj["type"] as? String,
-                  allowedWebActions.contains(actionType) else {
+                  let actionType = obj["type"] as? String else {
                 return
             }
-            bridge.dispatchJSON(body)
+
+            if actionType == "open_document_picker" {
+                presentDocumentPicker()
+                return
+            }
+            if actionType == "request_native_reauth" {
+                onRequestReauth()
+                return
+            }
+
+            let lower = actionType.lowercased()
+            if Self.deniedPrivilegedActions.contains(lower) || !Self.allowedWebActions.contains(lower) {
+                return
+            }
+
+            bridge.dispatchJSONAsync(body)
         }
 
         private func presentDocumentPicker() {
