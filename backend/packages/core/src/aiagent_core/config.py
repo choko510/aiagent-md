@@ -159,9 +159,14 @@ def _is_valid_legacy_kvm_attestation(att: dict[str, object]) -> bool:
 
 def require_isolation(component: str) -> None:
     att = isolation_attestation()
+    explicit_mode = os.environ.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
     mode = deployment_mode()
     att_mode = str(att.get("mode") or "").strip().lower()
-    if mode == "kvm" or (att_mode == "kvm") or (not att_mode and any(k in att for k in REQUIRED_ATTESTATION)):
+    # Strict mode binding (P0-2): when AIAGENT_DEPLOYMENT_MODE=docker is explicitly set,
+    # NEVER downgrade to legacy KVM attestation.
+    if mode == "kvm" or (
+        not explicit_mode and (att_mode == "kvm" or (not att_mode and any(k in att for k in REQUIRED_ATTESTATION)))
+    ):
         require_production_safety(
             component, {f"isolation attestation: {k}": att.get(k) is True for k in REQUIRED_ATTESTATION}
         )
@@ -170,7 +175,9 @@ def require_isolation(component: str) -> None:
         return
 
     hmac_key = docker_attestation.load_attestation_hmac_key()
-    ok, failures = docker_attestation.validate_docker_attestation(att, hmac_key=hmac_key)
+    ok, failures = docker_attestation.validate_docker_attestation(
+        att, hmac_key=hmac_key, require_signature=(profile() == "production")
+    )
     checks = {f"docker isolation attestation: {k}": (k not in failures) for k in REQUIRED_DOCKER_ATTESTATION}
     for f in failures:
         if f not in REQUIRED_DOCKER_ATTESTATION:
@@ -260,13 +267,14 @@ def _is_valid_isolation_attestation(env: dict[str, str] | None = None) -> bool:
         return False
     if not isinstance(att, dict) or not att:
         return False
+    explicit_mode = e.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
     mode = deployment_mode(e)
     att_mode = str(att.get("mode") or "").strip().lower()
-    if att_mode == "docker":
+    if explicit_mode == "docker" or att_mode == "docker":
         if mode == "kvm":
             return False
         hmac_key = docker_attestation.load_attestation_hmac_key(e)
-        ok, _failures = docker_attestation.validate_docker_attestation(att, hmac_key=hmac_key)
+        ok, _failures = docker_attestation.validate_docker_attestation(att, hmac_key=hmac_key, require_signature=True)
         return ok
     return _is_valid_legacy_kvm_attestation(att)
 

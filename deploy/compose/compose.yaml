@@ -31,6 +31,7 @@ x-hardening: &hardening
     AIAGENT_HEALTH_HOST: 0.0.0.0
     AIAGENT_HEALTH_PORT: "9100"
     AIAGENT_ISOLATION_ATTESTATION_FILE: /run/aiagent/isolation.json
+    AIAGENT_ATTESTATION_HMAC_KEY_FILE: /run/secrets/attestation_hmac_key
   volumes:
     - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
   healthcheck:
@@ -90,6 +91,7 @@ secrets:
   receiver_token: {file: ./secrets/receiver_token}
   egress_model_token: {file: ./secrets/egress_model_token}
   egress_static_tokens: {file: ./secrets/egress_static_tokens}
+  attestation_hmac_key: {file: ./secrets/attestation_hmac_key}
 
 services:
   postgres:
@@ -157,7 +159,7 @@ services:
       model-gateway: {condition: service_healthy}
       tool-gateway: {condition: service_healthy}
     secrets: [api_dsn, api_model_rpc_key, api_tool_rpc_key, api_sentinel_rpc_key, browser_storage_keys,
-              notification_secret_keys, memory_tombstone_hmac_key, preview_attestation_key]
+              notification_secret_keys, memory_tombstone_hmac_key, preview_attestation_key, attestation_hmac_key]
     environment:
       <<: *env
       AIAGENT_API_DSN_FILE: /run/secrets/api_dsn
@@ -208,7 +210,7 @@ services:
     image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/migrate:${TAG:-dev}
     networks: [db]
     depends_on: {migrate: {condition: service_completed_successfully}}
-    secrets: [relay_dsn]
+    secrets: [relay_dsn, attestation_hmac_key]
     environment:
       <<: *env
       AIAGENT_RELAY_DSN_FILE: /run/secrets/relay_dsn
@@ -223,7 +225,7 @@ services:
       migrate: {condition: service_completed_successfully}
       model-gateway: {condition: service_healthy}
       tool-gateway: {condition: service_healthy}
-    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key]
+    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key, attestation_hmac_key]
     environment:
       <<: *env
       AIAGENT_RUNTIME_DSN_FILE: /run/secrets/runtime_dsn
@@ -244,7 +246,7 @@ services:
     depends_on: {migrate: {condition: service_completed_successfully}, sentinel: {condition: service_healthy}}
     secrets: [
       model_gateway_dsn, model_gateway_rpc_keys, context_artifact_keys, anthropic_api_key, egress_model_token,
-      memory_tombstone_hmac_key,
+      memory_tombstone_hmac_key, attestation_hmac_key,
     ]
     environment:
       <<: *env
@@ -274,7 +276,7 @@ services:
       sentinel: {condition: service_healthy}
     secrets: [tool_gateway_dsn, tool_gateway_rpc_keys, tool_sentinel_client_key, browser_storage_keys,
               sandbox_rpc_key, sandbox_grant_key, preview_capability_key, preview_attestation_key,
-              github_binding_tokens, receiver_token]
+              github_binding_tokens, receiver_token, attestation_hmac_key]
     environment:
       <<: *env
       AIAGENT_TOOL_GATEWAY_DSN_FILE: /run/secrets/tool_gateway_dsn
@@ -303,7 +305,7 @@ services:
     image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/sentinel:${TAG:-dev}
     networks: [db, rpc, egress]
     depends_on: {migrate: {condition: service_completed_successfully}}
-    secrets: [sentinel_dsn, sentinel_rpc_keys, sentinel_permit_key, egress_static_tokens]
+    secrets: [sentinel_dsn, sentinel_rpc_keys, sentinel_permit_key, egress_static_tokens, attestation_hmac_key]
     environment:
       <<: *env
       AIAGENT_SENTINEL_DSN_FILE: /run/secrets/sentinel_dsn

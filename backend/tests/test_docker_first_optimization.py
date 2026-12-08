@@ -124,7 +124,7 @@ def test_production_compose_and_overlays_preserve_security_and_features() -> Non
 
     # Core 2GB overlay must NOT disable Mem0, Browser Observe, Watch, or Event Ingestion
     core_2g = (REPO_ROOT / "deploy" / "compose" / "compose.core-2g.yaml").read_text(encoding="utf-8")
-    assert "AIAGENT_MEMORY_SEMANTIC_ENABLED: \"0\"" not in core_2g
-    assert "AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED: \"0\"" not in core_2g
-    assert "AIAGENT_WATCH_AUTO_DISPATCH_ENABLED: \"0\"" not in core_2g
-    assert "AIAGENT_EVENT_INGESTION_AUTO_WORKER: \"0\"" not in core_2g
+    assert 'AIAGENT_MEMORY_SEMANTIC_ENABLED: "0"' not in core_2g
+    assert 'AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED: "0"' not in core_2g
+    assert 'AIAGENT_WATCH_AUTO_DISPATCH_ENABLED: "0"' not in core_2g
+    assert 'AIAGENT_EVENT_INGESTION_AUTO_WORKER: "0"' not in core_2g

@@ -1924,23 +1924,43 @@ def main(argv: list[str] | None = None) -> int:
                     "targetPath": str(args.out or paths.isolation_file),
                 }
             else:
+                target = args.out or paths.isolation_file
+                if target.is_dir():
+                    raise OpsError(
+                        f"attestation path {target} is a directory (remove it and pre-create an empty file before compose up)"
+                    )
                 containers, internal_nets = docker_attestation.inspect_running_compose_project(
                     args.project, compose_files=(paths.compose_file,)
+                )
+                probes = docker_attestation.probe_live_compose_isolation(
+                    args.project,
+                    containers=containers,
+                    internal_networks=internal_nets,
+                    compose_files=(paths.compose_file,),
                 )
                 att = docker_attestation.evaluate_container_posture(
                     containers,
                     internal_networks=internal_nets,
-                    direct_egress_blocked=bool(internal_nets),
-                    rpc_authenticated=True,
-                    landlock_enforced=True,
-                    cgroup_enforced=True,
-                    workspace_isolated=True,
+                    direct_egress_blocked=probes["direct_egress_blocked"],
+                    rpc_authenticated=probes["rpc_authenticated"],
+                    landlock_enforced=probes["landlock_enforced"],
+                    cgroup_enforced=probes["cgroup_enforced"],
+                    workspace_isolated=probes["workspace_isolated"],
                 )
                 hmac_key = docker_attestation.load_attestation_hmac_key()
-                if hmac_key is not None:
+                if hmac_key is None:
+                    key_candidate = paths.secrets_dir / "attestation_hmac_key"
+                    if key_candidate.is_file():
+                        raw_k = key_candidate.read_text(encoding="utf-8").strip()
+                        try:
+                            hmac_key = bytes.fromhex(raw_k)
+                        except ValueError:
+                            hmac_key = raw_k.encode("utf-8")
+                if hmac_key is not None and len(hmac_key) >= 32:
                     att = docker_attestation.sign_docker_attestation(att, hmac_key)
-                ok, failures = docker_attestation.validate_docker_attestation(att, hmac_key=hmac_key)
-                target = args.out or paths.isolation_file
+                ok, failures = docker_attestation.validate_docker_attestation(
+                    att, hmac_key=hmac_key, require_signature=True
+                )
                 if ok:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(json.dumps(att, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1954,11 +1974,23 @@ def main(argv: list[str] | None = None) -> int:
                 stop_services(paths, profile=prof, project=args.project, drain_seconds=DEFAULT_DRAIN_SECONDS)
                 out = start_services(paths, profile=prof, project=args.project, owner_dsn=dsn, wait=True)
         elif args.cmd == "logs":
-            cmd = ["docker", "compose", "-p", args.project, "-f", str(paths.compose_file), "logs", f"--tail={args.tail}"]
+            cmd = [
+                "docker",
+                "compose",
+                "-p",
+                args.project,
+                "-f",
+                str(paths.compose_file),
+                "logs",
+                f"--tail={args.tail}",
+            ]
             if args.service:
                 cmd.append(args.service)
             res = _run_cmd(cmd, timeout=30)
-            out = {"kind": "ops_logs", "returncode": res.returncode, "output": res.stdout[-8000:]}
+            redacted = _SENSITIVE_DSN_RE.sub("postgresql://<redacted>@", res.stdout[-8000:])
+            for marker in _SECRET_SUBSTRINGS:
+                redacted = redacted.replace(marker, "<redacted>")
+            out = {"kind": "ops_logs", "returncode": res.returncode, "output": redacted}
             if res.returncode != 0:
                 exit_code = 2
         elif args.cmd == "update":

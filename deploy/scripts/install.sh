@@ -84,6 +84,19 @@ else
   echo "[aiagent-install] preserving existing $COMPOSE_DIR/egress.json"
 fi
 
+# 2b. Pre-create isolation.json as a regular file so Docker never bind-mounts it as a directory (P1-5)
+if [ -d "$COMPOSE_DIR/isolation.json" ]; then
+  echo "[aiagent-install] ERROR: $COMPOSE_DIR/isolation.json is a directory. Remove it and re-run." >&2
+  exit 1
+fi
+if [ ! -f "$COMPOSE_DIR/isolation.json" ]; then
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[aiagent-install] [dry-run] would pre-create regular file $COMPOSE_DIR/isolation.json"
+  else
+    printf '{}\n' > "$COMPOSE_DIR/isolation.json"
+  fi
+fi
+
 # 3. Validate compose configuration
 echo "[aiagent-install] validating compose configuration..."
 docker compose -f "$COMPOSE_DIR/compose.yaml" -f "$OVERLAY" config --quiet

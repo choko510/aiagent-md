@@ -40,7 +40,9 @@ def test_platform_doctor_returns_valid_schema_and_detects_world_readable_secrets
 
 def test_ops_cli_new_docker_first_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # 1. platform-doctor --json
-    rc = ops.main(["platform-doctor", "--secrets-dir", str(tmp_path), "--port", "59992", "--min-disk-gb", "0.1", "--json"])
+    rc = ops.main(
+        ["platform-doctor", "--secrets-dir", str(tmp_path), "--port", "59992", "--min-disk-gb", "0.1", "--json"]
+    )
     assert rc in (0, 2)  # 2 when docker CLI absent in sandbox
     payload = json.loads(capsys.readouterr().out)
     assert payload["schemaVersion"] == "1.0"
@@ -73,7 +75,7 @@ def test_ops_cli_new_docker_first_subcommands(tmp_path: Path, capsys: pytest.Cap
     assert uni_out["dataProtected"] is True and uni_out["purgeData"] is False
 
 
-def test_ops_verify_attestation_file_supports_docker_mode(tmp_path: Path) -> None:
+def test_ops_verify_attestation_file_supports_docker_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     containers = [
         docker_attestation.ContainerInspection(
             service=svc,
@@ -112,5 +114,8 @@ def test_ops_verify_attestation_file_supports_docker_mode(tmp_path: Path) -> Non
     att_file = tmp_path / "isolation.json"
     att_file.write_text(json.dumps(signed), encoding="utf-8")
 
+    key_file = tmp_path / "att.key"
+    key_file.write_text(key.hex(), encoding="utf-8")
+    monkeypatch.setenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", str(key_file))
     res = ops.verify_attestation_file(att_file)
     assert res["status"] == "VERIFIED" and res["mode"] == "docker" and res["complete"] is True

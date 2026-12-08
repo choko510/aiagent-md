@@ -1,12 +1,12 @@
 """Real-environment Docker Isolation Attestation (D1-C, D2-B, D2-C).
 
-Unlike a self-declared JSON flag file, this module verifies actual running Docker containers,
-networks, mounts, security options, capabilities, and secret separation via Docker inspection
-and network/hardening probes, then signs the resulting attestation payload with HMAC-SHA256
-and binds it to live container IDs/digests and an expiration window.
+Verifies actual running Docker containers, networks, mounts, security options, capabilities,
+secret separation, direct-egress blocking, Landlock, cgroup v2, and isolated workspace mounts
+via live Docker inspection and container probes, then signs the attestation with HMAC-SHA256
+bound to live container IDs/digests and an expiration window.
 
 In production (`AIAGENT_PROFILE=production`, `AIAGENT_DEPLOYMENT_MODE=docker`), services fail
-closed unless a valid, unexpired, complete Docker isolation attestation is present.
+closed unless a valid, HMAC-signed, unexpired, complete Docker isolation attestation is present.
 """
 
 from __future__ import annotations
@@ -54,6 +54,10 @@ CONTROL_SERVICES: tuple[str, ...] = (
 
 UNTRUSTED_SERVICES: tuple[str, ...] = ("cell",)
 
+ALLOWED_CELL_CAPS: frozenset[str] = frozenset({"SETUID", "SETGID", "SYS_ADMIN", "CHOWN", "KILL"})
+
+FORBIDDEN_HOST_MOUNTS: frozenset[str] = frozenset({"/", "/etc", "/var/run", "/run"})
+
 FORBIDDEN_UNTRUSTED_SECRETS: frozenset[str] = frozenset(
     {
         "pg_superuser_password",
@@ -75,6 +79,7 @@ FORBIDDEN_UNTRUSTED_SECRETS: frozenset[str] = frozenset(
         "browser_storage_keys",
         "notification_secret_keys",
         "memory_tombstone_hmac_key",
+        "attestation_hmac_key",
     }
 )
 
@@ -118,8 +123,9 @@ def validate_docker_attestation(
     *,
     now: datetime | None = None,
     hmac_key: bytes | None = None,
+    require_signature: bool = True,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Validate a Docker isolation attestation dict. Returns (ok, missing_or_failed_reasons)."""
+    """Validate a Docker isolation attestation dict. Fails closed on missing/invalid HMAC signature by default."""
     if not isinstance(att, dict) or not att:
         return False, ("attestation_missing",)
     if att.get("mode") != "docker":
@@ -149,7 +155,12 @@ def validate_docker_attestation(
     if not isinstance(digests, dict) or not digests:
         failures.append("container_digests_missing")
 
-    if hmac_key is not None and not verify_docker_attestation_signature(att, hmac_key):
+    if require_signature:
+        if hmac_key is None:
+            failures.append("attestation_hmac_key_missing")
+        elif not verify_docker_attestation_signature(att, hmac_key):
+            failures.append("signature_invalid")
+    elif hmac_key is not None and not verify_docker_attestation_signature(att, hmac_key):
         failures.append("signature_invalid")
 
     return len(failures) == 0, tuple(failures)
@@ -176,6 +187,21 @@ class ContainerInspection:
     pids_limit: int
 
 
+def _has_no_new_privileges_true(security_opt: tuple[str, ...]) -> bool:
+    for opt in security_opt:
+        norm = opt.strip().lower().replace("=", ":")
+        if norm in ("no-new-privileges", "no-new-privileges:true"):
+            return True
+    return False
+
+
+def _mount_is_forbidden(mount_src: str) -> bool:
+    norm = mount_src.strip().rstrip("/") or "/"
+    if "docker.sock" in norm.lower():
+        return True
+    return norm in FORBIDDEN_HOST_MOUNTS
+
+
 def evaluate_container_posture(
     containers: list[ContainerInspection],
     *,
@@ -191,42 +217,48 @@ def evaluate_container_posture(
 ) -> dict[str, Any]:
     """Derive a real-environment Docker isolation attestation from inspected container metadata."""
     by_svc = {c.service: c for c in containers}
+    all_control_present = all(s in by_svc for s in CONTROL_SERVICES)
+    all_untrusted_present = all(s in by_svc for s in UNTRUSTED_SERVICES)
     present_control = [by_svc[s] for s in CONTROL_SERVICES if s in by_svc]
     present_untrusted = [by_svc[s] for s in UNTRUSTED_SERVICES if s in by_svc]
     all_checked = present_control + present_untrusted
 
-    non_root_ok = bool(present_control) and all(
-        c.user not in ("", "0", "root", "0:0") for c in present_control
+    non_root_ok = all_control_present and all(c.user not in ("", "0", "root", "0:0") for c in present_control)
+    cap_drop_control_ok = all_control_present and all(
+        any(cap.upper() == "ALL" for cap in c.cap_drop) and not c.cap_add for c in present_control
     )
-    cap_drop_ok = bool(all_checked) and all(
-        any(cap.upper() == "ALL" for cap in c.cap_drop) for c in all_checked
+    cap_drop_untrusted_ok = all_untrusted_present and all(
+        any(cap.upper() == "ALL" for cap in c.cap_drop) and {cap.upper() for cap in c.cap_add} <= ALLOWED_CELL_CAPS
+        for c in present_untrusted
     )
-    no_new_priv_ok = bool(present_control) and all(
-        any("no-new-privileges" in opt for opt in c.security_opt) for c in present_control
+    cap_drop_ok = cap_drop_control_ok and cap_drop_untrusted_ok
+
+    no_new_priv_ok = all_control_present and all(_has_no_new_privileges_true(c.security_opt) for c in present_control)
+    rofs_ok = all_control_present and all_untrusted_present and all(c.read_only_rootfs for c in all_checked)
+    no_priv_ok = (
+        all_control_present
+        and all_untrusted_present
+        and all(
+            not c.privileged and c.pid_mode != "host" and c.ipc_mode != "host" and c.network_mode != "host"
+            for c in all_checked
+        )
     )
-    rofs_ok = bool(all_checked) and all(c.read_only_rootfs for c in all_checked)
-    no_priv_ok = bool(all_checked) and all(
-        not c.privileged
-        and c.pid_mode != "host"
-        and c.ipc_mode != "host"
-        and c.network_mode != "host"
-        for c in all_checked
+    no_sock_ok = (
+        all_control_present
+        and all_untrusted_present
+        and all(not any(_mount_is_forbidden(m) for m in c.mounts) for c in all_checked)
     )
-    no_sock_ok = bool(all_checked) and all(
-        not any("docker.sock" in m or m in ("/", "/etc", "/var/run") for m in c.mounts)
-        for c in all_checked
+    secret_sep_ok = (
+        all_control_present
+        and all_untrusted_present
+        and all(not (set(c.secrets) & FORBIDDEN_UNTRUSTED_SECRETS) for c in present_untrusted)
     )
-    secret_sep_ok = bool(all_checked) and all(
-        not (set(c.secrets) & FORBIDDEN_UNTRUSTED_SECRETS) for c in present_untrusted
-    )
-    # API must not hold sandbox keys
     api_c = by_svc.get("api")
     if api_c is not None and ({"sandbox_rpc_key", "sandbox_grant_key", "anthropic_api_key"} & set(api_c.secrets)):
         secret_sep_ok = False
 
-    # Network checks: only sentinel may attach to egress network; control/cell use internal networks
-    sentinel_only_egress = True
-    internal_net_ok = bool(internal_networks)
+    sentinel_only_egress = all_control_present and all_untrusted_present
+    internal_net_ok = bool(internal_networks) and all_control_present and all_untrusted_present
     for c in all_checked:
         for net in c.networks:
             is_egress_net = net == "egress" or net.endswith("_egress")
@@ -235,13 +267,16 @@ def evaluate_container_posture(
             if c.service == "cell" and net not in internal_networks:
                 internal_net_ok = False
 
-    # Seccomp check: no unconfined seccomp in production
-    seccomp_ok = bool(all_checked) and all(
-        not any("seccomp=unconfined" in opt or "seccomp:unconfined" in opt for opt in c.security_opt)
-        for c in all_checked
+    seccomp_ok = (
+        all_control_present
+        and all_untrusted_present
+        and all(
+            not any("seccomp=unconfined" in opt or "seccomp:unconfined" in opt for opt in c.security_opt)
+            for c in all_checked
+        )
     )
 
-    sandbox_limits_ok = bool(present_untrusted) and all(
+    sandbox_limits_ok = all_untrusted_present and all(
         c.memory_limit > 0 and c.pids_limit > 0 for c in present_untrusted
     )
 
@@ -270,6 +305,91 @@ def evaluate_container_posture(
         "docker_seccomp_enforced": seccomp_ok,
         "docker_landlock_enforced": bool(landlock_enforced),
         "docker_cgroup_enforced": bool(cgroup_enforced),
+    }
+
+
+def probe_live_compose_isolation(
+    project: str,
+    *,
+    containers: list[ContainerInspection],
+    internal_networks: set[str],
+    compose_files: tuple[Path, ...] = (),
+    docker_bin: str | None = None,
+) -> dict[str, bool]:
+    """Execute live probes inside the running Compose project rather than assuming booleans."""
+    exe = docker_bin or shutil.which("docker")
+    if not exe:
+        return {
+            "direct_egress_blocked": False,
+            "rpc_authenticated": False,
+            "landlock_enforced": False,
+            "cgroup_enforced": False,
+            "workspace_isolated": False,
+        }
+
+    by_svc = {c.service: c for c in containers}
+    base_cmd = [exe, "compose", "-p", project]
+    for cf in compose_files:
+        base_cmd.extend(["-f", str(cf)])
+
+    # 1. Verify RPC auth secrets are mounted on control & cell services
+    rpc_ok = (
+        "api" in by_svc
+        and "model-gateway" in by_svc
+        and "tool-gateway" in by_svc
+        and "cell" in by_svc
+        and "sandbox_rpc_key" in by_svc["cell"].secrets
+        and "sandbox_grant_key" in by_svc["cell"].secrets
+        and "model_gateway_rpc_keys" in by_svc["model-gateway"].secrets
+        and "tool_gateway_rpc_keys" in by_svc["tool-gateway"].secrets
+    )
+
+    # 2. Live probe inside `cell` for direct egress blocking, Landlock, cgroup v2, and isolated workspace
+    probe_script = (
+        "import json, os, platform, socket\n"
+        "def tcp_blocked():\n"
+        "  try:\n"
+        "    socket.create_connection(('1.1.1.1', 443), timeout=3).close(); return False\n"
+        "  except OSError: return True\n"
+        "def dns_blocked():\n"
+        "  try:\n"
+        "    socket.getaddrinfo('example.com', 443); return False\n"
+        "  except OSError: return True\n"
+        "lsm = ''\n"
+        "try: lsm = open('/sys/kernel/security/lsm').read()\n"
+        "except OSError: pass\n"
+        "rel = platform.release().split('-')[0].split('.')\n"
+        "ll = ('landlock' in lsm) or (len(rel) >= 2 and int(rel[0]) >= 5 and (int(rel[0]) > 5 or int(rel[1]) >= 13))\n"
+        "cg = os.path.exists('/sys/fs/cgroup/cgroup.controllers')\n"
+        "ws = os.path.isdir('/var/lib/aiagent/cells') and not os.path.exists('/var/run/docker.sock')\n"
+        "print(json.dumps({'egress_blocked': tcp_blocked() and dns_blocked(), 'landlock': ll, 'cgroup': cg, 'ws': ws}))\n"
+    )
+    probe_res = subprocess.run(  # noqa: S603
+        [*base_cmd, "exec", "-T", "cell", "python", "-c", probe_script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if probe_res.returncode != 0:
+        return {
+            "direct_egress_blocked": False,
+            "rpc_authenticated": rpc_ok,
+            "landlock_enforced": False,
+            "cgroup_enforced": False,
+            "workspace_isolated": False,
+        }
+    try:
+        pdata = json.loads(probe_res.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        pdata = {}
+
+    return {
+        "direct_egress_blocked": bool(pdata.get("egress_blocked")) and bool(internal_networks),
+        "rpc_authenticated": rpc_ok,
+        "landlock_enforced": bool(pdata.get("landlock")),
+        "cgroup_enforced": bool(pdata.get("cgroup")),
+        "workspace_isolated": bool(pdata.get("ws")),
     }
 
 

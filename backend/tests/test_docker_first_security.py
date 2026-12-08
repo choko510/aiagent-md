@@ -111,40 +111,60 @@ def test_docker_attestation_rejects_security_violations() -> None:
     bad_sock = list(base)
     bad_sock[-1] = replace(bad_sock[-1], mounts=("/var/run/docker.sock",))
     att = docker_attestation.evaluate_container_posture(
-        bad_sock, internal_networks=internal, direct_egress_blocked=True, rpc_authenticated=True,
-        landlock_enforced=True, cgroup_enforced=True, workspace_isolated=True,
+        bad_sock,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
     )
-    ok, failures = docker_attestation.validate_docker_attestation(att)
+    ok, failures = docker_attestation.validate_docker_attestation(att, require_signature=False)
     assert ok is False and "docker_no_docker_socket" in failures
 
     # 2. Unconfined seccomp on cell
     bad_seccomp = list(base)
     bad_seccomp[-1] = replace(bad_seccomp[-1], security_opt=("seccomp=unconfined",))
     att2 = docker_attestation.evaluate_container_posture(
-        bad_seccomp, internal_networks=internal, direct_egress_blocked=True, rpc_authenticated=True,
-        landlock_enforced=True, cgroup_enforced=True, workspace_isolated=True,
+        bad_seccomp,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
     )
-    ok2, failures2 = docker_attestation.validate_docker_attestation(att2)
+    ok2, failures2 = docker_attestation.validate_docker_attestation(att2, require_signature=False)
     assert ok2 is False and "docker_seccomp_enforced" in failures2
 
     # 3. Forbidden DB/provider secret mounted into untrusted cell
     bad_sec = list(base)
     bad_sec[-1] = replace(bad_sec[-1], secrets=("sandbox_rpc_key", "anthropic_api_key"))
     att3 = docker_attestation.evaluate_container_posture(
-        bad_sec, internal_networks=internal, direct_egress_blocked=True, rpc_authenticated=True,
-        landlock_enforced=True, cgroup_enforced=True, workspace_isolated=True,
+        bad_sec,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
     )
-    ok3, failures3 = docker_attestation.validate_docker_attestation(att3)
+    ok3, failures3 = docker_attestation.validate_docker_attestation(att3, require_signature=False)
     assert ok3 is False and "docker_secret_separation" in failures3
 
     # 4. Non-sentinel service attached to egress network
     bad_egress = list(base)
     bad_egress[0] = replace(bad_egress[0], networks=("aiagent_db", "aiagent_egress"))
     att4 = docker_attestation.evaluate_container_posture(
-        bad_egress, internal_networks=internal, direct_egress_blocked=True, rpc_authenticated=True,
-        landlock_enforced=True, cgroup_enforced=True, workspace_isolated=True,
+        bad_egress,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
     )
-    ok4, failures4 = docker_attestation.validate_docker_attestation(att4)
+    ok4, failures4 = docker_attestation.validate_docker_attestation(att4, require_signature=False)
     assert ok4 is False and "egress_only_via_sentinel" in failures4
 
 
@@ -245,3 +265,111 @@ def test_sandbox_lifecycle_isolation_backpressure_and_orphan_cleanup(tmp_path: P
     mgr.release("ex-2")
     summary = mgr.health_summary()
     assert summary["idle"] is True and summary["totalAdmitted"] == 2 and summary["totalRejected"] == 1
+
+
+def test_p0_unsigned_attestation_and_kvm_downgrade_rejected_in_docker_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # P0-1: unsigned Docker attestation fails closed in production
+    containers = _make_healthy_containers()
+    att = docker_attestation.evaluate_container_posture(
+        containers,
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    ok_unsigned, fail_unsigned = docker_attestation.validate_docker_attestation(
+        att, hmac_key=None, require_signature=True
+    )
+    assert ok_unsigned is False and "attestation_hmac_key_missing" in fail_unsigned
+
+    att_file = tmp_path / "isolation.json"
+    att_file.write_text(json.dumps(att), encoding="utf-8")
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_MODE", "docker")
+    monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
+    monkeypatch.delenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", raising=False)
+    with pytest.raises(config.ConfigError, match="attestation_hmac_key_missing"):
+        config.require_isolation("api")
+
+    # P0-2: legacy 4-key KVM attestation MUST NOT satisfy AIAGENT_DEPLOYMENT_MODE=docker
+    legacy_kvm = {k: True for k in config.REQUIRED_ATTESTATION}
+    att_file.write_text(json.dumps(legacy_kvm), encoding="utf-8")
+    with pytest.raises(config.ConfigError, match="mode_not_docker"):
+        config.require_isolation("api")
+
+
+def test_p1_strict_container_posture_checks() -> None:
+    base = _make_healthy_containers()
+    internal = {"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"}
+    key = secrets.token_bytes(32)
+
+    # no-new-privileges:false must fail
+    bad_nnp = list(base)
+    bad_nnp[0] = replace(bad_nnp[0], security_opt=("no-new-privileges:false",))
+    att = docker_attestation.evaluate_container_posture(
+        bad_nnp,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    ok, failures = docker_attestation.validate_docker_attestation(
+        docker_attestation.sign_docker_attestation(att, key), hmac_key=key
+    )
+    assert ok is False and "docker_no_new_privileges" in failures
+
+    # Extra cap_add on control service must fail
+    bad_cap = list(base)
+    bad_cap[0] = replace(bad_cap[0], cap_add=("NET_ADMIN",))
+    att2 = docker_attestation.evaluate_container_posture(
+        bad_cap,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    ok2, failures2 = docker_attestation.validate_docker_attestation(
+        docker_attestation.sign_docker_attestation(att2, key), hmac_key=key
+    )
+    assert ok2 is False and "docker_cap_drop_all" in failures2
+
+    # Missing mandatory control service (drop sentinel) must fail
+    missing_svc = [c for c in base if c.service != "sentinel"]
+    att3 = docker_attestation.evaluate_container_posture(
+        missing_svc,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    ok3, failures3 = docker_attestation.validate_docker_attestation(
+        docker_attestation.sign_docker_attestation(att3, key), hmac_key=key
+    )
+    assert ok3 is False and "docker_non_root_services" in failures3
+
+    # /run host mount must fail
+    bad_mnt = list(base)
+    bad_mnt[-1] = replace(bad_mnt[-1], mounts=("/run/",))
+    att4 = docker_attestation.evaluate_container_posture(
+        bad_mnt,
+        internal_networks=internal,
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    ok4, failures4 = docker_attestation.validate_docker_attestation(
+        docker_attestation.sign_docker_attestation(att4, key), hmac_key=key
+    )
+    assert ok4 is False and "docker_no_docker_socket" in failures4

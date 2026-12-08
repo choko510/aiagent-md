@@ -8,12 +8,28 @@
 # - Preserves PostgreSQL durability (`fsync=on`, `synchronous_commit=on`) and all security boundaries.
 services:
   postgres:
-    environment:
-      PG_SHARED_BUFFERS: 64MB
-      PG_WORK_MEM: 2MB
-      PG_MAINTENANCE_WORK_MEM: 32MB
-      PG_EFFECTIVE_CACHE_SIZE: 256MB
-      PG_MAX_CONNECTIONS: "35"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - max_connections=35
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - idle_in_transaction_session_timeout=60000
+      - -c
+      - autovacuum=on
+      - -c
+      - fsync=on
+      - -c
+      - synchronous_commit=on
     shm_size: 64m
     deploy:
       resources:

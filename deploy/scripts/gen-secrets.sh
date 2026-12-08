@@ -68,7 +68,7 @@ API_SENTINEL=$(r)
 w sentinel_rpc_keys "tool_gateway=$TS,api=$API_SENTINEL"; w tool_sentinel_client_key "$TS"; w api_sentinel_rpc_key "$API_SENTINEL"
 EM=$(r); w egress_model_token "$EM"; w egress_static_tokens "model_gateway=$EM"
 w sentinel_permit_key "$(r)"; w sandbox_rpc_key "$(r)"; w sandbox_grant_key "$(r)"; w receiver_token "$(r)"
-w preview_capability_key "$(r)"; w preview_attestation_key "$(r)"
+w preview_capability_key "$(r)"; w preview_attestation_key "$(r)"; w attestation_hmac_key "$(r)"
 [ -f "$D/github_binding_tokens" ] || w github_binding_tokens "{}"
 [ -f "$D/anthropic_api_key" ] || w anthropic_api_key ""
 [ -f "$D/openai_api_key" ] || w openai_api_key ""

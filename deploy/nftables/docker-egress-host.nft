@@ -1,5 +1,6 @@
 #!/usr/sbin/nft -f
 # Host-level nftables enforcement for Docker-first production deployments (D2-C).
+# Idempotent: flushes table before loading rules so repeated `nft -f` runs never duplicate entries.
 #
 # Defense-in-depth alongside Docker `internal: true` networks:
 # - Blocks all forwarded egress from internal/untrusted Docker bridges (br-aiagent-sbx, br-aiagent-rpc, br-aiagent-db).
@@ -7,6 +8,9 @@
 # - Allows outbound Internet ONLY from br-aiagent-eg (the Sentinel container's egress bridge).
 #
 # Apply on Linux hosts with: sudo nft -f deploy/nftables/docker-egress-host.nft
+
+table inet aiagent_docker_guard
+flush table inet aiagent_docker_guard
 
 table inet aiagent_docker_guard {
   chain forward {

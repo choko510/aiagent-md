@@ -157,7 +157,9 @@ def run_platform_doctor(
         )
     elif sys_name == "Windows":
         os_status = "SUPPORTED_WITH_LIMITATIONS"
-        os_detail = f"Windows ({arch}) — requires WSL2 or Docker Desktop Linux Containers (native Windows backend unsupported)"
+        os_detail = (
+            f"Windows ({arch}) — requires WSL2 or Docker Desktop Linux Containers (native Windows backend unsupported)"
+        )
         os_rem = "Use deploy/scripts/install.ps1 with WSL2 / Docker Desktop in Linux Container mode"
     elif sys_name == "Darwin":
         os_status = "SUPPORTED_WITH_LIMITATIONS"

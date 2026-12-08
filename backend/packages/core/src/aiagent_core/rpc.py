@@ -225,7 +225,9 @@ class RpcServer:
                                 else {"type": "result", "data": {k: v for k, v in item.items() if k != "__final__"}}
                             )
                             writer.write(
-                                _encode_bounded_frame(sign_response(key, nonce, frame), max_bytes=self.max_response_bytes)
+                                _encode_bounded_frame(
+                                    sign_response(key, nonce, frame), max_bytes=self.max_response_bytes
+                                )
                             )
                             await writer.drain()
                 else:

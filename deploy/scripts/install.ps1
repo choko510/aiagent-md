@@ -109,6 +109,14 @@ switch ($Action) {
             Write-Host "[aiagent-win] Created $egressPath"
         }
 
+        $isoPath = Join-Path $ComposeDir "isolation.json"
+        if (Test-Path $isoPath -PathType Container) {
+            throw "$isoPath is a directory. Remove it before running install."
+        }
+        if (-not (Test-Path $isoPath) -and -not $DryRun) {
+            Set-Content -Path $isoPath -Value "{}" -Encoding utf8
+        }
+
         & docker @ctxArgs @composeArgs config --quiet
         if (-not $DryRun) {
             & docker @ctxArgs @composeArgs up -d
