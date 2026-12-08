@@ -275,6 +275,13 @@ pub struct WebAppStatusSnapshot {
     pub closure_forget_count: usize,
     pub dom_patches_applied: usize,
     pub dom_root_rebuilds: usize,
+    pub active_object_url_count: usize,
+    pub sse_reconnect_count: u64,
+    pub sse_resync_count: u64,
+    pub sse_last_event_id: Option<String>,
+    pub studio_release_count: usize,
+    pub selected_artifact_id: Option<String>,
+    pub last_notice: Option<String>,
 }
 
 /// Host & WASM shared controller for the Spaces V8 Rust/WASM DOM Web App.
@@ -300,6 +307,12 @@ pub struct WebAppController {
     pub new_space_form_open: bool,
     pub new_channel_form_open: bool,
     pub last_notice: Option<String>,
+    pub selected_artifact_id: Option<String>,
+    pub studio_releases: Vec<client_core::StudioReleaseRecord>,
+    pub studio_last_proposal: Option<String>,
+    pub sse_reconnect_count: u64,
+    pub sse_resync_count: u64,
+    pub sse_last_status: Option<u16>,
 }
 
 impl Default for WebAppController {
@@ -341,6 +354,12 @@ impl WebAppController {
             new_space_form_open: false,
             new_channel_form_open: false,
             last_notice: None,
+            selected_artifact_id: None,
+            studio_releases: Vec::new(),
+            studio_last_proposal: None,
+            sse_reconnect_count: 0,
+            sse_resync_count: 0,
+            sse_last_status: None,
         }
     }
 
@@ -348,6 +367,24 @@ impl WebAppController {
     #[must_use]
     pub fn csrf_token_str(&self) -> Option<&str> {
         self.state.session.csrf_token.as_ref().map(|s| s.expose())
+    }
+
+    /// Purges all principal-scoped controller caches and returns Object URLs that must be revoked.
+    pub fn purge_ephemeral_ui_state(&mut self) -> Vec<String> {
+        let urls = self.object_urls.drain_for_revoke();
+        self.active_workspace_label.clear();
+        self.available_models.clear();
+        self.new_space_form_open = false;
+        self.new_channel_form_open = false;
+        self.selected_artifact_id = None;
+        self.studio_releases.clear();
+        self.studio_last_proposal = None;
+        self.sse = BrowserSseAdapter::default();
+        self.sse_last_status = None;
+        self.last_notice = None;
+        self.login_busy = false;
+        self.login_error = None;
+        urls
     }
 
     /// Dispatches a `client_core::Action` through the shared pure reducer.
@@ -719,7 +756,8 @@ impl WebAppController {
             }
         };
 
-        let mut vm = TrustedShellViewModel::new(auth_status, &self.state.active_theme.protected_shell);
+        let mut vm =
+            TrustedShellViewModel::new(auth_status, &self.state.active_theme.protected_shell);
         vm.pending_approvals = pending_approvals;
         vm.emergency_stop = EmergencyStopControl {
             active: self.state.activity.badge_counts.running_runs > 0,
@@ -754,6 +792,13 @@ impl WebAppController {
             closure_forget_count: self.event_registry.closure_forget_count(),
             dom_patches_applied: self.dom_patches.total_patches_applied(),
             dom_root_rebuilds: self.dom_patches.total_root_rebuilds(),
+            active_object_url_count: self.object_urls.len(),
+            sse_reconnect_count: self.sse_reconnect_count,
+            sse_resync_count: self.sse_resync_count,
+            sse_last_event_id: self.sse.state.last_event_id().map(str::to_owned),
+            studio_release_count: self.studio_releases.len(),
+            selected_artifact_id: self.selected_artifact_id.clone(),
+            last_notice: self.last_notice.clone(),
         }
     }
 
@@ -921,14 +966,42 @@ impl WebAppController {
             .as_ref()
             .map(|r| escape_html(&r.release_id))
             .unwrap_or_else(|| "builtin".to_owned());
+        let mut releases_html = String::new();
+        for rel in &self.studio_releases {
+            let rid = escape_html(&rel.release_id);
+            let sha = escape_html(&rel.artifact_sha256);
+            releases_html.push_str(&format!(
+                "<li class=\"v8-studio-release-item\" data-release-id=\"{rid}\" data-release-status=\"{:?}\">                  <span>{rid} ({:?} — {:?})</span>                  <button type=\"button\" class=\"v8-btn\" data-studio-action=\"approve\" data-release-id=\"{rid}\" data-artifact-sha=\"{sha}\">承認</button>                  <button type=\"button\" class=\"v8-btn\" data-studio-action=\"install\" data-release-id=\"{rid}\" data-artifact-sha=\"{sha}\">導入</button>                  <button type=\"button\" class=\"v8-btn-primary\" data-studio-action=\"activate\" data-release-id=\"{rid}\" data-artifact-sha=\"{sha}\">有効化</button>                  <button type=\"button\" class=\"v8-btn\" data-studio-action=\"revoke\" data-release-id=\"{rid}\" data-artifact-sha=\"{sha}\">失効</button>                 </li>",
+                rel.status,
+                rel.package_kind,
+                rel.status,
+            ));
+        }
+        let proposal_html = self
+            .studio_last_proposal
+            .as_deref()
+            .map(|p| format!("<p id=\"v8-studio-proposal-result\">{}</p>", escape_html(p)))
+            .unwrap_or_default();
         format!(
             "<h2>AI Customization Studio (Tier 1 Declarative Only)</h2>\
              <p>{draft_status}</p>\
-             <p>Active Theme Release: {active_theme_rel} / Revocation Epoch: {}</p>\
+             <p id=\"v8-studio-active-theme\" data-active-release=\"{active_theme_rel}\">Active Theme Release: {active_theme_rel} / Revocation Epoch: {}</p>\
              <p>Supported packages: {:?}, {:?}, {:?}</p>\
+             <form id=\"v8-studio-generate-form\" class=\"v8-studio-generate-form\">\
+               <select id=\"v8-studio-kind\" aria-label=\"パッケージ種別\">\
+                 <option value=\"client-theme\">client-theme</option>\
+                 <option value=\"client-ui\">client-ui</option>\
+                 <option value=\"ephemeral-reply\">ephemeral-reply</option>\
+               </select>\
+               <input id=\"v8-studio-prompt\" type=\"text\" placeholder=\"テーマやUIの要望を入力\" required />\
+               <button id=\"btn-studio-generate\" type=\"submit\" class=\"v8-btn-primary\">生成</button>\
+             </form>\
              <div class=\"v8-studio-actions\">\
+               <button id=\"btn-studio-proposal\" type=\"button\" class=\"v8-btn\">Space 提案生成</button>\
                <button type=\"button\" class=\"v8-btn\" data-studio-rollback=\"lkg\">LKG ロールバック</button>\
-             </div>",
+             </div>\
+             {proposal_html}\
+             <ul id=\"v8-studio-releases\" class=\"v8-studio-releases\" role=\"list\">{releases_html}</ul>",
             self.state.studio.revocation_epoch,
             StudioPackageKind::ClientTheme,
             StudioPackageKind::ClientUi,
@@ -1074,30 +1147,55 @@ impl WebAppController {
     pub fn render_right_panel_body_html(&self) -> String {
         match &self.state.navigation.right_panel {
             RightPanel::Artifacts { .. } => {
+                let selected_id = self.selected_artifact_id.as_deref();
                 let items: String = self
                     .state
                     .activity
                     .artifacts
                     .values()
                     .map(|a| {
+                        let is_selected = selected_id == Some(a.artifact_id.as_str());
+                        let (dl_status, dl_note) = match &a.download_state {
+                            client_core::ArtifactDownloadState::Idle => ("idle", String::new()),
+                            client_core::ArtifactDownloadState::Downloading { .. } => ("downloading", "Downloading...".to_owned()),
+                            client_core::ArtifactDownloadState::Completed => ("completed", "Safe download ready".to_owned()),
+                            client_core::ArtifactDownloadState::Failed { reason } => ("rejected", reason.clone()),
+                        };
                         format!(
-                            "<li class=\"v8-artifact-item\" data-artifact-id=\"{}\">\
-                              <span>{} ({} B)</span>\
+                            "<li class=\"v8-artifact-item\" data-artifact-id=\"{}\" data-selected=\"{is_selected}\" data-download-status=\"{dl_status}\">\
+                              <button type=\"button\" class=\"v8-btn\" data-select-artifact=\"{}\">{} ({} B)</button>\
                               <button type=\"button\" class=\"v8-btn\" data-download-artifact=\"{}\" data-artifact-name=\"{}\" data-artifact-mime=\"{}\">DL</button>\
+                              <span class=\"v8-artifact-status\">{}</span>\
                              </li>",
+                            escape_html(&a.artifact_id),
                             escape_html(&a.artifact_id),
                             escape_html(&a.file_name),
                             a.byte_length,
                             escape_html(&a.artifact_id),
                             escape_html(&a.file_name),
                             escape_html(&a.mime_type),
+                            escape_html(&dl_note),
                         )
                     })
                     .collect();
+                let detail_html = selected_id
+                    .and_then(|sid| self.state.activity.artifacts.get(sid))
+                    .map(|a| {
+                        format!(
+                            "<div id=\"v8-artifact-detail\" data-artifact-id=\"{}\"><p>Selected: {} ({}, {} B)</p></div>",
+                            escape_html(&a.artifact_id),
+                            escape_html(&a.file_name),
+                            escape_html(&a.mime_type),
+                            a.byte_length,
+                        )
+                    })
+                    .unwrap_or_default();
                 if items.is_empty() {
                     "<section aria-label=\"Artifacts\"><p class=\"v8-empty-state\">成果物はありません</p></section>".to_owned()
                 } else {
-                    format!("<section aria-label=\"Artifacts\"><ul role=\"list\">{items}</ul></section>")
+                    format!(
+                        "<section aria-label=\"Artifacts\">{detail_html}<ul role=\"list\">{items}</ul></section>"
+                    )
                 }
             }
             RightPanel::BrowserObserve {
@@ -1155,6 +1253,7 @@ impl WebAppController {
                 format!(
                     "<section aria-label=\"Runs and Approvals\">\
                      <p>Running: {} / Pending Approvals: {} / Watches: {}</p>\
+                     <button id=\"btn-reconcile-approvals\" type=\"button\" class=\"v8-btn\" data-reconcile-approvals=\"1\">再同期</button>\
                      <ul class=\"v8-approval-list\" role=\"list\">{approvals_html}</ul>\
                      </section>",
                     self.state.activity.badge_counts.running_runs,
@@ -1431,23 +1530,47 @@ impl WebAppController {
         );
 
         let mut regions = BTreeMap::new();
-        regions.insert(DomPatchRegion::SpaceList, self.render_space_list_items_html());
-        regions.insert(DomPatchRegion::ChannelList, self.render_channel_list_items_html());
+        regions.insert(
+            DomPatchRegion::SpaceList,
+            self.render_space_list_items_html(),
+        );
+        regions.insert(
+            DomPatchRegion::ChannelList,
+            self.render_channel_list_items_html(),
+        );
         regions.insert(DomPatchRegion::ChannelsHeader, channels_header);
-        regions.insert(DomPatchRegion::HistoryList, self.render_history_list_items_html());
+        regions.insert(
+            DomPatchRegion::HistoryList,
+            self.render_history_list_items_html(),
+        );
         regions.insert(DomPatchRegion::MessageList, feed_html);
         regions.insert(DomPatchRegion::StatusBar, auth_text);
-        regions.insert(DomPatchRegion::ActivityList, self.render_activity_list_items_html());
+        regions.insert(
+            DomPatchRegion::ActivityList,
+            self.render_activity_list_items_html(),
+        );
         regions.insert(DomPatchRegion::StudioBody, self.render_studio_body_html());
-        regions.insert(DomPatchRegion::WorkspaceBody, self.render_workspace_body_html());
-        regions.insert(DomPatchRegion::RightTabs, self.render_right_panel_tabs_html());
-        regions.insert(DomPatchRegion::RightTabBody, self.render_right_panel_body_html());
+        regions.insert(
+            DomPatchRegion::WorkspaceBody,
+            self.render_workspace_body_html(),
+        );
+        regions.insert(
+            DomPatchRegion::RightTabs,
+            self.render_right_panel_tabs_html(),
+        );
+        regions.insert(
+            DomPatchRegion::RightTabBody,
+            self.render_right_panel_body_html(),
+        );
         regions.insert(DomPatchRegion::MainTitle, self.current_header_title());
         regions.insert(
             DomPatchRegion::LoginError,
             self.login_error.clone().unwrap_or_default(),
         );
-        regions.insert(DomPatchRegion::LoginStatus, self.login_status_message.clone());
+        regions.insert(
+            DomPatchRegion::LoginStatus,
+            self.login_status_message.clone(),
+        );
         regions.insert(
             DomPatchRegion::ThemeLabel,
             format!("Theme: {}", self.theme_preset.label()),
@@ -1931,7 +2054,11 @@ mod wasm_entry {
                 );
             }
             set_hidden_by_id(&doc, "v8-new-space-form", !plan.attrs.new_space_form_open);
-            set_hidden_by_id(&doc, "v8-new-channel-form", !plan.attrs.new_channel_form_open);
+            set_hidden_by_id(
+                &doc,
+                "v8-new-channel-form",
+                !plan.attrs.new_channel_form_open,
+            );
             if let Some(btn) = doc.get_element_by_id("btn-login-submit") {
                 if plan.attrs.login_busy {
                     let _ = btn.set_attribute("disabled", "");
@@ -1972,7 +2099,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-download-artifact], [data-cancel-task], [data-studio-rollback]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action]")
             .ok()
             .flatten()
         else {
@@ -2117,6 +2244,7 @@ mod wasm_entry {
                 });
             });
             patch_dom();
+            wasm_net::spawn_refresh_activity(with_controller, patch_dom);
             return;
         }
         if id == "btn-open-observe" {
@@ -2170,12 +2298,17 @@ mod wasm_entry {
             if let Some(win) = web_sys::window() {
                 let _ = win.location().set_hash(&format!("#/space/{sp_id}/{ch_id}"));
             }
-            let effects = CONTROLLER.with(|c| {
-                c.borrow_mut().dispatch(Action::SelectChannel {
+            let (effects, revoked_urls) = CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                ctrl.selected_artifact_id = None;
+                let urls = ctrl.object_urls.drain_for_revoke();
+                let eff = ctrl.dispatch(Action::SelectChannel {
                     space_id: sp_id,
                     channel_id: ch_id,
-                })
+                });
+                (eff, urls)
             });
+            wasm_net::revoke_object_urls(&revoked_urls);
             patch_dom();
             wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
             return;
@@ -2196,9 +2329,11 @@ mod wasm_entry {
             if let Some(win) = web_sys::window() {
                 let _ = win.location().set_hash(&format!("#/chat/{chat_id}"));
             }
-            let effects = CONTROLLER.with(|c| {
+            let (effects, revoked_urls) = CONTROLLER.with(|c| {
                 let mut ctrl = c.borrow_mut();
                 ctrl.state.navigation.history_overlay.is_open = false;
+                ctrl.selected_artifact_id = None;
+                let urls = ctrl.object_urls.drain_for_revoke();
                 let ch_id = ctrl
                     .state
                     .navigation
@@ -2207,11 +2342,13 @@ mod wasm_entry {
                     .find(|x| x.chat_id == chat_id)
                     .map(|x| x.channel_id.clone())
                     .unwrap_or_else(|| format!("ch-{chat_id}"));
-                ctrl.dispatch(Action::SelectPersonalChat {
+                let eff = ctrl.dispatch(Action::SelectPersonalChat {
                     chat_id,
                     channel_id: ch_id,
-                })
+                });
+                (eff, urls)
             });
+            wasm_net::revoke_object_urls(&revoked_urls);
             patch_dom();
             wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
             return;
@@ -2237,12 +2374,16 @@ mod wasm_entry {
                 _ => RightPanel::Closed,
             };
             let is_artifacts = matches!(panel, RightPanel::Artifacts { .. });
+            let is_runs = matches!(panel, RightPanel::RunsApprovals);
             CONTROLLER.with(|c| {
                 let _ = c.borrow_mut().dispatch(Action::OpenRightPanel { panel });
             });
             patch_dom();
             if is_artifacts {
                 wasm_net::spawn_refresh_artifacts(with_controller, patch_dom);
+            }
+            if is_runs {
+                wasm_net::spawn_refresh_activity(with_controller, patch_dom);
             }
             return;
         }
@@ -2262,6 +2403,17 @@ mod wasm_entry {
             wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
             return;
         }
+        if btn.get_attribute("data-reconcile-approvals").is_some() {
+            wasm_net::spawn_refresh_activity(with_controller, patch_dom);
+            return;
+        }
+        if let Some(art_id) = btn.get_attribute("data-select-artifact") {
+            CONTROLLER.with(|c| {
+                c.borrow_mut().selected_artifact_id = Some(art_id);
+            });
+            patch_dom();
+            return;
+        }
         if let Some(art_id) = btn.get_attribute("data-download-artifact") {
             let name = btn
                 .get_attribute("data-artifact-name")
@@ -2269,17 +2421,35 @@ mod wasm_entry {
             let mime = btn
                 .get_attribute("data-artifact-mime")
                 .unwrap_or_else(|| "application/octet-stream".to_owned());
-            wasm_net::spawn_download_artifact_safe(art_id, name, mime, with_controller);
+            wasm_net::spawn_download_artifact_safe(art_id, name, mime, with_controller, patch_dom);
+            return;
+        }
+        if id == "btn-studio-proposal" {
+            wasm_net::spawn_studio_space_proposal(
+                "Create a structured workspace proposal".to_owned(),
+                with_controller,
+                patch_dom,
+            );
+            return;
+        }
+        if let Some(action) = btn.get_attribute("data-studio-action")
+            && let Some(release_id) = btn.get_attribute("data-release-id")
+        {
+            let sha = btn
+                .get_attribute("data-artifact-sha")
+                .filter(|s| !s.is_empty());
+            wasm_net::spawn_studio_release_action(
+                release_id,
+                action,
+                sha,
+                with_controller,
+                patch_dom,
+            );
             return;
         }
         if let Some(task_id) = btn.get_attribute("data-cancel-task") {
             let t = now_ms();
-            wasm_net::spawn_cancel_task(
-                task_id,
-                format!("cancel-{t}"),
-                with_controller,
-                patch_dom,
-            );
+            wasm_net::spawn_cancel_task(task_id, format!("cancel-{t}"), with_controller, patch_dom);
             return;
         }
         if btn.get_attribute("data-studio-rollback").is_some() {
@@ -2346,6 +2516,26 @@ mod wasm_entry {
                     && !name.is_empty()
                 {
                     wasm_net::spawn_create_channel(sid, name, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
+        if id == "v8-studio-generate-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(prompt_el) = doc.get_element_by_id("v8-studio-prompt")
+                && let Ok(prompt_input) = prompt_el.dyn_into::<HtmlInputElement>()
+            {
+                let prompt = prompt_input.value().trim().to_owned();
+                let kind = doc
+                    .get_element_by_id("v8-studio-kind")
+                    .and_then(|el| js_sys::Reflect::get(&el, &JsValue::from_str("value")).ok())
+                    .and_then(|v| v.as_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "client-theme".to_owned());
+                prompt_input.set_value("");
+                if !prompt.is_empty() {
+                    wasm_net::spawn_studio_generate(kind, prompt, with_controller, patch_dom);
                 }
             }
             return;
@@ -2590,8 +2780,8 @@ mod wasm_entry {
                     let top = feed_clone.scroll_top().max(0) as f32;
                     let vh = feed_clone.client_height().max(320) as f32;
                     let vw = feed_clone.client_width().max(320) as f32;
-                    let html = CONTROLLER
-                        .with(|c| c.borrow_mut().render_feed_slice_html(top, vh, vw, 4));
+                    let html =
+                        CONTROLLER.with(|c| c.borrow_mut().render_feed_slice_html(top, vh, vw, 4));
                     if let Some(doc) = web_sys::window().and_then(|w| w.document())
                         && let Some(msg_list) = doc.get_element_by_id("v8-message-list")
                     {

@@ -27,12 +27,8 @@ pub const DELEGATED_ROOT_EVENTS: &[&str] = &[
 ];
 
 /// Document / window / feed lifecycle events bound exactly once at initial mount.
-pub const DELEGATED_GLOBAL_EVENTS: &[&str] = &[
-    "visibilitychange",
-    "resize",
-    "hashchange",
-    "scroll",
-];
+pub const DELEGATED_GLOBAL_EVENTS: &[&str] =
+    &["visibilitychange", "resize", "hashchange", "scroll"];
 
 /// Tracks delegated listener lifecycle for both WASM runtime and host tests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

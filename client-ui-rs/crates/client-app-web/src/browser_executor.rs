@@ -17,13 +17,13 @@ use crate::browser_adapter::{
     BrowserAdapterError, FetchRequestPlan, HttpMethod, build_same_origin_fetch_plan,
 };
 use client_core::{
-    Action, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalSettleResult,
-    ArtifactDownloadState, ArtifactItem, ArtifactPreviewState, AuthStatus, Capabilities,
-    ChannelSummary, ChatMessage, DeliveryStatus, Effect, KeysetPageInfo, MessageRole,
-    PersonalChatSummary, SpaceSummary, StreamDeltaInput, StudioPackageKind,
-    StudioReleaseRecord, StudioReleaseStatus,
+    Action, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalItem,
+    ApprovalSettleResult, ApprovalStatus, ArtifactDownloadState, ArtifactItem,
+    ArtifactPreviewState, AuthStatus, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus,
+    Effect, KeysetPageInfo, MessageRole, PersonalChatSummary, SpaceSummary, StreamDeltaInput,
+    StudioPackageKind, StudioReleaseRecord, StudioReleaseStatus,
 };
-use serde::Deserialize;
+use client_transport::routes;
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadInitRequest, AuthSessionDto,
     ChannelDto, ChatSseEvent, CreateChannelRequest, CreatePersonalChatRequest, CreateSpaceRequest,
@@ -32,6 +32,7 @@ use client_transport::{
     StudioReleaseDto, StudioRollbackRequest, StudioStateDto, TaskControlRequest,
     UpdatePersonalChatRequest, sha256_hex,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Serialized HTTP request specification ready for browser `fetch`.
@@ -54,7 +55,12 @@ impl WebApiRequest {
 
 /// Builds a same-origin `GET /v1/auth/session` probe request (`credentials: "include"`).
 pub fn build_auth_session_get(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan = build_same_origin_fetch_plan(app_origin, "/v1/auth/session", HttpMethod::Get, None)?;
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_AUTH_SESSION,
+        HttpMethod::Get,
+        None,
+    )?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
@@ -75,11 +81,20 @@ pub fn build_auth_session_login(
         ));
     }
     let mut plan = if let Some(csrf) = existing_csrf.filter(|s| !s.trim().is_empty()) {
-        build_same_origin_fetch_plan(app_origin, "/v1/auth/session", HttpMethod::Post, Some(csrf))?
+        build_same_origin_fetch_plan(
+            app_origin,
+            routes::ROUTE_AUTH_SESSION,
+            HttpMethod::Post,
+            Some(csrf),
+        )?
     } else {
         // Validate same-origin URL via GET builder, then convert to POST for unauthenticated login bootstrap.
-        let mut p =
-            build_same_origin_fetch_plan(app_origin, "/v1/auth/session", HttpMethod::Get, None)?;
+        let mut p = build_same_origin_fetch_plan(
+            app_origin,
+            routes::ROUTE_AUTH_SESSION,
+            HttpMethod::Get,
+            None,
+        )?;
         p.method = HttpMethod::Post;
         p.headers
             .insert("Content-Type".to_owned(), "application/json".to_owned());
@@ -106,7 +121,7 @@ pub fn build_auth_session_logout(
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let plan = build_same_origin_fetch_plan(
         app_origin,
-        "/v1/auth/session",
+        routes::ROUTE_AUTH_SESSION,
         HttpMethod::Delete,
         csrf_token,
     )?;
@@ -114,7 +129,8 @@ pub fn build_auth_session_logout(
 }
 
 pub fn build_list_chats_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan = build_same_origin_fetch_plan(app_origin, "/v1/ui/chats", HttpMethod::Get, None)?;
+    let plan =
+        build_same_origin_fetch_plan(app_origin, routes::ROUTE_UI_CHATS, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
@@ -123,8 +139,12 @@ pub fn build_create_chat_request(
     csrf_token: Option<&str>,
     req: &CreatePersonalChatRequest,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan =
-        build_same_origin_fetch_plan(app_origin, "/v1/ui/chats", HttpMethod::Post, csrf_token)?;
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_UI_CHATS,
+        HttpMethod::Post,
+        csrf_token,
+    )?;
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
     Ok(WebApiRequest::from_plan(plan, Some(body)))
@@ -136,7 +156,7 @@ pub fn build_patch_chat_request(
     chat_id: &str,
     req: &UpdatePersonalChatRequest,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
-    let path = format!("/v1/ui/chats/{}", validate_segment(chat_id)?);
+    let path = routes::route_ui_chat(&validate_segment(chat_id)?);
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Patch, csrf_token)?;
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
@@ -148,13 +168,14 @@ pub fn build_delete_chat_request(
     csrf_token: Option<&str>,
     chat_id: &str,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
-    let path = format!("/v1/ui/chats/{}", validate_segment(chat_id)?);
+    let path = routes::route_ui_chat(&validate_segment(chat_id)?);
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Delete, csrf_token)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
 pub fn build_list_spaces_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan = build_same_origin_fetch_plan(app_origin, "/v1/ui/spaces", HttpMethod::Get, None)?;
+    let plan =
+        build_same_origin_fetch_plan(app_origin, routes::ROUTE_UI_SPACES, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
@@ -163,8 +184,12 @@ pub fn build_create_space_request(
     csrf_token: Option<&str>,
     req: &CreateSpaceRequest,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan =
-        build_same_origin_fetch_plan(app_origin, "/v1/ui/spaces", HttpMethod::Post, csrf_token)?;
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_UI_SPACES,
+        HttpMethod::Post,
+        csrf_token,
+    )?;
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
     Ok(WebApiRequest::from_plan(plan, Some(body)))
@@ -174,7 +199,7 @@ pub fn build_list_channels_request(
     app_origin: &str,
     space_id: &str,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
-    let path = format!("/v1/ui/spaces/{}/channels", validate_segment(space_id)?);
+    let path = routes::route_ui_space_channels(&validate_segment(space_id)?);
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
@@ -185,7 +210,7 @@ pub fn build_create_channel_request(
     space_id: &str,
     req: &CreateChannelRequest,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
-    let path = format!("/v1/ui/spaces/{}/channels", validate_segment(space_id)?);
+    let path = routes::route_ui_space_channels(&validate_segment(space_id)?);
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
@@ -208,11 +233,15 @@ pub fn build_list_messages_request(
     if let Some(limit) = query.limit {
         params.push(format!("limit={}", limit.clamp(1, 200)));
     }
-    let path = if params.is_empty() {
-        format!("/v1/ui/channels/{clean_ch}/messages")
-    } else {
-        format!("/v1/ui/channels/{clean_ch}/messages?{}", params.join("&"))
-    };
+    let qs = params.join("&");
+    let path = routes::route_ui_channel_messages(
+        &clean_ch,
+        if qs.is_empty() {
+            None
+        } else {
+            Some(qs.as_str())
+        },
+    );
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
@@ -226,9 +255,10 @@ pub fn build_post_message_request(
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let clean_ch = validate_segment(channel_id)?;
     let clean_idem = validate_header_value(idempotency_key)?;
-    let path = format!("/v1/ui/channels/{clean_ch}/messages");
+    let path = routes::route_ui_channel_messages(&clean_ch, None);
     let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
-    plan.headers.insert("Idempotency-Key".to_owned(), clean_idem);
+    plan.headers
+        .insert("Idempotency-Key".to_owned(), clean_idem);
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
     Ok(WebApiRequest::from_plan(plan, Some(body)))
@@ -243,14 +273,18 @@ pub fn build_list_activity_request(
         "all" | "approvals" | "runs" | "watches" | "notifications" => filter,
         _ => "all",
     };
-    let path = format!("/v1/ui/activity?filter={filter_val}&limit={}", limit.clamp(1, 200));
+    let path = routes::route_ui_activity(filter_val, limit.clamp(1, 200));
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
 pub fn build_studio_state_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan =
-        build_same_origin_fetch_plan(app_origin, "/v1/ui/studio/state", HttpMethod::Get, None)?;
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_UI_STUDIO_STATE,
+        HttpMethod::Get,
+        None,
+    )?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
@@ -261,7 +295,7 @@ pub fn build_studio_generate_request(
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let plan = build_same_origin_fetch_plan(
         app_origin,
-        "/v1/ui/studio/generate",
+        routes::ROUTE_UI_STUDIO_GENERATE,
         HttpMethod::Post,
         csrf_token,
     )?;
@@ -286,7 +320,7 @@ pub fn build_studio_release_action_request(
             )));
         }
     };
-    let path = format!("/v1/ui/studio/releases/{clean_id}/{clean_action}");
+    let path = routes::route_studio_release_action(&clean_id, clean_action);
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
@@ -300,7 +334,7 @@ pub fn build_studio_rollback_request(
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let plan = build_same_origin_fetch_plan(
         app_origin,
-        "/v1/ui/studio/rollback",
+        routes::ROUTE_UI_STUDIO_ROLLBACK,
         HttpMethod::Post,
         csrf_token,
     )?;
@@ -317,9 +351,10 @@ pub fn build_approval_decision_request(
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let clean_id = validate_segment(approval_id)?;
     let clean_idem = validate_header_value(&req.idempotency_key)?;
-    let path = format!("/v1/approvals/{clean_id}/decision");
+    let path = routes::route_approval_decision(&clean_id);
     let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
-    plan.headers.insert("Idempotency-Key".to_owned(), clean_idem);
+    plan.headers
+        .insert("Idempotency-Key".to_owned(), clean_idem);
     let body = serde_json::to_string(req)
         .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
     Ok(WebApiRequest::from_plan(plan, Some(body)))
@@ -333,7 +368,7 @@ pub fn build_cancel_task_request(
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let clean_id = validate_segment(task_id)?;
     let clean_idem = validate_header_value(idempotency_key)?;
-    let path = format!("/v1/tasks/{clean_id}/cancel");
+    let path = routes::route_task_action(&clean_id, "cancel");
     let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
     plan.headers
         .insert("Idempotency-Key".to_owned(), clean_idem.clone());
@@ -357,7 +392,7 @@ pub fn build_attachment_upload_init_request(
     let clean_idem = validate_header_value(idempotency_key)?;
     let mut plan = build_same_origin_fetch_plan(
         app_origin,
-        "/v1/multimodal/uploads",
+        routes::ROUTE_MULTIMODAL_UPLOADS,
         HttpMethod::Post,
         csrf_token,
     )?;
@@ -384,7 +419,7 @@ pub fn build_attachment_upload_chunk_plan(
     chunk_bytes: &[u8],
 ) -> Result<FetchRequestPlan, BrowserAdapterError> {
     let clean_id = validate_segment(upload_id)?;
-    let path = format!("/v1/multimodal/uploads/{clean_id}/chunks/{chunk_index}");
+    let path = routes::route_multimodal_upload_chunk(&clean_id, chunk_index as usize);
     let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Put, csrf_token)?;
     plan.headers.insert(
         "Content-Type".to_owned(),
@@ -402,7 +437,7 @@ pub fn build_attachment_upload_complete_request(
     upload_id: &str,
 ) -> Result<WebApiRequest, BrowserAdapterError> {
     let clean_id = validate_segment(upload_id)?;
-    let path = format!("/v1/multimodal/uploads/{clean_id}/complete");
+    let path = routes::route_multimodal_upload_complete(&clean_id);
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
     Ok(WebApiRequest::from_plan(plan, Some("{}".to_owned())))
 }
@@ -413,7 +448,7 @@ pub fn build_artifact_download_plan(
     artifact_id: &str,
 ) -> Result<FetchRequestPlan, BrowserAdapterError> {
     let clean_id = validate_segment(artifact_id)?;
-    let path = format!("/v1/artifacts/generated/{clean_id}/download");
+    let path = routes::route_artifact_download(&clean_id);
     let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
     plan.headers.insert("Accept".to_owned(), "*/*".to_owned());
     Ok(plan)
@@ -431,7 +466,8 @@ pub fn split_attachment_chunks(bytes: &[u8], max_chunk_bytes: Option<usize>) -> 
 // ============================================================================
 /// Builds a same-origin `GET /v1/models` request to populate `#v8-model-select`.
 pub fn build_list_models_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
-    let plan = build_same_origin_fetch_plan(app_origin, "/v1/models", HttpMethod::Get, None)?;
+    let plan =
+        build_same_origin_fetch_plan(app_origin, routes::ROUTE_MODELS, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
 }
 
@@ -443,6 +479,213 @@ pub fn build_list_artifacts_request(
     let path = format!("/v1/ui/artifacts?limit={}", limit.clamp(1, 200));
     let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
     Ok(WebApiRequest::from_plan(plan, None))
+}
+/// Builds a same-origin `GET /v1/tasks/{task_id}` request to hydrate approval `requestSha256` & `recordVersion`.
+pub fn build_get_task_request(
+    app_origin: &str,
+    task_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(task_id)?;
+    let path = format!("/v1/tasks/{clean_id}");
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+/// Builds a same-origin `GET /v1/ui/studio/releases` request.
+pub fn build_studio_list_releases_request(
+    app_origin: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan =
+        build_same_origin_fetch_plan(app_origin, "/v1/ui/studio/releases", HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioSpaceProposalRequest {
+    pub prompt: String,
+    pub generation_mode: String,
+}
+
+/// Builds a same-origin `POST /v1/ui/studio/space-proposal` request.
+pub fn build_studio_space_proposal_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    prompt: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_UI_STUDIO_SPACE_PROPOSAL,
+        HttpMethod::Post,
+        csrf_token,
+    )?;
+    let body = serde_json::to_string(&StudioSpaceProposalRequest {
+        prompt: prompt.to_owned(),
+        generation_mode: "auto".to_owned(),
+    })
+    .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+/// Wire payload matching Python backend `ApprovalDecisionCommandV1` (`schemaVersion: "1.0"`,
+/// `decision: "APPROVED"|"REJECTED"`, `requestSha256`, `expectedRecordVersion`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendApprovalDecisionPayload {
+    pub schema_version: String,
+    pub decision: String,
+    pub request_sha256: String,
+    pub expected_record_version: String,
+}
+
+pub fn build_backend_approval_decision_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    approval_id: &str,
+    decision: &str,
+    request_sha256: &str,
+    expected_record_version: u64,
+    idempotency_key: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(approval_id)?;
+    let clean_idem = validate_header_value(idempotency_key)?;
+    let norm_decision = match decision.to_ascii_uppercase().as_str() {
+        "APPROVE" | "APPROVED" => "APPROVED",
+        "REJECT" | "REJECTED" => "REJECTED",
+        other => {
+            return Err(BrowserAdapterError::InvalidHeaderValue(format!(
+                "unsupported approval decision '{other}'"
+            )));
+        }
+    };
+    let path = routes::route_approval_decision(&clean_id);
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    plan.headers
+        .insert("Idempotency-Key".to_owned(), clean_idem);
+    let body = serde_json::to_string(&BackendApprovalDecisionPayload {
+        schema_version: "1.0".to_owned(),
+        decision: norm_decision.to_owned(),
+        request_sha256: request_sha256.to_owned(),
+        expected_record_version: expected_record_version.max(1).to_string(),
+    })
+    .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskApprovalDto {
+    pub id: String,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub request_sha256: String,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub record_version: serde_json::Value,
+    #[serde(default)]
+    pub goal_revision: serde_json::Value,
+    #[serde(default)]
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetailDto {
+    #[serde(default)]
+    pub approvals: Vec<TaskApprovalDto>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioReleasesListDto {
+    #[serde(default)]
+    pub items: Vec<StudioReleaseDto>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioSpaceProposalResponseDto {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+fn parse_u64_json(val: &serde_json::Value, fallback: u64) -> u64 {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+        .unwrap_or(fallback)
+}
+
+/// Applies hydrated approvals from `GET /v1/tasks/{task_id}` into `ctrl.state.activity.approvals`,
+/// reconciling any `UnknownRequiresReconcile` items with authoritative backend state.
+pub fn apply_task_approvals_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    task_id: &str,
+    dto: &TaskDetailDto,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    for ap in &dto.approvals {
+        let status = if ap.expired {
+            ApprovalStatus::Expired
+        } else {
+            match ap.decision.to_ascii_uppercase().as_str() {
+                "APPROVED" => ApprovalStatus::Approved,
+                "REJECTED" => ApprovalStatus::Rejected,
+                "EXPIRED" | "REVOKED" => ApprovalStatus::Expired,
+                _ => ApprovalStatus::Pending,
+            }
+        };
+        let item = ApprovalItem {
+            approval_id: ap.id.clone(),
+            task_id: task_id.to_owned(),
+            summary: if ap.summary.is_empty() {
+                ap.tool.clone()
+            } else {
+                ap.summary.clone()
+            },
+            request_sha256: ap.request_sha256.clone(),
+            record_version: parse_u64_json(&ap.record_version, 1),
+            goal_revision: parse_u64_json(&ap.goal_revision, 1),
+            status,
+            expires_at_ms: None,
+            idempotency_key: None,
+            last_error: None,
+        };
+        ctrl.state.activity.upsert_approval(item);
+    }
+    ctrl.state.activity.recompute_badges();
+    true
+}
+
+/// Applies `GET /v1/ui/studio/releases` items into `ctrl.studio_releases`.
+pub fn apply_studio_releases_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    items: &[StudioReleaseDto],
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    ctrl.studio_releases = items.iter().map(dto_to_studio_release).collect();
+    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -513,7 +756,12 @@ pub fn apply_models_response(
     session_epoch: u64,
     dto: &ModelCatalogResponseDto,
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     let mut models: Vec<String> = dto
@@ -546,7 +794,12 @@ pub fn apply_artifacts_response(
     session_epoch: u64,
     dto: &ArtifactListResponseDto,
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     for it in &dto.items {
@@ -592,14 +845,12 @@ pub fn apply_auth_session_response(ctrl: &mut WebAppController, dto: &AuthSessio
         } else {
             ctrl.state.session.status = AuthStatus::Unauthenticated;
         }
-        ctrl.login_status_message = "認証が必要です。トークンを入力してログインしてください。".to_owned();
+        ctrl.login_status_message =
+            "認証が必要です。トークンを入力してログインしてください。".to_owned();
         return false;
     }
 
-    let principal = dto
-        .user_id
-        .clone()
-        .unwrap_or_else(|| "operator".to_owned());
+    let principal = dto.user_id.clone().unwrap_or_else(|| "operator".to_owned());
     let account_id = dto
         .user_id
         .clone()
@@ -642,7 +893,12 @@ pub fn apply_chats_response(
     session_epoch: u64,
     items: &[PersonalChatDto],
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     ctrl.state.navigation.personal_chats = items
@@ -668,7 +924,12 @@ pub fn apply_spaces_response(
     session_epoch: u64,
     items: &[SpaceDto],
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     ctrl.state.navigation.spaces = items
@@ -691,7 +952,12 @@ pub fn apply_channels_response(
     space_id: &str,
     items: &[ChannelDto],
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     let mapped: Vec<ChannelSummary> = items
@@ -750,7 +1016,12 @@ pub fn apply_messages_page_response(
     page: &MessagePageDto,
     preserve_older: bool,
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     let items: Vec<ChatMessage> = page.items.iter().map(dto_to_chat_message).collect();
@@ -779,7 +1050,12 @@ pub fn apply_activity_response(
     session_epoch: u64,
     resp: &ActivityResponseDto,
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     let items: Vec<ActivityItem> = resp
@@ -847,15 +1123,19 @@ pub fn apply_studio_state_response(
     session_epoch: u64,
     dto: &StudioStateDto,
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
         return false;
     }
     ctrl.state.studio.wasm_enabled = false;
     ctrl.state.studio.revocation_epoch = dto.revocation_epoch;
     ctrl.state.studio.active_theme_release =
         dto.active_theme_release.as_ref().map(dto_to_studio_release);
-    ctrl.state.studio.lkg_theme_release =
-        dto.lkg_theme_release.as_ref().map(dto_to_studio_release);
+    ctrl.state.studio.lkg_theme_release = dto.lkg_theme_release.as_ref().map(dto_to_studio_release);
     ctrl.state.studio.active_widget_releases = dto
         .active_widget_releases
         .iter()
@@ -877,7 +1157,17 @@ pub fn apply_chat_sse_event(
     channel_id: &str,
     event: ChatSseEvent,
 ) -> bool {
-    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    if let Some(active_ch) = ctrl.state.chat.channel_id.as_deref()
+        && active_ch != channel_id
+    {
         return false;
     }
     match event {
@@ -1037,9 +1327,7 @@ pub fn redacted_request_headers(plan: &FetchRequestPlan) -> BTreeMap<String, Str
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_net {
     use super::*;
-    use crate::browser_adapter::{
-        BrowserObserveAdapter, BrowserSseAction, prepare_safe_download,
-    };
+    use crate::browser_adapter::{BrowserObserveAdapter, BrowserSseAction, prepare_safe_download};
     use client_core::{Effect, PrimarySection};
     use client_transport::{
         ApprovalDecisionResponse, AttachmentUploadCompleteResponse, AttachmentUploadInitResponse,
@@ -1164,7 +1452,9 @@ pub mod wasm_net {
     ) -> Result<(u16, Option<T>), String> {
         let resp = execute_fetch_raw(&req.plan, req.body_json.as_deref(), None).await?;
         let status = resp.status();
-        let text_promise = resp.text().map_err(|e| format!("resp.text failed: {e:?}"))?;
+        let text_promise = resp
+            .text()
+            .map_err(|e| format!("resp.text failed: {e:?}"))?;
         let text_val = JsFuture::from(text_promise)
             .await
             .map_err(|e| format!("resp.text await failed: {e:?}"))?;
@@ -1182,10 +1472,7 @@ pub mod wasm_net {
 
     /// Probes `GET /v1/auth/session` on startup. If authenticated, fetches live
     /// `/v1/ui/chats`, `/v1/ui/spaces`, `/v1/ui/activity`, and `/v1/ui/studio/state`.
-    pub fn spawn_bootstrap_session(
-        with_ctrl: ControllerAccessor,
-        patch_ui: fn(),
-    ) {
+    pub fn spawn_bootstrap_session(with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 with_ctrl(&mut |c| {
@@ -1214,7 +1501,8 @@ pub mod wasm_net {
                     with_ctrl(&mut |c| {
                         c.state.session.status = AuthStatus::Unauthenticated;
                         c.login_status_message =
-                            "未認証です。アクセストークンを入力してログインしてください。".to_owned();
+                            "未認証です。アクセストークンを入力してログインしてください。"
+                                .to_owned();
                     });
                     patch_ui();
                 }
@@ -1222,7 +1510,8 @@ pub mod wasm_net {
                     with_ctrl(&mut |c| {
                         c.state.session.status = AuthStatus::Unauthenticated;
                         c.login_status_message =
-                            "セッション確認に失敗しました。トークンでログインしてください。".to_owned();
+                            "セッション確認に失敗しました。トークンでログインしてください。"
+                                .to_owned();
                         c.login_error = Some(err.clone());
                     });
                     patch_ui();
@@ -1232,11 +1521,7 @@ pub mod wasm_net {
     }
 
     /// Executes `POST /v1/auth/session` with user-entered token, then loads workspace data.
-    pub fn spawn_login_with_token(
-        token: String,
-        with_ctrl: ControllerAccessor,
-        patch_ui: fn(),
-    ) {
+    pub fn spawn_login_with_token(token: String, with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 return;
@@ -1250,18 +1535,18 @@ pub mod wasm_net {
             });
             patch_ui();
 
-            let req = match build_auth_session_login(&origin, &token, None, existing_csrf.as_deref())
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    with_ctrl(&mut |c| {
-                        c.login_busy = false;
-                        c.login_error = Some(err.to_string());
-                    });
-                    patch_ui();
-                    return;
-                }
-            };
+            let req =
+                match build_auth_session_login(&origin, &token, None, existing_csrf.as_deref()) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        with_ctrl(&mut |c| {
+                            c.login_busy = false;
+                            c.login_error = Some(err.to_string());
+                        });
+                        patch_ui();
+                        return;
+                    }
+                };
 
             match execute_api_json::<AuthSessionDto>(&req).await {
                 Ok((status, Some(dto))) if (200..300).contains(&status) && dto.authenticated => {
@@ -1277,8 +1562,9 @@ pub mod wasm_net {
                 Ok((status, _)) => {
                     with_ctrl(&mut |c| {
                         c.login_busy = false;
-                        c.login_error =
-                            Some(format!("ログインに失敗しました (HTTP {status})。トークンを確認してください。"));
+                        c.login_error = Some(format!(
+                            "ログインに失敗しました (HTTP {status})。トークンを確認してください。"
+                        ));
                         c.login_status_message = "未認証".to_owned();
                     });
                     patch_ui();
@@ -1296,10 +1582,7 @@ pub mod wasm_net {
     }
 
     /// Executes `DELETE /v1/auth/session` and purges all scoped state, SSE, WS, and Object URLs.
-    pub fn spawn_logout_and_purge(
-        with_ctrl: ControllerAccessor,
-        patch_ui: fn(),
-    ) {
+    pub fn spawn_logout_and_purge(with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let mut csrf = None;
             with_ctrl(&mut |c| {
@@ -1315,15 +1598,9 @@ pub mod wasm_net {
             let mut urls_to_revoke = Vec::new();
             with_ctrl(&mut |c| {
                 let _ = c.dispatch(Action::LogoutAndPurge { reason: None });
-                urls_to_revoke = c.object_urls.drain_for_revoke();
-                c.active_workspace_label.clear();
-                c.available_models.clear();
-                c.new_space_form_open = false;
-                c.new_channel_form_open = false;
-                c.last_notice = None;
-                c.login_busy = false;
-                c.login_error = None;
-                c.login_status_message = "ログアウトしました。再度ログインしてください。".to_owned();
+                urls_to_revoke = c.purge_ephemeral_ui_state();
+                c.login_status_message =
+                    "ログアウトしました。再度ログインしてください。".to_owned();
             });
             if let Some(win) = web_sys::window() {
                 let _ = win.location().set_hash("");
@@ -1341,7 +1618,8 @@ pub mod wasm_net {
         patch_ui: fn(),
     ) {
         if let Ok(req) = build_list_chats_request(origin)
-            && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<PersonalChatDto>>(&req).await
+            && let Ok((200, Some(env))) =
+                execute_api_json::<ItemsEnvelope<PersonalChatDto>>(&req).await
         {
             with_ctrl(&mut |c| {
                 let _ = apply_chats_response(c, session_epoch, &env.items);
@@ -1360,7 +1638,8 @@ pub mod wasm_net {
 
         for sid in &space_ids {
             if let Ok(req) = build_list_channels_request(origin, sid)
-                && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<ChannelDto>>(&req).await
+                && let Ok((200, Some(env))) =
+                    execute_api_json::<ItemsEnvelope<ChannelDto>>(&req).await
             {
                 with_ctrl(&mut |c| {
                     let _ = apply_channels_response(c, session_epoch, sid, &env.items);
@@ -1434,7 +1713,7 @@ pub mod wasm_net {
         }
     }
 
-    /// Refreshes `/v1/ui/activity` on demand when switching to the Activity panel.
+    /// Refreshes `/v1/ui/activity` and hydrates approval metadata from `/v1/tasks/{task_id}`.
     pub fn spawn_refresh_activity(with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
@@ -1447,15 +1726,34 @@ pub mod wasm_net {
             if let Ok(req) = build_list_activity_request(&origin, "all", 50)
                 && let Ok((200, Some(dto))) = execute_api_json::<ActivityResponseDto>(&req).await
             {
+                let mut approval_task_ids: Vec<String> = Vec::new();
+                for it in &dto.items {
+                    if it.kind.eq_ignore_ascii_case("approval")
+                        && let Some(ref tid) = it.task_id
+                        && !approval_task_ids.contains(tid)
+                    {
+                        approval_task_ids.push(tid.clone());
+                    }
+                }
                 with_ctrl(&mut |c| {
                     let _ = apply_activity_response(c, epoch, &dto);
                 });
+                for tid in approval_task_ids {
+                    if let Ok(treq) = build_get_task_request(&origin, &tid)
+                        && let Ok((200, Some(tdto))) =
+                            execute_api_json::<TaskDetailDto>(&treq).await
+                    {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_task_approvals_response(c, epoch, &tid, &tdto);
+                        });
+                    }
+                }
                 patch_ui();
             }
         });
     }
 
-    /// Refreshes `/v1/ui/studio/state` on demand when switching to the Studio panel.
+    /// Refreshes `/v1/ui/studio/state` and `/v1/ui/studio/releases`.
     pub fn spawn_refresh_studio(with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
@@ -1471,8 +1769,16 @@ pub mod wasm_net {
                 with_ctrl(&mut |c| {
                     let _ = apply_studio_state_response(c, epoch, &dto);
                 });
-                patch_ui();
             }
+            if let Ok(rel_req) = build_studio_list_releases_request(&origin)
+                && let Ok((200, Some(rel_dto))) =
+                    execute_api_json::<StudioReleasesListDto>(&rel_req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_studio_releases_response(c, epoch, &rel_dto.items);
+                });
+            }
+            patch_ui();
         });
     }
 
@@ -1487,7 +1793,8 @@ pub mod wasm_net {
                 epoch = c.state.session.scope.session_epoch;
             });
             if let Ok(req) = build_list_artifacts_request(&origin, 50)
-                && let Ok((200, Some(dto))) = execute_api_json::<ArtifactListResponseDto>(&req).await
+                && let Ok((200, Some(dto))) =
+                    execute_api_json::<ArtifactListResponseDto>(&req).await
             {
                 with_ctrl(&mut |c| {
                     let _ = apply_artifacts_response(c, epoch, &dto);
@@ -1532,8 +1839,8 @@ pub mod wasm_net {
                             && let Ok(storage) =
                                 Reflect::get(&win, &JsValue::from_str("sessionStorage"))
                             && storage.is_object()
-                            && let Ok(keys_arr) = Object::keys(&storage.clone().into())
-                                .dyn_into::<Array>()
+                            && let Ok(keys_arr) =
+                                Object::keys(&storage.clone().into()).dyn_into::<Array>()
                             && let Ok(remove_fn) =
                                 Reflect::get(&storage, &JsValue::from_str("removeItem"))
                             && let Ok(func) = remove_fn.dyn_into::<js_sys::Function>()
@@ -1615,7 +1922,8 @@ pub mod wasm_net {
                             with_ctrl(&mut |c| {
                                 if c.state.session.scope.matches_session_epoch(session_epoch) {
                                     c.state.navigation.personal_chats.retain(|x| {
-                                        x.chat_id != provisional_chat_id && x.chat_id != real_chat_id
+                                        x.chat_id != provisional_chat_id
+                                            && x.chat_id != real_chat_id
                                     });
                                     c.state.navigation.personal_chats.insert(
                                         0,
@@ -1760,79 +2068,77 @@ pub mod wasm_net {
                         with_ctrl(&mut |c| {
                             csrf = c.csrf_token_str().map(str::to_owned);
                         });
-                        let req_body = ApprovalDecisionRequest {
-                            schema_version: "1".to_owned(),
-                            decision: decision.clone(),
-                            request_sha256,
-                            record_version: record_version as i64,
-                            goal_revision: goal_revision as i64,
-                            idempotency_key,
-                            reason: None,
-                        };
+                        let _ = goal_revision;
                         let now_ms = web_sys::window()
                             .and_then(|w| w.performance())
                             .map(|p| p.now() as u64)
                             .unwrap_or(0);
-                        match build_approval_decision_request(
+                        match build_backend_approval_decision_request(
                             &origin,
                             csrf.as_deref(),
                             &approval_id,
-                            &req_body,
+                            &decision,
+                            &request_sha256,
+                            record_version,
+                            &idempotency_key,
                         ) {
-                            Ok(req) => match execute_api_json::<ApprovalDecisionResponse>(&req).await
-                            {
-                                Ok((status, Some(_))) if (200..300).contains(&status) => {
-                                    let res = if decision == "approve" {
-                                        ApprovalSettleResult::ConfirmedApproved
-                                    } else {
-                                        ApprovalSettleResult::ConfirmedRejected
-                                    };
-                                    with_ctrl(&mut |c| {
-                                        let _ = c.dispatch(Action::ApprovalDecisionSettled {
-                                            session_epoch,
-                                            approval_id: approval_id.clone(),
-                                            logical_op_id: logical_op_id.clone(),
-                                            result: res.clone(),
-                                            now_ms,
+                            Ok(req) => {
+                                match execute_api_json::<ApprovalDecisionResponse>(&req).await {
+                                    Ok((status, Some(_))) if (200..300).contains(&status) => {
+                                        let res = if decision.eq_ignore_ascii_case("approve")
+                                            || decision.eq_ignore_ascii_case("approved")
+                                        {
+                                            ApprovalSettleResult::ConfirmedApproved
+                                        } else {
+                                            ApprovalSettleResult::ConfirmedRejected
+                                        };
+                                        with_ctrl(&mut |c| {
+                                            let _ = c.dispatch(Action::ApprovalDecisionSettled {
+                                                session_epoch,
+                                                approval_id: approval_id.clone(),
+                                                logical_op_id: logical_op_id.clone(),
+                                                result: res.clone(),
+                                                now_ms,
+                                            });
                                         });
-                                    });
-                                }
-                                Ok((409 | 410, _)) => {
-                                    with_ctrl(&mut |c| {
-                                        let _ = c.dispatch(Action::ApprovalDecisionSettled {
-                                            session_epoch,
-                                            approval_id: approval_id.clone(),
-                                            logical_op_id: logical_op_id.clone(),
-                                            result: ApprovalSettleResult::Expired,
-                                            now_ms,
+                                    }
+                                    Ok((409 | 410, _)) => {
+                                        with_ctrl(&mut |c| {
+                                            let _ = c.dispatch(Action::ApprovalDecisionSettled {
+                                                session_epoch,
+                                                approval_id: approval_id.clone(),
+                                                logical_op_id: logical_op_id.clone(),
+                                                result: ApprovalSettleResult::Expired,
+                                                now_ms,
+                                            });
                                         });
-                                    });
+                                    }
+                                    Ok((status, _)) => {
+                                        with_ctrl(&mut |c| {
+                                            apply_approval_outcome_unknown(
+                                                c,
+                                                session_epoch,
+                                                &approval_id,
+                                                &logical_op_id,
+                                                &format!("HTTP {status} outcome unknown"),
+                                                now_ms,
+                                            );
+                                        });
+                                    }
+                                    Err(err) => {
+                                        with_ctrl(&mut |c| {
+                                            apply_approval_outcome_unknown(
+                                                c,
+                                                session_epoch,
+                                                &approval_id,
+                                                &logical_op_id,
+                                                &err,
+                                                now_ms,
+                                            );
+                                        });
+                                    }
                                 }
-                                Ok((status, _)) => {
-                                    with_ctrl(&mut |c| {
-                                        apply_approval_outcome_unknown(
-                                            c,
-                                            session_epoch,
-                                            &approval_id,
-                                            &logical_op_id,
-                                            &format!("HTTP {status} outcome unknown"),
-                                            now_ms,
-                                        );
-                                    });
-                                }
-                                Err(err) => {
-                                    with_ctrl(&mut |c| {
-                                        apply_approval_outcome_unknown(
-                                            c,
-                                            session_epoch,
-                                            &approval_id,
-                                            &logical_op_id,
-                                            &err,
-                                            now_ms,
-                                        );
-                                    });
-                                }
-                            },
+                            }
                             Err(err) => {
                                 with_ctrl(&mut |c| {
                                     apply_approval_outcome_unknown(
@@ -1864,13 +2170,27 @@ pub mod wasm_net {
                             build_studio_rollback_request(&origin, csrf.as_deref(), &req_body)
                             && let Ok((200, Some(_))) =
                                 execute_api_json::<StudioReleaseActionResponse>(&req).await
-                            && let Ok(state_req) = build_studio_state_request(&origin)
-                            && let Ok((200, Some(st))) =
-                                execute_api_json::<StudioStateDto>(&state_req).await
                         {
-                            with_ctrl(&mut |c| {
-                                let _ = apply_studio_state_response(c, session_epoch, &st);
-                            });
+                            if let Ok(state_req) = build_studio_state_request(&origin)
+                                && let Ok((200, Some(st))) =
+                                    execute_api_json::<StudioStateDto>(&state_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ = apply_studio_state_response(c, session_epoch, &st);
+                                });
+                            }
+                            if let Ok(rel_req) = build_studio_list_releases_request(&origin)
+                                && let Ok((200, Some(rel_dto))) =
+                                    execute_api_json::<StudioReleasesListDto>(&rel_req).await
+                            {
+                                with_ctrl(&mut |c| {
+                                    let _ = apply_studio_releases_response(
+                                        c,
+                                        session_epoch,
+                                        &rel_dto.items,
+                                    );
+                                });
+                            }
                             patch_ui();
                         }
                     }
@@ -1924,6 +2244,13 @@ pub mod wasm_net {
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
+        let prev_channel = ACTIVE_SSE.with(|s| s.borrow().channel_id.clone());
+        if prev_channel.as_deref() != Some(channel_id.as_str()) {
+            with_ctrl(&mut |c| {
+                let rev = c.sse.state.revocation_epoch();
+                c.sse = crate::browser_adapter::BrowserSseAdapter::new(c.sse.policy.clone(), rev);
+            });
+        }
         let generation = ACTIVE_SSE.with(|s| {
             let mut h = s.borrow_mut();
             h.cancel();
@@ -1956,7 +2283,9 @@ pub mod wasm_net {
                 let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
                     let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
                         if let Some(win) = web_sys::window() {
-                            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 500);
+                            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                &resolve, 500,
+                            );
                         } else {
                             let _ = resolve.call0(&JsValue::UNDEFINED);
                         }
@@ -1964,16 +2293,164 @@ pub mod wasm_net {
                     let _ = JsFuture::from(sleep_promise).await;
                     continue;
                 };
-            let status = resp.status();
-            let mut action = BrowserSseAction::Connected;
-            with_ctrl(&mut |c| {
-                action = c.sse.on_http_status(status, generation);
-            });
+                let status = resp.status();
+                let mut action = BrowserSseAction::Connected;
+                with_ctrl(&mut |c| {
+                    c.sse_last_status = Some(status);
+                    action = c.sse.on_http_status(status, generation);
+                });
 
-            match action {
-                BrowserSseAction::FullResyncRequired => {
-                    // 410 Gone: cursor expired -> full snapshot reload
-                    fetch_initial_workspace_data(&origin, session_epoch, with_ctrl, patch_ui).await;
+                match action {
+                    BrowserSseAction::FullResyncRequired => {
+                        // 410 Gone: cursor expired -> full snapshot reload, then resume live stream
+                        with_ctrl(&mut |c| {
+                            c.sse_resync_count = c.sse_resync_count.saturating_add(1);
+                        });
+                        fetch_initial_workspace_data(&origin, session_epoch, with_ctrl, patch_ui)
+                            .await;
+                        let query = MessagePageQuery {
+                            before: None,
+                            after: None,
+                            limit: Some(50),
+                        };
+                        if let Ok(req) = build_list_messages_request(&origin, &channel_id, &query)
+                            && let Ok((200, Some(page))) =
+                                execute_api_json::<MessagePageDto>(&req).await
+                        {
+                            with_ctrl(&mut |c| {
+                                let _ = apply_messages_page_response(
+                                    c,
+                                    session_epoch,
+                                    &channel_id,
+                                    &page,
+                                    false,
+                                );
+                            });
+                            patch_ui();
+                        }
+                        let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                            if let Some(win) = web_sys::window() {
+                                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    &resolve, 250,
+                                );
+                            } else {
+                                let _ = resolve.call0(&JsValue::UNDEFINED);
+                            }
+                        });
+                        let _ = JsFuture::from(sleep_promise).await;
+                        continue;
+                    }
+                    BrowserSseAction::NeedsReauth => {
+                        if status == 403 {
+                            with_ctrl(&mut |c| {
+                                c.last_notice =
+                                    Some("Channel stream access forbidden (403)".to_owned());
+                            });
+                            patch_ui();
+                            return;
+                        }
+                        close_observe_ws();
+                        let mut urls_to_revoke = Vec::new();
+                        with_ctrl(&mut |c| {
+                            let _ = c.dispatch(Action::LogoutAndPurge {
+                                reason: Some("Session expired during SSE stream".to_owned()),
+                            });
+                            urls_to_revoke = c.purge_ephemeral_ui_state();
+                            c.login_status_message =
+                                "セッションが失効しました。再度ログインしてください。".to_owned();
+                        });
+                        if let Some(win) = web_sys::window() {
+                            let _ = win.location().set_hash("");
+                        }
+                        revoke_object_urls(&urls_to_revoke);
+                        patch_ui();
+                        return;
+                    }
+                    BrowserSseAction::ScheduleReconnect { delay_ms, .. } => {
+                        with_ctrl(&mut |c| {
+                            c.sse_reconnect_count = c.sse_reconnect_count.saturating_add(1);
+                            c.last_notice =
+                                Some(format!("SSE transient HTTP {status}; reconnecting"));
+                        });
+                        let wait_ms = (delay_ms.clamp(150, 1500)) as i32;
+                        let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                            if let Some(win) = web_sys::window() {
+                                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    &resolve, wait_ms,
+                                );
+                            } else {
+                                let _ = resolve.call0(&JsValue::UNDEFINED);
+                            }
+                        });
+                        let _ = JsFuture::from(sleep_promise).await;
+                        continue;
+                    }
+                    BrowserSseAction::Connected => {}
+                    BrowserSseAction::RevokedStop { .. } | BrowserSseAction::Exhausted => {
+                        patch_ui();
+                        return;
+                    }
+                }
+
+                let Some(body) = resp.body() else {
+                    return;
+                };
+                let Ok(reader) = body.get_reader().dyn_into::<ReadableStreamDefaultReader>() else {
+                    return;
+                };
+                ACTIVE_SSE.with(|s| {
+                    let mut h = s.borrow_mut();
+                    if h.generation == generation {
+                        h.reader = Some(reader.clone());
+                    }
+                });
+
+                let mut parser = SseParser::default();
+                loop {
+                    let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                    if !still_current {
+                        let _ = reader.cancel();
+                        break;
+                    }
+                    let Ok(chunk_val) = JsFuture::from(reader.read()).await else {
+                        break;
+                    };
+                    let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if done {
+                        break;
+                    }
+                    let Ok(value) = Reflect::get(&chunk_val, &JsValue::from_str("value")) else {
+                        continue;
+                    };
+                    if value.is_undefined() || value.is_null() {
+                        continue;
+                    }
+                    let bytes = Uint8Array::new(&value).to_vec();
+                    if let Ok(frames) = parser.push_bytes(&bytes) {
+                        let mut changed = false;
+                        let now_ms = web_sys::window()
+                            .and_then(|w| w.performance())
+                            .map(|p| p.now() as u64)
+                            .unwrap_or(0);
+                        for frame in frames {
+                            with_ctrl(&mut |c| {
+                                if let Ok(evt) = c.sse.on_frame(&frame, now_ms)
+                                    && apply_chat_sse_event(c, session_epoch, &channel_id, evt)
+                                {
+                                    changed = true;
+                                }
+                            });
+                        }
+                        if changed {
+                            patch_ui();
+                        }
+                    }
+                }
+                let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                if still_current {
                     let query = MessagePageQuery {
                         before: None,
                         after: None,
@@ -1994,110 +2471,19 @@ pub mod wasm_net {
                         });
                         patch_ui();
                     }
-                    return;
-                }
-                BrowserSseAction::NeedsReauth => {
-                    with_ctrl(&mut |c| {
-                        let _ = c.dispatch(Action::LogoutAndPurge {
-                            reason: Some("Session expired during SSE stream".to_owned()),
-                        });
+                    let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                        if let Some(win) = web_sys::window() {
+                            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                &resolve, 500,
+                            );
+                        } else {
+                            let _ = resolve.call0(&JsValue::UNDEFINED);
+                        }
                     });
-                    patch_ui();
-                    return;
-                }
-                BrowserSseAction::Connected => {}
-                _ => return,
-            }
-
-            let Some(body) = resp.body() else {
-                return;
-            };
-            let Ok(reader) = body.get_reader().dyn_into::<ReadableStreamDefaultReader>() else {
-                return;
-            };
-            ACTIVE_SSE.with(|s| {
-                let mut h = s.borrow_mut();
-                if h.generation == generation {
-                    h.reader = Some(reader.clone());
-                }
-            });
-
-            let mut parser = SseParser::default();
-            loop {
-                let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
-                if !still_current {
-                    let _ = reader.cancel();
-                    break;
-                }
-                let Ok(chunk_val) = JsFuture::from(reader.read()).await else {
-                    break;
-                };
-                let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
-                let Ok(value) = Reflect::get(&chunk_val, &JsValue::from_str("value")) else {
-                    continue;
-                };
-                if value.is_undefined() || value.is_null() {
+                    let _ = JsFuture::from(sleep_promise).await;
                     continue;
                 }
-                let bytes = Uint8Array::new(&value).to_vec();
-                if let Ok(frames) = parser.push_bytes(&bytes) {
-                    let mut changed = false;
-                    let now_ms = web_sys::window()
-                        .and_then(|w| w.performance())
-                        .map(|p| p.now() as u64)
-                        .unwrap_or(0);
-                    for frame in frames {
-                        with_ctrl(&mut |c| {
-                            if let Ok(evt) = c.sse.on_frame(&frame, now_ms)
-                                && apply_chat_sse_event(c, session_epoch, &channel_id, evt)
-                            {
-                                changed = true;
-                            }
-                        });
-                    }
-                    if changed {
-                        patch_ui();
-                    }
-                }
-            }
-            let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
-            if still_current {
-                let query = MessagePageQuery {
-                    before: None,
-                    after: None,
-                    limit: Some(50),
-                };
-                if let Ok(req) = build_list_messages_request(&origin, &channel_id, &query)
-                    && let Ok((200, Some(page))) = execute_api_json::<MessagePageDto>(&req).await
-                {
-                    with_ctrl(&mut |c| {
-                        let _ = apply_messages_page_response(
-                            c,
-                            session_epoch,
-                            &channel_id,
-                            &page,
-                            false,
-                        );
-                    });
-                    patch_ui();
-                }
-                let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
-                    if let Some(win) = web_sys::window() {
-                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 500);
-                    } else {
-                        let _ = resolve.call0(&JsValue::UNDEFINED);
-                    }
-                });
-                let _ = JsFuture::from(sleep_promise).await;
-                continue;
-            }
-            break;
+                break;
             }
         });
     }
@@ -2294,6 +2680,7 @@ pub mod wasm_net {
         file_name: String,
         declared_mime: String,
         with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
     ) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
@@ -2303,9 +2690,28 @@ pub mod wasm_net {
                 return;
             };
             let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
+                with_ctrl(&mut |c| {
+                    if let Some(art) = c.state.activity.artifacts.get_mut(&artifact_id) {
+                        art.download_state = ArtifactDownloadState::Failed {
+                            reason: "Network error during download".to_owned(),
+                        };
+                    }
+                    c.last_notice = Some("Artifact download failed: network error".to_owned());
+                });
+                patch_ui();
                 return;
             };
             if !(200..300).contains(&resp.status()) {
+                let status = resp.status();
+                with_ctrl(&mut |c| {
+                    if let Some(art) = c.state.activity.artifacts.get_mut(&artifact_id) {
+                        art.download_state = ArtifactDownloadState::Failed {
+                            reason: format!("HTTP {status}"),
+                        };
+                    }
+                    c.last_notice = Some(format!("Artifact download failed: HTTP {status}"));
+                });
+                patch_ui();
                 return;
             }
             let Ok(abuf_promise) = resp.array_buffer() else {
@@ -2315,8 +2721,21 @@ pub mod wasm_net {
                 return;
             };
             let bytes = Uint8Array::new(&abuf_val).to_vec();
-            let Ok(safe_plan) = prepare_safe_download(&file_name, &declared_mime, &bytes) else {
-                return;
+            let safe_plan = match prepare_safe_download(&file_name, &declared_mime, &bytes) {
+                Ok(p) => p,
+                Err(err) => {
+                    let reason = format!("Blocked active content: {err}");
+                    with_ctrl(&mut |c| {
+                        if let Some(art) = c.state.activity.artifacts.get_mut(&artifact_id) {
+                            art.download_state = ArtifactDownloadState::Failed {
+                                reason: reason.clone(),
+                            };
+                        }
+                        c.last_notice = Some(reason.clone());
+                    });
+                    patch_ui();
+                    return;
+                }
             };
             let parts = Array::new();
             let u8_arr = Uint8Array::from(bytes.as_slice());
@@ -2331,6 +2750,10 @@ pub mod wasm_net {
             };
             with_ctrl(&mut |c| {
                 c.object_urls.register(obj_url.clone());
+                if let Some(art) = c.state.activity.artifacts.get_mut(&artifact_id) {
+                    art.download_state = ArtifactDownloadState::Completed;
+                }
+                c.last_notice = Some(format!("Downloaded {}", safe_plan.file_name));
                 let _ = c.dispatch(Action::RegisterObjectUrl {
                     url: obj_url.clone(),
                 });
@@ -2343,6 +2766,7 @@ pub mod wasm_net {
                 anchor.set_download(&safe_plan.file_name);
                 anchor.click();
             }
+            patch_ui();
         });
     }
 
@@ -2371,11 +2795,7 @@ pub mod wasm_net {
     }
 
     /// Creates a space (`POST /v1/ui/spaces`) and updates state.
-    pub fn spawn_create_space(
-        name: String,
-        with_ctrl: ControllerAccessor,
-        patch_ui: fn(),
-    ) {
+    pub fn spawn_create_space(name: String, with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 return;
@@ -2468,17 +2888,114 @@ pub mod wasm_net {
             let req_body = StudioGenerateRequest {
                 package_kind,
                 prompt,
+                generation_mode: Some("auto".to_owned()),
                 ..StudioGenerateRequest::default()
             };
             if let Ok(req) = build_studio_generate_request(&origin, csrf.as_deref(), &req_body)
                 && let Ok((status, Some(_))) =
                     execute_api_json::<StudioGenerateResponse>(&req).await
                 && (200..300).contains(&status)
-                && let Ok(st_req) = build_studio_state_request(&origin)
-                && let Ok((200, Some(st))) = execute_api_json::<StudioStateDto>(&st_req).await
             {
+                if let Ok(st_req) = build_studio_state_request(&origin)
+                    && let Ok((200, Some(st))) = execute_api_json::<StudioStateDto>(&st_req).await
+                {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_studio_state_response(c, epoch, &st);
+                    });
+                }
+                if let Ok(rel_req) = build_studio_list_releases_request(&origin)
+                    && let Ok((200, Some(rel_dto))) =
+                        execute_api_json::<StudioReleasesListDto>(&rel_req).await
+                {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_studio_releases_response(c, epoch, &rel_dto.items);
+                    });
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    /// Studio release lifecycle RPC (`POST /v1/ui/studio/releases/{id}/{action}`).
+    pub fn spawn_studio_release_action(
+        release_id: String,
+        action: String,
+        expected_artifact_sha256: Option<String>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let req_body = StudioLifecycleRequest {
+                expected_artifact_sha256,
+            };
+            if let Ok(req) = build_studio_release_action_request(
+                &origin,
+                csrf.as_deref(),
+                &release_id,
+                &action,
+                &req_body,
+            ) && let Ok((status, _)) =
+                execute_api_json::<StudioReleaseActionResponse>(&req).await
+                && (200..300).contains(&status)
+            {
+                if let Ok(st_req) = build_studio_state_request(&origin)
+                    && let Ok((200, Some(st))) = execute_api_json::<StudioStateDto>(&st_req).await
+                {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_studio_state_response(c, epoch, &st);
+                    });
+                }
+                if let Ok(rel_req) = build_studio_list_releases_request(&origin)
+                    && let Ok((200, Some(rel_dto))) =
+                        execute_api_json::<StudioReleasesListDto>(&rel_req).await
+                {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_studio_releases_response(c, epoch, &rel_dto.items);
+                    });
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    /// Studio space proposal RPC (`POST /v1/ui/studio/space-proposal`).
+    pub fn spawn_studio_space_proposal(
+        prompt: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_studio_space_proposal_request(&origin, csrf.as_deref(), &prompt)
+                && let Ok((status, Some(dto))) =
+                    execute_api_json::<StudioSpaceProposalResponseDto>(&req).await
+                && (200..300).contains(&status)
+            {
+                let summary = dto
+                    .summary
+                    .or(dto.title)
+                    .unwrap_or_else(|| "Space proposal ready".to_owned());
                 with_ctrl(&mut |c| {
-                    let _ = apply_studio_state_response(c, epoch, &st);
+                    if c.state.session.scope.matches_session_epoch(epoch) {
+                        c.studio_last_proposal = Some(summary.clone());
+                    }
                 });
                 patch_ui();
             }

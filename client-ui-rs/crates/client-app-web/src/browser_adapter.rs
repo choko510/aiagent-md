@@ -17,9 +17,8 @@ use client_core::{
     ObserveRejectReason,
 };
 use client_transport::{
-    ChatSseEvent, DurableSseState, ObserveFrameDecoder, ObserveWsSubprotocolHeader,
-    SseFrame, SseReconnectPolicy, is_strict_loopback_host, redact_secret_text,
-    sha256_hex,
+    ChatSseEvent, DurableSseState, ObserveFrameDecoder, ObserveWsSubprotocolHeader, SseFrame,
+    SseReconnectPolicy, is_strict_loopback_host, redact_secret_text, sha256_hex,
 };
 use client_view_model::IME_PROCESS_KEY_CODE;
 use serde::{Deserialize, Serialize};
@@ -274,8 +273,8 @@ pub fn build_same_origin_fetch_plan(
         };
         let rest = &trimmed_target[after_scheme_idx + 3..];
         let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let target_origin = trimmed_target[..after_scheme_idx + 3 + authority_end]
-            .to_ascii_lowercase();
+        let target_origin =
+            trimmed_target[..after_scheme_idx + 3 + authority_end].to_ascii_lowercase();
         if target_origin != normalized_origin {
             return Err(BrowserAdapterError::CrossOriginForbidden {
                 expected_origin: normalized_origin,
@@ -360,7 +359,7 @@ impl BrowserSseAdapter {
         channel_id: &str,
     ) -> Result<FetchRequestPlan, BrowserAdapterError> {
         let clean_channel = sanitize_path_segment(channel_id)?;
-        let path = format!("/v1/ui/channels/{clean_channel}/stream");
+        let path = client_transport::routes::route_ui_channel_stream(&clean_channel, None);
         let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
         plan.headers
             .insert("Accept".to_owned(), "text/event-stream".to_owned());
@@ -507,7 +506,8 @@ impl BrowserObserveAdapter {
         raw_bytes: &[u8],
     ) -> Result<(), BrowserAdapterError> {
         let mut decoder = ObserveFrameDecoder::default();
-        let decoded = decoder.decode_binary_frame(raw_bytes)
+        let decoded = decoder
+            .decode_binary_frame(raw_bytes)
             .map_err(|e| BrowserAdapterError::ObserveProtocol(e.to_string()))?;
 
         if decoded.meta.is_privacy_blocked() {
@@ -911,7 +911,10 @@ impl DeepLinkTarget {
 
 /// Parses and validates a browser hash deep link (`#space/<id>[/<channel>]`, `#chat/<id>`, etc.).
 pub fn parse_deep_link(raw_hash: &str) -> Result<DeepLinkTarget, BrowserAdapterError> {
-    let trimmed = raw_hash.trim().trim_start_matches('#').trim_start_matches('/');
+    let trimmed = raw_hash
+        .trim()
+        .trim_start_matches('#')
+        .trim_start_matches('/');
     if trimmed.is_empty() || trimmed == "home" {
         return Ok(DeepLinkTarget::Home);
     }
