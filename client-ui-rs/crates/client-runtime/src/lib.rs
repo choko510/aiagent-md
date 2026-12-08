@@ -2,7 +2,7 @@
 //!
 //! Connects [`client_core`] (`AppState` / `Action` / `Effect`) to
 //! [`client_transport`] (`ProductClient` / TLS / SSE / Observe WS) with strict
-//! session/revocation/scope fencing, secret redaction in `Debug`, and
+//! session/revocation/identity/scope fencing, secret redaction in `Debug`, and
 //! exhaustive `Effect` handling.
 
 pub mod artifact;
@@ -14,10 +14,12 @@ pub mod studio;
 pub mod sync;
 
 pub use artifact::{
-    ArtifactError, ArtifactPolicy, ArtifactPreviewDisposition,
-    DEFAULT_MAX_ARTIFACT_DOWNLOAD_BYTES, DEFAULT_MAX_ARTIFACT_PREVIEW_BYTES,
-    classify_artifact_preview, fetch_artifact_download, fetch_artifact_preview,
-    is_raw_html_or_active_script,
+    ArtifactError, ArtifactPolicy, ArtifactPreviewDisposition, DEFAULT_MAX_ARTIFACT_DOWNLOAD_BYTES,
+    DEFAULT_MAX_ARTIFACT_PREVIEW_BYTES, classify_artifact_preview, fetch_artifact_download,
+    fetch_artifact_preview, is_raw_html_or_active_script,
+};
+pub use client_transport::routes::{
+    SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,
 };
 pub use executor::{
     EffectExecutionReport, RuntimeCommand, RuntimeEvent, RuntimeExecutor, RuntimeWorker,

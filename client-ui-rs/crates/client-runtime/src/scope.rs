@@ -1,4 +1,5 @@
 use client_core::ScopeEpoch;
+use client_transport::routes::TransportIdentityEnvelope;
 use client_transport::{
     AuthCredentials, ProductClient, ProductClientConfig, ProductOrigin, TransportError,
 };
@@ -31,9 +32,11 @@ impl From<&ScopeEpoch> for RuntimeScope {
 
 /// Security fence envelope attached to every async runtime command and event.
 ///
-/// Any response whose `session_epoch`, `revocation_epoch`, `principal`, or
-/// tenant/account/workspace scope does not match the active runtime envelope
-/// is treated as stale and discarded without mutating application state.
+/// Any response whose `session_epoch`, `revocation_epoch`, `principal`,
+/// `transport_identity` (`SessionInstanceId` + `TransportInstanceId` +
+/// `session_generation` + `canonical_origin`), or tenant/account/workspace scope
+/// does not match the active runtime envelope is treated as stale and discarded
+/// without mutating application state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeScopeEnvelope {
@@ -41,6 +44,8 @@ pub struct RuntimeScopeEnvelope {
     pub revocation_epoch: u64,
     pub principal: Option<String>,
     pub scope: RuntimeScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_identity: Option<TransportIdentityEnvelope>,
 }
 
 impl RuntimeScopeEnvelope {
@@ -51,6 +56,7 @@ impl RuntimeScopeEnvelope {
             revocation_epoch,
             principal: None,
             scope: RuntimeScope::default(),
+            transport_identity: None,
         }
     }
 
@@ -61,6 +67,7 @@ impl RuntimeScopeEnvelope {
             revocation_epoch: scope.revocation_epoch,
             principal,
             scope: RuntimeScope::from(scope),
+            transport_identity: None,
         }
     }
 
@@ -76,8 +83,15 @@ impl RuntimeScopeEnvelope {
         self
     }
 
+    #[must_use]
+    pub fn with_transport_identity(mut self, identity: TransportIdentityEnvelope) -> Self {
+        self.transport_identity = Some(identity);
+        self
+    }
+
     /// Returns `true` when `response` belongs to a stale session epoch, older
-    /// revocation epoch, or mismatched principal/account/tenant/workspace scope.
+    /// revocation epoch, mismatched [`TransportIdentityEnvelope`] (including
+    /// `A -> B -> A` origin switches), or mismatched principal/account/tenant/workspace scope.
     #[must_use]
     pub fn is_stale(&self, response: &Self) -> bool {
         if response.session_epoch != self.session_epoch {
@@ -85,6 +99,16 @@ impl RuntimeScopeEnvelope {
         }
         if response.revocation_epoch < self.revocation_epoch {
             return true;
+        }
+        if let Some(expected_id) = &self.transport_identity {
+            match &response.transport_identity {
+                Some(actual_id) => {
+                    if expected_id.verify_match(actual_id).is_err() {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
         }
         if let (Some(expected), Some(actual)) = (&self.principal, &response.principal)
             && expected != actual
@@ -118,7 +142,7 @@ pub const fn is_stale_epoch(current_epoch: u64, response_epoch: u64) -> bool {
     response_epoch != current_epoch
 }
 
-/// Returns `true` when `response` fails epoch/revocation/principal/scope fencing
+/// Returns `true` when `response` fails epoch/revocation/identity/principal/scope fencing
 /// against `current`.
 #[must_use]
 pub fn is_stale_envelope(current: &RuntimeScopeEnvelope, response: &RuntimeScopeEnvelope) -> bool {

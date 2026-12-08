@@ -31,6 +31,9 @@ use client_core::{
     ObserveFreshness, PrimarySection, RightPanel, SecretString, TakeoverTrustedState, reduce,
 };
 use client_theme::{ThemeSnapshot, builtin_dark, builtin_light, parse_and_validate_theme};
+pub use client_transport::routes::{
+    SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,
+};
 use client_transport::{
     AndroidKeystoreAdapter, AndroidKeystorePolicy, DurableSseState, OriginPolicy, ProductOrigin,
     SseReconnectPolicy, TransportError,
@@ -213,6 +216,142 @@ pub enum AndroidCommand {
     CancelAttachmentUpload {
         local_id: String,
     },
+    FetchModels,
+    CreatePersonalChat {
+        title: String,
+    },
+    UpdatePersonalChat {
+        chat_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
+    DeletePersonalChat {
+        chat_id: String,
+    },
+    CreateSpace {
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    UpdateSpace {
+        space_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
+    DeleteSpace {
+        space_id: String,
+    },
+    CreateSpaceChannel {
+        space_id: String,
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    UpdateChannel {
+        space_id: String,
+        channel_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
+    DeleteChannel {
+        space_id: String,
+        channel_id: String,
+    },
+    ListThreads {
+        channel_id: String,
+    },
+    CreateThread {
+        channel_id: String,
+        title: String,
+        #[serde(default)]
+        root_message_id: Option<String>,
+    },
+    FetchThreadMessages {
+        thread_id: String,
+        #[serde(default)]
+        before: Option<String>,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    SendThreadMessage {
+        thread_id: String,
+        content: String,
+        now_ms: u64,
+    },
+    ListNotes {
+        scope_kind: String,
+        scope_id: String,
+    },
+    CreateNote {
+        scope_kind: String,
+        scope_id: String,
+        title: String,
+        body: String,
+    },
+    UpdateNote {
+        note_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+    },
+    DeleteNote {
+        note_id: String,
+    },
+    ListWatches,
+    CreateWatch {
+        title: String,
+        prompt: String,
+        #[serde(default)]
+        interval_seconds: Option<u64>,
+        #[serde(default)]
+        channel_id: Option<String>,
+    },
+    ControlWatch {
+        watch_id: String,
+        action: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    DeleteWatch {
+        watch_id: String,
+    },
+    RefreshActivity {
+        #[serde(default)]
+        filter: Option<String>,
+    },
+    ControlTask {
+        task_id: String,
+        action: String,
+        idempotency_key: String,
+    },
+    DownloadArtifact {
+        artifact_id: String,
+    },
+    GetStudioState,
+    StudioGenerate {
+        package_kind: String,
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    StudioRollback {
+        confirm_reauth: bool,
+        #[serde(default)]
+        target_release_id: Option<String>,
+    },
     Logout,
 }
 
@@ -304,6 +443,11 @@ pub struct AndroidAppSession {
     pub backend_origin: Option<ProductOrigin>,
     pub keystore_policy: AndroidKeystorePolicy,
     pub patch_tracker: MobileDomPatchTracker,
+    pub selectable_models: Vec<String>,
+    session_instance_id: SessionInstanceId,
+    transport_instance_id: TransportInstanceId,
+    session_generation: u64,
+    identity: TransportIdentityEnvelope,
     active_upload_cancels: BTreeMap<String, Arc<AtomicBool>>,
     next_upload_seq: u64,
     last_outcome_unknown: bool,
@@ -325,6 +469,14 @@ impl AndroidAppSession {
         // Fail-closed defaults: Observe production hard-off, Studio WASM disabled.
         state.browser_observe.production_hard_off = true;
         state.studio.wasm_enabled = false;
+        let session_instance_id = SessionInstanceId::next();
+        let transport_instance_id = TransportInstanceId::next();
+        let identity = TransportIdentityEnvelope::new(
+            session_instance_id,
+            transport_instance_id,
+            1,
+            String::new(),
+        );
 
         Self {
             state,
@@ -338,12 +490,43 @@ impl AndroidAppSession {
             backend_origin: None,
             keystore_policy: AndroidKeystorePolicy::default(),
             patch_tracker: MobileDomPatchTracker::default(),
+            selectable_models: Vec::new(),
+            session_instance_id,
+            transport_instance_id,
+            session_generation: 1,
+            identity,
             active_upload_cancels: BTreeMap::new(),
             next_upload_seq: 1,
             last_outcome_unknown: false,
             sse_cancel_flag: Arc::new(AtomicBool::new(false)),
             worker: AndroidTransportWorker::spawn(),
         }
+    }
+
+    /// Returns the active [`TransportIdentityEnvelope`] stamped on all outbound commands
+    /// and verified on all inbound worker events.
+    #[must_use]
+    pub fn identity_envelope(&self) -> &TransportIdentityEnvelope {
+        &self.identity
+    }
+
+    /// Verifies an incoming [`TransportIdentityEnvelope`] against the active session identity.
+    pub fn verify_event_identity(
+        &self,
+        incoming: &TransportIdentityEnvelope,
+    ) -> Result<(), TransportIdentityMismatch> {
+        self.identity.verify_match(incoming)
+    }
+
+    fn rotate_transport_identity(&mut self, canonical_origin: String) {
+        self.transport_instance_id = TransportInstanceId::next();
+        self.session_generation = self.session_generation.saturating_add(1);
+        self.identity = TransportIdentityEnvelope::new(
+            self.session_instance_id,
+            self.transport_instance_id,
+            self.session_generation,
+            canonical_origin,
+        );
     }
 
     /// Returns the currently active Space ID, if the navigation section is a Space.
@@ -363,7 +546,10 @@ impl AndroidAppSession {
             space_rail_visible: true,
             channel_drawer_open: self.channel_drawer_open,
             channel_drawer_edge: ChannelDrawerEdge::Left,
-            right_panel_sheet_open: !matches!(self.state.navigation.right_panel, RightPanel::Closed),
+            right_panel_sheet_open: !matches!(
+                self.state.navigation.right_panel,
+                RightPanel::Closed
+            ),
         };
         AndroidMobileLayoutContract::from_mobile_nav(nav)
     }
@@ -447,7 +633,8 @@ impl AndroidAppSession {
             }
         };
 
-        let mut vm = TrustedShellViewModel::new(auth_status, &self.state.active_theme.protected_shell);
+        let mut vm =
+            TrustedShellViewModel::new(auth_status, &self.state.active_theme.protected_shell);
         vm.pending_approvals = pending_approvals;
         vm.emergency_stop = EmergencyStopControl {
             active: self.state.activity.badge_counts.running_runs > 0,
@@ -560,8 +747,13 @@ impl AndroidAppSession {
             self.patch_tracker.reset();
         }
 
+        self.selectable_models.clear();
+        self.rotate_transport_identity(origin.origin().to_owned());
         self.backend_origin = Some(origin.clone());
-        self.worker.send(WorkerCommand::ConfigureOrigin { origin })
+        self.worker.send(WorkerCommand::ConfigureOrigin {
+            origin,
+            identity: self.identity.clone(),
+        })
     }
 
     /// Native fresh-install login helper combining HTTPS origin validation, origin-change purge,
@@ -581,6 +773,7 @@ impl AndroidAppSession {
         if let Err(err) = self.worker.send(WorkerCommand::LoginWithToken {
             token,
             session_epoch: self.state.session.scope.session_epoch,
+            identity: self.identity.clone(),
         }) {
             return self.err_response(err);
         }
@@ -650,6 +843,7 @@ impl AndroidAppSession {
 
                 if let Err(err) = self.worker.send(WorkerCommand::UploadAttachmentFile {
                     session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
                     local_id: local_id.clone(),
                     file_path: file_path.clone(),
                     file_name,
@@ -671,8 +865,13 @@ impl AndroidAppSession {
     }
 
     fn execute_effects(&mut self, effects: &[Effect], now_ms: u64) {
+        let identity = self.identity.clone();
         for effect in effects {
             match effect {
+                Effect::CancelAllInFlightRequests { .. } => {
+                    self.cancel_active_sse_stream();
+                    self.cancel_all_active_uploads();
+                }
                 Effect::CloseSseStream => {
                     self.cancel_active_sse_stream();
                 }
@@ -680,33 +879,80 @@ impl AndroidAppSession {
                     self.observe_ws_connected = false;
                     self.state.browser_observe.wipe();
                 }
+                Effect::PurgeSecretStore | Effect::PurgeKvPrefix { .. } => {
+                    // Keystore & local cache purge are enforced by Kotlin host on logout/origin change;
+                    // Rust side guarantees in-memory credentials/streams/uploads are purged fail-closed.
+                    self.cancel_active_sse_stream();
+                    self.cancel_all_active_uploads();
+                    self.state.browser_observe.purge();
+                }
+                Effect::RevokeObjectUrls { .. } => {
+                    // Android uses private temp files with RAII cleanup rather than browser blob URLs.
+                }
                 Effect::FetchChannelMessages {
                     session_epoch,
                     channel_id,
+                    thread_id,
                     before,
                     after,
-                    ..
                 } => {
                     if self.is_authenticated_and_ready() {
-                        let _ = self.worker.send(WorkerCommand::FetchMessages {
-                            session_epoch: *session_epoch,
-                            channel_id: channel_id.clone(),
-                            before: before.clone(),
-                            after: after.clone(),
-                        });
+                        if let Some(tid) = thread_id {
+                            let _ = self.worker.send(WorkerCommand::FetchThreadMessages {
+                                session_epoch: *session_epoch,
+                                identity: identity.clone(),
+                                thread_id: tid.clone(),
+                                before: before.clone(),
+                                after: after.clone(),
+                            });
+                        } else {
+                            let _ = self.worker.send(WorkerCommand::FetchMessages {
+                                session_epoch: *session_epoch,
+                                identity: identity.clone(),
+                                channel_id: channel_id.clone(),
+                                before: before.clone(),
+                                after: after.clone(),
+                            });
+                        }
                     }
                 }
                 Effect::PostMessage {
                     session_epoch,
                     channel_id,
+                    thread_id,
                     content,
                     model,
                     artifact_ids,
                     idempotency_key,
                     logical_op_id,
-                    ..
+                } => {
+                    if self.is_authenticated_and_ready() {
+                        if let Some(tid) = thread_id {
+                            let _ = self.worker.send(WorkerCommand::SendThreadMessage {
+                                session_epoch: *session_epoch,
+                                identity: identity.clone(),
+                                thread_id: tid.clone(),
+                                content: content.clone(),
+                                model: model.clone(),
+                                artifact_ids: artifact_ids.clone(),
+                                idempotency_key: idempotency_key.clone(),
+                                logical_op_id: logical_op_id.clone(),
+                            });
+                        } else {
+                            let _ = self.worker.send(WorkerCommand::SendMessage {
+                                session_epoch: *session_epoch,
+                                identity: identity.clone(),
+                                channel_id: channel_id.clone(),
+                                content: content.clone(),
+                                model: model.clone(),
+                                artifact_ids: artifact_ids.clone(),
+                                idempotency_key: idempotency_key.clone(),
+                                logical_op_id: logical_op_id.clone(),
+                            });
+                        }
+                    }
                 }
-                | Effect::CreatePersonalChatAndPostMessage {
+                Effect::CreatePersonalChatAndPostMessage {
                     session_epoch,
                     channel_id,
                     content,
@@ -719,6 +965,7 @@ impl AndroidAppSession {
                     if self.is_authenticated_and_ready() {
                         let _ = self.worker.send(WorkerCommand::SendMessage {
                             session_epoch: *session_epoch,
+                            identity: identity.clone(),
                             channel_id: channel_id.clone(),
                             content: content.clone(),
                             model: model.clone(),
@@ -754,6 +1001,7 @@ impl AndroidAppSession {
                     if self.is_authenticated_and_ready() {
                         let _ = self.worker.send(WorkerCommand::SubmitApprovalDecision {
                             session_epoch: *session_epoch,
+                            identity: identity.clone(),
                             approval_id: approval_id.clone(),
                             decision: decision.clone(),
                             request_sha256: request_sha256.clone(),
@@ -765,14 +1013,38 @@ impl AndroidAppSession {
                         });
                     }
                 }
-                Effect::ReloadFullSnapshot { session_epoch, .. }
-                    if self.is_authenticated_and_ready() =>
-                {
-                    let _ = self.worker.send(WorkerCommand::LoadWorkspace {
-                        session_epoch: *session_epoch,
-                    });
+                Effect::ReloadFullSnapshot { session_epoch, .. } => {
+                    if self.is_authenticated_and_ready() {
+                        let _ = self.worker.send(WorkerCommand::LoadWorkspace {
+                            session_epoch: *session_epoch,
+                            identity: identity.clone(),
+                        });
+                    }
                 }
-                _ => {}
+                Effect::PersistStudioRelease { session_epoch, .. } => {
+                    if self.is_authenticated_and_ready() {
+                        let _ = self.worker.send(WorkerCommand::GetStudioState {
+                            session_epoch: *session_epoch,
+                            identity: identity.clone(),
+                        });
+                    }
+                }
+                Effect::RollbackStudioToLkg {
+                    session_epoch,
+                    release_id,
+                } => {
+                    if self.is_authenticated_and_ready() {
+                        let _ = self.worker.send(WorkerCommand::StudioRollback {
+                            session_epoch: *session_epoch,
+                            identity: identity.clone(),
+                            confirm_reauth: true,
+                            target_release_id: release_id.clone(),
+                        });
+                    }
+                }
+                Effect::EmitNotice { .. } => {
+                    // Surfaced via status snapshot / incremental DOM patch.
+                }
             }
         }
     }
@@ -792,6 +1064,7 @@ impl AndroidAppSession {
         );
         let _ = self.worker.send(WorkerCommand::ConnectSse {
             session_epoch,
+            identity: self.identity.clone(),
             channel_id,
             last_event_id,
             revocation_epoch: self.state.session.scope.revocation_epoch,
@@ -816,6 +1089,7 @@ impl AndroidAppSession {
                 if self.is_authenticated_and_ready() {
                     let _ = self.worker.send(WorkerCommand::LoadSpaceChannels {
                         session_epoch: self.state.session.scope.session_epoch,
+                        identity: self.identity.clone(),
                         space_id,
                     });
                 }
@@ -932,6 +1206,7 @@ impl AndroidAppSession {
                 if let Err(err) = self.worker.send(WorkerCommand::LoginWithToken {
                     token,
                     session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
                 }) {
                     return self.err_response(err);
                 }
@@ -961,6 +1236,7 @@ impl AndroidAppSession {
                     session_cookie,
                     csrf_token,
                     session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
                 }) {
                     return self.err_response(err);
                 }
@@ -974,6 +1250,7 @@ impl AndroidAppSession {
                 }
                 if let Err(err) = self.worker.send(WorkerCommand::LoadWorkspace {
                     session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
                 }) {
                     return self.err_response(err);
                 }
@@ -991,6 +1268,7 @@ impl AndroidAppSession {
                 }
                 if let Err(err) = self.worker.send(WorkerCommand::FetchMessages {
                     session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
                     channel_id,
                     before,
                     after,
@@ -1108,20 +1386,431 @@ impl AndroidAppSession {
                 let effects = self.dispatch_core(Action::RemoveAttachmentDraft { local_id });
                 self.ok_response(true, effects.len())
             }
+            AndroidCommand::FetchModels => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before fetching models".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::FetchModels {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CreatePersonalChat { title } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before creating personal chat".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::CreatePersonalChat {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    title,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::UpdatePersonalChat { chat_id, title, pinned, archived } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before updating personal chat".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::UpdatePersonalChat {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    chat_id,
+                    title,
+                    pinned,
+                    archived,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::DeletePersonalChat { chat_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before deleting personal chat".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::DeletePersonalChat {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    chat_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CreateSpace { name, description } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before creating space".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::CreateSpace {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    name,
+                    description,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::UpdateSpace { space_id, name, pinned, archived } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before updating space".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::UpdateSpace {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    space_id,
+                    name,
+                    pinned,
+                    archived,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::DeleteSpace { space_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before deleting space".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::DeleteSpace {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    space_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CreateSpaceChannel { space_id, name, description } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before creating channel".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::CreateSpaceChannel {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    space_id,
+                    name,
+                    description,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::UpdateChannel { space_id, channel_id, name, pinned, archived } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before updating channel".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::UpdateChannel {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    space_id,
+                    channel_id,
+                    name,
+                    pinned,
+                    archived,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::DeleteChannel { space_id, channel_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before deleting channel".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::DeleteChannel {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    space_id,
+                    channel_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ListThreads { channel_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before listing threads".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::ListThreads {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    channel_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CreateThread { channel_id, title, root_message_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before creating thread".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::CreateThread {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    channel_id,
+                    title,
+                    root_message_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::FetchThreadMessages { thread_id, before, after } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before fetching thread messages".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::FetchThreadMessages {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    thread_id,
+                    before,
+                    after,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::SendThreadMessage { thread_id, content, now_ms } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before sending thread message".to_owned());
+                }
+                let op_id = format!("android-thread-msg-{now_ms}");
+                if let Err(err) = self.worker.send(WorkerCommand::SendThreadMessage {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    thread_id,
+                    content,
+                    model: None,
+                    artifact_ids: Vec::new(),
+                    idempotency_key: op_id.clone(),
+                    logical_op_id: op_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ListNotes { scope_kind, scope_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before listing notes".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::ListNotes {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    scope_kind,
+                    scope_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CreateNote { scope_kind, scope_id, title, body } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before creating note".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::CreateNote {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    scope_kind,
+                    scope_id,
+                    title,
+                    body,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::UpdateNote { note_id, title, body } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before updating note".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::UpdateNote {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    note_id,
+                    title,
+                    body,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::DeleteNote { note_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before deleting note".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::DeleteNote {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    note_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ListWatches => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before listing watches".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::ListWatches {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::CreateWatch { title, prompt, interval_seconds, channel_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before creating watch".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::CreateWatch {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    title,
+                    prompt,
+                    interval_seconds,
+                    channel_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ControlWatch { watch_id, action, idempotency_key } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before controlling watch".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::ControlWatch {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    watch_id,
+                    action,
+                    idempotency_key,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::DeleteWatch { watch_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before deleting watch".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::DeleteWatch {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    watch_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::RefreshActivity { filter } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before refreshing activity".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::RefreshActivity {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    filter,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ControlTask { task_id, action, idempotency_key } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before controlling task".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::ControlTask {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    task_id,
+                    action,
+                    idempotency_key,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::DownloadArtifact { artifact_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before downloading artifact".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::DownloadArtifact {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    artifact_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::GetStudioState => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before fetching studio state".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::GetStudioState {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioGenerate { package_kind, prompt, model } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before generating studio package".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::StudioGenerate {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    package_kind,
+                    prompt,
+                    model,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioRollback { confirm_reauth, target_release_id } => {
+                if !self.is_authenticated_and_ready() {
+                    return self.err_response("session must be server-verified before rolling back studio".to_owned());
+                }
+                if let Err(err) = self.worker.send(WorkerCommand::StudioRollback {
+                    session_epoch: self.state.session.scope.session_epoch,
+                    identity: self.identity.clone(),
+                    confirm_reauth,
+                    target_release_id,
+                }) {
+                    return self.err_response(err);
+                }
+                self.ok_response(true, 1)
+            }
             AndroidCommand::Logout => {
                 let current_epoch = self.state.session.scope.session_epoch;
+                let logout_identity = self.identity.clone();
+                let current_origin = self
+                    .backend_origin
+                    .as_ref()
+                    .map(|o| o.origin().to_owned())
+                    .unwrap_or_default();
                 self.cancel_active_sse_stream();
                 self.cancel_all_active_uploads();
                 self.observe_ws_connected = false;
                 self.requires_reauth = false;
                 self.last_outcome_unknown = false;
+                self.selectable_models.clear();
                 self.state.browser_observe.purge();
                 let _ = self.worker.send(WorkerCommand::Logout {
                     session_epoch: current_epoch,
+                    identity: logout_identity,
                 });
                 let effects = self.dispatch_core(Action::LogoutAndPurge {
                     reason: Some("android_user_logout".to_owned()),
                 });
+                // Rotate transport identity so any in-flight responses from before logout are rejected.
+                self.rotate_transport_identity(current_origin);
                 self.patch_tracker.reset();
                 self.ok_response(true, effects.len())
             }
@@ -1135,6 +1824,14 @@ impl AndroidAppSession {
         let mut summaries = Vec::with_capacity(raw_events.len());
 
         for evt in raw_events {
+            // B-02: Strict TransportIdentityEnvelope verification on EVERY inbound worker event.
+            // Logout emits with the pre-rotation identity, so allow LoggedOut through after epoch check;
+            // all other events MUST strictly match session_instance_id, transport_instance_id,
+            // session_generation, and canonical_origin (rejecting A->B->A stale replies).
+            let is_logout_evt = matches!(evt, WorkerEvent::LoggedOut { .. });
+            if !is_logout_evt && self.verify_event_identity(evt.identity()).is_err() {
+                continue;
+            }
             let current_epoch = self.state.session.scope.session_epoch;
             match evt {
                 WorkerEvent::SessionVerified {
@@ -1147,6 +1844,7 @@ impl AndroidAppSession {
                     revocation_epoch,
                     capabilities,
                     csrf_token,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1173,6 +1871,7 @@ impl AndroidAppSession {
                 WorkerEvent::SessionVerificationFailed {
                     session_epoch,
                     reason,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1190,6 +1889,22 @@ impl AndroidAppSession {
                         outcome_unknown: false,
                     });
                 }
+                WorkerEvent::ModelsLoaded {
+                    session_epoch,
+                    models_count,
+                    selectable_models,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    self.selectable_models = selectable_models;
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "models_loaded".to_owned(),
+                        detail: Some(format!("models={models_count}")),
+                        outcome_unknown: false,
+                    });
+                }
                 WorkerEvent::WorkspaceLoaded {
                     session_epoch,
                     spaces,
@@ -1197,6 +1912,7 @@ impl AndroidAppSession {
                     chats,
                     activity_items,
                     badge_counts,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1215,10 +1931,84 @@ impl AndroidAppSession {
                         outcome_unknown: false,
                     });
                 }
+                WorkerEvent::PersonalChatCreated {
+                    session_epoch,
+                    chat,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let id = chat.chat_id.clone();
+                    self.state.navigation.personal_chats.push(chat);
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "personal_chat_created".to_owned(),
+                        detail: Some(id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::PersonalChatsUpdated {
+                    session_epoch,
+                    chats,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = chats.len();
+                    self.state.navigation.personal_chats = chats;
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "personal_chats_updated".to_owned(),
+                        detail: Some(format!("count={count}")),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::SpaceCreated {
+                    session_epoch,
+                    space,
+                    default_channel,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let space_id = space.space_id.clone();
+                    self.state.navigation.spaces.push(space);
+                    if let Some(ch) = default_channel {
+                        self.state
+                            .navigation
+                            .channels_by_space
+                            .entry(space_id.clone())
+                            .or_default()
+                            .push(ch);
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "space_created".to_owned(),
+                        detail: Some(space_id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::SpacesUpdated {
+                    session_epoch,
+                    spaces,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = spaces.len();
+                    self.state.navigation.spaces = spaces;
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "spaces_updated".to_owned(),
+                        detail: Some(format!("count={count}")),
+                        outcome_unknown: false,
+                    });
+                }
                 WorkerEvent::SpaceChannelsLoaded {
                     session_epoch,
                     space_id,
                     channels,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1234,12 +2024,35 @@ impl AndroidAppSession {
                         outcome_unknown: false,
                     });
                 }
+                WorkerEvent::ChannelCreated {
+                    session_epoch,
+                    space_id,
+                    channel,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let ch_id = channel.channel_id.clone();
+                    self.state
+                        .navigation
+                        .channels_by_space
+                        .entry(space_id)
+                        .or_default()
+                        .push(channel);
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "channel_created".to_owned(),
+                        detail: Some(ch_id),
+                        outcome_unknown: false,
+                    });
+                }
                 WorkerEvent::MessagesLoaded {
                     session_epoch,
                     channel_id,
                     items,
                     page_info,
                     preserve_older,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1263,6 +2076,7 @@ impl AndroidAppSession {
                     channel_id,
                     logical_op_id,
                     message,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1293,6 +2107,7 @@ impl AndroidAppSession {
                     logical_op_id,
                     reason,
                     outcome_unknown,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1311,12 +2126,121 @@ impl AndroidAppSession {
                         outcome_unknown,
                     });
                 }
+                WorkerEvent::ThreadsLoaded {
+                    session_epoch,
+                    channel_id,
+                    thread_ids,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "threads_loaded".to_owned(),
+                        detail: Some(format!("{channel_id}:{}", thread_ids.len())),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::ThreadCreated {
+                    session_epoch,
+                    thread_id,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "thread_created".to_owned(),
+                        detail: Some(thread_id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::NotesLoaded {
+                    session_epoch,
+                    note_ids,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "notes_loaded".to_owned(),
+                        detail: Some(format!("count={}", note_ids.len())),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::NoteMutated {
+                    session_epoch,
+                    operation,
+                    note_id,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: format!("note_{operation}"),
+                        detail: Some(note_id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::WatchesLoaded {
+                    session_epoch,
+                    watch_ids,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "watches_loaded".to_owned(),
+                        detail: Some(format!("count={}", watch_ids.len())),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::WatchMutated {
+                    session_epoch,
+                    operation,
+                    watch_id,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: format!("watch_{operation}"),
+                        detail: Some(watch_id),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::ActivityRefreshed {
+                    session_epoch,
+                    activity_items,
+                    badge_counts,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = activity_items.len();
+                    let _ = self.dispatch_core(Action::ActivityLoaded {
+                        session_epoch,
+                        items: activity_items,
+                        badge_counts,
+                    });
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "activity_refreshed".to_owned(),
+                        detail: Some(format!("count={count}")),
+                        outcome_unknown: false,
+                    });
+                }
                 WorkerEvent::ApprovalSettled {
                     session_epoch,
                     approval_id,
                     logical_op_id,
                     result,
                     now_ms,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1334,6 +2258,69 @@ impl AndroidAppSession {
                         outcome_unknown: false,
                     });
                 }
+                WorkerEvent::TaskControlled {
+                    session_epoch,
+                    task_id,
+                    action,
+                    status,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "task_controlled".to_owned(),
+                        detail: Some(format!("{task_id}:{action}:{status}")),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::ArtifactDownloaded {
+                    session_epoch,
+                    artifact_id,
+                    media_type,
+                    byte_length,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "artifact_downloaded".to_owned(),
+                        detail: Some(format!("{artifact_id}:{media_type}:{byte_length}")),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::StudioStateLoaded {
+                    session_epoch,
+                    revocation_epoch,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    // Fail-closed: Studio WASM stays disabled on Android regardless of server hint.
+                    self.state.studio.wasm_enabled = false;
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: "studio_state_loaded".to_owned(),
+                        detail: Some(format!("revocation_epoch={revocation_epoch}")),
+                        outcome_unknown: false,
+                    });
+                }
+                WorkerEvent::StudioMutated {
+                    session_epoch,
+                    operation,
+                    detail,
+                    ..
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(AndroidPolledEventSummary {
+                        kind: format!("studio_{operation}"),
+                        detail: Some(detail),
+                        outcome_unknown: false,
+                    });
+                }
                 WorkerEvent::AttachmentUploaded {
                     session_epoch,
                     local_id,
@@ -1341,6 +2328,7 @@ impl AndroidAppSession {
                     sha256,
                     byte_length,
                     media_type,
+                    ..
                 } => {
                     self.active_upload_cancels.remove(&local_id);
                     if session_epoch != current_epoch || self.requires_reauth {
@@ -1371,6 +2359,7 @@ impl AndroidAppSession {
                     local_id,
                     reason,
                     cancelled,
+                    ..
                 } => {
                     self.active_upload_cancels.remove(&local_id);
                     if session_epoch != current_epoch {
@@ -1398,6 +2387,7 @@ impl AndroidAppSession {
                 WorkerEvent::SseConnected {
                     session_epoch,
                     channel_id,
+                    ..
                 } => {
                     if session_epoch != current_epoch || self.requires_reauth {
                         continue;
@@ -1412,6 +2402,7 @@ impl AndroidAppSession {
                 WorkerEvent::SseEvent {
                     session_epoch,
                     event,
+                    ..
                 } => {
                     if session_epoch != current_epoch || self.requires_reauth {
                         continue;
@@ -1431,6 +2422,7 @@ impl AndroidAppSession {
                 WorkerEvent::SseHttpStatus {
                     session_epoch,
                     status_code,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1449,6 +2441,7 @@ impl AndroidAppSession {
                 WorkerEvent::SseDisconnected {
                     session_epoch,
                     reason,
+                    ..
                 } => {
                     if session_epoch != current_epoch {
                         continue;
@@ -1531,10 +2524,7 @@ impl AndroidAppSession {
             observe_has_frame: self.state.browser_observe.has_frame(),
             requires_reauth: self.requires_reauth,
             https_only_enforced: !cfg!(feature = "allow-loopback-http"),
-            backend_origin: self
-                .backend_origin
-                .as_ref()
-                .map(|o| o.origin().to_owned()),
+            backend_origin: self.backend_origin.as_ref().map(|o| o.origin().to_owned()),
             keystore_backup_excluded: self.keystore_policy.require_backup_excluded,
         }
     }

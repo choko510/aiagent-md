@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "r8-mobile-build.v1",
+  "measuredAtUtc": "2026-12-08T11:45:53+00:00",
+  "android": {
+    "buildScript": "client-ui-rs/scripts/build-android-apk.sh",
+    "status": "PASS",
+    "sharedContracts": {
+      "mobileDomPatchSource": "client-mobile-shell::dom_patch",
+      "canonicalRoutesSource": "client-transport::routes",
+      "transportIdentityEnvelope": true,
+      "safStreamingChunkedUpload": true
+    },
+    "ndkJniLibraries": {
+      "arm64-v8a": {
+        "file": "libclient_app_android.so",
+        "bytes": 8874720,
+        "sha256": "b24853fb25d5eb66ad1acf075b3844cd45c27b4711c41108021e084cc6704471"
+      },
+      "x86_64": {
+        "file": "libclient_app_android.so",
+        "bytes": 8828192,
+        "sha256": "5952daa01453c7942803ff554a05017e880933c5f5ffb2b932197b486d82cefa"
+      }
+    },
+    "debugApk": {
+      "file": "app-debug.apk",
+      "bytes": 21312320,
+      "sha256": "a6284af171e93eda671d803b700409746f3b8ba8ceae1f0bdb6025475330e601",
+      "apksignerVerify": "PASS",
+      "signer": "CN=Android Debug",
+      "signerSha256": "601fe38a88ed168526772b65a91a774e9c94c9e9bc15123f9c14b970f71897c9"
+    },
+    "unitAndIntegrationTests": {
+      "defaultStrictHttps": "16 passed, 0 failed",
+      "allowLoopbackHttp": "18 passed, 0 failed",
+      "livePg15ContractHarness": "PASS (r8-android-product-contract.json)"
+    },
+    "emulatorLiveE2e": "PARKED_EXTERNAL",
+    "releasePlaySigning": "PARKED_EXTERNAL"
+  }
+}

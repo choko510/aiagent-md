@@ -696,16 +696,21 @@ impl RuntimeExecutor {
     }
 
     fn require_client(&self) -> Result<Arc<ProductClient>, TransportError> {
-        self.client.as_ref().map(Arc::clone).ok_or_else(|| {
-            TransportError::Protocol("runtime client is not connected".to_string())
-        })
+        self.client
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| TransportError::Protocol("runtime client is not connected".to_string()))
     }
 
     fn is_envelope_stale(&self, candidate: &RuntimeScopeEnvelope) -> bool {
         self.active_envelope.is_stale(candidate)
     }
 
-    fn envelope_for_sync(&self, base: &RuntimeScopeEnvelope, payload: &LiveSyncPayload) -> RuntimeScopeEnvelope {
+    fn envelope_for_sync(
+        &self,
+        base: &RuntimeScopeEnvelope,
+        payload: &LiveSyncPayload,
+    ) -> RuntimeScopeEnvelope {
         RuntimeScopeEnvelope {
             session_epoch: base.session_epoch,
             revocation_epoch: base.revocation_epoch.max(payload.studio.revocation_epoch),
@@ -717,6 +722,7 @@ impl RuntimeExecutor {
                 channel_id: payload.channels.first().map(|c| c.id.clone()),
                 task_id: None,
             },
+            transport_identity: base.transport_identity.clone(),
         }
     }
 
@@ -1117,17 +1123,19 @@ impl RuntimeExecutor {
                             events,
                         }
                     }
-                    Err(TransportError::CursorExpired410 { .. }) => EffectExecutionReport::Executed {
-                        envelope: env.clone(),
-                        actions: vec![Action::SseHttpStatus {
-                            session_epoch,
-                            status_code: 410,
-                        }],
-                        events: vec![RuntimeEvent::SseStatus {
-                            envelope: env,
-                            status_code: 410,
-                        }],
-                    },
+                    Err(TransportError::CursorExpired410 { .. }) => {
+                        EffectExecutionReport::Executed {
+                            envelope: env.clone(),
+                            actions: vec![Action::SseHttpStatus {
+                                session_epoch,
+                                status_code: 410,
+                            }],
+                            events: vec![RuntimeEvent::SseStatus {
+                                envelope: env,
+                                status_code: 410,
+                            }],
+                        }
+                    }
                     Err(TransportError::HttpStatus { status, .. }) => {
                         EffectExecutionReport::Executed {
                             envelope: env.clone(),
@@ -1714,10 +1722,7 @@ impl RuntimeExecutor {
                     });
                     return;
                 }
-                match self
-                    .require_client()
-                    .and_then(|c| fetch_model_catalog(&c))
-                {
+                match self.require_client().and_then(|c| fetch_model_catalog(&c)) {
                     Ok(catalog) => emit(RuntimeEvent::ModelsLoaded { envelope, catalog }),
                     Err(e) => emit_transport_error(emit, envelope, "fetch_models", e),
                 }
@@ -2665,8 +2670,9 @@ impl RuntimeExecutor {
                 {
                     emit(RuntimeEvent::ObserveRejected {
                         envelope,
-                        reason: "TLS WebSocket dialer requires platform host bridge in release mode"
-                            .to_string(),
+                        reason:
+                            "TLS WebSocket dialer requires platform host bridge in release mode"
+                                .to_string(),
                     });
                 }
             }
@@ -2883,12 +2889,8 @@ fn run_worker_loop(
                 let wk = wakeup.clone();
 
                 thread::spawn(move || {
-                    match client.open_channel_sse(
-                        &channel_id,
-                        thread_id.as_deref(),
-                        None,
-                        durable,
-                    ) {
+                    match client.open_channel_sse(&channel_id, thread_id.as_deref(), None, durable)
+                    {
                         Ok(mut stream) => {
                             while !cancel.load(Ordering::SeqCst) {
                                 match stream.next_frame() {
@@ -2986,8 +2988,9 @@ fn run_worker_loop(
                     let _ = (policy, control);
                     let _ = tx.send(RuntimeEvent::ObserveRejected {
                         envelope,
-                        reason: "TLS WebSocket dialer requires platform host bridge in release mode"
-                            .to_string(),
+                        reason:
+                            "TLS WebSocket dialer requires platform host bridge in release mode"
+                                .to_string(),
                     });
                     notify(&wk);
                 }

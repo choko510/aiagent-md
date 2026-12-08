@@ -14,6 +14,15 @@ use crate::{
     upload_attachment_file_json, validate_origin_https_only,
 };
 
+#[inline]
+fn decode_handle(handle: jlong) -> u64 {
+    if handle <= 0 {
+        0
+    } else {
+        decode_handle(handle)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeCreateSession<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
@@ -34,7 +43,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDispatchJson<'ca
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
             let payload: String = action_json.try_to_string(env)?;
-            let response = dispatch_json(handle as u64, &payload);
+            let response = dispatch_json(decode_handle(handle), &payload);
             JString::from_str(env, response)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -50,7 +59,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDispatchWebViewJ
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
             let payload: String = action_json.try_to_string(env)?;
-            let response = dispatch_webview_json(handle as u64, &payload);
+            let response = dispatch_webview_json(decode_handle(handle), &payload);
             JString::from_str(env, response)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -68,7 +77,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeLoginWithToken<'
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
             let origin: String = origin_url.try_to_string(env)?;
             let tok: String = token.try_to_string(env)?;
-            let response = login_with_token_json(handle as u64, &origin, &tok);
+            let response = login_with_token_json(decode_handle(handle), &origin, &tok);
             JString::from_str(env, response)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -90,7 +99,8 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeUploadAttachment
             let name: String = file_name.try_to_string(env)?;
             let mime: String = mime_type.try_to_string(env)?;
             let idem: String = idempotency_key.try_to_string(env)?;
-            let response = upload_attachment_file_json(handle as u64, &path, &name, &mime, &idem);
+            let response =
+                upload_attachment_file_json(decode_handle(handle), &path, &name, &mime, &idem);
             JString::from_str(env, response)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -104,7 +114,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativePollEventsJson<'
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let events = poll_events_json(handle as u64);
+            let events = poll_events_json(decode_handle(handle));
             JString::from_str(env, events)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -118,7 +128,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderSkeletonHt
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let html = render_skeleton_html(handle as u64);
+            let html = render_skeleton_html(decode_handle(handle));
             JString::from_str(env, html)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -132,7 +142,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderPatchJson<
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let patch = render_patch_json(handle as u64);
+            let patch = render_patch_json(decode_handle(handle));
             JString::from_str(env, patch)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -146,7 +156,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderShellHtml<
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let html = render_shell_html(handle as u64);
+            let html = render_shell_html(decode_handle(handle));
             JString::from_str(env, html)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -160,7 +170,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeOnLifecycleBackg
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let report = on_lifecycle_background(handle as u64);
+            let report = on_lifecycle_background(decode_handle(handle));
             JString::from_str(env, report)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -174,7 +184,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeOnLifecycleResum
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let report = on_lifecycle_resume(handle as u64);
+            let report = on_lifecycle_resume(decode_handle(handle));
             JString::from_str(env, report)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -188,7 +198,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDestroySession<'
 ) {
     unowned_env
         .with_env(|_env| -> Result<(), jni::errors::Error> {
-            destroy_session(handle as u64);
+            destroy_session(decode_handle(handle));
             Ok(())
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -202,7 +212,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeGetStatusJson<'c
 ) -> JString<'caller> {
     unowned_env
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let status = get_status_json(handle as u64);
+            let status = get_status_json(decode_handle(handle));
             JString::from_str(env, status)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -221,7 +231,7 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeShouldSubmitOnEn
     unowned_env
         .with_env(|_env| -> Result<jboolean, jni::errors::Error> {
             let submit = should_submit_on_enter(
-                handle as u64,
+                decode_handle(handle),
                 is_composing != JNI_FALSE,
                 key_code.max(0) as u32,
                 shift_key != JNI_FALSE,

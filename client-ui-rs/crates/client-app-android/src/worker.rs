@@ -1,20 +1,34 @@
 //! Non-blocking background transport worker (`std::thread` + `std::sync::mpsc`)
 //! backed by `client_transport::ProductClient` for real Spaces V8 backend communication.
+//!
+//! Security & Memory Invariants (R8 B-01/B-02/B-03):
+//! - Every command and event carries a [`TransportIdentityEnvelope`] (`SessionInstanceId`,
+//!   `TransportInstanceId`, `session_generation`, `canonical_origin`) so `A -> B -> A` origin
+//!   switches and stale async worker replies can never contaminate active state.
+//! - SAF attachment uploads stream in bounded chunks (<= 1 MiB) using incremental FIPS 180-4
+//!   [`StreamingSha256`] and `upload_attachment_init` -> `upload_attachment_chunk` ->
+//!   `upload_attachment_complete`, never buffering entire 25 MiB files in heap or duplicating Base64.
+//! - Canonical Backend routes are sourced from [`client_transport::routes`].
 
 use client_core::{
     ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalSettleResult, AuthMode,
     Capabilities, ChannelSummary, ChatMessage, DeliveryStatus, KeysetPageInfo, MessageRole,
     PersonalChatSummary, SpaceSummary, SseEventKind, SseIncomingEvent,
 };
+use client_transport::routes::{ROUTE_MODELS, ROUTE_WATCHES, TransportIdentityEnvelope};
 use client_transport::{
-    ApprovalDecisionRequest, AuthCredentials, AuthSessionDto, ChatSseEvent, DurableSseState,
-    LoginRequestDto, MessageDto, MessagePageQuery, ProductClient, ProductClientConfig,
-    ProductOrigin, SendMessageRequest, SseDisconnectReason, SseReconnectPolicy, TransportError,
+    ApprovalDecisionRequest, AttachmentUploadInitRequest, AuthCredentials, AuthSessionDto,
+    ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
+    CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest, DurableSseState, LoginRequestDto,
+    MAX_ATTACHMENT_CHUNK_BYTES, MessageDto, MessagePageQuery, ProductClient, ProductClientConfig,
+    ProductOrigin, SendMessageRequest, SseDisconnectReason, SseReconnectPolicy,
+    StudioGenerateRequest, StudioRollbackRequest, TaskControlRequest, TransportError,
+    UpdateChannelRequest, UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,6 +37,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard maximum attachment upload size enforced on Android (25 MiB).
 pub const MAX_ATTACHMENT_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Streaming read buffer size used for SHA-256 hashing (64 KiB).
+pub const STREAMING_HASH_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Maximum per-chunk heap buffer for streaming attachment uploads (1 MiB).
+pub const MAX_STREAMING_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Validates a MIME type string (`type/subtype`, no control chars or whitespace).
 #[must_use]
@@ -42,37 +62,301 @@ pub fn is_valid_attachment_mime(mime: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'+' | b'_'))
 }
 
+// ============================================================================
+// Pure-Rust Constant-Memory Streaming SHA-256 (FIPS 180-4)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Incremental SHA-256 hasher using constant O(1) memory (~120 bytes) so 25 MiB files
+/// are hashed without allocating a full-file buffer.
+#[derive(Debug, Clone)]
+pub struct StreamingSha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for StreamingSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingSha256 {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let blk = self.block;
+                self.compress(&blk);
+                self.block_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&data[..64]);
+            self.compress(&blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    #[must_use]
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            let blk = self.block;
+            self.compress(&blk);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.block;
+        self.compress(&blk);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn finalize_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.finalize_bytes();
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(hh);
+    }
+}
+
+/// Streams a staged file in fixed 64 KiB chunks to compute its exact byte length and SHA-256
+/// digest without buffering the full file in RAM. Enforces `max_bytes` and `cancel_flag`.
+pub fn stream_file_sha256_and_len(
+    path: &Path,
+    max_bytes: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<(u64, String), String> {
+    let file = File::open(path).map_err(|e| format!("staged_file_open_failed: {e}"))?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = StreamingSha256::new();
+    let mut buf = [0u8; STREAMING_HASH_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("upload_cancelled".to_owned());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > max_bytes {
+                    return Err(format!("attachment_exceeds_max_size: > {max_bytes} bytes"));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) => return Err(format!("staged_file_read_failed: {err}")),
+        }
+    }
+
+    if total_bytes == 0 {
+        return Err("attachment_file_empty".to_owned());
+    }
+    Ok((total_bytes, hasher.finalize_hex()))
+}
+
 /// Commands sent from the Android session into the background network worker.
 #[derive(Debug)]
 pub enum WorkerCommand {
     ConfigureOrigin {
         origin: ProductOrigin,
+        identity: TransportIdentityEnvelope,
     },
     LoginWithToken {
         token: String,
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
     },
     VerifySession {
         bearer_token: Option<String>,
         session_cookie: Option<String>,
         csrf_token: Option<String>,
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+    },
+    FetchModels {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
     },
     LoadWorkspace {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+    },
+    CreatePersonalChat {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        title: String,
+    },
+    UpdatePersonalChat {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        chat_id: String,
+        title: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    DeletePersonalChat {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        chat_id: String,
+    },
+    CreateSpace {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        name: String,
+        description: Option<String>,
+    },
+    UpdateSpace {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space_id: String,
+        name: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    DeleteSpace {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space_id: String,
     },
     LoadSpaceChannels {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         space_id: String,
+    },
+    CreateSpaceChannel {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space_id: String,
+        name: String,
+        description: Option<String>,
+    },
+    UpdateChannel {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space_id: String,
+        channel_id: String,
+        name: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    DeleteChannel {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space_id: String,
+        channel_id: String,
     },
     FetchMessages {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
         before: Option<String>,
         after: Option<String>,
     },
     SendMessage {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
         content: String,
         model: Option<String>,
@@ -80,8 +364,93 @@ pub enum WorkerCommand {
         idempotency_key: String,
         logical_op_id: String,
     },
+    ListThreads {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        channel_id: String,
+    },
+    CreateThread {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        channel_id: String,
+        title: String,
+        root_message_id: Option<String>,
+    },
+    FetchThreadMessages {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        thread_id: String,
+        before: Option<String>,
+        after: Option<String>,
+    },
+    SendThreadMessage {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        thread_id: String,
+        content: String,
+        model: Option<String>,
+        artifact_ids: Vec<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    ListNotes {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        scope_kind: String,
+        scope_id: String,
+    },
+    CreateNote {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        scope_kind: String,
+        scope_id: String,
+        title: String,
+        body: String,
+    },
+    UpdateNote {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        note_id: String,
+        title: Option<String>,
+        body: Option<String>,
+    },
+    DeleteNote {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        note_id: String,
+    },
+    ListWatches {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+    },
+    CreateWatch {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        title: String,
+        prompt: String,
+        interval_seconds: Option<u64>,
+        channel_id: Option<String>,
+    },
+    ControlWatch {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        watch_id: String,
+        action: String,
+        idempotency_key: Option<String>,
+    },
+    DeleteWatch {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        watch_id: String,
+    },
+    RefreshActivity {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        filter: Option<String>,
+    },
     SubmitApprovalDecision {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         approval_id: String,
         decision: String,
         request_sha256: String,
@@ -91,8 +460,38 @@ pub enum WorkerCommand {
         logical_op_id: String,
         now_ms: u64,
     },
+    ControlTask {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        task_id: String,
+        action: String,
+        idempotency_key: String,
+    },
+    DownloadArtifact {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        artifact_id: String,
+    },
+    GetStudioState {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+    },
+    StudioGenerate {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        package_kind: String,
+        prompt: String,
+        model: Option<String>,
+    },
+    StudioRollback {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        confirm_reauth: bool,
+        target_release_id: Option<String>,
+    },
     UploadAttachmentFile {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         local_id: String,
         file_path: String,
         file_name: String,
@@ -102,6 +501,7 @@ pub enum WorkerCommand {
     },
     ConnectSse {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
         last_event_id: Option<String>,
         revocation_epoch: u64,
@@ -109,6 +509,7 @@ pub enum WorkerCommand {
     },
     Logout {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
     },
     Shutdown,
 }
@@ -118,6 +519,7 @@ pub enum WorkerCommand {
 pub enum WorkerEvent {
     SessionVerified {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         auth_mode: AuthMode,
         principal_label: Option<String>,
         account_id: String,
@@ -129,23 +531,60 @@ pub enum WorkerEvent {
     },
     SessionVerificationFailed {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         reason: String,
+    },
+    ModelsLoaded {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        models_count: usize,
+        selectable_models: Vec<String>,
     },
     WorkspaceLoaded {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         spaces: Vec<SpaceSummary>,
         channels_by_space: BTreeMap<String, Vec<ChannelSummary>>,
         chats: Vec<PersonalChatSummary>,
         activity_items: Vec<ActivityItem>,
         badge_counts: ActivityBadgeCounts,
     },
+    PersonalChatCreated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        chat: PersonalChatSummary,
+    },
+    PersonalChatsUpdated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        chats: Vec<PersonalChatSummary>,
+    },
+    SpaceCreated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space: SpaceSummary,
+        default_channel: Option<ChannelSummary>,
+    },
+    SpacesUpdated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        spaces: Vec<SpaceSummary>,
+    },
     SpaceChannelsLoaded {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         space_id: String,
         channels: Vec<ChannelSummary>,
     },
+    ChannelCreated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        space_id: String,
+        channel: ChannelSummary,
+    },
     MessagesLoaded {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
         items: Vec<ChatMessage>,
         page_info: KeysetPageInfo,
@@ -153,25 +592,98 @@ pub enum WorkerEvent {
     },
     MessageSent {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
         logical_op_id: String,
         message: Box<ChatMessage>,
     },
     MessageSendFailed {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         logical_op_id: String,
         reason: String,
         outcome_unknown: bool,
     },
+    ThreadsLoaded {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        channel_id: String,
+        thread_ids: Vec<String>,
+    },
+    ThreadCreated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        channel_id: String,
+        thread_id: String,
+        title: String,
+    },
+    NotesLoaded {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        scope_kind: String,
+        scope_id: String,
+        note_ids: Vec<String>,
+    },
+    NoteMutated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        operation: String,
+        note_id: String,
+    },
+    WatchesLoaded {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        watch_ids: Vec<String>,
+    },
+    WatchMutated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        operation: String,
+        watch_id: String,
+    },
+    ActivityRefreshed {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        activity_items: Vec<ActivityItem>,
+        badge_counts: ActivityBadgeCounts,
+    },
     ApprovalSettled {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         approval_id: String,
         logical_op_id: String,
         result: ApprovalSettleResult,
         now_ms: u64,
     },
+    TaskControlled {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        task_id: String,
+        action: String,
+        status: String,
+    },
+    ArtifactDownloaded {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        artifact_id: String,
+        media_type: String,
+        byte_length: usize,
+    },
+    StudioStateLoaded {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        wasm_enabled: bool,
+        revocation_epoch: u64,
+    },
+    StudioMutated {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        operation: String,
+        detail: String,
+    },
     AttachmentUploaded {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         local_id: String,
         artifact_id: String,
         sha256: Option<String>,
@@ -180,34 +692,82 @@ pub enum WorkerEvent {
     },
     AttachmentUploadFailed {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         local_id: String,
         reason: String,
         cancelled: bool,
     },
     SseConnected {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
     },
     SseEvent {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         event: SseIncomingEvent,
     },
     SseHttpStatus {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         status_code: u16,
     },
     SseDisconnected {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         reason: String,
     },
     LoggedOut {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
     },
     TransportError {
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         operation: String,
         message: String,
     },
+}
+
+impl WorkerEvent {
+    #[must_use]
+    pub fn identity(&self) -> &TransportIdentityEnvelope {
+        match self {
+            Self::SessionVerified { identity, .. }
+            | Self::SessionVerificationFailed { identity, .. }
+            | Self::ModelsLoaded { identity, .. }
+            | Self::WorkspaceLoaded { identity, .. }
+            | Self::PersonalChatCreated { identity, .. }
+            | Self::PersonalChatsUpdated { identity, .. }
+            | Self::SpaceCreated { identity, .. }
+            | Self::SpacesUpdated { identity, .. }
+            | Self::SpaceChannelsLoaded { identity, .. }
+            | Self::ChannelCreated { identity, .. }
+            | Self::MessagesLoaded { identity, .. }
+            | Self::MessageSent { identity, .. }
+            | Self::MessageSendFailed { identity, .. }
+            | Self::ThreadsLoaded { identity, .. }
+            | Self::ThreadCreated { identity, .. }
+            | Self::NotesLoaded { identity, .. }
+            | Self::NoteMutated { identity, .. }
+            | Self::WatchesLoaded { identity, .. }
+            | Self::WatchMutated { identity, .. }
+            | Self::ActivityRefreshed { identity, .. }
+            | Self::ApprovalSettled { identity, .. }
+            | Self::TaskControlled { identity, .. }
+            | Self::ArtifactDownloaded { identity, .. }
+            | Self::StudioStateLoaded { identity, .. }
+            | Self::StudioMutated { identity, .. }
+            | Self::AttachmentUploaded { identity, .. }
+            | Self::AttachmentUploadFailed { identity, .. }
+            | Self::SseConnected { identity, .. }
+            | Self::SseEvent { identity, .. }
+            | Self::SseHttpStatus { identity, .. }
+            | Self::SseDisconnected { identity, .. }
+            | Self::LoggedOut { identity, .. }
+            | Self::TransportError { identity, .. } => identity,
+        }
+    }
 }
 
 /// Handle to the session's dedicated background network worker thread.
@@ -280,13 +840,110 @@ impl Drop for TempFileCleanupGuard {
     }
 }
 
+fn list_watch_ids_compat(prod: &ProductClient) -> Result<Vec<String>, TransportError> {
+    let raw = prod.get_json::<serde_json::Value>(ROUTE_WATCHES)?;
+    let arr = raw
+        .get("items")
+        .or_else(|| raw.get("watches"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(arr
+        .into_iter()
+        .filter_map(|item| {
+            item.get("id")
+                .or_else(|| item.get("watchId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|id| !id.is_empty())
+        .collect())
+}
+
+fn emit_transport_err(
+    evt_tx: &Sender<WorkerEvent>,
+    session_epoch: u64,
+    identity: TransportIdentityEnvelope,
+    operation: &str,
+    message: impl Into<String>,
+) {
+    let _ = evt_tx.send(WorkerEvent::TransportError {
+        session_epoch,
+        identity,
+        operation: operation.to_owned(),
+        message: message.into(),
+    });
+}
+
+fn map_space_dto(s: client_transport::SpaceDto) -> SpaceSummary {
+    SpaceSummary {
+        space_id: s.id,
+        name: s.name,
+        default_channel_id: s.default_channel_id,
+        pinned: s.pinned,
+        archived: s.archived,
+    }
+}
+
+fn map_channel_dto(c: client_transport::ChannelDto) -> ChannelSummary {
+    ChannelSummary {
+        channel_id: c.id,
+        space_id: c.space_id,
+        name: c.name,
+        topic: if c.description.is_empty() {
+            None
+        } else {
+            Some(c.description)
+        },
+        unread_count: 0,
+        pinned: c.pinned,
+        archived: c.archived,
+    }
+}
+
+fn map_chat_dto(c: client_transport::PersonalChatDto) -> PersonalChatSummary {
+    PersonalChatSummary {
+        chat_id: c.id.clone(),
+        channel_id: c.default_channel_id.unwrap_or(c.id),
+        title: c.title,
+        pinned: c.pinned,
+        archived: c.archived,
+        updated_at: c.updated_at.unwrap_or_default(),
+    }
+}
+
+fn map_activity_response(
+    act: client_transport::ActivityResponseDto,
+) -> (Vec<ActivityItem>, ActivityBadgeCounts) {
+    (
+        act.items
+            .into_iter()
+            .map(|item| ActivityItem {
+                id: item.id,
+                kind: map_activity_kind(&item.kind),
+                title: item.title,
+                status: item.status,
+                created_at: item.created_at.unwrap_or_default(),
+                task_id: item.task_id,
+                channel_id: item.channel_id,
+            })
+            .collect(),
+        ActivityBadgeCounts {
+            pending_approvals: act.badge_counts.pending_approvals as u32,
+            running_runs: act.badge_counts.running_runs as u32,
+            active_watches: act.badge_counts.active_watches as u32,
+        },
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>) {
     let mut client: Option<Arc<ProductClient>> = None;
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Shutdown => break,
-            WorkerCommand::ConfigureOrigin { origin } => {
+            WorkerCommand::ConfigureOrigin { origin, identity } => {
                 // Always start a fresh ProductClient with AuthCredentials::None on origin switch.
                 let config = ProductClientConfig::new(origin, AuthCredentials::None);
                 match ProductClient::new(config) {
@@ -295,21 +952,25 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     }
                     Err(err) => {
                         client = None;
-                        let _ = evt_tx.send(WorkerEvent::TransportError {
-                            session_epoch: 0,
-                            operation: "configure_origin".to_owned(),
-                            message: err.to_string(),
-                        });
+                        emit_transport_err(
+                            &evt_tx,
+                            0,
+                            identity,
+                            "configure_origin",
+                            err.to_string(),
+                        );
                     }
                 }
             }
             WorkerCommand::LoginWithToken {
                 token,
                 session_epoch,
+                identity,
             } => {
                 let Some(ref prod) = client else {
                     let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
                         session_epoch,
+                        identity,
                         reason: "backend_origin_not_configured".to_owned(),
                     });
                     continue;
@@ -319,10 +980,11 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     ttl_seconds: None,
                 };
                 match prod.create_session(&req) {
-                    Ok(dto) => emit_auth_session_event(&evt_tx, session_epoch, dto),
+                    Ok(dto) => emit_auth_session_event(&evt_tx, session_epoch, identity, dto),
                     Err(err) => {
                         let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
                             session_epoch,
+                            identity,
                             reason: err.to_string(),
                         });
                     }
@@ -333,29 +995,32 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 session_cookie,
                 csrf_token,
                 session_epoch,
+                identity,
             } => {
                 let Some(ref prod) = client else {
                     let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
                         session_epoch,
+                        identity,
                         reason: "backend_origin_not_configured".to_owned(),
                     });
                     continue;
                 };
-                let cred_result = if let Some(cookie) = session_cookie.filter(|s| !s.trim().is_empty())
-                {
-                    AuthCredentials::session_cookie(cookie, csrf_token)
-                } else if let Some(token) = bearer_token.filter(|s| !s.trim().is_empty()) {
-                    AuthCredentials::bearer(token)
-                } else {
-                    Err(TransportError::Protocol(
-                        "missing credentials for server session verification".to_owned(),
-                    ))
-                };
+                let cred_result =
+                    if let Some(cookie) = session_cookie.filter(|s| !s.trim().is_empty()) {
+                        AuthCredentials::session_cookie(cookie, csrf_token)
+                    } else if let Some(token) = bearer_token.filter(|s| !s.trim().is_empty()) {
+                        AuthCredentials::bearer(token)
+                    } else {
+                        Err(TransportError::Protocol(
+                            "missing credentials for server session verification".to_owned(),
+                        ))
+                    };
                 match cred_result {
                     Ok(creds) => {
                         if let Err(err) = prod.set_credentials(creds) {
                             let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
                                 session_epoch,
+                                identity,
                                 reason: err.to_string(),
                             });
                             continue;
@@ -364,28 +1029,94 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     Err(err) => {
                         let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
                             session_epoch,
+                            identity,
                             reason: err.to_string(),
                         });
                         continue;
                     }
                 }
                 match prod.get_auth_session() {
-                    Ok(dto) => emit_auth_session_event(&evt_tx, session_epoch, dto),
+                    Ok(dto) => emit_auth_session_event(&evt_tx, session_epoch, identity, dto),
                     Err(err) => {
                         let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
                             session_epoch,
+                            identity,
                             reason: err.to_string(),
                         });
                     }
                 }
             }
-            WorkerCommand::LoadWorkspace { session_epoch } => {
+            WorkerCommand::FetchModels {
+                session_epoch,
+                identity,
+            } => {
                 let Some(ref prod) = client else {
-                    let _ = evt_tx.send(WorkerEvent::TransportError {
+                    emit_transport_err(
+                        &evt_tx,
                         session_epoch,
-                        operation: "load_workspace".to_owned(),
-                        message: "backend_origin_not_configured".to_owned(),
-                    });
+                        identity,
+                        "fetch_models",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.get_json::<serde_json::Value>(ROUTE_MODELS) {
+                    Ok(val) => {
+                        let gateway_connected = val
+                            .get("gatewayConnected")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let models_arr = val
+                            .get("models")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let models_count = models_arr.len();
+                        let selectable_models = if gateway_connected {
+                            models_arr
+                                .iter()
+                                .filter(|m| {
+                                    m.get("enabled")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false)
+                                        && m.get("selectable")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false)
+                                })
+                                .filter_map(|m| m.get("model").and_then(serde_json::Value::as_str))
+                                .map(str::to_owned)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = evt_tx.send(WorkerEvent::ModelsLoaded {
+                            session_epoch,
+                            identity,
+                            models_count,
+                            selectable_models,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "fetch_models",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::LoadWorkspace {
+                session_epoch,
+                identity,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "load_workspace",
+                        "backend_origin_not_configured",
+                    );
                     continue;
                 };
                 let spaces_res = prod.list_spaces();
@@ -398,69 +1129,24 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                         let mut channels_by_space = BTreeMap::new();
                         for s in space_dtos {
                             let space_id = s.id.clone();
-                            spaces.push(SpaceSummary {
-                                space_id: s.id,
-                                name: s.name,
-                                default_channel_id: s.default_channel_id,
-                                pinned: s.pinned,
-                                archived: s.archived,
-                            });
+                            spaces.push(map_space_dto(s));
                             if let Ok(ch_dtos) = prod.list_space_channels(&space_id) {
-                                let mapped = ch_dtos
-                                    .into_iter()
-                                    .map(|c| ChannelSummary {
-                                        channel_id: c.id,
-                                        space_id: c.space_id,
-                                        name: c.name,
-                                        topic: if c.description.is_empty() {
-                                            None
-                                        } else {
-                                            Some(c.description)
-                                        },
-                                        unread_count: 0,
-                                        pinned: c.pinned,
-                                        archived: c.archived,
-                                    })
-                                    .collect();
+                                let mapped = ch_dtos.into_iter().map(map_channel_dto).collect();
                                 channels_by_space.insert(space_id, mapped);
                             }
                         }
                         let chats = chats_res
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|c| PersonalChatSummary {
-                                chat_id: c.id.clone(),
-                                channel_id: c.default_channel_id.unwrap_or(c.id),
-                                title: c.title,
-                                pinned: c.pinned,
-                                archived: c.archived,
-                                updated_at: c.updated_at.unwrap_or_default(),
-                            })
+                            .map(map_chat_dto)
                             .collect();
                         let (activity_items, badge_counts) = match activity_res {
-                            Ok(act) => (
-                                act.items
-                                    .into_iter()
-                                    .map(|item| ActivityItem {
-                                        id: item.id,
-                                        kind: map_activity_kind(&item.kind),
-                                        title: item.title,
-                                        status: item.status,
-                                        created_at: item.created_at.unwrap_or_default(),
-                                        task_id: item.task_id,
-                                        channel_id: item.channel_id,
-                                    })
-                                    .collect(),
-                                ActivityBadgeCounts {
-                                    pending_approvals: act.badge_counts.pending_approvals as u32,
-                                    running_runs: act.badge_counts.running_runs as u32,
-                                    active_watches: act.badge_counts.active_watches as u32,
-                                },
-                            ),
+                            Ok(act) => map_activity_response(act),
                             Err(_) => (Vec::new(), ActivityBadgeCounts::default()),
                         };
                         let _ = evt_tx.send(WorkerEvent::WorkspaceLoaded {
                             session_epoch,
+                            identity,
                             spaces,
                             channels_by_space,
                             chats,
@@ -468,72 +1154,438 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                             badge_counts,
                         });
                     }
-                    Err(err) => {
-                        let _ = evt_tx.send(WorkerEvent::TransportError {
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "load_workspace",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreatePersonalChat {
+                session_epoch,
+                identity,
+                title,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_personal_chat",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = CreatePersonalChatRequest {
+                    title,
+                    ..Default::default()
+                };
+                match prod.create_chat(&req) {
+                    Ok(chat) => {
+                        let _ = evt_tx.send(WorkerEvent::PersonalChatCreated {
                             session_epoch,
-                            operation: "load_workspace".to_owned(),
-                            message: err.to_string(),
+                            identity,
+                            chat: map_chat_dto(chat),
                         });
                     }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_personal_chat",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::UpdatePersonalChat {
+                session_epoch,
+                identity,
+                chat_id,
+                title,
+                pinned,
+                archived,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_personal_chat",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = UpdatePersonalChatRequest {
+                    title,
+                    pinned,
+                    archived,
+                    ..Default::default()
+                };
+                match prod.update_chat(&chat_id, &req) {
+                    Ok(_) => {
+                        let chats = prod
+                            .list_chats()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(map_chat_dto)
+                            .collect();
+                        let _ = evt_tx.send(WorkerEvent::PersonalChatsUpdated {
+                            session_epoch,
+                            identity,
+                            chats,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_personal_chat",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::DeletePersonalChat {
+                session_epoch,
+                identity,
+                chat_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_personal_chat",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.delete_chat(&chat_id) {
+                    Ok(()) => {
+                        let chats = prod
+                            .list_chats()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(map_chat_dto)
+                            .collect();
+                        let _ = evt_tx.send(WorkerEvent::PersonalChatsUpdated {
+                            session_epoch,
+                            identity,
+                            chats,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_personal_chat",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreateSpace {
+                session_epoch,
+                identity,
+                name,
+                description,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_space",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = CreateSpaceRequest {
+                    name,
+                    description,
+                    ..Default::default()
+                };
+                match prod.create_space(&req) {
+                    Ok(resp) => {
+                        let _ = evt_tx.send(WorkerEvent::SpaceCreated {
+                            session_epoch,
+                            identity,
+                            space: map_space_dto(resp.space),
+                            default_channel: resp.default_channel.map(map_channel_dto),
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_space",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::UpdateSpace {
+                session_epoch,
+                identity,
+                space_id,
+                name,
+                pinned,
+                archived,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_space",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = UpdateSpaceRequest {
+                    name,
+                    pinned,
+                    archived,
+                    ..Default::default()
+                };
+                match prod.update_space(&space_id, &req) {
+                    Ok(_) => {
+                        let spaces = prod
+                            .list_spaces()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(map_space_dto)
+                            .collect();
+                        let _ = evt_tx.send(WorkerEvent::SpacesUpdated {
+                            session_epoch,
+                            identity,
+                            spaces,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_space",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::DeleteSpace {
+                session_epoch,
+                identity,
+                space_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_space",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.delete_space(&space_id) {
+                    Ok(()) => {
+                        let spaces = prod
+                            .list_spaces()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(map_space_dto)
+                            .collect();
+                        let _ = evt_tx.send(WorkerEvent::SpacesUpdated {
+                            session_epoch,
+                            identity,
+                            spaces,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_space",
+                        err.to_string(),
+                    ),
                 }
             }
             WorkerCommand::LoadSpaceChannels {
                 session_epoch,
+                identity,
                 space_id,
             } => {
                 let Some(ref prod) = client else {
-                    let _ = evt_tx.send(WorkerEvent::TransportError {
+                    emit_transport_err(
+                        &evt_tx,
                         session_epoch,
-                        operation: "load_space_channels".to_owned(),
-                        message: "backend_origin_not_configured".to_owned(),
-                    });
+                        identity,
+                        "load_space_channels",
+                        "backend_origin_not_configured",
+                    );
                     continue;
                 };
                 match prod.list_space_channels(&space_id) {
                     Ok(ch_dtos) => {
-                        let channels = ch_dtos
-                            .into_iter()
-                            .map(|c| ChannelSummary {
-                                channel_id: c.id,
-                                space_id: c.space_id,
-                                name: c.name,
-                                topic: if c.description.is_empty() {
-                                    None
-                                } else {
-                                    Some(c.description)
-                                },
-                                unread_count: 0,
-                                pinned: c.pinned,
-                                archived: c.archived,
-                            })
-                            .collect();
+                        let channels = ch_dtos.into_iter().map(map_channel_dto).collect();
                         let _ = evt_tx.send(WorkerEvent::SpaceChannelsLoaded {
                             session_epoch,
+                            identity,
                             space_id,
                             channels,
                         });
                     }
-                    Err(err) => {
-                        let _ = evt_tx.send(WorkerEvent::TransportError {
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "load_space_channels",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreateSpaceChannel {
+                session_epoch,
+                identity,
+                space_id,
+                name,
+                description,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_space_channel",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = CreateChannelRequest {
+                    name,
+                    kind: Some("text".to_owned()),
+                    description,
+                };
+                match prod.create_space_channel(&space_id, &req) {
+                    Ok(ch) => {
+                        let _ = evt_tx.send(WorkerEvent::ChannelCreated {
                             session_epoch,
-                            operation: "load_space_channels".to_owned(),
-                            message: err.to_string(),
+                            identity,
+                            space_id,
+                            channel: map_channel_dto(ch),
                         });
                     }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_space_channel",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::UpdateChannel {
+                session_epoch,
+                identity,
+                space_id,
+                channel_id,
+                name,
+                pinned,
+                archived,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_channel",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = UpdateChannelRequest {
+                    name,
+                    pinned,
+                    archived,
+                    ..Default::default()
+                };
+                match prod.update_channel(&channel_id, &req) {
+                    Ok(_) => {
+                        let channels = prod
+                            .list_space_channels(&space_id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(map_channel_dto)
+                            .collect();
+                        let _ = evt_tx.send(WorkerEvent::SpaceChannelsLoaded {
+                            session_epoch,
+                            identity,
+                            space_id,
+                            channels,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_channel",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::DeleteChannel {
+                session_epoch,
+                identity,
+                space_id,
+                channel_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_channel",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.delete_channel(&channel_id) {
+                    Ok(()) => {
+                        let channels = prod
+                            .list_space_channels(&space_id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(map_channel_dto)
+                            .collect();
+                        let _ = evt_tx.send(WorkerEvent::SpaceChannelsLoaded {
+                            session_epoch,
+                            identity,
+                            space_id,
+                            channels,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_channel",
+                        err.to_string(),
+                    ),
                 }
             }
             WorkerCommand::FetchMessages {
                 session_epoch,
+                identity,
                 channel_id,
                 before,
                 after,
             } => {
                 let Some(ref prod) = client else {
-                    let _ = evt_tx.send(WorkerEvent::TransportError {
+                    emit_transport_err(
+                        &evt_tx,
                         session_epoch,
-                        operation: "fetch_messages".to_owned(),
-                        message: "backend_origin_not_configured".to_owned(),
-                    });
+                        identity,
+                        "fetch_messages",
+                        "backend_origin_not_configured",
+                    );
                     continue;
                 };
                 let preserve_older = before.is_some();
@@ -556,23 +1608,25 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                         };
                         let _ = evt_tx.send(WorkerEvent::MessagesLoaded {
                             session_epoch,
+                            identity,
                             channel_id,
                             items,
                             page_info,
                             preserve_older,
                         });
                     }
-                    Err(err) => {
-                        let _ = evt_tx.send(WorkerEvent::TransportError {
-                            session_epoch,
-                            operation: "fetch_messages".to_owned(),
-                            message: err.to_string(),
-                        });
-                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "fetch_messages",
+                        err.to_string(),
+                    ),
                 }
             }
             WorkerCommand::SendMessage {
                 session_epoch,
+                identity,
                 channel_id,
                 content,
                 model,
@@ -583,6 +1637,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 let Some(ref prod) = client else {
                     let _ = evt_tx.send(WorkerEvent::MessageSendFailed {
                         session_epoch,
+                        identity,
                         logical_op_id,
                         reason: "backend_origin_not_configured".to_owned(),
                         outcome_unknown: false,
@@ -601,6 +1656,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     Ok(resp) => {
                         let _ = evt_tx.send(WorkerEvent::MessageSent {
                             session_epoch,
+                            identity,
                             channel_id,
                             logical_op_id,
                             message: Box::new(map_message_dto(resp.message)),
@@ -610,6 +1666,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                         let outcome_unknown = matches!(err, TransportError::OutcomeUnknown { .. });
                         let _ = evt_tx.send(WorkerEvent::MessageSendFailed {
                             session_epoch,
+                            identity,
                             logical_op_id,
                             reason: err.to_string(),
                             outcome_unknown,
@@ -617,8 +1674,539 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     }
                 }
             }
+            WorkerCommand::ListThreads {
+                session_epoch,
+                identity,
+                channel_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "list_threads",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.list_channel_threads(&channel_id) {
+                    Ok(threads) => {
+                        let thread_ids = threads.into_iter().map(|t| t.id).collect();
+                        let _ = evt_tx.send(WorkerEvent::ThreadsLoaded {
+                            session_epoch,
+                            identity,
+                            channel_id,
+                            thread_ids,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "list_threads",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreateThread {
+                session_epoch,
+                identity,
+                channel_id,
+                title,
+                root_message_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_thread",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = CreateThreadRequest {
+                    title,
+                    root_message_id,
+                };
+                match prod.create_thread(&channel_id, &req) {
+                    Ok(t) => {
+                        let _ = evt_tx.send(WorkerEvent::ThreadCreated {
+                            session_epoch,
+                            identity,
+                            channel_id,
+                            thread_id: t.id,
+                            title: t.title,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_thread",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::FetchThreadMessages {
+                session_epoch,
+                identity,
+                thread_id,
+                before,
+                after,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "fetch_thread_messages",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let preserve_older = before.is_some();
+                let query = MessagePageQuery {
+                    before,
+                    after,
+                    limit: Some(50),
+                };
+                match prod.list_thread_messages_page(&thread_id, &query) {
+                    Ok(page) => {
+                        let items = page.items.into_iter().map(map_message_dto).collect();
+                        let page_info = KeysetPageInfo {
+                            limit: page.page_info.limit as u32,
+                            has_more_before: page.page_info.has_more_older,
+                            has_more_after: page.page_info.has_more_newer,
+                            oldest_cursor: page.page_info.oldest_cursor,
+                            newest_cursor: page.page_info.newest_cursor,
+                            next_before_cursor: page.page_info.next_before_cursor,
+                            next_after_cursor: page.page_info.next_after_cursor,
+                        };
+                        let _ = evt_tx.send(WorkerEvent::MessagesLoaded {
+                            session_epoch,
+                            identity,
+                            channel_id: thread_id,
+                            items,
+                            page_info,
+                            preserve_older,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "fetch_thread_messages",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::SendThreadMessage {
+                session_epoch,
+                identity,
+                thread_id,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                let Some(ref prod) = client else {
+                    let _ = evt_tx.send(WorkerEvent::MessageSendFailed {
+                        session_epoch,
+                        identity,
+                        logical_op_id,
+                        reason: "backend_origin_not_configured".to_owned(),
+                        outcome_unknown: false,
+                    });
+                    continue;
+                };
+                let req = SendMessageRequest {
+                    content,
+                    model,
+                    artifact_ids,
+                    idempotency_key: Some(idempotency_key),
+                    dispatch_task: Some(false),
+                    reply_to_message_id: None,
+                };
+                match prod.send_thread_message(&thread_id, &req) {
+                    Ok(resp) => {
+                        let _ = evt_tx.send(WorkerEvent::MessageSent {
+                            session_epoch,
+                            identity,
+                            channel_id: resp.message.channel_id.clone(),
+                            logical_op_id,
+                            message: Box::new(map_message_dto(resp.message)),
+                        });
+                    }
+                    Err(err) => {
+                        let outcome_unknown = matches!(err, TransportError::OutcomeUnknown { .. });
+                        let _ = evt_tx.send(WorkerEvent::MessageSendFailed {
+                            session_epoch,
+                            identity,
+                            logical_op_id,
+                            reason: err.to_string(),
+                            outcome_unknown,
+                        });
+                    }
+                }
+            }
+            WorkerCommand::ListNotes {
+                session_epoch,
+                identity,
+                scope_kind,
+                scope_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "list_notes",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.list_notes(&scope_kind, &scope_id) {
+                    Ok(notes) => {
+                        let note_ids = notes.into_iter().map(|n| n.id).collect();
+                        let _ = evt_tx.send(WorkerEvent::NotesLoaded {
+                            session_epoch,
+                            identity,
+                            scope_kind,
+                            scope_id,
+                            note_ids,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "list_notes",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreateNote {
+                session_epoch,
+                identity,
+                scope_kind,
+                scope_id,
+                title,
+                body,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_note",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = CreateNoteRequest {
+                    scope_kind,
+                    scope_id,
+                    title,
+                    body,
+                };
+                match prod.create_note(&req) {
+                    Ok(note) => {
+                        let _ = evt_tx.send(WorkerEvent::NoteMutated {
+                            session_epoch,
+                            identity,
+                            operation: "created".to_owned(),
+                            note_id: note.id,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_note",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::UpdateNote {
+                session_epoch,
+                identity,
+                note_id,
+                title,
+                body,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_note",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = UpdateNoteRequest {
+                    title,
+                    body,
+                    expected_revision: None,
+                };
+                match prod.update_note(&note_id, &req) {
+                    Ok(note) => {
+                        let _ = evt_tx.send(WorkerEvent::NoteMutated {
+                            session_epoch,
+                            identity,
+                            operation: "updated".to_owned(),
+                            note_id: note.id,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "update_note",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::DeleteNote {
+                session_epoch,
+                identity,
+                note_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_note",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.delete_note(&note_id) {
+                    Ok(()) => {
+                        let _ = evt_tx.send(WorkerEvent::NoteMutated {
+                            session_epoch,
+                            identity,
+                            operation: "deleted".to_owned(),
+                            note_id,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_note",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::ListWatches {
+                session_epoch,
+                identity,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "list_watches",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match list_watch_ids_compat(prod.as_ref()) {
+                    Ok(watch_ids) => {
+                        let _ = evt_tx.send(WorkerEvent::WatchesLoaded {
+                            session_epoch,
+                            identity,
+                            watch_ids,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "list_watches",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreateWatch {
+                session_epoch,
+                identity,
+                title,
+                prompt,
+                interval_seconds,
+                channel_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_watch",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = CreateWatchRequest {
+                    title,
+                    prompt,
+                    interval_seconds,
+                    channel_id,
+                };
+                match prod.create_watch(&req) {
+                    Ok(w) => {
+                        let _ = evt_tx.send(WorkerEvent::WatchMutated {
+                            session_epoch,
+                            identity,
+                            operation: "created".to_owned(),
+                            watch_id: w.id,
+                        });
+                    }
+                    Err(TransportError::Parse(_)) => {
+                        // Backend POST /v1/watches returns `watchId` (HTTP 201); reconcile via GET /v1/watches.
+                        match list_watch_ids_compat(prod.as_ref()) {
+                            Ok(ids) if !ids.is_empty() => {
+                                let _ = evt_tx.send(WorkerEvent::WatchMutated {
+                                    session_epoch,
+                                    identity,
+                                    operation: "created".to_owned(),
+                                    watch_id: ids[0].clone(),
+                                });
+                            }
+                            Ok(_) => emit_transport_err(
+                                &evt_tx,
+                                session_epoch,
+                                identity,
+                                "create_watch",
+                                "watch created but not returned in list",
+                            ),
+                            Err(err) => emit_transport_err(
+                                &evt_tx,
+                                session_epoch,
+                                identity,
+                                "create_watch",
+                                err.to_string(),
+                            ),
+                        }
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_watch",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::ControlWatch {
+                session_epoch,
+                identity,
+                watch_id,
+                action,
+                idempotency_key,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "control_watch",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.control_watch(&watch_id, &action, idempotency_key.as_deref()) {
+                    Ok(_) => {
+                        let _ = evt_tx.send(WorkerEvent::WatchMutated {
+                            session_epoch,
+                            identity,
+                            operation: action,
+                            watch_id,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "control_watch",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::DeleteWatch {
+                session_epoch,
+                identity,
+                watch_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_watch",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.delete_watch(&watch_id) {
+                    Ok(()) => {
+                        let _ = evt_tx.send(WorkerEvent::WatchMutated {
+                            session_epoch,
+                            identity,
+                            operation: "deleted".to_owned(),
+                            watch_id,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "delete_watch",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::RefreshActivity {
+                session_epoch,
+                identity,
+                filter,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "refresh_activity",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.get_activity(filter.as_deref(), Some(100)) {
+                    Ok(act) => {
+                        let (activity_items, badge_counts) = map_activity_response(act);
+                        let _ = evt_tx.send(WorkerEvent::ActivityRefreshed {
+                            session_epoch,
+                            identity,
+                            activity_items,
+                            badge_counts,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "refresh_activity",
+                        err.to_string(),
+                    ),
+                }
+            }
             WorkerCommand::SubmitApprovalDecision {
                 session_epoch,
+                identity,
                 approval_id,
                 decision,
                 request_sha256,
@@ -631,6 +2219,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 let Some(ref prod) = client else {
                     let _ = evt_tx.send(WorkerEvent::ApprovalSettled {
                         session_epoch,
+                        identity,
                         approval_id,
                         logical_op_id,
                         result: ApprovalSettleResult::TransportUnknown {
@@ -669,14 +2258,211 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 };
                 let _ = evt_tx.send(WorkerEvent::ApprovalSettled {
                     session_epoch,
+                    identity,
                     approval_id,
                     logical_op_id,
                     result,
                     now_ms,
                 });
             }
+            WorkerCommand::ControlTask {
+                session_epoch,
+                identity,
+                task_id,
+                action,
+                idempotency_key,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "control_task",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = TaskControlRequest {
+                    instruction: None,
+                    idempotency_key,
+                };
+                match prod.control_task(&task_id, &action, &req) {
+                    Ok(resp) => {
+                        let _ = evt_tx.send(WorkerEvent::TaskControlled {
+                            session_epoch,
+                            identity,
+                            task_id,
+                            action,
+                            status: resp
+                                .get("status")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("ok")
+                                .to_owned(),
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "control_task",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::DownloadArtifact {
+                session_epoch,
+                identity,
+                artifact_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "download_artifact",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.download_artifact(&artifact_id) {
+                    Ok(art) => {
+                        let _ = evt_tx.send(WorkerEvent::ArtifactDownloaded {
+                            session_epoch,
+                            identity,
+                            artifact_id,
+                            media_type: art
+                                .content_type
+                                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                            byte_length: art.bytes.len(),
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "download_artifact",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::GetStudioState {
+                session_epoch,
+                identity,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "get_studio_state",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                match prod.get_studio_state() {
+                    Ok(studio) => {
+                        let _ = evt_tx.send(WorkerEvent::StudioStateLoaded {
+                            session_epoch,
+                            identity,
+                            wasm_enabled: studio.policy.wasm_enabled,
+                            revocation_epoch: studio.revocation_epoch,
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "get_studio_state",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::StudioGenerate {
+                session_epoch,
+                identity,
+                package_kind,
+                prompt,
+                model,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "studio_generate",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = StudioGenerateRequest {
+                    package_kind,
+                    prompt,
+                    generation_mode: None,
+                    model,
+                    requested_capabilities: Vec::new(),
+                };
+                match prod.studio_generate(&req) {
+                    Ok(resp) => {
+                        let _ = evt_tx.send(WorkerEvent::StudioMutated {
+                            session_epoch,
+                            identity,
+                            operation: "generate".to_owned(),
+                            detail: resp
+                                .release
+                                .map(|r| r.id)
+                                .unwrap_or_else(|| "generated".to_owned()),
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "studio_generate",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::StudioRollback {
+                session_epoch,
+                identity,
+                confirm_reauth,
+                target_release_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "studio_rollback",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let req = StudioRollbackRequest {
+                    confirm_reauth,
+                    target_release_id,
+                };
+                match prod.studio_rollback(&req) {
+                    Ok(_) => {
+                        let _ = evt_tx.send(WorkerEvent::StudioMutated {
+                            session_epoch,
+                            identity,
+                            operation: "rollback".to_owned(),
+                            detail: "ok".to_owned(),
+                        });
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "studio_rollback",
+                        err.to_string(),
+                    ),
+                }
+            }
             WorkerCommand::UploadAttachmentFile {
                 session_epoch,
+                identity,
                 local_id,
                 file_path,
                 file_name,
@@ -688,6 +2474,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                     let _cleanup = TempFileCleanupGuard::new(&file_path);
                     let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                         session_epoch,
+                        identity,
                         local_id,
                         reason: "backend_origin_not_configured".to_owned(),
                         cancelled: false,
@@ -703,6 +2490,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                             prod_clone,
                             tx_clone,
                             session_epoch,
+                            identity,
                             local_id,
                             file_path,
                             file_name,
@@ -714,6 +2502,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
             }
             WorkerCommand::ConnectSse {
                 session_epoch,
+                identity,
                 channel_id,
                 last_event_id,
                 revocation_epoch,
@@ -722,6 +2511,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                 let Some(ref prod) = client else {
                     let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                         session_epoch,
+                        identity,
                         reason: "backend_origin_not_configured".to_owned(),
                     });
                     continue;
@@ -735,6 +2525,7 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                             prod_clone,
                             tx_clone,
                             session_epoch,
+                            identity,
                             channel_id,
                             last_event_id,
                             revocation_epoch,
@@ -742,12 +2533,18 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                         );
                     });
             }
-            WorkerCommand::Logout { session_epoch } => {
+            WorkerCommand::Logout {
+                session_epoch,
+                identity,
+            } => {
                 if let Some(ref prod) = client {
                     let _ = prod.logout();
                     let _ = prod.set_credentials(AuthCredentials::None);
                 }
-                let _ = evt_tx.send(WorkerEvent::LoggedOut { session_epoch });
+                let _ = evt_tx.send(WorkerEvent::LoggedOut {
+                    session_epoch,
+                    identity,
+                });
             }
         }
     }
@@ -758,6 +2555,7 @@ fn run_attachment_upload_thread(
     prod: Arc<ProductClient>,
     evt_tx: Sender<WorkerEvent>,
     session_epoch: u64,
+    identity: TransportIdentityEnvelope,
     local_id: String,
     file_path: String,
     file_name: String,
@@ -771,6 +2569,7 @@ fn run_attachment_upload_thread(
     if cancel_flag.load(Ordering::SeqCst) {
         let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
             session_epoch,
+            identity,
             local_id,
             reason: "upload_cancelled".to_owned(),
             cancelled: true,
@@ -781,6 +2580,7 @@ fn run_attachment_upload_thread(
     if file_name.trim().is_empty() {
         let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
             session_epoch,
+            identity,
             local_id,
             reason: "attachment_file_name_empty".to_owned(),
             cancelled: false,
@@ -791,6 +2591,7 @@ fn run_attachment_upload_thread(
     if !is_valid_attachment_mime(&mime_type) {
         let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
             session_epoch,
+            identity,
             local_id,
             reason: format!("invalid_mime_type: {mime_type}"),
             cancelled: false,
@@ -803,6 +2604,7 @@ fn run_attachment_upload_thread(
         Err(err) => {
             let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                 session_epoch,
+                identity,
                 local_id,
                 reason: format!("staged_file_stat_failed: {err}"),
                 cancelled: false,
@@ -814,6 +2616,7 @@ fn run_attachment_upload_thread(
     if meta.len() == 0 {
         let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
             session_epoch,
+            identity,
             local_id,
             reason: "attachment_file_empty".to_owned(),
             cancelled: false,
@@ -824,6 +2627,7 @@ fn run_attachment_upload_thread(
     if meta.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
         let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
             session_epoch,
+            identity,
             local_id,
             reason: format!(
                 "attachment_exceeds_max_size: {} > {} bytes",
@@ -835,87 +2639,152 @@ fn run_attachment_upload_thread(
         return;
     }
 
-    let file = match File::open(&file_path) {
-        Ok(f) => f,
-        Err(err) => {
+    // Pass 1 (B-03): Stream file in 64 KiB chunks to compute SHA-256 and exact length
+    // without allocating a full-file buffer in RAM.
+    let (byte_length, total_sha256) = match stream_file_sha256_and_len(
+        Path::new(&file_path),
+        MAX_ATTACHMENT_UPLOAD_BYTES,
+        &cancel_flag,
+    ) {
+        Ok(res) => res,
+        Err(reason) => {
+            let cancelled = reason == "upload_cancelled" || cancel_flag.load(Ordering::SeqCst);
             let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                 session_epoch,
+                identity,
                 local_id,
-                reason: format!("staged_file_open_failed: {err}"),
-                cancelled: false,
+                reason,
+                cancelled,
             });
             return;
         }
     };
 
-    // Bounded chunked read enforcing the 25 MiB cap even if the file grows concurrently.
-    let mut reader = file.take(MAX_ATTACHMENT_UPLOAD_BYTES + 1);
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ATTACHMENT_UPLOAD_BYTES) as usize);
-    let mut buf = [0u8; 64 * 1024];
+    // Step 1: Init 3-step upload session.
+    let init = match prod.upload_attachment_init(&AttachmentUploadInitRequest {
+        file_name,
+        declared_media_type: mime_type.clone(),
+        byte_length,
+        sha256: total_sha256,
+        idempotency_key: idempotency_key.clone(),
+    }) {
+        Ok(resp) => resp,
+        Err(err) => {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                identity,
+                local_id,
+                reason: if cancelled {
+                    "upload_cancelled".to_owned()
+                } else {
+                    err.to_string()
+                },
+                cancelled,
+            });
+            return;
+        }
+    };
+
+    // Step 2: Stream file in bounded chunks (<= 1 MiB) directly to PUT /chunks/{idx}.
+    let chunk_cap = init
+        .max_chunk_bytes
+        .unwrap_or(MAX_ATTACHMENT_CHUNK_BYTES)
+        .clamp(
+            1,
+            MAX_ATTACHMENT_CHUNK_BYTES.min(MAX_STREAMING_UPLOAD_CHUNK_BYTES),
+        );
+    let mut file = match File::open(&file_path) {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                identity,
+                local_id,
+                reason: format!("staged_file_reopen_failed: {err}"),
+                cancelled: false,
+            });
+            return;
+        }
+    };
+    let mut chunk_buf = vec![0u8; chunk_cap];
+    let mut chunk_idx: u32 = 0;
+    let mut uploaded_bytes: u64 = 0;
+
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                 session_epoch,
+                identity,
                 local_id,
                 reason: "upload_cancelled".to_owned(),
                 cancelled: true,
             });
             return;
         }
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if bytes.len() as u64 + n as u64 > MAX_ATTACHMENT_UPLOAD_BYTES {
+
+        // Fill up to `chunk_cap` bytes so each chunk matches the negotiated size except the tail.
+        let mut filled = 0usize;
+        while filled < chunk_cap {
+            match file.read(&mut chunk_buf[filled..chunk_cap]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) => {
                     let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                         session_epoch,
+                        identity,
                         local_id,
-                        reason: format!(
-                            "attachment_exceeds_max_size: > {MAX_ATTACHMENT_UPLOAD_BYTES} bytes"
-                        ),
+                        reason: format!("staged_file_chunk_read_failed: {err}"),
                         cancelled: false,
                     });
                     return;
                 }
-                bytes.extend_from_slice(&buf[..n]);
-            }
-            Err(err) => {
-                let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
-                    session_epoch,
-                    local_id,
-                    reason: format!("staged_file_read_failed: {err}"),
-                    cancelled: false,
-                });
-                return;
             }
         }
+        if filled == 0 {
+            break;
+        }
+        uploaded_bytes = uploaded_bytes.saturating_add(filled as u64);
+        if uploaded_bytes > MAX_ATTACHMENT_UPLOAD_BYTES {
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                identity,
+                local_id,
+                reason: format!(
+                    "attachment_exceeds_max_size: > {MAX_ATTACHMENT_UPLOAD_BYTES} bytes"
+                ),
+                cancelled: false,
+            });
+            return;
+        }
+
+        if let Err(err) =
+            prod.upload_attachment_chunk(&init.upload_id, chunk_idx, &chunk_buf[..filled])
+        {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
+                session_epoch,
+                identity,
+                local_id,
+                reason: if cancelled {
+                    "upload_cancelled".to_owned()
+                } else {
+                    err.to_string()
+                },
+                cancelled,
+            });
+            return;
+        }
+        chunk_idx = chunk_idx.saturating_add(1);
     }
 
-    if bytes.is_empty() {
-        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
-            session_epoch,
-            local_id,
-            reason: "attachment_file_empty".to_owned(),
-            cancelled: false,
-        });
-        return;
-    }
-
-    if cancel_flag.load(Ordering::SeqCst) {
-        let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
-            session_epoch,
-            local_id,
-            reason: "upload_cancelled".to_owned(),
-            cancelled: true,
-        });
-        return;
-    }
-
-    let byte_length = bytes.len() as u64;
-    match prod.upload_attachment_bytes(&file_name, &mime_type, &bytes, &idempotency_key) {
+    // Step 3: Complete upload.
+    match prod.upload_attachment_complete(&init.upload_id, Some(&idempotency_key)) {
         Ok(complete) => {
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                     session_epoch,
+                    identity,
                     local_id,
                     reason: "upload_cancelled_during_transfer".to_owned(),
                     cancelled: true,
@@ -924,6 +2793,7 @@ fn run_attachment_upload_thread(
             }
             let _ = evt_tx.send(WorkerEvent::AttachmentUploaded {
                 session_epoch,
+                identity,
                 local_id,
                 artifact_id: complete.artifact_id,
                 sha256: complete.sha256,
@@ -935,6 +2805,7 @@ fn run_attachment_upload_thread(
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             let _ = evt_tx.send(WorkerEvent::AttachmentUploadFailed {
                 session_epoch,
+                identity,
                 local_id,
                 reason: if cancelled {
                     "upload_cancelled".to_owned()
@@ -950,11 +2821,13 @@ fn run_attachment_upload_thread(
 fn emit_auth_session_event(
     evt_tx: &Sender<WorkerEvent>,
     session_epoch: u64,
+    identity: TransportIdentityEnvelope,
     dto: AuthSessionDto,
 ) {
     if !dto.authenticated {
         let _ = evt_tx.send(WorkerEvent::SessionVerificationFailed {
             session_epoch,
+            identity,
             reason: "server_reported_unauthenticated".to_owned(),
         });
         return;
@@ -985,6 +2858,7 @@ fn emit_auth_session_event(
     });
     let _ = evt_tx.send(WorkerEvent::SessionVerified {
         session_epoch,
+        identity,
         auth_mode,
         principal_label: dto.user_id,
         account_id,
@@ -996,10 +2870,12 @@ fn emit_auth_session_event(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sse_stream_thread(
     prod: Arc<ProductClient>,
     evt_tx: Sender<WorkerEvent>,
     session_epoch: u64,
+    identity: TransportIdentityEnvelope,
     channel_id: String,
     last_event_id: Option<String>,
     revocation_epoch: u64,
@@ -1008,6 +2884,7 @@ fn run_sse_stream_thread(
     if cancel_flag.load(Ordering::SeqCst) {
         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
             session_epoch,
+            identity,
             reason: "cancelled_before_connect".to_owned(),
         });
         return;
@@ -1024,12 +2901,14 @@ fn run_sse_stream_thread(
                 stream.cancel();
                 let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                     session_epoch,
+                    identity,
                     reason: "cancelled".to_owned(),
                 });
                 return;
             }
             let _ = evt_tx.send(WorkerEvent::SseConnected {
                 session_epoch,
+                identity: identity.clone(),
                 channel_id,
             });
             loop {
@@ -1037,6 +2916,7 @@ fn run_sse_stream_thread(
                     stream.cancel();
                     let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                         session_epoch,
+                        identity,
                         reason: "cancelled".to_owned(),
                     });
                     break;
@@ -1047,6 +2927,7 @@ fn run_sse_stream_thread(
                             stream.cancel();
                             let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                                 session_epoch,
+                                identity,
                                 reason: "cancelled".to_owned(),
                             });
                             break;
@@ -1056,6 +2937,7 @@ fn run_sse_stream_thread(
                         {
                             let _ = evt_tx.send(WorkerEvent::SseEvent {
                                 session_epoch,
+                                identity: identity.clone(),
                                 event: incoming,
                             });
                         }
@@ -1063,6 +2945,7 @@ fn run_sse_stream_thread(
                     Ok(None) => {
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
+                            identity,
                             reason: "end_of_stream".to_owned(),
                         });
                         break;
@@ -1070,10 +2953,12 @@ fn run_sse_stream_thread(
                     Err(SseDisconnectReason::CursorExpired410) => {
                         let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
                             session_epoch,
+                            identity: identity.clone(),
                             status_code: 410,
                         });
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
+                            identity,
                             reason: "cursor_expired_410".to_owned(),
                         });
                         break;
@@ -1081,10 +2966,12 @@ fn run_sse_stream_thread(
                     Err(SseDisconnectReason::Unauthorized) => {
                         let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
                             session_epoch,
+                            identity: identity.clone(),
                             status_code: 401,
                         });
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
+                            identity,
                             reason: "unauthorized".to_owned(),
                         });
                         break;
@@ -1092,6 +2979,7 @@ fn run_sse_stream_thread(
                     Err(SseDisconnectReason::RevocationEpochAdvanced { observed, .. }) => {
                         let _ = evt_tx.send(WorkerEvent::SseEvent {
                             session_epoch,
+                            identity: identity.clone(),
                             event: SseIncomingEvent {
                                 event_id: None,
                                 received_at_ms: now_unix_ms(),
@@ -1102,6 +2990,7 @@ fn run_sse_stream_thread(
                         });
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
+                            identity,
                             reason: format!("revocation_epoch_advanced:{observed}"),
                         });
                         break;
@@ -1109,6 +2998,7 @@ fn run_sse_stream_thread(
                     Err(other) => {
                         let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                             session_epoch,
+                            identity,
                             reason: format!("{other:?}"),
                         });
                         break;
@@ -1119,16 +3009,19 @@ fn run_sse_stream_thread(
         Err(TransportError::HttpStatus { status, .. }) => {
             let _ = evt_tx.send(WorkerEvent::SseHttpStatus {
                 session_epoch,
+                identity: identity.clone(),
                 status_code: status,
             });
             let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                 session_epoch,
+                identity,
                 reason: format!("http_status_{status}"),
             });
         }
         Err(err) => {
             let _ = evt_tx.send(WorkerEvent::SseDisconnected {
                 session_epoch,
+                identity,
                 reason: err.to_string(),
             });
         }

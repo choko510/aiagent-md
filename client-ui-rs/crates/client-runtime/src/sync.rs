@@ -1,3 +1,4 @@
+use client_transport::routes::ROUTE_MODELS;
 use client_transport::{
     ActivityResponseDto, ChannelDto, MessageDto, MessagePageInfoDto, MessagePageQuery,
     PersonalChatDto, ProductClient, SpaceDto, StudioStateDto, TransportError,
@@ -157,10 +158,10 @@ impl ModelCatalogDto {
     }
 }
 
-/// Fetches the model catalog from `GET /v1/models`.
+/// Fetches the model catalog from `GET /v1/models` via canonical [`ROUTE_MODELS`].
 ///
 /// Fail-closed: transport, auth, or parse errors are returned as `Err` rather
 /// than fabricating fallback model lists.
 pub fn fetch_model_catalog(client: &ProductClient) -> Result<ModelCatalogDto, TransportError> {
-    client.get_json::<ModelCatalogDto>("/v1/models")
+    client.get_json::<ModelCatalogDto>(ROUTE_MODELS)
 }
