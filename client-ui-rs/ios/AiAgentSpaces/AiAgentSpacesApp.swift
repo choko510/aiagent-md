@@ -26,7 +26,11 @@ struct AiAgentSpacesApp: App {
             ?? KeychainSecretStore.normalizeStrictHTTPSOrigin(defaultURL)
             ?? defaultURL
         _activeOrigin = State(initialValue: resolvedOrigin)
-        _bridge = StateObject(wrappedValue: RustSessionBridge(baseURL: resolvedOrigin))
+        let createdBridge = RustSessionBridge(baseURL: resolvedOrigin)
+        createdBridge.onUnauthorizedPurgeKeychain = { origin in
+            try? store.purgeOrigin(origin)
+        }
+        _bridge = StateObject(wrappedValue: createdBridge)
     }
 
     var body: some Scene {

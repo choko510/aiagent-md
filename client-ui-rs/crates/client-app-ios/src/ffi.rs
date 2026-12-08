@@ -1,12 +1,16 @@
 //! C-FFI entrypoints exposed to Swift/Objective-C via `include/client_app_ios.h`.
 //!
-//! Lifetime & concurrency guarantees:
-//! - Every [`AiAgentIosSession`] handle maps through a process-global synchronized registry to an
-//!   `Arc<SessionSlot>` (`Mutex<Option<IosSession>>` + `AtomicU64` generation + `AtomicBool` destroyed).
-//! - Concurrent `dispatch` / `poll` / `render` / `submit` / `destroy` calls and delayed callbacks
-//!   invoked after [`aiagent_ios_destroy_session`] never dereference freed memory and never double-free.
-//! - Every entrypoint is wrapped in `catch_unwind` and enforces a strict 4 MiB maximum C-string size
-//!   and UTF-8 validation.
+//! Lifetime, ABA & concurrency guarantees:
+//! - Every [`AiAgentIosSession`] handle is an opaque token encoding a strictly monotonic,
+//!   never-reused `u64` handle ID (`NEXT_SESSION_HANDLE_ID`) mapped through a process-global
+//!   synchronized `Mutex<HashMap<u64, Arc<SessionSlot>>>` registry.
+//! - The opaque pointer token is NEVER dereferenced as heap memory and NEVER allocated/freed via
+//!   `Box::into_raw`/`Box::from_raw`, making ABA handle reuse and use-after-free mathematically
+//!   impossible across unlimited create/destroy cycles.
+//! - Concurrent `dispatch` / `poll` / `render` / `dom_patch` / `submit` / `destroy` calls and
+//!   delayed callbacks invoked after [`aiagent_ios_destroy_session`] fail closed cleanly.
+//! - Every entrypoint is wrapped in `catch_unwind` and enforces a strict 4 MiB maximum C-string
+//!   size and UTF-8 validation.
 //! - All returned heap strings MUST be freed with [`aiagent_ios_free_string`].
 
 use crate::session::IosSession;
@@ -21,27 +25,45 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Maximum accepted C-string input length across the C-FFI boundary (4 MiB).
 pub const MAX_FFI_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
+static NEXT_SESSION_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct SessionSlot {
     session: Mutex<Option<IosSession>>,
     generation: AtomicU64,
     destroyed: AtomicBool,
 }
 
-/// Opaque C-FFI handle to an [`IosSession`].
+/// Opaque C-FFI handle type for an [`IosSession`].
+///
+/// Values of `*mut AiAgentIosSession` are opaque monotonic non-reused `u64` registry keys
+/// and are never dereferenced as memory pointers.
+#[repr(C)]
 pub struct AiAgentIosSession {
-    _slot: Arc<SessionSlot>,
+    _private: [u8; 0],
 }
 
-fn session_registry() -> &'static Mutex<HashMap<usize, Arc<SessionSlot>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<SessionSlot>>>> = OnceLock::new();
+fn session_registry() -> &'static Mutex<HashMap<u64, Arc<SessionSlot>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<SessionSlot>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lookup_session_slot(session: *mut AiAgentIosSession) -> Option<Arc<SessionSlot>> {
+#[inline]
+fn handle_id_to_ptr(handle_id: u64) -> *mut AiAgentIosSession {
+    let raw = usize::try_from(handle_id).unwrap_or(0);
+    std::ptr::without_provenance_mut(raw)
+}
+
+#[inline]
+fn ptr_to_handle_id(session: *mut AiAgentIosSession) -> Option<u64> {
     if session.is_null() {
         return None;
     }
-    let key = session as usize;
+    let id = session.addr() as u64;
+    if id == 0 { None } else { Some(id) }
+}
+
+fn lookup_session_slot(session: *mut AiAgentIosSession) -> Option<Arc<SessionSlot>> {
+    let key = ptr_to_handle_id(session)?;
     let reg = session_registry().lock().unwrap_or_else(|e| e.into_inner());
     let slot = reg.get(&key).cloned()?;
     if slot.destroyed.load(Ordering::SeqCst) {
@@ -119,7 +141,8 @@ fn json_error_ptr(msg: &str) -> *mut c_char {
 
 /// Creates a new iOS session for an HTTPS-only backend `base_url`.
 ///
-/// Returns `NULL` if `base_url` is null, oversized, invalid UTF-8, or violates strict HTTPS-only validation.
+/// Returns an opaque monotonic non-reused handle, or `NULL` if `base_url` is null, oversized,
+/// invalid UTF-8, or violates strict HTTPS-only validation.
 ///
 /// # Safety
 /// `base_url` must be a valid NUL-terminated UTF-8 C string or `NULL`.
@@ -139,12 +162,14 @@ pub unsafe extern "C" fn aiagent_ios_create_session(
             generation: AtomicU64::new(1),
             destroyed: AtomicBool::new(false),
         });
-        let handle = Box::into_raw(Box::new(AiAgentIosSession {
-            _slot: Arc::clone(&slot),
-        }));
+        let handle_id = NEXT_SESSION_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        let handle_ptr = handle_id_to_ptr(handle_id);
+        if handle_ptr.is_null() {
+            return None;
+        }
         let mut reg = session_registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.insert(handle as usize, slot);
-        Some(handle)
+        reg.insert(handle_id, slot);
+        Some(handle_ptr)
     });
     match result {
         Ok(Some(ptr)) => ptr,
@@ -157,7 +182,7 @@ pub unsafe extern "C" fn aiagent_ios_create_session(
 /// The returned string must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`] (destroyed handles are rejected safely),
+/// `session` must be a handle from [`aiagent_ios_create_session`] (destroyed handles are rejected safely),
 /// and `action_json` must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_dispatch_json(
@@ -195,7 +220,7 @@ pub unsafe extern "C" fn aiagent_ios_dispatch_json(
 /// The returned string must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`].
+/// `session` must be a handle from [`aiagent_ios_create_session`].
 /// `bearer_token` and `csrf_token` may be `NULL` or valid NUL-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_verify_session(
@@ -242,7 +267,7 @@ pub unsafe extern "C" fn aiagent_ios_verify_session(
 /// The returned string must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`].
+/// `session` must be a handle from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_poll_events_json(
     session: *mut AiAgentIosSession,
@@ -265,12 +290,12 @@ pub unsafe extern "C" fn aiagent_ios_poll_events_json(
 
 /// Polls queued HTTP/SSE transport requests for Swift `URLSession` execution.
 ///
-/// Returns a JSON `IosPollTransportRequestsResponse` containing `requests`, `generation`,
-/// `session_epoch`, and `cancelled_before_generation`.
+/// Returns a JSON `IosPollTransportRequestsResponse` containing `requests`, `identity`,
+/// `generation`, `session_epoch`, and `cancelled_before_generation`.
 /// Must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`].
+/// `session` must be a handle from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_poll_transport_requests_json(
     session: *mut AiAgentIosSession,
@@ -299,7 +324,7 @@ pub unsafe extern "C" fn aiagent_ios_poll_transport_requests_json(
 /// Must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`], and `response_json`
+/// `session` must be a handle from [`aiagent_ios_create_session`], and `response_json`
 /// must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_submit_transport_response_json(
@@ -343,7 +368,7 @@ pub unsafe extern "C" fn aiagent_ios_submit_transport_response_json(
 /// Must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`], and `event_json`
+/// `session` must be a handle from [`aiagent_ios_create_session`], and `event_json`
 /// must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_submit_sse_event_json(
@@ -385,7 +410,7 @@ pub unsafe extern "C" fn aiagent_ios_submit_sse_event_json(
 /// Returns `NULL` if `session` is null or destroyed.
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`].
+/// `session` must be a handle from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_render_shell_html(
     session: *mut AiAgentIosSession,
@@ -394,12 +419,59 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
         return ptr::null_mut();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        match with_live_session(session, |inner, _| inner.render_shell_html()) {
+        match with_live_session(session, |inner, _| {
+            inner.reset_dom_patch_tracker();
+            let _ = inner.compute_dom_patch();
+            inner.render_shell_html()
+        }) {
             Ok(html) => to_c_string_ptr(html),
             Err(_) => ptr::null_mut(),
         }
     }));
     result.unwrap_or(ptr::null_mut())
+}
+
+/// Computes and returns a minimal incremental [`crate::dom_patch::MobileDomPatch`] JSON payload
+/// for `window.aiagentApplyDomPatch(...)` in iOS WKWebView without full WebView reload.
+///
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_poll_dom_patch_json(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let patch = match with_live_session(session, |inner, _| inner.compute_dom_patch()) {
+            Ok(p) => p,
+            Err(err) => return json_error_ptr(err),
+        };
+        match serde_json::to_string(&patch) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize DOM patch: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_poll_dom_patch_json"))
+}
+
+/// Resets the incremental DOM patch tracker (e.g., before a full WebView skeleton remount).
+///
+/// # Safety
+/// `session` must be `NULL` or a handle from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_reset_dom_patch_tracker(session: *mut AiAgentIosSession) {
+    if session.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = with_live_session(session, |inner, _| {
+            inner.reset_dom_patch_tracker();
+        });
+    }));
 }
 
 /// Handles iOS `.background` transition: cancels all transport tasks & SSE, disconnects Observe WS,
@@ -408,11 +480,9 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
 /// Returns a JSON lifecycle report that must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`].
+/// `session` must be a handle from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aiagent_ios_on_background(
-    session: *mut AiAgentIosSession,
-) -> *mut c_char {
+pub unsafe extern "C" fn aiagent_ios_on_background(session: *mut AiAgentIosSession) -> *mut c_char {
     if session.is_null() {
         return json_error_ptr("session pointer is null");
     }
@@ -435,7 +505,7 @@ pub unsafe extern "C" fn aiagent_ios_on_background(
 /// Returns a JSON lifecycle report that must be freed with [`aiagent_ios_free_string`].
 ///
 /// # Safety
-/// `session` must be a pointer from [`aiagent_ios_create_session`].
+/// `session` must be a handle from [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_on_resume(session: *mut AiAgentIosSession) -> *mut c_char {
     if session.is_null() {
@@ -457,16 +527,16 @@ pub unsafe extern "C" fn aiagent_ios_on_resume(session: *mut AiAgentIosSession) 
 /// Destroys an iOS session handle, cancels SSE & transport tasks, and zeroizes all sensitive in-memory state.
 ///
 /// Safe to call with `NULL` or repeatedly on an already-destroyed handle (idempotent no-op).
+/// Destroyed handle IDs are never reused (ABA-proof).
 ///
 /// # Safety
-/// `session` must be `NULL` or a pointer returned by [`aiagent_ios_create_session`].
+/// `session` must be `NULL` or a handle returned by [`aiagent_ios_create_session`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aiagent_ios_destroy_session(session: *mut AiAgentIosSession) {
-    if session.is_null() {
+    let Some(key) = ptr_to_handle_id(session) else {
         return;
-    }
+    };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let key = session as usize;
         let removed = {
             let mut reg = session_registry().lock().unwrap_or_else(|e| e.into_inner());
             reg.remove(&key)
@@ -482,11 +552,6 @@ pub unsafe extern "C" fn aiagent_ios_destroy_session(session: *mut AiAgentIosSes
                 inner.cancel_all_transport();
                 inner.app.browser_observe.wipe();
             }
-        }
-        // SAFETY: `key` was present in `session_registry`, so this is the first and only destroy
-        // for this `Box::into_raw` allocation; no other FFI function ever dereferences `session`.
-        unsafe {
-            let _ = Box::from_raw(session);
         }
     }));
 }

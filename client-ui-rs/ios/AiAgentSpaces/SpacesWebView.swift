@@ -6,11 +6,13 @@ import WebKit
 /// Thin UIKit/WKWebView container rendering the Rust-authored `aiagent-app://` shell.
 ///
 /// Preserves:
+/// - Incremental Mobile DOM Patching (`window.aiagentApplyDomPatch`) without full WebView reloads
 /// - Native `UITextInput` / `markedTextRange` Japanese IME composition inside WKWebView
+/// - Composer focus, caret, selection, and timeline scroll position
 /// - Interactive back swipe (`allowsBackForwardNavigationGestures = true`)
 /// - Safe area insets forwarded to Rust CSS custom properties
 /// - VoiceOver accessibility landmarks & labels
-/// - `UIDocumentPickerViewController` native iOS file attachment picking
+/// - `UIDocumentPickerViewController` native iOS file attachment picking -> 3-step chunked upload
 /// - Strict rejection of privileged auth/reauth/observe actions from WebView JS
 struct SpacesWebView: UIViewRepresentable {
     @ObservedObject var bridge: RustSessionBridge
@@ -27,8 +29,9 @@ struct SpacesWebView: UIViewRepresentable {
         contentController.add(context.coordinator, name: Coordinator.bridgeHandlerName)
         config.userContentController = contentController
 
-        let schemeHandler = LocalSchemeHandler {
-            bridge.renderShellHTML()
+        let schemeHandler = LocalSchemeHandler { [weak bridge] in
+            bridge?.renderShellHTML()
+                ?? "<!DOCTYPE html><html><body><p>Session unavailable.</p></body></html>"
         }
         context.coordinator.schemeHandler = schemeHandler
         config.setURLSchemeHandler(schemeHandler, forURLScheme: LocalSchemeHandler.scheme)
@@ -49,8 +52,19 @@ struct SpacesWebView: UIViewRepresentable {
         webView.accessibilityHint = "Use the left vertical Space rail and channel drawer to navigate."
 
         context.coordinator.webView = webView
+        context.coordinator.lastOriginSwitchRevision = bridge.originSwitchRevision
+        context.coordinator.lastRenderedRevision = bridge.shellRevision
         webView.load(URLRequest(url: LocalSchemeHandler.shellEntryURL))
         return webView
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        // Break WKUserContentController -> Coordinator retain cycle cleanly.
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: Coordinator.bridgeHandlerName
+        )
+        webView.navigationDelegate = nil
+        coordinator.webView = nil
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
@@ -64,14 +78,26 @@ struct SpacesWebView: UIViewRepresentable {
             bridge.updateSafeAreaInsets(top: top, bottom: bottom, left: left, right: right)
         }
 
-        // Do not reload DOM while Japanese IME has an active markedText composition range.
+        // Full skeleton reload ONLY on explicit backend origin switch.
+        if context.coordinator.lastOriginSwitchRevision != bridge.originSwitchRevision {
+            context.coordinator.lastOriginSwitchRevision = bridge.originSwitchRevision
+            context.coordinator.lastRenderedRevision = bridge.shellRevision
+            webView.load(URLRequest(url: LocalSchemeHandler.shellEntryURL))
+            return
+        }
+
+        // Apply minimal incremental MobileDomPatch without reloading the WebView.
+        // `#v8-composer` and `#v8-input` are never in MobileDomPatchRegion, and we also
+        // defer while Japanese IME has an active markedText composition range.
         if let imeView = webView as? SpacesIMEWebView, imeView.hasActiveMarkedText {
             return
         }
 
         if context.coordinator.lastRenderedRevision != bridge.shellRevision {
             context.coordinator.lastRenderedRevision = bridge.shellRevision
-            webView.load(URLRequest(url: LocalSchemeHandler.shellEntryURL))
+            if let patchJSON = bridge.pollDomPatchJSON() {
+                webView.evaluateJavaScript("window.aiagentApplyDomPatch(\(patchJSON));", completionHandler: nil)
+            }
         }
     }
 
@@ -108,11 +134,12 @@ struct SpacesWebView: UIViewRepresentable {
             "fetch_messages",
         ]
 
-        let bridge: RustSessionBridge
+        weak var bridge: RustSessionBridge?
         let onRequestReauth: () -> Void
         var schemeHandler: LocalSchemeHandler?
         weak var webView: WKWebView?
         var lastRenderedRevision: UInt64 = 0
+        var lastOriginSwitchRevision: UInt64 = 0
         var lastInsets: (Int, Int, Int, Int) = (-1, -1, -1, -1)
 
         init(bridge: RustSessionBridge, onRequestReauth: @escaping () -> Void) {
@@ -146,7 +173,7 @@ struct SpacesWebView: UIViewRepresentable {
                 return
             }
 
-            bridge.dispatchJSONAsync(body)
+            bridge?.dispatchJSONAsync(body)
         }
 
         private func presentDocumentPicker() {
@@ -165,16 +192,7 @@ struct SpacesWebView: UIViewRepresentable {
             didPickDocumentsAt urls: [URL]
         ) {
             guard let url = urls.first else { return }
-            let filename = url.lastPathComponent
-            let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
-            let sizeBytes = UInt64(max(0, resourceValues?.fileSize ?? 0))
-            let mimeType = resourceValues?.contentType?.preferredMIMEType ?? "application/octet-stream"
-            bridge.attachPickedFile(
-                localId: UUID().uuidString,
-                filename: filename,
-                mimeType: mimeType,
-                sizeBytes: sizeBytes
-            )
+            bridge?.startChunkedAttachmentUpload(fileURL: url)
         }
 
         private func topViewController() -> UIViewController? {
