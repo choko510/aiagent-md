@@ -1,17 +1,22 @@
 //! Core iOS session state machine bridging `client-core`, `client-view-model`,
-//! `client-theme`, `client-ui-model`, real background transport worker (`IosTransportWorker`),
+//! `client-theme`, `client-ui-model`, the production `AppleUrlSessionTransportQueue`,
 //! and strict HTTPS / lifecycle security invariants.
 
 use crate::shell_html::render_ios_shell_html;
 use crate::transport_policy::{
     IOS_APP_SCHEME, IosKeychainContract, is_allowed_webview_navigation, validate_session_origin,
 };
-use crate::worker::{IosTransportWorker, IosWorkerCommand, IosWorkerEvent};
-use client_core::{
-    Action, AppState, AttachmentDraft, AttachmentUploadStatus, AuthStatus, ChannelSummary, Effect,
-    ObserveFrameMeta, ObserveFreshness, PrimarySection, RightPanel, SecretString, SpaceSummary,
-    reduce,
+use crate::worker::{
+    IosPollTransportRequestsResponse, IosSseChunk, IosTransportBackend, IosTransportResponse,
+    IosTransportSubmitResult, IosWorkerCommand, IosWorkerEvent,
 };
+use client_core::{
+    Action, ActivityItemKind, AppState, ApprovalItem, ApprovalStatus, AttachmentDraft,
+    AttachmentUploadStatus, AuthStatus, Effect, ObserveFrameMeta, ObserveFreshness,
+    PrimarySection, RightPanel, SecretString, reduce,
+};
+#[cfg(debug_assertions)]
+use client_core::{ChannelSummary, SpaceSummary};
 use client_theme::{builtin_dark, builtin_high_contrast, builtin_light, builtin_oled};
 use client_ui_model::validate_surface_str;
 use client_view_model::{
@@ -63,7 +68,7 @@ pub enum IosAction {
         #[serde(default)]
         csrf_token: Option<String>,
     },
-    /// Loads Spaces, Channels, Chats, and Activity from real backend endpoints.
+    /// Loads Spaces, Channels, Chats, Activity, Models, and Studio state from real backend endpoints.
     LoadWorkspace,
     /// Fetches channel message page from real backend `GET /v1/ui/channels/{id}/messages`.
     FetchMessages {
@@ -72,6 +77,23 @@ pub enum IosAction {
         before: Option<String>,
         #[serde(default)]
         after: Option<String>,
+    },
+    /// Selects the active LLM model for subsequent chat messages.
+    SelectModel {
+        model: String,
+    },
+    /// Uploads an attachment via the 3-step `/v1/multimodal/uploads` pipeline.
+    UploadAttachment {
+        local_id: String,
+        filename: String,
+        mime_type: String,
+        byte_length: u64,
+        content_base64: String,
+        sha256: String,
+    },
+    /// Downloads an artifact preview from `GET /v1/artifacts/generated/{id}/download`.
+    DownloadArtifact {
+        artifact_id: String,
     },
     /// Submits an approval decision to real backend `POST /v1/approvals/{id}/decision`.
     SubmitApprovalDecision {
@@ -187,6 +209,7 @@ pub struct IosSessionSnapshot {
     pub base_url: String,
     pub form_factor: LayoutFormFactor,
     pub auth_status: AuthStatus,
+    pub session_epoch: u64,
     pub active_space_id: Option<String>,
     pub active_channel_id: Option<String>,
     pub spaces_count: usize,
@@ -196,6 +219,8 @@ pub struct IosSessionSnapshot {
     pub draft_text: String,
     pub ime_composing: bool,
     pub attachments_count: usize,
+    pub uploaded_artifacts_count: usize,
+    pub approvals_count: usize,
     pub sse_connected: bool,
     pub observe_ws_connected: bool,
     pub observe_freshness: ObserveFreshness,
@@ -203,6 +228,8 @@ pub struct IosSessionSnapshot {
     pub pending_reauth_on_resume: bool,
     pub observe_wipe_count: u64,
     pub active_theme_id: String,
+    pub available_models: Vec<String>,
+    pub selected_model: Option<String>,
     pub security_invariants: IosSecurityInvariants,
 }
 
@@ -264,8 +291,10 @@ pub struct IosSession {
     pub pending_reauth_on_resume: bool,
     pub observe_wipe_count: u64,
     pub keychain_contract: IosKeychainContract,
+    pub available_models: Vec<String>,
+    logged_out: bool,
     sse_cancel_flag: Arc<AtomicBool>,
-    worker: IosTransportWorker,
+    worker: IosTransportBackend,
 }
 
 impl IosSession {
@@ -288,7 +317,8 @@ impl IosSession {
             right_panel_sheet_open: false,
         };
 
-        let worker = IosTransportWorker::spawn(normalized_origin.clone());
+        let mut worker = IosTransportBackend::new(normalized_origin.clone());
+        worker.sync_session_epoch(app.session.scope.session_epoch);
 
         Ok(Self {
             base_url: normalized_origin,
@@ -301,6 +331,8 @@ impl IosSession {
             pending_reauth_on_resume: false,
             observe_wipe_count: 0,
             keychain_contract: IosKeychainContract::default(),
+            available_models: Vec::new(),
+            logged_out: false,
             sse_cancel_flag: Arc::new(AtomicBool::new(false)),
             worker,
         })
@@ -318,10 +350,18 @@ impl IosSession {
     /// Captures a serializable snapshot of the current session and security invariants.
     #[must_use]
     pub fn snapshot(&self) -> IosSessionSnapshot {
+        let uploaded_artifacts_count = self
+            .app
+            .chat
+            .attachments
+            .iter()
+            .filter(|a| a.artifact_id.is_some())
+            .count();
         IosSessionSnapshot {
             base_url: self.base_url.clone(),
             form_factor: LayoutFormFactor::Mobile,
             auth_status: self.app.session.status.clone(),
+            session_epoch: self.app.session.scope.session_epoch,
             active_space_id: self.active_space_id(),
             active_channel_id: self
                 .app
@@ -336,6 +376,8 @@ impl IosSession {
             draft_text: self.app.chat.draft_text.clone(),
             ime_composing: self.app.chat.ime_guard.is_composing,
             attachments_count: self.app.chat.attachments.len(),
+            uploaded_artifacts_count,
+            approvals_count: self.app.activity.approvals.len(),
             sse_connected: self.sse_connected,
             observe_ws_connected: self.observe_ws_connected,
             observe_freshness: self.app.browser_observe.freshness,
@@ -343,6 +385,8 @@ impl IosSession {
             pending_reauth_on_resume: self.pending_reauth_on_resume,
             observe_wipe_count: self.observe_wipe_count,
             active_theme_id: self.app.active_theme.id.clone(),
+            available_models: self.available_models.clone(),
+            selected_model: self.app.chat.selected_model.clone(),
             security_invariants: IosSecurityInvariants {
                 https_only: self.base_url.starts_with("https://"),
                 observe_hard_off_default: true,
@@ -365,13 +409,40 @@ impl IosSession {
         render_ios_shell_html(self)
     }
 
+    /// Polls queued HTTP/SSE requests for execution by Swift `URLSession`.
+    pub fn poll_transport_requests(&mut self) -> IosPollTransportRequestsResponse {
+        self.worker.poll_transport_requests()
+    }
+
+    /// Submits a raw HTTP response from Swift `URLSession` into Rust.
+    pub fn submit_transport_response(
+        &mut self,
+        resp: IosTransportResponse,
+    ) -> IosTransportSubmitResult {
+        self.worker.submit_transport_response(resp)
+    }
+
+    /// Submits a raw SSE chunk / lifecycle update from Swift `URLSessionDataDelegate` into Rust.
+    pub fn submit_sse_chunk(&mut self, sse: IosSseChunk) -> IosTransportSubmitResult {
+        self.worker.submit_sse_chunk(sse)
+    }
+
     pub(crate) fn cancel_active_sse_stream(&mut self) {
         self.sse_cancel_flag.store(true, Ordering::SeqCst);
         self.sse_connected = false;
+        self.worker.cancel_sse_streams();
+    }
+
+    pub(crate) fn cancel_all_transport(&mut self) {
+        self.sse_cancel_flag.store(true, Ordering::SeqCst);
+        self.sse_connected = false;
+        self.worker.cancel_all_in_flight();
     }
 
     fn is_authenticated_and_ready(&self) -> bool {
-        !self.reauth_required && matches!(self.app.session.status, AuthStatus::Authenticated)
+        !self.logged_out
+            && !self.reauth_required
+            && matches!(self.app.session.status, AuthStatus::Authenticated)
     }
 
     fn start_real_sse_stream(
@@ -380,6 +451,9 @@ impl IosSession {
         channel_id: String,
         last_event_id: Option<String>,
     ) {
+        if !self.is_authenticated_and_ready() {
+            return;
+        }
         self.cancel_active_sse_stream();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.sse_cancel_flag = Arc::clone(&cancel_flag);
@@ -395,6 +469,9 @@ impl IosSession {
     fn execute_effects(&mut self, effects: &[Effect], now_ms: u64) {
         for effect in effects {
             match effect {
+                Effect::CancelAllInFlightRequests { .. } => {
+                    self.cancel_all_transport();
+                }
                 Effect::CloseSseStream => {
                     self.cancel_active_sse_stream();
                 }
@@ -493,6 +570,20 @@ impl IosSession {
                     let _ = self.worker.send(IosWorkerCommand::LoadWorkspace {
                         session_epoch: *session_epoch,
                     });
+                    if let Some(ch_id) = self
+                        .app
+                        .navigation
+                        .active_channel_id()
+                        .map(str::to_owned)
+                        .or_else(|| self.app.chat.channel_id.clone())
+                    {
+                        let _ = self.worker.send(IosWorkerCommand::FetchMessages {
+                            session_epoch: *session_epoch,
+                            channel_id: ch_id,
+                            before: None,
+                            after: None,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -500,7 +591,7 @@ impl IosSession {
     }
 
     /// Handles iOS `.background` lifecycle transition:
-    /// - Sets `AtomicBool` SSE cancel flag to interrupt the real SSE stream immediately
+    /// - Cancels all in-flight HTTP & SSE requests immediately and advances generation fence
     /// - Disconnects SSE and Observe WebSocket immediately
     /// - Immediately wipes Observe frame/texture buffer and metadata
     /// - Requires server re-verification upon next `.active` resume
@@ -508,7 +599,7 @@ impl IosSession {
         let _ = reduce(&mut self.app, Action::AppBackgrounded);
         let _ = reduce(&mut self.app, Action::AppVisibilityChanged { visible: false });
 
-        self.cancel_active_sse_stream();
+        self.cancel_all_transport();
         self.observe_ws_connected = false;
         self.app.browser_observe.wipe();
         self.app.browser_observe.freshness = ObserveFreshness::Disconnected;
@@ -583,11 +674,15 @@ impl IosSession {
                 state: self.snapshot(),
             };
         }
+        self.logged_out = false;
+        self.app.session.status = AuthStatus::Authenticating;
+        let epoch = self.app.session.scope.session_epoch;
+        self.worker.sync_session_epoch(epoch);
         if let Err(err) = self.worker.send(IosWorkerCommand::VerifySession {
             bearer_token,
             session_cookie,
             csrf_token,
-            session_epoch: self.app.session.scope.session_epoch,
+            session_epoch: epoch,
         }) {
             return IosDispatchResponse {
                 ok: false,
@@ -635,10 +730,13 @@ impl IosSession {
                 if token.trim().is_empty() {
                     error = Some("login token cannot be empty".to_owned());
                 } else {
+                    self.logged_out = false;
                     self.app.session.status = AuthStatus::Authenticating;
+                    let epoch = self.app.session.scope.session_epoch;
+                    self.worker.sync_session_epoch(epoch);
                     if let Err(err) = self.worker.send(IosWorkerCommand::LoginWithToken {
                         token,
-                        session_epoch: self.app.session.scope.session_epoch,
+                        session_epoch: epoch,
                     }) {
                         error = Some(err);
                     }
@@ -680,6 +778,60 @@ impl IosSession {
                     error = Some(err);
                 }
             }
+            IosAction::SelectModel { model } => {
+                effects = reduce(&mut self.app, Action::SelectModel { model });
+            }
+            IosAction::UploadAttachment {
+                local_id,
+                filename,
+                mime_type,
+                byte_length,
+                content_base64,
+                sha256,
+            } => {
+                if !self.is_authenticated_and_ready() {
+                    error = Some(
+                        "session must be server-verified before uploading attachments".to_owned(),
+                    );
+                } else {
+                    let draft = AttachmentDraft {
+                        local_id: local_id.clone(),
+                        file_name: filename.clone(),
+                        media_type: mime_type.clone(),
+                        byte_length,
+                        sha256: Some(sha256.clone()),
+                        upload_id: None,
+                        artifact_id: None,
+                        progress_bytes: 0,
+                        status: AttachmentUploadStatus::Uploading,
+                        preview_object_url: None,
+                    };
+                    let _ = reduce(&mut self.app, Action::AddAttachmentDraft { draft });
+                    if let Err(err) = self.worker.send(IosWorkerCommand::UploadAttachment {
+                        session_epoch: self.app.session.scope.session_epoch,
+                        local_id,
+                        filename,
+                        mime_type,
+                        byte_length,
+                        content_base64,
+                        sha256,
+                    }) {
+                        error = Some(err);
+                    }
+                }
+            }
+            IosAction::DownloadArtifact { artifact_id } => {
+                if !self.is_authenticated_and_ready() {
+                    error = Some(
+                        "session must be server-verified before downloading artifacts".to_owned(),
+                    );
+                } else if let Err(err) = self.worker.send(IosWorkerCommand::DownloadArtifact {
+                    session_epoch: self.app.session.scope.session_epoch,
+                    artifact_id,
+                }) {
+                    error = Some(err);
+                }
+            }
             IosAction::SubmitApprovalDecision {
                 approval_id,
                 approved,
@@ -711,14 +863,18 @@ impl IosSession {
             }
             IosAction::LogoutAndPurge { reason } => {
                 let current_epoch = self.app.session.scope.session_epoch;
-                self.cancel_active_sse_stream();
+                self.logged_out = true;
+                self.cancel_all_transport();
                 let _ = self.worker.send(IosWorkerCommand::Logout {
                     session_epoch: current_epoch,
                 });
                 effects = reduce(&mut self.app, Action::LogoutAndPurge { reason });
+                self.worker
+                    .sync_session_epoch(self.app.session.scope.session_epoch);
                 self.observe_ws_connected = false;
                 self.reauth_required = true;
                 self.pending_reauth_on_resume = true;
+                self.available_models.clear();
                 self.app.browser_observe.wipe();
                 self.observe_wipe_count = self.observe_wipe_count.saturating_add(1);
             }
@@ -854,7 +1010,9 @@ impl IosSession {
                 connect_sse,
                 connect_observe_ws,
             } => {
-                if self.reauth_required {
+                if self.logged_out {
+                    error = Some("cannot reconnect streams after logout".to_string());
+                } else if self.reauth_required {
                     error = Some(
                         "cannot connect streams while re-authorization is required".to_string(),
                     );
@@ -957,50 +1115,57 @@ impl IosSession {
                 }
             }
             IosAction::SeedDemoWorkspace => {
-                self.app.navigation.spaces = vec![
-                    SpaceSummary {
+                #[cfg(debug_assertions)]
+                {
+                    self.app.navigation.spaces = vec![
+                        SpaceSummary {
+                            space_id: "space-core".to_string(),
+                            name: "Core".to_string(),
+                            default_channel_id: Some("ch-general".to_string()),
+                            pinned: true,
+                            archived: false,
+                        },
+                        SpaceSummary {
+                            space_id: "space-ops".to_string(),
+                            name: "Ops".to_string(),
+                            default_channel_id: Some("ch-releases".to_string()),
+                            pinned: false,
+                            archived: false,
+                        },
+                    ];
+                    self.app.navigation.channels_by_space.insert(
+                        "space-core".to_string(),
+                        vec![ChannelSummary {
+                            channel_id: "ch-general".to_string(),
+                            space_id: "space-core".to_string(),
+                            name: "general".to_string(),
+                            topic: Some("Core discussion".to_string()),
+                            unread_count: 0,
+                            pinned: true,
+                            archived: false,
+                        }],
+                    );
+                    self.app.navigation.channels_by_space.insert(
+                        "space-ops".to_string(),
+                        vec![ChannelSummary {
+                            channel_id: "ch-releases".to_string(),
+                            space_id: "space-ops".to_string(),
+                            name: "releases".to_string(),
+                            topic: Some("Release status".to_string()),
+                            unread_count: 0,
+                            pinned: false,
+                            archived: false,
+                        }],
+                    );
+                    self.app.navigation.section = PrimarySection::Space {
                         space_id: "space-core".to_string(),
-                        name: "Core".to_string(),
-                        default_channel_id: Some("ch-general".to_string()),
-                        pinned: true,
-                        archived: false,
-                    },
-                    SpaceSummary {
-                        space_id: "space-ops".to_string(),
-                        name: "Ops".to_string(),
-                        default_channel_id: Some("ch-releases".to_string()),
-                        pinned: false,
-                        archived: false,
-                    },
-                ];
-                self.app.navigation.channels_by_space.insert(
-                    "space-core".to_string(),
-                    vec![ChannelSummary {
-                        channel_id: "ch-general".to_string(),
-                        space_id: "space-core".to_string(),
-                        name: "general".to_string(),
-                        topic: Some("Core discussion".to_string()),
-                        unread_count: 0,
-                        pinned: true,
-                        archived: false,
-                    }],
-                );
-                self.app.navigation.channels_by_space.insert(
-                    "space-ops".to_string(),
-                    vec![ChannelSummary {
-                        channel_id: "ch-releases".to_string(),
-                        space_id: "space-ops".to_string(),
-                        name: "releases".to_string(),
-                        topic: Some("Release status".to_string()),
-                        unread_count: 0,
-                        pinned: false,
-                        archived: false,
-                    }],
-                );
-                self.app.navigation.section = PrimarySection::Space {
-                    space_id: "space-core".to_string(),
-                    channel_id: Some("ch-general".to_string()),
-                };
+                        channel_id: Some("ch-general".to_string()),
+                    };
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    error = Some("seed_demo_workspace is disabled in release builds".to_string());
+                }
             }
         }
 
@@ -1037,7 +1202,7 @@ impl IosSession {
                     capabilities,
                     csrf_token,
                 } => {
-                    if session_epoch != current_epoch {
+                    if session_epoch != current_epoch || self.logged_out {
                         continue;
                     }
                     self.reauth_required = false;
@@ -1056,6 +1221,8 @@ impl IosSession {
                             expires_at_ms: None,
                         },
                     );
+                    self.worker
+                        .sync_session_epoch(self.app.session.scope.session_epoch);
                     summaries.push(IosPolledEventSummary {
                         kind: "session_verified".to_owned(),
                         detail: principal_label,
@@ -1070,6 +1237,7 @@ impl IosSession {
                     }
                     self.cancel_active_sse_stream();
                     self.observe_ws_connected = false;
+                    self.app.browser_observe.wipe();
                     self.reauth_required = true;
                     let _ = reduce(
                         &mut self.app,
@@ -1096,6 +1264,7 @@ impl IosSession {
                     self.app.navigation.spaces = spaces;
                     self.app.navigation.channels_by_space = channels_by_space;
                     self.app.navigation.personal_chats = chats;
+                    self.sync_approvals_from_activity(&activity_items);
                     let _ = reduce(
                         &mut self.app,
                         Action::ActivityLoaded {
@@ -1107,6 +1276,20 @@ impl IosSession {
                     summaries.push(IosPolledEventSummary {
                         kind: "workspace_loaded".to_owned(),
                         detail: Some(format!("spaces={}", self.app.navigation.spaces.len())),
+                    });
+                }
+                IosWorkerEvent::SpacesLoaded {
+                    session_epoch,
+                    spaces,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = spaces.len();
+                    self.app.navigation.spaces = spaces;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "spaces_loaded".to_owned(),
+                        detail: Some(format!("spaces={count}")),
                     });
                 }
                 IosWorkerEvent::SpaceChannelsLoaded {
@@ -1125,6 +1308,70 @@ impl IosSession {
                     summaries.push(IosPolledEventSummary {
                         kind: "space_channels_loaded".to_owned(),
                         detail: Some(format!("{space_id}:{count}")),
+                    });
+                }
+                IosWorkerEvent::ChatsLoaded {
+                    session_epoch,
+                    chats,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = chats.len();
+                    self.app.navigation.personal_chats = chats;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "chats_loaded".to_owned(),
+                        detail: Some(format!("chats={count}")),
+                    });
+                }
+                IosWorkerEvent::ActivityLoaded {
+                    session_epoch,
+                    items,
+                    badge_counts,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = items.len();
+                    self.sync_approvals_from_activity(&items);
+                    let _ = reduce(
+                        &mut self.app,
+                        Action::ActivityLoaded {
+                            session_epoch,
+                            items,
+                            badge_counts,
+                        },
+                    );
+                    summaries.push(IosPolledEventSummary {
+                        kind: "activity_loaded".to_owned(),
+                        detail: Some(format!("items={count}")),
+                    });
+                }
+                IosWorkerEvent::ModelsLoaded {
+                    session_epoch,
+                    models,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let count = models.len();
+                    self.available_models = models;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "models_loaded".to_owned(),
+                        detail: Some(format!("models={count}")),
+                    });
+                }
+                IosWorkerEvent::StudioStateLoaded {
+                    session_epoch,
+                    active_release_id,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    self.app.studio.wasm_enabled = false;
+                    summaries.push(IosPolledEventSummary {
+                        kind: "studio_state_loaded".to_owned(),
+                        detail: active_release_id,
                     });
                 }
                 IosWorkerEvent::MessagesLoaded {
@@ -1208,6 +1455,77 @@ impl IosSession {
                         detail: Some(reason),
                     });
                 }
+                IosWorkerEvent::AttachmentUploaded {
+                    session_epoch,
+                    local_id,
+                    upload_id,
+                    artifact_id,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    if let Some(att) = self
+                        .app
+                        .chat
+                        .attachments
+                        .iter_mut()
+                        .find(|a| a.local_id == local_id)
+                    {
+                        att.upload_id = Some(upload_id);
+                        att.artifact_id = Some(artifact_id.clone());
+                        att.progress_bytes = att.byte_length;
+                        att.status = AttachmentUploadStatus::Completed;
+                    }
+                    summaries.push(IosPolledEventSummary {
+                        kind: "attachment_uploaded".to_owned(),
+                        detail: Some(artifact_id),
+                    });
+                }
+                IosWorkerEvent::AttachmentUploadFailed {
+                    session_epoch,
+                    local_id,
+                    reason,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    if let Some(att) = self
+                        .app
+                        .chat
+                        .attachments
+                        .iter_mut()
+                        .find(|a| a.local_id == local_id)
+                    {
+                        att.status = AttachmentUploadStatus::Failed { reason: reason.clone() };
+                    }
+                    summaries.push(IosPolledEventSummary {
+                        kind: "attachment_upload_failed".to_owned(),
+                        detail: Some(reason),
+                    });
+                }
+                IosWorkerEvent::ArtifactDownloaded {
+                    session_epoch,
+                    artifact_id,
+                    mime_type,
+                    bytes,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let _ = reduce(
+                        &mut self.app,
+                        Action::ArtifactPreviewLoaded {
+                            session_epoch,
+                            artifact_id: artifact_id.clone(),
+                            mime_type,
+                            bytes,
+                        },
+                    );
+                    summaries.push(IosPolledEventSummary {
+                        kind: "artifact_downloaded".to_owned(),
+                        detail: Some(artifact_id),
+                    });
+                }
                 IosWorkerEvent::ApprovalSettled {
                     session_epoch,
                     approval_id,
@@ -1237,7 +1555,7 @@ impl IosSession {
                     session_epoch,
                     channel_id,
                 } => {
-                    if session_epoch != current_epoch || self.reauth_required {
+                    if session_epoch != current_epoch || self.reauth_required || self.logged_out {
                         continue;
                     }
                     self.sse_connected = true;
@@ -1250,7 +1568,7 @@ impl IosSession {
                     session_epoch,
                     event,
                 } => {
-                    if session_epoch != current_epoch || self.reauth_required {
+                    if session_epoch != current_epoch || self.reauth_required || self.logged_out {
                         continue;
                     }
                     let effects = reduce(
@@ -1303,9 +1621,27 @@ impl IosSession {
                 IosWorkerEvent::LoggedOut { .. } => {
                     self.sse_connected = false;
                     self.observe_ws_connected = false;
+                    self.logged_out = true;
                     summaries.push(IosPolledEventSummary {
                         kind: "logged_out".to_owned(),
                         detail: None,
+                    });
+                }
+                IosWorkerEvent::RetryScheduled {
+                    session_epoch,
+                    operation,
+                    status,
+                    attempt,
+                    delay_ms,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    summaries.push(IosPolledEventSummary {
+                        kind: "retry_scheduled".to_owned(),
+                        detail: Some(format!(
+                            "{operation}:status={status}:attempt={attempt}:delay_ms={delay_ms}"
+                        )),
                     });
                 }
                 IosWorkerEvent::TransportError {
@@ -1327,6 +1663,29 @@ impl IosSession {
             event_count: summaries.len(),
             events: summaries,
             state: self.snapshot(),
+        }
+    }
+
+    fn sync_approvals_from_activity(&mut self, items: &[client_core::ActivityItem]) {
+        for item in items {
+            if item.kind == ActivityItemKind::Approval {
+                self.app
+                    .activity
+                    .approvals
+                    .entry(item.id.clone())
+                    .or_insert_with(|| ApprovalItem {
+                        approval_id: item.id.clone(),
+                        task_id: item.task_id.clone().unwrap_or_else(|| "task-0".to_owned()),
+                        summary: item.title.clone(),
+                        request_sha256: format!("sha256:{}", item.id),
+                        record_version: 1,
+                        goal_revision: 1,
+                        expires_at_ms: None,
+                        status: ApprovalStatus::Pending,
+                        idempotency_key: None,
+                        last_error: None,
+                    });
+            }
         }
     }
 }

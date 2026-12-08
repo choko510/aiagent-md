@@ -5,13 +5,18 @@ import Combine
 import ClientAppIosFFI
 #endif
 
-/// Thin C-FFI wrapper around `libclient_app_ios.a` (`aiagent_ios_*`).
+/// Thin C-FFI wrapper around `libclient_app_ios.a` (`aiagent_ios_*`) and `IosTransportAdapter`.
 ///
-/// Executes all FFI and background transport worker calls on a dedicated serial
-/// background queue so the main thread is never blocked on network I/O, and updates
-/// published SwiftUI state on `@MainActor` only after real server responses arrive.
+/// Architecture invariants:
+/// - Executes all FFI calls on a dedicated serial background queue so the main thread is never blocked.
+/// - Connects Rust's `AppleUrlSessionTransportQueue` to `IosTransportAdapter` (`URLSession`)
+///   without holding any business state in Swift.
+/// - Cancels all in-flight `URLSessionTask` instances immediately on `.background`, `logout`,
+///   origin switch, and `deinit`.
 @MainActor
 final class RustSessionBridge: ObservableObject {
+    @Published private(set) var currentOrigin: String
+    @Published private(set) var isAuthenticated: Bool = false
     @Published private(set) var reauthRequired: Bool = false
     @Published private(set) var isVerifyingSession: Bool = false
     @Published private(set) var shellRevision: UInt64 = 0
@@ -22,14 +27,27 @@ final class RustSessionBridge: ObservableObject {
         qos: .userInitiated
     )
     private var pollTimer: Timer?
+    private var transportAdapter: IosTransportAdapter?
+    private var pendingAuthCompletion: ((Bool) -> Void)?
 
     #if canImport(ClientAppIosFFI)
     private var sessionHandle: OpaquePointer?
     #endif
 
     init(baseURL: String) {
+        self.currentOrigin = KeychainSecretStore.normalizeStrictHTTPSOrigin(baseURL) ?? baseURL
+
+        self.transportAdapter = IosTransportAdapter(
+            onSubmitResponse: { [weak self] responseJSON in
+                self?.submitTransportResponseJSON(responseJSON)
+            },
+            onSubmitSseEvent: { [weak self] sseEventJSON in
+                self?.submitSseEventJSON(sseEventJSON)
+            }
+        )
+
         #if canImport(ClientAppIosFFI)
-        self.sessionHandle = baseURL.withCString { cURL in
+        self.sessionHandle = self.currentOrigin.withCString { cURL in
             aiagent_ios_create_session(cURL)
         }
         if self.sessionHandle == nil {
@@ -42,6 +60,7 @@ final class RustSessionBridge: ObservableObject {
 
     deinit {
         pollTimer?.invalidate()
+        transportAdapter?.cancelAll(reason: "bridge_deinit")
         #if canImport(ClientAppIosFFI)
         if let handle = sessionHandle {
             aiagent_ios_destroy_session(handle)
@@ -66,7 +85,75 @@ final class RustSessionBridge: ObservableObject {
         pollTimer = nil
     }
 
-    /// Dispatches a JSON-encoded `IosAction` into Rust on the background queue and updates UI state on `@MainActor`.
+    /// Switches to a new validated HTTPS backend origin, destroying the old Rust session and
+    /// cancelling all in-flight `URLSessionTask` instances immediately.
+    func switchBackendOrigin(to newOrigin: String) {
+        guard let normalized = KeychainSecretStore.normalizeStrictHTTPSOrigin(newOrigin) else {
+            self.lastError = "Invalid HTTPS origin"
+            return
+        }
+        transportAdapter?.cancelAll(reason: "origin_switch")
+        self.isAuthenticated = false
+        self.reauthRequired = false
+        self.isVerifyingSession = false
+        self.lastError = nil
+        self.currentOrigin = normalized
+
+        #if canImport(ClientAppIosFFI)
+        let oldHandle = self.sessionHandle
+        self.sessionHandle = nil
+        workerQueue.async { [weak self] in
+            if let oldHandle {
+                aiagent_ios_destroy_session(oldHandle)
+            }
+            let newHandle = normalized.withCString { cURL in
+                aiagent_ios_create_session(cURL)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    if let newHandle {
+                        aiagent_ios_destroy_session(newHandle)
+                    }
+                    return
+                }
+                self.sessionHandle = newHandle
+                if newHandle == nil {
+                    self.lastError = "Rejected non-HTTPS or invalid backend base URL"
+                }
+                self.shellRevision &+= 1
+            }
+        }
+        #endif
+    }
+
+    /// Authenticates via real backend `POST /v1/auth/session` through Rust + `IosTransportAdapter`.
+    func loginWithToken(_ token: String, completion: ((Bool) -> Void)? = nil) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            self.lastError = "Access token cannot be empty"
+            completion?(false)
+            return
+        }
+        self.isVerifyingSession = true
+        self.lastError = nil
+        self.pendingAuthCompletion = completion
+
+        let obj: [String: Any] = [
+            "type": "login_with_token",
+            "token": trimmed,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let json = String(data: data, encoding: .utf8) else {
+            self.isVerifyingSession = false
+            self.lastError = "Failed to encode login action"
+            completion?(false)
+            return
+        }
+        dispatchJSONAsync(json)
+    }
+
+    /// Dispatches a JSON-encoded `IosAction` into Rust on the background queue and triggers
+    /// `IosTransportAdapter` to execute any newly queued HTTP/SSE requests.
     func dispatchJSONAsync(_ actionJSON: String, completion: ((String?) -> Void)? = nil) {
         #if canImport(ClientAppIosFFI)
         guard let handle = sessionHandle else {
@@ -81,6 +168,7 @@ final class RustSessionBridge: ObservableObject {
                 defer { aiagent_ios_free_string(rawPtr) }
                 return String(cString: rawPtr)
             }
+            self?.drainTransportRequestsOnWorkerQueue(handle: handle)
             Task { @MainActor [weak self] in
                 if let resp = response {
                     self?.updatePublishedFlags(fromJSON: resp)
@@ -96,19 +184,29 @@ final class RustSessionBridge: ObservableObject {
 
     /// Verifies Keychain-stored credentials against real backend `GET /v1/auth/session` via Rust.
     ///
-    /// Never clears `reauthRequired` locally; waits for server `200 OK` confirmation via `aiagent_ios_poll_events_json`.
-    func verifySessionWithServer(bearerToken: String?, csrfToken: String?) {
+    /// Never clears `reauthRequired` locally; waits for server `200 OK` confirmation via Rust.
+    func verifySessionWithServer(
+        bearerToken: String?,
+        csrfToken: String?,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         guard let token = bearerToken, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             self.reauthRequired = true
+            self.isAuthenticated = false
             self.lastError = "No Keychain credentials available for server verification"
             self.shellRevision &+= 1
+            completion?(false)
             return
         }
 
         #if canImport(ClientAppIosFFI)
-        guard let handle = sessionHandle else { return }
+        guard let handle = sessionHandle else {
+            completion?(false)
+            return
+        }
         self.isVerifyingSession = true
         self.lastError = nil
+        self.pendingAuthCompletion = completion
 
         workerQueue.async { [weak self] in
             let dispatchResp: String? = token.withCString { cToken in
@@ -124,35 +222,44 @@ final class RustSessionBridge: ObservableObject {
                     return String(cString: ptr)
                 }
             }
-
-            // Poll background worker for server response without blocking the main thread.
-            var finalPoll: String? = dispatchResp
-            let deadline = Date().addingTimeInterval(5.0)
-            while Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-                if let ptr = aiagent_ios_poll_events_json(handle) {
-                    let json = String(cString: ptr)
-                    aiagent_ios_free_string(ptr)
-                    finalPoll = json
-                    if json.contains("session_verified") || json.contains("session_verification_failed") {
-                        break
-                    }
-                }
-            }
-
+            self?.drainTransportRequestsOnWorkerQueue(handle: handle)
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isVerifyingSession = false
-                if let json = finalPoll {
-                    self.updatePublishedFlags(fromJSON: json)
+                if let resp = dispatchResp {
+                    self?.updatePublishedFlags(fromJSON: resp)
                 }
-                self.shellRevision &+= 1
             }
         }
         #else
         self.reauthRequired = true
+        self.isAuthenticated = false
         self.lastError = "ClientAppIosFFI XCFramework not linked"
+        completion?(false)
         #endif
+    }
+
+    /// Logs out: sends `DELETE /v1/auth/session`, cancels all `URLSessionTask`s, purges origin
+    /// Keychain credentials, and purges Rust session scope.
+    func logoutAndPurge(keychainStore: KeychainSecretStore, reason: String = "user_logout") {
+        let originToPurge = self.currentOrigin
+        try? keychainStore.purgeOrigin(originToPurge)
+        self.isAuthenticated = false
+        self.reauthRequired = true
+        self.isVerifyingSession = false
+        self.lastError = nil
+        self.pendingAuthCompletion = nil
+
+        let obj: [String: Any] = [
+            "type": "logout_and_purge",
+            "reason": reason,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: obj),
+           let json = String(data: data, encoding: .utf8) {
+            dispatchJSONAsync(json) { [weak self] _ in
+                self?.transportAdapter?.cancelAll(reason: "logout")
+            }
+        } else {
+            transportAdapter?.cancelAll(reason: "logout")
+        }
     }
 
     /// Polls pending backend events on the background queue and refreshes WebView if any arrived.
@@ -160,19 +267,7 @@ final class RustSessionBridge: ObservableObject {
         #if canImport(ClientAppIosFFI)
         guard let handle = sessionHandle else { return }
         workerQueue.async { [weak self] in
-            guard let ptr = aiagent_ios_poll_events_json(handle) else { return }
-            defer { aiagent_ios_free_string(ptr) }
-            let json = String(cString: ptr)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.updatePublishedFlags(fromJSON: json)
-                if let data = json.data(using: .utf8),
-                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let count = dict["event_count"] as? Int,
-                   count > 0 {
-                    self.shellRevision &+= 1
-                }
-            }
+            self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle)
         }
         #endif
     }
@@ -191,9 +286,11 @@ final class RustSessionBridge: ObservableObject {
         #endif
     }
 
-    /// Invoked on `.background`: cancels SSE, disconnects Observe WS, and wipes Observe frame buffer.
+    /// Invoked on `.background`: immediately cancels all `URLSessionTask`s, cancels Rust SSE,
+    /// disconnects Observe WS, and wipes Observe frame buffer.
     func handleBackgroundTransition() {
         stopEventPolling()
+        transportAdapter?.cancelAll(reason: "app_background")
         #if canImport(ClientAppIosFFI)
         guard let handle = sessionHandle,
               let rawPtr = aiagent_ios_on_background(handle) else { return }
@@ -240,17 +337,129 @@ final class RustSessionBridge: ObservableObject {
         }
     }
 
+    // MARK: - Transport Queue Bridge (called from IosTransportAdapter background queue)
+
+    private nonisolated func submitTransportResponseJSON(_ responseJSON: String) {
+        #if canImport(ClientAppIosFFI)
+        Task { @MainActor [weak self] in
+            guard let self, let handle = self.sessionHandle else { return }
+            self.workerQueue.async { [weak self] in
+                responseJSON.withCString { cResp in
+                    if let ptr = aiagent_ios_submit_transport_response_json(handle, cResp) {
+                        aiagent_ios_free_string(ptr)
+                    }
+                }
+                self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle)
+            }
+        }
+        #endif
+    }
+
+    private nonisolated func submitSseEventJSON(_ sseEventJSON: String) {
+        #if canImport(ClientAppIosFFI)
+        Task { @MainActor [weak self] in
+            guard let self, let handle = self.sessionHandle else { return }
+            self.workerQueue.async { [weak self] in
+                sseEventJSON.withCString { cEvt in
+                    if let ptr = aiagent_ios_submit_sse_event_json(handle, cEvt) {
+                        aiagent_ios_free_string(ptr)
+                    }
+                }
+                self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle)
+            }
+        }
+        #endif
+    }
+
+    #if canImport(ClientAppIosFFI)
+    private nonisolated func drainTransportRequestsOnWorkerQueue(handle: OpaquePointer) {
+        guard let ptr = aiagent_ios_poll_transport_requests_json(handle) else { return }
+        defer { aiagent_ios_free_string(ptr) }
+        let json = String(cString: ptr)
+        Task { @MainActor [weak self] in
+            self?.transportAdapter?.handlePolledRequestsJSON(json)
+        }
+    }
+
+    private nonisolated func pollEventsAndDrainTransportOnWorkerQueue(handle: OpaquePointer) {
+        guard let ptr = aiagent_ios_poll_events_json(handle) else { return }
+        defer { aiagent_ios_free_string(ptr) }
+        let json = String(cString: ptr)
+        drainTransportRequestsOnWorkerQueue(handle: handle)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.updatePublishedFlags(fromJSON: json)
+            if let data = json.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let count = dict["event_count"] as? Int,
+               count > 0 {
+                self.shellRevision &+= 1
+            }
+        }
+    }
+    #endif
+
     private func updatePublishedFlags(fromJSON json: String) {
         guard let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
+
         if let reauth = dict["reauth_required"] as? Bool {
             self.reauthRequired = reauth
-        } else if let state = dict["state"] as? [String: Any],
-                  let reauth = state["reauth_required"] as? Bool {
-            self.reauthRequired = reauth
+        } else if let state = dict["state"] as? [String: Any] {
+            if let reauth = state["reauth_required"] as? Bool {
+                self.reauthRequired = reauth
+            }
+            if let authStatus = state["auth_status"] as? String {
+                let authed = (authStatus == "authenticated" || authStatus == "Authenticated")
+                self.isAuthenticated = authed && !self.reauthRequired
+            } else if let authDict = state["auth_status"] as? [String: Any] {
+                self.isAuthenticated = false
+                if let failed = authDict["failed"] as? [String: Any],
+                   let reason = failed["reason"] as? String {
+                    self.lastError = reason
+                } else if let needs = authDict["needs_reauth"] as? [String: Any],
+                          let reason = needs["reason"] as? String {
+                    self.lastError = reason
+                }
+            }
         }
+
+        if let events = dict["events"] as? [[String: Any]] {
+            for ev in events {
+                guard let kind = ev["kind"] as? String else { continue }
+                if kind == "session_verified" {
+                    self.isVerifyingSession = false
+                    self.isAuthenticated = true
+                    self.reauthRequired = false
+                    self.lastError = nil
+                    let cb = self.pendingAuthCompletion
+                    self.pendingAuthCompletion = nil
+                    cb?(true)
+                    // Load workspace automatically once server verification succeeds.
+                    self.dispatchJSONAsync(#"{"type":"load_workspace"}"#)
+                } else if kind == "session_verification_failed" {
+                    self.isVerifyingSession = false
+                    self.isAuthenticated = false
+                    self.reauthRequired = true
+                    if let detail = ev["detail"] as? String, !detail.isEmpty {
+                        self.lastError = "Authentication failed (\(detail))"
+                    } else {
+                        self.lastError = "Authentication failed"
+                    }
+                    let cb = self.pendingAuthCompletion
+                    self.pendingAuthCompletion = nil
+                    cb?(false)
+                } else if kind == "logged_out" {
+                    self.isVerifyingSession = false
+                    self.isAuthenticated = false
+                    self.reauthRequired = true
+                }
+            }
+        }
+
         if let err = dict["error"] as? String, !err.isEmpty {
             self.lastError = err
         }
