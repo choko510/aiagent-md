@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -479,7 +480,7 @@ def inspect_running_compose_project(
     return containers, internal_nets
 
 
-def load_attestation_hmac_key(env: dict[str, str] | None = None) -> bytes | None:
+def load_attestation_hmac_key(env: Mapping[str, str] | None = None) -> bytes | None:
     e = env if env is not None else os.environ
     path = e.get("AIAGENT_ATTESTATION_HMAC_KEY_FILE", "").strip()
     if not path:

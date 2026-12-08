@@ -1,6 +1,6 @@
 # Installation Guide (Linux & WSL2)
 
-- **Standard Runtime**: Docker Engine + Docker Compose v2 (no Python, Node.js, Rust, or KVM host installation required)
+- **Standard Runtime**: Docker Engine + Docker Compose v2 (no Python, JavaScript toolchain, Rust, or KVM host installation required)
 - **Resource Profiles**: `core-2g` (2 GiB min), `standard-4g` (4 GiB recommended), `expanded-8g` (8 GiB+)
 
 ## 1. Prerequisites Check (Read-Only)

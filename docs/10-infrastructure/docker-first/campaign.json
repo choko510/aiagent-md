@@ -4,30 +4,33 @@
   "baseBranch": "main",
   "baseSha": "9bf0036d8b773752c3c511004e8341acfdc53393",
   "branch": "integration/docker-first-selfhosting",
+  "draftPrNumber": 169,
+  "draftPrUrl": "https://github.com/choko510/aiagent-md/pull/169",
   "schemaVersion": 62,
   "startedAt": "2026-12-09T00:29:13+09:00",
+  "completedAt": "2026-12-09T01:00:00+09:00",
   "adrNumber": "ADR-043",
   "supersedesAdr": ["ADR-018"],
-  "environment": {
-    "sandboxOs": "Linux 6.12.105+ x86_64",
-    "cpus": 2,
-    "ramGib": 7.8,
-    "pythonVersion": "3.13.18",
-    "postgresLocal": "15.20",
-    "dockerDaemonInSandbox": false,
-    "ciRunnerAvailable": "ubuntu-latest (GitHub Actions free tier with Docker + Compose v2 + Buildx + PG16)"
+  "openPrsCheckedAtFinish": [149, 158, 160, 161, 164, 165, 166, 168],
+  "openPrFileConflicts": 0,
+  "independentReview": {
+    "verdict": "APPROVED",
+    "p0Remaining": 0,
+    "p1Remaining": 0,
+    "p2Remaining": ["P2-7 (post-UI-merge wiring)", "P2-9 (cell supervisor bounded caps)"],
+    "p3Remaining": ["P3-11 (pgvector digest pin at release)"]
   },
-  "openPrsAtStart": [149, 158, 160, 161, 164, 165, 166, 168],
   "waves": {
-    "D0": "IN_PROGRESS",
-    "D1": "PENDING",
-    "D2": "PENDING",
-    "D3": "PENDING",
-    "D4": "PENDING",
-    "D5": "PENDING",
-    "D6": "PENDING",
-    "D7": "PENDING",
-    "D8": "PENDING"
+    "D0": "COMPLETED",
+    "D1": "COMPLETED",
+    "D2": "COMPLETED",
+    "D3": "COMPLETED",
+    "D4": "COMPLETED",
+    "D5": "COMPLETED",
+    "D6": "COMPLETED",
+    "D7": "COMPLETED",
+    "D8": "COMPLETED"
   },
-  "verdict": "IN_PROGRESS"
+  "verdict": "DOCKER_FIRST_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "secondaryVerdict": "DOCKER_FIRST_READY_FOR_INTEGRATION"
 }

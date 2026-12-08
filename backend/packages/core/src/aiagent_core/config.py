@@ -11,6 +11,7 @@ Deployment modes (ADR-043):
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def profile() -> str:
     return p
 
 
-def deployment_mode(env: dict[str, str] | None = None) -> str:
+def deployment_mode(env: Mapping[str, str] | None = None) -> str:
     e = env if env is not None else os.environ
     m = e.get("AIAGENT_DEPLOYMENT_MODE", "docker").strip().lower() or "docker"
     if m not in DEPLOYMENT_MODES:
@@ -108,7 +109,7 @@ def require_production_safety(component: str, checks: dict[str, bool]) -> None:
         raise ConfigError(f"{component}: production safety requirements not met: {', '.join(missing)}")
 
 
-def isolation_attestation(env: dict[str, str] | None = None) -> dict[str, object]:
+def isolation_attestation(env: Mapping[str, str] | None = None) -> dict[str, object]:
     """Read the verified isolation attestation file.
 
     In Docker-first mode (`mode == "docker"`), produced by `aiagent-ops docker-attest` from live container,
