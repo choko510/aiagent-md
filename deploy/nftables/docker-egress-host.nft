@@ -1,0 +1,29 @@
+#!/usr/sbin/nft -f
+# Host-level nftables enforcement for Docker-first production deployments (D2-C).
+#
+# Defense-in-depth alongside Docker `internal: true` networks:
+# - Blocks all forwarded egress from internal/untrusted Docker bridges (br-aiagent-sbx, br-aiagent-rpc, br-aiagent-db).
+# - Blocks cloud metadata, link-local, and host-gateway access from untrusted/egress bridges.
+# - Allows outbound Internet ONLY from br-aiagent-eg (the Sentinel container's egress bridge).
+#
+# Apply on Linux hosts with: sudo nft -f deploy/nftables/docker-egress-host.nft
+
+table inet aiagent_docker_guard {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+
+    # Never forward traffic out of internal/untrusted bridges
+    iifname { "br-aiagent-sbx", "br-aiagent-rpc", "br-aiagent-db" } drop
+
+    # Block cloud metadata and link-local destinations from ALL aiagent bridges (including Sentinel)
+    iifname "br-aiagent-*" ip daddr { 169.254.0.0/16, 127.0.0.0/8 } drop
+    iifname "br-aiagent-*" ip6 daddr { fe80::/10, fd00:ec2::254/128, ::1/128 } drop
+  }
+
+  chain input {
+    type filter hook input priority -10; policy accept;
+
+    # Untrusted sandbox and internal bridges must never reach host services directly
+    iifname { "br-aiagent-sbx", "br-aiagent-rpc", "br-aiagent-db" } ct state new drop
+  }
+}

@@ -333,3 +333,18 @@ P1はSealed Original/Redacted Projection、Protected-only A0/A2、Historical/Cur
 - **Failure semantics:** 404/session loss、send後timeout/reset、`isError`を含む曖昧なwriteは`ExecutorUnknown`/UNKNOWNとし、自動replayしない。cancelはremote cancelの証明ではない。
 - **Rejected:** Agent/Runtime内でのraw SDK利用、MCP Adapterから直接外向きHTTP、modelがendpoint/header/credentialを指定する設計、`annotations.readOnlyHint`によるrisk省略、stdio自動起動、本変更での`0029`追加、実際のremote provider/PostgreSQLなしのMERGE_READY主張。
 - **Acceptance / follow-ups:** tenant-scoped tool surface、Gateway bound-request統合、実PostgreSQL RLS、real provider TLS/auth/404/SSE、kill後のUNKNOWN非再送、Security review。Owner: CHAT_03/09/10/11、実装は`backend/packages/mcp_adapter`と`aiagent_gateways/mcp_executor.py`。
+
+
+---
+
+## ADR-043: Docker-first Lightweight Self-hosting Standard Deployment (2026-12-09 / PROPOSED)
+
+- **Status**: `PROPOSED` (implemented in `integration/docker-first-selfhosting`, PR #169)
+- **Supersedes (as Default Standard Deployment)**: `ADR-018` (two-VM KVM/QEMU baseline). **ADR-018 is NOT deleted from history**; it is retained as the **Legacy Isolation Profile** (`AIAGENT_DEPLOYMENT_MODE=kvm`, `deploy/compose/compose.kvm-legacy.yaml`, `deploy/kvm/*`).
+- **Context**: `aiagent-md` targets trusted small-group self-hosters (developer, family, friends) running on standard Linux servers, mini-PCs, NAS devices, and Windows 11 + WSL2 / Docker Desktop. Requiring KVM/QEMU/libvirt/AF_VSOCK/2-VM provisioning as the default deployment blocks non-KVM hardware, Windows/WSL2, and low-RAM hosts while adding 2+ GiB of hypervisor overhead.
+- **Decision**:
+  1. **Docker Compose is the formal standard production runtime** (`AIAGENT_DEPLOYMENT_MODE=docker`, default). `/dev/kvm`, QEMU, libvirt, dedicated Trusted Control VM, dedicated Untrusted Execution VM, and `AF_VSOCK` are no longer required for standard production deployment.
+  2. **All security authority invariants remain intact**: Sentinel remains final authority for external egress (`ADR-019`), Credential Broker remains external to untrusted cells (`ADR-020`), Tool Gateway enforces approvals/idempotency/fencing, and PostgreSQL RLS + encrypted artifacts + memory tombstones remain mandatory.
+  3. **Real-environment Docker Isolation Attestation replaces KVM VM attestation in Docker mode**: `aiagent_core.docker_attestation` inspects live containers, networks, capabilities, read-only rootfs, secret mounts, seccomp/Landlock/cgroup posture, and direct-egress probes, signing the attestation with HMAC-SHA256 bound to container digests and TTL. Production services fail closed if attestation is missing, incomplete, tampered, or expired.
+  4. **Authenticated internal RPC over isolated Docker networks** (`rpc` and `sandbox-rpc`, both `internal: true`) replaces `AF_VSOCK` in Docker mode, retaining per-caller >=32-byte HMAC-SHA256 keys, `NonceCache` replay protection, caller ACLs, connection limits, and request/response size caps.
+  5. **Explicit Shared-Kernel Threat Model Disclosure**: Docker containers share the host Linux kernel (or WSL2 Linux VM kernel). This is explicitly **NOT** equivalent to independent KVM guest-kernel isolation (`ADR-018`). Residual kernel-exploit risks are documented in `docs/10-infrastructure/docker-first/threat-model.md`. Users requiring hardware-virtualized kernel isolation for untrusted multi-tenant workloads must select the Legacy KVM Isolation Profile (`AIAGENT_DEPLOYMENT_MODE=kvm`).

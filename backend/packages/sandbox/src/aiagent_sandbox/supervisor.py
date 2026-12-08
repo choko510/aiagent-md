@@ -1440,7 +1440,12 @@ def main() -> None:
         serve(
             sup,
             {"tool_gateway": rpc_key},
-            os.environ.get("AIAGENT_SANDBOX_LISTEN", "vsock:4294967295:7000"),
+            os.environ.get(
+                "AIAGENT_SANDBOX_LISTEN",
+                "vsock:4294967295:7000"
+                if os.environ.get("AIAGENT_DEPLOYMENT_MODE", "docker").strip().lower() == "kvm"
+                else "tcp:0.0.0.0:7000",
+            ),
             source_sessions=source_sessions,
         )
     )

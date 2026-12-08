@@ -1,4 +1,4 @@
-"""Recovery incarnation fencing, production preflight check, and unified cost/latency observability (BE-55, BE-57, BE-58, BE-59)."""
+"""Recovery incarnation fencing, production preflight check, and unified cost/latency observability (BE-55, BE-57, BE-58, BE-59, D1)."""
 
 from __future__ import annotations
 
@@ -10,20 +10,27 @@ class ProductionPreflightReport:
     passed: bool
     environment: str
     missing_requirements: tuple[str, ...] = field(default_factory=tuple)
+    deployment_mode: str = "docker"
 
 
 def evaluate_production_preflight(
     *,
     profile: str,
-    kvm_attested: bool,
+    kvm_attested: bool = False,
     sentinel_reachable: bool,
     rls_enabled: bool,
     production_hard_off_intact: bool,
+    docker_attested: bool | None = None,
+    deployment_mode: str | None = None,
 ) -> ProductionPreflightReport:
-    """Fail-closed production preflight: never downgrades security invariants."""
+    """Fail-closed production preflight: supports Docker-first and Legacy KVM without downgrading invariants."""
+    eff_mode = deployment_mode or ("docker" if docker_attested is not None else "kvm")
     missing: list[str] = []
     if profile == "production":
-        if not kvm_attested:
+        if eff_mode == "docker":
+            if not bool(docker_attested):
+                missing.append("docker_isolation_attestation")
+        elif not kvm_attested:
             missing.append("kvm_isolation_attestation")
         if not sentinel_reachable:
             missing.append("sentinel_authority")
@@ -31,7 +38,12 @@ def evaluate_production_preflight(
             missing.append("postgres_rls")
         if not production_hard_off_intact:
             missing.append("production_hard_off_guard")
-    return ProductionPreflightReport(passed=len(missing) == 0, environment=profile, missing_requirements=tuple(missing))
+    return ProductionPreflightReport(
+        passed=len(missing) == 0,
+        environment=profile,
+        missing_requirements=tuple(missing),
+        deployment_mode=eff_mode,
+    )
 
 
 @dataclass
