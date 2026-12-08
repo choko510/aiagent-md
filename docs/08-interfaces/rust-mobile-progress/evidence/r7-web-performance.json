@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "r7-web-performance.v1",
+  "measuredAtUtc": "2026-12-08T08:20:07.732400+00:00",
+  "wasmArtifact": {
+    "file": "pkg/client_app_web_bg.wasm",
+    "rawBytes": 1416930,
+    "gzipBytes": 374148,
+    "sha256": "a7cab48cfb462d770060827077f597ba0bb48006c85961e92b5375b69265796a"
+  },
+  "coldBoot": {
+    "trials": 5,
+    "rawMs": [
+      759.07,
+      626.21,
+      621.09,
+      620.84,
+      624.35
+    ],
+    "p50Ms": 624.35,
+    "p95Ms": 759.07
+  },
+  "highLoadFrame": {
+    "scenario": "scroll + Japanese IME composition events + rapid composer input updates",
+    "sampleCount": 30,
+    "p50Ms": 16.6,
+    "p95Ms": 16.9,
+    "maxMs": 16.9
+  },
+  "memory": {
+    "jsHeap": {
+      "usedJSHeapSizeBytes": 3879684,
+      "totalJSHeapSizeBytes": 4974508,
+      "jsHeapSizeLimitBytes": 4267704320
+    },
+    "wasmLinearMemoryBytes": 1245184
+  },
+  "domAndListeners": {
+    "domNodeCount": 146,
+    "listenerBindInvocations": 1,
+    "closureForgetCount": 0,
+    "domPatchesApplied": 42,
+    "domRootRebuilds": 1
+  },
+  "soak60Min": {
+    "status": "NOT_RUN",
+    "reason": "60-minute soak test is intentionally excluded from standard PR CI runs."
+  }
+}

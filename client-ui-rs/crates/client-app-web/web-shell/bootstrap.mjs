@@ -46,9 +46,17 @@ async function boot() {
 
   try {
     const mod = await import(TRUSTED_WASM_MODULE_PATH);
+    let wasmExports = null;
     if (typeof mod.default === "function") {
-      await mod.default();
+      wasmExports = await mod.default();
     }
+    window.__RUST_V8_DIAG__ = Object.freeze({
+      wasmMemoryBytes: () =>
+        wasmExports && wasmExports.memory && wasmExports.memory.buffer
+          ? wasmExports.memory.buffer.byteLength
+          : 0,
+      statusJson: () => (typeof mod.web_app_status_json === "function" ? mod.web_app_status_json() : "{}"),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     showClassicFallback(

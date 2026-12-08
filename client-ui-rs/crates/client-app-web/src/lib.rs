@@ -296,6 +296,10 @@ pub struct WebAppController {
     pub login_status_message: String,
     pub dom_patches: DomPatchTracker,
     pub event_registry: DelegatedEventRegistry,
+    pub available_models: Vec<String>,
+    pub new_space_form_open: bool,
+    pub new_channel_form_open: bool,
+    pub last_notice: Option<String>,
 }
 
 impl Default for WebAppController {
@@ -333,6 +337,10 @@ impl WebAppController {
             login_status_message: "セッションを確認しています...".to_owned(),
             dom_patches: DomPatchTracker::default(),
             event_registry: DelegatedEventRegistry::default(),
+            available_models: Vec::new(),
+            new_space_form_open: false,
+            new_channel_form_open: false,
+            last_notice: None,
         }
     }
 
@@ -958,6 +966,29 @@ impl WebAppController {
         buf
     }
 
+    #[must_use]
+    pub fn render_model_options_html(&self) -> String {
+        let selected = self.state.chat.selected_model.as_deref();
+        let mut buf = String::new();
+        if self.available_models.is_empty() {
+            buf.push_str("<option value=\"\">Default Model</option>");
+            return buf;
+        }
+        for model in &self.available_models {
+            let sel_attr = if selected == Some(model.as_str()) {
+                " selected"
+            } else {
+                ""
+            };
+            buf.push_str(&format!(
+                "<option value=\"{}\"{sel_attr}>{}</option>",
+                escape_html(model),
+                escape_html(model),
+            ));
+        }
+        buf
+    }
+
     /// Renders only the visible virtual slice of messages with strict-CSP-compliant spacers
     /// (zero inline `style="..."` attributes).
     pub fn render_feed_slice_html(
@@ -994,7 +1025,15 @@ impl WebAppController {
             ));
             buf.push_str("<div class=\"v8-md\">");
             buf.push_str(&render_markdown_to_safe_html(&msg.content));
-            buf.push_str("</div></article>");
+            buf.push_str("</div>");
+            if !msg.artifact_ids.is_empty() {
+                buf.push_str(&format!(
+                    "<div class=\"v8-msg-attachments\" data-artifact-count=\"{}\">添付: {}件</div>",
+                    msg.artifact_ids.len(),
+                    msg.artifact_ids.len(),
+                ));
+            }
+            buf.push_str("</article>");
         }
 
         buf.push_str(&format!(
@@ -1419,6 +1458,10 @@ impl WebAppController {
             DomPatchRegion::AttachmentDrafts,
             self.render_attachment_drafts_html(),
         );
+        regions.insert(
+            DomPatchRegion::ModelSelect,
+            self.render_model_options_html(),
+        );
 
         let attrs = DomAttributesSnapshot {
             authenticated: self.state.session.is_authenticated(),
@@ -1447,6 +1490,8 @@ impl WebAppController {
             has_approval_badge: !approval_badge_text.is_empty(),
             has_takeover_badge: !takeover_badge_text.is_empty(),
             login_busy: self.login_busy,
+            new_space_form_open: self.new_space_form_open,
+            new_channel_form_open: self.new_channel_form_open,
         };
 
         DomShellSnapshot { regions, attrs }
@@ -1535,6 +1580,7 @@ impl WebAppController {
                    {main_body}\
                    <div id=\"v8-attachment-drafts\" class=\"v8-attachment-drafts\" aria-label=\"添付ファイル一覧\">{}</div>\
                    <form id=\"v8-composer\" class=\"v8-composer\" data-placement=\"{composer_mode}\">\
+                     <select id=\"v8-model-select\" class=\"v8-model-select\" aria-label=\"モデル選択\"></select>\
                      <input id=\"v8-file-input\" type=\"file\" class=\"v8-file-input\" multiple hidden />\
                      <button id=\"btn-attach\" type=\"button\" class=\"v8-btn\" aria-label=\"ファイル添付\">添付</button>\
                      <textarea id=\"v8-input\" rows=\"2\" aria-label=\"メッセージ入力\" placeholder=\"メッセージを入力（Shift+Enterで改行）\"></textarea>\
@@ -1884,6 +1930,8 @@ mod wasm_entry {
                     },
                 );
             }
+            set_hidden_by_id(&doc, "v8-new-space-form", !plan.attrs.new_space_form_open);
+            set_hidden_by_id(&doc, "v8-new-channel-form", !plan.attrs.new_channel_form_open);
             if let Some(btn) = doc.get_element_by_id("btn-login-submit") {
                 if plan.attrs.login_busy {
                     let _ = btn.set_attribute("disabled", "");
@@ -1990,35 +2038,36 @@ mod wasm_entry {
             return;
         }
         if id == "btn-create-space" {
-            if let Some(win) = web_sys::window()
-                && let Ok(Some(name)) = win.prompt_with_message("新しいスペース名を入力してください")
-                && !name.trim().is_empty()
-            {
-                wasm_net::spawn_create_space(name.trim().to_owned(), with_controller, patch_dom);
-            }
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                ctrl.new_space_form_open = !ctrl.new_space_form_open;
+                if ctrl.new_space_form_open {
+                    ctrl.new_channel_form_open = false;
+                }
+            });
+            patch_dom();
             return;
         }
         if id == "btn-create-channel" {
-            let space_id = CONTROLLER.with(|c| c.borrow().active_space_id_opt().map(str::to_owned));
-            if let Some(sid) = space_id
-                && let Some(win) = web_sys::window()
-                && let Ok(Some(name)) =
-                    win.prompt_with_message("新しいチャンネル名を入力してください")
-                && !name.trim().is_empty()
-            {
-                wasm_net::spawn_create_channel(
-                    sid,
-                    name.trim().to_owned(),
-                    with_controller,
-                    patch_dom,
-                );
-            }
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                ctrl.new_channel_form_open = !ctrl.new_channel_form_open;
+                if ctrl.new_channel_form_open {
+                    ctrl.new_space_form_open = false;
+                }
+            });
+            patch_dom();
             return;
         }
         if id == "btn-new-chat" {
             CONTROLLER.with(|c| {
-                let _ = c.borrow_mut().dispatch(Action::OpenHome);
+                let mut ctrl = c.borrow_mut();
+                let _ = ctrl.dispatch(Action::OpenHome);
+                ctrl.state.navigation.history_overlay.is_open = false;
             });
+            if let Some(win) = web_sys::window() {
+                let _ = win.location().set_hash("");
+            }
             patch_dom();
             return;
         }
@@ -2058,6 +2107,7 @@ mod wasm_entry {
                 });
             });
             patch_dom();
+            wasm_net::spawn_refresh_artifacts(with_controller, patch_dom);
             return;
         }
         if id == "btn-open-runs" {
@@ -2089,6 +2139,7 @@ mod wasm_entry {
             });
             patch_dom();
             wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            wasm_net::spawn_refresh_activity(with_controller, patch_dom);
             return;
         }
         if id == "btn-nav-studio" {
@@ -2099,6 +2150,7 @@ mod wasm_entry {
             });
             patch_dom();
             wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            wasm_net::spawn_refresh_studio(with_controller, patch_dom);
             return;
         }
         if id == "btn-nav-workspace" {
@@ -2115,6 +2167,9 @@ mod wasm_entry {
         if let Some(ch_id) = btn.get_attribute("data-channel-id")
             && let Some(sp_id) = btn.get_attribute("data-space-id")
         {
+            if let Some(win) = web_sys::window() {
+                let _ = win.location().set_hash(&format!("#/space/{sp_id}/{ch_id}"));
+            }
             let effects = CONTROLLER.with(|c| {
                 c.borrow_mut().dispatch(Action::SelectChannel {
                     space_id: sp_id,
@@ -2126,6 +2181,9 @@ mod wasm_entry {
             return;
         }
         if let Some(sp_id) = btn.get_attribute("data-space-id") {
+            if let Some(win) = web_sys::window() {
+                let _ = win.location().set_hash(&format!("#/space/{sp_id}"));
+            }
             let effects = CONTROLLER.with(|c| {
                 c.borrow_mut()
                     .dispatch(Action::SelectSpace { space_id: sp_id })
@@ -2135,8 +2193,12 @@ mod wasm_entry {
             return;
         }
         if let Some(chat_id) = btn.get_attribute("data-chat-id") {
+            if let Some(win) = web_sys::window() {
+                let _ = win.location().set_hash(&format!("#/chat/{chat_id}"));
+            }
             let effects = CONTROLLER.with(|c| {
                 let mut ctrl = c.borrow_mut();
+                ctrl.state.navigation.history_overlay.is_open = false;
                 let ch_id = ctrl
                     .state
                     .navigation
@@ -2174,10 +2236,14 @@ mod wasm_entry {
                 },
                 _ => RightPanel::Closed,
             };
+            let is_artifacts = matches!(panel, RightPanel::Artifacts { .. });
             CONTROLLER.with(|c| {
                 let _ = c.borrow_mut().dispatch(Action::OpenRightPanel { panel });
             });
             patch_dom();
+            if is_artifacts {
+                wasm_net::spawn_refresh_artifacts(with_controller, patch_dom);
+            }
             return;
         }
         if let Some(decision) = btn.get_attribute("data-approval-decision")
@@ -2244,6 +2310,46 @@ mod wasm_entry {
             }
             return;
         }
+        if id == "v8-new-space-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-new-space-name")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let name = input.value().trim().to_owned();
+                input.set_value("");
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().new_space_form_open = false;
+                });
+                patch_dom();
+                if !name.is_empty() {
+                    wasm_net::spawn_create_space(name, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
+        if id == "v8-new-channel-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-new-channel-name")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let name = input.value().trim().to_owned();
+                input.set_value("");
+                let space_id = CONTROLLER.with(|c| {
+                    let mut ctrl = c.borrow_mut();
+                    ctrl.new_channel_form_open = false;
+                    ctrl.active_space_id_opt().map(str::to_owned)
+                });
+                patch_dom();
+                if let Some(sid) = space_id
+                    && !name.is_empty()
+                {
+                    wasm_net::spawn_create_channel(sid, name, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
         if id == "v8-composer" {
             ev.prevent_default();
             if let Some(doc) = web_sys::window().and_then(|w| w.document())
@@ -2269,6 +2375,18 @@ mod wasm_entry {
         let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
             return;
         };
+        if target.id() == "v8-model-select" {
+            if let Ok(val) = js_sys::Reflect::get(&target, &JsValue::from_str("value"))
+                && let Some(model) = val.as_string()
+                && !model.trim().is_empty()
+            {
+                CONTROLLER.with(|c| {
+                    let _ = c.borrow_mut().dispatch(Action::SelectModel { model });
+                });
+                patch_dom();
+            }
+            return;
+        }
         if target.id() != "v8-file-input" {
             return;
         }

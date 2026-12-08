@@ -560,3 +560,25 @@ a:focus-visible {
     display: none;
   }
 }
+
+.v8-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--v8-border, #2b2f3a);
+}
+.v8-inline-input,
+.v8-model-select {
+  background: var(--v8-surface, #1d2028);
+  color: var(--v8-text, #f2f4f8);
+  border: 1px solid var(--v8-border, #2b2f3a);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.v8-msg-attachments {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--v8-muted, #9aa4b2);
+}

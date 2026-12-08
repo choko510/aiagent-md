@@ -29,8 +29,10 @@ import json
 import re
 import secrets
 import socket
+import subprocess
 import threading
 import time
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -231,6 +233,134 @@ async def _assert_min_touch_target(locator: Any, label: str, *, min_px: float = 
     assert box["height"] >= min_px, f"{label} height {box['height']}px < {min_px}px"
 
 
+FORBIDDEN_GUEST_WASM_CRATES = frozenset({"wasmtime", "wasmer", "extism", "wasmi", "wasm3"})
+
+
+def _normalize_crate_name(name: str) -> str:
+    return name.strip().lower().replace("_", "-")
+
+
+def _is_forbidden_guest_crate(name: str) -> bool:
+    norm = _normalize_crate_name(name)
+    if norm in FORBIDDEN_GUEST_WASM_CRATES:
+        return True
+    return any(norm.startswith(f"{forbidden}-") for forbidden in FORBIDDEN_GUEST_WASM_CRATES)
+
+
+def _iter_manifest_dep_tables(data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    tables: list[tuple[str, dict[str, Any]]] = []
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        tbl = data.get(section)
+        if isinstance(tbl, dict):
+            tables.append((section, tbl))
+    ws = data.get("workspace")
+    if isinstance(ws, dict):
+        ws_deps = ws.get("dependencies")
+        if isinstance(ws_deps, dict):
+            tables.append(("workspace.dependencies", ws_deps))
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg_expr, cfg_tbl in targets.items():
+            if not isinstance(cfg_tbl, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                tbl = cfg_tbl.get(section)
+                if isinstance(tbl, dict):
+                    tables.append((f"target.{cfg_expr}.{section}", tbl))
+    return tables
+
+
+def _audit_cargo_toml_data(
+    data: dict[str, Any],
+    manifest_label: str,
+    *,
+    allow_wasm_bindgen: bool,
+) -> list[str]:
+    violations: list[str] = []
+    for section_label, dep_table in _iter_manifest_dep_tables(data):
+        for dep_key, dep_spec in dep_table.items():
+            candidates = [dep_key]
+            if isinstance(dep_spec, dict) and isinstance(dep_spec.get("package"), str):
+                candidates.append(dep_spec["package"])
+            for crate_name in candidates:
+                norm = _normalize_crate_name(crate_name)
+                if _is_forbidden_guest_crate(norm):
+                    violations.append(
+                        f"{manifest_label} [{section_label}] forbidden guest WASM crate '{crate_name}' (key='{dep_key}')"
+                    )
+                if not allow_wasm_bindgen and (norm == "wasm-bindgen" or norm.startswith("wasm-bindgen-")):
+                    violations.append(
+                        f"{manifest_label} [{section_label}] disallowed wasm-bindgen crate '{crate_name}'"
+                    )
+    return violations
+
+
+def _audit_cargo_lock_data(data: dict[str, Any], lock_label: str = "Cargo.lock") -> list[str]:
+    violations: list[str] = []
+    packages = data.get("package", [])
+    if not isinstance(packages, list):
+        return violations
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        pkg_name = str(pkg.get("name", ""))
+        if pkg_name and _is_forbidden_guest_crate(pkg_name):
+            violations.append(f"{lock_label} forbidden guest WASM package '{pkg_name}'")
+        deps = pkg.get("dependencies", [])
+        if isinstance(deps, list):
+            for dep_entry in deps:
+                dep_name = str(dep_entry).split()[0] if str(dep_entry).strip() else ""
+                if dep_name and _is_forbidden_guest_crate(dep_name):
+                    violations.append(
+                        f"{lock_label} package '{pkg_name}' depends on forbidden guest WASM crate '{dep_name}'"
+                    )
+    return violations
+
+
+def _audit_cargo_metadata_graph(metadata: dict[str, Any]) -> list[str]:
+    violations: list[str] = []
+    for pkg in metadata.get("packages", []):
+        if not isinstance(pkg, dict):
+            continue
+        pkg_name = str(pkg.get("name", ""))
+        if pkg_name and _is_forbidden_guest_crate(pkg_name):
+            violations.append(f"cargo-metadata package '{pkg_name}' is a forbidden guest WASM runtime")
+        for dep in pkg.get("dependencies", []):
+            if not isinstance(dep, dict):
+                continue
+            for field in ("name", "rename"):
+                val = dep.get(field)
+                if isinstance(val, str) and val and _is_forbidden_guest_crate(val):
+                    violations.append(
+                        f"cargo-metadata dependency '{val}' (from '{pkg_name}') is a forbidden guest WASM runtime"
+                    )
+    resolve = metadata.get("resolve")
+    if isinstance(resolve, dict):
+        for node in resolve.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            node_id = str(node.get("id", ""))
+            for dep in node.get("deps", []):
+                if not isinstance(dep, dict):
+                    continue
+                dep_name = str(dep.get("name", ""))
+                if dep_name and _is_forbidden_guest_crate(dep_name):
+                    violations.append(
+                        f"cargo-metadata resolved transitive dep '{dep_name}' (node='{node_id}') is forbidden"
+                    )
+    return violations
+
+
+def _run_cargo_metadata(manifest_path: Path) -> dict[str, Any]:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(manifest_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(proc.stdout)
+
+
 def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
     """CUI-T18 part 1: Assert zero WASM guest execution runtime in built web/dist, web/package.json, and client-ui-rs."""
     assert (DIST_DIR / "index.html").is_file(), "Run `npm --prefix web run build` before Wave 4 tests"
@@ -275,24 +405,23 @@ def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
             f"Forbidden WASM dependency in web/package.json: {dep_name}"
         )
 
-    # 5) Inspect client-ui-rs Cargo.toml manifests & Cargo.lock for WASM guest host runtimes.
-    # Distinguish trusted first-party static Web app WASM (strictly limited to client-app-web)
-    # from Wave 5 dynamic guest WASM host runtimes (forbidden everywhere).
+    # 5) Structured tomllib audit of client-ui-rs Cargo.toml manifests, Cargo.lock, and
+    # `cargo metadata --locked --format-version 1` full dependency graph.
     trusted_static_web_wasm_crates = frozenset({"crates/client-app-web/Cargo.toml"})
-    cargo_files = [RUST_DIR / "Cargo.toml", *RUST_DIR.glob("crates/*/Cargo.toml")]
+    cargo_files = [RUST_DIR / "Cargo.toml", *sorted(RUST_DIR.glob("crates/*/Cargo.toml"))]
+    toml_violations: list[str] = []
     for cargo_toml in cargo_files:
         assert cargo_toml.is_file()
         rel_manifest = cargo_toml.relative_to(RUST_DIR).as_posix()
-        toml_lower = cargo_toml.read_text(encoding="utf-8").lower()
-        for forbidden_guest in ("wasmtime", "wasmer", "extism", "wasmi", "wasm3"):
-            assert re.search(rf"\b{re.escape(forbidden_guest)}\b", toml_lower) is None, (
-                f"Forbidden guest WASM host crate {forbidden_guest} in {cargo_toml}"
+        parsed = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        toml_violations.extend(
+            _audit_cargo_toml_data(
+                parsed,
+                rel_manifest,
+                allow_wasm_bindgen=rel_manifest in trusted_static_web_wasm_crates,
             )
-        if rel_manifest not in trusted_static_web_wasm_crates:
-            assert "wasm-bindgen" not in toml_lower, (
-                f"wasm-bindgen is only permitted in trusted static web crate {sorted(trusted_static_web_wasm_crates)}, "
-                f"found in {cargo_toml}"
-            )
+        )
+    assert toml_violations == [], f"Structured Cargo.toml CUI-T18 violations: {toml_violations}"
 
     # Verify client-app-web enforces CUI-T18 static-only guard and forbids dynamic guest WASM / eval
     cui_guard_rs = RUST_DIR / "crates/client-app-web/src/cui_t18_guard.rs"
@@ -307,10 +436,104 @@ def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
     assert "./pkg/client_app_web.js" in bootstrap_text
 
     cargo_lock = RUST_DIR / "Cargo.lock"
-    if cargo_lock.is_file():
-        lock_text = cargo_lock.read_text(encoding="utf-8")
-        for forbidden_pkg in ('name = "wasmtime"', 'name = "wasmer"', 'name = "extism"', 'name = "wasmi"'):
-            assert forbidden_pkg not in lock_text, f"Forbidden guest WASM package {forbidden_pkg} in Cargo.lock"
+    assert cargo_lock.is_file(), "client-ui-rs/Cargo.lock must exist for structured CUI-T18 audit"
+    lock_data = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
+    lock_violations = _audit_cargo_lock_data(lock_data, "client-ui-rs/Cargo.lock")
+    assert lock_violations == [], f"Structured Cargo.lock CUI-T18 violations: {lock_violations}"
+
+    metadata = _run_cargo_metadata(RUST_DIR / "Cargo.toml")
+    graph_violations = _audit_cargo_metadata_graph(metadata)
+    assert graph_violations == [], f"cargo metadata CUI-T18 dependency graph violations: {graph_violations}"
+
+
+def test_cui_t18_structured_dependency_audit_regressions() -> None:
+    """Regression unit tests for CUI-T18 structured Cargo.toml / Cargo.lock / cargo metadata audit."""
+    # 1) Non-false-positive on wasm32 target expressions & wasm-bindgen in trusted static web crate
+    valid_web_toml = tomllib.loads(
+        '''
+        [package]
+        name = "client-app-web"
+        version = "0.1.0"
+
+        [target.'cfg(target_arch = "wasm32")'.dependencies]
+        wasm-bindgen = "0.2"
+        web-sys = "0.3"
+        '''
+    )
+    assert _audit_cargo_toml_data(valid_web_toml, "crates/client-app-web/Cargo.toml", allow_wasm_bindgen=True) == []
+    assert not _is_forbidden_guest_crate("wasm32-unknown-unknown")
+    assert not _is_forbidden_guest_crate("wasm32")
+
+    # 2) Direct forbidden guest runtime detection
+    direct_toml = tomllib.loads(
+        '''
+        [dependencies]
+        wasmtime = "25.0"
+        '''
+    )
+    direct_hits = _audit_cargo_toml_data(direct_toml, "Cargo.toml", allow_wasm_bindgen=False)
+    assert any("wasmtime" in hit for hit in direct_hits)
+
+    # 3) Alias evasion detection (`package = "wasmer"`)
+    alias_toml = tomllib.loads(
+        '''
+        [dependencies]
+        benign_alias = { package = "wasmer", version = "4.3" }
+        '''
+    )
+    alias_hits = _audit_cargo_toml_data(alias_toml, "Cargo.toml", allow_wasm_bindgen=False)
+    assert any("wasmer" in hit for hit in alias_hits)
+
+    # 4) Target-specific and build-dependency detection
+    target_and_build_toml = tomllib.loads(
+        '''
+        [build-dependencies]
+        wasmi = "0.31"
+
+        [target.'cfg(unix)'.dependencies]
+        extism = "1.0"
+        '''
+    )
+    tb_hits = _audit_cargo_toml_data(target_and_build_toml, "Cargo.toml", allow_wasm_bindgen=False)
+    assert any("wasmi" in hit and "build-dependencies" in hit for hit in tb_hits)
+    assert any("extism" in hit and "target." in hit for hit in tb_hits)
+
+    # 5) Transitive dependency detection via cargo metadata graph
+    fake_metadata = {
+        "packages": [
+            {"name": "client-app-desktop", "dependencies": [{"name": "helper-crate"}]},
+            {"name": "helper-crate", "dependencies": [{"name": "wasmi_core"}]},
+        ],
+        "resolve": {
+            "nodes": [
+                {"id": "helper-crate 0.1.0", "deps": [{"name": "wasmi", "pkg": "wasmi 0.31.0"}]},
+            ]
+        },
+    }
+    graph_hits = _audit_cargo_metadata_graph(fake_metadata)
+    assert any("wasmi" in hit for hit in graph_hits)
+
+    # 6) Cargo.lock structured detection of wasm3 (without false-positiving on wasm32)
+    fake_lock = tomllib.loads(
+        '''
+        [[package]]
+        name = "wasm32-helper"
+        version = "0.1.0"
+
+        [[package]]
+        name = "wasm3"
+        version = "0.3.1"
+        '''
+    )
+    lock_hits = _audit_cargo_lock_data(fake_lock, "Cargo.lock")
+    assert len(lock_hits) == 1
+    assert "wasm3" in lock_hits[0] and "wasm32" not in lock_hits[0]
+
+    # Live check against actual workspace Cargo.toml + Cargo.lock + cargo metadata
+    real_metadata = _run_cargo_metadata(RUST_DIR / "Cargo.toml")
+    assert _audit_cargo_metadata_graph(real_metadata) == []
+    real_lock = tomllib.loads((RUST_DIR / "Cargo.lock").read_text(encoding="utf-8"))
+    assert _audit_cargo_lock_data(real_lock, "client-ui-rs/Cargo.lock") == []
 
 
 def test_wave4_mobile_responsive_ime_a11y_and_cui_t18_e2e() -> None:

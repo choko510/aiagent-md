@@ -18,10 +18,12 @@ use crate::browser_adapter::{
 };
 use client_core::{
     Action, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalSettleResult,
-    AuthStatus, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus, KeysetPageInfo,
-    MessageRole, PersonalChatSummary, SpaceSummary, StreamDeltaInput, StudioPackageKind,
+    ArtifactDownloadState, ArtifactItem, ArtifactPreviewState, AuthStatus, Capabilities,
+    ChannelSummary, ChatMessage, DeliveryStatus, Effect, KeysetPageInfo, MessageRole,
+    PersonalChatSummary, SpaceSummary, StreamDeltaInput, StudioPackageKind,
     StudioReleaseRecord, StudioReleaseStatus,
 };
+use serde::Deserialize;
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadInitRequest, AuthSessionDto,
     ChannelDto, ChatSseEvent, CreateChannelRequest, CreatePersonalChatRequest, CreateSpaceRequest,
@@ -427,6 +429,156 @@ pub fn split_attachment_chunks(bytes: &[u8], max_chunk_bytes: Option<usize>) -> 
 }
 
 // ============================================================================
+/// Builds a same-origin `GET /v1/models` request to populate `#v8-model-select`.
+pub fn build_list_models_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(app_origin, "/v1/models", HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+/// Builds a same-origin `GET /v1/ui/artifacts` request for the Artifacts right panel.
+pub fn build_list_artifacts_request(
+    app_origin: &str,
+    limit: usize,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = format!("/v1/ui/artifacts?limit={}", limit.clamp(1, 200));
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogEntryDto {
+    pub model: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub selectable: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogResponseDto {
+    #[serde(default)]
+    pub models: Vec<ModelCatalogEntryDto>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactListEntryDto {
+    #[serde(alias = "id")]
+    pub artifact_id: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub byte_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactListResponseDto {
+    #[serde(default)]
+    pub items: Vec<ArtifactListEntryDto>,
+}
+
+/// Exhaustively maps every `client_core::Effect` variant to its browser executor handler name.
+/// Compile-time exhaustive (zero `_ =>` wildcard) to enforce C-05.
+#[must_use]
+pub const fn classify_effect_handler(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::CancelAllInFlightRequests { .. } => "cancel_all_in_flight_requests",
+        Effect::CloseSseStream => "close_sse_stream",
+        Effect::CloseBrowserObserveSocket => "close_browser_observe_socket",
+        Effect::PurgeSecretStore => "purge_secret_store",
+        Effect::PurgeKvPrefix { .. } => "purge_kv_prefix",
+        Effect::RevokeObjectUrls { .. } => "revoke_object_urls",
+        Effect::FetchChannelMessages { .. } => "fetch_channel_messages",
+        Effect::CreatePersonalChatAndPostMessage { .. } => "create_personal_chat_and_post_message",
+        Effect::PostMessage { .. } => "post_message",
+        Effect::ConnectSseStream { .. } => "connect_sse_stream",
+        Effect::ReloadFullSnapshot { .. } => "reload_full_snapshot",
+        Effect::PostApprovalDecision { .. } => "post_approval_decision",
+        Effect::PersistStudioRelease { .. } => "persist_studio_release",
+        Effect::RollbackStudioToLkg { .. } => "rollback_studio_to_lkg",
+        Effect::EmitNotice { .. } => "emit_notice",
+    }
+}
+
+/// Applies `GET /v1/models` response to `WebAppController::available_models` and default `selected_model`.
+pub fn apply_models_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    dto: &ModelCatalogResponseDto,
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    let mut models: Vec<String> = dto
+        .models
+        .iter()
+        .filter(|m| m.enabled || m.selectable)
+        .map(|m| m.model.clone())
+        .collect();
+    if models.is_empty() {
+        models = dto.models.iter().map(|m| m.model.clone()).collect();
+    }
+    if !models.is_empty() {
+        ctrl.available_models = models;
+        if ctrl
+            .state
+            .chat
+            .selected_model
+            .as_ref()
+            .is_none_or(|cur| !ctrl.available_models.contains(cur))
+        {
+            ctrl.state.chat.selected_model = ctrl.available_models.first().cloned();
+        }
+    }
+    true
+}
+
+/// Applies `GET /v1/ui/artifacts` response into `ctrl.state.activity.artifacts`.
+pub fn apply_artifacts_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    dto: &ArtifactListResponseDto,
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    for it in &dto.items {
+        if it.artifact_id.trim().is_empty() {
+            continue;
+        }
+        let fname = it
+            .file_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("artifact-{}.bin", it.artifact_id));
+        let mime = it
+            .mime_type
+            .clone()
+            .or_else(|| it.media_type.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        ctrl.state.activity.artifacts.insert(
+            it.artifact_id.clone(),
+            ArtifactItem {
+                artifact_id: it.artifact_id.clone(),
+                file_name: fname,
+                mime_type: mime,
+                byte_length: it.byte_length.unwrap_or(0),
+                preview_state: ArtifactPreviewState::NotLoaded,
+                download_state: ArtifactDownloadState::Idle,
+            },
+        );
+    }
+    true
+}
+
 // Pure DTO -> WebAppController State Reducers (session_epoch-fenced)
 // ============================================================================
 
@@ -888,7 +1040,7 @@ pub mod wasm_net {
     use crate::browser_adapter::{
         BrowserObserveAdapter, BrowserSseAction, prepare_safe_download,
     };
-    use client_core::Effect;
+    use client_core::{Effect, PrimarySection};
     use client_transport::{
         ApprovalDecisionResponse, AttachmentUploadCompleteResponse, AttachmentUploadInitResponse,
         CreateSpaceResponse, ItemsEnvelope, PersonalChatEnvelope, SendMessageResponse, SseParser,
@@ -1165,10 +1317,17 @@ pub mod wasm_net {
                 let _ = c.dispatch(Action::LogoutAndPurge { reason: None });
                 urls_to_revoke = c.object_urls.drain_for_revoke();
                 c.active_workspace_label.clear();
+                c.available_models.clear();
+                c.new_space_form_open = false;
+                c.new_channel_form_open = false;
+                c.last_notice = None;
                 c.login_busy = false;
                 c.login_error = None;
                 c.login_status_message = "ログアウトしました。再度ログインしてください。".to_owned();
             });
+            if let Some(win) = web_sys::window() {
+                let _ = win.location().set_hash("");
+            }
             revoke_object_urls(&urls_to_revoke);
             patch_ui();
         });
@@ -1225,7 +1384,117 @@ pub mod wasm_net {
             });
         }
 
+        if let Ok(req) = build_list_models_request(origin)
+            && let Ok((200, Some(dto))) = execute_api_json::<ModelCatalogResponseDto>(&req).await
+        {
+            with_ctrl(&mut |c| {
+                let _ = apply_models_response(c, session_epoch, &dto);
+            });
+        }
+
+        if let Ok(req) = build_list_artifacts_request(origin, 50)
+            && let Ok((200, Some(dto))) = execute_api_json::<ArtifactListResponseDto>(&req).await
+        {
+            with_ctrl(&mut |c| {
+                let _ = apply_artifacts_response(c, session_epoch, &dto);
+            });
+        }
+
+        // Restore active chat/channel from URL hash on reload (or active channel messages).
+        let hash = web_sys::window()
+            .and_then(|w| w.location().hash().ok())
+            .unwrap_or_default();
+        let mut restore_effects: Vec<Effect> = Vec::new();
+        if !hash.trim().is_empty() && hash != "#" && hash != "#/" {
+            with_ctrl(&mut |c| {
+                if c.state.session.scope.matches_session_epoch(session_epoch)
+                    && let Ok((_, eff)) = c.apply_deep_link(&hash)
+                {
+                    restore_effects = eff;
+                }
+            });
+        } else {
+            with_ctrl(&mut |c| {
+                if c.state.session.scope.matches_session_epoch(session_epoch)
+                    && matches!(c.state.navigation.section, PrimarySection::Home)
+                    && c.state.chat.messages.is_empty()
+                    && let Some(first_chat) = c.state.navigation.personal_chats.first().cloned()
+                {
+                    restore_effects = c.dispatch(Action::SelectPersonalChat {
+                        chat_id: first_chat.chat_id,
+                        channel_id: first_chat.channel_id,
+                    });
+                }
+            });
+        }
+
         patch_ui();
+        if !restore_effects.is_empty() {
+            spawn_execute_effects(restore_effects, with_ctrl, patch_ui);
+        }
+    }
+
+    /// Refreshes `/v1/ui/activity` on demand when switching to the Activity panel.
+    pub fn spawn_refresh_activity(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_list_activity_request(&origin, "all", 50)
+                && let Ok((200, Some(dto))) = execute_api_json::<ActivityResponseDto>(&req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_activity_response(c, epoch, &dto);
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    /// Refreshes `/v1/ui/studio/state` on demand when switching to the Studio panel.
+    pub fn spawn_refresh_studio(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_studio_state_request(&origin)
+                && let Ok((200, Some(dto))) = execute_api_json::<StudioStateDto>(&req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_studio_state_response(c, epoch, &dto);
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    /// Refreshes `/v1/ui/artifacts` on demand when opening the Artifacts right panel.
+    pub fn spawn_refresh_artifacts(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_list_artifacts_request(&origin, 50)
+                && let Ok((200, Some(dto))) = execute_api_json::<ArtifactListResponseDto>(&req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_artifacts_response(c, epoch, &dto);
+                });
+                patch_ui();
+            }
+        });
     }
 
     /// Executes `client_core::Effect` commands against real browser APIs.
@@ -1242,9 +1511,42 @@ pub mod wasm_net {
                 return;
             };
             for effect in effects {
+                let _handler_name = classify_effect_handler(&effect);
                 match effect {
+                    Effect::CancelAllInFlightRequests { reason } => {
+                        close_sse_stream();
+                        close_observe_ws();
+                        with_ctrl(&mut |c| {
+                            c.last_notice = Some(format!("Cancelled in-flight requests: {reason}"));
+                        });
+                    }
                     Effect::CloseSseStream => close_sse_stream(),
                     Effect::CloseBrowserObserveSocket => close_observe_ws(),
+                    Effect::PurgeSecretStore => {
+                        with_ctrl(&mut |c| {
+                            c.state.session.csrf_token = None;
+                        });
+                    }
+                    Effect::PurgeKvPrefix { prefix } => {
+                        if let Some(win) = web_sys::window()
+                            && let Ok(storage) =
+                                Reflect::get(&win, &JsValue::from_str("sessionStorage"))
+                            && storage.is_object()
+                            && let Ok(keys_arr) = Object::keys(&storage.clone().into())
+                                .dyn_into::<Array>()
+                            && let Ok(remove_fn) =
+                                Reflect::get(&storage, &JsValue::from_str("removeItem"))
+                            && let Ok(func) = remove_fn.dyn_into::<js_sys::Function>()
+                        {
+                            for idx in 0..keys_arr.length() {
+                                if let Some(key) = keys_arr.get(idx).as_string()
+                                    && key.starts_with(&prefix)
+                                {
+                                    let _ = func.call1(&storage, &JsValue::from_str(&key));
+                                }
+                            }
+                        }
+                    }
                     Effect::RevokeObjectUrls { urls } => revoke_object_urls(&urls),
                     Effect::FetchChannelMessages {
                         session_epoch,
@@ -1277,11 +1579,13 @@ pub mod wasm_net {
                     }
                     Effect::CreatePersonalChatAndPostMessage {
                         session_epoch,
+                        chat_id: provisional_chat_id,
+                        channel_id: _provisional_channel_id,
                         content,
                         model,
                         artifact_ids,
                         idempotency_key,
-                        ..
+                        logical_op_id,
                     } => {
                         let mut csrf = None;
                         with_ctrl(&mut |c| {
@@ -1302,11 +1606,42 @@ pub mod wasm_net {
                                 execute_api_json::<PersonalChatEnvelope>(&req).await
                             && (200..300).contains(&status)
                         {
+                            let real_chat_id = env.chat.id.clone();
                             let ch_id = env
                                 .chat
                                 .default_channel_id
                                 .clone()
-                                .unwrap_or_else(|| format!("ch-{}", env.chat.id));
+                                .unwrap_or_else(|| format!("ch-{real_chat_id}"));
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(session_epoch) {
+                                    c.state.navigation.personal_chats.retain(|x| {
+                                        x.chat_id != provisional_chat_id && x.chat_id != real_chat_id
+                                    });
+                                    c.state.navigation.personal_chats.insert(
+                                        0,
+                                        PersonalChatSummary {
+                                            chat_id: real_chat_id.clone(),
+                                            channel_id: ch_id.clone(),
+                                            title: env.chat.title.clone(),
+                                            pinned: env.chat.pinned,
+                                            archived: env.chat.archived,
+                                            updated_at: env
+                                                .chat
+                                                .updated_at
+                                                .clone()
+                                                .unwrap_or_default(),
+                                        },
+                                    );
+                                    c.state.navigation.section = PrimarySection::PersonalChat {
+                                        chat_id: real_chat_id.clone(),
+                                        channel_id: ch_id.clone(),
+                                    };
+                                    c.state.chat.channel_id = Some(ch_id.clone());
+                                }
+                            });
+                            if let Some(win) = web_sys::window() {
+                                let _ = win.location().set_hash(&format!("#/chat/{real_chat_id}"));
+                            }
                             let send_req = SendMessageRequest {
                                 content,
                                 model,
@@ -1327,6 +1662,7 @@ pub mod wasm_net {
                             {
                                 with_ctrl(&mut |c| {
                                     if c.state.session.scope.matches_session_epoch(session_epoch) {
+                                        c.state.chat.messages.retain(|m| m.id != logical_op_id);
                                         c.state
                                             .chat
                                             .upsert_message(dto_to_chat_message(&resp.message));
@@ -1346,11 +1682,12 @@ pub mod wasm_net {
                     Effect::PostMessage {
                         session_epoch,
                         channel_id,
+                        thread_id: _,
                         content,
                         model,
                         artifact_ids,
                         idempotency_key,
-                        ..
+                        logical_op_id,
                     } => {
                         let mut csrf = None;
                         with_ctrl(&mut |c| {
@@ -1376,12 +1713,20 @@ pub mod wasm_net {
                         {
                             with_ctrl(&mut |c| {
                                 if c.state.session.scope.matches_session_epoch(session_epoch) {
+                                    c.state.chat.messages.retain(|m| m.id != logical_op_id);
                                     c.state
                                         .chat
                                         .upsert_message(dto_to_chat_message(&resp.message));
                                 }
                             });
                             patch_ui();
+                            spawn_sse_stream(
+                                origin.clone(),
+                                session_epoch,
+                                channel_id,
+                                with_ctrl,
+                                patch_ui,
+                            );
                         }
                     }
                     Effect::ConnectSseStream {
@@ -1529,7 +1874,43 @@ pub mod wasm_net {
                             patch_ui();
                         }
                     }
-                    _ => {}
+                    Effect::PersistStudioRelease {
+                        session_epoch,
+                        draft_id,
+                        artifact_sha256,
+                    } => {
+                        let mut csrf = None;
+                        with_ctrl(&mut |c| {
+                            csrf = c.csrf_token_str().map(str::to_owned);
+                        });
+                        let lifecycle_req = StudioLifecycleRequest {
+                            expected_artifact_sha256: Some(artifact_sha256),
+                        };
+                        if let Ok(req) = build_studio_release_action_request(
+                            &origin,
+                            csrf.as_deref(),
+                            &draft_id,
+                            "activate",
+                            &lifecycle_req,
+                        ) && let Ok((status, _)) =
+                            execute_api_json::<StudioReleaseActionResponse>(&req).await
+                            && (200..300).contains(&status)
+                            && let Ok(state_req) = build_studio_state_request(&origin)
+                            && let Ok((200, Some(st))) =
+                                execute_api_json::<StudioStateDto>(&state_req).await
+                        {
+                            with_ctrl(&mut |c| {
+                                let _ = apply_studio_state_response(c, session_epoch, &st);
+                            });
+                            patch_ui();
+                        }
+                    }
+                    Effect::EmitNotice { message } => {
+                        with_ctrl(&mut |c| {
+                            c.last_notice = Some(message.clone());
+                        });
+                        patch_ui();
+                    }
                 }
             }
         });
@@ -1662,6 +2043,28 @@ pub mod wasm_net {
                     if changed {
                         patch_ui();
                     }
+                }
+            }
+            let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+            if still_current {
+                let query = MessagePageQuery {
+                    before: None,
+                    after: None,
+                    limit: Some(50),
+                };
+                if let Ok(req) = build_list_messages_request(&origin, &channel_id, &query)
+                    && let Ok((200, Some(page))) = execute_api_json::<MessagePageDto>(&req).await
+                {
+                    with_ctrl(&mut |c| {
+                        let _ = apply_messages_page_response(
+                            c,
+                            session_epoch,
+                            &channel_id,
+                            &page,
+                            false,
+                        );
+                    });
+                    patch_ui();
                 }
             }
         });
@@ -1836,6 +2239,17 @@ pub mod wasm_net {
                             preview_object_url: None,
                         },
                     });
+                    c.state.activity.artifacts.insert(
+                        done.artifact_id.clone(),
+                        ArtifactItem {
+                            artifact_id: done.artifact_id.clone(),
+                            file_name: file_name.clone(),
+                            mime_type: media_type.clone(),
+                            byte_length: bytes.len() as u64,
+                            preview_state: ArtifactPreviewState::NotLoaded,
+                            download_state: ArtifactDownloadState::Idle,
+                        },
+                    );
                 });
                 patch_ui();
             }
@@ -1945,11 +2359,22 @@ pub mod wasm_net {
                 ..CreateSpaceRequest::default()
             };
             if let Ok(req) = build_create_space_request(&origin, csrf.as_deref(), &req_body)
-                && let Ok((status, Some(_resp))) =
+                && let Ok((status, Some(resp))) =
                     execute_api_json::<CreateSpaceResponse>(&req).await
                 && (200..300).contains(&status)
             {
+                let created_space_id = resp.space.id.clone();
                 fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+                let mut eff = Vec::new();
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.matches_session_epoch(epoch) {
+                        eff = c.dispatch(Action::SelectSpace {
+                            space_id: created_space_id.clone(),
+                        });
+                    }
+                });
+                patch_ui();
+                spawn_execute_effects(eff, with_ctrl, patch_ui);
             }
         });
     }
