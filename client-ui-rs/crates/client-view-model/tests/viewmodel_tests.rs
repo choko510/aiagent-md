@@ -246,12 +246,16 @@ fn main() { println!("<ok>"); }
             if alignments == &[TableAlignment::Left, TableAlignment::Center, TableAlignment::Right]
                 && rows.len() == 1
     )));
-    assert!(blocks
-        .iter()
-        .any(|b| matches!(b, MarkdownBlock::BulletList { items } if items.len() == 2)));
-    assert!(blocks
-        .iter()
-        .any(|b| matches!(b, MarkdownBlock::OrderedList { start: 1, items } if items.len() == 2)));
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::BulletList { items } if items.len() == 2))
+    );
+    assert!(
+        blocks.iter().any(
+            |b| matches!(b, MarkdownBlock::OrderedList { start: 1, items } if items.len() == 2)
+        )
+    );
 
     // HTML escaping helper neutralizes tags
     assert_eq!(
@@ -512,7 +516,12 @@ fn v8_shell_states_snapshots_virtual_scroll_ime_guard_and_fail_closed_observatio
         },
     };
     assert!(vm.right_panel.browser_observation.has_image_data());
-    assert!(vm.right_panel.browser_observation.fail_closed_notice().is_none());
+    assert!(
+        vm.right_panel
+            .browser_observation
+            .fail_closed_notice()
+            .is_none()
+    );
 
     // STALE -> wiped, no image data
     vm.right_panel

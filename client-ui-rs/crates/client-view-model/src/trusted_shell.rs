@@ -1,6 +1,4 @@
-use client_theme::{
-    ProtectedPalette, ProtectedShellInvariants, SafeStartOutcome, SafeStartSource,
-};
+use client_theme::{ProtectedPalette, ProtectedShellInvariants, SafeStartOutcome, SafeStartSource};
 use serde::{Deserialize, Serialize};
 
 /// Immutable Z-index reserved for the Trusted Shell layer across all renderers.
@@ -192,7 +190,10 @@ pub struct TrustedShellViewModel {
 
 impl Default for TrustedShellViewModel {
     fn default() -> Self {
-        Self::new(TrustedAuthStatus::SignedOut, &ProtectedShellInvariants::builtin_default())
+        Self::new(
+            TrustedAuthStatus::SignedOut,
+            &ProtectedShellInvariants::builtin_default(),
+        )
     }
 }
 
@@ -207,7 +208,9 @@ impl TrustedShellViewModel {
             browser_takeover: BrowserTakeoverBanner::default(),
             min_text_contrast_ratio: invariants.min_text_contrast_ratio.max(4.5),
             min_focus_outline_width_px: invariants.min_focus_outline_width_px.max(2.0),
-            min_protected_button_font_size_px: invariants.min_protected_button_font_size_px.max(12.0),
+            min_protected_button_font_size_px: invariants
+                .min_protected_button_font_size_px
+                .max(12.0),
             allow_hide_approval_or_stop: false,
             allow_mutate_layout_shell: false,
         };

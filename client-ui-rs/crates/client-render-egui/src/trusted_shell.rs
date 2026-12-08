@@ -96,7 +96,9 @@ impl TrustedShellChrome {
                 .min_size(Vec2::new(110.0, 28.0));
                 let auth_resp = ui.add(auth_btn);
                 events.rendered_auth_rect = Some(auth_resp.rect);
-                if auth_resp.clicked() && matches!(state.auth_status, AuthStatus::NeedsReauth { .. }) {
+                if auth_resp.clicked()
+                    && matches!(state.auth_status, AuthStatus::NeedsReauth { .. })
+                {
                     events.reauth_clicked = true;
                 }
 

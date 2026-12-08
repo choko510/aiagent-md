@@ -515,7 +515,9 @@ fn project_props(
             )
         }
         ComponentKind::Image => {
-            let artifact_ref = prop_str(props, "artifactRef").unwrap_or_default().to_string();
+            let artifact_ref = prop_str(props, "artifactRef")
+                .unwrap_or_default()
+                .to_string();
             let alt = prop_str(props, "alt").unwrap_or_default().to_string();
             (
                 SemanticRole::Image,
@@ -669,7 +671,9 @@ fn project_props(
                 Some(label.clone()),
                 ProjectedProps::Button {
                     label,
-                    variant: prop_str(props, "variant").unwrap_or("secondary").to_string(),
+                    variant: prop_str(props, "variant")
+                        .unwrap_or("secondary")
+                        .to_string(),
                     disabled: prop_bool(props, "disabled").unwrap_or(false),
                 },
             )
@@ -746,7 +750,9 @@ fn project_props(
                 title.clone(),
                 ProjectedProps::Form {
                     title,
-                    submit_label: prop_str(props, "submitLabel").unwrap_or("Submit").to_string(),
+                    submit_label: prop_str(props, "submitLabel")
+                        .unwrap_or("Submit")
+                        .to_string(),
                     gap: prop_str(props, "gap").unwrap_or("sm").to_string(),
                 },
             )

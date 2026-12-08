@@ -230,10 +230,19 @@ fn allowed_props_for_kind(kind: ComponentKind) -> &'static [&'static str] {
         ComponentKind::Badge => &["label", "binding", "tone"],
         ComponentKind::Progress => &["value", "max", "binding", "label", "indeterminate"],
         ComponentKind::Table => &["columns", "rows", "binding", "pageSize", "caption"],
-        ComponentKind::Chart => &["chartType", "title", "xLabel", "yLabel", "series", "binding"],
+        ComponentKind::Chart => &[
+            "chartType",
+            "title",
+            "xLabel",
+            "yLabel",
+            "series",
+            "binding",
+        ],
         ComponentKind::Button => &["label", "actionId", "variant", "disabled"],
         ComponentKind::Toggle => &["label", "checked", "binding", "actionId", "disabled"],
-        ComponentKind::Select => &["label", "options", "value", "binding", "actionId", "disabled"],
+        ComponentKind::Select => &[
+            "label", "options", "value", "binding", "actionId", "disabled",
+        ],
         ComponentKind::TextInput => &[
             "label",
             "value",
@@ -267,9 +276,9 @@ pub fn is_valid_theme_id(s: &str) -> bool {
 fn is_opaque_ref_tail(tail: &str) -> bool {
     !tail.is_empty()
         && tail.len() <= 200
-        && tail
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
+        && tail.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
 }
 
 pub fn is_valid_artifact_ref(s: &str) -> bool {
@@ -287,7 +296,9 @@ pub fn is_opaque_hex_color(s: &str) -> bool {
 }
 
 pub fn is_hex_color(s: &str) -> bool {
-    (s.len() == 7 || s.len() == 9) && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    (s.len() == 7 || s.len() == 9)
+        && s.starts_with('#')
+        && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Return `true` if string contains NUL, C0/C1 control chars (except `\n`, `\r`, `\t`),
@@ -327,7 +338,9 @@ pub fn is_safe_binding_path(path: &str) -> bool {
             }
             let bytes = seg.as_bytes();
             if !bytes[0].is_ascii_alphabetic()
-                || !bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || !bytes[1..]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
             {
                 return false;
             }
@@ -341,9 +354,11 @@ pub fn is_safe_binding_path(path: &str) -> bool {
         }
     }
     let lower_segments: Vec<&str> = lower.split('.').collect();
-    lower_segments
-        .iter()
-        .all(|seg| FORBIDDEN_BINDING_KEYWORDS.iter().all(|kw| !seg.contains(kw)))
+    lower_segments.iter().all(|seg| {
+        FORBIDDEN_BINDING_KEYWORDS
+            .iter()
+            .all(|kw| !seg.contains(kw))
+    })
 }
 
 fn has_html_dangerous_tag(s: &str) -> bool {
@@ -365,10 +380,14 @@ fn has_html_dangerous_tag(s: &str) -> bool {
             while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
                 j += 1;
             }
-            let boundary_ok = j >= bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            let boundary_ok =
+                j >= bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
             if j > word_start && boundary_ok {
                 let tag = &s[word_start..j];
-                if DANGEROUS_HTML_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                if DANGEROUS_HTML_TAGS
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(tag))
+                {
                     return true;
                 }
             }
@@ -417,7 +436,9 @@ fn has_html_event_handler(s: &str) -> bool {
     let mut i = 0;
     while i + 4 < bytes.len() {
         let prev_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if !prev_word && (bytes[i] == b'o' || bytes[i] == b'O') && (bytes[i + 1] == b'n' || bytes[i + 1] == b'N')
+        if !prev_word
+            && (bytes[i] == b'o' || bytes[i] == b'O')
+            && (bytes[i + 1] == b'n' || bytes[i + 1] == b'N')
         {
             let mut j = i + 2;
             while j < bytes.len() && bytes[j].is_ascii_alphabetic() && j - (i + 2) <= 20 {
@@ -506,12 +527,13 @@ pub(crate) fn scan_values_recursive(val: &Value, depth: usize) -> Result<(), Rej
         Value::Null | Value::Bool(_) => Ok(()),
         Value::Number(n) => {
             if let Some(f) = n.as_f64()
-                && !f.is_finite() {
-                    return Err(RejectError::new(
-                        RejectCode::NON_FINITE_NUMBER,
-                        "non-finite float detected",
-                    ));
-                }
+                && !f.is_finite()
+            {
+                return Err(RejectError::new(
+                    RejectCode::NON_FINITE_NUMBER,
+                    "non-finite float detected",
+                ));
+            }
             Ok(())
         }
         Value::String(s) => {
@@ -561,9 +583,9 @@ fn validate_node_props(
     props_val: &Value,
     action_ids: &HashSet<String>,
 ) -> Result<(), RejectError> {
-    let props = props_val
-        .as_object()
-        .ok_or_else(|| RejectError::new(RejectCode::INVALID_PROPS, "node.props must be an object"))?;
+    let props = props_val.as_object().ok_or_else(|| {
+        RejectError::new(RejectCode::INVALID_PROPS, "node.props must be an object")
+    })?;
 
     for k in props.keys() {
         if SPOOFED_PROP_KEYS.contains(&k.as_str()) {
@@ -597,20 +619,21 @@ fn validate_node_props(
 
     for (k, val) in props {
         if TEXT_PROP_KEYS.contains(&k.as_str())
-            && let Some(s) = val.as_str() {
-                if has_html_injection(s) {
-                    return Err(RejectError::new(
-                        RejectCode::HTML_INJECTION_FORBIDDEN,
-                        format!("HTML/script injection forbidden in {k}"),
-                    ));
-                }
-                if kind == ComponentKind::RichText && k == "markdown" && has_unsafe_markdown_uri(s) {
-                    return Err(RejectError::new(
-                        RejectCode::UNSAFE_RESOURCE_REF,
-                        "unsafe URI scheme in RichText markdown",
-                    ));
-                }
+            && let Some(s) = val.as_str()
+        {
+            if has_html_injection(s) {
+                return Err(RejectError::new(
+                    RejectCode::HTML_INJECTION_FORBIDDEN,
+                    format!("HTML/script injection forbidden in {k}"),
+                ));
             }
+            if kind == ComponentKind::RichText && k == "markdown" && has_unsafe_markdown_uri(s) {
+                return Err(RejectError::new(
+                    RejectCode::UNSAFE_RESOURCE_REF,
+                    "unsafe URI scheme in RichText markdown",
+                ));
+            }
+        }
     }
 
     if let Some(b_val) = props.get("binding") {
@@ -656,24 +679,37 @@ fn validate_node_props(
                 ));
             }
             if let Some(t) = props.get("text")
-                && !t.is_string() {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "Text.text must be string"));
-                }
+                && !t.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Text.text must be string",
+                ));
+            }
             if let Some(v) = props.get("variant")
-                && !v.as_str().is_some_and(|s| TEXT_VARIANTS.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Text.variant"));
-                }
+                && !v.as_str().is_some_and(|s| TEXT_VARIANTS.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Text.variant",
+                ));
+            }
             if let Some(a) = props.get("align")
-                && !a.as_str().is_some_and(|s| TEXT_ALIGN_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Text.align"));
-                }
+                && !a.as_str().is_some_and(|s| TEXT_ALIGN_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Text.align",
+                ));
+            }
             if let Some(tr) = props.get("truncate")
-                && !tr.is_boolean() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Text.truncate must be boolean",
-                    ));
-                }
+                && !tr.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Text.truncate must be boolean",
+                ));
+            }
         }
         ComponentKind::RichText => {
             if !props.contains_key("markdown") && !props.contains_key("binding") {
@@ -683,12 +719,13 @@ fn validate_node_props(
                 ));
             }
             if let Some(m) = props.get("markdown")
-                && !m.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "RichText.markdown must be string",
-                    ));
-                }
+                && !m.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "RichText.markdown must be string",
+                ));
+            }
             if let Some(mpc) = props.get("maxPreviewChars") {
                 match is_strict_int(mpc) {
                     Some(n) if (64..=50_000).contains(&n) => {}
@@ -703,42 +740,71 @@ fn validate_node_props(
         }
         ComponentKind::Column => {
             if let Some(g) = props.get("gap")
-                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Column.gap"));
-                }
+                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Column.gap",
+                ));
+            }
             if let Some(a) = props.get("align")
-                && !a.as_str().is_some_and(|s| ALIGN_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Column.align"));
-                }
+                && !a.as_str().is_some_and(|s| ALIGN_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Column.align",
+                ));
+            }
             if let Some(p) = props.get("padding")
-                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "invalid Column.padding",
-                    ));
-                }
+                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Column.padding",
+                ));
+            }
         }
         ComponentKind::Row => {
             if let Some(g) = props.get("gap")
-                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Row.gap"));
-                }
+                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Row.gap",
+                ));
+            }
             if let Some(a) = props.get("align")
-                && !a.as_str().is_some_and(|s| ALIGN_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Row.align"));
-                }
+                && !a.as_str().is_some_and(|s| ALIGN_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Row.align",
+                ));
+            }
             if let Some(j) = props.get("justify")
-                && !j.as_str().is_some_and(|s| JUSTIFY_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Row.justify"));
-                }
+                && !j.as_str().is_some_and(|s| JUSTIFY_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Row.justify",
+                ));
+            }
             if let Some(w) = props.get("wrap")
-                && !w.is_boolean() {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "Row.wrap must be boolean"));
-                }
+                && !w.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Row.wrap must be boolean",
+                ));
+            }
             if let Some(p) = props.get("padding")
-                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Row.padding"));
-                }
+                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Row.padding",
+                ));
+            }
         }
         ComponentKind::Grid => {
             match props.get("columns").and_then(is_strict_int) {
@@ -751,48 +817,69 @@ fn validate_node_props(
                 }
             }
             if let Some(g) = props.get("gap")
-                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Grid.gap"));
-                }
+                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Grid.gap",
+                ));
+            }
             if let Some(p) = props.get("padding")
-                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Grid.padding"));
-                }
+                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Grid.padding",
+                ));
+            }
         }
         ComponentKind::Divider => {
             if let Some(o) = props.get("orientation")
-                && !o.as_str().is_some_and(|s| DIVIDER_ORIENTATIONS.contains(&s)) {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "invalid Divider.orientation",
-                    ));
-                }
+                && !o
+                    .as_str()
+                    .is_some_and(|s| DIVIDER_ORIENTATIONS.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Divider.orientation",
+                ));
+            }
             if let Some(l) = props.get("label")
-                && !l.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Divider.label must be string",
-                    ));
-                }
+                && !l.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Divider.label must be string",
+                ));
+            }
         }
         ComponentKind::Card => {
             for sk in ["title", "subtitle"] {
                 if let Some(sv) = props.get(sk)
-                    && !sv.is_string() {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            format!("Card.{sk} must be string"),
-                        ));
-                    }
+                    && !sv.is_string()
+                {
+                    return Err(RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        format!("Card.{sk} must be string"),
+                    ));
+                }
             }
             if let Some(v) = props.get("variant")
-                && !v.as_str().is_some_and(|s| CARD_VARIANTS.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Card.variant"));
-                }
+                && !v.as_str().is_some_and(|s| CARD_VARIANTS.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Card.variant",
+                ));
+            }
             if let Some(p) = props.get("padding")
-                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Card.padding"));
-                }
+                && !p.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Card.padding",
+                ));
+            }
         }
         ComponentKind::Image => {
             if !props.contains_key("artifactRef") {
@@ -824,9 +911,13 @@ fn validate_node_props(
                 }
             }
             if let Some(fit) = props.get("fit")
-                && !fit.as_str().is_some_and(|s| IMAGE_FITS.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Image.fit"));
-                }
+                && !fit.as_str().is_some_and(|s| IMAGE_FITS.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Image.fit",
+                ));
+            }
         }
         ComponentKind::Badge => {
             if !props.contains_key("label") && !props.contains_key("binding") {
@@ -836,16 +927,21 @@ fn validate_node_props(
                 ));
             }
             if let Some(l) = props.get("label")
-                && !l.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Badge.label must be string",
-                    ));
-                }
+                && !l.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Badge.label must be string",
+                ));
+            }
             if let Some(t) = props.get("tone")
-                && !t.as_str().is_some_and(|s| BADGE_TONES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Badge.tone"));
-                }
+                && !t.as_str().is_some_and(|s| BADGE_TONES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Badge.tone",
+                ));
+            }
         }
         ComponentKind::Progress => {
             if !props.contains_key("value")
@@ -880,27 +976,32 @@ fn validate_node_props(
                 }
             }
             if let Some(l) = props.get("label")
-                && !l.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Progress.label must be string",
-                    ));
-                }
+                && !l.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Progress.label must be string",
+                ));
+            }
             if let Some(ind) = props.get("indeterminate")
-                && !ind.is_boolean() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Progress.indeterminate must be boolean",
-                    ));
-                }
+                && !ind.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Progress.indeterminate must be boolean",
+                ));
+            }
         }
         ComponentKind::Table => {
-            let cols = props.get("columns").and_then(Value::as_array).ok_or_else(|| {
-                RejectError::new(
-                    RejectCode::INVALID_PROPS,
-                    "Table.columns must be non-empty list (<= 32)",
-                )
-            })?;
+            let cols = props
+                .get("columns")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        "Table.columns must be non-empty list (<= 32)",
+                    )
+                })?;
             if cols.is_empty() || cols.len() > 32 {
                 return Err(RejectError::new(
                     RejectCode::INVALID_PROPS,
@@ -911,7 +1012,10 @@ fn validate_node_props(
                 let col_obj = col.as_object().ok_or_else(|| {
                     RejectError::new(RejectCode::INVALID_PROPS, "Table column must be object")
                 })?;
-                let key_ok = col_obj.get("key").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+                let key_ok = col_obj
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
                 let label_ok = col_obj
                     .get("label")
                     .and_then(Value::as_str)
@@ -923,12 +1027,13 @@ fn validate_node_props(
                     ));
                 }
                 if let Some(al) = col_obj.get("align")
-                    && !al.as_str().is_some_and(|s| TEXT_ALIGN_VALUES.contains(&s)) {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            "invalid Table column align",
-                        ));
-                    }
+                    && !al.as_str().is_some_and(|s| TEXT_ALIGN_VALUES.contains(&s))
+                {
+                    return Err(RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        "invalid Table column align",
+                    ));
+                }
             }
             if !props.contains_key("rows") && !props.contains_key("binding") {
                 return Err(RejectError::new(
@@ -951,7 +1056,11 @@ fn validate_node_props(
                         RejectError::new(RejectCode::INVALID_PROPS, "Table row must be object")
                     })?;
                     for cell in row_obj.values() {
-                        if !(cell.is_null() || cell.is_string() || cell.is_boolean() || cell.is_number()) {
+                        if !(cell.is_null()
+                            || cell.is_string()
+                            || cell.is_boolean()
+                            || cell.is_number())
+                        {
                             return Err(RejectError::new(
                                 RejectCode::INVALID_PROPS,
                                 "Table cell must be primitive",
@@ -972,12 +1081,13 @@ fn validate_node_props(
                 }
             }
             if let Some(cap) = props.get("caption")
-                && !cap.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Table.caption must be string",
-                    ));
-                }
+                && !cap.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Table.caption must be string",
+                ));
+            }
         }
         ComponentKind::Chart => {
             if !props
@@ -1027,9 +1137,15 @@ fn validate_node_props(
                             "Chart series requires non-empty name",
                         ));
                     }
-                    let pts = s_obj.get("points").and_then(Value::as_array).ok_or_else(|| {
-                        RejectError::new(RejectCode::INVALID_PROPS, "Chart series requires points list")
-                    })?;
+                    let pts = s_obj
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            RejectError::new(
+                                RejectCode::INVALID_PROPS,
+                                "Chart series requires points list",
+                            )
+                        })?;
                     total_points = total_points.saturating_add(pts.len());
                     if total_points > MAX_CHART_POINTS {
                         return Err(RejectError::new(
@@ -1039,7 +1155,10 @@ fn validate_node_props(
                     }
                     for pt in pts {
                         let pt_obj = pt.as_object().ok_or_else(|| {
-                            RejectError::new(RejectCode::INVALID_PROPS, "Chart point must be object")
+                            RejectError::new(
+                                RejectCode::INVALID_PROPS,
+                                "Chart point must be object",
+                            )
                         })?;
                         let x_ok = pt_obj
                             .get("x")
@@ -1056,12 +1175,13 @@ fn validate_node_props(
             }
             for sk in ["title", "xLabel", "yLabel"] {
                 if let Some(sv) = props.get(sk)
-                    && !sv.is_string() {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            format!("Chart.{sk} must be string"),
-                        ));
-                    }
+                    && !sv.is_string()
+                {
+                    return Err(RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        format!("Chart.{sk} must be string"),
+                    ));
+                }
             }
         }
         ComponentKind::Button => {
@@ -1082,19 +1202,21 @@ fn validate_node_props(
                 ));
             }
             if let Some(v) = props.get("variant")
-                && !v.as_str().is_some_and(|s| BUTTON_VARIANTS.contains(&s)) {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "invalid Button.variant",
-                    ));
-                }
+                && !v.as_str().is_some_and(|s| BUTTON_VARIANTS.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Button.variant",
+                ));
+            }
             if let Some(d) = props.get("disabled")
-                && !d.is_boolean() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Button.disabled must be boolean",
-                    ));
-                }
+                && !d.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Button.disabled must be boolean",
+                ));
+            }
         }
         ComponentKind::Toggle => {
             if !props
@@ -1108,19 +1230,21 @@ fn validate_node_props(
                 ));
             }
             if let Some(c) = props.get("checked")
-                && !c.is_boolean() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Toggle.checked must be boolean",
-                    ));
-                }
+                && !c.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Toggle.checked must be boolean",
+                ));
+            }
             if let Some(d) = props.get("disabled")
-                && !d.is_boolean() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Toggle.disabled must be boolean",
-                    ));
-                }
+                && !d.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Toggle.disabled must be boolean",
+                ));
+            }
         }
         ComponentKind::Select => {
             if !props
@@ -1133,12 +1257,15 @@ fn validate_node_props(
                     "Select requires non-empty label",
                 ));
             }
-            let opts = props.get("options").and_then(Value::as_array).ok_or_else(|| {
-                RejectError::new(
-                    RejectCode::INVALID_PROPS,
-                    "Select.options must be non-empty list (<= 100)",
-                )
-            })?;
+            let opts = props
+                .get("options")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        "Select.options must be non-empty list (<= 100)",
+                    )
+                })?;
             if opts.is_empty() || opts.len() > 100 {
                 return Err(RejectError::new(
                     RejectCode::INVALID_PROPS,
@@ -1162,19 +1289,21 @@ fn validate_node_props(
                 }
             }
             if let Some(v) = props.get("value")
-                && !v.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Select.value must be string",
-                    ));
-                }
+                && !v.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Select.value must be string",
+                ));
+            }
             if let Some(d) = props.get("disabled")
-                && !d.is_boolean() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Select.disabled must be boolean",
-                    ));
-                }
+                && !d.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Select.disabled must be boolean",
+                ));
+            }
         }
         ComponentKind::TextInput => {
             if !props
@@ -1189,21 +1318,23 @@ fn validate_node_props(
             }
             for sk in ["value", "placeholder"] {
                 if let Some(sv) = props.get(sk)
-                    && !sv.is_string() {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            format!("TextInput.{sk} must be string"),
-                        ));
-                    }
+                    && !sv.is_string()
+                {
+                    return Err(RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        format!("TextInput.{sk} must be string"),
+                    ));
+                }
             }
             for bk in ["multiline", "disabled"] {
                 if let Some(bv) = props.get(bk)
-                    && !bv.is_boolean() {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            format!("TextInput.{bk} must be boolean"),
-                        ));
-                    }
+                    && !bv.is_boolean()
+                {
+                    return Err(RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        format!("TextInput.{bk} must be boolean"),
+                    ));
+                }
             }
             if let Some(ml) = props.get("maxLength") {
                 match is_strict_int(ml) {
@@ -1226,17 +1357,22 @@ fn validate_node_props(
             }
             for sk in ["title", "submitLabel"] {
                 if let Some(sv) = props.get(sk)
-                    && !sv.is_string() {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            format!("Form.{sk} must be string"),
-                        ));
-                    }
+                    && !sv.is_string()
+                {
+                    return Err(RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        format!("Form.{sk} must be string"),
+                    ));
+                }
             }
             if let Some(g) = props.get("gap")
-                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s)) {
-                    return Err(RejectError::new(RejectCode::INVALID_PROPS, "invalid Form.gap"));
-                }
+                && !g.as_str().is_some_and(|s| SPACING_VALUES.contains(&s))
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "invalid Form.gap",
+                ));
+            }
         }
         ComponentKind::Tabs => {
             let tabs = props.get("tabs").and_then(Value::as_array).ok_or_else(|| {
@@ -1258,7 +1394,10 @@ fn validate_node_props(
                         "Tabs entry requires non-empty id and label",
                     )
                 })?;
-                let id_ok = tab_obj.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+                let id_ok = tab_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
                 let label_ok = tab_obj
                     .get("label")
                     .and_then(Value::as_str)
@@ -1271,12 +1410,13 @@ fn validate_node_props(
                 }
             }
             if let Some(active) = props.get("activeTabId")
-                && !active.is_string() {
-                    return Err(RejectError::new(
-                        RejectCode::INVALID_PROPS,
-                        "Tabs.activeTabId must be string",
-                    ));
-                }
+                && !active.is_string()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Tabs.activeTabId must be string",
+                ));
+            }
         }
         ComponentKind::Error => {
             if !props
@@ -1291,27 +1431,31 @@ fn validate_node_props(
             }
             for sk in ["title", "code"] {
                 if let Some(sv) = props.get(sk)
-                    && !sv.is_string() {
-                        return Err(RejectError::new(
-                            RejectCode::INVALID_PROPS,
-                            format!("Error.{sk} must be string"),
-                        ));
-                    }
-            }
-            if let Some(rec) = props.get("recoverable")
-                && !rec.is_boolean() {
+                    && !sv.is_string()
+                {
                     return Err(RejectError::new(
                         RejectCode::INVALID_PROPS,
-                        "Error.recoverable must be boolean",
+                        format!("Error.{sk} must be string"),
                     ));
                 }
+            }
+            if let Some(rec) = props.get("recoverable")
+                && !rec.is_boolean()
+            {
+                return Err(RejectError::new(
+                    RejectCode::INVALID_PROPS,
+                    "Error.recoverable must be boolean",
+                ));
+            }
         }
     }
 
     Ok(())
 }
 
-pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<CanonicalUiSurfaceV1, RejectError> {
+pub(crate) fn validate_surface_map(
+    obj: &Map<String, Value>,
+) -> Result<CanonicalUiSurfaceV1, RejectError> {
     let val_obj = Value::Object(obj.clone());
     scan_values_recursive(&val_obj, 0)?;
 
@@ -1395,7 +1539,9 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
         let t = title_val
             .as_str()
             .filter(|s| !s.is_empty() && s.chars().count() <= 256)
-            .ok_or_else(|| RejectError::new(RejectCode::INVALID_SURFACE_META, "invalid surface title"))?;
+            .ok_or_else(|| {
+                RejectError::new(RejectCode::INVALID_SURFACE_META, "invalid surface title")
+            })?;
         if has_html_injection(t) {
             return Err(RejectError::new(
                 RejectCode::HTML_INJECTION_FORBIDDEN,
@@ -1409,7 +1555,10 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
 
     let data_model = if let Some(dm_val) = obj.get("dataModel") {
         let dm = dm_val.as_object().ok_or_else(|| {
-            RejectError::new(RejectCode::INVALID_SURFACE_META, "dataModel must be an object")
+            RejectError::new(
+                RejectCode::INVALID_SURFACE_META,
+                "dataModel must be an object",
+            )
         })?;
         let dm_bytes = serde_json::to_string(dm)
             .map_err(|e| RejectError::new(RejectCode::INVALID_SURFACE_META, e.to_string()))?
@@ -1430,7 +1579,10 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
         .and_then(Value::as_array)
         .filter(|arr| !arr.is_empty())
         .ok_or_else(|| {
-            RejectError::new(RejectCode::INVALID_SURFACE_META, "nodes must be a non-empty list")
+            RejectError::new(
+                RejectCode::INVALID_SURFACE_META,
+                "nodes must be a non-empty list",
+            )
         })?;
     if nodes_arr.len() > MAX_NODES {
         return Err(RejectError::new(
@@ -1442,7 +1594,9 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
     let actions_arr = obj
         .get("actions")
         .and_then(Value::as_array)
-        .ok_or_else(|| RejectError::new(RejectCode::INVALID_SURFACE_META, "actions must be a list"))?;
+        .ok_or_else(|| {
+            RejectError::new(RejectCode::INVALID_SURFACE_META, "actions must be a list")
+        })?;
     if actions_arr.len() > MAX_ACTIONS {
         return Err(RejectError::new(
             RejectCode::INVALID_SURFACE_META,
@@ -1454,7 +1608,10 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
     let mut parsed_actions = Vec::with_capacity(actions_arr.len());
     for act_val in actions_arr {
         let act = act_val.as_object().ok_or_else(|| {
-            RejectError::new(RejectCode::INVALID_SURFACE_META, "action entry must be object")
+            RejectError::new(
+                RejectCode::INVALID_SURFACE_META,
+                "action entry must be object",
+            )
         })?;
         let act_kind_str = act.get("kind").and_then(Value::as_str);
         if act_kind_str.is_some_and(|k| SPOOFED_ACTION_KINDS.contains(&k))
@@ -1534,7 +1691,10 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
 
     for node_val in nodes_arr {
         let node = node_val.as_object().ok_or_else(|| {
-            RejectError::new(RejectCode::INVALID_SURFACE_META, "node entry must be object")
+            RejectError::new(
+                RejectCode::INVALID_SURFACE_META,
+                "node entry must be object",
+            )
         })?;
         let nid = node
             .get("id")
@@ -1569,7 +1729,10 @@ pub(crate) fn validate_surface_map(obj: &Map<String, Value>) -> Result<Canonical
         let children = match node.get("children") {
             Some(c_val) if !c_val.is_null() => {
                 let c_arr = c_val.as_array().ok_or_else(|| {
-                    RejectError::new(RejectCode::INVALID_PROPS, "node.children must be list of strings")
+                    RejectError::new(
+                        RejectCode::INVALID_PROPS,
+                        "node.children must be list of strings",
+                    )
                 })?;
                 let mut child_ids = Vec::with_capacity(c_arr.len());
                 for c in c_arr {
@@ -1914,12 +2077,15 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
         None
     };
 
-    let ps = obj.get("protectedShell").and_then(Value::as_object).ok_or_else(|| {
-        RejectError::new(
-            RejectCode::THEME_PROTECTED_SHELL_VIOLATION,
-            "protectedShell missing or unknown fields",
-        )
-    })?;
+    let ps = obj
+        .get("protectedShell")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RejectError::new(
+                RejectCode::THEME_PROTECTED_SHELL_VIOLATION,
+                "protectedShell missing or unknown fields",
+            )
+        })?;
     if ps.len() != THEME_PROTECTED_SHELL_KEYS.len()
         || !ps
             .keys()
@@ -1979,17 +2145,21 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
         ));
     }
 
-    let colors_obj = obj.get("colors").and_then(Value::as_object).ok_or_else(|| {
-        RejectError::new(
-            RejectCode::THEME_INVALID_MANIFEST,
-            "colors missing or unknown keys",
-        )
-    })?;
+    let colors_obj = obj
+        .get("colors")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RejectError::new(
+                RejectCode::THEME_INVALID_MANIFEST,
+                "colors missing or unknown keys",
+            )
+        })?;
     let expected_color_count = THEME_COLOR_OPAQUE_KEYS.len() + THEME_COLOR_ALPHA_KEYS.len();
     if colors_obj.len() != expected_color_count
-        || !colors_obj
-            .keys()
-            .all(|k| THEME_COLOR_OPAQUE_KEYS.contains(&k.as_str()) || THEME_COLOR_ALPHA_KEYS.contains(&k.as_str()))
+        || !colors_obj.keys().all(|k| {
+            THEME_COLOR_OPAQUE_KEYS.contains(&k.as_str())
+                || THEME_COLOR_ALPHA_KEYS.contains(&k.as_str())
+        })
     {
         return Err(RejectError::new(
             RejectCode::THEME_INVALID_MANIFEST,
@@ -2053,7 +2223,10 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
             "radii missing required keys",
         )
     })?;
-    if !THEME_RADII_REQUIRED.iter().all(|rk| radii_obj.contains_key(*rk)) {
+    if !THEME_RADII_REQUIRED
+        .iter()
+        .all(|rk| radii_obj.contains_key(*rk))
+    {
         return Err(RejectError::new(
             RejectCode::THEME_INVALID_MANIFEST,
             "radii missing required keys",
@@ -2071,14 +2244,19 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
         radii_map.insert(rk.clone(), rv.unwrap());
     }
 
-    let spacing_obj = obj.get("spacing").and_then(Value::as_object).ok_or_else(|| {
-        RejectError::new(
-            RejectCode::THEME_INVALID_MANIFEST,
-            "spacing missing or unknown keys",
-        )
-    })?;
+    let spacing_obj = obj
+        .get("spacing")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RejectError::new(
+                RejectCode::THEME_INVALID_MANIFEST,
+                "spacing missing or unknown keys",
+            )
+        })?;
     if spacing_obj.len() != THEME_SPACING_KEYS.len()
-        || !THEME_SPACING_KEYS.iter().all(|sk| spacing_obj.contains_key(*sk))
+        || !THEME_SPACING_KEYS
+            .iter()
+            .all(|sk| spacing_obj.contains_key(*sk))
     {
         return Err(RejectError::new(
             RejectCode::THEME_INVALID_MANIFEST,
@@ -2123,7 +2301,9 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
         .get("fontFamily")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.chars().count() <= 256)
-        .ok_or_else(|| RejectError::new(RejectCode::THEME_INVALID_MANIFEST, "invalid fontFamily"))?;
+        .ok_or_else(|| {
+            RejectError::new(RejectCode::THEME_INVALID_MANIFEST, "invalid fontFamily")
+        })?;
     if contains_external_url(ff) || ff.contains(';') || ff.contains('{') || ff.contains('}') {
         return Err(RejectError::new(
             RejectCode::THEME_EXTERNAL_URL_FORBIDDEN,
@@ -2151,12 +2331,15 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
             )
         })?;
 
-    let motion_obj = obj.get("motion").and_then(Value::as_object).ok_or_else(|| {
-        RejectError::new(
-            RejectCode::THEME_INVALID_MANIFEST,
-            "motion missing or unknown keys",
-        )
-    })?;
+    let motion_obj = obj
+        .get("motion")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RejectError::new(
+                RejectCode::THEME_INVALID_MANIFEST,
+                "motion missing or unknown keys",
+            )
+        })?;
     if motion_obj.len() != THEME_MOTION_KEYS.len()
         || !motion_obj
             .keys()
@@ -2197,12 +2380,15 @@ pub(crate) fn validate_theme_map(obj: &Map<String, Value>) -> Result<ThemeManife
             )
         })?;
 
-    let opacity_obj = obj.get("opacity").and_then(Value::as_object).ok_or_else(|| {
-        RejectError::new(
-            RejectCode::THEME_INVALID_MANIFEST,
-            "opacity missing or unknown keys",
-        )
-    })?;
+    let opacity_obj = obj
+        .get("opacity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RejectError::new(
+                RejectCode::THEME_INVALID_MANIFEST,
+                "opacity missing or unknown keys",
+            )
+        })?;
     if opacity_obj.len() != THEME_OPACITY_KEYS.len()
         || !opacity_obj
             .keys()
@@ -2331,7 +2517,9 @@ pub fn validate_theme_value(val: &Value) -> ValidationResult<ThemeManifestV1> {
     }
 }
 
-pub(crate) fn validate_action_intent_map(obj: &Map<String, Value>) -> Result<ActionIntentV1, RejectError> {
+pub(crate) fn validate_action_intent_map(
+    obj: &Map<String, Value>,
+) -> Result<ActionIntentV1, RejectError> {
     let val_obj = Value::Object(obj.clone());
     scan_values_recursive(&val_obj, 0)?;
 
@@ -2402,7 +2590,10 @@ pub(crate) fn validate_action_intent_map(obj: &Map<String, Value>) -> Result<Act
         .get("payload")
         .and_then(Value::as_object)
         .ok_or_else(|| {
-            RejectError::new(RejectCode::INVALID_ACTION_INTENT, "payload must be an object")
+            RejectError::new(
+                RejectCode::INVALID_ACTION_INTENT,
+                "payload must be an object",
+            )
         })?
         .clone();
 

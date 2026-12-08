@@ -214,8 +214,12 @@ pub enum TimelineLoadState {
     Empty,
     Loading,
     Ready,
-    Offline { cached_count: usize },
-    Stale { reason: String },
+    Offline {
+        cached_count: usize,
+    },
+    Stale {
+        reason: String,
+    },
     Error {
         code: String,
         message: String,

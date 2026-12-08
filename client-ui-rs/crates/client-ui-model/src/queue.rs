@@ -3,7 +3,9 @@ use crate::types::{
     MAX_GLOBAL_QUEUED_UPDATES, MIN_SURFACE_UPDATE_INTERVAL_MS, RejectCode, StreamApplyResult,
     StreamEnvelopeV1, SurfaceStreamState,
 };
-use crate::validator::{RejectError, is_valid_identifier, validate_surface_str, validate_surface_value};
+use crate::validator::{
+    RejectError, is_valid_identifier, validate_surface_str, validate_surface_value,
+};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -21,9 +23,9 @@ fn apply_patch_ops(
 ) -> Result<Value, RejectError> {
     let mut candidate = serde_json::to_value(base_surface)
         .map_err(|e| RejectError::new(RejectCode::INVALID_STREAM_PATCH, e.to_string()))?;
-    let cand_obj = candidate
-        .as_object_mut()
-        .ok_or_else(|| RejectError::new(RejectCode::INVALID_STREAM_PATCH, "surface must be object"))?;
+    let cand_obj = candidate.as_object_mut().ok_or_else(|| {
+        RejectError::new(RejectCode::INVALID_STREAM_PATCH, "surface must be object")
+    })?;
     cand_obj.insert("revision".to_string(), Value::Number(new_revision.into()));
 
     let mut nodes: Vec<Value> = cand_obj
@@ -35,7 +37,11 @@ fn apply_patch_ops(
     let rebuild_index = |nodes: &[Value]| -> HashMap<String, usize> {
         let mut idx_map = HashMap::with_capacity(nodes.len());
         for (idx, n) in nodes.iter().enumerate() {
-            if let Some(id) = n.as_object().and_then(|o| o.get("id")).and_then(Value::as_str) {
+            if let Some(id) = n
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+            {
                 idx_map.insert(id.to_string(), idx);
             }
         }
@@ -51,12 +57,15 @@ fn apply_patch_ops(
         let op = op_obj.get("op").and_then(Value::as_str);
         match op {
             Some("replace_data_model") => {
-                let dm = op_obj.get("dataModel").and_then(Value::as_object).ok_or_else(|| {
-                    RejectError::new(
-                        RejectCode::INVALID_STREAM_PATCH,
-                        "replace_data_model requires object dataModel",
-                    )
-                })?;
+                let dm = op_obj
+                    .get("dataModel")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        RejectError::new(
+                            RejectCode::INVALID_STREAM_PATCH,
+                            "replace_data_model requires object dataModel",
+                        )
+                    })?;
                 cand_obj.insert("dataModel".to_string(), Value::Object(dm.clone()));
             }
             Some("set_fallback_text") => {
@@ -87,10 +96,7 @@ fn apply_patch_ops(
                         "update_node_props requires valid nodeId and props",
                     ));
                 };
-                let mut target_node = nodes[idx]
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_else(Map::new);
+                let mut target_node = nodes[idx].as_object().cloned().unwrap_or_else(Map::new);
                 let mut merged_props = target_node
                     .get("props")
                     .and_then(Value::as_object)
@@ -103,12 +109,15 @@ fn apply_patch_ops(
                 nodes[idx] = Value::Object(target_node);
             }
             Some("replace_node") => {
-                let new_node = op_obj.get("node").and_then(Value::as_object).ok_or_else(|| {
-                    RejectError::new(
-                        RejectCode::INVALID_STREAM_PATCH,
-                        "replace_node requires node with id",
-                    )
-                })?;
+                let new_node = op_obj
+                    .get("node")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        RejectError::new(
+                            RejectCode::INVALID_STREAM_PATCH,
+                            "replace_node requires node with id",
+                        )
+                    })?;
                 let nid = new_node.get("id").and_then(Value::as_str).ok_or_else(|| {
                     RejectError::new(
                         RejectCode::INVALID_STREAM_PATCH,
@@ -124,12 +133,15 @@ fn apply_patch_ops(
                 nodes[idx] = Value::Object(new_node.clone());
             }
             Some("upsert_node") => {
-                let new_node = op_obj.get("node").and_then(Value::as_object).ok_or_else(|| {
-                    RejectError::new(
-                        RejectCode::INVALID_STREAM_PATCH,
-                        "upsert_node requires node with id",
-                    )
-                })?;
+                let new_node = op_obj
+                    .get("node")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        RejectError::new(
+                            RejectCode::INVALID_STREAM_PATCH,
+                            "upsert_node requires node with id",
+                        )
+                    })?;
                 let nid = new_node.get("id").and_then(Value::as_str).ok_or_else(|| {
                     RejectError::new(
                         RejectCode::INVALID_STREAM_PATCH,
@@ -144,12 +156,15 @@ fn apply_patch_ops(
                 }
             }
             Some("remove_node") => {
-                let nid = op_obj.get("nodeId").and_then(Value::as_str).ok_or_else(|| {
-                    RejectError::new(
-                        RejectCode::INVALID_STREAM_PATCH,
-                        "remove_node target missing",
-                    )
-                })?;
+                let nid = op_obj
+                    .get("nodeId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RejectError::new(
+                            RejectCode::INVALID_STREAM_PATCH,
+                            "remove_node target missing",
+                        )
+                    })?;
                 if !node_index.contains_key(nid) {
                     return Err(RejectError::new(
                         RejectCode::INVALID_STREAM_PATCH,
@@ -327,18 +342,19 @@ impl SurfaceUpdateQueue {
         };
 
         if let Some(last_seq) = state.last_seq
-            && seq <= last_seq {
-                state.last_error_code = Some(RejectCode::DUPLICATE_STREAM_SEQ);
-                return StreamApplyResult {
-                    accepted: false,
-                    surface_id,
-                    revision: state.current_revision(),
-                    last_seq: state.last_seq,
-                    needs_resync: state.needs_resync,
-                    reject_code: Some(RejectCode::DUPLICATE_STREAM_SEQ),
-                    message: Some(format!("duplicate or stale seq {seq} <= {last_seq}")),
-                };
-            }
+            && seq <= last_seq
+        {
+            state.last_error_code = Some(RejectCode::DUPLICATE_STREAM_SEQ);
+            return StreamApplyResult {
+                accepted: false,
+                surface_id,
+                revision: state.current_revision(),
+                last_seq: state.last_seq,
+                needs_resync: state.needs_resync,
+                reject_code: Some(RejectCode::DUPLICATE_STREAM_SEQ),
+                message: Some(format!("duplicate or stale seq {seq} <= {last_seq}")),
+            };
+        }
 
         let kind = frame.get("kind").and_then(Value::as_str);
         if kind == Some("snapshot") {
@@ -388,32 +404,34 @@ impl SurfaceUpdateQueue {
             }
 
             if let Some(frame_rev) = frame.get("revision").filter(|v| !v.is_null())
-                && frame_rev.as_i64() != Some(surface.revision) {
-                    state.last_error_code = Some(RejectCode::INVALID_STREAM_PATCH);
-                    return StreamApplyResult {
-                        accepted: false,
-                        surface_id,
-                        revision: state.current_revision(),
-                        last_seq: state.last_seq,
-                        needs_resync: state.needs_resync,
-                        reject_code: Some(RejectCode::INVALID_STREAM_PATCH),
-                        message: Some("snapshot frame revision mismatch".to_string()),
-                    };
-                }
+                && frame_rev.as_i64() != Some(surface.revision)
+            {
+                state.last_error_code = Some(RejectCode::INVALID_STREAM_PATCH);
+                return StreamApplyResult {
+                    accepted: false,
+                    surface_id,
+                    revision: state.current_revision(),
+                    last_seq: state.last_seq,
+                    needs_resync: state.needs_resync,
+                    reject_code: Some(RejectCode::INVALID_STREAM_PATCH),
+                    message: Some("snapshot frame revision mismatch".to_string()),
+                };
+            }
 
             if let Some(cur_rev) = state.current_revision()
-                && surface.revision < cur_rev {
-                    state.last_error_code = Some(RejectCode::INVALID_STREAM_PATCH);
-                    return StreamApplyResult {
-                        accepted: false,
-                        surface_id,
-                        revision: state.current_revision(),
-                        last_seq: state.last_seq,
-                        needs_resync: state.needs_resync,
-                        reject_code: Some(RejectCode::INVALID_STREAM_PATCH),
-                        message: Some("snapshot revision regression rejected".to_string()),
-                    };
-                }
+                && surface.revision < cur_rev
+            {
+                state.last_error_code = Some(RejectCode::INVALID_STREAM_PATCH);
+                return StreamApplyResult {
+                    accepted: false,
+                    surface_id,
+                    revision: state.current_revision(),
+                    last_seq: state.last_seq,
+                    needs_resync: state.needs_resync,
+                    reject_code: Some(RejectCode::INVALID_STREAM_PATCH),
+                    message: Some("snapshot revision regression rejected".to_string()),
+                };
+            }
 
             let new_rev = surface.revision;
             state.last_valid_surface = Some(surface);
@@ -481,7 +499,11 @@ impl SurfaceUpdateQueue {
                 };
             }
 
-            let Some(new_rev) = frame.get("revision").and_then(Value::as_i64).filter(|&r| r > cur_rev) else {
+            let Some(new_rev) = frame
+                .get("revision")
+                .and_then(Value::as_i64)
+                .filter(|&r| r > cur_rev)
+            else {
                 state.last_error_code = Some(RejectCode::INVALID_STREAM_PATCH);
                 return StreamApplyResult {
                     accepted: false,
@@ -494,7 +516,11 @@ impl SurfaceUpdateQueue {
                 };
             };
 
-            let Some(ops) = frame.get("ops").and_then(Value::as_array).filter(|o| !o.is_empty()) else {
+            let Some(ops) = frame
+                .get("ops")
+                .and_then(Value::as_array)
+                .filter(|o| !o.is_empty())
+            else {
                 state.last_error_code = Some(RejectCode::INVALID_STREAM_PATCH);
                 return StreamApplyResult {
                     accepted: false,
@@ -581,7 +607,8 @@ impl SurfaceUpdateQueue {
         for item in &self.queue {
             known_surfaces.insert(item.surface_id.as_str());
         }
-        if !known_surfaces.contains(surface_id) && known_surfaces.len() >= self.max_active_surfaces {
+        if !known_surfaces.contains(surface_id) && known_surfaces.len() >= self.max_active_surfaces
+        {
             return Err(RejectCode::MAX_ACTIVE_SURFACES_EXCEEDED);
         }
 
@@ -632,16 +659,16 @@ impl SurfaceUpdateQueue {
                 continue;
             }
             if let Some(&last_ms) = self.last_surface_apply_ms.get(&item.surface_id)
-                && now_ms.saturating_sub(last_ms) < self.min_surface_interval_ms {
-                    remaining.push(item);
-                    continue;
-                }
+                && now_ms.saturating_sub(last_ms) < self.min_surface_interval_ms
+            {
+                remaining.push(item);
+                continue;
+            }
 
             let res = self.apply_frame(&item.frame);
             results.push(res);
             self.global_apply_timestamps_ms.push_back(now_ms);
-            self.last_surface_apply_ms
-                .insert(item.surface_id, now_ms);
+            self.last_surface_apply_ms.insert(item.surface_id, now_ms);
         }
 
         self.queue = remaining;

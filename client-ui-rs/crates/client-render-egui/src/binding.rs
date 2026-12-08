@@ -1,7 +1,10 @@
 use client_ui_model::is_safe_binding_path;
 use serde_json::{Map, Value};
 
-pub fn resolve_binding<'a>(data_model: Option<&'a Map<String, Value>>, path: &str) -> Option<&'a Value> {
+pub fn resolve_binding<'a>(
+    data_model: Option<&'a Map<String, Value>>,
+    path: &str,
+) -> Option<&'a Value> {
     if !is_safe_binding_path(path) {
         return None;
     }

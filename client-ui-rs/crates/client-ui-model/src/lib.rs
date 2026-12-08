@@ -11,11 +11,10 @@ pub use types::{
     ActionIntentV1, ActionKind, CATALOG_ID, CanonicalUiSurfaceV1, ComponentKind, MAX_ACTIONS,
     MAX_ACTIVE_SURFACES, MAX_AGGREGATE_UPDATES_PER_SEC, MAX_CHART_POINTS, MAX_CHILDREN_PER_NODE,
     MAX_DATA_MODEL_BYTES_UTF8, MAX_DEPTH, MAX_GLOBAL_QUEUED_UPDATES, MAX_NODES,
-    MAX_SNAPSHOT_BYTES_UTF8, MAX_STRING_BYTES_UTF8, MAX_TABLE_ROWS,
-    MIN_SURFACE_UPDATE_INTERVAL_MS, RejectCode, SCHEMA_VERSION, StreamApplyResult,
-    StreamEnvelopeV1, StreamPatchOp, SurfaceStreamState, ThemeBase, ThemeDensity, ThemeManifestV1,
-    ThemeMotionV1, ThemeOpacityV1, ThemeProtectedShellV1, ThemeTypographyV1, UiActionV1, UiNodeV1,
-    ValidationResult,
+    MAX_SNAPSHOT_BYTES_UTF8, MAX_STRING_BYTES_UTF8, MAX_TABLE_ROWS, MIN_SURFACE_UPDATE_INTERVAL_MS,
+    RejectCode, SCHEMA_VERSION, StreamApplyResult, StreamEnvelopeV1, StreamPatchOp,
+    SurfaceStreamState, ThemeBase, ThemeDensity, ThemeManifestV1, ThemeMotionV1, ThemeOpacityV1,
+    ThemeProtectedShellV1, ThemeTypographyV1, UiActionV1, UiNodeV1, ValidationResult,
 };
 pub use validator::{
     contains_external_url, contrast_ratio, has_unsafe_control_char, is_hex_color,

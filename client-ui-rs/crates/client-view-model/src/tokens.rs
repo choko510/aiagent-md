@@ -177,12 +177,21 @@ impl DesignTokensProjection {
         css.insert("--green".into(), rgba_to_css_hex(p.success));
 
         // Full semantic color tokens
-        css.insert("--aiagent-color-background".into(), rgba_to_css_hex(p.background));
+        css.insert(
+            "--aiagent-color-background".into(),
+            rgba_to_css_hex(p.background),
+        );
         css.insert("--aiagent-color-surface".into(), rgba_to_css_hex(p.surface));
-        css.insert("--aiagent-color-elevated".into(), rgba_to_css_hex(p.elevated));
+        css.insert(
+            "--aiagent-color-elevated".into(),
+            rgba_to_css_hex(p.elevated),
+        );
         css.insert("--aiagent-color-rail".into(), rgba_to_css_hex(p.rail));
         css.insert("--aiagent-color-hover".into(), rgba_to_css_hex(p.hover));
-        css.insert("--aiagent-color-selected".into(), rgba_to_css_hex(p.selected));
+        css.insert(
+            "--aiagent-color-selected".into(),
+            rgba_to_css_hex(p.selected),
+        );
         css.insert("--aiagent-color-border".into(), rgba_to_css_hex(p.border));
         css.insert("--aiagent-color-text".into(), rgba_to_css_hex(p.text));
         css.insert("--aiagent-color-muted".into(), rgba_to_css_hex(p.muted));
@@ -191,13 +200,19 @@ impl DesignTokensProjection {
             "--aiagent-color-accent-solid".into(),
             rgba_to_css_hex(p.accent_solid),
         );
-        css.insert("--aiagent-color-on-accent".into(), rgba_to_css_hex(p.on_accent));
+        css.insert(
+            "--aiagent-color-on-accent".into(),
+            rgba_to_css_hex(p.on_accent),
+        );
         css.insert("--aiagent-color-success".into(), rgba_to_css_hex(p.success));
         css.insert("--aiagent-color-warning".into(), rgba_to_css_hex(p.warning));
         css.insert("--aiagent-color-danger".into(), rgba_to_css_hex(p.danger));
         css.insert("--aiagent-color-info".into(), rgba_to_css_hex(p.info));
         css.insert("--aiagent-color-focus".into(), rgba_to_css_hex(p.focus));
-        css.insert("--aiagent-color-selection".into(), rgba_to_css_hex(p.selection));
+        css.insert(
+            "--aiagent-color-selection".into(),
+            rgba_to_css_hex(p.selection),
+        );
 
         // Radii
         css.insert("--aiagent-radius-none".into(), px(r.none));
@@ -263,7 +278,10 @@ impl DesignTokensProjection {
         );
 
         // Immutable Protected Shell CSS tokens (always pinned to ProtectedPalette::BUILTIN)
-        css.insert("--aiagent-protected-bg".into(), rgba_to_css_hex(pp.shell_bg));
+        css.insert(
+            "--aiagent-protected-bg".into(),
+            rgba_to_css_hex(pp.shell_bg),
+        );
         css.insert(
             "--aiagent-protected-border".into(),
             rgba_to_css_hex(pp.shell_border),
@@ -272,8 +290,14 @@ impl DesignTokensProjection {
             "--aiagent-protected-text".into(),
             rgba_to_css_hex(pp.shell_text),
         );
-        css.insert("--aiagent-protected-stop-bg".into(), rgba_to_css_hex(pp.stop_bg));
-        css.insert("--aiagent-protected-stop-fg".into(), rgba_to_css_hex(pp.stop_fg));
+        css.insert(
+            "--aiagent-protected-stop-bg".into(),
+            rgba_to_css_hex(pp.stop_bg),
+        );
+        css.insert(
+            "--aiagent-protected-stop-fg".into(),
+            rgba_to_css_hex(pp.stop_fg),
+        );
         css.insert(
             "--aiagent-protected-approve-bg".into(),
             rgba_to_css_hex(pp.approve_bg),
@@ -282,8 +306,14 @@ impl DesignTokensProjection {
             "--aiagent-protected-approve-fg".into(),
             rgba_to_css_hex(pp.approve_fg),
         );
-        css.insert("--aiagent-protected-auth-bg".into(), rgba_to_css_hex(pp.auth_bg));
-        css.insert("--aiagent-protected-auth-fg".into(), rgba_to_css_hex(pp.auth_fg));
+        css.insert(
+            "--aiagent-protected-auth-bg".into(),
+            rgba_to_css_hex(pp.auth_bg),
+        );
+        css.insert(
+            "--aiagent-protected-auth-fg".into(),
+            rgba_to_css_hex(pp.auth_fg),
+        );
         css.insert(
             "--aiagent-protected-focus-ring".into(),
             rgba_to_css_hex(pp.focus_ring),

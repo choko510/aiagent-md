@@ -21,7 +21,9 @@ const MAX_JSON_DEPTH: usize = 64;
 
 /// Enforce pre-parse 256 KiB UTF-8 cap, duplicate key rejection (including `\uXXXX` escapes),
 /// and non-finite/overflow number rejection BEFORE producing a `serde_json::Value`.
-pub fn parse_strict_json_object_bytes(raw_bytes: &[u8]) -> Result<Map<String, Value>, StrictParseError> {
+pub fn parse_strict_json_object_bytes(
+    raw_bytes: &[u8],
+) -> Result<Map<String, Value>, StrictParseError> {
     if raw_bytes.len() > MAX_SNAPSHOT_BYTES_UTF8 {
         return Err(StrictParseError::new(
             RejectCode::PAYLOAD_TOO_LARGE,
@@ -32,8 +34,9 @@ pub fn parse_strict_json_object_bytes(raw_bytes: &[u8]) -> Result<Map<String, Va
             ),
         ));
     }
-    let text = std::str::from_utf8(raw_bytes)
-        .map_err(|e| StrictParseError::new(RejectCode::INVALID_JSON, format!("invalid UTF-8: {e}")))?;
+    let text = std::str::from_utf8(raw_bytes).map_err(|e| {
+        StrictParseError::new(RejectCode::INVALID_JSON, format!("invalid UTF-8: {e}"))
+    })?;
 
     let mut scanner = JsonScanner {
         bytes: text.as_bytes(),
@@ -126,8 +129,13 @@ impl<'a> JsonScanner<'a> {
             }
             if b == b'"' {
                 if chunk_start < self.pos {
-                    let slice = std::str::from_utf8(&self.bytes[chunk_start..self.pos])
-                        .map_err(|_| StrictParseError::new(RejectCode::INVALID_JSON, "invalid UTF-8 in string"))?;
+                    let slice =
+                        std::str::from_utf8(&self.bytes[chunk_start..self.pos]).map_err(|_| {
+                            StrictParseError::new(
+                                RejectCode::INVALID_JSON,
+                                "invalid UTF-8 in string",
+                            )
+                        })?;
                     out.push_str(slice);
                 }
                 self.pos += 1;
@@ -135,8 +143,13 @@ impl<'a> JsonScanner<'a> {
             }
             if b == b'\\' {
                 if chunk_start < self.pos {
-                    let slice = std::str::from_utf8(&self.bytes[chunk_start..self.pos])
-                        .map_err(|_| StrictParseError::new(RejectCode::INVALID_JSON, "invalid UTF-8 in string"))?;
+                    let slice =
+                        std::str::from_utf8(&self.bytes[chunk_start..self.pos]).map_err(|_| {
+                            StrictParseError::new(
+                                RejectCode::INVALID_JSON,
+                                "invalid UTF-8 in string",
+                            )
+                        })?;
                     out.push_str(slice);
                 }
                 self.pos += 1;
@@ -174,10 +187,13 @@ impl<'a> JsonScanner<'a> {
                                     "invalid low surrogate in JSON string",
                                 ));
                             }
-                            let combined =
-                                0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let combined = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
                             let ch = char::from_u32(combined).ok_or_else(|| {
-                                StrictParseError::new(RejectCode::INVALID_JSON, "invalid Unicode surrogate pair")
+                                StrictParseError::new(
+                                    RejectCode::INVALID_JSON,
+                                    "invalid Unicode surrogate pair",
+                                )
                             })?;
                             out.push(ch);
                         } else if (0xDC00..=0xDFFF).contains(&code) {
@@ -187,7 +203,10 @@ impl<'a> JsonScanner<'a> {
                             ));
                         } else {
                             let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
-                                StrictParseError::new(RejectCode::INVALID_JSON, "invalid Unicode scalar value")
+                                StrictParseError::new(
+                                    RejectCode::INVALID_JSON,
+                                    "invalid Unicode scalar value",
+                                )
                             })?;
                             out.push(ch);
                         }
@@ -256,10 +275,14 @@ impl<'a> JsonScanner<'a> {
             }
         }
 
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
             is_float = true;
             self.pos += 1;
-            if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+            {
                 self.pos += 1;
             }
             if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
@@ -273,17 +296,19 @@ impl<'a> JsonScanner<'a> {
             }
         }
 
-        let lexeme = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| StrictParseError::new(RejectCode::INVALID_JSON, "invalid UTF-8 in number"))?;
+        let lexeme = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+            StrictParseError::new(RejectCode::INVALID_JSON, "invalid UTF-8 in number")
+        })?;
 
         if !is_float {
             if let Ok(i) = lexeme.parse::<i64>() {
                 return Ok(Value::Number(Number::from(i)));
             }
             if !lexeme.starts_with('-')
-                && let Ok(u) = lexeme.parse::<u64>() {
-                    return Ok(Value::Number(Number::from(u)));
-                }
+                && let Ok(u) = lexeme.parse::<u64>()
+            {
+                return Ok(Value::Number(Number::from(u)));
+            }
         }
 
         let f = lexeme.parse::<f64>().map_err(|_| {

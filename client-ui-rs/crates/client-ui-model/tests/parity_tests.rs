@@ -132,7 +132,9 @@ fn build_generated_case(spec: &Value) -> GeneratedCase {
         }
         "oversized_table_rows" => {
             let row_count = spec["rowCount"].as_u64().unwrap() as usize;
-            let rows: Vec<Value> = (0..row_count).map(|i| json!({ "c1": format!("r{i}") })).collect();
+            let rows: Vec<Value> = (0..row_count)
+                .map(|i| json!({ "c1": format!("r{i}") }))
+                .collect();
             GeneratedCase::Object(json!({
                 "schemaVersion": 1,
                 "catalog": "aiagent.basic.v1",
@@ -210,7 +212,10 @@ fn parity_valid_surfaces_cover_all_19_components_and_5_actions() {
     let mut seen_actions = HashSet::new();
     let mut has_binding = false;
 
-    for fname in ["valid_usage_dashboard.json", "valid_travel_itinerary_widget.json"] {
+    for fname in [
+        "valid_usage_dashboard.json",
+        "valid_travel_itinerary_widget.json",
+    ] {
         let (raw, obj) = read_json_file(&dir.join(fname));
         let res_raw = validate_surface_str(&raw);
         assert!(
@@ -284,10 +289,7 @@ fn parity_adversarial_corpus_matches_every_reject_code() {
                 for (i, payload) in payloads.iter().enumerate() {
                     let raw = payload.as_str().unwrap();
                     let res = validate_surface_str(raw);
-                    assert!(
-                        !res.valid,
-                        "{case_id}[{i}] unexpectedly passed"
-                    );
+                    assert!(!res.valid, "{case_id}[{i}] unexpectedly passed");
                     assert_eq!(
                         res.reject_code,
                         Some(expected_code),
@@ -402,7 +404,8 @@ fn parity_stream_patch_cases_and_rollback() {
             );
             if !expected_accept {
                 let exp_code =
-                    RejectCode::from_code_str(step["expectedRejectCode"].as_str().unwrap()).unwrap();
+                    RejectCode::from_code_str(step["expectedRejectCode"].as_str().unwrap())
+                        .unwrap();
                 assert_eq!(
                     res.reject_code,
                     Some(exp_code),
@@ -484,7 +487,9 @@ fn parity_exact_boundary_caps_and_i18n_pass() {
     );
 
     // 64 children pass
-    let c64: Vec<String> = (0..MAX_CHILDREN_PER_NODE).map(|i| format!("c{i}")).collect();
+    let c64: Vec<String> = (0..MAX_CHILDREN_PER_NODE)
+        .map(|i| format!("c{i}"))
+        .collect();
     let mut nodes_c64 = vec![json!({ "id": "root", "kind": "Column", "children": c64 })];
     for cid in &c64 {
         nodes_c64.push(json!({ "id": cid, "kind": "Text", "props": { "text": "x" } }));
@@ -539,7 +544,9 @@ fn parity_exact_boundary_caps_and_i18n_pass() {
     );
 
     // 1000 chart points pass
-    let pts1000: Vec<Value> = (0..MAX_CHART_POINTS).map(|i| json!({ "x": i, "y": i })).collect();
+    let pts1000: Vec<Value> = (0..MAX_CHART_POINTS)
+        .map(|i| json!({ "x": i, "y": i }))
+        .collect();
     assert!(
         validate_surface_value(&json!({
             "schemaVersion": 1,

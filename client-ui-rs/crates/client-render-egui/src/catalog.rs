@@ -47,9 +47,10 @@ impl SurfaceRenderer {
         state: &mut SurfaceRenderState,
     ) -> RenderOutput {
         if validation.valid
-            && let Some(surface) = &validation.value {
-                return Self::render_surface(ui, surface, theme, state);
-            }
+            && let Some(surface) = &validation.value
+        {
+            return Self::render_surface(ui, surface, theme, state);
+        }
         Self::render_fallback(
             ui,
             fallback_text_hint,
@@ -179,9 +180,10 @@ impl<'a> RenderCtx<'a> {
         literal_key: &str,
     ) -> String {
         if let Some(binding_path) = self.prop_str(props, "binding")
-            && let Some(bound_val) = resolve_binding(self.surface.data_model.as_ref(), binding_path) {
-                return value_to_display_string(bound_val);
-            }
+            && let Some(bound_val) = resolve_binding(self.surface.data_model.as_ref(), binding_path)
+        {
+            return value_to_display_string(bound_val);
+        }
         self.prop_str(props, literal_key)
             .unwrap_or_default()
             .to_string()
@@ -313,11 +315,26 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
             if let Some(h) = trimmed.strip_prefix("### ") {
-                ui.label(RichText::new(h).size(base_sz + 1.0).strong().color(to_color32(p.text)));
+                ui.label(
+                    RichText::new(h)
+                        .size(base_sz + 1.0)
+                        .strong()
+                        .color(to_color32(p.text)),
+                );
             } else if let Some(h) = trimmed.strip_prefix("## ") {
-                ui.label(RichText::new(h).size(base_sz + 3.0).strong().color(to_color32(p.text)));
+                ui.label(
+                    RichText::new(h)
+                        .size(base_sz + 3.0)
+                        .strong()
+                        .color(to_color32(p.text)),
+                );
             } else if let Some(h) = trimmed.strip_prefix("# ") {
-                ui.label(RichText::new(h).size(base_sz + 5.0).strong().color(to_color32(p.text)));
+                ui.label(
+                    RichText::new(h)
+                        .size(base_sz + 5.0)
+                        .strong()
+                        .color(to_color32(p.text)),
+                );
             } else if let Some(item) = trimmed.strip_prefix("- ") {
                 ui.label(
                     RichText::new(format!("• {item}"))
@@ -338,21 +355,28 @@ impl<'a> RenderCtx<'a> {
         depth: usize,
     ) {
         let gap = self.spacing_px(self.prop_str(props, "gap"));
-        let pad = self.spacing_px(props.and_then(|m| m.get("padding")).and_then(Value::as_str).or(Some("none")));
+        let pad = self.spacing_px(
+            props
+                .and_then(|m| m.get("padding"))
+                .and_then(Value::as_str)
+                .or(Some("none")),
+        );
         let align = match self.prop_str(props, "align") {
             Some("center") => Align::Center,
             Some("end") => Align::Max,
             _ => Align::Min,
         };
 
-        Frame::new().inner_margin(Margin::same(pad as i8)).show(ui, |ui| {
-            ui.with_layout(Layout::top_down(align), |ui| {
-                ui.spacing_mut().item_spacing.y = gap;
-                for cid in children {
-                    self.render_node(cid, ui, depth + 1);
-                }
+        Frame::new()
+            .inner_margin(Margin::same(pad as i8))
+            .show(ui, |ui| {
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    ui.spacing_mut().item_spacing.y = gap;
+                    for cid in children {
+                        self.render_node(cid, ui, depth + 1);
+                    }
+                });
             });
-        });
     }
 
     fn render_row(
@@ -363,25 +387,32 @@ impl<'a> RenderCtx<'a> {
         depth: usize,
     ) {
         let gap = self.spacing_px(self.prop_str(props, "gap"));
-        let pad = self.spacing_px(props.and_then(|m| m.get("padding")).and_then(Value::as_str).or(Some("none")));
+        let pad = self.spacing_px(
+            props
+                .and_then(|m| m.get("padding"))
+                .and_then(Value::as_str)
+                .or(Some("none")),
+        );
         let wrap = self.prop_bool(props, "wrap").unwrap_or(false);
 
-        Frame::new().inner_margin(Margin::same(pad as i8)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            if wrap {
-                ui.horizontal_wrapped(|ui| {
-                    for cid in children {
-                        self.render_node(cid, ui, depth + 1);
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    for cid in children {
-                        self.render_node(cid, ui, depth + 1);
-                    }
-                });
-            }
-        });
+        Frame::new()
+            .inner_margin(Margin::same(pad as i8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if wrap {
+                    ui.horizontal_wrapped(|ui| {
+                        for cid in children {
+                            self.render_node(cid, ui, depth + 1);
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        for cid in children {
+                            self.render_node(cid, ui, depth + 1);
+                        }
+                    });
+                }
+            });
     }
 
     fn render_grid(
@@ -397,18 +428,25 @@ impl<'a> RenderCtx<'a> {
             .unwrap_or(1)
             .clamp(1, 12) as usize;
         let gap = self.spacing_px(self.prop_str(props, "gap"));
-        let pad = self.spacing_px(props.and_then(|m| m.get("padding")).and_then(Value::as_str).or(Some("none")));
+        let pad = self.spacing_px(
+            props
+                .and_then(|m| m.get("padding"))
+                .and_then(Value::as_str)
+                .or(Some("none")),
+        );
 
-        Frame::new().inner_margin(Margin::same(pad as i8)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(gap);
-            for row_chunk in children.chunks(cols) {
-                ui.columns(cols, |cols_ui| {
-                    for (idx, cid) in row_chunk.iter().enumerate() {
-                        self.render_node(cid, &mut cols_ui[idx], depth + 1);
-                    }
-                });
-            }
-        });
+        Frame::new()
+            .inner_margin(Margin::same(pad as i8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                for row_chunk in children.chunks(cols) {
+                    ui.columns(cols, |cols_ui| {
+                        for (idx, cid) in row_chunk.iter().enumerate() {
+                            self.render_node(cid, &mut cols_ui[idx], depth + 1);
+                        }
+                    });
+                }
+            });
     }
 
     fn render_divider(&self, ui: &mut egui::Ui, props: Option<&Map<String, Value>>) {
@@ -418,8 +456,11 @@ impl<'a> RenderCtx<'a> {
 
         if orient == "vertical" {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 20.0), Sense::hover());
-            ui.painter()
-                .vline(rect.center().x, rect.y_range(), Stroke::new(1.0, to_color32(p.border)));
+            ui.painter().vline(
+                rect.center().x,
+                rect.y_range(),
+                Stroke::new(1.0, to_color32(p.border)),
+            );
             return;
         }
 
@@ -448,7 +489,12 @@ impl<'a> RenderCtx<'a> {
     ) {
         let p = &self.theme.palette;
         let variant = self.prop_str(props, "variant").unwrap_or("default");
-        let pad = self.spacing_px(props.and_then(|m| m.get("padding")).and_then(Value::as_str).or(Some("md")));
+        let pad = self.spacing_px(
+            props
+                .and_then(|m| m.get("padding"))
+                .and_then(Value::as_str)
+                .or(Some("md")),
+        );
         let fill = match variant {
             "elevated" => to_color32(p.elevated),
             _ => to_color32(p.surface),
@@ -476,7 +522,8 @@ impl<'a> RenderCtx<'a> {
             if let Some(sub) = self.prop_str(props, "subtitle") {
                 ui.label(RichText::new(sub).size(12.0).color(to_color32(p.muted)));
             }
-            if self.prop_str(props, "title").is_some() || self.prop_str(props, "subtitle").is_some() {
+            if self.prop_str(props, "title").is_some() || self.prop_str(props, "subtitle").is_some()
+            {
                 ui.add_space(self.theme.spacing.xs);
             }
             for cid in children {
@@ -488,7 +535,9 @@ impl<'a> RenderCtx<'a> {
     /// Renders an opaque `artifact:` placeholder box — never fetches external URLs.
     fn render_image(&self, ui: &mut egui::Ui, props: Option<&Map<String, Value>>) {
         let p = &self.theme.palette;
-        let artifact_ref = self.prop_str(props, "artifactRef").unwrap_or("artifact:unknown");
+        let artifact_ref = self
+            .prop_str(props, "artifactRef")
+            .unwrap_or("artifact:unknown");
         let alt = self.prop_str(props, "alt").unwrap_or("artifact image");
         let w = props
             .and_then(|m| m.get("widthPx"))
@@ -515,8 +564,14 @@ impl<'a> RenderCtx<'a> {
             StrokeKind::Inside,
         );
         // Subtle crossed diagonal lines indicating opaque local artifact placeholder
-        painter.line_segment([rect.left_top(), rect.right_bottom()], Stroke::new(1.0, border));
-        painter.line_segment([rect.right_top(), rect.left_bottom()], Stroke::new(1.0, border));
+        painter.line_segment(
+            [rect.left_top(), rect.right_bottom()],
+            Stroke::new(1.0, border),
+        );
+        painter.line_segment(
+            [rect.right_top(), rect.left_bottom()],
+            Stroke::new(1.0, border),
+        );
 
         let label_pos = Pos2::new(rect.left() + 8.0, rect.center().y - 12.0);
         painter.text(
@@ -584,10 +639,20 @@ impl<'a> RenderCtx<'a> {
         ui.add(bar);
     }
 
-    fn render_table(&mut self, ui: &mut egui::Ui, node_id: &str, props: Option<&Map<String, Value>>) {
+    fn render_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        node_id: &str,
+        props: Option<&Map<String, Value>>,
+    ) {
         let p = &self.theme.palette;
         if let Some(cap) = self.prop_str(props, "caption") {
-            ui.label(RichText::new(cap).size(12.0).strong().color(to_color32(p.muted)));
+            ui.label(
+                RichText::new(cap)
+                    .size(12.0)
+                    .strong()
+                    .color(to_color32(p.muted)),
+            );
         }
 
         let cols = props
@@ -602,7 +667,12 @@ impl<'a> RenderCtx<'a> {
             .and_then(Value::as_array);
         let rows: &[Value] = bound_rows
             .map(Vec::as_slice)
-            .or_else(|| props.and_then(|m| m.get("rows")).and_then(Value::as_array).map(Vec::as_slice))
+            .or_else(|| {
+                props
+                    .and_then(|m| m.get("rows"))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+            })
             .unwrap_or(&[]);
 
         let page_size = props
@@ -649,7 +719,9 @@ impl<'a> RenderCtx<'a> {
         if total_pages > 1 {
             ui.horizontal(|ui| {
                 if ui.button("Prev").clicked() && cur_page > 0 {
-                    self.state.table_pages.insert(node_id.to_string(), cur_page - 1);
+                    self.state
+                        .table_pages
+                        .insert(node_id.to_string(), cur_page - 1);
                 }
                 ui.label(
                     RichText::new(format!("Page {} / {}", cur_page + 1, total_pages))
@@ -657,7 +729,9 @@ impl<'a> RenderCtx<'a> {
                         .color(to_color32(p.muted)),
                 );
                 if ui.button("Next").clicked() && cur_page + 1 < total_pages {
-                    self.state.table_pages.insert(node_id.to_string(), cur_page + 1);
+                    self.state
+                        .table_pages
+                        .insert(node_id.to_string(), cur_page + 1);
                 }
             });
         }
@@ -777,7 +851,11 @@ impl<'a> RenderCtx<'a> {
         }
 
         if let Some(xl) = self.prop_str(props, "xLabel") {
-            ui.label(RichText::new(format!("X: {xl}")).size(11.0).color(to_color32(p.muted)));
+            ui.label(
+                RichText::new(format!("X: {xl}"))
+                    .size(11.0)
+                    .color(to_color32(p.muted)),
+            );
         }
     }
 
@@ -800,7 +878,12 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    fn render_toggle(&mut self, ui: &mut egui::Ui, node_id: &str, props: Option<&Map<String, Value>>) {
+    fn render_toggle(
+        &mut self,
+        ui: &mut egui::Ui,
+        node_id: &str,
+        props: Option<&Map<String, Value>>,
+    ) {
         let label = self.prop_str(props, "label").unwrap_or("");
         let disabled = self.prop_bool(props, "disabled").unwrap_or(false);
         let action_id = self.prop_str(props, "actionId").map(ToString::to_string);
@@ -829,7 +912,12 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    fn render_select(&mut self, ui: &mut egui::Ui, node_id: &str, props: Option<&Map<String, Value>>) {
+    fn render_select(
+        &mut self,
+        ui: &mut egui::Ui,
+        node_id: &str,
+        props: Option<&Map<String, Value>>,
+    ) {
         let label = self.prop_str(props, "label").unwrap_or("");
         let disabled = self.prop_bool(props, "disabled").unwrap_or(false);
         let action_id = self.prop_str(props, "actionId").map(ToString::to_string);
@@ -844,7 +932,11 @@ impl<'a> RenderCtx<'a> {
             .and_then(|b| resolve_binding(self.surface.data_model.as_ref(), b))
             .and_then(Value::as_str)
             .or_else(|| self.prop_str(props, "value"))
-            .or_else(|| opts.first().and_then(|o| o.get("value")).and_then(Value::as_str))
+            .or_else(|| {
+                opts.first()
+                    .and_then(|o| o.get("value"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("")
             .to_string();
 
@@ -932,7 +1024,9 @@ impl<'a> RenderCtx<'a> {
             if edit_buf.chars().count() > max_len {
                 edit_buf = edit_buf.chars().take(max_len).collect();
             }
-            self.state.text_inputs.insert(node_id.to_string(), edit_buf.clone());
+            self.state
+                .text_inputs
+                .insert(node_id.to_string(), edit_buf.clone());
             if let Some(aid) = action_id {
                 let mut payload = Map::new();
                 payload.insert("value".to_string(), Value::String(edit_buf));
@@ -951,7 +1045,10 @@ impl<'a> RenderCtx<'a> {
     ) {
         let p = &self.theme.palette;
         let gap = self.spacing_px(self.prop_str(props, "gap"));
-        let submit_label = self.prop_str(props, "submitLabel").unwrap_or("Submit").to_string();
+        let submit_label = self
+            .prop_str(props, "submitLabel")
+            .unwrap_or("Submit")
+            .to_string();
         let action_id = self.prop_str(props, "actionId").unwrap_or("").to_string();
 
         Frame::new()
@@ -992,7 +1089,11 @@ impl<'a> RenderCtx<'a> {
 
         let default_tab = self
             .prop_str(props, "activeTabId")
-            .or_else(|| tabs.first().and_then(|t| t.get("id")).and_then(Value::as_str))
+            .or_else(|| {
+                tabs.first()
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("")
             .to_string();
 
@@ -1055,10 +1156,18 @@ impl<'a> RenderCtx<'a> {
                         ui.label(RichText::new(t).strong().color(to_color32(p.danger)));
                     }
                     if let Some(c) = code {
-                        ui.label(RichText::new(format!("[{c}]")).monospace().color(to_color32(p.muted)));
+                        ui.label(
+                            RichText::new(format!("[{c}]"))
+                                .monospace()
+                                .color(to_color32(p.muted)),
+                        );
                     }
                     if recoverable {
-                        ui.label(RichText::new("(Recoverable)").size(11.0).color(to_color32(p.warning)));
+                        ui.label(
+                            RichText::new("(Recoverable)")
+                                .size(11.0)
+                                .color(to_color32(p.warning)),
+                        );
                     }
                 });
                 ui.label(RichText::new(msg).color(to_color32(p.text)));

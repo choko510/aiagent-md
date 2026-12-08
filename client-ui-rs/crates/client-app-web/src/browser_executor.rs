@@ -1933,10 +1933,7 @@ pub fn apply_chat_sse_event(
         ChatSseEvent::MessageFinal { message } => {
             if let Some(ref run_id) = message.run_id {
                 let stream_placeholder_id = format!("stream-{run_id}");
-                ctrl.state
-                    .chat
-                    .messages
-                    .retain(|m| m.id != stream_placeholder_id);
+                ctrl.state.chat.remove_message_by_id(&stream_placeholder_id);
             }
             let chat_msg = dto_to_chat_message(&message);
             ctrl.state.chat.apply_message_final(chat_msg);
@@ -2703,7 +2700,7 @@ pub mod wasm_net {
                             {
                                 with_ctrl(&mut |c| {
                                     if c.state.session.scope.matches_session_epoch(session_epoch) {
-                                        c.state.chat.messages.retain(|m| m.id != logical_op_id);
+                                        c.state.chat.remove_message_by_id(&logical_op_id);
                                         c.state
                                             .chat
                                             .upsert_message(dto_to_chat_message(&resp.message));
@@ -2774,7 +2771,7 @@ pub mod wasm_net {
                         {
                             with_ctrl(&mut |c| {
                                 if c.state.session.scope.matches_session_epoch(session_epoch) {
-                                    c.state.chat.messages.retain(|m| m.id != logical_op_id);
+                                    c.state.chat.remove_message_by_id(&logical_op_id);
                                     c.state
                                         .chat
                                         .upsert_message(dto_to_chat_message(&resp.message));
@@ -3214,12 +3211,13 @@ pub mod wasm_net {
                             execute_api_json::<MessagePageDto>(&req).await
                     {
                         with_ctrl(&mut |c| {
+                            let keep_older = c.state.chat.messages.len() > page.items.len();
                             let _ = apply_messages_page_response(
                                 c,
                                 session_epoch,
                                 &channel_id,
                                 &page,
-                                false,
+                                keep_older,
                             );
                         });
                         patch_ui();

@@ -378,7 +378,9 @@ fn parse_ordered_item(trimmed: &str) -> Option<(u32, &str)> {
         return None;
     }
     let rest = &trimmed[digits_len..];
-    let after_delim = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))?;
+    let after_delim = rest
+        .strip_prefix(". ")
+        .or_else(|| rest.strip_prefix(") "))?;
     let num = trimmed[..digits_len].parse::<u32>().ok()?;
     Some((num, after_delim.trim_start()))
 }

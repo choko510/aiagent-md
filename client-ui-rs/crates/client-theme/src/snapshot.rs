@@ -22,9 +22,12 @@ impl RgbaColor {
         if !hex.starts_with('#') || (hex.len() != 7 && hex.len() != 9) {
             return Err(RejectCode::THEME_INVALID_MANIFEST);
         }
-        let r = u8::from_str_radix(&hex[1..3], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?;
-        let g = u8::from_str_radix(&hex[3..5], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?;
-        let b = u8::from_str_radix(&hex[5..7], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?;
+        let r =
+            u8::from_str_radix(&hex[1..3], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?;
+        let g =
+            u8::from_str_radix(&hex[3..5], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?;
+        let b =
+            u8::from_str_radix(&hex[5..7], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?;
         let a = if hex.len() == 9 {
             u8::from_str_radix(&hex[7..9], 16).map_err(|_| RejectCode::THEME_INVALID_MANIFEST)?
         } else {
@@ -289,7 +292,9 @@ pub fn parse_and_validate_theme(raw_json: &str) -> Result<ThemeSnapshot, ThemeEr
         Some(m) if res.valid => m,
         _ => {
             return Err(ThemeError {
-                code: res.reject_code.unwrap_or(RejectCode::THEME_INVALID_MANIFEST),
+                code: res
+                    .reject_code
+                    .unwrap_or(RejectCode::THEME_INVALID_MANIFEST),
                 message: res
                     .message
                     .unwrap_or_else(|| "invalid theme manifest".to_string()),

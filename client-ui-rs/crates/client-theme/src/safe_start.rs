@@ -234,7 +234,9 @@ impl SafeStartController {
                         let maybe_id = serde_json::from_str::<serde_json::Value>(raw_req)
                             .ok()
                             .and_then(|v| {
-                                v.get("id").and_then(|i| i.as_str()).map(ToString::to_string)
+                                v.get("id")
+                                    .and_then(|i| i.as_str())
+                                    .map(ToString::to_string)
                             });
                         warnings.push(format!(
                             "requested theme rejected ({:?}: {}); quarantined",

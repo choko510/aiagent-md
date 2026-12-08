@@ -20,10 +20,7 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn run_headless(
-    ctx: &egui::Context,
-    mut f: impl FnMut(&mut egui::Ui),
-) -> egui::FullOutput {
+fn run_headless(ctx: &egui::Context, mut f: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
     let input = RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -70,7 +67,8 @@ fn headless_renders_valid_fixtures_and_all_19_components() {
     }
 
     // 2. Travel itinerary fixture (Image artifact placeholder, RichText, Form, TextInput, Divider, Select, Toggle, Button)
-    let travel_raw = fs::read_to_string(fixture_path("valid_travel_itinerary_widget.json")).unwrap();
+    let travel_raw =
+        fs::read_to_string(fixture_path("valid_travel_itinerary_widget.json")).unwrap();
     let travel = validate_surface_str(&travel_raw).value.unwrap();
     let mut travel_state = SurfaceRenderState::default();
     let mut out_travel = RenderOutput::default();

@@ -522,6 +522,19 @@ impl ChatTimelineState {
     }
 
     /// Upserts a single message while keeping `(created_at, id)` ascending order and deduplication.
+    /// Removes a message (e.g. optimistic or streaming placeholder) and rebuilds `index_by_id`
+    /// so subsequent `upsert_message` calls never observe stale indices.
+    pub fn remove_message_by_id(&mut self, message_id: &str) {
+        let before = self.messages.len();
+        self.messages.retain(|m| m.id != message_id);
+        if self.messages.len() != before {
+            self.index_by_id.clear();
+            for (idx, m) in self.messages.iter().enumerate() {
+                self.index_by_id.insert(m.id.clone(), idx);
+            }
+        }
+    }
+
     pub fn upsert_message(&mut self, msg: ChatMessage) {
         if self.management.deleted_message_ids.contains(&msg.id) {
             return;

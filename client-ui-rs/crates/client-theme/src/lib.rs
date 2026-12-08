@@ -16,8 +16,7 @@ pub use client_ui_model::{
 };
 pub use safe_start::{
     ATTEMPT_STORAGE_KEY, LKG_STORAGE_KEY, LkgPointer, QUARANTINE_STORAGE_KEY, QuarantineReason,
-    QuarantineRecord, SafeStartController, SafeStartOutcome, SafeStartSource,
-    StartupAttemptMarker,
+    QuarantineRecord, SafeStartController, SafeStartOutcome, SafeStartSource, StartupAttemptMarker,
 };
 pub use snapshot::{
     ProtectedPalette, ProtectedShellInvariants, RgbaColor, ThemeError, ThemePalette, ThemeRadii,
