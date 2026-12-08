@@ -314,11 +314,25 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                     )
                 }
             } else {
-                // Enforce 4 MiB body cap to match Rust FFI boundary limit.
-                if state.bodyBuffer.count + data.count <= 4 * 1024 * 1024 {
-                    state.bodyBuffer.append(data)
-                    self.activeTasks[taskId] = state
+                // Enforce 4 MiB body cap fail-closed to match Rust FFI boundary limit.
+                if state.bodyBuffer.count + data.count > 4 * 1024 * 1024 {
+                    self.activeTasks.removeValue(forKey: taskId)
+                    self.taskByIdentifier.removeValue(forKey: taskId)
+                    dataTask.cancel()
+                    self.emitResponseJSON(
+                        requestId: state.requestId,
+                        generation: state.generation,
+                        sessionEpoch: state.sessionEpoch,
+                        status: 0,
+                        headers: [:],
+                        bodyText: nil,
+                        bodyBase64: nil,
+                        error: "http_response_exceeds_4mib_cap"
+                    )
+                    return
                 }
+                state.bodyBuffer.append(data)
+                self.activeTasks[taskId] = state
             }
         }
     }

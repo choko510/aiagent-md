@@ -154,66 +154,80 @@ struct NativeAuthView: View {
         return normalized != bridge.currentOrigin
     }
 
-    private func validateAndPrepareOrigin() -> String? {
+    private func validateAndPrepareOrigin(completion: @escaping (String?) -> Void) {
         validationError = nil
         statusBanner = nil
 
         guard let normalized = KeychainSecretStore.normalizeStrictHTTPSOrigin(backendURLInput) else {
             validationError = "Invalid backend URL. Only strict https:// origins without query, fragment, or userinfo are allowed."
-            return nil
-        }
-
-        if normalized != bridge.currentOrigin {
-            // Purge old origin credentials and Rust session scope before switching.
-            try? keychainStore.purgeOrigin(bridge.currentOrigin)
-            try? keychainStore.storeActiveBackendOrigin(normalized)
-            bridge.switchBackendOrigin(to: normalized)
-            onOriginChanged(normalized)
-        }
-        return normalized
-    }
-
-    private func handleTestConnection() {
-        guard let origin = validateAndPrepareOrigin() else { return }
-        let trimmedToken = accessTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stored = keychainStore.readSessionCredentials(origin: origin)
-        let tokenToVerify = trimmedToken.isEmpty ? stored.bearerToken : trimmedToken
-
-        guard let token = tokenToVerify, !token.isEmpty else {
-            validationError = "Enter an access token to verify the connection."
+            completion(nil)
             return
         }
 
-        bridge.verifySessionWithServer(bearerToken: token, csrfToken: stored.csrfToken) { ok in
-            if ok {
-                try? keychainStore.storeSessionCredentials(
-                    origin: origin,
-                    bearerToken: token,
-                    csrfToken: stored.csrfToken
-                )
-                accessTokenInput = ""
-                statusBanner = "Verified HTTPS session for \(origin)."
+        if normalized != bridge.currentOrigin {
+            // Purge old origin credentials and switch Rust session scope before dispatching auth.
+            try? keychainStore.purgeOrigin(bridge.currentOrigin)
+            try? keychainStore.storeActiveBackendOrigin(normalized)
+            bridge.switchBackendOrigin(to: normalized) { ready in
+                if ready {
+                    completion(normalized)
+                } else {
+                    self.validationError = self.bridge.lastError ?? "Failed to initialize session for \(normalized)."
+                    completion(nil)
+                }
+            }
+        } else {
+            completion(normalized)
+        }
+    }
+
+    private func handleTestConnection() {
+        let trimmedToken = accessTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        validateAndPrepareOrigin { origin in
+            guard let origin else { return }
+            let stored = keychainStore.readSessionCredentials(origin: origin)
+            let tokenToVerify = trimmedToken.isEmpty ? stored.bearerToken : trimmedToken
+
+            guard let token = tokenToVerify, !token.isEmpty else {
+                validationError = "Enter an access token to verify the connection."
+                return
+            }
+
+            bridge.verifySessionWithServer(bearerToken: token, csrfToken: stored.csrfToken) { ok in
+                if ok {
+                    try? keychainStore.storeSessionCredentials(
+                        origin: origin,
+                        bearerToken: token,
+                        csrfToken: stored.csrfToken
+                    )
+                    accessTokenInput = ""
+                    statusBanner = "Verified HTTPS session for \(origin)."
+                    onOriginChanged(origin)
+                }
             }
         }
     }
 
     private func handleSignIn() {
-        guard let origin = validateAndPrepareOrigin() else { return }
         let trimmedToken = accessTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
             validationError = "Access token is required to sign in."
             return
         }
 
-        bridge.loginWithToken(trimmedToken) { ok in
-            if ok {
-                try? keychainStore.storeSessionCredentials(
-                    origin: origin,
-                    bearerToken: trimmedToken,
-                    csrfToken: nil
-                )
-                accessTokenInput = ""
-                statusBanner = "Signed in to \(origin)."
+        validateAndPrepareOrigin { origin in
+            guard let origin else { return }
+            bridge.loginWithToken(trimmedToken) { ok in
+                if ok {
+                    try? keychainStore.storeSessionCredentials(
+                        origin: origin,
+                        bearerToken: trimmedToken,
+                        csrfToken: nil
+                    )
+                    accessTokenInput = ""
+                    statusBanner = "Signed in to \(origin)."
+                    onOriginChanged(origin)
+                }
             }
         }
     }

@@ -87,9 +87,10 @@ final class RustSessionBridge: ObservableObject {
 
     /// Switches to a new validated HTTPS backend origin, destroying the old Rust session and
     /// cancelling all in-flight `URLSessionTask` instances immediately.
-    func switchBackendOrigin(to newOrigin: String) {
+    func switchBackendOrigin(to newOrigin: String, completion: ((Bool) -> Void)? = nil) {
         guard let normalized = KeychainSecretStore.normalizeStrictHTTPSOrigin(newOrigin) else {
             self.lastError = "Invalid HTTPS origin"
+            completion?(false)
             return
         }
         transportAdapter?.cancelAll(reason: "origin_switch")
@@ -114,6 +115,7 @@ final class RustSessionBridge: ObservableObject {
                     if let newHandle {
                         aiagent_ios_destroy_session(newHandle)
                     }
+                    completion?(false)
                     return
                 }
                 self.sessionHandle = newHandle
@@ -121,8 +123,11 @@ final class RustSessionBridge: ObservableObject {
                     self.lastError = "Rejected non-HTTPS or invalid backend base URL"
                 }
                 self.shellRevision &+= 1
+                completion?(newHandle != nil)
             }
         }
+        #else
+        completion?(true)
         #endif
     }
 
@@ -149,7 +154,18 @@ final class RustSessionBridge: ObservableObject {
             completion?(false)
             return
         }
-        dispatchJSONAsync(json)
+        dispatchJSONAsync(json) { [weak self] resp in
+            guard let self else { return }
+            if resp == nil {
+                self.isVerifyingSession = false
+                if self.lastError == nil {
+                    self.lastError = "Session bridge is not ready; please retry"
+                }
+                let cb = self.pendingAuthCompletion
+                self.pendingAuthCompletion = nil
+                cb?(false)
+            }
+        }
     }
 
     /// Dispatches a JSON-encoded `IosAction` into Rust on the background queue and triggers

@@ -19,7 +19,7 @@
       "wasmBuildAndStrictCsp": "PASS",
       "realPg15ChromiumFullUiE2e": "PASS (10/10 flows, 0 fetch shortcuts)",
       "realPerformanceTelemetry": "PASS (cold boot p50 623.66ms / p95 773.39ms, frame p95 16.9ms, JS heap 3.77 MiB, WASM linear 1.19 MiB)",
-      "mandatoryPgCiGate": "PASS",
+      "mandatoryPgCiGate": "CONFIGURED_AND_LOCAL_VERIFIED_AWAITING_REMOTE_CI",
       "soak60Min": "NOT_RUN"
     },
     "android": {

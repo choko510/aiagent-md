@@ -530,6 +530,14 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
     assert "wasm3" in lock_hits[0] and "wasm32" not in lock_hits[0]
 
     # Live check against actual workspace Cargo.toml + Cargo.lock + cargo metadata
+    for cargo_toml in sorted(RUST_DIR.rglob("Cargo.toml")):
+        allow_wb = cargo_toml.resolve() == (RUST_DIR / "crates" / "client-app-web" / "Cargo.toml").resolve()
+        toml_hits = _audit_cargo_toml_data(
+            tomllib.loads(cargo_toml.read_text(encoding="utf-8")),
+            str(cargo_toml.relative_to(RUST_DIR)),
+            allow_wasm_bindgen=allow_wb,
+        )
+        assert toml_hits == [], f"Unexpected CUI-T18 Cargo.toml violations: {toml_hits}"
     real_metadata = _run_cargo_metadata(RUST_DIR / "Cargo.toml")
     assert _audit_cargo_metadata_graph(real_metadata) == []
     real_lock = tomllib.loads((RUST_DIR / "Cargo.lock").read_text(encoding="utf-8"))
