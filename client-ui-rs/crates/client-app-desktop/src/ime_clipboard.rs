@@ -154,7 +154,17 @@ pub fn collect_dropped_attachments(
     out
 }
 
+pub const MAX_DESKTOP_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
 pub fn load_attachment_from_path(path: &std::path::Path) -> Result<DroppedAttachmentInput, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to stat file: {e}"))?;
+    if meta.len() > MAX_DESKTOP_ATTACHMENT_BYTES {
+        return Err(format!(
+            "Attachment exceeds maximum allowed size ({} > {} bytes)",
+            meta.len(),
+            MAX_DESKTOP_ATTACHMENT_BYTES
+        ));
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let file_name = path
         .file_name()

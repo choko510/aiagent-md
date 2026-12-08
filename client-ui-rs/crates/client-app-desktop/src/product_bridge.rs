@@ -2,7 +2,7 @@ use client_core::{
     Action, ActivityBadgeCounts as CoreActivityBadgeCounts, ActivityItem, ActivityItemKind,
     AuthMode, ChatMessage, ChannelSummary, DeliveryStatus,
     KeysetPageInfo, MessageRole, NoteSummary, PersonalChatSummary,
-    SecretString as CoreSecretString, SpaceSummary, SseEventKind, SseIncomingEvent, ThreadSummary,
+    SpaceSummary, SseEventKind, SseIncomingEvent, ThreadSummary,
 };
 use crate::studio_panel::{StudioCommand, StudioCommandOutcome, execute_studio_command};
 use client_transport::{
@@ -50,7 +50,7 @@ pub fn save_persisted_ui_state(dir: &Path, state: &PersistedDesktopUiState) {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum BridgeCommand {
     ConnectAndSync {
         session_epoch: u64,
@@ -220,6 +220,30 @@ pub enum BridgeCommand {
         command: StudioCommand,
     },
     Shutdown,
+}
+
+impl std::fmt::Debug for BridgeCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectAndSync { session_epoch, server_url, bearer_token, cookie, csrf_token } => f
+                .debug_struct("ConnectAndSync")
+                .field("session_epoch", session_epoch)
+                .field("server_url", server_url)
+                .field("bearer_token", &bearer_token.as_ref().map(|_| "[REDACTED]"))
+                .field("cookie", &cookie.as_ref().map(|_| "[REDACTED]"))
+                .field("csrf_token", &csrf_token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Login { session_epoch, server_url, ttl_seconds, .. } => f
+                .debug_struct("Login")
+                .field("session_epoch", session_epoch)
+                .field("server_url", server_url)
+                .field("token", &"[REDACTED]")
+                .field("ttl_seconds", ttl_seconds)
+                .finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+            _ => f.write_str("BridgeCommand(<redacted>)"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -436,9 +460,9 @@ fn build_product_client(
     cookie: Option<String>,
     csrf_token: Option<String>,
 ) -> Result<ProductClient, TransportError> {
-    #[cfg(any(debug_assertions, test, feature = "allow-loopback-http"))]
+    #[cfg(feature = "allow-loopback-http")]
     let origin = ProductOrigin::parse_allowing_loopback_http(server_url)?;
-    #[cfg(not(any(debug_assertions, test, feature = "allow-loopback-http")))]
+    #[cfg(not(feature = "allow-loopback-http"))]
     let origin = ProductOrigin::parse(server_url)?;
     let creds = if let Some(tok) = bearer_token.filter(|s| !s.trim().is_empty()) {
         AuthCredentials::bearer(tok)?
@@ -1579,7 +1603,7 @@ pub fn chat_sse_to_incoming_event(
     })
 }
 
-pub fn make_login_action(payload: &LiveSyncPayload, bearer: Option<String>) -> Action {
+pub fn make_login_action(payload: &LiveSyncPayload, _bearer: Option<String>) -> Action {
     let mode = match payload.auth_mode.as_str() {
         "bearer" => AuthMode::BearerToken,
         _ => AuthMode::SessionCookie,
@@ -1602,7 +1626,7 @@ pub fn make_login_action(payload: &LiveSyncPayload, bearer: Option<String>) -> A
             can_use_ntlint: false,
             wasm_guest_enabled: false,
         },
-        csrf_token: bearer.map(CoreSecretString::new),
+        csrf_token: None,
         expires_at_ms: None,
     }
 }
@@ -1611,11 +1635,16 @@ pub fn make_login_action(payload: &LiveSyncPayload, bearer: Option<String>) -> A
 mod tests {
     use super::*;
     use crate::cli::CliConfig;
+    #[cfg(feature = "allow-loopback-http")]
     use serde_json::json;
+    #[cfg(feature = "allow-loopback-http")]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(feature = "allow-loopback-http")]
     use std::net::TcpListener;
+    #[cfg(feature = "allow-loopback-http")]
     use std::time::{Duration, Instant};
 
+    #[cfg(feature = "allow-loopback-http")]
     fn spawn_mock_product_server<F>(handler: F) -> (String, impl FnOnce())
     where
         F: Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync + 'static,
@@ -1688,6 +1717,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "allow-loopback-http"))]
+    fn default_build_rejects_plaintext_loopback_http() {
+        let err = build_product_client("http://127.0.0.1:8080", None, None, None).unwrap_err();
+        assert!(err.to_string().contains("https://"));
+    }
+
+    #[test]
+    #[cfg(feature = "allow-loopback-http")]
     fn non_blocking_worker_executes_product_requests_and_discards_stale_epoch() {
         let (origin, shutdown) = spawn_mock_product_server(|method, path| match (method, path) {
             ("GET", "/v1/auth/session") => (

@@ -11,7 +11,7 @@ use client_ui_model::{ActionIntentV1, validate_surface_value};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ChatUiIntent {
     CoreAction(Action),
     SubmitDraft,
@@ -29,12 +29,46 @@ pub enum ChatUiIntent {
     SurfaceIntentsCaptured(Vec<ActionIntentV1>),
 }
 
-#[derive(Debug, Clone, Default)]
+impl std::fmt::Debug for ChatUiIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoginWithServerAndToken { server_url, .. } => f
+                .debug_struct("LoginWithServerAndToken")
+                .field("server_url", server_url)
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::SubmitDraft => f.write_str("SubmitDraft"),
+            Self::LoadOlderMessages => f.write_str("LoadOlderMessages"),
+            Self::CoreAction(a) => f.debug_tuple("CoreAction").field(a).finish(),
+            Self::UploadDroppedFiles(v) => f.debug_tuple("UploadDroppedFiles").field(&v.len()).finish(),
+            Self::BranchThread { channel_id, root_message_id, title } => f
+                .debug_struct("BranchThread")
+                .field("channel_id", channel_id)
+                .field("root_message_id", root_message_id)
+                .field("title", title)
+                .finish(),
+            Self::SurfaceIntentsCaptured(v) => f.debug_tuple("SurfaceIntentsCaptured").field(v).finish(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ChatViewUiState {
     pub attachment_path_input: String,
     pub login_server_url: String,
     pub login_token: String,
     pub composer_has_focus: bool,
+}
+
+impl std::fmt::Debug for ChatViewUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatViewUiState")
+            .field("attachment_path_input", &self.attachment_path_input)
+            .field("login_server_url", &self.login_server_url)
+            .field("login_token", &if self.login_token.is_empty() { "" } else { "[REDACTED]" })
+            .field("composer_has_focus", &self.composer_has_focus)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]

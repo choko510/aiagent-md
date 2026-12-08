@@ -574,7 +574,6 @@ impl StudioPanelState {
                 self.apply_preview_response(resp);
             }
             StudioCommandOutcome::Approved(action) => {
-                self.proposal_approved = true;
                 self.update_release_from_action("承認完了 (Approved)", action);
             }
             StudioCommandOutcome::Installed(action) => {

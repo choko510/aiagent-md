@@ -1,20 +1,29 @@
 use client_app_desktop::cli::CliConfig;
 use client_app_desktop::fonts::LoadedFontInfo;
 use client_app_desktop::state::{CenterView, DesktopAppState, FrameTelemetry};
+#[cfg(feature = "allow-loopback-http")]
 use client_render_egui::AuthStatus;
 use client_theme::{SafeStartController, SafeStartSource, builtin_light};
 use egui::RawInput;
 use serde_json::json;
 use std::fs;
+#[cfg(feature = "allow-loopback-http")]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(feature = "allow-loopback-http")]
 use std::net::TcpListener;
 use std::path::PathBuf;
+#[cfg(feature = "allow-loopback-http")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(feature = "allow-loopback-http")]
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "allow-loopback-http")]
+use std::time::Duration;
+#[cfg(feature = "allow-loopback-http")]
+use std::time::Instant;
 
 fn temp_state_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -184,6 +193,7 @@ fn desktop_virtualizes_10k_stress_messages_to_bounded_slice() {
     let _ = fs::remove_dir_all(&theme_dir);
 }
 
+#[cfg(feature = "allow-loopback-http")]
 fn spawn_test_http_server<F>(handler: F) -> (String, impl FnOnce())
 where
     F: Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static,
@@ -248,6 +258,7 @@ where
     (origin, shutdown)
 }
 
+#[cfg(feature = "allow-loopback-http")]
 fn wait_for_live_sync(app: &mut DesktopAppState) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.is_live_sync_pending() && Instant::now() < deadline {
@@ -263,6 +274,7 @@ fn wait_for_live_sync(app: &mut DesktopAppState) {
 }
 
 #[test]
+#[cfg(feature = "allow-loopback-http")]
 fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_error() {
     // 1. Unauthenticated (/v1/auth/session returns authenticated: false)
     let (origin_unauth, shutdown_unauth) = spawn_test_http_server(|path| match path {
@@ -367,6 +379,7 @@ fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_er
 }
 
 #[test]
+#[cfg(feature = "allow-loopback-http")]
 fn desktop_live_sync_derives_pending_approval_from_live_activity_and_redacts_cli_debug() {
     let cli_secret = CliConfig {
         server_url: Some("http://127.0.0.1:8080".to_string()),

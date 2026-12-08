@@ -140,12 +140,10 @@ impl DesktopAppState {
             }
         });
 
-        let parsed_origin = effective_server_url
+        let trusted_web_url = effective_server_url
             .as_deref()
-            .and_then(|u| OriginConfig::parse(u).ok());
-        let trusted_web_url = parsed_origin
-            .as_ref()
-            .map(|origin| format!("{}{}", origin.origin(), origin.full_path("/activity")));
+            .and_then(crate::workspace_links::TrustedServerOrigin::parse)
+            .map(|origin| origin.url_for("/activity"));
 
         let mut virtualizer = MessageVirtualizer::new(8.0);
         let mut core = AppState {
@@ -396,6 +394,7 @@ impl DesktopAppState {
                 self.studio = payload.studio.clone();
                 self.studio_panel.studio_state = payload.studio.clone();
                 self.activity_panel.badge_counts = payload.activity.badge_counts.clone();
+                self.activity_panel.feed = payload.activity.items.clone();
                 self.activity_panel.approvals = payload
                     .activity
                     .items
@@ -741,6 +740,7 @@ impl DesktopAppState {
                 self.activity = activity.clone();
                 self.shell_state.pending_approval = derive_pending_approval(&activity);
                 self.activity_panel.badge_counts = activity.badge_counts.clone();
+                self.activity_panel.feed = activity.items.clone();
                 self.activity_panel.approvals = activity
                     .items
                     .iter()
@@ -765,6 +765,9 @@ impl DesktopAppState {
             BridgeEvent::StudioOutcome { outcome, .. } => {
                 self.studio_panel.apply_outcome(outcome);
                 self.studio = self.studio_panel.studio_state.clone();
+                let rev_epoch = self.studio.revocation_epoch;
+                self.observe_panel.on_revocation_epoch(rev_epoch);
+                self.sse_queue.set_revocation_epoch(rev_epoch);
                 if let Some(banner) = &self.studio_panel.status_banner {
                     self.status_notice = banner.clone();
                 }
@@ -922,6 +925,8 @@ impl DesktopAppState {
 
     fn clear_live_projection_on_failure(&mut self) {
         self.shell_state.pending_approval = None;
+        self.last_bearer_token = None;
+        self.chat_ui.login_token.clear();
         self.chats.clear();
         self.spaces.clear();
         self.channels.clear();
@@ -930,6 +935,12 @@ impl DesktopAppState {
         self.selected_channel_id = None;
         self.activity = ActivityResponseDto::default();
         self.studio = StudioStateDto::default();
+        self.observe_panel.wipe_texture_and_bytes();
+        self.activity_panel = ActivityPanelState::default();
+        self.artifact_panel = ArtifactPanelState::default();
+        self.studio_panel.last_generate = None;
+        self.studio_panel.last_preview = None;
+        self.studio_panel.proposal_approved = false;
         self.virtualizer
             .sync_messages(&self.messages, self.last_content_w);
     }
@@ -1118,9 +1129,9 @@ impl DesktopAppState {
             )
             .show(ui, |ui| {
                 let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-                if minimized {
-                    self.observe_panel.on_window_minimized(true);
-                }
+                self.observe_panel.on_window_minimized(minimized);
+                self.observe_panel
+                    .set_window_visibility(self.center_view == CenterView::Observe && !minimized);
                 ui.horizontal_wrapped(|ui| {
                     for (label, target) in [
                         ("Chat", CenterView::Messages),
@@ -1176,24 +1187,68 @@ impl DesktopAppState {
                                     self.activity_panel.filter = f;
                                 }
                                 ActivityPanelAction::Approve { approval_id } => {
-                                    let key = self.next_idempotency_key("approve", &approval_id);
-                                    self.bridge.send(BridgeCommand::SubmitApprovalDecision {
-                                        session_epoch: self.core.session.scope.session_epoch,
-                                        approval_id: approval_id.clone(),
-                                        decision: "approve".to_string(),
-                                        idempotency_key: key,
-                                    });
-                                    self.status_notice = format!("Approval '{approval_id}' submitted.");
+                                    let authed = self.is_live_mode
+                                        && matches!(self.shell_state.auth_status, AuthStatus::Authenticated { .. });
+                                    let actionable = self
+                                        .activity_panel
+                                        .approvals
+                                        .iter()
+                                        .find(|a| a.approval_id == approval_id)
+                                        .is_some_and(|a| a.is_actionable(Some(now_ms)));
+                                    if !authed || !actionable {
+                                        self.status_notice = format!(
+                                            "Approval '{approval_id}' blocked (unauthenticated or not actionable)."
+                                        );
+                                    } else {
+                                        if let Some(item) = self
+                                            .activity_panel
+                                            .approvals
+                                            .iter_mut()
+                                            .find(|a| a.approval_id == approval_id)
+                                        {
+                                            item.status = crate::activity_panel::ApprovalLifecycleState::Submitting;
+                                        }
+                                        let key = self.next_idempotency_key("approve", &approval_id);
+                                        self.bridge.send(BridgeCommand::SubmitApprovalDecision {
+                                            session_epoch: self.core.session.scope.session_epoch,
+                                            approval_id: approval_id.clone(),
+                                            decision: "approve".to_string(),
+                                            idempotency_key: key,
+                                        });
+                                        self.status_notice = format!("Approval '{approval_id}' submitted.");
+                                    }
                                 }
                                 ActivityPanelAction::Reject { approval_id } => {
-                                    let key = self.next_idempotency_key("reject", &approval_id);
-                                    self.bridge.send(BridgeCommand::SubmitApprovalDecision {
-                                        session_epoch: self.core.session.scope.session_epoch,
-                                        approval_id: approval_id.clone(),
-                                        decision: "reject".to_string(),
-                                        idempotency_key: key,
-                                    });
-                                    self.status_notice = format!("Approval '{approval_id}' rejection submitted.");
+                                    let authed = self.is_live_mode
+                                        && matches!(self.shell_state.auth_status, AuthStatus::Authenticated { .. });
+                                    let actionable = self
+                                        .activity_panel
+                                        .approvals
+                                        .iter()
+                                        .find(|a| a.approval_id == approval_id)
+                                        .is_some_and(|a| a.is_actionable(Some(now_ms)));
+                                    if !authed || !actionable {
+                                        self.status_notice = format!(
+                                            "Approval '{approval_id}' blocked (unauthenticated or not actionable)."
+                                        );
+                                    } else {
+                                        if let Some(item) = self
+                                            .activity_panel
+                                            .approvals
+                                            .iter_mut()
+                                            .find(|a| a.approval_id == approval_id)
+                                        {
+                                            item.status = crate::activity_panel::ApprovalLifecycleState::Submitting;
+                                        }
+                                        let key = self.next_idempotency_key("reject", &approval_id);
+                                        self.bridge.send(BridgeCommand::SubmitApprovalDecision {
+                                            session_epoch: self.core.session.scope.session_epoch,
+                                            approval_id: approval_id.clone(),
+                                            decision: "reject".to_string(),
+                                            idempotency_key: key,
+                                        });
+                                        self.status_notice = format!("Approval '{approval_id}' rejection submitted.");
+                                    }
                                 }
                                 ActivityPanelAction::ReconcileApproval { approval_id } => {
                                     self.bridge.send(BridgeCommand::RefreshActivity {

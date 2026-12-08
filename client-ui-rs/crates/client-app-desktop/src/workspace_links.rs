@@ -92,7 +92,12 @@ impl TrustedServerOrigin {
         if let Ok(https) = ProductOrigin::parse(raw) {
             return Some(Self::Https(https));
         }
-        OriginConfig::parse(raw).ok().map(Self::LoopbackHttp)
+        #[cfg(feature = "allow-loopback-http")]
+        {
+            OriginConfig::parse(raw).ok().map(Self::LoopbackHttp)
+        }
+        #[cfg(not(feature = "allow-loopback-http"))]
+        None
     }
 
     #[must_use]

@@ -315,6 +315,7 @@ fn studio_unapproved_preview_never_persists_proposed_spaces_or_channels() {
     )
     .unwrap();
     panel.apply_outcome(approve_outcome);
+    panel.approve_preview_proposal();
 
     assert!(panel.can_persist_proposal());
     panel.persist_approved_proposal().unwrap();
