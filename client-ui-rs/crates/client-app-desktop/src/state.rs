@@ -1,8 +1,27 @@
+use crate::chat_view::{ChatUiIntent, ChatViewUiState, render_chat_center_panel};
 use crate::cli::CliConfig;
 use crate::fonts::LoadedFontInfo;
+use crate::ime_clipboard::{
+    DesktopImeController, DroppedAttachmentInput, KeyboardNavCommand, collect_dropped_attachments,
+    extract_keyboard_nav,
+};
+use crate::navigation_view::{
+    NavUiIntent, NavigationUiDrafts, render_history_overlay, render_left_navigation_sidebar,
+    render_right_contextual_panel,
+};
+use crate::product_bridge::{
+    BridgeCommand, BridgeEvent, PersistedDesktopUiState, ProductBridge, core_to_dto_message,
+    dto_to_core_activity, dto_to_core_channel, dto_to_core_chat, dto_to_core_message,
+    dto_to_core_note, dto_to_core_page_info, dto_to_core_space, dto_to_core_thread,
+    is_stale_epoch, load_persisted_ui_state, make_login_action, save_persisted_ui_state,
+};
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
 use crate::shell::{DesktopShellRenderTelemetry, render_trusted_desktop_shell_bar};
 use crate::virtualizer::MessageVirtualizer;
+use client_core::{
+    Action, AppState, AttachmentDraft, AttachmentUploadStatus, Effect, KeysetPageInfo,
+    RightPanel, reduce,
+};
 use client_render_egui::{
     AuthStatus, PendingApprovalBanner, RenderOutput, SurfaceRenderState, SurfaceRenderer,
     TrustedShellState, apply_theme_to_egui, to_color32,
@@ -12,15 +31,13 @@ use client_theme::{
     builtin_snapshots,
 };
 use client_transport::{
-    ActivityResponseDto, AuthCredentials, ChannelDto, MessageDto, OriginConfig, OverflowPolicy,
-    PersonalChatDto, ReadOnlyUiClient, SpaceDto, SseCoalescingQueue, StudioStateDto,
-    TransportError,
+    ActivityResponseDto, ChannelDto, MessageDto, OriginConfig, OverflowPolicy, PersonalChatDto,
+    SpaceDto, SseCoalescingQueue, StudioStateDto,
 };
 use client_ui_model::{ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value};
-use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2};
+use egui::{Frame, Margin, RichText, ScrollArea, Stroke};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterView {
@@ -36,22 +53,6 @@ pub struct FrameTelemetry {
     pub preview_surface_output: Option<RenderOutput>,
     pub scroll_viewport_h: f32,
     pub scroll_content_w: f32,
-}
-
-pub struct LiveSyncSnapshot {
-    pub auth_label: String,
-    pub chats: Vec<PersonalChatDto>,
-    pub spaces: Vec<SpaceDto>,
-    pub channels: Vec<ChannelDto>,
-    pub messages: Vec<MessageDto>,
-    pub activity: ActivityResponseDto,
-    pub studio: StudioStateDto,
-}
-
-pub enum LiveSyncResult {
-    Ok(Box<LiveSyncSnapshot>),
-    Unauthenticated(String),
-    Err(String),
 }
 
 pub struct DesktopAppState {
@@ -83,7 +84,17 @@ pub struct DesktopAppState {
     pub status_notice: String,
     pub recorded_read_only_intents: Vec<ActionIntentV1>,
     pub is_live_mode: bool,
-    sync_rx: Option<Receiver<LiveSyncResult>>,
+    pub core: AppState,
+    pub ime: DesktopImeController,
+    pub nav_drafts: NavigationUiDrafts,
+    pub chat_ui: ChatViewUiState,
+    bridge: ProductBridge,
+    live_sync_pending: bool,
+    state_dir: PathBuf,
+    next_op_seq: u64,
+    start_instant: Instant,
+    active_server_url: Option<String>,
+    last_bearer_token: Option<String>,
 }
 
 impl DesktopAppState {
@@ -92,7 +103,7 @@ impl DesktopAppState {
             .theme_dir
             .clone()
             .unwrap_or_else(default_theme_state_dir);
-        let safe_start = SafeStartController::new(theme_dir);
+        let safe_start = SafeStartController::new(theme_dir.clone());
 
         let requested_theme_raw = cli
             .theme_file
@@ -103,9 +114,18 @@ impl DesktopAppState {
         apply_theme_to_egui(ctx, &theme);
 
         let invariants = ProtectedShellInvariants::builtin_default();
-        let is_live_mode = cli.server_url.is_some();
-        let parsed_origin = cli
-            .server_url
+        let is_live_mode = cli.is_product_mode();
+        let persisted = load_persisted_ui_state(&theme_dir);
+
+        let effective_server_url = cli.server_url.clone().or_else(|| {
+            if is_live_mode {
+                persisted.server_url.clone()
+            } else {
+                None
+            }
+        });
+
+        let parsed_origin = effective_server_url
             .as_deref()
             .and_then(|u| OriginConfig::parse(u).ok());
         let trusted_web_url = parsed_origin
@@ -113,6 +133,12 @@ impl DesktopAppState {
             .map(|origin| format!("{}{}", origin.origin(), origin.full_path("/activity")));
 
         let mut virtualizer = MessageVirtualizer::new(8.0);
+        let mut core = AppState {
+            active_theme: theme.clone(),
+            ..AppState::default()
+        };
+        core.chat.selected_model = persisted.selected_model.clone();
+
         let (
             auth_status,
             pending_approval,
@@ -128,7 +154,11 @@ impl DesktopAppState {
         ) = if is_live_mode {
             (
                 AuthStatus::NeedsReauth {
-                    reason: "Connecting / verifying session...".to_string(),
+                    reason: if effective_server_url.is_some() {
+                        "Connecting / verifying session...".to_string()
+                    } else {
+                        "Sign in with server URL and token".to_string()
+                    },
                 },
                 None,
                 Vec::new(),
@@ -137,17 +167,39 @@ impl DesktopAppState {
                 Vec::new(),
                 ActivityResponseDto::default(),
                 StudioStateDto::default(),
-                None,
-                None,
+                persisted.selected_space_id.clone(),
+                persisted.selected_channel_id.clone(),
                 validate_surface_value(&sample_preview_surface()),
             )
         } else {
+            // Strictly only when should_load_sample_data() is true (--offline-sample / --bench / --fixture / legacy default)
             let dataset = build_offline_dataset(cli.fixture_count);
             let sel_sp = dataset.spaces.first().map(|s| s.id.clone());
             let sel_ch = dataset.channels.first().map(|c| c.id.clone());
             let prev_val = validate_surface_value(&dataset.preview_surface);
             virtualizer.sync_messages(&dataset.messages, 780.0);
             let pending = derive_pending_approval(&dataset.activity);
+
+            core.navigation.personal_chats =
+                dataset.chats.iter().map(dto_to_core_chat).collect();
+            core.navigation.spaces = dataset.spaces.iter().map(dto_to_core_space).collect();
+            for ch in &dataset.channels {
+                core.navigation
+                    .channels_by_space
+                    .entry(ch.space_id.clone())
+                    .or_default()
+                    .push(dto_to_core_channel(ch));
+            }
+            if let Some(sp) = &sel_sp {
+                core.navigation.select_space(sp);
+            }
+            if let Some(ch) = &sel_ch {
+                core.chat.channel_id = Some(ch.clone());
+                let core_msgs: Vec<_> = dataset.messages.iter().map(dto_to_core_message).collect();
+                core.chat
+                    .merge_page(core_msgs, KeysetPageInfo::default(), false);
+            }
+
             (
                 AuthStatus::Authenticated {
                     principal_label: "Offline Sample (Read-Only)".to_string(),
@@ -171,7 +223,26 @@ impl DesktopAppState {
             emergency_stop_active: false,
         };
 
-        let mut app = Self {
+        let bridge = ProductBridge::spawn(ctx.clone());
+        let mut live_sync_pending = false;
+
+        if is_live_mode && let Some(url) = &effective_server_url {
+            live_sync_pending = true;
+            bridge.send(BridgeCommand::ConnectAndSync {
+                session_epoch: core.session.scope.session_epoch,
+                server_url: url.clone(),
+                bearer_token: cli.bearer_token.clone(),
+                cookie: cli.cookie.clone(),
+                csrf_token: cli.csrf_token.clone(),
+            });
+        }
+
+        let mut chat_ui = ChatViewUiState::default();
+        if let Some(url) = &effective_server_url {
+            chat_ui.login_server_url = url.clone();
+        }
+
+        Self {
             safe_start,
             safe_start_outcome,
             startup_marked: false,
@@ -198,26 +269,38 @@ impl DesktopAppState {
             last_viewport_h: 600.0,
             last_content_w: 780.0,
             status_notice: if is_live_mode {
-                "Connecting to read-only endpoint...".to_string()
+                if effective_server_url.is_some() {
+                    "Connecting to Spaces V8 server...".to_string()
+                } else {
+                    "Product mode ready — enter server URL and token to sign in.".to_string()
+                }
             } else {
                 "Offline sample mode active (read-only preview)".to_string()
             },
             recorded_read_only_intents: Vec::new(),
             is_live_mode,
-            sync_rx: None,
-        };
-
-        if let Some(url) = &cli.server_url {
-            app.start_live_sync(
-                url.clone(),
-                cli.bearer_token.clone(),
-                cli.cookie.clone(),
-                cli.csrf_token.clone(),
-                ctx.clone(),
-            );
+            core,
+            ime: DesktopImeController::new(),
+            nav_drafts: NavigationUiDrafts::default(),
+            chat_ui,
+            bridge,
+            live_sync_pending,
+            state_dir: theme_dir,
+            next_op_seq: 1,
+            start_instant: Instant::now(),
+            active_server_url: effective_server_url,
+            last_bearer_token: cli.bearer_token.clone(),
         }
+    }
 
-        app
+    fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn next_logical_op_id(&mut self, prefix: &str) -> String {
+        let seq = self.next_op_seq;
+        self.next_op_seq += 1;
+        format!("{prefix}-{seq}")
     }
 
     pub fn safe_start_source_label(&self) -> &'static str {
@@ -237,7 +320,8 @@ impl DesktopAppState {
 
     pub fn switch_builtin_theme(&mut self, ctx: &egui::Context, theme_id: &str) {
         if let Some(snap) = builtin_snapshots().into_iter().find(|s| s.id == theme_id) {
-            self.theme = snap;
+            self.theme = snap.clone();
+            self.core.active_theme = snap;
             apply_theme_to_egui(ctx, &self.theme);
             let _ = self.safe_start.mark_startup_succeeded(&self.theme);
             self.status_notice = format!("Switched theme to {} (Safe-Start LKG updated)", self.theme.id);
@@ -249,75 +333,521 @@ impl DesktopAppState {
         self.preview_surface_validation = validate_surface_value(&val);
     }
 
-    fn start_live_sync(
-        &mut self,
-        url: String,
-        bearer: Option<String>,
-        cookie: Option<String>,
-        csrf: Option<String>,
-        ctx: egui::Context,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        self.sync_rx = Some(rx);
-        thread::spawn(move || {
-            let res = perform_live_sync(&url, bearer, cookie, csrf);
-            let _ = tx.send(res);
-            ctx.request_repaint();
-        });
-    }
-
     pub fn is_live_sync_pending(&self) -> bool {
-        self.sync_rx.is_some()
+        self.live_sync_pending
     }
 
     pub fn poll_live_sync(&mut self) {
-        let Some(rx) = &self.sync_rx else {
-            return;
-        };
-        if let Ok(result) = rx.try_recv() {
-            match result {
-                LiveSyncResult::Ok(snap) => {
-                    self.shell_state.auth_status = AuthStatus::Authenticated {
-                        principal_label: snap.auth_label,
-                    };
-                    self.shell_state.pending_approval = derive_pending_approval(&snap.activity);
-                    self.chats = snap.chats;
-                    self.spaces = snap.spaces;
-                    self.channels = snap.channels;
-                    self.messages = snap.messages;
-                    self.selected_space_id = self.spaces.first().map(|s| s.id.clone());
-                    self.selected_channel_id = self.channels.first().map(|c| c.id.clone());
-                    self.activity = snap.activity;
-                    self.studio = snap.studio;
-                    self.sse_queue
-                        .set_revocation_epoch(self.studio.revocation_epoch);
-                    if self.sse_queue.take_revocation_invalidation() {
-                        self.status_notice = format!(
-                            "Synced live read-only projection (revocationEpoch={})",
-                            self.studio.revocation_epoch
-                        );
-                    } else {
-                        self.status_notice = "Live read-only projection synced".to_string();
+        let events = self.bridge.try_recv_events();
+        for ev in events {
+            let current_epoch = self.core.session.scope.session_epoch;
+            if is_stale_epoch(current_epoch, ev.session_epoch()) {
+                // Strictly discard stale-epoch responses
+                continue;
+            }
+            self.handle_bridge_event(ev);
+        }
+    }
+
+    fn handle_bridge_event(&mut self, ev: BridgeEvent) {
+        match ev {
+            BridgeEvent::LiveSyncCompleted {
+                session_epoch: _,
+                payload,
+            } => {
+                self.live_sync_pending = false;
+                let login_action = make_login_action(&payload, self.last_bearer_token.clone());
+                self.dispatch_core_action(login_action);
+
+                self.shell_state.auth_status = AuthStatus::Authenticated {
+                    principal_label: payload.auth_label.clone(),
+                };
+                self.shell_state.pending_approval = derive_pending_approval(&payload.activity);
+
+                self.chats = payload.chats.clone();
+                self.spaces = payload.spaces.clone();
+                self.channels = payload.channels.clone();
+                self.messages = payload.messages.clone();
+                self.activity = payload.activity.clone();
+                self.studio = payload.studio.clone();
+
+                self.core.navigation.personal_chats =
+                    self.chats.iter().map(dto_to_core_chat).collect();
+                self.core.navigation.spaces =
+                    self.spaces.iter().map(dto_to_core_space).collect();
+                self.core.navigation.channels_by_space.clear();
+                for ch in &self.channels {
+                    self.core
+                        .navigation
+                        .channels_by_space
+                        .entry(ch.space_id.clone())
+                        .or_default()
+                        .push(dto_to_core_channel(ch));
+                }
+
+                let (act_items, act_counts) = dto_to_core_activity(&self.activity);
+                self.core.activity.feed = act_items;
+                self.core.activity.badge_counts = act_counts;
+
+                self.selected_space_id = self.spaces.first().map(|s| s.id.clone());
+                self.selected_channel_id = self.channels.first().map(|c| c.id.clone());
+
+                if let Some(ch_id) = self.selected_channel_id.clone() {
+                    if let Some(sp_id) = self.selected_space_id.clone() {
+                        self.core.navigation.select_channel(sp_id, ch_id.clone());
                     }
-                    self.virtualizer
-                        .sync_messages(&self.messages, self.last_content_w);
+                    self.core.chat.channel_id = Some(ch_id.clone());
+                    let core_msgs: Vec<_> =
+                        self.messages.iter().map(dto_to_core_message).collect();
+                    let page_info = dto_to_core_page_info(&payload.page_info);
+                    self.core.chat.merge_page(core_msgs, page_info, false);
+                    self.bridge.send(BridgeCommand::OpenChannelSse {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        channel_id: ch_id,
+                        thread_id: None,
+                        last_event_id: None,
+                        revocation_epoch: self.studio.revocation_epoch,
+                    });
+                } else {
+                    self.core.navigation.open_home();
                 }
-                LiveSyncResult::Unauthenticated(reason) => {
+
+                self.sse_queue
+                    .set_revocation_epoch(self.studio.revocation_epoch);
+                if self.sse_queue.take_revocation_invalidation() {
+                    self.status_notice = format!(
+                        "Synced live projection (revocationEpoch={})",
+                        self.studio.revocation_epoch
+                    );
+                } else {
+                    self.status_notice = "Live Spaces V8 session synced".to_string();
+                }
+                self.virtualizer
+                    .sync_messages(&self.messages, self.last_content_w);
+                self.persist_ui_state();
+            }
+            BridgeEvent::Unauthenticated {
+                session_epoch: _,
+                reason,
+            } => {
+                self.live_sync_pending = false;
+                self.clear_live_projection_on_failure();
+                self.dispatch_core_action(Action::AuthFailed {
+                    reason: reason.clone(),
+                });
+                self.shell_state.auth_status = AuthStatus::NeedsReauth {
+                    reason: reason.clone(),
+                };
+                self.status_notice = format!("Re-authentication required: {reason}");
+            }
+            BridgeEvent::Error {
+                session_epoch: _,
+                context,
+                message,
+            } => {
+                if matches!(context.as_str(), "sync" | "connect" | "login_sync") {
+                    self.live_sync_pending = false;
                     self.clear_live_projection_on_failure();
                     self.shell_state.auth_status = AuthStatus::NeedsReauth {
-                        reason: reason.clone(),
+                        reason: format!("Live sync error: {message}"),
                     };
-                    self.status_notice = format!("Re-authentication required: {reason}");
-                }
-                LiveSyncResult::Err(err_msg) => {
-                    self.clear_live_projection_on_failure();
-                    self.shell_state.auth_status = AuthStatus::NeedsReauth {
-                        reason: format!("Live sync error: {err_msg}"),
-                    };
-                    self.status_notice = format!("Live sync failed: {err_msg}");
+                    self.status_notice = format!("Live sync failed: {message}");
+                } else {
+                    self.status_notice = format!("Error ({context}): {message}");
                 }
             }
-            self.sync_rx = None;
+            BridgeEvent::SpacesLoaded {
+                session_epoch: _,
+                spaces,
+            } => {
+                self.spaces = spaces;
+                self.core.navigation.spaces =
+                    self.spaces.iter().map(dto_to_core_space).collect();
+            }
+            BridgeEvent::SpaceCreated {
+                session_epoch: _,
+                space,
+                default_channel,
+            } => {
+                self.spaces.push(space.clone());
+                self.core.navigation.spaces.push(dto_to_core_space(&space));
+                if let Some(ch) = default_channel {
+                    self.channels.push(ch.clone());
+                    self.core
+                        .navigation
+                        .channels_by_space
+                        .entry(space.id.clone())
+                        .or_default()
+                        .push(dto_to_core_channel(&ch));
+                }
+                self.dispatch_core_action(Action::SelectSpace {
+                    space_id: space.id.clone(),
+                });
+                self.selected_space_id = Some(space.id);
+                self.persist_ui_state();
+            }
+            BridgeEvent::ChannelsLoaded {
+                session_epoch: _,
+                space_id,
+                channels,
+            } => {
+                self.channels = channels.clone();
+                let summaries: Vec<_> = channels.iter().map(dto_to_core_channel).collect();
+                self.core
+                    .navigation
+                    .channels_by_space
+                    .insert(space_id, summaries);
+            }
+            BridgeEvent::ChannelCreated {
+                session_epoch: _,
+                space_id,
+                channel,
+            } => {
+                self.channels.push(channel.clone());
+                self.core
+                    .navigation
+                    .channels_by_space
+                    .entry(space_id.clone())
+                    .or_default()
+                    .push(dto_to_core_channel(&channel));
+                self.dispatch_core_action(Action::SelectChannel {
+                    space_id,
+                    channel_id: channel.id,
+                });
+            }
+            BridgeEvent::PersonalChatsLoaded {
+                session_epoch: _,
+                chats,
+            } => {
+                self.chats = chats;
+                self.core.navigation.personal_chats =
+                    self.chats.iter().map(dto_to_core_chat).collect();
+            }
+            BridgeEvent::PersonalChatCreated {
+                session_epoch: _,
+                chat,
+            } => {
+                let ch_id = chat
+                    .default_channel_id
+                    .clone()
+                    .unwrap_or_else(|| chat.id.clone());
+                self.chats.insert(0, chat.clone());
+                self.core
+                    .navigation
+                    .personal_chats
+                    .insert(0, dto_to_core_chat(&chat));
+                self.core.navigation.transition_home_to_chat(chat.id, ch_id.clone());
+                self.core.chat.channel_id = Some(ch_id.clone());
+                self.selected_channel_id = Some(ch_id.clone());
+                self.bridge.send(BridgeCommand::OpenChannelSse {
+                    session_epoch: self.core.session.scope.session_epoch,
+                    channel_id: ch_id,
+                    thread_id: None,
+                    last_event_id: None,
+                    revocation_epoch: self.studio.revocation_epoch,
+                });
+                self.persist_ui_state();
+            }
+            BridgeEvent::MessagesPageLoaded {
+                session_epoch,
+                channel_id,
+                thread_id: _,
+                page,
+                preserve_older,
+            } => {
+                let items: Vec<_> = page.items.iter().map(dto_to_core_message).collect();
+                let page_info = dto_to_core_page_info(&page.page_info);
+                self.dispatch_core_action(Action::MessagesPageLoaded {
+                    session_epoch,
+                    channel_id,
+                    items,
+                    page_info,
+                    preserve_older,
+                });
+                self.sync_messages_from_core();
+            }
+            BridgeEvent::MessageSent {
+                session_epoch: _,
+                channel_id: _,
+                response,
+                logical_op_id,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::ReconcileOperation {
+                    logical_op_id,
+                    server_confirmed: true,
+                    now_ms,
+                });
+                let core_msg = dto_to_core_message(&response.message);
+                self.core.chat.upsert_message(core_msg);
+                self.sync_messages_from_core();
+                self.status_notice = "Message sent".to_string();
+            }
+            BridgeEvent::MessageSendFailed {
+                session_epoch: _,
+                logical_op_id,
+                reason,
+            } => {
+                let now_ms = self.now_ms();
+                self.dispatch_core_action(Action::ReconcileOperation {
+                    logical_op_id,
+                    server_confirmed: false,
+                    now_ms,
+                });
+                self.status_notice = format!("Send failed: {reason}");
+            }
+            BridgeEvent::SseEvent {
+                session_epoch,
+                event,
+            } => {
+                self.dispatch_core_action(Action::SseEventReceived {
+                    session_epoch,
+                    event,
+                });
+                self.dispatch_core_action(Action::DrainSseQueue { max_items: 32 });
+                self.sync_messages_from_core();
+            }
+            BridgeEvent::SseStatus {
+                session_epoch,
+                status_code,
+            } => {
+                self.dispatch_core_action(Action::SseHttpStatus {
+                    session_epoch,
+                    status_code,
+                });
+            }
+            BridgeEvent::AttachmentUploaded {
+                session_epoch: _,
+                local_id,
+                response,
+            } => {
+                if let Some(att) = self
+                    .core
+                    .chat
+                    .attachments
+                    .iter_mut()
+                    .find(|a| a.local_id == local_id)
+                {
+                    att.artifact_id = Some(response.artifact_id);
+                    att.status = AttachmentUploadStatus::Completed;
+                    att.progress_bytes = att.byte_length;
+                }
+                self.status_notice = "Attachment uploaded".to_string();
+            }
+            BridgeEvent::AttachmentUploadFailed {
+                session_epoch: _,
+                local_id,
+                reason,
+            } => {
+                if let Some(att) = self
+                    .core
+                    .chat
+                    .attachments
+                    .iter_mut()
+                    .find(|a| a.local_id == local_id)
+                {
+                    att.status = AttachmentUploadStatus::Failed {
+                        reason: reason.clone(),
+                    };
+                }
+                self.status_notice = format!("Attachment upload failed: {reason}");
+            }
+            BridgeEvent::ThreadsLoaded {
+                session_epoch: _,
+                channel_id,
+                threads,
+            } => {
+                let summaries = threads.iter().map(dto_to_core_thread).collect();
+                self.core
+                    .navigation
+                    .threads_by_channel
+                    .insert(channel_id, summaries);
+            }
+            BridgeEvent::ThreadCreated {
+                session_epoch: _,
+                channel_id,
+                thread,
+            } => {
+                self.core
+                    .navigation
+                    .threads_by_channel
+                    .entry(channel_id.clone())
+                    .or_default()
+                    .push(dto_to_core_thread(&thread));
+                self.core.chat.thread_id = Some(thread.id.clone());
+                self.dispatch_core_action(Action::OpenRightPanel {
+                    panel: RightPanel::Thread {
+                        thread_id: thread.id.clone(),
+                    },
+                });
+                self.bridge.send(BridgeCommand::FetchChannelMessagesPage {
+                    session_epoch: self.core.session.scope.session_epoch,
+                    channel_id,
+                    thread_id: Some(thread.id),
+                    before: None,
+                    after: None,
+                    limit: Some(50),
+                    preserve_older: false,
+                });
+            }
+            BridgeEvent::NotesLoaded {
+                session_epoch: _,
+                scope_kind: _,
+                scope_id: _,
+                notes,
+            } => {
+                self.core.navigation.notes = notes.iter().map(dto_to_core_note).collect();
+            }
+            BridgeEvent::NoteCreated {
+                session_epoch: _,
+                note,
+            } => {
+                self.core.navigation.notes.insert(0, dto_to_core_note(&note));
+                self.status_notice = format!("Saved note '{}'", note.title);
+            }
+        }
+    }
+
+    fn sync_messages_from_core(&mut self) {
+        let sp_id = self.selected_space_id.as_deref().unwrap_or("");
+        self.messages = self
+            .core
+            .chat
+            .messages
+            .iter()
+            .map(|m| core_to_dto_message(m, sp_id))
+            .collect();
+        self.virtualizer
+            .sync_messages(&self.messages, self.last_content_w);
+    }
+
+    fn persist_ui_state(&self) {
+        if !self.is_live_mode {
+            return;
+        }
+        let persisted = PersistedDesktopUiState {
+            server_url: self.active_server_url.clone(),
+            selected_space_id: self.selected_space_id.clone(),
+            selected_channel_id: self.selected_channel_id.clone(),
+            selected_model: self.core.chat.selected_model.clone(),
+        };
+        save_persisted_ui_state(&self.state_dir, &persisted);
+    }
+
+    fn dispatch_core_action(&mut self, action: Action) {
+        let effects = reduce(&mut self.core, action);
+        for eff in effects {
+            self.execute_effect(eff);
+        }
+    }
+
+    fn execute_effect(&mut self, eff: Effect) {
+        match eff {
+            Effect::CancelAllInFlightRequests { .. } | Effect::CloseSseStream => {
+                self.bridge.send(BridgeCommand::CloseChannelSse);
+            }
+            Effect::FetchChannelMessages {
+                session_epoch,
+                channel_id,
+                thread_id,
+                before,
+                after,
+            } => {
+                self.selected_channel_id = Some(channel_id.clone());
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::FetchChannelMessagesPage {
+                        session_epoch,
+                        channel_id,
+                        thread_id,
+                        before,
+                        after,
+                        limit: Some(50),
+                        preserve_older: false,
+                    });
+                }
+            }
+            Effect::CreatePersonalChatAndPostMessage {
+                session_epoch,
+                chat_id,
+                channel_id,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge
+                        .send(BridgeCommand::CreatePersonalChatAndPostMessage {
+                            session_epoch,
+                            chat_id,
+                            channel_id,
+                            content,
+                            model,
+                            artifact_ids,
+                            idempotency_key,
+                            logical_op_id,
+                        });
+                }
+            }
+            Effect::PostMessage {
+                session_epoch,
+                channel_id,
+                thread_id,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::SendChannelMessage {
+                        session_epoch,
+                        channel_id,
+                        thread_id,
+                        content,
+                        model,
+                        artifact_ids,
+                        idempotency_key,
+                        logical_op_id,
+                    });
+                }
+            }
+            Effect::ConnectSseStream {
+                session_epoch,
+                channel_id,
+                last_event_id,
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::OpenChannelSse {
+                        session_epoch,
+                        channel_id,
+                        thread_id: self.core.chat.thread_id.clone(),
+                        last_event_id,
+                        revocation_epoch: self.studio.revocation_epoch,
+                    });
+                }
+            }
+            Effect::ReloadFullSnapshot {
+                session_epoch,
+                reason: _,
+            } => {
+                if self.is_live_mode
+                    && let Some(url) = &self.active_server_url
+                {
+                    self.bridge.send(BridgeCommand::ConnectAndSync {
+                        session_epoch,
+                        server_url: url.clone(),
+                        bearer_token: self.last_bearer_token.clone(),
+                        cookie: None,
+                        csrf_token: None,
+                    });
+                }
+            }
+            Effect::EmitNotice { message } => {
+                self.status_notice = message;
+            }
+            _ => {}
         }
     }
 
@@ -335,10 +865,80 @@ impl DesktopAppState {
             .sync_messages(&self.messages, self.last_content_w);
     }
 
+    fn handle_dropped_or_picked_files(&mut self, files: Vec<DroppedAttachmentInput>) {
+        let epoch = self.core.session.scope.session_epoch;
+        for f in files {
+            let local_id = self.next_logical_op_id("att");
+            let idempotency_key = format!("upload-{local_id}");
+            let draft = AttachmentDraft {
+                local_id: local_id.clone(),
+                file_name: f.file_name.clone(),
+                media_type: f.media_type.clone(),
+                byte_length: f.bytes.len() as u64,
+                sha256: None,
+                upload_id: None,
+                artifact_id: None,
+                progress_bytes: 0,
+                status: AttachmentUploadStatus::Uploading,
+                preview_object_url: f
+                    .source_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+            };
+            self.dispatch_core_action(Action::AddAttachmentDraft { draft });
+            if self.is_live_mode {
+                self.bridge.send(BridgeCommand::UploadAttachment {
+                    session_epoch: epoch,
+                    local_id,
+                    file_name: f.file_name,
+                    media_type: f.media_type,
+                    bytes: f.bytes,
+                    idempotency_key,
+                });
+            }
+        }
+    }
+
     pub fn render_ui(&mut self, ui: &mut egui::Ui) -> FrameTelemetry {
         self.poll_live_sync();
         let ctx = ui.ctx().clone();
+        let now_ms = self.now_ms();
         let mut telemetry = FrameTelemetry::default();
+
+        // Process IME events & keyboard navigation & file drops
+        let (events, dropped_files) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
+        let ime_out = self.ime.process_egui_events(&events, now_ms);
+        if ime_out.composition_started {
+            self.dispatch_core_action(Action::ImeCompositionStart);
+        }
+        if ime_out.composition_ended {
+            self.dispatch_core_action(Action::ImeCompositionEnd { now_ms });
+        }
+        for nav_cmd in extract_keyboard_nav(&events, self.chat_ui.composer_has_focus) {
+            match nav_cmd {
+                KeyboardNavCommand::ToggleHistory => {
+                    self.dispatch_core_action(Action::HistoryTapToggle);
+                }
+                KeyboardNavCommand::CloseOverlayOrPanel => {
+                    if self.core.navigation.history_overlay.is_open {
+                        self.dispatch_core_action(Action::CloseHistoryOverlay);
+                    } else if self.core.navigation.right_panel != RightPanel::Closed {
+                        self.dispatch_core_action(Action::CloseRightPanel);
+                    }
+                }
+                KeyboardNavCommand::NewChat => {
+                    self.center_view = CenterView::Messages;
+                    self.dispatch_core_action(Action::OpenHome);
+                }
+                KeyboardNavCommand::SelectPrevItem | KeyboardNavCommand::SelectNextItem => {}
+            }
+        }
+        if !dropped_files.is_empty() {
+            let collected = collect_dropped_attachments(&dropped_files);
+            if !collected.is_empty() {
+                self.handle_dropped_or_picked_files(collected);
+            }
+        }
 
         // 1. Non-overridable Trusted Shell Bar (Top)
         let mut requested_theme_switch: Option<String> = None;
@@ -356,13 +956,17 @@ impl DesktopAppState {
                     self.trusted_web_url.as_deref(),
                 );
                 if shell_tel.shell_events.stop_clicked {
-                    self.shell_state.emergency_stop_active = !self.shell_state.emergency_stop_active;
-                    self.status_notice = if self.shell_state.emergency_stop_active {
-                        "Local Emergency Stop active — live polling halted (Web approval/stop remains authoritative)"
-                            .to_string()
+                    self.shell_state.emergency_stop_active =
+                        !self.shell_state.emergency_stop_active;
+                    if self.shell_state.emergency_stop_active {
+                        self.bridge.send(BridgeCommand::CloseChannelSse);
+                        self.status_notice =
+                            "Local Emergency Stop active — live polling halted (Web approval/stop remains authoritative)"
+                                .to_string();
                     } else {
-                        "Local Emergency Stop cleared (read-only preview)".to_string()
-                    };
+                        self.status_notice =
+                            "Local Emergency Stop cleared (read-only preview)".to_string();
+                    }
                 }
                 if shell_tel.shell_events.approve_clicked.is_some()
                     || shell_tel.shell_events.reject_clicked.is_some()
@@ -378,8 +982,13 @@ impl DesktopAppState {
                 telemetry.shell = shell_tel;
             });
 
-        // 2. Left Sidebar: Spaces / Chats / Channels / Theme Safe-Start Controls
+        // 2. Left Sidebar: V8 Home / History / Spaces / Channels / Safe-Start Theme
         let pal = self.theme.palette.clone();
+        let safe_start_label = self.safe_start_source_label().to_string();
+        let is_surface_preview = self.center_view == CenterView::SurfacePreview;
+        let mut show_right = self.show_right_panel;
+        let mut pending_nav_intents = Vec::new();
+
         egui::Panel::left("desktop_nav_sidebar")
             .default_size(240.0)
             .frame(
@@ -389,104 +998,24 @@ impl DesktopAppState {
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Spaces V8 (Read-Only)")
-                        .strong()
-                        .size(15.0)
-                        .color(to_color32(pal.text)),
+                let intents = render_left_navigation_sidebar(
+                    ui,
+                    &mut self.core,
+                    &self.theme,
+                    &safe_start_label,
+                    is_surface_preview,
+                    &mut show_right,
+                    &mut self.nav_drafts,
+                    now_ms,
+                    self.is_live_mode,
                 );
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.center_view == CenterView::Messages, "Messages")
-                        .clicked()
-                    {
-                        self.center_view = CenterView::Messages;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.center_view == CenterView::SurfacePreview,
-                            "IR Surface",
-                        )
-                        .clicked()
-                    {
-                        self.center_view = CenterView::SurfacePreview;
-                    }
-                });
-                ui.checkbox(&mut self.show_right_panel, "Activity & Studio");
-                ui.separator();
-
-                ui.label(
-                    RichText::new("Personal Chats")
-                        .size(12.0)
-                        .strong()
-                        .color(to_color32(pal.muted)),
-                );
-                for ch in &self.chats {
-                    ui.label(
-                        RichText::new(format!("{} {}", ch.icon.as_deref().unwrap_or("💬"), ch.title))
-                            .size(12.5)
-                            .color(to_color32(pal.text)),
-                    );
-                }
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Spaces & Channels")
-                        .size(12.0)
-                        .strong()
-                        .color(to_color32(pal.muted)),
-                );
-                for sp in &self.spaces {
-                    let selected = self.selected_space_id.as_deref() == Some(sp.id.as_str());
-                    if ui
-                        .selectable_label(
-                            selected,
-                            format!("{} {}", sp.icon.as_deref().unwrap_or("📁"), sp.name),
-                        )
-                        .clicked()
-                    {
-                        self.selected_space_id = Some(sp.id.clone());
-                    }
-                }
-                for ch in &self.channels {
-                    let selected = self.selected_channel_id.as_deref() == Some(ch.id.as_str());
-                    if ui
-                        .selectable_label(selected, format!("# {}", ch.name))
-                        .clicked()
-                    {
-                        self.selected_channel_id = Some(ch.id.clone());
-                    }
-                }
-
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "Theme Safe-Start: {} ({})",
-                        self.theme.id,
-                        self.safe_start_source_label()
-                    ))
-                    .size(11.5)
-                    .color(to_color32(pal.muted)),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for id in [
-                        "builtin.dark",
-                        "builtin.light",
-                        "builtin.oled",
-                        "builtin.high_contrast",
-                    ] {
-                        let short = id.strip_prefix("builtin.").unwrap_or(id);
-                        if ui.small_button(short).clicked() {
-                            requested_theme_switch = Some(id.to_string());
-                        }
-                    }
-                });
+                pending_nav_intents.extend(intents);
             });
+        self.show_right_panel = show_right;
 
-        // 3. Optional Right Panel: Read-Only Activity & Studio/Safe-Start Inspector
+        // 3. Optional Right Panel: Activity / Threads / Notes / Studio
         if self.show_right_panel {
+            let quarantined_count = self.safe_start_outcome.quarantined_themes.len();
             egui::Panel::right("desktop_activity_panel")
                 .default_size(280.0)
                 .frame(
@@ -496,71 +1025,22 @@ impl DesktopAppState {
                         .inner_margin(Margin::same(10)),
                 )
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Activity Projection (Read-Only)")
-                            .strong()
-                            .size(14.0)
-                            .color(to_color32(pal.text)),
+                    let intents = render_right_contextual_panel(
+                        ui,
+                        &mut self.core,
+                        &self.theme,
+                        &self.activity,
+                        &self.studio,
+                        quarantined_count,
+                        &mut self.nav_drafts,
+                        self.is_live_mode,
                     );
-                    let bc = &self.activity.badge_counts;
-                    ui.label(
-                        RichText::new(format!(
-                            "Approvals: {} | Running: {} | Watches: {}",
-                            bc.pending_approvals, bc.running_runs, bc.active_watches
-                        ))
-                        .size(12.0)
-                        .color(to_color32(pal.info)),
-                    );
-                    ui.add_space(4.0);
-                    for item in self.activity.items.iter().take(10) {
-                        Frame::new()
-                            .fill(to_color32(pal.elevated))
-                            .stroke(Stroke::new(1.0, to_color32(pal.border)))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("[{}] {}", item.kind, item.title))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(to_color32(pal.text)),
-                                );
-                                ui.label(
-                                    RichText::new(format!("status: {}", item.status))
-                                        .size(11.0)
-                                        .color(to_color32(pal.muted)),
-                                );
-                            });
-                        ui.add_space(4.0);
-                    }
-
-                    ui.separator();
-                    ui.label(
-                        RichText::new("Studio & Quarantine")
-                            .strong()
-                            .size(13.0)
-                            .color(to_color32(pal.text)),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "revocationEpoch: {} | wasmEnabled: {}",
-                            self.studio.revocation_epoch, self.studio.policy.wasm_enabled
-                        ))
-                        .size(11.5)
-                        .color(to_color32(pal.muted)),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Quarantined themes: {}",
-                            self.safe_start_outcome.quarantined_themes.len()
-                        ))
-                        .size(11.5)
-                        .color(to_color32(pal.warning)),
-                    );
+                    pending_nav_intents.extend(intents);
                 });
         }
 
-        // 4. Central Panel: Virtualized Message List or Canonical IR v1 Surface Preview
+        // 4. Central Panel: V8 Home / Virtualized Chat / IR Surface Preview
+        let mut pending_chat_intents = Vec::new();
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -579,113 +1059,27 @@ impl DesktopAppState {
 
                 match self.center_view {
                     CenterView::Messages => {
-                        let content_w = ui.available_width().max(240.0);
-                        let viewport_h = ui.available_height().max(200.0);
-                        self.last_content_w = content_w;
-                        self.last_viewport_h = viewport_h;
-                        telemetry.scroll_content_w = content_w;
-                        telemetry.scroll_viewport_h = viewport_h;
-
-                        self.virtualizer.sync_messages(&self.messages, content_w);
-                        let total_h = self.virtualizer.total_height();
-
-                        let mut scroll = ScrollArea::vertical()
-                            .id_salt("desktop_msg_scroll")
-                            .auto_shrink([false, false]);
-                        if let Some(y) = self.program_scroll_y.take() {
-                            scroll = scroll.vertical_scroll_offset(y);
-                        }
-
-                        let mut rendered_count = 0usize;
-                        let mut measured_updates: Vec<(usize, f32)> = Vec::new();
-
-                        scroll.show_viewport(ui, |ui, viewport| {
-                            ui.set_min_width(content_w);
-                            ui.set_min_height(total_h.max(viewport.height()));
-
-                            let range = self.virtualizer.visible_range(
-                                viewport.min.y,
-                                viewport.height(),
-                                3,
-                            );
-                            rendered_count = range.len();
-
-                            if range.start < self.messages.len() {
-                                let top_pad = self.virtualizer.item_top(range.start);
-                                if top_pad > 0.0 {
-                                    ui.add_space(top_pad);
-                                }
-
-                                for idx in range.clone() {
-                                    let msg = &self.messages[idx];
-                                    let card_resp = Frame::new()
-                                        .fill(to_color32(pal.surface))
-                                        .stroke(Stroke::new(1.0, to_color32(pal.border)))
-                                        .corner_radius(CornerRadius::same(
-                                            self.theme.radii.card as u8,
-                                        ))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({})",
-                                                    msg.role, msg.id
-                                                ))
-                                                .size(11.5)
-                                                .strong()
-                                                .color(to_color32(pal.accent)),
-                                            );
-                                            ui.label(
-                                                RichText::new(&msg.content)
-                                                    .size(
-                                                        self.theme.typography.base_font_size_px
-                                                            as f32,
-                                                    )
-                                                    .color(to_color32(pal.text)),
-                                            );
-                                            if let Some(raw_surf) = &msg.ui_surface {
-                                                ui.add_space(6.0);
-                                                let val = validate_surface_value(raw_surf);
-                                                let out = SurfaceRenderer::render_or_fallback(
-                                                    ui,
-                                                    &val,
-                                                    Some("Surface fallback"),
-                                                    &self.theme,
-                                                    &mut self.surface_state,
-                                                );
-                                                if !out.emitted_intents.is_empty() {
-                                                    self.recorded_read_only_intents
-                                                        .extend(out.emitted_intents.clone());
-                                                    self.status_notice =
-                                                        "Read-only preview: surface action intent captured locally (no server write)"
-                                                            .to_string();
-                                                }
-                                                telemetry.rendered_surface_outputs.push(out);
-                                            }
-                                        });
-                                    let h = card_resp.response.rect.height();
-                                    measured_updates.push((idx, h));
-                                    ui.add_space(self.virtualizer.item_spacing);
-                                }
-
-                                let last_bottom = if let Some(last_idx) = range.end.checked_sub(1) {
-                                    self.virtualizer.item_top(last_idx)
-                                        + self.virtualizer.item_height(last_idx)
-                                        + self.virtualizer.item_spacing
-                                } else {
-                                    0.0
-                                };
-                                let bottom_pad = (total_h - last_bottom).max(0.0);
-                                if bottom_pad > 0.0 {
-                                    ui.add_space(bottom_pad);
-                                }
-                            }
-                        });
-
-                        for (idx, h) in measured_updates {
-                            self.virtualizer.record_measured_height(idx, h, content_w);
-                        }
-                        telemetry.visible_message_count = rendered_count;
+                        let (chat_tel, intents) = render_chat_center_panel(
+                            ui,
+                            &mut self.core,
+                            &self.messages,
+                            &mut self.virtualizer,
+                            &mut self.surface_state,
+                            &self.theme,
+                            &self.ime,
+                            &mut self.chat_ui,
+                            &mut self.program_scroll_y,
+                            self.is_live_mode,
+                            now_ms,
+                            &mut self.status_notice,
+                        );
+                        self.last_content_w = chat_tel.scroll_content_w;
+                        self.last_viewport_h = chat_tel.scroll_viewport_h;
+                        telemetry.scroll_content_w = chat_tel.scroll_content_w;
+                        telemetry.scroll_viewport_h = chat_tel.scroll_viewport_h;
+                        telemetry.visible_message_count = chat_tel.visible_message_count;
+                        telemetry.rendered_surface_outputs = chat_tel.rendered_surface_outputs;
+                        pending_chat_intents = intents;
                     }
                     CenterView::SurfacePreview => {
                         ScrollArea::vertical().show(ui, |ui| {
@@ -707,25 +1101,273 @@ impl DesktopAppState {
                         });
                     }
                 }
-
-                // Read-only composer posture notice (no write dispatch from experimental desktop)
-                ui.add_space(4.0);
-                Frame::new()
-                    .fill(to_color32(pal.elevated))
-                    .stroke(Stroke::new(1.0, to_color32(pal.border)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Read-Only Projection Mode — Message sending & tool approvals are handled in Trusted Web UI.")
-                                    .size(11.5)
-                                    .color(to_color32(pal.muted)),
-                            );
-                            if ui.add_enabled(false, egui::Button::new(RichText::new("Send (Web Only)").size(11.5)).min_size(Vec2::new(96.0, 24.0))).clicked() {}
-                        });
-                    });
             });
+
+        // 5. 200ms Hover / Tap History Overlay Window
+        let overlay_intents = render_history_overlay(
+            &ctx,
+            &mut self.core,
+            &self.theme,
+            &mut self.nav_drafts,
+            self.is_live_mode,
+        );
+        pending_nav_intents.extend(overlay_intents);
+
+        // Apply Navigation & Chat Intents
+        for intent in pending_nav_intents {
+            match intent {
+                NavUiIntent::CoreAction(action) => {
+                    if let Action::SelectSpace { ref space_id } = action {
+                        self.selected_space_id = Some(space_id.clone());
+                        if self.is_live_mode {
+                            self.bridge.send(BridgeCommand::ListSpaceChannels {
+                                session_epoch: self.core.session.scope.session_epoch,
+                                space_id: space_id.clone(),
+                            });
+                        }
+                    }
+                    if let Action::SelectChannel {
+                        ref space_id,
+                        ref channel_id,
+                    } = action
+                    {
+                        self.selected_space_id = Some(space_id.clone());
+                        self.selected_channel_id = Some(channel_id.clone());
+                    }
+                    self.dispatch_core_action(action);
+                    self.sync_messages_from_core();
+                }
+                NavUiIntent::SwitchCenterToMessages => self.center_view = CenterView::Messages,
+                NavUiIntent::SwitchCenterToSurfacePreview => {
+                    self.center_view = CenterView::SurfacePreview;
+                }
+                NavUiIntent::ToggleRightPanelVisibility(vis) => self.show_right_panel = vis,
+                NavUiIntent::RequestThemeSwitch(id) => requested_theme_switch = Some(id),
+                NavUiIntent::CreateSpace { name } => {
+                    self.bridge.send(BridgeCommand::CreateSpace {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        name,
+                        description: None,
+                    });
+                }
+                NavUiIntent::CreateChannel { space_id, name } => {
+                    self.bridge.send(BridgeCommand::CreateSpaceChannel {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        space_id,
+                        name,
+                        description: None,
+                    });
+                }
+                NavUiIntent::UpdateChat {
+                    chat_id,
+                    title,
+                    pinned,
+                    archived,
+                } => {
+                    self.bridge.send(BridgeCommand::UpdatePersonalChat {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        chat_id,
+                        title,
+                        pinned,
+                        archived,
+                    });
+                }
+                NavUiIntent::DeleteChat { chat_id } => {
+                    self.bridge.send(BridgeCommand::DeletePersonalChat {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        chat_id,
+                    });
+                }
+                NavUiIntent::UpdateSpace {
+                    space_id,
+                    name,
+                    pinned,
+                    archived,
+                } => {
+                    self.bridge.send(BridgeCommand::UpdateSpace {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        space_id,
+                        name,
+                        pinned,
+                        archived,
+                    });
+                }
+                NavUiIntent::DeleteSpace { space_id } => {
+                    self.bridge.send(BridgeCommand::DeleteSpace {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        space_id,
+                    });
+                }
+                NavUiIntent::UpdateChannel {
+                    space_id,
+                    channel_id,
+                    pinned,
+                    archived,
+                } => {
+                    self.bridge.send(BridgeCommand::UpdateChannel {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        space_id,
+                        channel_id,
+                        name: None,
+                        pinned,
+                        archived,
+                    });
+                }
+                NavUiIntent::DeleteChannel {
+                    space_id,
+                    channel_id,
+                } => {
+                    self.bridge.send(BridgeCommand::DeleteChannel {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        space_id,
+                        channel_id,
+                    });
+                }
+                NavUiIntent::LoadThreads { channel_id } => {
+                    if self.is_live_mode {
+                        self.bridge.send(BridgeCommand::ListChannelThreads {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            channel_id,
+                        });
+                    }
+                }
+                NavUiIntent::CreateThread {
+                    channel_id,
+                    title,
+                    root_message_id,
+                } => {
+                    if self.is_live_mode {
+                        self.bridge.send(BridgeCommand::CreateThread {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            channel_id,
+                            title,
+                            root_message_id,
+                        });
+                    }
+                }
+                NavUiIntent::SelectThread { thread_id } => {
+                    self.core.chat.thread_id = thread_id.clone();
+                    if self.is_live_mode
+                        && let Some(ch_id) = self.core.chat.channel_id.clone()
+                    {
+                        self.bridge.send(BridgeCommand::FetchChannelMessagesPage {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            channel_id: ch_id,
+                            thread_id,
+                            before: None,
+                            after: None,
+                            limit: Some(50),
+                            preserve_older: false,
+                        });
+                    }
+                }
+                NavUiIntent::LoadNotes {
+                    scope_kind,
+                    scope_id,
+                } => {
+                    if self.is_live_mode {
+                        self.bridge.send(BridgeCommand::ListNotes {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            scope_kind,
+                            scope_id,
+                        });
+                    }
+                }
+                NavUiIntent::CreateNote {
+                    scope_kind,
+                    scope_id,
+                    title,
+                    body,
+                } => {
+                    if self.is_live_mode {
+                        self.bridge.send(BridgeCommand::CreateNote {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            scope_kind,
+                            scope_id,
+                            title,
+                            body,
+                        });
+                    }
+                }
+            }
+        }
+
+        for intent in pending_chat_intents {
+            match intent {
+                ChatUiIntent::CoreAction(action) => {
+                    let should_persist = matches!(action, Action::SelectModel { .. });
+                    self.dispatch_core_action(action);
+                    self.sync_messages_from_core();
+                    if should_persist {
+                        self.persist_ui_state();
+                    }
+                }
+                ChatUiIntent::SubmitDraft => {
+                    let op_id = self.next_logical_op_id("msg");
+                    self.dispatch_core_action(Action::SubmitDraft {
+                        logical_op_id: op_id,
+                        now_ms,
+                    });
+                }
+                ChatUiIntent::LoadOlderMessages => {
+                    if self.is_live_mode
+                        && let Some(ch_id) = self.core.chat.channel_id.clone()
+                    {
+                        self.core.chat.cursor.loading_before = true;
+                        self.bridge.send(BridgeCommand::FetchChannelMessagesPage {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            channel_id: ch_id,
+                            thread_id: self.core.chat.thread_id.clone(),
+                            before: self.core.chat.cursor.before.clone(),
+                            after: None,
+                            limit: Some(50),
+                            preserve_older: true,
+                        });
+                    }
+                }
+                ChatUiIntent::UploadDroppedFiles(files) => {
+                    self.handle_dropped_or_picked_files(files);
+                }
+                ChatUiIntent::BranchThread {
+                    channel_id,
+                    root_message_id,
+                    title,
+                } => {
+                    self.show_right_panel = true;
+                    if self.is_live_mode {
+                        self.bridge.send(BridgeCommand::CreateThread {
+                            session_epoch: self.core.session.scope.session_epoch,
+                            channel_id,
+                            title: if title.is_empty() {
+                                "Thread".to_string()
+                            } else {
+                                title
+                            },
+                            root_message_id: Some(root_message_id),
+                        });
+                    }
+                }
+                ChatUiIntent::LoginWithServerAndToken { server_url, token } => {
+                    self.active_server_url = Some(server_url.clone());
+                    self.last_bearer_token = Some(token.clone());
+                    self.trusted_web_url = OriginConfig::parse(&server_url)
+                        .ok()
+                        .map(|o| format!("{}{}", o.origin(), o.full_path("/activity")));
+                    self.live_sync_pending = true;
+                    self.bridge.send(BridgeCommand::Login {
+                        session_epoch: self.core.session.scope.session_epoch,
+                        server_url,
+                        token,
+                        ttl_seconds: None,
+                    });
+                    self.chat_ui.login_token.clear();
+                    self.status_notice = "Signing in...".to_string();
+                }
+                ChatUiIntent::SurfaceIntentsCaptured(captured) => {
+                    self.recorded_read_only_intents.extend(captured);
+                }
+            }
+        }
 
         if let Some(id) = requested_theme_switch {
             self.switch_builtin_theme(&ctx, &id);
@@ -761,81 +1403,4 @@ fn derive_pending_approval(activity: &ActivityResponseDto) -> Option<PendingAppr
                 .unwrap_or_else(|| "approval".to_string()),
             summary: format!("{} [Open Trusted Web UI to decide]", it.title),
         })
-}
-
-enum LiveSyncFailure {
-    Unauthenticated(String),
-    Transport(TransportError),
-}
-
-impl From<TransportError> for LiveSyncFailure {
-    fn from(value: TransportError) -> Self {
-        Self::Transport(value)
-    }
-}
-
-fn try_live_sync(
-    url: &str,
-    bearer: Option<String>,
-    cookie: Option<String>,
-    csrf: Option<String>,
-) -> Result<LiveSyncSnapshot, LiveSyncFailure> {
-    let creds = if let Some(tok) = bearer {
-        AuthCredentials::bearer(tok)?
-    } else if let Some(ck) = cookie {
-        AuthCredentials::session_cookie(ck, csrf)?
-    } else {
-        AuthCredentials::None
-    };
-
-    let client = ReadOnlyUiClient::from_origin(url, creds)?;
-    let sess = client.get_auth_session()?;
-    if !sess.authenticated {
-        return Err(LiveSyncFailure::Unauthenticated(
-            "Session is not authenticated (authenticated=false)".to_string(),
-        ));
-    }
-    let auth_label = format!(
-        "{} ({})",
-        sess.user_id.unwrap_or_else(|| "user".into()),
-        sess.auth_mode.unwrap_or_else(|| "session".into())
-    );
-
-    let chats = client.list_chats()?;
-    let spaces = client.list_spaces()?;
-    let channels = if let Some(sp) = spaces.first() {
-        client.list_space_channels(&sp.id)?
-    } else {
-        Vec::new()
-    };
-    let messages = if let Some(ch) = channels.first() {
-        client.list_channel_messages(&ch.id, Some(100))?
-    } else {
-        Vec::new()
-    };
-    let activity = client.get_activity(Some("all"), Some(50))?;
-    let studio = client.get_studio_state()?;
-
-    Ok(LiveSyncSnapshot {
-        auth_label,
-        chats,
-        spaces,
-        channels,
-        messages,
-        activity,
-        studio,
-    })
-}
-
-fn perform_live_sync(
-    url: &str,
-    bearer: Option<String>,
-    cookie: Option<String>,
-    csrf: Option<String>,
-) -> LiveSyncResult {
-    match try_live_sync(url, bearer, cookie, csrf) {
-        Ok(snap) => LiveSyncResult::Ok(Box::new(snap)),
-        Err(LiveSyncFailure::Unauthenticated(reason)) => LiveSyncResult::Unauthenticated(reason),
-        Err(LiveSyncFailure::Transport(e)) => LiveSyncResult::Err(e.to_string()),
-    }
 }

@@ -1,6 +1,10 @@
 pub mod bench;
+pub mod chat_view;
 pub mod cli;
 pub mod fonts;
+pub mod ime_clipboard;
+pub mod navigation_view;
+pub mod product_bridge;
 pub mod sample_data;
 pub mod shell;
 pub mod state;

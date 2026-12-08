@@ -8,7 +8,8 @@ license.workspace = true
 client-ui-model = { path = "../client-ui-model" }
 client-theme = { path = "../client-theme" }
 client-render-egui = { path = "../client-render-egui" }
-client-transport = { path = "../client-transport" }
+client-transport = { path = "../client-transport", features = ["allow-loopback-http"] }
+client-core = { path = "../client-core" }
 egui.workspace = true
 eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
@@ -19,3 +20,8 @@ eframe = { version = "0.38.0", default-features = false, features = [
 ] }
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+default = []
+allow-loopback-http = ["client-transport/allow-loopback-http"]
+

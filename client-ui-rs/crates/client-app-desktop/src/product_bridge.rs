@@ -1,0 +1,1642 @@
+use client_core::{
+    Action, ActivityBadgeCounts as CoreActivityBadgeCounts, ActivityItem, ActivityItemKind,
+    AuthMode, ChatMessage, ChannelSummary, DeliveryStatus,
+    KeysetPageInfo, MessageRole, NoteSummary, PersonalChatSummary,
+    SecretString as CoreSecretString, SpaceSummary, SseEventKind, SseIncomingEvent, ThreadSummary,
+};
+use client_transport::{
+    ActivityItemDto, ActivityResponseDto, AttachmentUploadCompleteResponse, AuthCredentials,
+    ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
+    CreateSpaceRequest, CreateThreadRequest, DurableSseState, LoginRequestDto, MessageDto,
+    MessagePageDto, MessagePageInfoDto, MessagePageQuery, NoteDto, PersonalChatDto, ProductClient,
+    ProductClientConfig, ProductOrigin, SendMessageRequest, SendMessageResponse, SpaceDto,
+    SseReconnectPolicy, StudioStateDto, ThreadDto, TransportError, UpdateChannelRequest,
+    UpdatePersonalChatRequest, UpdateSpaceRequest,
+};
+use client_ui_model::validate_surface_value;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
+use std::thread::{self, JoinHandle};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedDesktopUiState {
+    pub server_url: Option<String>,
+    pub selected_space_id: Option<String>,
+    pub selected_channel_id: Option<String>,
+    pub selected_model: Option<String>,
+}
+
+pub fn load_persisted_ui_state(dir: &Path) -> PersistedDesktopUiState {
+    let path = dir.join("desktop_ui_state.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_persisted_ui_state(dir: &Path, state: &PersistedDesktopUiState) {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("desktop_ui_state.json");
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BridgeCommand {
+    ConnectAndSync {
+        session_epoch: u64,
+        server_url: String,
+        bearer_token: Option<String>,
+        cookie: Option<String>,
+        csrf_token: Option<String>,
+    },
+    Login {
+        session_epoch: u64,
+        server_url: String,
+        token: String,
+        ttl_seconds: Option<u64>,
+    },
+    ListSpaces {
+        session_epoch: u64,
+    },
+    CreateSpace {
+        session_epoch: u64,
+        name: String,
+        description: Option<String>,
+    },
+    UpdateSpace {
+        session_epoch: u64,
+        space_id: String,
+        name: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    DeleteSpace {
+        session_epoch: u64,
+        space_id: String,
+    },
+    ListSpaceChannels {
+        session_epoch: u64,
+        space_id: String,
+    },
+    CreateSpaceChannel {
+        session_epoch: u64,
+        space_id: String,
+        name: String,
+        description: Option<String>,
+    },
+    UpdateChannel {
+        session_epoch: u64,
+        space_id: String,
+        channel_id: String,
+        name: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    DeleteChannel {
+        session_epoch: u64,
+        space_id: String,
+        channel_id: String,
+    },
+    CreatePersonalChat {
+        session_epoch: u64,
+        title: String,
+    },
+    UpdatePersonalChat {
+        session_epoch: u64,
+        chat_id: String,
+        title: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    DeletePersonalChat {
+        session_epoch: u64,
+        chat_id: String,
+    },
+    FetchChannelMessagesPage {
+        session_epoch: u64,
+        channel_id: String,
+        thread_id: Option<String>,
+        before: Option<String>,
+        after: Option<String>,
+        limit: Option<usize>,
+        preserve_older: bool,
+    },
+    SendChannelMessage {
+        session_epoch: u64,
+        channel_id: String,
+        thread_id: Option<String>,
+        content: String,
+        model: Option<String>,
+        artifact_ids: Vec<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    CreatePersonalChatAndPostMessage {
+        session_epoch: u64,
+        chat_id: String,
+        channel_id: String,
+        content: String,
+        model: Option<String>,
+        artifact_ids: Vec<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
+    OpenChannelSse {
+        session_epoch: u64,
+        channel_id: String,
+        thread_id: Option<String>,
+        last_event_id: Option<String>,
+        revocation_epoch: u64,
+    },
+    CloseChannelSse,
+    UploadAttachment {
+        session_epoch: u64,
+        local_id: String,
+        file_name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+        idempotency_key: String,
+    },
+    ListChannelThreads {
+        session_epoch: u64,
+        channel_id: String,
+    },
+    CreateThread {
+        session_epoch: u64,
+        channel_id: String,
+        title: String,
+        root_message_id: Option<String>,
+    },
+    ListNotes {
+        session_epoch: u64,
+        scope_kind: String,
+        scope_id: String,
+    },
+    CreateNote {
+        session_epoch: u64,
+        scope_kind: String,
+        scope_id: String,
+        title: String,
+        body: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSyncPayload {
+    pub auth_label: String,
+    pub user_id: String,
+    pub auth_mode: String,
+    pub workspace_id: String,
+    pub chats: Vec<PersonalChatDto>,
+    pub spaces: Vec<SpaceDto>,
+    pub channels: Vec<ChannelDto>,
+    pub messages: Vec<MessageDto>,
+    pub page_info: MessagePageInfoDto,
+    pub activity: ActivityResponseDto,
+    pub studio: StudioStateDto,
+}
+
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    LiveSyncCompleted {
+        session_epoch: u64,
+        payload: Box<LiveSyncPayload>,
+    },
+    Unauthenticated {
+        session_epoch: u64,
+        reason: String,
+    },
+    Error {
+        session_epoch: u64,
+        context: String,
+        message: String,
+    },
+    SpacesLoaded {
+        session_epoch: u64,
+        spaces: Vec<SpaceDto>,
+    },
+    SpaceCreated {
+        session_epoch: u64,
+        space: SpaceDto,
+        default_channel: Option<ChannelDto>,
+    },
+    ChannelsLoaded {
+        session_epoch: u64,
+        space_id: String,
+        channels: Vec<ChannelDto>,
+    },
+    ChannelCreated {
+        session_epoch: u64,
+        space_id: String,
+        channel: ChannelDto,
+    },
+    PersonalChatsLoaded {
+        session_epoch: u64,
+        chats: Vec<PersonalChatDto>,
+    },
+    PersonalChatCreated {
+        session_epoch: u64,
+        chat: PersonalChatDto,
+    },
+    MessagesPageLoaded {
+        session_epoch: u64,
+        channel_id: String,
+        thread_id: Option<String>,
+        page: MessagePageDto,
+        preserve_older: bool,
+    },
+    MessageSent {
+        session_epoch: u64,
+        channel_id: String,
+        response: SendMessageResponse,
+        logical_op_id: String,
+    },
+    MessageSendFailed {
+        session_epoch: u64,
+        logical_op_id: String,
+        reason: String,
+    },
+    SseEvent {
+        session_epoch: u64,
+        event: SseIncomingEvent,
+    },
+    SseStatus {
+        session_epoch: u64,
+        status_code: u16,
+    },
+    AttachmentUploaded {
+        session_epoch: u64,
+        local_id: String,
+        response: AttachmentUploadCompleteResponse,
+    },
+    AttachmentUploadFailed {
+        session_epoch: u64,
+        local_id: String,
+        reason: String,
+    },
+    ThreadsLoaded {
+        session_epoch: u64,
+        channel_id: String,
+        threads: Vec<ThreadDto>,
+    },
+    ThreadCreated {
+        session_epoch: u64,
+        channel_id: String,
+        thread: ThreadDto,
+    },
+    NotesLoaded {
+        session_epoch: u64,
+        scope_kind: String,
+        scope_id: String,
+        notes: Vec<NoteDto>,
+    },
+    NoteCreated {
+        session_epoch: u64,
+        note: NoteDto,
+    },
+}
+
+impl BridgeEvent {
+    #[must_use]
+    pub fn session_epoch(&self) -> u64 {
+        match self {
+            Self::LiveSyncCompleted { session_epoch, .. }
+            | Self::Unauthenticated { session_epoch, .. }
+            | Self::Error { session_epoch, .. }
+            | Self::SpacesLoaded { session_epoch, .. }
+            | Self::SpaceCreated { session_epoch, .. }
+            | Self::ChannelsLoaded { session_epoch, .. }
+            | Self::ChannelCreated { session_epoch, .. }
+            | Self::PersonalChatsLoaded { session_epoch, .. }
+            | Self::PersonalChatCreated { session_epoch, .. }
+            | Self::MessagesPageLoaded { session_epoch, .. }
+            | Self::MessageSent { session_epoch, .. }
+            | Self::MessageSendFailed { session_epoch, .. }
+            | Self::SseEvent { session_epoch, .. }
+            | Self::SseStatus { session_epoch, .. }
+            | Self::AttachmentUploaded { session_epoch, .. }
+            | Self::AttachmentUploadFailed { session_epoch, .. }
+            | Self::ThreadsLoaded { session_epoch, .. }
+            | Self::ThreadCreated { session_epoch, .. }
+            | Self::NotesLoaded { session_epoch, .. }
+            | Self::NoteCreated { session_epoch, .. } => *session_epoch,
+        }
+    }
+}
+
+/// Returns `true` when an async bridge response belongs to an older/purged `session_epoch`
+/// and must be discarded without mutating application state.
+#[must_use]
+pub fn is_stale_epoch(current_epoch: u64, response_epoch: u64) -> bool {
+    response_epoch != current_epoch
+}
+
+pub struct ProductBridge {
+    cmd_tx: Sender<BridgeCommand>,
+    event_rx: Receiver<BridgeEvent>,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl ProductBridge {
+    pub fn spawn(ctx: egui::Context) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCommand>();
+        let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
+        let worker_handle = thread::spawn(move || {
+            run_worker_loop(cmd_rx, event_tx, ctx);
+        });
+        Self {
+            cmd_tx,
+            event_rx,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    pub fn send(&self, cmd: BridgeCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn try_recv_events(&self) -> Vec<BridgeEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+impl Drop for ProductBridge {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(BridgeCommand::Shutdown);
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn build_product_client(
+    server_url: &str,
+    bearer_token: Option<String>,
+    cookie: Option<String>,
+    csrf_token: Option<String>,
+) -> Result<ProductClient, TransportError> {
+    #[cfg(any(debug_assertions, test, feature = "allow-loopback-http"))]
+    let origin = ProductOrigin::parse_allowing_loopback_http(server_url)?;
+    #[cfg(not(any(debug_assertions, test, feature = "allow-loopback-http")))]
+    let origin = ProductOrigin::parse(server_url)?;
+    let creds = if let Some(tok) = bearer_token.filter(|s| !s.trim().is_empty()) {
+        AuthCredentials::bearer(tok)?
+    } else if let Some(ck) = cookie.filter(|s| !s.trim().is_empty()) {
+        AuthCredentials::session_cookie(ck, csrf_token)?
+    } else {
+        AuthCredentials::None
+    };
+    let config = ProductClientConfig::new(origin, creds);
+    ProductClient::new(config)
+}
+
+fn run_worker_loop(
+    cmd_rx: Receiver<BridgeCommand>,
+    event_tx: Sender<BridgeEvent>,
+    ctx: egui::Context,
+) {
+    let mut client: Option<Arc<ProductClient>> = None;
+    let mut active_sse_cancel: Option<Arc<AtomicBool>> = None;
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            BridgeCommand::Shutdown => {
+                if let Some(cancel) = active_sse_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                break;
+            }
+            BridgeCommand::CloseChannelSse => {
+                if let Some(cancel) = active_sse_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            BridgeCommand::ConnectAndSync {
+                session_epoch,
+                server_url,
+                bearer_token,
+                cookie,
+                csrf_token,
+            } => {
+                match build_product_client(&server_url, bearer_token, cookie, csrf_token) {
+                    Ok(c) => {
+                        let c = Arc::new(c);
+                        let res = perform_full_sync(&c);
+                        match res {
+                            Ok(payload) => {
+                                client = Some(c);
+                                let _ = event_tx.send(BridgeEvent::LiveSyncCompleted {
+                                    session_epoch,
+                                    payload: Box::new(payload),
+                                });
+                            }
+                            Err(SyncFailure::Unauthenticated(reason)) => {
+                                client = Some(c);
+                                let _ = event_tx.send(BridgeEvent::Unauthenticated {
+                                    session_epoch,
+                                    reason,
+                                });
+                            }
+                            Err(SyncFailure::Transport(err)) => {
+                                let _ = event_tx.send(BridgeEvent::Error {
+                                    session_epoch,
+                                    context: "sync".to_string(),
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BridgeEvent::Error {
+                            session_epoch,
+                            context: "connect".to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                ctx.request_repaint();
+            }
+            BridgeCommand::Login {
+                session_epoch,
+                server_url,
+                token,
+                ttl_seconds,
+            } => {
+                match build_product_client(&server_url, None, None, None) {
+                    Ok(c) => {
+                        let c = Arc::new(c);
+                        let req = LoginRequestDto { token, ttl_seconds };
+                        match c.login(&req) {
+                            Ok(_) => match perform_full_sync(&c) {
+                                Ok(payload) => {
+                                    client = Some(c);
+                                    let _ = event_tx.send(BridgeEvent::LiveSyncCompleted {
+                                        session_epoch,
+                                        payload: Box::new(payload),
+                                    });
+                                }
+                                Err(SyncFailure::Unauthenticated(reason)) => {
+                                    let _ = event_tx.send(BridgeEvent::Unauthenticated {
+                                        session_epoch,
+                                        reason,
+                                    });
+                                }
+                                Err(SyncFailure::Transport(err)) => {
+                                    let _ = event_tx.send(BridgeEvent::Error {
+                                        session_epoch,
+                                        context: "login_sync".to_string(),
+                                        message: err.to_string(),
+                                    });
+                                }
+                            },
+                            Err(err) => {
+                                let _ = event_tx.send(BridgeEvent::Unauthenticated {
+                                    session_epoch,
+                                    reason: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(BridgeEvent::Error {
+                            session_epoch,
+                            context: "login".to_string(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                ctx.request_repaint();
+            }
+            BridgeCommand::ListSpaces { session_epoch } => {
+                if let Some(c) = &client {
+                    match c.list_spaces() {
+                        Ok(spaces) => {
+                            let _ = event_tx.send(BridgeEvent::SpacesLoaded {
+                                session_epoch,
+                                spaces,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "list_spaces", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreateSpace {
+                session_epoch,
+                name,
+                description,
+            } => {
+                if let Some(c) = &client {
+                    let req = CreateSpaceRequest {
+                        name,
+                        description,
+                        ..Default::default()
+                    };
+                    match c.create_space(&req) {
+                        Ok(resp) => {
+                            let _ = event_tx.send(BridgeEvent::SpaceCreated {
+                                session_epoch,
+                                space: resp.space,
+                                default_channel: resp.default_channel,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "create_space", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::UpdateSpace {
+                session_epoch,
+                space_id,
+                name,
+                pinned,
+                archived,
+            } => {
+                if let Some(c) = &client {
+                    let req = UpdateSpaceRequest {
+                        name,
+                        pinned,
+                        archived,
+                        ..Default::default()
+                    };
+                    if let Err(e) = c.update_space(&space_id, &req) {
+                        send_err(&event_tx, session_epoch, "update_space", e);
+                    } else if let Ok(spaces) = c.list_spaces() {
+                        let _ = event_tx.send(BridgeEvent::SpacesLoaded {
+                            session_epoch,
+                            spaces,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::DeleteSpace {
+                session_epoch,
+                space_id,
+            } => {
+                if let Some(c) = &client {
+                    if let Err(e) = c.delete_space(&space_id) {
+                        send_err(&event_tx, session_epoch, "delete_space", e);
+                    } else if let Ok(spaces) = c.list_spaces() {
+                        let _ = event_tx.send(BridgeEvent::SpacesLoaded {
+                            session_epoch,
+                            spaces,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ListSpaceChannels {
+                session_epoch,
+                space_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.list_space_channels(&space_id) {
+                        Ok(channels) => {
+                            let _ = event_tx.send(BridgeEvent::ChannelsLoaded {
+                                session_epoch,
+                                space_id,
+                                channels,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "list_space_channels", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreateSpaceChannel {
+                session_epoch,
+                space_id,
+                name,
+                description,
+            } => {
+                if let Some(c) = &client {
+                    let req = CreateChannelRequest {
+                        name,
+                        kind: Some("text".to_string()),
+                        description,
+                    };
+                    match c.create_space_channel(&space_id, &req) {
+                        Ok(channel) => {
+                            let _ = event_tx.send(BridgeEvent::ChannelCreated {
+                                session_epoch,
+                                space_id,
+                                channel,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "create_space_channel", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::UpdateChannel {
+                session_epoch,
+                space_id,
+                channel_id,
+                name,
+                pinned,
+                archived,
+            } => {
+                if let Some(c) = &client {
+                    let req = UpdateChannelRequest {
+                        name,
+                        pinned,
+                        archived,
+                        ..Default::default()
+                    };
+                    if let Err(e) = c.update_channel(&channel_id, &req) {
+                        send_err(&event_tx, session_epoch, "update_channel", e);
+                    } else if let Ok(channels) = c.list_space_channels(&space_id) {
+                        let _ = event_tx.send(BridgeEvent::ChannelsLoaded {
+                            session_epoch,
+                            space_id,
+                            channels,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::DeleteChannel {
+                session_epoch,
+                space_id,
+                channel_id,
+            } => {
+                if let Some(c) = &client {
+                    if let Err(e) = c.delete_channel(&channel_id) {
+                        send_err(&event_tx, session_epoch, "delete_channel", e);
+                    } else if let Ok(channels) = c.list_space_channels(&space_id) {
+                        let _ = event_tx.send(BridgeEvent::ChannelsLoaded {
+                            session_epoch,
+                            space_id,
+                            channels,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreatePersonalChat {
+                session_epoch,
+                title,
+            } => {
+                if let Some(c) = &client {
+                    let req = CreatePersonalChatRequest {
+                        title,
+                        ..Default::default()
+                    };
+                    match c.create_chat(&req) {
+                        Ok(chat) => {
+                            let _ = event_tx.send(BridgeEvent::PersonalChatCreated {
+                                session_epoch,
+                                chat,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "create_chat", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::UpdatePersonalChat {
+                session_epoch,
+                chat_id,
+                title,
+                pinned,
+                archived,
+            } => {
+                if let Some(c) = &client {
+                    let req = UpdatePersonalChatRequest {
+                        title,
+                        pinned,
+                        archived,
+                        ..Default::default()
+                    };
+                    if let Err(e) = c.update_chat(&chat_id, &req) {
+                        send_err(&event_tx, session_epoch, "update_chat", e);
+                    } else if let Ok(chats) = c.list_chats() {
+                        let _ = event_tx.send(BridgeEvent::PersonalChatsLoaded {
+                            session_epoch,
+                            chats,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::DeletePersonalChat {
+                session_epoch,
+                chat_id,
+            } => {
+                if let Some(c) = &client {
+                    if let Err(e) = c.delete_chat(&chat_id) {
+                        send_err(&event_tx, session_epoch, "delete_chat", e);
+                    } else if let Ok(chats) = c.list_chats() {
+                        let _ = event_tx.send(BridgeEvent::PersonalChatsLoaded {
+                            session_epoch,
+                            chats,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::FetchChannelMessagesPage {
+                session_epoch,
+                channel_id,
+                thread_id,
+                before,
+                after,
+                limit,
+                preserve_older,
+            } => {
+                if let Some(c) = &client {
+                    let query = MessagePageQuery {
+                        before,
+                        after,
+                        limit: limit.or(Some(50)),
+                    };
+                    let res = if let Some(tid) = &thread_id {
+                        c.list_thread_messages_page(tid, &query)
+                    } else {
+                        c.list_channel_messages_page(&channel_id, &query)
+                    };
+                    match res {
+                        Ok(page) => {
+                            let _ = event_tx.send(BridgeEvent::MessagesPageLoaded {
+                                session_epoch,
+                                channel_id,
+                                thread_id,
+                                page,
+                                preserve_older,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "list_messages_page", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::SendChannelMessage {
+                session_epoch,
+                channel_id,
+                thread_id,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if let Some(c) = &client {
+                    let req = SendMessageRequest {
+                        content,
+                        model,
+                        artifact_ids,
+                        idempotency_key: Some(idempotency_key),
+                        dispatch_task: Some(true),
+                        reply_to_message_id: None,
+                    };
+                    let res = if let Some(tid) = &thread_id {
+                        c.send_thread_message(tid, &req)
+                    } else {
+                        c.send_channel_message(&channel_id, &req)
+                    };
+                    match res {
+                        Ok(response) => {
+                            let _ = event_tx.send(BridgeEvent::MessageSent {
+                                session_epoch,
+                                channel_id,
+                                response,
+                                logical_op_id,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::MessageSendFailed {
+                                session_epoch,
+                                logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreatePersonalChatAndPostMessage {
+                session_epoch,
+                chat_id: _,
+                channel_id: _,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if let Some(c) = &client {
+                    let title: String = content.chars().take(48).collect();
+                    let chat_req = CreatePersonalChatRequest {
+                        title: if title.is_empty() {
+                            "New Chat".to_string()
+                        } else {
+                            title
+                        },
+                        ..Default::default()
+                    };
+                    match c.create_chat(&chat_req) {
+                        Ok(chat) => {
+                            let target_channel_id = chat
+                                .default_channel_id
+                                .clone()
+                                .unwrap_or_else(|| chat.id.clone());
+                            let _ = event_tx.send(BridgeEvent::PersonalChatCreated {
+                                session_epoch,
+                                chat,
+                            });
+                            let msg_req = SendMessageRequest {
+                                content,
+                                model,
+                                artifact_ids,
+                                idempotency_key: Some(idempotency_key),
+                                dispatch_task: Some(true),
+                                reply_to_message_id: None,
+                            };
+                            match c.send_channel_message(&target_channel_id, &msg_req) {
+                                Ok(response) => {
+                                    let _ = event_tx.send(BridgeEvent::MessageSent {
+                                        session_epoch,
+                                        channel_id: target_channel_id,
+                                        response,
+                                        logical_op_id,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(BridgeEvent::MessageSendFailed {
+                                        session_epoch,
+                                        logical_op_id,
+                                        reason: e.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::MessageSendFailed {
+                                session_epoch,
+                                logical_op_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::OpenChannelSse {
+                session_epoch,
+                channel_id,
+                thread_id,
+                last_event_id,
+                revocation_epoch,
+            } => {
+                if let Some(prev) = active_sse_cancel.take() {
+                    prev.store(true, Ordering::SeqCst);
+                }
+                if let Some(c) = &client {
+                    let c_clone = Arc::clone(c);
+                    let mut durable = DurableSseState::new(
+                        revocation_epoch,
+                        SseReconnectPolicy::default(),
+                    );
+                    if let Some(id) = last_event_id {
+                        durable = durable.with_cursor(id);
+                    }
+                    let cancel = durable.cancel_handle();
+                    active_sse_cancel = Some(Arc::clone(&cancel));
+                    let tx = event_tx.clone();
+                    let ctx_clone = ctx.clone();
+
+                    thread::spawn(move || {
+                        match c_clone.open_channel_sse(
+                            &channel_id,
+                            thread_id.as_deref(),
+                            None,
+                            durable,
+                        ) {
+                            Ok(mut stream) => {
+                                while !cancel.load(Ordering::SeqCst) {
+                                    match stream.next_frame() {
+                                        Ok(Some(frame)) => {
+                                            if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
+                                                && let Some(incoming) =
+                                                    chat_sse_to_incoming_event(frame.id, parsed)
+                                            {
+                                                let _ = tx.send(BridgeEvent::SseEvent {
+                                                    session_epoch,
+                                                    event: incoming,
+                                                });
+                                                ctx_clone.request_repaint();
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            Err(TransportError::CursorExpired410 { .. }) => {
+                                let _ = tx.send(BridgeEvent::SseStatus {
+                                    session_epoch,
+                                    status_code: 410,
+                                });
+                                ctx_clone.request_repaint();
+                            }
+                            Err(TransportError::HttpStatus { status, .. }) => {
+                                let _ = tx.send(BridgeEvent::SseStatus {
+                                    session_epoch,
+                                    status_code: status,
+                                });
+                                ctx_clone.request_repaint();
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                }
+            }
+            BridgeCommand::UploadAttachment {
+                session_epoch,
+                local_id,
+                file_name,
+                media_type,
+                bytes,
+                idempotency_key,
+            } => {
+                if let Some(c) = &client {
+                    match c.upload_attachment_bytes(
+                        &file_name,
+                        &media_type,
+                        &bytes,
+                        &idempotency_key,
+                    ) {
+                        Ok(response) => {
+                            let _ = event_tx.send(BridgeEvent::AttachmentUploaded {
+                                session_epoch,
+                                local_id,
+                                response,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::AttachmentUploadFailed {
+                                session_epoch,
+                                local_id,
+                                reason: e.to_string(),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ListChannelThreads {
+                session_epoch,
+                channel_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.list_channel_threads(&channel_id) {
+                        Ok(threads) => {
+                            let _ = event_tx.send(BridgeEvent::ThreadsLoaded {
+                                session_epoch,
+                                channel_id,
+                                threads,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "list_threads", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreateThread {
+                session_epoch,
+                channel_id,
+                title,
+                root_message_id,
+            } => {
+                if let Some(c) = &client {
+                    let req = CreateThreadRequest {
+                        title,
+                        root_message_id,
+                    };
+                    match c.create_thread(&channel_id, &req) {
+                        Ok(thread) => {
+                            let _ = event_tx.send(BridgeEvent::ThreadCreated {
+                                session_epoch,
+                                channel_id,
+                                thread,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "create_thread", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ListNotes {
+                session_epoch,
+                scope_kind,
+                scope_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.list_notes(&scope_kind, &scope_id) {
+                        Ok(notes) => {
+                            let _ = event_tx.send(BridgeEvent::NotesLoaded {
+                                session_epoch,
+                                scope_kind,
+                                scope_id,
+                                notes,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "list_notes", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreateNote {
+                session_epoch,
+                scope_kind,
+                scope_id,
+                title,
+                body,
+            } => {
+                if let Some(c) = &client {
+                    let req = CreateNoteRequest {
+                        scope_kind,
+                        scope_id,
+                        title,
+                        body,
+                    };
+                    match c.create_note(&req) {
+                        Ok(note) => {
+                            let _ = event_tx.send(BridgeEvent::NoteCreated {
+                                session_epoch,
+                                note,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "create_note", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+}
+
+fn send_err(
+    tx: &Sender<BridgeEvent>,
+    session_epoch: u64,
+    context: &str,
+    err: TransportError,
+) {
+    match err {
+        TransportError::HttpStatus { status: 401 | 403, message, .. } => {
+            let _ = tx.send(BridgeEvent::Unauthenticated {
+                session_epoch,
+                reason: message,
+            });
+        }
+        other => {
+            let _ = tx.send(BridgeEvent::Error {
+                session_epoch,
+                context: context.to_string(),
+                message: other.to_string(),
+            });
+        }
+    }
+}
+
+enum SyncFailure {
+    Unauthenticated(String),
+    Transport(TransportError),
+}
+
+impl From<TransportError> for SyncFailure {
+    fn from(value: TransportError) -> Self {
+        match value {
+            TransportError::HttpStatus { status: 401 | 403, message, .. } => {
+                Self::Unauthenticated(message)
+            }
+            other => Self::Transport(other),
+        }
+    }
+}
+
+fn perform_full_sync(client: &ProductClient) -> Result<LiveSyncPayload, SyncFailure> {
+    let sess = client.get_auth_session()?;
+    if !sess.authenticated {
+        return Err(SyncFailure::Unauthenticated(
+            "Session is not authenticated (authenticated=false)".to_string(),
+        ));
+    }
+    let user_id = sess.user_id.unwrap_or_else(|| "user".to_string());
+    let auth_mode = sess.auth_mode.unwrap_or_else(|| "session".to_string());
+    let workspace_id = sess
+        .workspace_id
+        .unwrap_or_else(|| "default-workspace".to_string());
+    let auth_label = format!("{user_id} ({auth_mode})");
+
+    let chats = client.list_chats()?;
+    let spaces = client.list_spaces()?;
+    let channels = if let Some(sp) = spaces.first() {
+        client.list_space_channels(&sp.id)?
+    } else {
+        Vec::new()
+    };
+    let (messages, page_info) = if let Some(ch) = channels.first() {
+        let page = client.list_channel_messages_page(
+            &ch.id,
+            &MessagePageQuery {
+                before: None,
+                after: None,
+                limit: Some(100),
+            },
+        )?;
+        (page.items, page.page_info)
+    } else {
+        (Vec::new(), MessagePageInfoDto::default())
+    };
+    let activity = client.get_activity(Some("all"), Some(50))?;
+    let studio = client.get_studio_state()?;
+
+    Ok(LiveSyncPayload {
+        auth_label,
+        user_id,
+        auth_mode,
+        workspace_id,
+        chats,
+        spaces,
+        channels,
+        messages,
+        page_info,
+        activity,
+        studio,
+    })
+}
+
+pub fn dto_to_core_message(dto: &MessageDto) -> ChatMessage {
+    let role = match dto.role.as_str() {
+        "user" => MessageRole::User,
+        "system" => MessageRole::System,
+        _ => MessageRole::Assistant,
+    };
+    let ui_surface = dto
+        .ui_surface
+        .as_ref()
+        .and_then(|val| validate_surface_value(val).value);
+    ChatMessage {
+        id: dto.id.clone(),
+        channel_id: dto.channel_id.clone(),
+        thread_id: dto.thread_id.clone(),
+        role,
+        content: dto.content.clone(),
+        created_at: dto.created_at.clone().unwrap_or_default(),
+        updated_at: None,
+        reply_to_message_id: None,
+        run_id: dto.run_id.clone(),
+        delivery_status: DeliveryStatus::Sent,
+        artifact_ids: dto.artifact_ids.clone(),
+        ui_surface,
+        pinned: false,
+    }
+}
+
+pub fn core_to_dto_message(msg: &ChatMessage, space_id: &str) -> MessageDto {
+    let role = match msg.role {
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::System => "system",
+    };
+    MessageDto {
+        id: msg.id.clone(),
+        space_id: space_id.to_string(),
+        channel_id: msg.channel_id.clone(),
+        thread_id: msg.thread_id.clone(),
+        role: role.to_string(),
+        content: msg.content.clone(),
+        task_id: None,
+        run_id: msg.run_id.clone(),
+        artifact_ids: msg.artifact_ids.clone(),
+        ui_surface: msg
+            .ui_surface
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok()),
+        proposal_id: None,
+        idempotency_key: None,
+        created_at: if msg.created_at.is_empty() {
+            None
+        } else {
+            Some(msg.created_at.clone())
+        },
+    }
+}
+
+pub fn dto_to_core_page_info(info: &MessagePageInfoDto) -> KeysetPageInfo {
+    KeysetPageInfo {
+        limit: info.limit as u32,
+        has_more_before: info.has_more_older,
+        has_more_after: info.has_more_newer,
+        oldest_cursor: info.oldest_cursor.clone(),
+        newest_cursor: info.newest_cursor.clone(),
+        next_before_cursor: info.next_before_cursor.clone(),
+        next_after_cursor: info.next_after_cursor.clone(),
+    }
+}
+
+pub fn dto_to_core_space(dto: &SpaceDto) -> SpaceSummary {
+    SpaceSummary {
+        space_id: dto.id.clone(),
+        name: dto.name.clone(),
+        default_channel_id: dto.default_channel_id.clone(),
+        pinned: dto.pinned,
+        archived: dto.archived,
+    }
+}
+
+pub fn dto_to_core_channel(dto: &ChannelDto) -> ChannelSummary {
+    ChannelSummary {
+        channel_id: dto.id.clone(),
+        space_id: dto.space_id.clone(),
+        name: dto.name.clone(),
+        topic: if dto.description.is_empty() {
+            None
+        } else {
+            Some(dto.description.clone())
+        },
+        unread_count: 0,
+        pinned: dto.pinned,
+        archived: dto.archived,
+    }
+}
+
+pub fn dto_to_core_chat(dto: &PersonalChatDto) -> PersonalChatSummary {
+    PersonalChatSummary {
+        chat_id: dto.id.clone(),
+        channel_id: dto
+            .default_channel_id
+            .clone()
+            .unwrap_or_else(|| dto.id.clone()),
+        title: dto.title.clone(),
+        pinned: dto.pinned,
+        archived: dto.archived,
+        updated_at: dto.updated_at.clone().unwrap_or_default(),
+    }
+}
+
+pub fn dto_to_core_thread(dto: &ThreadDto) -> ThreadSummary {
+    ThreadSummary {
+        thread_id: dto.id.clone(),
+        channel_id: dto.channel_id.clone(),
+        title: dto.title.clone(),
+        reply_count: 0,
+        archived: dto.archived,
+    }
+}
+
+pub fn dto_to_core_note(dto: &NoteDto) -> NoteSummary {
+    NoteSummary {
+        note_id: dto.id.clone(),
+        scope_kind: dto.scope_kind.clone(),
+        scope_id: dto.scope_id.clone(),
+        title: dto.title.clone(),
+        content: dto.body.clone(),
+        updated_at: dto.updated_at.clone().unwrap_or_default(),
+    }
+}
+
+pub fn dto_to_core_activity(
+    dto: &ActivityResponseDto,
+) -> (Vec<ActivityItem>, CoreActivityBadgeCounts) {
+    let items = dto
+        .items
+        .iter()
+        .map(dto_to_core_activity_item)
+        .collect::<Vec<_>>();
+    let counts = CoreActivityBadgeCounts {
+        pending_approvals: dto.badge_counts.pending_approvals as u32,
+        running_runs: dto.badge_counts.running_runs as u32,
+        active_watches: dto.badge_counts.active_watches as u32,
+    };
+    (items, counts)
+}
+
+fn dto_to_core_activity_item(dto: &ActivityItemDto) -> ActivityItem {
+    let kind = match dto.kind.as_str() {
+        "approval" => ActivityItemKind::Approval,
+        "watch" => ActivityItemKind::Watch,
+        "completed" => ActivityItemKind::Completed,
+        "system" => ActivityItemKind::System,
+        _ => ActivityItemKind::Run,
+    };
+    ActivityItem {
+        id: dto.id.clone(),
+        kind,
+        title: dto.title.clone(),
+        status: dto.status.clone(),
+        created_at: dto.created_at.clone().unwrap_or_default(),
+        task_id: dto.task_id.clone(),
+        channel_id: None,
+    }
+}
+
+pub fn chat_sse_to_incoming_event(
+    event_id: Option<String>,
+    ev: ChatSseEvent,
+) -> Option<SseIncomingEvent> {
+    let kind = match ev {
+        ChatSseEvent::MessageDelta {
+            run_id,
+            task_id,
+            reply_to_message_id,
+            chunk_id,
+            cursor,
+            seq,
+            delta,
+        } => SseEventKind::MessageDelta {
+            run_id,
+            task_id,
+            reply_to_message_id,
+            chunk_id: chunk_id.unwrap_or_else(|| format!("chunk-{}", seq.unwrap_or(0))),
+            cursor: cursor.unwrap_or_default(),
+            seq: seq.unwrap_or(0),
+            delta,
+        },
+        ChatSseEvent::RunState {
+            run_id,
+            task_id,
+            state,
+        } => SseEventKind::RunState {
+            run_id,
+            task_id,
+            state,
+        },
+        ChatSseEvent::MessageFinal { message } => SseEventKind::MessageFinal {
+            message: Box::new(dto_to_core_message(&message)),
+        },
+        ChatSseEvent::Unknown { .. } => return None,
+    };
+    Some(SseIncomingEvent {
+        event_id,
+        received_at_ms: 0,
+        kind,
+    })
+}
+
+pub fn make_login_action(payload: &LiveSyncPayload, bearer: Option<String>) -> Action {
+    let mode = match payload.auth_mode.as_str() {
+        "bearer" => AuthMode::BearerToken,
+        _ => AuthMode::SessionCookie,
+    };
+    Action::LoginSucceeded {
+        auth_mode: mode,
+        principal_label: Some(payload.auth_label.clone()),
+        account_id: payload.user_id.clone(),
+        tenant_id: None,
+        workspace_id: payload.workspace_id.clone(),
+        revocation_epoch: payload.studio.revocation_epoch,
+        capabilities: client_core::Capabilities {
+            can_send_messages: true,
+            can_approve: false,
+            can_manage_studio: false,
+            can_observe_browser: false,
+            can_takeover_browser: false,
+            can_manage_devices: false,
+            can_use_marketplace: false,
+            can_use_ntlint: false,
+            wasm_guest_enabled: false,
+        },
+        csrf_token: bearer.map(CoreSecretString::new),
+        expires_at_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::CliConfig;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn spawn_mock_product_server<F>(handler: F) -> (String, impl FnOnce())
+    where
+        F: Fn(&str, &str) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("");
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            if line.to_ascii_lowercase().starts_with("content-length:")
+                                && let Some(v) = line.split(':').nth(1)
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                            if line.trim_end_matches(['\r', '\n']).is_empty() {
+                                break;
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut buf = vec![0u8; content_len];
+                            let _ = std::io::Read::read_exact(&mut reader, &mut buf);
+                        }
+
+                        let (status, body) = handler(method, path);
+                        let reason = if status == 200 { "OK" } else { "Error" };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin = format!("http://127.0.0.1:{port}");
+        let shutdown = move || {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        };
+        (origin, shutdown)
+    }
+
+    #[test]
+    fn non_blocking_worker_executes_product_requests_and_discards_stale_epoch() {
+        let (origin, shutdown) = spawn_mock_product_server(|method, path| match (method, path) {
+            ("GET", "/v1/auth/session") => (
+                200,
+                serde_json::to_vec(&json!({
+                    "schemaVersion": "1.0",
+                    "authenticated": true,
+                    "authMode": "bearer",
+                    "userId": "u-bridge"
+                }))
+                .unwrap(),
+            ),
+            ("GET", "/v1/ui/chats") | ("GET", "/v1/ui/spaces") => (
+                200,
+                serde_json::to_vec(&json!({ "schemaVersion": "1.0", "items": [] })).unwrap(),
+            ),
+            ("GET", "/v1/ui/activity?filter=all&limit=50") => (
+                200,
+                serde_json::to_vec(&json!({
+                    "schemaVersion": "1.0",
+                    "filter": "all",
+                    "badgeCounts": { "pendingApprovals": 0, "runningRuns": 0, "activeWatches": 0 },
+                    "items": []
+                }))
+                .unwrap(),
+            ),
+            ("GET", "/v1/ui/studio/state") => (
+                200,
+                serde_json::to_vec(&json!({
+                    "schemaVersion": "1.0",
+                    "activeThemeRelease": null,
+                    "activeWidgetReleases": [],
+                    "lkgThemeRelease": null,
+                    "revocationEpoch": 1,
+                    "quarantineEvents": [],
+                    "policy": { "wasmEnabled": false }
+                }))
+                .unwrap(),
+            ),
+            ("POST", "/v1/ui/spaces") => (
+                200,
+                serde_json::to_vec(&json!({
+                    "space": { "id": "sp-1", "name": "Engineering" },
+                    "defaultChannel": { "id": "ch-1", "spaceId": "sp-1", "name": "general", "isDefault": true }
+                }))
+                .unwrap(),
+            ),
+            ("POST", "/v1/ui/channels/ch-1/messages") => (
+                200,
+                serde_json::to_vec(&json!({
+                    "schemaVersion": "1.0",
+                    "message": {
+                        "id": "m-1",
+                        "spaceId": "sp-1",
+                        "channelId": "ch-1",
+                        "role": "user",
+                        "content": "hello product"
+                    }
+                }))
+                .unwrap(),
+            ),
+            _ => (404, b"{}".to_vec()),
+        });
+
+        let ctx = egui::Context::default();
+        let bridge = ProductBridge::spawn(ctx);
+        let send_t0 = Instant::now();
+        bridge.send(BridgeCommand::ConnectAndSync {
+            session_epoch: 1,
+            server_url: origin,
+            bearer_token: Some("tok-1".to_string()),
+            cookie: None,
+            csrf_token: None,
+        });
+        assert!(
+            send_t0.elapsed() < Duration::from_millis(20),
+            "sending command to worker must never block UI thread"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_sync = false;
+        while Instant::now() < deadline {
+            for ev in bridge.try_recv_events() {
+                if let BridgeEvent::LiveSyncCompleted { session_epoch, .. } = ev {
+                    assert_eq!(session_epoch, 1);
+                    got_sync = true;
+                }
+            }
+            if got_sync {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_sync);
+
+        // Send CreateSpace with stale epoch=1 while current_epoch=2 -> must be flagged stale.
+        bridge.send(BridgeCommand::CreateSpace {
+            session_epoch: 1,
+            name: "Engineering".to_string(),
+            description: None,
+        });
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut saw_space_created = false;
+        while Instant::now() < deadline2 {
+            for ev in bridge.try_recv_events() {
+                if let BridgeEvent::SpaceCreated { session_epoch, .. } = ev {
+                    assert!(is_stale_epoch(2, session_epoch));
+                    saw_space_created = true;
+                }
+            }
+            if saw_space_created {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_space_created);
+        shutdown();
+    }
+
+    #[test]
+    fn cli_server_mode_never_mixes_sample_data() {
+        let live_cli = CliConfig::parse_from([
+            "--server".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+            "--offline-sample".to_string(),
+            "--fixture".to_string(),
+            "10k".to_string(),
+        ]);
+        assert!(!live_cli.should_load_sample_data());
+        assert!(live_cli.is_product_mode());
+
+        let product_no_args = CliConfig::parse_from(std::iter::empty::<String>());
+        assert!(!product_no_args.should_load_sample_data());
+
+        let sample_cli = CliConfig::parse_from(["--offline-sample".to_string()]);
+        assert!(sample_cli.should_load_sample_data());
+        assert!(!sample_cli.is_product_mode());
+
+        let bench_cli = CliConfig::parse_from(["--bench".to_string()]);
+        assert!(bench_cli.should_load_sample_data());
+    }
+}

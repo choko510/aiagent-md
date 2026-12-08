@@ -25,6 +25,8 @@ pub struct CliConfig {
     pub bench_mode: BenchMode,
     pub bench_out: Option<PathBuf>,
     pub idle_hold_secs: Option<f64>,
+    pub offline_sample: bool,
+    pub allow_legacy_default_sample: bool,
 }
 
 impl fmt::Debug for CliConfig {
@@ -46,6 +48,8 @@ impl fmt::Debug for CliConfig {
             .field("bench_mode", &self.bench_mode)
             .field("bench_out", &self.bench_out)
             .field("idle_hold_secs", &self.idle_hold_secs)
+            .field("offline_sample", &self.offline_sample)
+            .field("allow_legacy_default_sample", &self.allow_legacy_default_sample)
             .finish()
     }
 }
@@ -69,11 +73,30 @@ impl Default for CliConfig {
             bench_mode: BenchMode::None,
             bench_out: None,
             idle_hold_secs: None,
+            offline_sample: false,
+            allow_legacy_default_sample: true,
         }
     }
 }
 
 impl CliConfig {
+    /// Strict separation: sample data is NEVER loaded in live/product (`--server` / `--url`) mode.
+    /// In CLI-parsed launches, sample data is only allowed when `--offline-sample`, `--bench*`,
+    /// `--smoke-bench`, or `--fixture` is explicitly requested.
+    pub fn should_load_sample_data(&self) -> bool {
+        if self.server_url.is_some() {
+            return false;
+        }
+        self.offline_sample
+            || self.fixture_count.is_some()
+            || self.bench_mode != BenchMode::None
+            || self.allow_legacy_default_sample
+    }
+
+    pub fn is_product_mode(&self) -> bool {
+        self.server_url.is_some() || !self.should_load_sample_data()
+    }
+
     pub fn parse_args() -> Self {
         Self::parse_from(std::env::args().skip(1))
     }
@@ -82,11 +105,14 @@ impl CliConfig {
     where
         I: IntoIterator<Item = String>,
     {
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            allow_legacy_default_sample: false,
+            ..Self::default()
+        };
         let mut args = iter.into_iter().peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--url" => {
+                "--server" | "--url" => {
                     cfg.server_url = args.next();
                 }
                 "--token" => {
@@ -104,6 +130,9 @@ impl CliConfig {
                 "--theme-file" => {
                     cfg.theme_file = args.next().map(PathBuf::from);
                 }
+                "--offline-sample" => {
+                    cfg.offline_sample = true;
+                }
                 "--fixture" => {
                     if let Some(val) = args.next() {
                         cfg.fixture_count = match val.as_str() {
@@ -112,6 +141,10 @@ impl CliConfig {
                             other => other.parse::<usize>().ok(),
                         };
                     }
+                }
+                "--bench" => {
+                    cfg.bench_mode = BenchMode::SmokeBench;
+                    cfg.offline_sample = true;
                 }
                 "--bench-launch" => {
                     cfg.bench_mode = BenchMode::Launch;

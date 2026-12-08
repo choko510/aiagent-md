@@ -558,6 +558,7 @@ dependencies = [
 name = "client-app-desktop"
 version = "0.1.0"
 dependencies = [
+ "client-core",
  "client-render-egui",
  "client-theme",
  "client-transport",
