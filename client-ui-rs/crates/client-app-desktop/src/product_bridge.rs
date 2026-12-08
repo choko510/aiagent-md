@@ -4,7 +4,9 @@ use client_core::{
     KeysetPageInfo, MessageRole, NoteSummary, PersonalChatSummary,
     SecretString as CoreSecretString, SpaceSummary, SseEventKind, SseIncomingEvent, ThreadSummary,
 };
+use crate::studio_panel::{StudioCommand, StudioCommandOutcome, execute_studio_command};
 use client_transport::{
+    ApprovalDecisionRequest, TaskControlRequest,
     ActivityItemDto, ActivityResponseDto, AttachmentUploadCompleteResponse, AuthCredentials,
     ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
     CreateSpaceRequest, CreateThreadRequest, DurableSseState, LoginRequestDto, MessageDto,
@@ -187,6 +189,36 @@ pub enum BridgeCommand {
         title: String,
         body: String,
     },
+    RefreshActivity {
+        session_epoch: u64,
+        filter: Option<String>,
+    },
+    SubmitApprovalDecision {
+        session_epoch: u64,
+        approval_id: String,
+        decision: String,
+        idempotency_key: String,
+    },
+    ControlTask {
+        session_epoch: u64,
+        task_id: String,
+        action: String,
+        idempotency_key: String,
+    },
+    ControlWatch {
+        session_epoch: u64,
+        watch_id: String,
+        action: String,
+        idempotency_key: String,
+    },
+    DeleteWatch {
+        session_epoch: u64,
+        watch_id: String,
+    },
+    ExecuteStudio {
+        session_epoch: u64,
+        command: StudioCommand,
+    },
     Shutdown,
 }
 
@@ -303,6 +335,19 @@ pub enum BridgeEvent {
         session_epoch: u64,
         note: NoteDto,
     },
+    ActivityRefreshed {
+        session_epoch: u64,
+        activity: ActivityResponseDto,
+    },
+    ApprovalOutcomeUnknown {
+        session_epoch: u64,
+        approval_id: String,
+        reason: String,
+    },
+    StudioOutcome {
+        session_epoch: u64,
+        outcome: StudioCommandOutcome,
+    },
 }
 
 impl BridgeEvent {
@@ -328,7 +373,10 @@ impl BridgeEvent {
             | Self::ThreadsLoaded { session_epoch, .. }
             | Self::ThreadCreated { session_epoch, .. }
             | Self::NotesLoaded { session_epoch, .. }
-            | Self::NoteCreated { session_epoch, .. } => *session_epoch,
+            | Self::NoteCreated { session_epoch, .. }
+            | Self::ActivityRefreshed { session_epoch, .. }
+            | Self::ApprovalOutcomeUnknown { session_epoch, .. }
+            | Self::StudioOutcome { session_epoch, .. } => *session_epoch,
         }
     }
 }
@@ -1082,6 +1130,148 @@ fn run_worker_loop(
                             });
                         }
                         Err(e) => send_err(&event_tx, session_epoch, "create_note", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::RefreshActivity {
+                session_epoch,
+                filter,
+            } => {
+                if let Some(c) = &client {
+                    match c.get_activity(filter.as_deref(), Some(50)) {
+                        Ok(activity) => {
+                            let _ = event_tx.send(BridgeEvent::ActivityRefreshed {
+                                session_epoch,
+                                activity,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "refresh_activity", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::SubmitApprovalDecision {
+                session_epoch,
+                approval_id,
+                decision,
+                idempotency_key,
+            } => {
+                if let Some(c) = &client {
+                    let req = ApprovalDecisionRequest {
+                        schema_version: "1.0".to_string(),
+                        decision,
+                        request_sha256: String::new(),
+                        record_version: 1,
+                        goal_revision: 1,
+                        idempotency_key,
+                        reason: None,
+                    };
+                    match c.submit_approval_decision(&approval_id, &req) {
+                        Ok(_) => {
+                            if let Ok(activity) = c.get_activity(Some("all"), Some(50)) {
+                                let _ = event_tx.send(BridgeEvent::ActivityRefreshed {
+                                    session_epoch,
+                                    activity,
+                                });
+                            }
+                        }
+                        Err(TransportError::OutcomeUnknown { message: detail, .. }) => {
+                            let _ = event_tx.send(BridgeEvent::ApprovalOutcomeUnknown {
+                                session_epoch,
+                                approval_id,
+                                reason: detail,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "approval_decision", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ControlTask {
+                session_epoch,
+                task_id,
+                action,
+                idempotency_key,
+            } => {
+                if let Some(c) = &client {
+                    let req = TaskControlRequest {
+                        instruction: None,
+                        idempotency_key,
+                    };
+                    match c.control_task(&task_id, &action, &req) {
+                        Ok(_) => {
+                            if let Ok(activity) = c.get_activity(Some("all"), Some(50)) {
+                                let _ = event_tx.send(BridgeEvent::ActivityRefreshed {
+                                    session_epoch,
+                                    activity,
+                                });
+                            }
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "control_task", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ControlWatch {
+                session_epoch,
+                watch_id,
+                action,
+                idempotency_key,
+            } => {
+                if let Some(c) = &client {
+                    match c.control_watch(&watch_id, &action, Some(&idempotency_key)) {
+                        Ok(_) => {
+                            if let Ok(activity) = c.get_activity(Some("all"), Some(50)) {
+                                let _ = event_tx.send(BridgeEvent::ActivityRefreshed {
+                                    session_epoch,
+                                    activity,
+                                });
+                            }
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "control_watch", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::DeleteWatch {
+                session_epoch,
+                watch_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.delete_watch(&watch_id) {
+                        Ok(()) => {
+                            if let Ok(activity) = c.get_activity(Some("all"), Some(50)) {
+                                let _ = event_tx.send(BridgeEvent::ActivityRefreshed {
+                                    session_epoch,
+                                    activity,
+                                });
+                            }
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "delete_watch", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ExecuteStudio {
+                session_epoch,
+                command,
+            } => {
+                if let Some(c) = &client {
+                    match execute_studio_command(c.as_ref(), &command) {
+                        Ok(outcome) => {
+                            let _ = event_tx.send(BridgeEvent::StudioOutcome {
+                                session_epoch,
+                                outcome,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BridgeEvent::Error {
+                                session_epoch,
+                                context: "studio".to_string(),
+                                message: e.to_string(),
+                            });
+                        }
                     }
                     ctx.request_repaint();
                 }

@@ -1,5 +1,4 @@
-#[path = "../src/studio_panel.rs"]
-mod studio_panel;
+use client_app_desktop::studio_panel;
 
 use client_theme::{ProtectedShellInvariants, builtin_dark};
 use client_transport::{

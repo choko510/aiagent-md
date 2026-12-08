@@ -1,11 +1,4 @@
-#[path = "../src/activity_panel.rs"]
-mod activity_panel;
-#[path = "../src/artifact_panel.rs"]
-mod artifact_panel;
-#[path = "../src/observe_panel.rs"]
-mod observe_panel;
-#[path = "../src/workspace_links.rs"]
-mod workspace_links;
+use client_app_desktop::{activity_panel, artifact_panel, observe_panel, workspace_links};
 
 use activity_panel::{
     ActivityFilter, ActivityPanelState, ApprovalLifecycleState, ApprovalPanelItem, RunPanelItem,

@@ -1,4 +1,9 @@
+use crate::activity_panel::{ActivityPanelAction, ActivityPanelState, ApprovalPanelItem, render_activity_panel};
+use crate::artifact_panel::{ArtifactPanelState, render_artifact_panel};
 use crate::chat_view::{ChatUiIntent, ChatViewUiState, render_chat_center_panel};
+use crate::observe_panel::{ObservePanelAction, ObservePanelState, render_observe_panel};
+use crate::studio_panel::StudioPanelState;
+use crate::workspace_links::{WorkspaceLinksAction, WorkspaceLinksState, render_workspace_links_panel};
 use crate::cli::CliConfig;
 use crate::fonts::LoadedFontInfo;
 use crate::ime_clipboard::{
@@ -42,6 +47,11 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterView {
     Messages,
+    Activity,
+    Observe,
+    Artifacts,
+    Studio,
+    WorkspaceLinks,
     SurfacePreview,
 }
 
@@ -88,6 +98,11 @@ pub struct DesktopAppState {
     pub ime: DesktopImeController,
     pub nav_drafts: NavigationUiDrafts,
     pub chat_ui: ChatViewUiState,
+    pub activity_panel: ActivityPanelState,
+    pub observe_panel: ObservePanelState,
+    pub artifact_panel: ArtifactPanelState,
+    pub workspace_links: WorkspaceLinksState,
+    pub studio_panel: StudioPanelState,
     bridge: ProductBridge,
     live_sync_pending: bool,
     state_dir: PathBuf,
@@ -283,6 +298,15 @@ impl DesktopAppState {
             ime: DesktopImeController::new(),
             nav_drafts: NavigationUiDrafts::default(),
             chat_ui,
+            activity_panel: ActivityPanelState::default(),
+            observe_panel: ObservePanelState::default(),
+            artifact_panel: ArtifactPanelState::default(),
+            workspace_links: {
+                let mut wl = WorkspaceLinksState::default();
+                wl.set_trusted_server_url(effective_server_url.as_deref());
+                wl
+            },
+            studio_panel: StudioPanelState::default(),
             bridge,
             live_sync_pending,
             state_dir: theme_dir,
@@ -370,6 +394,14 @@ impl DesktopAppState {
                 self.messages = payload.messages.clone();
                 self.activity = payload.activity.clone();
                 self.studio = payload.studio.clone();
+                self.studio_panel.studio_state = payload.studio.clone();
+                self.activity_panel.badge_counts = payload.activity.badge_counts.clone();
+                self.activity_panel.approvals = payload
+                    .activity
+                    .items
+                    .iter()
+                    .filter_map(ApprovalPanelItem::from_activity_dto)
+                    .collect();
 
                 self.core.navigation.personal_chats =
                     self.chats.iter().map(dto_to_core_chat).collect();
@@ -705,7 +737,44 @@ impl DesktopAppState {
                 self.core.navigation.notes.insert(0, dto_to_core_note(&note));
                 self.status_notice = format!("Saved note '{}'", note.title);
             }
+            BridgeEvent::ActivityRefreshed { activity, .. } => {
+                self.activity = activity.clone();
+                self.shell_state.pending_approval = derive_pending_approval(&activity);
+                self.activity_panel.badge_counts = activity.badge_counts.clone();
+                self.activity_panel.approvals = activity
+                    .items
+                    .iter()
+                    .filter_map(ApprovalPanelItem::from_activity_dto)
+                    .collect();
+                self.status_notice = "Activity refreshed.".to_string();
+            }
+            BridgeEvent::ApprovalOutcomeUnknown {
+                approval_id,
+                reason,
+                ..
+            } => {
+                for item in &mut self.activity_panel.approvals {
+                    if item.approval_id == approval_id {
+                        item.status = crate::activity_panel::ApprovalLifecycleState::OutcomeUnknown;
+                    }
+                }
+                self.status_notice = format!(
+                    "Approval '{approval_id}' outcome unknown ({reason}); blind retry locked until reconcile."
+                );
+            }
+            BridgeEvent::StudioOutcome { outcome, .. } => {
+                self.studio_panel.apply_outcome(outcome);
+                self.studio = self.studio_panel.studio_state.clone();
+                if let Some(banner) = &self.studio_panel.status_banner {
+                    self.status_notice = banner.clone();
+                }
+            }
         }
+    }
+
+    fn next_idempotency_key(&mut self, prefix: &str, entity_id: &str) -> String {
+        self.next_op_seq = self.next_op_seq.saturating_add(1);
+        format!("{prefix}-{entity_id}-{}", self.next_op_seq)
     }
 
     fn sync_messages_from_core(&mut self) {
@@ -1048,7 +1117,25 @@ impl DesktopAppState {
                     .inner_margin(Margin::same(12)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+                if minimized {
+                    self.observe_panel.on_window_minimized(true);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, target) in [
+                        ("Chat", CenterView::Messages),
+                        ("Activity", CenterView::Activity),
+                        ("Observe", CenterView::Observe),
+                        ("Artifacts", CenterView::Artifacts),
+                        ("Studio", CenterView::Studio),
+                        ("Workspace", CenterView::WorkspaceLinks),
+                        ("Preview", CenterView::SurfacePreview),
+                    ] {
+                        if ui.selectable_label(self.center_view == target, label).clicked() {
+                            self.center_view = target;
+                        }
+                    }
+                    ui.separator();
                     ui.label(
                         RichText::new(&self.status_notice)
                             .size(12.0)
@@ -1080,6 +1167,121 @@ impl DesktopAppState {
                         telemetry.visible_message_count = chat_tel.visible_message_count;
                         telemetry.rendered_surface_outputs = chat_tel.rendered_surface_outputs;
                         pending_chat_intents = intents;
+                    }
+                    CenterView::Activity => {
+                        let act_tel = render_activity_panel(ui, &self.activity_panel, &self.invariants);
+                        for act in act_tel.actions {
+                            match act {
+                                ActivityPanelAction::SelectFilter(f) => {
+                                    self.activity_panel.filter = f;
+                                }
+                                ActivityPanelAction::Approve { approval_id } => {
+                                    let key = self.next_idempotency_key("approve", &approval_id);
+                                    self.bridge.send(BridgeCommand::SubmitApprovalDecision {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        approval_id: approval_id.clone(),
+                                        decision: "approve".to_string(),
+                                        idempotency_key: key,
+                                    });
+                                    self.status_notice = format!("Approval '{approval_id}' submitted.");
+                                }
+                                ActivityPanelAction::Reject { approval_id } => {
+                                    let key = self.next_idempotency_key("reject", &approval_id);
+                                    self.bridge.send(BridgeCommand::SubmitApprovalDecision {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        approval_id: approval_id.clone(),
+                                        decision: "reject".to_string(),
+                                        idempotency_key: key,
+                                    });
+                                    self.status_notice = format!("Approval '{approval_id}' rejection submitted.");
+                                }
+                                ActivityPanelAction::ReconcileApproval { approval_id } => {
+                                    self.bridge.send(BridgeCommand::RefreshActivity {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        filter: Some("all".to_string()),
+                                    });
+                                    self.status_notice = format!("Reconciling approval '{approval_id}' from backend...");
+                                }
+                                ActivityPanelAction::CancelRun { run_id } => {
+                                    let key = self.next_idempotency_key("cancel", &run_id);
+                                    self.bridge.send(BridgeCommand::ControlTask {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        task_id: run_id.clone(),
+                                        action: "cancel".to_string(),
+                                        idempotency_key: key,
+                                    });
+                                    self.status_notice = format!("Run '{run_id}' cancel requested.");
+                                }
+                                ActivityPanelAction::PauseWatch { watch_id } => {
+                                    let key = self.next_idempotency_key("watch-pause", &watch_id);
+                                    self.bridge.send(BridgeCommand::ControlWatch {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        watch_id,
+                                        action: "pause".to_string(),
+                                        idempotency_key: key,
+                                    });
+                                }
+                                ActivityPanelAction::ResumeWatch { watch_id } => {
+                                    let key = self.next_idempotency_key("watch-resume", &watch_id);
+                                    self.bridge.send(BridgeCommand::ControlWatch {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        watch_id,
+                                        action: "resume".to_string(),
+                                        idempotency_key: key,
+                                    });
+                                }
+                                ActivityPanelAction::DeleteWatch { watch_id } => {
+                                    self.bridge.send(BridgeCommand::DeleteWatch {
+                                        session_epoch: self.core.session.scope.session_epoch,
+                                        watch_id,
+                                    });
+                                }
+                                ActivityPanelAction::OpenObserve { task_id } => {
+                                    self.observe_panel.bind_task_scope(task_id, self.studio.revocation_epoch);
+                                    self.center_view = CenterView::Observe;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    CenterView::Observe => {
+                        let obs_tel = render_observe_panel(ui, &mut self.observe_panel, &self.invariants);
+                        for act in obs_tel.actions {
+                            if let ObservePanelAction::RequestTakeover { .. } = act {
+                                self.status_notice =
+                                    "Browser Observe is read-only; takeover requires explicit backend confirmation.".to_string();
+                            }
+                        }
+                    }
+                    CenterView::Artifacts => {
+                        let _art_tel = render_artifact_panel(ui, &self.artifact_panel, &self.invariants);
+                    }
+                    CenterView::Studio => {
+                        let studio_tel = self.studio_panel.render(ui, &self.theme, &self.invariants);
+                        for cmd in studio_tel.emitted_commands {
+                            if self.is_live_mode {
+                                self.bridge.send(BridgeCommand::ExecuteStudio {
+                                    session_epoch: self.core.session.scope.session_epoch,
+                                    command: cmd,
+                                });
+                            } else {
+                                self.status_notice =
+                                    "Studio commands require a live backend connection (--server).".to_string();
+                            }
+                        }
+                    }
+                    CenterView::WorkspaceLinks => {
+                        let wl_tel = render_workspace_links_panel(ui, &self.workspace_links, &self.invariants);
+                        for act in wl_tel.actions {
+                            match act {
+                                WorkspaceLinksAction::NavigateNative(dest) => {
+                                    self.workspace_links.active_destination = Some(dest);
+                                }
+                                WorkspaceLinksAction::OpenClassicWebException { url, .. } => {
+                                    self.status_notice = format!("Trusted workspace link ready: {url}");
+                                }
+                            }
+                        }
                     }
                     CenterView::SurfacePreview => {
                         ScrollArea::vertical().show(ui, |ui| {
