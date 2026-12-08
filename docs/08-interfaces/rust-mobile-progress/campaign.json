@@ -1,7 +1,7 @@
 {
   "campaign": "rust-first-mobile-productization",
   "repository": "choko510/aiagent-md",
-  "updated_at": "2026-12-08T13:55:00+09:00",
+  "updated_at": "2026-12-08T14:04:00+09:00",
   "baseline": {
     "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
     "main_schema_version": 52,
@@ -103,8 +103,14 @@
     },
     "R5": {
       "branch": "integration/rust-mobile-r5-final",
-      "status": "PENDING"
+      "base_sha": "025f44a842c356372590c309bf5c87a301cb7773",
+      "status": "PASS",
+      "artifacts": [
+        ".github/workflows/rust-mobile-client-ci.yml",
+        "docs/08-interfaces/rust-mobile-progress/r5.md",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r5-bench.json"
+      ]
     }
   },
-  "overall_verdict": "IN_PROGRESS"
+  "overall_verdict": "RUST_MOBILE_WITH_EXTERNAL_GATES"
 }

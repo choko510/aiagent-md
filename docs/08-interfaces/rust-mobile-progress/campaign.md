@@ -16,4 +16,4 @@
 | R2 | `integration/rust-mobile-r2-windows` | `93558b2` | `29e7029` | `PASS` | Windows `egui/glow` 製品クライアント（read-only 脱却、実チャット/Studio/Observe/パッケージ） |
 | R3 | `integration/rust-mobile-r3-web` | `b19f4b4` | `594e250` | `PASS` | Web Rust/WASM DOM 主系実装（独立ルート・feature flag、CUI-T18 分離、classic fallback） |
 | R4 | `integration/rust-mobile-r4-mobile` | `d86abee` | `808f6e6` | `PASS` | Android (Gradle/JNI/ローカルバンドル WebView/debug APK) & iOS (Xcode/Swift/C-FFI/ローカルバンドル WebView) |
-| R5 | `integration/rust-mobile-r5-final` | R4 HEAD | — | `PENDING` | 共通化監査、性能実測、CI/セキュリティ監査、最終累積 Draft PR |
+| R5 | `integration/rust-mobile-r5-final` | `025f44a` | *(finalizing)* | `PASS` | 共通化監査、性能実測、CI/セキュリティ監査、最終累積 Draft PR |

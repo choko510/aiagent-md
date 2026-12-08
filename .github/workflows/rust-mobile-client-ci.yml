@@ -1,0 +1,138 @@
+name: Rust-first / Mobile Client CI
+
+on:
+  pull_request:
+    paths:
+      - "client-ui-rs/**"
+      - "backend/packages/api/src/aiagent_api/app.py"
+      - "backend/tests/test_rust_web_route.py"
+      - ".github/workflows/rust-mobile-client-ci.yml"
+  push:
+    branches:
+      - "integration/rust-mobile-*"
+    paths:
+      - "client-ui-rs/**"
+      - "backend/packages/api/src/aiagent_api/app.py"
+      - "backend/tests/test_rust_web_route.py"
+      - ".github/workflows/rust-mobile-client-ci.yml"
+  workflow_dispatch:
+    inputs:
+      run_windows_and_ios:
+        description: "Run Windows release packaging and macOS iOS simulator build"
+        required: false
+        default: "false"
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-mobile-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-core-linux:
+    name: Rust Core & Desktop Linux Tests / Clippy / Release Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client-ui-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Run workspace tests (default strict HTTPS features)
+        run: cargo test --workspace --locked
+      - name: Run workspace tests (loopback-http dev/test features)
+        run: cargo test --workspace --locked --features client-app-desktop/allow-loopback-http
+      - name: Clippy (strict -D warnings, default & loopback-http)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked --features client-app-desktop/allow-loopback-http -- -D warnings
+      - name: Release check (strict HTTPS fail-closed)
+        run: cargo check --release --locked -p client-app-desktop
+
+  rust-web-wasm:
+    name: Web Rust/WASM Build & Backend /rust-web Route Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Clippy & Release Build (wasm32-unknown-unknown)
+        working-directory: client-ui-rs
+        run: |
+          cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
+          cargo build --target wasm32-unknown-unknown --release --locked -p client-app-web
+          bash -n scripts/build-web-wasm.sh
+      - name: Backend /rust-web route & CSP tests (classic / unaffected)
+        working-directory: backend
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv sync --frozen
+          uv run pytest tests/test_rust_web_route.py -v
+
+  rust-android-debug:
+    name: Android JNI (cargo-ndk) Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Android JNI libraries (arm64-v8a & x86_64)
+        working-directory: client-ui-rs
+        run: |
+          bash -n scripts/build-android-apk.sh
+          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --locked -p client-app-android
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libclient_app_android.so android/app/src/main/jniLibs/x86_64/libclient_app_android.so
+
+  rust-windows-release:
+    name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Build & package unsigned Windows portable zip + SBOM
+        shell: pwsh
+        run: ./client-ui-rs/scripts/package-windows.ps1
+
+  rust-ios-sim:
+    name: iOS C-FFI Check & Unsigned XCFramework / Simulator Build (Opt-in / Dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows_and_ios == true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client-ui-rs
+      - name: Build XCFramework & Unsigned iOS Simulator App
+        working-directory: client-ui-rs
+        run: |
+          bash -n scripts/build-ios-xcframework.sh
+          ./scripts/build-ios-xcframework.sh
