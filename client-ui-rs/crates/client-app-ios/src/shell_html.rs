@@ -64,7 +64,7 @@ pub fn render_ios_shell_html(session: &IosSession) -> String {
         let name_esc = escape_html(&space.name);
         let mono_esc = escape_html(&monogram);
         space_buttons_html.push_str(&format!(
-            "<button type=\"button\" class=\"{selected_class}\" data-space-id=\"{id_esc}\" aria-label=\"Space: {name_esc}\"{aria_current} onclick=\"aiagentDispatch({{type:'select_space',space_id:'{id_esc}'}})\">{mono_esc}</button>"
+            "<button type=\"button\" class=\"{selected_class}\" data-space-id=\"{id_esc}\" aria-label=\"Space: {name_esc}\"{aria_current} data-action=\"select_space\">{mono_esc}</button>"
         ));
     }
 
@@ -83,7 +83,7 @@ pub fn render_ios_shell_html(session: &IosSession) -> String {
             let ch_esc = escape_html(&ch.channel_id);
             let name_esc = escape_html(&ch.name);
             channel_items_html.push_str(&format!(
-                "<button type=\"button\" class=\"{selected_class}\" data-channel-id=\"{ch_esc}\" aria-label=\"Channel: {name_esc}\" onclick=\"aiagentDispatch({{type:'select_channel',space_id:'{sp_esc}',channel_id:'{ch_esc}'}})\"># {name_esc}</button>"
+                "<button type=\"button\" class=\"{selected_class}\" data-channel-id=\"{ch_esc}\" aria-label=\"Channel: {name_esc}\" data-action=\"select_channel\" data-space-id=\"{sp_esc}\"># {name_esc}</button>"
             ));
         }
     }
@@ -120,7 +120,7 @@ pub fn render_ios_shell_html(session: &IosSession) -> String {
     };
 
     let reauth_banner_html = if session.reauth_required {
-        "<div class=\"reauth-banner\" role=\"alert\" data-reauth-required=\"true\"><span>Session paused in background. Re-authorization required before reconnecting streams.</span><button type=\"button\" class=\"touch-btn\" aria-label=\"Re-authorize session\" onclick=\"aiagentDispatch({type:'request_native_reauth'})\">Re-authorize</button></div>"
+        "<div class=\"reauth-banner\" role=\"alert\" data-reauth-required=\"true\"><span>Session paused in background. Re-authorization required before reconnecting streams.</span><button type=\"button\" class=\"touch-btn\" aria-label=\"Re-authorize session\" data-action=\"request_native_reauth\">Re-authorize</button></div>"
     } else {
         ""
     };
@@ -294,14 +294,14 @@ html, body {{
 <body data-origin="{base_url_esc}" data-min-touch-target-pt="{touch_px}">
 <div class="app-root" data-space-rail-orientation="{rail_orientation}" data-channel-drawer-edge="{drawer_edge}">
   <header class="trusted-shell-header" role="banner" aria-label="Trusted Shell Header">
-    <button type="button" class="touch-btn" aria-label="Toggle channel drawer" onclick="aiagentDispatch({{type:'toggle_channel_drawer'}})">Channels</button>
+    <button type="button" class="touch-btn" aria-label="Toggle channel drawer" data-action="toggle_channel_drawer">Channels</button>
     <span class="observe-badge" data-observe-status="{observe_status}" aria-label="Browser observation status">Observe: {observe_status}</span>
-    <button type="button" class="touch-btn" aria-label="Attach file" onclick="aiagentDispatch({{type:'open_document_picker'}})">Attach</button>
+    <button type="button" class="touch-btn" aria-label="Attach file" data-action="open_document_picker">Attach</button>
   </header>
   {reauth_banner_html}
   <div class="shell-body">
     <nav class="space-rail" data-space-rail-orientation="{rail_orientation}" aria-label="Spaces">
-      <button type="button" class="space-item" aria-label="Home" onclick="aiagentDispatch({{type:'open_home'}})">H</button>
+      <button type="button" class="space-item" aria-label="Home" data-action="open_home">H</button>
       {space_buttons_html}
     </nav>
     <aside class="channel-drawer" data-channel-drawer-edge="{drawer_edge}" data-open="{drawer_open_attr}" aria-label="Channel List">
@@ -370,6 +370,18 @@ html, body {{
     return false;
   }};
 }})();
+document.addEventListener('click', function(ev) {{
+  var btn = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+  if (!btn) return;
+  var act = btn.getAttribute('data-action');
+  if (act === 'select_space') {{
+    aiagentDispatch({{ type: 'select_space', space_id: btn.getAttribute('data-space-id') || '' }});
+  }} else if (act === 'select_channel') {{
+    aiagentDispatch({{ type: 'select_channel', space_id: btn.getAttribute('data-space-id') || '', channel_id: btn.getAttribute('data-channel-id') || '' }});
+  }} else if (act) {{
+    aiagentDispatch({{ type: act }});
+  }}
+}});
 </script>
 </body>
 </html>"##,

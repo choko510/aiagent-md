@@ -248,11 +248,15 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun dispatchJson(actionJson: String): String {
-            return if (sessionHandle != 0L) {
-                RustBridge.nativeDispatchJson(sessionHandle, actionJson)
-            } else {
-                """{"ok":false,"error":"session_not_ready"}"""
+            if (sessionHandle == 0L) {
+                return """{"ok":false,"error":"session_not_ready"}"""
             }
+            // Reject privileged auth/reauth/observe-override actions from WebView JS (must be native Keystore-verified).
+            val lower = actionJson.lowercase()
+            if (lower.contains("reauthorize_session") || lower.contains("authenticate_session") || lower.contains("enable_observe")) {
+                return """{"ok":false,"error":"privileged_action_denied_from_webview"}"""
+            }
+            return RustBridge.nativeDispatchJson(sessionHandle, actionJson)
         }
 
         @JavascriptInterface

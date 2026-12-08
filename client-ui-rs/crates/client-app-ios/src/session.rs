@@ -549,13 +549,28 @@ impl IosSession {
                 subscription_id,
                 revocation_epoch,
             } => {
-                self.app.browser_observe.production_hard_off = false;
-                self.app.browser_observe.bind_scope(
-                    task_id,
-                    session_id,
-                    subscription_id,
-                    revocation_epoch,
-                );
+                #[cfg(debug_assertions)]
+                {
+                    self.app.browser_observe.production_hard_off = false;
+                    self.app.browser_observe.bind_scope(
+                        task_id,
+                        session_id,
+                        subscription_id,
+                        revocation_epoch,
+                    );
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    let _ = (task_id, session_id, subscription_id, revocation_epoch);
+                    return IosDispatchResponse {
+                        ok: false,
+                        error: Some("Observe dev override is disabled in release builds (production hard-off enforced)".to_string()),
+                        navigation_allowed: None,
+                        surface_valid: None,
+                        effect_count: 0,
+                        state: self.snapshot(),
+                    };
+                }
             }
             IosAction::IngestObserveFrame {
                 task_id,

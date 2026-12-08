@@ -15,9 +15,12 @@ final class RustSessionBridge: ObservableObject {
     @Published private(set) var shellRevision: UInt64 = 0
     @Published private(set) var lastError: String?
 
-    /// Allows UI testing / unsigned simulator verification to acknowledge re-auth when
-    /// no production token has been seeded yet.
-    let allowForegroundReauthAck: Bool = true
+    /// Fail-closed in Release: Keychain credential verification is strictly required.
+    #if DEBUG
+    let allowForegroundReauthAck: Bool = false
+    #else
+    let allowForegroundReauthAck: Bool = false
+    #endif
 
     #if canImport(ClientAppIosFFI)
     private var sessionHandle: OpaquePointer?

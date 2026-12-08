@@ -20,7 +20,7 @@ on:
       run_windows_and_ios:
         description: "Run Windows release packaging and macOS iOS simulator build"
         required: false
-        default: "false"
+        default: false
         type: boolean
 
 permissions:

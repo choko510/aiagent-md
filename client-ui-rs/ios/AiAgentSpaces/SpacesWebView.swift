@@ -112,6 +112,16 @@ struct SpacesWebView: UIViewRepresentable {
                 }
             }
 
+            let allowedWebActions: Set<String> = [
+                "select_space", "select_channel", "open_home", "toggle_channel_drawer",
+                "set_theme", "set_draft", "submit_draft", "ime_composition"
+            ]
+            guard let data = body.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let actionType = obj["type"] as? String,
+                  allowedWebActions.contains(actionType) else {
+                return
+            }
             bridge.dispatchJSON(body)
         }
 
