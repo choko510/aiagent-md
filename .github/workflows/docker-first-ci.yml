@@ -1,0 +1,141 @@
+name: Docker-first Self-hosting CI
+
+on:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - ".dockerignore"
+      - "backend/packages/core/src/aiagent_core/**"
+      - "backend/packages/sandbox/**"
+      - "backend/packages/sentinel/**"
+      - "backend/packages/browser/**"
+      - "backend/packages/memory/**"
+      - "backend/tools/**"
+      - "backend/tests/test_docker_first_*.py"
+      - "docs/10-infrastructure/docker-first/**"
+      - ".github/workflows/docker-first-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-first-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-first-lint-unit-pg:
+    name: Docker-first Lint, Unit, Security & PG16 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync backend workspace
+        working-directory: backend
+        run: uv sync --frozen
+      - name: Ruff lint on Docker-first modules
+        working-directory: backend
+        run: |
+          uv run ruff check \
+            packages/core/src/aiagent_core/config.py \
+            packages/core/src/aiagent_core/docker_attestation.py \
+            packages/core/src/aiagent_core/platform_doctor.py \
+            packages/core/src/aiagent_core/rpc.py \
+            packages/core/src/aiagent_core/ops.py \
+            packages/core/src/aiagent_core/resources.py \
+            packages/core/src/aiagent_core/recovery_observability.py \
+            packages/sandbox/src/aiagent_sandbox/docker_lifecycle.py \
+            packages/browser/src/aiagent_browser/lifecycle_manager.py \
+            packages/memory/src/aiagent_memory/lazy_runtime.py \
+            tools/docker_soak_bench.py \
+            tests/test_docker_first_security.py \
+            tests/test_docker_first_optimization.py \
+            tests/test_docker_first_platform_ops.py
+      - name: Run Docker-first, Security, Ops, Migration & Regression Tests
+        working-directory: backend
+        env:
+          AIAGENT_TEST_PG_URL: postgresql://postgres:testpassword@127.0.0.1:5432/postgres
+        run: |
+          uv run pytest \
+            tests/test_docker_first_security.py \
+            tests/test_docker_first_optimization.py \
+            tests/test_docker_first_platform_ops.py \
+            tests/test_deployment_ops.py \
+            tests/test_wave8_security_reliability.py \
+            tests/test_db_migrations.py \
+            tests/test_contracts.py \
+            tests/test_control.py \
+            tests/test_command_authority.py \
+            -q
+      - name: Performance Smoke Benchmark (core-2g)
+        working-directory: backend
+        run: uv run python tools/docker_soak_bench.py --profile core-2g --mode smoke --burst-tasks 50
+
+  docker-first-compose-validation:
+    name: Docker Compose, Seccomp & Installer Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate temporary secrets & egress config for Compose validation
+        run: |
+          sudo sh deploy/scripts/gen-secrets.sh
+          cp deploy/compose/egress.json.example deploy/compose/egress.json
+          touch deploy/compose/isolation.json
+      - name: Validate Compose profiles (Production, Core 2G, Standard 4G, Expanded 8G, Legacy KVM, Dev)
+        working-directory: deploy/compose
+        run: |
+          docker compose -f compose.yaml config --quiet
+          docker compose -f compose.yaml -f compose.core-2g.yaml config --quiet
+          docker compose -f compose.yaml -f compose.standard-4g.yaml config --quiet
+          docker compose -f compose.yaml -f compose.expanded-8g.yaml config --quiet
+          docker compose -f compose.yaml -f compose.kvm-legacy.yaml config --quiet
+          docker compose -f compose.yaml -f compose.dev.yaml config --quiet
+      - name: Validate seccomp-cell.json & install.sh dry-run
+        run: |
+          python3 -m json.tool deploy/docker/seccomp-cell.json >/dev/null
+          sh deploy/scripts/install.sh --profile standard-4g --dry-run
+
+  docker-first-build-amd64:
+    name: Docker Build & Image Size Check (linux/amd64, no-push)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build lightweight control images (migrate, sentinel) & report sizes
+        run: |
+          docker build -f deploy/docker/Dockerfile --target runtime-base \
+            --build-arg PACKAGES="aiagent-core" --build-arg INSTALL_BROWSER=0 \
+            -t aiagent/migrate:ci .
+          docker build -f deploy/docker/Dockerfile --target runtime-base \
+            --build-arg PACKAGES="aiagent-sentinel" --build-arg INSTALL_BROWSER=0 \
+            -t aiagent/sentinel:ci .
+          docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep aiagent/
+
+  docker-first-build-arm64:
+    name: Docker Cross-Build Verification (linux/arm64, no-push)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Verify linux/arm64 build for aiagent/migrate (push=false)
+        run: |
+          docker buildx build --platform linux/arm64 \
+            -f deploy/docker/Dockerfile --target runtime-base \
+            --build-arg PACKAGES="aiagent-core" --build-arg INSTALL_BROWSER=0 \
+            --output type=cacheonly \
+            .
