@@ -574,6 +574,7 @@ version = "0.1.0"
 dependencies = [
  "client-core",
  "client-render-egui",
+ "client-runtime",
  "client-theme",
  "client-transport",
  "client-ui-model",
@@ -640,6 +641,17 @@ dependencies = [
  "client-theme",
  "client-ui-model",
  "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "client-runtime"
+version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-transport",
+ "client-ui-model",
  "serde",
  "serde_json",
 ]

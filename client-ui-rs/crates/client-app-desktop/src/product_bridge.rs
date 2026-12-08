@@ -1,21 +1,20 @@
-use client_core::{
-    Action, ActivityBadgeCounts as CoreActivityBadgeCounts, ActivityItem, ActivityItemKind,
-    AuthMode, ChatMessage, ChannelSummary, DeliveryStatus,
-    KeysetPageInfo, MessageRole, NoteSummary, PersonalChatSummary,
-    SpaceSummary, SseEventKind, SseIncomingEvent, ThreadSummary,
-};
 use crate::studio_panel::{StudioCommand, StudioCommandOutcome, execute_studio_command};
-use client_transport::{
-    ApprovalDecisionRequest, TaskControlRequest,
-    ActivityItemDto, ActivityResponseDto, AttachmentUploadCompleteResponse, AuthCredentials,
-    ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
-    CreateSpaceRequest, CreateThreadRequest, DurableSseState, LoginRequestDto, MessageDto,
-    MessagePageDto, MessagePageInfoDto, MessagePageQuery, NoteDto, PersonalChatDto, ProductClient,
-    ProductClientConfig, ProductOrigin, SendMessageRequest, SendMessageResponse, SpaceDto,
-    SseReconnectPolicy, StudioStateDto, ThreadDto, TransportError, UpdateChannelRequest,
-    UpdatePersonalChatRequest, UpdateSpaceRequest,
+use client_core::SseIncomingEvent;
+pub use client_runtime::{
+    LiveSyncPayload, chat_sse_to_incoming_event, core_to_dto_message, dto_to_core_activity,
+    dto_to_core_channel, dto_to_core_chat, dto_to_core_message, dto_to_core_note,
+    dto_to_core_page_info, dto_to_core_space, dto_to_core_thread, is_stale_epoch,
+    make_login_action,
 };
-use client_ui_model::validate_surface_value;
+use client_runtime::{SyncFailure, build_runtime_client, perform_full_sync};
+use client_transport::{
+    ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse, ChannelDto,
+    ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
+    CreateSpaceRequest, CreateThreadRequest, DurableSseState, LoginRequestDto, MessagePageDto,
+    MessagePageQuery, NoteDto, PersonalChatDto, ProductClient, SendMessageRequest,
+    SendMessageResponse, SpaceDto, SseReconnectPolicy, TaskControlRequest, ThreadDto,
+    TransportError, UpdateChannelRequest, UpdatePersonalChatRequest, UpdateSpaceRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{
@@ -247,21 +246,6 @@ impl std::fmt::Debug for BridgeCommand {
 }
 
 #[derive(Debug, Clone)]
-pub struct LiveSyncPayload {
-    pub auth_label: String,
-    pub user_id: String,
-    pub auth_mode: String,
-    pub workspace_id: String,
-    pub chats: Vec<PersonalChatDto>,
-    pub spaces: Vec<SpaceDto>,
-    pub channels: Vec<ChannelDto>,
-    pub messages: Vec<MessageDto>,
-    pub page_info: MessagePageInfoDto,
-    pub activity: ActivityResponseDto,
-    pub studio: StudioStateDto,
-}
-
-#[derive(Debug, Clone)]
 pub enum BridgeEvent {
     LiveSyncCompleted {
         session_epoch: u64,
@@ -405,13 +389,6 @@ impl BridgeEvent {
     }
 }
 
-/// Returns `true` when an async bridge response belongs to an older/purged `session_epoch`
-/// and must be discarded without mutating application state.
-#[must_use]
-pub fn is_stale_epoch(current_epoch: u64, response_epoch: u64) -> bool {
-    response_epoch != current_epoch
-}
-
 pub struct ProductBridge {
     cmd_tx: Sender<BridgeCommand>,
     event_rx: Receiver<BridgeEvent>,
@@ -454,27 +431,6 @@ impl Drop for ProductBridge {
     }
 }
 
-fn build_product_client(
-    server_url: &str,
-    bearer_token: Option<String>,
-    cookie: Option<String>,
-    csrf_token: Option<String>,
-) -> Result<ProductClient, TransportError> {
-    #[cfg(feature = "allow-loopback-http")]
-    let origin = ProductOrigin::parse_allowing_loopback_http(server_url)?;
-    #[cfg(not(feature = "allow-loopback-http"))]
-    let origin = ProductOrigin::parse(server_url)?;
-    let creds = if let Some(tok) = bearer_token.filter(|s| !s.trim().is_empty()) {
-        AuthCredentials::bearer(tok)?
-    } else if let Some(ck) = cookie.filter(|s| !s.trim().is_empty()) {
-        AuthCredentials::session_cookie(ck, csrf_token)?
-    } else {
-        AuthCredentials::None
-    };
-    let config = ProductClientConfig::new(origin, creds);
-    ProductClient::new(config)
-}
-
 fn run_worker_loop(
     cmd_rx: Receiver<BridgeCommand>,
     event_tx: Sender<BridgeEvent>,
@@ -503,7 +459,7 @@ fn run_worker_loop(
                 cookie,
                 csrf_token,
             } => {
-                match build_product_client(&server_url, bearer_token, cookie, csrf_token) {
+                match build_runtime_client(&server_url, bearer_token, cookie, csrf_token) {
                     Ok(c) => {
                         let c = Arc::new(c);
                         let res = perform_full_sync(&c);
@@ -547,7 +503,7 @@ fn run_worker_loop(
                 token,
                 ttl_seconds,
             } => {
-                match build_product_client(&server_url, None, None, None) {
+                match build_runtime_client(&server_url, None, None, None) {
                     Ok(c) => {
                         let c = Arc::new(c);
                         let req = LoginRequestDto { token, ttl_seconds };
@@ -1327,310 +1283,6 @@ fn send_err(
     }
 }
 
-enum SyncFailure {
-    Unauthenticated(String),
-    Transport(TransportError),
-}
-
-impl From<TransportError> for SyncFailure {
-    fn from(value: TransportError) -> Self {
-        match value {
-            TransportError::HttpStatus { status: 401 | 403, message, .. } => {
-                Self::Unauthenticated(message)
-            }
-            other => Self::Transport(other),
-        }
-    }
-}
-
-fn perform_full_sync(client: &ProductClient) -> Result<LiveSyncPayload, SyncFailure> {
-    let sess = client.get_auth_session()?;
-    if !sess.authenticated {
-        return Err(SyncFailure::Unauthenticated(
-            "Session is not authenticated (authenticated=false)".to_string(),
-        ));
-    }
-    let user_id = sess.user_id.unwrap_or_else(|| "user".to_string());
-    let auth_mode = sess.auth_mode.unwrap_or_else(|| "session".to_string());
-    let workspace_id = sess
-        .workspace_id
-        .unwrap_or_else(|| "default-workspace".to_string());
-    let auth_label = format!("{user_id} ({auth_mode})");
-
-    let chats = client.list_chats()?;
-    let spaces = client.list_spaces()?;
-    let channels = if let Some(sp) = spaces.first() {
-        client.list_space_channels(&sp.id)?
-    } else {
-        Vec::new()
-    };
-    let (messages, page_info) = if let Some(ch) = channels.first() {
-        let page = client.list_channel_messages_page(
-            &ch.id,
-            &MessagePageQuery {
-                before: None,
-                after: None,
-                limit: Some(100),
-            },
-        )?;
-        (page.items, page.page_info)
-    } else {
-        (Vec::new(), MessagePageInfoDto::default())
-    };
-    let activity = client.get_activity(Some("all"), Some(50))?;
-    let studio = client.get_studio_state()?;
-
-    Ok(LiveSyncPayload {
-        auth_label,
-        user_id,
-        auth_mode,
-        workspace_id,
-        chats,
-        spaces,
-        channels,
-        messages,
-        page_info,
-        activity,
-        studio,
-    })
-}
-
-pub fn dto_to_core_message(dto: &MessageDto) -> ChatMessage {
-    let role = match dto.role.as_str() {
-        "user" => MessageRole::User,
-        "system" => MessageRole::System,
-        _ => MessageRole::Assistant,
-    };
-    let ui_surface = dto
-        .ui_surface
-        .as_ref()
-        .and_then(|val| validate_surface_value(val).value);
-    ChatMessage {
-        id: dto.id.clone(),
-        channel_id: dto.channel_id.clone(),
-        thread_id: dto.thread_id.clone(),
-        role,
-        content: dto.content.clone(),
-        created_at: dto.created_at.clone().unwrap_or_default(),
-        updated_at: None,
-        reply_to_message_id: None,
-        run_id: dto.run_id.clone(),
-        delivery_status: DeliveryStatus::Sent,
-        artifact_ids: dto.artifact_ids.clone(),
-        ui_surface,
-        pinned: false,
-    }
-}
-
-pub fn core_to_dto_message(msg: &ChatMessage, space_id: &str) -> MessageDto {
-    let role = match msg.role {
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::System => "system",
-    };
-    MessageDto {
-        id: msg.id.clone(),
-        space_id: space_id.to_string(),
-        channel_id: msg.channel_id.clone(),
-        thread_id: msg.thread_id.clone(),
-        role: role.to_string(),
-        content: msg.content.clone(),
-        task_id: None,
-        run_id: msg.run_id.clone(),
-        artifact_ids: msg.artifact_ids.clone(),
-        ui_surface: msg
-            .ui_surface
-            .as_ref()
-            .and_then(|s| serde_json::to_value(s).ok()),
-        proposal_id: None,
-        idempotency_key: None,
-        created_at: if msg.created_at.is_empty() {
-            None
-        } else {
-            Some(msg.created_at.clone())
-        },
-    }
-}
-
-pub fn dto_to_core_page_info(info: &MessagePageInfoDto) -> KeysetPageInfo {
-    KeysetPageInfo {
-        limit: info.limit as u32,
-        has_more_before: info.has_more_older,
-        has_more_after: info.has_more_newer,
-        oldest_cursor: info.oldest_cursor.clone(),
-        newest_cursor: info.newest_cursor.clone(),
-        next_before_cursor: info.next_before_cursor.clone(),
-        next_after_cursor: info.next_after_cursor.clone(),
-    }
-}
-
-pub fn dto_to_core_space(dto: &SpaceDto) -> SpaceSummary {
-    SpaceSummary {
-        space_id: dto.id.clone(),
-        name: dto.name.clone(),
-        default_channel_id: dto.default_channel_id.clone(),
-        pinned: dto.pinned,
-        archived: dto.archived,
-    }
-}
-
-pub fn dto_to_core_channel(dto: &ChannelDto) -> ChannelSummary {
-    ChannelSummary {
-        channel_id: dto.id.clone(),
-        space_id: dto.space_id.clone(),
-        name: dto.name.clone(),
-        topic: if dto.description.is_empty() {
-            None
-        } else {
-            Some(dto.description.clone())
-        },
-        unread_count: 0,
-        pinned: dto.pinned,
-        archived: dto.archived,
-    }
-}
-
-pub fn dto_to_core_chat(dto: &PersonalChatDto) -> PersonalChatSummary {
-    PersonalChatSummary {
-        chat_id: dto.id.clone(),
-        channel_id: dto
-            .default_channel_id
-            .clone()
-            .unwrap_or_else(|| dto.id.clone()),
-        title: dto.title.clone(),
-        pinned: dto.pinned,
-        archived: dto.archived,
-        updated_at: dto.updated_at.clone().unwrap_or_default(),
-    }
-}
-
-pub fn dto_to_core_thread(dto: &ThreadDto) -> ThreadSummary {
-    ThreadSummary {
-        thread_id: dto.id.clone(),
-        channel_id: dto.channel_id.clone(),
-        title: dto.title.clone(),
-        reply_count: 0,
-        archived: dto.archived,
-    }
-}
-
-pub fn dto_to_core_note(dto: &NoteDto) -> NoteSummary {
-    NoteSummary {
-        note_id: dto.id.clone(),
-        scope_kind: dto.scope_kind.clone(),
-        scope_id: dto.scope_id.clone(),
-        title: dto.title.clone(),
-        content: dto.body.clone(),
-        updated_at: dto.updated_at.clone().unwrap_or_default(),
-    }
-}
-
-pub fn dto_to_core_activity(
-    dto: &ActivityResponseDto,
-) -> (Vec<ActivityItem>, CoreActivityBadgeCounts) {
-    let items = dto
-        .items
-        .iter()
-        .map(dto_to_core_activity_item)
-        .collect::<Vec<_>>();
-    let counts = CoreActivityBadgeCounts {
-        pending_approvals: dto.badge_counts.pending_approvals as u32,
-        running_runs: dto.badge_counts.running_runs as u32,
-        active_watches: dto.badge_counts.active_watches as u32,
-    };
-    (items, counts)
-}
-
-fn dto_to_core_activity_item(dto: &ActivityItemDto) -> ActivityItem {
-    let kind = match dto.kind.as_str() {
-        "approval" => ActivityItemKind::Approval,
-        "watch" => ActivityItemKind::Watch,
-        "completed" => ActivityItemKind::Completed,
-        "system" => ActivityItemKind::System,
-        _ => ActivityItemKind::Run,
-    };
-    ActivityItem {
-        id: dto.id.clone(),
-        kind,
-        title: dto.title.clone(),
-        status: dto.status.clone(),
-        created_at: dto.created_at.clone().unwrap_or_default(),
-        task_id: dto.task_id.clone(),
-        channel_id: None,
-    }
-}
-
-pub fn chat_sse_to_incoming_event(
-    event_id: Option<String>,
-    ev: ChatSseEvent,
-) -> Option<SseIncomingEvent> {
-    let kind = match ev {
-        ChatSseEvent::MessageDelta {
-            run_id,
-            task_id,
-            reply_to_message_id,
-            chunk_id,
-            cursor,
-            seq,
-            delta,
-        } => SseEventKind::MessageDelta {
-            run_id,
-            task_id,
-            reply_to_message_id,
-            chunk_id: chunk_id.unwrap_or_else(|| format!("chunk-{}", seq.unwrap_or(0))),
-            cursor: cursor.unwrap_or_default(),
-            seq: seq.unwrap_or(0),
-            delta,
-        },
-        ChatSseEvent::RunState {
-            run_id,
-            task_id,
-            state,
-        } => SseEventKind::RunState {
-            run_id,
-            task_id,
-            state,
-        },
-        ChatSseEvent::MessageFinal { message } => SseEventKind::MessageFinal {
-            message: Box::new(dto_to_core_message(&message)),
-        },
-        ChatSseEvent::Unknown { .. } => return None,
-    };
-    Some(SseIncomingEvent {
-        event_id,
-        received_at_ms: 0,
-        kind,
-    })
-}
-
-pub fn make_login_action(payload: &LiveSyncPayload, _bearer: Option<String>) -> Action {
-    let mode = match payload.auth_mode.as_str() {
-        "bearer" => AuthMode::BearerToken,
-        _ => AuthMode::SessionCookie,
-    };
-    Action::LoginSucceeded {
-        auth_mode: mode,
-        principal_label: Some(payload.auth_label.clone()),
-        account_id: payload.user_id.clone(),
-        tenant_id: None,
-        workspace_id: payload.workspace_id.clone(),
-        revocation_epoch: payload.studio.revocation_epoch,
-        capabilities: client_core::Capabilities {
-            can_send_messages: true,
-            can_approve: false,
-            can_manage_studio: false,
-            can_observe_browser: false,
-            can_takeover_browser: false,
-            can_manage_devices: false,
-            can_use_marketplace: false,
-            can_use_ntlint: false,
-            wasm_guest_enabled: false,
-        },
-        csrf_token: None,
-        expires_at_ms: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1719,7 +1371,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "allow-loopback-http"))]
     fn default_build_rejects_plaintext_loopback_http() {
-        let err = build_product_client("http://127.0.0.1:8080", None, None, None).unwrap_err();
+        let err = build_runtime_client("http://127.0.0.1:8080", None, None, None).unwrap_err();
         assert!(err.to_string().contains("https://"));
     }
 
