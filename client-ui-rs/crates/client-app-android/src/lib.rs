@@ -807,7 +807,14 @@ impl AndroidAppSession {
             let _ = fs::remove_file(&file_path);
             return self.err_response("attachment idempotency key cannot be empty".to_owned());
         }
-        match fs::metadata(&file_path) {
+        if file_path.trim().is_empty() || file_path.chars().any(char::is_control) {
+            return self.err_response("invalid attachment file path".to_owned());
+        }
+        match fs::symlink_metadata(&file_path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                let _ = fs::remove_file(&file_path);
+                self.err_response("staged attachment must be a regular file".to_owned())
+            }
             Ok(meta) if meta.len() == 0 => {
                 let _ = fs::remove_file(&file_path);
                 self.err_response("attachment file cannot be empty".to_owned())
@@ -968,16 +975,18 @@ impl AndroidAppSession {
                         } else {
                             derived_title
                         };
-                        let _ = self.worker.send(WorkerCommand::CreatePersonalChatAndSendMessage {
-                            session_epoch: *session_epoch,
-                            identity: identity.clone(),
-                            title,
-                            content: content.clone(),
-                            model: model.clone(),
-                            artifact_ids: artifact_ids.clone(),
-                            idempotency_key: idempotency_key.clone(),
-                            logical_op_id: logical_op_id.clone(),
-                        });
+                        let _ = self
+                            .worker
+                            .send(WorkerCommand::CreatePersonalChatAndSendMessage {
+                                session_epoch: *session_epoch,
+                                identity: identity.clone(),
+                                title,
+                                content: content.clone(),
+                                model: model.clone(),
+                                artifact_ids: artifact_ids.clone(),
+                                idempotency_key: idempotency_key.clone(),
+                                logical_op_id: logical_op_id.clone(),
+                            });
                     }
                 }
                 Effect::ConnectSseStream {

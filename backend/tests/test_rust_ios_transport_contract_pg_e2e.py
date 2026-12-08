@@ -94,6 +94,7 @@ def test_pg_rust_ios_transport_contract_harness(
         pytest.skip("ios_transport_contract_harness binary not built; build client-app-ios example first")
 
     t1 = admin.provision_tenant(pg.owner)
+    t2 = admin.provision_tenant(pg.owner)
     old_env = {
         k: os.environ.get(k)
         for k in (
@@ -116,8 +117,26 @@ def test_pg_rust_ios_transport_contract_harness(
     port, srv, th, sock = _start_uvicorn_thread(app)
     try:
         run_env = os.environ.copy()
+        # Create a foreign-tenant task owned by t2 to verify unauthorized cancel rejection.
+        import urllib.request
+
+        t2_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/tasks",
+            data=json.dumps({"schemaVersion": "1.0", "goal": "foreign tenant task for F1-05", "model": "fake-gateway"}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {t2['token']}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(t2_req, timeout=10) as t2_resp:
+            t2_payload = json.loads(t2_resp.read().decode("utf-8"))
+        foreign_task_id = t2_payload.get("taskId") or t2_payload.get("id")
+        assert foreign_task_id, f"missing foreign task id: {t2_payload}"
+
         run_env["AIAGENT_LIVE_BACKEND_ORIGIN"] = f"http://127.0.0.1:{port}"
         run_env["AIAGENT_LIVE_ACCESS_TOKEN"] = t1["token"]
+        run_env["AIAGENT_LIVE_FOREIGN_TASK_ID"] = str(foreign_task_id)
         stop_worker = threading.Event()
 
         def _pump_worker() -> None:
@@ -152,6 +171,10 @@ def test_pg_rust_ios_transport_contract_harness(
         assert result["flows"]["createPersonalChatAndPostMessage"] is True
         assert result["flows"]["chunkedAttachment3StepUpload"] is True
         assert result["flows"]["realSseAndAssistantReplyPersisted"] is True
+        assert result["flows"]["taskControlCancelAndDoubleTapIdempotent"] is True
+        assert result["flows"]["taskControl403RejectionVerified"] is True
+        assert result["flows"]["taskControlForeignTenantRejected"] is True
+        assert result["flows"]["taskControlOutcomeUnknownReconciled"] is True
         assert result["flows"]["logoutAndFailClosedVerified"] is True
 
         out_path = os.environ.get("AIAGENT_R8_IOS_CONTRACT_OUT")

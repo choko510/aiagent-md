@@ -1,6 +1,8 @@
 import Foundation
 import Combine
-import CryptoKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 #if canImport(ClientAppIosFFI)
 import ClientAppIosFFI
@@ -12,14 +14,19 @@ import ClientAppIosFFI
 /// - Executes all FFI calls on a dedicated serial background queue so the main thread is never blocked.
 /// - Connects Rust's `AppleUrlSessionTransportQueue` to `IosTransportAdapter` (`URLSession`)
 ///   without holding any business state in Swift.
+/// - Enforces strict `bridgeSessionEpoch` + `sessionInstanceId` + `transportInstanceId` fencing on
+///   every MainActor callback so rapid origin switches, session recreation, stale poll results,
+///   stale auth completions, and delayed transport callbacks can NEVER contaminate the active session.
 /// - Invalidates and cancels `URLSession` (`invalidateAndCancel()`) on `logout`, `origin switch`,
 ///   and `deinit`, and purges origin Keychain credentials on logout or server 401/403 revocation.
-/// - Streams attachments up to 25 MiB in 1 MiB file slices (zero >4 MiB Base64 JSON FFI blowup).
+/// - Streams attachments up to 25 MiB in 64 KiB staging buffers and 1 MiB file slices (zero >4 MiB
+///   Base64 JSON FFI blowup) with immutable `AttachmentOperationSnapshot` fencing across all async
+///   boundaries and deterministic temp file cleanup via `AttachmentStagingStore`.
 /// - Exposes incremental `MobileDomPatch` polling (`pollDomPatchJSON`) so WKWebView applies
 ///   minimal region diffs without reloading or destroying `#v8-composer` / `#v8-input` IME state.
 @MainActor
 final class RustSessionBridge: ObservableObject {
-    static let maxAttachmentBytes: UInt64 = 25 * 1024 * 1024
+    static let maxAttachmentBytes: UInt64 = AttachmentStagingStore.maxAttachmentBytes
     static let attachmentChunkBytes: Int = 1024 * 1024
 
     @Published private(set) var currentOrigin: String
@@ -37,9 +44,17 @@ final class RustSessionBridge: ObservableObject {
         label: "com.aiagent.spaces.rust-worker",
         qos: .userInitiated
     )
+    private let stagingStore = AttachmentStagingStore()
     private var pollTimer: Timer?
     private var transportAdapter: IosTransportAdapter?
     private var pendingAuthCompletion: ((Bool) -> Void)?
+    private var terminationObserver: NSObjectProtocol?
+
+    /// Monotonic local epoch rotated on every origin switch or session recreation to fence
+    /// all async `workerQueue` and `IosTransportAdapter` callbacks before touching MainActor state.
+    private var bridgeSessionEpoch: UInt64 = 1
+    private var activeSessionInstanceId: UInt64?
+    private var activeTransportInstanceId: UInt64?
 
     #if canImport(ClientAppIosFFI)
     private var sessionHandle: OpaquePointer?
@@ -47,13 +62,33 @@ final class RustSessionBridge: ObservableObject {
 
     init(baseURL: String) {
         self.currentOrigin = KeychainSecretStore.normalizeStrictHTTPSOrigin(baseURL) ?? baseURL
-        self.transportAdapter = Self.makeTransportAdapter(owner: self)
+        // Sweep any orphaned temporary attachment files left behind after a prior crash.
+        let _ = stagingStore.sweepOrphansOnLaunch()
+        self.transportAdapter = Self.makeTransportAdapter(
+            owner: self,
+            bridgeEpoch: self.bridgeSessionEpoch,
+            stagingDirectoryPath: self.stagingStore.stagingDirectoryPath
+        )
+
+        #if canImport(UIKit)
+        self.terminationObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stagingStore.cleanupAllActive(reason: "app_termination")
+            }
+        }
+        #endif
 
         #if canImport(ClientAppIosFFI)
         self.sessionHandle = self.currentOrigin.withCString { cURL in
             aiagent_ios_create_session(cURL)
         }
-        if self.sessionHandle == nil {
+        if let handle = self.sessionHandle {
+            self.syncActiveIdentityFromHandle(handle)
+        } else {
             self.lastError = "Rejected non-HTTPS or invalid backend base URL"
         }
         #else
@@ -62,7 +97,11 @@ final class RustSessionBridge: ObservableObject {
     }
 
     deinit {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         pollTimer?.invalidate()
+        stagingStore.cleanupAllActive(reason: "bridge_deinit")
         transportAdapter?.invalidate(reason: "bridge_deinit")
         transportAdapter = nil
         #if canImport(ClientAppIosFFI)
@@ -73,15 +112,26 @@ final class RustSessionBridge: ObservableObject {
         #endif
     }
 
-    private static func makeTransportAdapter(owner: RustSessionBridge) -> IosTransportAdapter {
+    private static func makeTransportAdapter(
+        owner: RustSessionBridge,
+        bridgeEpoch: UInt64,
+        stagingDirectoryPath: String
+    ) -> IosTransportAdapter {
         IosTransportAdapter(
+            stagingDirectoryPath: stagingDirectoryPath,
             onSubmitResponse: { [weak owner] responseJSON in
-                owner?.submitTransportResponseJSON(responseJSON)
+                owner?.submitTransportResponseJSON(responseJSON, bridgeEpoch: bridgeEpoch)
             },
             onSubmitSseEvent: { [weak owner] sseEventJSON in
-                owner?.submitSseEventJSON(sseEventJSON)
+                owner?.submitSseEventJSON(sseEventJSON, bridgeEpoch: bridgeEpoch)
             }
         )
+    }
+
+    private func failPendingAuthCompletion() {
+        let cb = self.pendingAuthCompletion
+        self.pendingAuthCompletion = nil
+        cb?(false)
     }
 
     /// Starts periodic non-blocking polling of `aiagent_ios_poll_events_json` while foregrounded.
@@ -101,21 +151,33 @@ final class RustSessionBridge: ObservableObject {
     }
 
     /// Switches to a new validated HTTPS backend origin, destroying the old Rust session,
-    /// invalidating and replacing the `URLSession` adapter, and resetting the WebView skeleton.
+    /// invalidating and replacing the `URLSession` adapter, purging staged attachment files,
+    /// and resetting the WebView skeleton. Safe under rapid consecutive origin switches.
     func switchBackendOrigin(to newOrigin: String, completion: ((Bool) -> Void)? = nil) {
         guard let normalized = KeychainSecretStore.normalizeStrictHTTPSOrigin(newOrigin) else {
             self.lastError = "Invalid HTTPS origin"
             completion?(false)
             return
         }
+
+        self.bridgeSessionEpoch &+= 1
+        let targetEpoch = self.bridgeSessionEpoch
+        self.activeSessionInstanceId = nil
+        self.activeTransportInstanceId = nil
+
+        stagingStore.cleanupAllActive(reason: "origin_switch")
         transportAdapter?.invalidate(reason: "origin_switch")
-        transportAdapter = Self.makeTransportAdapter(owner: self)
+        transportAdapter = Self.makeTransportAdapter(
+            owner: self,
+            bridgeEpoch: targetEpoch,
+            stagingDirectoryPath: stagingStore.stagingDirectoryPath
+        )
 
         self.isAuthenticated = false
         self.reauthRequired = false
         self.isVerifyingSession = false
         self.lastError = nil
-        self.pendingAuthCompletion = nil
+        self.failPendingAuthCompletion()
         self.currentOrigin = normalized
 
         #if canImport(ClientAppIosFFI)
@@ -129,7 +191,7 @@ final class RustSessionBridge: ObservableObject {
                 aiagent_ios_create_session(cURL)
             }
             Task { @MainActor [weak self] in
-                guard let self else {
+                guard let self, self.bridgeSessionEpoch == targetEpoch else {
                     if let newHandle {
                         aiagent_ios_destroy_session(newHandle)
                     }
@@ -137,7 +199,9 @@ final class RustSessionBridge: ObservableObject {
                     return
                 }
                 self.sessionHandle = newHandle
-                if newHandle == nil {
+                if let newHandle {
+                    self.syncActiveIdentityFromHandle(newHandle)
+                } else {
                     self.lastError = "Rejected non-HTTPS or invalid backend base URL"
                 }
                 self.originSwitchRevision &+= 1
@@ -159,9 +223,11 @@ final class RustSessionBridge: ObservableObject {
             completion?(false)
             return
         }
+        self.failPendingAuthCompletion()
         self.isVerifyingSession = true
         self.lastError = nil
         self.pendingAuthCompletion = completion
+        let expectedEpoch = self.bridgeSessionEpoch
 
         let obj: [String: Any] = [
             "type": "login_with_token",
@@ -171,19 +237,17 @@ final class RustSessionBridge: ObservableObject {
               let json = String(data: data, encoding: .utf8) else {
             self.isVerifyingSession = false
             self.lastError = "Failed to encode login action"
-            completion?(false)
+            self.failPendingAuthCompletion()
             return
         }
         dispatchJSONAsync(json) { [weak self] resp in
-            guard let self else { return }
+            guard let self, self.bridgeSessionEpoch == expectedEpoch else { return }
             if resp == nil {
                 self.isVerifyingSession = false
                 if self.lastError == nil {
                     self.lastError = "Session bridge is not ready; please retry"
                 }
-                let cb = self.pendingAuthCompletion
-                self.pendingAuthCompletion = nil
-                cb?(false)
+                self.failPendingAuthCompletion()
             }
         }
     }
@@ -196,6 +260,7 @@ final class RustSessionBridge: ObservableObject {
             completion?(nil)
             return
         }
+        let expectedEpoch = self.bridgeSessionEpoch
         workerQueue.async { [weak self] in
             let response: String? = actionJSON.withCString { cJSON in
                 guard let rawPtr = aiagent_ios_dispatch_json(handle, cJSON) else {
@@ -204,11 +269,15 @@ final class RustSessionBridge: ObservableObject {
                 defer { aiagent_ios_free_string(rawPtr) }
                 return String(cString: rawPtr)
             }
-            self?.drainTransportRequestsOnWorkerQueue(handle: handle)
+            self?.drainTransportRequestsOnWorkerQueue(handle: handle, expectedEpoch: expectedEpoch)
             Task { @MainActor [weak self] in
+                guard let self, self.bridgeSessionEpoch == expectedEpoch, self.sessionHandle == handle else {
+                    completion?(nil)
+                    return
+                }
                 if let resp = response {
-                    self?.updatePublishedFlags(fromJSON: resp)
-                    self?.shellRevision &+= 1
+                    self.updatePublishedFlags(fromJSON: resp, expectedEpoch: expectedEpoch)
+                    self.shellRevision &+= 1
                 }
                 completion?(response)
             }
@@ -216,6 +285,34 @@ final class RustSessionBridge: ObservableObject {
         #else
         completion?(nil)
         #endif
+    }
+
+    /// Requests real backend cancellation of a task (`POST /v1/tasks/{task_id}/cancel`).
+    func cancelTask(taskId: String, emergency: Bool = false, completion: ((String?) -> Void)? = nil) {
+        let obj: [String: Any] = [
+            "type": emergency ? "emergency_stop_task" : "cancel_task",
+            "task_id": taskId,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let json = String(data: data, encoding: .utf8) else {
+            completion?(nil)
+            return
+        }
+        dispatchJSONAsync(json, completion: completion)
+    }
+
+    /// Reconciles task status against real backend `GET /v1/tasks/{task_id}` (e.g. after OutcomeUnknown).
+    func reconcileTaskStatus(taskId: String, completion: ((String?) -> Void)? = nil) {
+        let obj: [String: Any] = [
+            "type": "reconcile_task_status",
+            "task_id": taskId,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let json = String(data: data, encoding: .utf8) else {
+            completion?(nil)
+            return
+        }
+        dispatchJSONAsync(json, completion: completion)
     }
 
     /// Verifies Keychain-stored credentials against real backend `GET /v1/auth/session` via Rust.
@@ -240,9 +337,11 @@ final class RustSessionBridge: ObservableObject {
             completion?(false)
             return
         }
+        self.failPendingAuthCompletion()
         self.isVerifyingSession = true
         self.lastError = nil
         self.pendingAuthCompletion = completion
+        let expectedEpoch = self.bridgeSessionEpoch
 
         workerQueue.async { [weak self] in
             let dispatchResp: String? = token.withCString { cToken in
@@ -258,10 +357,13 @@ final class RustSessionBridge: ObservableObject {
                     return String(cString: ptr)
                 }
             }
-            self?.drainTransportRequestsOnWorkerQueue(handle: handle)
+            self?.drainTransportRequestsOnWorkerQueue(handle: handle, expectedEpoch: expectedEpoch)
             Task { @MainActor [weak self] in
+                guard let self, self.bridgeSessionEpoch == expectedEpoch, self.sessionHandle == handle else {
+                    return
+                }
                 if let resp = dispatchResp {
-                    self?.updatePublishedFlags(fromJSON: resp)
+                    self.updatePublishedFlags(fromJSON: resp, expectedEpoch: expectedEpoch)
                 }
             }
         }
@@ -273,16 +375,18 @@ final class RustSessionBridge: ObservableObject {
         #endif
     }
 
-    /// Logs out: sends `DELETE /v1/auth/session`, invalidates and replaces `URLSession`, purges
-    /// origin Keychain credentials, and purges Rust session scope.
+    /// Logs out: purges staged attachment files, sends `DELETE /v1/auth/session`, invalidates and
+    /// replaces `URLSession`, purges origin Keychain credentials, and purges Rust session scope.
     func logoutAndPurge(keychainStore: KeychainSecretStore, reason: String = "user_logout") {
         let originToPurge = self.currentOrigin
         try? keychainStore.purgeOrigin(originToPurge)
+        stagingStore.cleanupAllActive(reason: "logout")
         self.isAuthenticated = false
         self.reauthRequired = true
         self.isVerifyingSession = false
         self.lastError = nil
-        self.pendingAuthCompletion = nil
+        self.failPendingAuthCompletion()
+        let logoutEpoch = self.bridgeSessionEpoch
 
         let obj: [String: Any] = [
             "type": "logout_and_purge",
@@ -291,9 +395,13 @@ final class RustSessionBridge: ObservableObject {
         if let data = try? JSONSerialization.data(withJSONObject: obj),
            let json = String(data: data, encoding: .utf8) {
             dispatchJSONAsync(json) { [weak self] _ in
-                guard let self else { return }
+                guard let self, self.bridgeSessionEpoch == logoutEpoch else { return }
                 let oldAdapter = self.transportAdapter
-                self.transportAdapter = Self.makeTransportAdapter(owner: self)
+                self.transportAdapter = Self.makeTransportAdapter(
+                    owner: self,
+                    bridgeEpoch: self.bridgeSessionEpoch,
+                    stagingDirectoryPath: self.stagingStore.stagingDirectoryPath
+                )
                 // Allow the queued DELETE /v1/auth/session request a bounded 350ms window
                 // to reach the server while local state and Keychain are already purged fail-closed.
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
@@ -302,7 +410,11 @@ final class RustSessionBridge: ObservableObject {
             }
         } else {
             transportAdapter?.invalidate(reason: "logout")
-            transportAdapter = Self.makeTransportAdapter(owner: self)
+            transportAdapter = Self.makeTransportAdapter(
+                owner: self,
+                bridgeEpoch: self.bridgeSessionEpoch,
+                stagingDirectoryPath: self.stagingStore.stagingDirectoryPath
+            )
         }
     }
 
@@ -310,8 +422,9 @@ final class RustSessionBridge: ObservableObject {
     func pollEventsAsync() {
         #if canImport(ClientAppIosFFI)
         guard let handle = sessionHandle else { return }
+        let expectedEpoch = self.bridgeSessionEpoch
         workerQueue.async { [weak self] in
-            self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle)
+            self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle, expectedEpoch: expectedEpoch)
         }
         #endif
     }
@@ -344,17 +457,18 @@ final class RustSessionBridge: ObservableObject {
         #endif
     }
 
-    /// Invoked on `.background`: immediately cancels all `URLSessionTask`s, cancels Rust SSE,
-    /// disconnects Observe WS, and wipes Observe frame buffer.
+    /// Invoked on `.background`: immediately cancels all `URLSessionTask`s, purges staged temp
+    /// attachment files, cancels Rust SSE, disconnects Observe WS, and wipes Observe frame buffer.
     func handleBackgroundTransition() {
         stopEventPolling()
+        stagingStore.cleanupAllActive(reason: "app_background")
         transportAdapter?.cancelAll(reason: "app_background")
         #if canImport(ClientAppIosFFI)
         guard let handle = sessionHandle,
               let rawPtr = aiagent_ios_on_background(handle) else { return }
         defer { aiagent_ios_free_string(rawPtr) }
         let report = String(cString: rawPtr)
-        updatePublishedFlags(fromJSON: report)
+        updatePublishedFlags(fromJSON: report, expectedEpoch: self.bridgeSessionEpoch)
         shellRevision &+= 1
         #endif
     }
@@ -366,7 +480,7 @@ final class RustSessionBridge: ObservableObject {
               let rawPtr = aiagent_ios_on_resume(handle) else { return }
         defer { aiagent_ios_free_string(rawPtr) }
         let report = String(cString: rawPtr)
-        updatePublishedFlags(fromJSON: report)
+        updatePublishedFlags(fromJSON: report, expectedEpoch: self.bridgeSessionEpoch)
         shellRevision &+= 1
         #endif
         startEventPolling()
@@ -381,22 +495,41 @@ final class RustSessionBridge: ObservableObject {
     }
 
     /// Starts a real 3-step chunked multimodal upload (up to 25 MiB) for a file picked via
-    /// `UIDocumentPickerViewController` without serializing >4 MiB Base64 JSON across FFI.
+    /// `UIDocumentPickerViewController` with full `AttachmentOperationSnapshot` fencing across
+    /// every async boundary and deterministic temp file cleanup.
     func startChunkedAttachmentUpload(fileURL: URL) {
+        #if canImport(ClientAppIosFFI)
+        guard let handle = sessionHandle, self.isAuthenticated, !self.reauthRequired else {
+            self.lastError = "Session must be verified before uploading attachments."
+            return
+        }
+        let expectedEpoch = self.bridgeSessionEpoch
         let filename = fileURL.lastPathComponent
         let resourceValues = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
-        let sizeBytes = UInt64(max(0, resourceValues?.fileSize ?? 0))
+        let reportedSize = UInt64(max(0, resourceValues?.fileSize ?? 0))
         let mimeType = resourceValues?.contentType?.preferredMIMEType ?? "application/octet-stream"
 
-        guard sizeBytes > 0, sizeBytes <= Self.maxAttachmentBytes else {
+        if reportedSize > Self.maxAttachmentBytes {
             self.lastError = "Attachment must be between 1 byte and 25 MiB."
+            return
+        }
+
+        // Capture immutable AttachmentOperationSnapshot synchronously at file-picker selection time.
+        guard let initialSnapshot = Self.captureAttachmentSnapshotSync(handle: handle) else {
+            self.lastError = "Session scope unavailable for attachment upload."
             return
         }
 
         let localId = UUID().uuidString
         let chunkSize = Self.attachmentChunkBytes
+        let staging = self.stagingStore
 
         workerQueue.async { [weak self] in
+            // Boundary 1: Verify snapshot before starting security-scoped access.
+            guard Self.verifySnapshotMatchesLive(handle: handle, expected: initialSnapshot) else {
+                return
+            }
+
             let accessGranted = fileURL.startAccessingSecurityScopedResource()
             defer {
                 if accessGranted {
@@ -404,127 +537,218 @@ final class RustSessionBridge: ObservableObject {
                 }
             }
 
-            // Copy to a temporary app-sandbox file so background chunk reads remain valid
-            // after the security-scoped picker URL scope closes.
-            let stagedURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("aiagent-upload-\(localId)-\(filename)")
+            // Boundary 2 & 3: Single-pass 64 KiB streaming copy + SHA-256 hashing into isolated
+            // staging directory, verifying snapshot at every 64 KiB chunk.
+            let staged: StagedAttachmentPayload
             do {
-                if FileManager.default.fileExists(atPath: stagedURL.path) {
-                    try FileManager.default.removeItem(at: stagedURL)
+                staged = try staging.stageStreaming(
+                    from: fileURL,
+                    operationId: initialSnapshot.attachmentOperationId,
+                    localId: localId,
+                    chunkSize: chunkSize,
+                    isStillValid: {
+                        Self.verifySnapshotMatchesLive(handle: handle, expected: initialSnapshot)
+                    }
+                )
+            } catch AttachmentStagingStore.StagingError.fencedOutDuringStaging {
+                return
+            } catch AttachmentStagingStore.StagingError.exceedsMaxSize,
+                    AttachmentStagingStore.StagingError.emptyFile {
+                Task { @MainActor [weak self] in
+                    guard let self, self.bridgeSessionEpoch == expectedEpoch else { return }
+                    self.lastError = "Attachment must be between 1 byte and 25 MiB."
                 }
-                try FileManager.default.copyItem(at: fileURL, to: stagedURL)
+                return
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.lastError = "Failed to stage attachment for upload"
+                    guard let self, self.bridgeSessionEpoch == expectedEpoch else { return }
+                    self.lastError = "Failed to stage attachment for upload"
                 }
                 return
             }
 
-            guard let handle = try? FileHandle(forReadingFrom: stagedURL) else {
-                Task { @MainActor [weak self] in
-                    self?.lastError = "Failed to open staged attachment"
-                }
-                return
-            }
-            defer { try? handle.close() }
-
-            var totalHasher = SHA256()
-            var chunkDigests: [String] = []
-            var totalRead: UInt64 = 0
-
-            while true {
-                guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    break
-                }
-                totalRead += UInt64(chunk.count)
-                totalHasher.update(data: chunk)
-                let digest = SHA256.hash(data: chunk)
-                chunkDigests.append(digest.map { String(format: "%02x", $0) }.joined())
-            }
-
-            guard totalRead > 0, totalRead <= Self.maxAttachmentBytes else {
-                Task { @MainActor [weak self] in
-                    self?.lastError = "Attachment size invalid or exceeds 25 MiB cap."
-                }
+            // Boundary 4: Re-verify snapshot before JSON encoding & FFI dispatch.
+            guard Self.verifySnapshotMatchesLive(handle: handle, expected: initialSnapshot) else {
+                staging.cleanup(operationId: staged.operationId)
                 return
             }
 
-            let totalSha = totalHasher.finalize().map { String(format: "%02x", $0) }.joined()
             let obj: [String: Any] = [
                 "type": "start_chunked_attachment_upload",
                 "local_id": localId,
                 "filename": filename,
                 "mime_type": mimeType,
-                "byte_length": totalRead,
-                "sha256": totalSha,
-                "file_path": stagedURL.path,
-                "chunk_size": chunkSize,
-                "chunk_sha256s": chunkDigests,
+                "byte_length": staged.totalBytes,
+                "sha256": staged.totalSha256,
+                "file_path": staged.stagedURL.path,
+                "chunk_size": staged.chunkSize,
+                "chunk_sha256s": staged.chunkSha256s,
+                "operation_snapshot": initialSnapshot.toDictionary(),
             ]
             guard let data = try? JSONSerialization.data(withJSONObject: obj),
                   let json = String(data: data, encoding: .utf8) else {
+                staging.cleanup(operationId: staged.operationId)
+                Task { @MainActor [weak self] in
+                    guard let self, self.bridgeSessionEpoch == expectedEpoch else { return }
+                    self.lastError = "Failed to encode attachment upload payload"
+                }
                 return
             }
 
+            // Boundary 5: Dispatch into Rust directly on workerQueue (still fenced by snapshot).
+            let response: String? = json.withCString { cJSON in
+                guard let rawPtr = aiagent_ios_dispatch_json(handle, cJSON) else {
+                    return nil
+                }
+                defer { aiagent_ios_free_string(rawPtr) }
+                return String(cString: rawPtr)
+            }
+
+            let accepted = response
+                .flatMap { $0.data(using: .utf8) }
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                .flatMap { $0["ok"] as? Bool } ?? false
+
+            if !accepted {
+                staging.cleanup(operationId: staged.operationId)
+            }
+
+            self?.drainTransportRequestsOnWorkerQueue(handle: handle, expectedEpoch: expectedEpoch)
             Task { @MainActor [weak self] in
-                self?.dispatchJSONAsync(json)
+                guard let self, self.bridgeSessionEpoch == expectedEpoch, self.sessionHandle == handle else {
+                    if !accepted {
+                        staging.cleanup(operationId: staged.operationId)
+                    }
+                    return
+                }
+                if let resp = response {
+                    self.updatePublishedFlags(fromJSON: resp, expectedEpoch: expectedEpoch)
+                    self.shellRevision &+= 1
+                }
             }
         }
+        #else
+        self.lastError = "ClientAppIosFFI XCFramework not linked"
+        #endif
     }
 
     // MARK: - Transport Queue Bridge (called from IosTransportAdapter background queue)
 
-    private nonisolated func submitTransportResponseJSON(_ responseJSON: String) {
+    private nonisolated func submitTransportResponseJSON(_ responseJSON: String, bridgeEpoch: UInt64) {
         #if canImport(ClientAppIosFFI)
         Task { @MainActor [weak self] in
-            guard let self, let handle = self.sessionHandle else { return }
+            guard let self,
+                  self.bridgeSessionEpoch == bridgeEpoch,
+                  let handle = self.sessionHandle else { return }
             self.workerQueue.async { [weak self] in
                 responseJSON.withCString { cResp in
                     if let ptr = aiagent_ios_submit_transport_response_json(handle, cResp) {
                         aiagent_ios_free_string(ptr)
                     }
                 }
-                self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle)
+                self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle, expectedEpoch: bridgeEpoch)
             }
         }
         #endif
     }
 
-    private nonisolated func submitSseEventJSON(_ sseEventJSON: String) {
+    private nonisolated func submitSseEventJSON(_ sseEventJSON: String, bridgeEpoch: UInt64) {
         #if canImport(ClientAppIosFFI)
         Task { @MainActor [weak self] in
-            guard let self, let handle = self.sessionHandle else { return }
+            guard let self,
+                  self.bridgeSessionEpoch == bridgeEpoch,
+                  let handle = self.sessionHandle else { return }
             self.workerQueue.async { [weak self] in
                 sseEventJSON.withCString { cEvt in
                     if let ptr = aiagent_ios_submit_sse_event_json(handle, cEvt) {
                         aiagent_ios_free_string(ptr)
                     }
                 }
-                self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle)
+                self?.pollEventsAndDrainTransportOnWorkerQueue(handle: handle, expectedEpoch: bridgeEpoch)
             }
         }
         #endif
     }
 
     #if canImport(ClientAppIosFFI)
-    private nonisolated func drainTransportRequestsOnWorkerQueue(handle: OpaquePointer) {
+    private func syncActiveIdentityFromHandle(_ handle: OpaquePointer) {
+        let getStateJSON = #"{"type":"get_state"}"#
+        let resp: String? = getStateJSON.withCString { cJSON in
+            guard let ptr = aiagent_ios_dispatch_json(handle, cJSON) else { return nil }
+            defer { aiagent_ios_free_string(ptr) }
+            return String(cString: ptr)
+        }
+        if let resp,
+           let data = resp.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let state = dict["state"] as? [String: Any] {
+            if let sid = state["session_instance_id"] as? NSNumber {
+                self.activeSessionInstanceId = sid.uint64Value
+            }
+            if let tid = state["transport_instance_id"] as? NSNumber {
+                self.activeTransportInstanceId = tid.uint64Value
+            }
+        }
+    }
+
+    private nonisolated static func captureAttachmentSnapshotSync(
+        handle: OpaquePointer
+    ) -> AttachmentOperationSnapshot? {
+        guard let ptr = aiagent_ios_capture_attachment_snapshot_json(handle) else { return nil }
+        defer { aiagent_ios_free_string(ptr) }
+        let json = String(cString: ptr)
+        guard let data = json.data(using: .utf8) else { return nil }
+        struct CaptureEnvelope: Decodable {
+            let ok: Bool
+            let snapshot: AttachmentOperationSnapshot?
+        }
+        guard let env = try? JSONDecoder().decode(CaptureEnvelope.self, from: data),
+              env.ok,
+              let snap = env.snapshot else {
+            return nil
+        }
+        return snap
+    }
+
+    private nonisolated static func verifySnapshotMatchesLive(
+        handle: OpaquePointer,
+        expected: AttachmentOperationSnapshot
+    ) -> Bool {
+        guard let live = captureAttachmentSnapshotSync(handle: handle) else {
+            return false
+        }
+        return expected.matchesScope(of: live)
+    }
+
+    private nonisolated func drainTransportRequestsOnWorkerQueue(
+        handle: OpaquePointer,
+        expectedEpoch: UInt64
+    ) {
         guard let ptr = aiagent_ios_poll_transport_requests_json(handle) else { return }
         defer { aiagent_ios_free_string(ptr) }
         let json = String(cString: ptr)
         Task { @MainActor [weak self] in
-            self?.transportAdapter?.handlePolledRequestsJSON(json)
+            guard let self,
+                  self.bridgeSessionEpoch == expectedEpoch,
+                  self.sessionHandle == handle else { return }
+            self.transportAdapter?.handlePolledRequestsJSON(json)
         }
     }
 
-    private nonisolated func pollEventsAndDrainTransportOnWorkerQueue(handle: OpaquePointer) {
+    private nonisolated func pollEventsAndDrainTransportOnWorkerQueue(
+        handle: OpaquePointer,
+        expectedEpoch: UInt64
+    ) {
         guard let ptr = aiagent_ios_poll_events_json(handle) else { return }
         defer { aiagent_ios_free_string(ptr) }
         let json = String(cString: ptr)
-        drainTransportRequestsOnWorkerQueue(handle: handle)
+        drainTransportRequestsOnWorkerQueue(handle: handle, expectedEpoch: expectedEpoch)
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.updatePublishedFlags(fromJSON: json)
+            guard let self,
+                  self.bridgeSessionEpoch == expectedEpoch,
+                  self.sessionHandle == handle else { return }
+            self.updatePublishedFlags(fromJSON: json, expectedEpoch: expectedEpoch)
             if let data = json.data(using: .utf8),
                let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let count = dict["event_count"] as? Int,
@@ -535,10 +759,33 @@ final class RustSessionBridge: ObservableObject {
     }
     #endif
 
-    private func updatePublishedFlags(fromJSON json: String) {
+    private func updatePublishedFlags(fromJSON json: String, expectedEpoch: UInt64) {
+        guard self.bridgeSessionEpoch == expectedEpoch else { return }
         guard let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
+        }
+
+        // Verify sessionInstanceId / transportInstanceId before mutating any published state.
+        var verifiedOrigin = self.currentOrigin
+        if let state = dict["state"] as? [String: Any] {
+            if let sidNum = state["session_instance_id"] as? NSNumber {
+                let incomingSid = sidNum.uint64Value
+                if let activeSid = self.activeSessionInstanceId, activeSid != incomingSid {
+                    return
+                }
+                self.activeSessionInstanceId = incomingSid
+            }
+            if let tidNum = state["transport_instance_id"] as? NSNumber {
+                let incomingTid = tidNum.uint64Value
+                if let activeTid = self.activeTransportInstanceId, activeTid != incomingTid {
+                    return
+                }
+                self.activeTransportInstanceId = incomingTid
+            }
+            if let baseURL = state["base_url"] as? String, !baseURL.isEmpty {
+                verifiedOrigin = baseURL
+            }
         }
 
         if let reauth = dict["reauth_required"] as? Bool {
@@ -578,23 +825,23 @@ final class RustSessionBridge: ObservableObject {
                     self.isVerifyingSession = false
                     self.isAuthenticated = false
                     self.reauthRequired = true
+                    self.stagingStore.cleanupAllActive(reason: "auth_revocation")
                     let detail = (ev["detail"] as? String) ?? ""
                     if detail.contains("401") || detail.contains("403") {
-                        self.onUnauthorizedPurgeKeychain?(self.currentOrigin)
+                        self.onUnauthorizedPurgeKeychain?(verifiedOrigin)
                     }
                     if !detail.isEmpty {
                         self.lastError = "Authentication failed (\(detail))"
                     } else {
                         self.lastError = "Authentication failed"
                     }
-                    let cb = self.pendingAuthCompletion
-                    self.pendingAuthCompletion = nil
-                    cb?(false)
+                    self.failPendingAuthCompletion()
                 } else if kind == "logged_out" {
                     self.isVerifyingSession = false
                     self.isAuthenticated = false
                     self.reauthRequired = true
-                    self.onUnauthorizedPurgeKeychain?(self.currentOrigin)
+                    self.stagingStore.cleanupAllActive(reason: "logged_out")
+                    self.onUnauthorizedPurgeKeychain?(verifiedOrigin)
                 }
             }
         }

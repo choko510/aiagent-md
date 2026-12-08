@@ -123,6 +123,16 @@ char *aiagent_ios_poll_dom_patch_json(AiAgentIosSession *session);
 void aiagent_ios_reset_dom_patch_tracker(AiAgentIosSession *session);
 
 /**
+ * Captures an immutable AttachmentOperationSnapshot JSON bound to the live session,
+ * transport instance, auth/revocation epochs, origin, principal, workspace scope, and draft.
+ * Fails closed if the session is NULL, destroyed, or not server-verified.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON payload. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_capture_attachment_snapshot_json(AiAgentIosSession *session);
+
+/**
  * Handles iOS background transition: cancels all in-flight HTTP/SSE requests, disconnects Observe WS,
  * wipes Observe frame/texture buffers immediately, and flags re-authorization required for resume.
  *

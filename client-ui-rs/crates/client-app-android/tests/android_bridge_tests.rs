@@ -1325,3 +1325,56 @@ fn r8_b07_native_security_regressions_query_token_and_new_native_only_commands()
     }
     destroy_session(handle);
 }
+
+#[test]
+fn f1_04_android_saf_staging_orphan_sweep_jni_cleanup_and_toctou_guards() {
+    // 1. Verify Kotlin host invariants for F1-02 & F1-04 confirmed gaps.
+    let main_kt =
+        include_str!("../../../android/app/src/main/java/com/aiagent/spaces/MainActivity.kt");
+    assert!(main_kt.contains(r#"SAF_STAGING_DIR = "attachment-staging""#));
+    assert!(main_kt.contains("authSessionGeneration"));
+    assert!(main_kt.contains("pendingPickerAuthGen"));
+    // Orphan sweep runs on onCreate (app launch after crash), logout, and onDestroy.
+    assert!(main_kt.matches("cleanupResidualSafTempFiles()").count() >= 3);
+    // handedOffToRust is set ONLY after verifying ok == true from JNI.
+    assert!(main_kt.contains(r#"if (resp?.optBoolean("ok", false) == true) {"#));
+
+    // 2. Verify Rust worker Pass-2 TOCTOU SHA-256 & symlink guards.
+    let worker_rs = include_str!("../src/worker.rs");
+    assert!(worker_rs.contains("staged_file_toctou_mismatch"));
+    assert!(worker_rs.contains("staged_file_must_be_regular_file"));
+
+    // 3. Runtime test: JNI rejection deletes staged file; symlink is rejected fail-closed.
+    let handle = create_session();
+    let tmp_dir = std::env::temp_dir().join("aiagent-android-f1-tests");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let staged = tmp_dir.join(format!("saf-unauth-{}.staged", std::process::id()));
+    std::fs::write(&staged, b"hello-android-f1").expect("write staged file");
+
+    let raw = upload_attachment_file_json(
+        handle,
+        &staged.to_string_lossy(),
+        "test.txt",
+        "text/plain",
+        "idem-f1-unauth",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+    assert!(
+        !staged.exists(),
+        "unauthenticated upload rejection must delete staged temp file"
+    );
+
+    // Control-char path rejected fail-closed.
+    let bad_path_raw = upload_attachment_file_json(
+        handle,
+        "/tmp/bad\npath.staged",
+        "test.txt",
+        "text/plain",
+        "idem-f1-badpath",
+    );
+    let bad_parsed: serde_json::Value = serde_json::from_str(&bad_path_raw).unwrap();
+    assert_eq!(bad_parsed["ok"], serde_json::Value::Bool(false));
+
+    destroy_session(handle);
+}

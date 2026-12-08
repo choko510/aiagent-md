@@ -15,8 +15,8 @@ use crate::routes::{
     ROUTE_AUTH_SESSION, ROUTE_MODELS, ROUTE_MULTIMODAL_UPLOADS, ROUTE_UI_CHATS, ROUTE_UI_SPACES,
     ROUTE_UI_STUDIO_ROLLBACK, ROUTE_UI_STUDIO_STATE, SessionInstanceId, TransportIdentityEnvelope,
     TransportInstanceId, route_approval_decision, route_artifact_download,
-    route_multimodal_upload_chunk, route_multimodal_upload_complete, route_ui_activity,
-    route_ui_channel_messages, route_ui_channel_stream, route_ui_space_channels,
+    route_multimodal_upload_chunk, route_multimodal_upload_complete, route_task_action,
+    route_ui_activity, route_ui_channel_messages, route_ui_channel_stream, route_ui_space_channels,
 };
 use client_core::{
     ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalSettleResult, AuthMode,
@@ -25,8 +25,11 @@ use client_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum automatic retry attempts for transient 429 / 5xx responses on retryable requests.
@@ -40,6 +43,401 @@ pub const DEFAULT_ATTACHMENT_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Hard upper bound per chunk upload (2 MiB).
 pub const MAX_ATTACHMENT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Streaming read buffer size (64 KiB) for TOCTOU verification and staging.
+pub const ATTACHMENT_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+static NEXT_ATTACHMENT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a strictly monotonic, never-reused attachment operation identifier.
+#[must_use]
+pub fn next_attachment_operation_id() -> u64 {
+    NEXT_ATTACHMENT_OPERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Immutable session & scope identity snapshot captured at iOS file-picker selection time
+/// and verified across every async boundary (staging, hashing, FFI dispatch, upload init,
+/// chunk upload, upload complete, delayed retry, completion/error callback).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentOperationSnapshot {
+    pub session_instance_id: u64,
+    pub transport_instance_id: u64,
+    pub session_epoch: u64,
+    pub revocation_epoch: u64,
+    pub backend_origin: String,
+    #[serde(default)]
+    pub principal_identity: Option<String>,
+    pub workspace_scope: String,
+    pub draft_identity: String,
+    pub attachment_operation_id: u64,
+}
+
+/// Exact reason an attachment operation snapshot failed identity/scope fencing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentScopeMismatch {
+    SessionInstanceMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    TransportInstanceMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    SessionEpochMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    RevocationEpochMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    BackendOriginMismatch {
+        expected: String,
+        actual: String,
+    },
+    PrincipalIdentityMismatch {
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    WorkspaceScopeMismatch {
+        expected: String,
+        actual: String,
+    },
+    DraftIdentityMismatch {
+        expected: String,
+        actual: String,
+    },
+}
+
+impl AttachmentOperationSnapshot {
+    /// Verifies that every identity and scope dimension of `self` (captured at selection time)
+    /// matches `live` (current session state). Fails closed on ANY mismatch.
+    pub fn verify_matches(&self, live: &Self) -> Result<(), AttachmentScopeMismatch> {
+        if self.session_instance_id != live.session_instance_id {
+            return Err(AttachmentScopeMismatch::SessionInstanceMismatch {
+                expected: live.session_instance_id,
+                actual: self.session_instance_id,
+            });
+        }
+        if self.transport_instance_id != live.transport_instance_id {
+            return Err(AttachmentScopeMismatch::TransportInstanceMismatch {
+                expected: live.transport_instance_id,
+                actual: self.transport_instance_id,
+            });
+        }
+        if self.session_epoch != live.session_epoch {
+            return Err(AttachmentScopeMismatch::SessionEpochMismatch {
+                expected: live.session_epoch,
+                actual: self.session_epoch,
+            });
+        }
+        if self.revocation_epoch != live.revocation_epoch {
+            return Err(AttachmentScopeMismatch::RevocationEpochMismatch {
+                expected: live.revocation_epoch,
+                actual: self.revocation_epoch,
+            });
+        }
+        if self.backend_origin != live.backend_origin {
+            return Err(AttachmentScopeMismatch::BackendOriginMismatch {
+                expected: live.backend_origin.clone(),
+                actual: self.backend_origin.clone(),
+            });
+        }
+        if self.principal_identity != live.principal_identity {
+            return Err(AttachmentScopeMismatch::PrincipalIdentityMismatch {
+                expected: live.principal_identity.clone(),
+                actual: self.principal_identity.clone(),
+            });
+        }
+        if self.workspace_scope != live.workspace_scope {
+            return Err(AttachmentScopeMismatch::WorkspaceScopeMismatch {
+                expected: live.workspace_scope.clone(),
+                actual: self.workspace_scope.clone(),
+            });
+        }
+        if self.draft_identity != live.draft_identity {
+            return Err(AttachmentScopeMismatch::DraftIdentityMismatch {
+                expected: live.draft_identity.clone(),
+                actual: self.draft_identity.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Live attachment scope fence tracked by [`AppleUrlSessionTransportQueue`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttachmentScopeFence {
+    pub revocation_epoch: u64,
+    pub principal_identity: Option<String>,
+    pub workspace_scope: String,
+    pub draft_identity: String,
+}
+
+/// Pure-Rust incremental SHA-256 hasher (works on both host targets and `aarch64-apple-ios`).
+#[derive(Debug, Clone)]
+pub struct StreamingSha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Default for StreamingSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingSha256 {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(input.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
+            self.buffer_len += take;
+            input = &input[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buffer_len = input.len();
+        }
+    }
+
+    #[must_use]
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buffer_len > 56 {
+            let pad = [0u8; 64];
+            self.update(&pad[..64 - self.buffer_len]);
+        }
+        let pad_len = 56 - self.buffer_len;
+        if pad_len > 0 {
+            let pad = [0u8; 56];
+            self.update(&pad[..pad_len]);
+        }
+        self.update(&bit_len.to_be_bytes());
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+/// Deterministically removes a staged temporary attachment file if it exists.
+/// Returns `true` if the file existed and was deleted.
+pub fn cleanup_staged_attachment_file(file_path: &str) -> bool {
+    if file_path.trim().is_empty() {
+        return false;
+    }
+    let path = Path::new(file_path);
+    if fs::symlink_metadata(path).is_ok() {
+        fs::remove_file(path).is_ok()
+    } else {
+        false
+    }
+}
+
+/// Guards against TOCTOU on a staged attachment file by rejecting symlinks, verifying exact total
+/// byte length (<= 25 MiB), streaming the requested slice in 64 KiB chunks, and verifying SHA-256.
+pub fn verify_staged_attachment_slice(
+    file_path: &str,
+    offset: u64,
+    length: u64,
+    expected_total_bytes: u64,
+    expected_chunk_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    if length == 0 || length > MAX_ATTACHMENT_CHUNK_BYTES as u64 {
+        return Err("invalid_upload_chunk_length".to_owned());
+    }
+    if expected_total_bytes == 0 || expected_total_bytes > MAX_ATTACHMENT_BYTES {
+        return Err("attachment_exceeds_25mib_cap".to_owned());
+    }
+    let path = Path::new(file_path);
+    let sym_meta =
+        fs::symlink_metadata(path).map_err(|e| format!("staged_file_stat_failed: {e}"))?;
+    if !sym_meta.file_type().is_file() {
+        return Err("staged_file_must_be_regular_file".to_owned());
+    }
+    if sym_meta.len() != expected_total_bytes {
+        return Err(format!(
+            "toctou_size_mismatch: expected {expected_total_bytes}, actual {}",
+            sym_meta.len()
+        ));
+    }
+    let mut file = File::open(path).map_err(|e| format!("staged_file_open_failed: {e}"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("staged_file_seek_failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(length as usize);
+    let mut hasher = StreamingSha256::new();
+    let mut buf = [0u8; ATTACHMENT_STREAM_BUFFER_BYTES];
+    let mut remaining = length as usize;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|e| format!("staged_file_read_failed: {e}"))?;
+        if n == 0 {
+            return Err("toctou_unexpected_eof".to_owned());
+        }
+        hasher.update(&buf[..n]);
+        out.extend_from_slice(&buf[..n]);
+        remaining -= n;
+    }
+    let actual_sha = hasher.finalize_hex();
+    if !actual_sha.eq_ignore_ascii_case(expected_chunk_sha256.trim()) {
+        return Err("toctou_chunk_sha256_mismatch".to_owned());
+    }
+    Ok(out)
+}
 
 /// Computes bounded exponential backoff delay in milliseconds (500ms * 2^attempt, capped at 30s),
 /// honoring numeric `Retry-After` seconds when provided by the server.
@@ -248,6 +646,21 @@ pub enum IosWorkerCommand {
         chunk_size: usize,
         chunk_sha256s: Vec<String>,
         idempotency_key: String,
+        operation_snapshot: AttachmentOperationSnapshot,
+    },
+    CancelAttachmentUpload {
+        local_id: Option<String>,
+        attachment_operation_id: Option<u64>,
+    },
+    CancelTask {
+        session_epoch: u64,
+        task_id: String,
+        idempotency_key: String,
+        emergency: bool,
+    },
+    ReconcileTaskStatus {
+        session_epoch: u64,
+        task_id: String,
     },
     RollbackStudioToLkg {
         session_epoch: u64,
@@ -362,17 +775,41 @@ pub enum IosWorkerEvent {
         upload_id: String,
         uploaded_bytes: u64,
         total_bytes: u64,
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
     },
     AttachmentUploaded {
         session_epoch: u64,
         local_id: String,
         upload_id: String,
         artifact_id: String,
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
     },
     AttachmentUploadFailed {
         session_epoch: u64,
         local_id: String,
         reason: String,
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
+    },
+    TaskControlConfirmed {
+        session_epoch: u64,
+        task_id: String,
+        state: String,
+    },
+    TaskControlRejected {
+        session_epoch: u64,
+        task_id: String,
+        status: u16,
+        reason: String,
+    },
+    TaskControlOutcomeUnknown {
+        session_epoch: u64,
+        task_id: String,
+        reason: String,
+    },
+    TaskControlReconciled {
+        session_epoch: u64,
+        task_id: String,
+        state: String,
     },
     ArtifactDownloaded {
         session_epoch: u64,
@@ -472,6 +909,7 @@ enum PendingOpKind {
         local_id: String,
         source: UploadPayloadSource,
         idempotency_key: String,
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
     },
     UploadAttachmentChunk {
         local_id: String,
@@ -482,10 +920,13 @@ enum PendingOpKind {
         total_bytes: u64,
         source: UploadPayloadSource,
         idempotency_key: String,
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
     },
     UploadAttachmentComplete {
         local_id: String,
         upload_id: String,
+        staged_file_path: Option<String>,
+        operation_snapshot: Option<AttachmentOperationSnapshot>,
     },
     DownloadArtifact {
         artifact_id: String,
@@ -495,6 +936,12 @@ enum PendingOpKind {
         decision: String,
         logical_op_id: String,
         now_ms: u64,
+    },
+    CancelTask {
+        task_id: String,
+    },
+    ReconcileTaskStatus {
+        task_id: String,
     },
 }
 
@@ -519,6 +966,8 @@ impl PendingOpKind {
             Self::UploadAttachmentComplete { .. } => "upload_complete",
             Self::DownloadArtifact { .. } => "download_artifact",
             Self::SubmitApprovalDecision { .. } => "submit_approval_decision",
+            Self::CancelTask { .. } => "cancel_task",
+            Self::ReconcileTaskStatus { .. } => "reconcile_task_status",
         }
     }
 
@@ -537,7 +986,40 @@ impl PendingOpKind {
                 | Self::UploadAttachmentComplete { .. }
                 | Self::DownloadArtifact { .. }
                 | Self::SubmitApprovalDecision { .. }
+                | Self::ReconcileTaskStatus { .. }
         )
+    }
+
+    fn attachment_snapshot(&self) -> Option<&AttachmentOperationSnapshot> {
+        match self {
+            Self::UploadAttachmentInit {
+                operation_snapshot, ..
+            }
+            | Self::UploadAttachmentChunk {
+                operation_snapshot, ..
+            }
+            | Self::UploadAttachmentComplete {
+                operation_snapshot, ..
+            } => operation_snapshot.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn staged_file_path(&self) -> Option<&str> {
+        match self {
+            Self::UploadAttachmentInit {
+                source: UploadPayloadSource::ChunkedFile { file_path, .. },
+                ..
+            }
+            | Self::UploadAttachmentChunk {
+                source: UploadPayloadSource::ChunkedFile { file_path, .. },
+                ..
+            } => Some(file_path.as_str()),
+            Self::UploadAttachmentComplete {
+                staged_file_path, ..
+            } => staged_file_path.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -887,6 +1369,31 @@ struct WireStudioStateDto {
     active_release_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireTaskCancelResponseDto {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireTaskRunDto {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireTaskStatusResponseDto {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    run: Option<WireTaskRunDto>,
+}
+
 /// Production iOS transport command/response queue driven by Swift `URLSession`.
 #[derive(Debug)]
 pub struct AppleUrlSessionTransportQueue {
@@ -901,6 +1408,8 @@ pub struct AppleUrlSessionTransportQueue {
     bearer_token: Option<String>,
     session_cookie: Option<String>,
     csrf_token: Option<String>,
+    attachment_fence: AttachmentScopeFence,
+    staged_files_by_op: HashMap<u64, String>,
     outbound_queue: VecDeque<IosTransportRequest>,
     in_flight: HashMap<String, InFlightRequest>,
     sse_streams: HashMap<String, ActiveSseStream>,
@@ -909,6 +1418,7 @@ pub struct AppleUrlSessionTransportQueue {
 
 impl Drop for AppleUrlSessionTransportQueue {
     fn drop(&mut self) {
+        self.cleanup_all_staged_files();
         self.clear_credentials();
     }
 }
@@ -936,6 +1446,8 @@ impl AppleUrlSessionTransportQueue {
             bearer_token: None,
             session_cookie: None,
             csrf_token: None,
+            attachment_fence: AttachmentScopeFence::default(),
+            staged_files_by_op: HashMap::new(),
             outbound_queue: VecDeque::new(),
             in_flight: HashMap::new(),
             sse_streams: HashMap::new(),
@@ -975,6 +1487,84 @@ impl AppleUrlSessionTransportQueue {
         self.current_session_epoch = epoch;
     }
 
+    pub fn sync_attachment_fence(&mut self, fence: AttachmentScopeFence) {
+        let changed = self.attachment_fence != fence;
+        self.attachment_fence = fence;
+        if changed {
+            self.purge_mismatched_attachment_ops();
+        }
+    }
+
+    #[must_use]
+    pub fn live_attachment_snapshot(
+        &self,
+        attachment_operation_id: u64,
+    ) -> AttachmentOperationSnapshot {
+        AttachmentOperationSnapshot {
+            session_instance_id: self.session_instance_id.as_u64(),
+            transport_instance_id: self.transport_instance_id.as_u64(),
+            session_epoch: self.current_session_epoch,
+            revocation_epoch: self.attachment_fence.revocation_epoch,
+            backend_origin: self.base_url.clone(),
+            principal_identity: self.attachment_fence.principal_identity.clone(),
+            workspace_scope: self.attachment_fence.workspace_scope.clone(),
+            draft_identity: self.attachment_fence.draft_identity.clone(),
+            attachment_operation_id,
+        }
+    }
+
+    fn verify_attachment_snapshot(
+        &self,
+        snap: &AttachmentOperationSnapshot,
+    ) -> Result<(), AttachmentScopeMismatch> {
+        let live = self.live_attachment_snapshot(snap.attachment_operation_id);
+        snap.verify_matches(&live)
+    }
+
+    fn cleanup_staged_for_op(&mut self, op_id: Option<u64>, fallback_path: Option<&str>) {
+        if let Some(id) = op_id
+            && let Some(path) = self.staged_files_by_op.remove(&id)
+        {
+            cleanup_staged_attachment_file(&path);
+            return;
+        }
+        if let Some(path) = fallback_path {
+            cleanup_staged_attachment_file(path);
+        }
+    }
+
+    pub fn cleanup_all_staged_files(&mut self) {
+        for (_, path) in self.staged_files_by_op.drain() {
+            cleanup_staged_attachment_file(&path);
+        }
+    }
+
+    fn purge_mismatched_attachment_ops(&mut self) {
+        let mut stale_req_ids = Vec::new();
+        let mut stale_ops: Vec<(Option<u64>, Option<String>)> = Vec::new();
+        for (req_id, entry) in &self.in_flight {
+            if let Some(snap) = entry.kind.attachment_snapshot()
+                && self.verify_attachment_snapshot(snap).is_err()
+            {
+                stale_req_ids.push(req_id.clone());
+                stale_ops.push((
+                    Some(snap.attachment_operation_id),
+                    entry.kind.staged_file_path().map(str::to_owned),
+                ));
+            }
+        }
+        for req_id in &stale_req_ids {
+            self.in_flight.remove(req_id);
+        }
+        if !stale_req_ids.is_empty() {
+            self.outbound_queue
+                .retain(|r| !stale_req_ids.iter().any(|id| id == &r.request_id));
+        }
+        for (op_id, path) in stale_ops {
+            self.cleanup_staged_for_op(op_id, path.as_deref());
+        }
+    }
+
     fn clear_credentials(&mut self) {
         if let Some(mut s) = self.bearer_token.take() {
             // SAFETY: overwrite credential bytes with zeroes before dropping.
@@ -1007,6 +1597,7 @@ impl AppleUrlSessionTransportQueue {
         self.outbound_queue.clear();
         self.in_flight.clear();
         self.sse_streams.clear();
+        self.cleanup_all_staged_files();
     }
 
     /// Cancels only active SSE streams while leaving non-SSE requests intact.
@@ -1410,6 +2001,7 @@ impl AppleUrlSessionTransportQueue {
                             byte_length,
                         },
                         idempotency_key,
+                        operation_snapshot: None,
                     },
                     0,
                     None,
@@ -1426,10 +2018,20 @@ impl AppleUrlSessionTransportQueue {
                 chunk_size,
                 chunk_sha256s,
                 idempotency_key,
+                operation_snapshot,
             } => {
-                if self.logged_out {
+                if self.logged_out
+                    || self
+                        .verify_attachment_snapshot(&operation_snapshot)
+                        .is_err()
+                {
+                    cleanup_staged_attachment_file(&file_path);
                     return;
                 }
+                self.staged_files_by_op.insert(
+                    operation_snapshot.attachment_operation_id,
+                    file_path.clone(),
+                );
                 let mut extra = BTreeMap::new();
                 extra.insert("Idempotency-Key".to_owned(), idempotency_key.clone());
                 let body = serde_json::json!({
@@ -1457,7 +2059,96 @@ impl AppleUrlSessionTransportQueue {
                             chunk_sha256s,
                         },
                         idempotency_key,
+                        operation_snapshot: Some(operation_snapshot),
                     },
+                    0,
+                    None,
+                );
+            }
+            IosWorkerCommand::CancelAttachmentUpload {
+                local_id,
+                attachment_operation_id,
+            } => {
+                let mut matched_req_ids = Vec::new();
+                let mut to_clean: Vec<(Option<u64>, Option<String>)> = Vec::new();
+                for (req_id, entry) in &self.in_flight {
+                    let op_match = attachment_operation_id.is_some_and(|id| {
+                        entry
+                            .kind
+                            .attachment_snapshot()
+                            .is_some_and(|s| s.attachment_operation_id == id)
+                    });
+                    let local_match = local_id.as_deref().is_some_and(|lid| match &entry.kind {
+                        PendingOpKind::UploadAttachmentInit { local_id: l, .. }
+                        | PendingOpKind::UploadAttachmentChunk { local_id: l, .. }
+                        | PendingOpKind::UploadAttachmentComplete { local_id: l, .. } => l == lid,
+                        _ => false,
+                    });
+                    if op_match || local_match {
+                        matched_req_ids.push(req_id.clone());
+                        to_clean.push((
+                            entry
+                                .kind
+                                .attachment_snapshot()
+                                .map(|s| s.attachment_operation_id),
+                            entry.kind.staged_file_path().map(str::to_owned),
+                        ));
+                    }
+                }
+                for req_id in &matched_req_ids {
+                    self.in_flight.remove(req_id);
+                }
+                if !matched_req_ids.is_empty() {
+                    self.outbound_queue
+                        .retain(|r| !matched_req_ids.iter().any(|id| id == &r.request_id));
+                }
+                if let Some(op_id) = attachment_operation_id {
+                    self.cleanup_staged_for_op(Some(op_id), None);
+                }
+                for (op_id, path) in to_clean {
+                    self.cleanup_staged_for_op(op_id, path.as_deref());
+                }
+            }
+            IosWorkerCommand::CancelTask {
+                session_epoch,
+                task_id,
+                idempotency_key,
+                emergency: _,
+            } => {
+                if self.logged_out {
+                    return;
+                }
+                let mut extra = BTreeMap::new();
+                extra.insert("Idempotency-Key".to_owned(), idempotency_key.clone());
+                let endpoint = route_task_action(&task_id, "cancel");
+                self.enqueue_http(
+                    session_epoch,
+                    "POST",
+                    endpoint,
+                    extra,
+                    Some("{}".to_owned()),
+                    None,
+                    PendingOpKind::CancelTask { task_id },
+                    0,
+                    None,
+                );
+            }
+            IosWorkerCommand::ReconcileTaskStatus {
+                session_epoch,
+                task_id,
+            } => {
+                if self.logged_out {
+                    return;
+                }
+                let endpoint = format!("/v1/tasks/{task_id}");
+                self.enqueue_http(
+                    session_epoch,
+                    "GET",
+                    endpoint,
+                    BTreeMap::new(),
+                    None,
+                    None,
+                    PendingOpKind::ReconcileTaskStatus { task_id },
                     0,
                     None,
                 );
@@ -1839,6 +2530,31 @@ impl AppleUrlSessionTransportQueue {
 
         // Discard non-logout responses arriving for a stale epoch or after logout.
         if self.logged_out || entry.session_epoch != self.current_session_epoch {
+            let op_id = entry
+                .kind
+                .attachment_snapshot()
+                .map(|s| s.attachment_operation_id);
+            let path = entry.kind.staged_file_path().map(str::to_owned);
+            self.cleanup_staged_for_op(op_id, path.as_deref());
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        // Attachment operation scope/identity fencing (F1-01): fail closed if ANY snapshot
+        // field changed since file-picker selection (principal, workspace/channel, draft,
+        // revocation epoch, origin, session/transport instance).
+        if let Some(snap) = entry.kind.attachment_snapshot()
+            && self.verify_attachment_snapshot(snap).is_err()
+        {
+            let op_id = Some(snap.attachment_operation_id);
+            let path = entry.kind.staged_file_path().map(str::to_owned);
+            self.cleanup_staged_for_op(op_id, path.as_deref());
             return IosTransportSubmitResult {
                 ok: true,
                 ignored_stale: true,
@@ -1886,13 +2602,78 @@ impl AppleUrlSessionTransportQueue {
                         now_ms,
                     });
                 }
-                PendingOpKind::UploadAttachmentInit { local_id, .. }
-                | PendingOpKind::UploadAttachmentChunk { local_id, .. }
-                | PendingOpKind::UploadAttachmentComplete { local_id, .. } => {
+                PendingOpKind::UploadAttachmentInit {
+                    local_id,
+                    source,
+                    operation_snapshot,
+                    ..
+                } => {
+                    let op_id = operation_snapshot
+                        .as_ref()
+                        .map(|s| s.attachment_operation_id);
+                    let path = match &source {
+                        UploadPayloadSource::ChunkedFile { file_path, .. } => {
+                            Some(file_path.as_str())
+                        }
+                        UploadPayloadSource::InlineBase64 { .. } => None,
+                    };
+                    self.cleanup_staged_for_op(op_id, path);
                     self.events
                         .push_back(IosWorkerEvent::AttachmentUploadFailed {
                             session_epoch: entry.session_epoch,
                             local_id,
+                            reason: err_msg,
+                            operation_snapshot,
+                        });
+                }
+                PendingOpKind::UploadAttachmentChunk {
+                    local_id,
+                    source,
+                    operation_snapshot,
+                    ..
+                } => {
+                    let op_id = operation_snapshot
+                        .as_ref()
+                        .map(|s| s.attachment_operation_id);
+                    let path = match &source {
+                        UploadPayloadSource::ChunkedFile { file_path, .. } => {
+                            Some(file_path.as_str())
+                        }
+                        UploadPayloadSource::InlineBase64 { .. } => None,
+                    };
+                    self.cleanup_staged_for_op(op_id, path);
+                    self.events
+                        .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                            session_epoch: entry.session_epoch,
+                            local_id,
+                            reason: err_msg,
+                            operation_snapshot,
+                        });
+                }
+                PendingOpKind::UploadAttachmentComplete {
+                    local_id,
+                    staged_file_path,
+                    operation_snapshot,
+                    ..
+                } => {
+                    let op_id = operation_snapshot
+                        .as_ref()
+                        .map(|s| s.attachment_operation_id);
+                    self.cleanup_staged_for_op(op_id, staged_file_path.as_deref());
+                    self.events
+                        .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                            session_epoch: entry.session_epoch,
+                            local_id,
+                            reason: err_msg,
+                            operation_snapshot,
+                        });
+                }
+                PendingOpKind::CancelTask { task_id, .. }
+                | PendingOpKind::ReconcileTaskStatus { task_id } => {
+                    self.events
+                        .push_back(IosWorkerEvent::TaskControlOutcomeUnknown {
+                            session_epoch: entry.session_epoch,
+                            task_id,
                             reason: err_msg,
                         });
                 }
@@ -1914,8 +2695,41 @@ impl AppleUrlSessionTransportQueue {
             };
         }
 
-        // Handle 401 Unauthorized / 403 Forbidden: fail closed, cancel SSE, require reauth.
+        // Handle 401 Unauthorized / 403 Forbidden.
+        // For Task Control 403 (unauthorized task / policy denial), emit TaskControlRejected
+        // without falsely marking stop success. For 401 or other endpoints, fail closed, cancel
+        // SSE/staged uploads, and require server re-verification.
+        if resp.status == 403
+            && let PendingOpKind::CancelTask { task_id, .. }
+            | PendingOpKind::ReconcileTaskStatus { task_id } = entry.kind
+        {
+            self.events.push_back(IosWorkerEvent::TaskControlRejected {
+                session_epoch: entry.session_epoch,
+                task_id,
+                status: 403,
+                reason: "http_status_403".to_owned(),
+            });
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: false,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: self.events.len().saturating_sub(before_events),
+                error: None,
+            };
+        }
         if resp.status == 401 || resp.status == 403 {
+            if let PendingOpKind::CancelTask { task_id, .. }
+            | PendingOpKind::ReconcileTaskStatus { task_id } = entry.kind
+            {
+                self.events.push_back(IosWorkerEvent::TaskControlRejected {
+                    session_epoch: entry.session_epoch,
+                    task_id,
+                    status: resp.status,
+                    reason: format!("http_status_{}", resp.status),
+                });
+            }
+            self.cleanup_all_staged_files();
             self.cancel_sse_streams();
             self.events
                 .push_back(IosWorkerEvent::SessionVerificationFailed {
@@ -2305,6 +3119,7 @@ impl AppleUrlSessionTransportQueue {
                 local_id,
                 source,
                 idempotency_key,
+                operation_snapshot,
             } => match serde_json::from_str::<WireUploadInitResponseDto>(body_str) {
                 Ok(dto) => {
                     let upload_id = dto.upload_id;
@@ -2339,6 +3154,7 @@ impl AppleUrlSessionTransportQueue {
                                     total_bytes,
                                     source,
                                     idempotency_key,
+                                    operation_snapshot,
                                 },
                                 0,
                                 None,
@@ -2380,6 +3196,7 @@ impl AppleUrlSessionTransportQueue {
                                     total_bytes,
                                     source,
                                     idempotency_key,
+                                    operation_snapshot,
                                 },
                                 0,
                                 None,
@@ -2388,11 +3205,22 @@ impl AppleUrlSessionTransportQueue {
                     }
                 }
                 Err(err) => {
+                    let op_id = operation_snapshot
+                        .as_ref()
+                        .map(|s| s.attachment_operation_id);
+                    let path = match &source {
+                        UploadPayloadSource::ChunkedFile { file_path, .. } => {
+                            Some(file_path.as_str())
+                        }
+                        UploadPayloadSource::InlineBase64 { .. } => None,
+                    };
+                    self.cleanup_staged_for_op(op_id, path);
                     self.events
                         .push_back(IosWorkerEvent::AttachmentUploadFailed {
                             session_epoch: entry.session_epoch,
                             local_id,
                             reason: format!("invalid_upload_init_json: {err}"),
+                            operation_snapshot,
                         });
                 }
             },
@@ -2405,6 +3233,7 @@ impl AppleUrlSessionTransportQueue {
                 total_bytes,
                 source,
                 idempotency_key,
+                operation_snapshot,
             } => {
                 self.events
                     .push_back(IosWorkerEvent::AttachmentUploadProgress {
@@ -2413,6 +3242,7 @@ impl AppleUrlSessionTransportQueue {
                         upload_id: upload_id.clone(),
                         uploaded_bytes: uploaded_bytes_after_chunk,
                         total_bytes,
+                        operation_snapshot: operation_snapshot.clone(),
                     });
                 let next_index = chunk_index + 1;
                 if next_index < total_chunks
@@ -2456,11 +3286,18 @@ impl AppleUrlSessionTransportQueue {
                             total_bytes,
                             source,
                             idempotency_key,
+                            operation_snapshot,
                         },
                         0,
                         None,
                     );
                 } else {
+                    let staged_file_path = match &source {
+                        UploadPayloadSource::ChunkedFile { file_path, .. } => {
+                            Some(file_path.clone())
+                        }
+                        UploadPayloadSource::InlineBase64 { .. } => None,
+                    };
                     let endpoint = route_multimodal_upload_complete(&upload_id);
                     let mut extra = BTreeMap::new();
                     extra.insert("Idempotency-Key".to_owned(), idempotency_key);
@@ -2474,6 +3311,8 @@ impl AppleUrlSessionTransportQueue {
                         PendingOpKind::UploadAttachmentComplete {
                             local_id,
                             upload_id,
+                            staged_file_path,
+                            operation_snapshot,
                         },
                         0,
                         None,
@@ -2483,24 +3322,34 @@ impl AppleUrlSessionTransportQueue {
             PendingOpKind::UploadAttachmentComplete {
                 local_id,
                 upload_id,
-            } => match serde_json::from_str::<WireUploadCompleteResponseDto>(body_str) {
-                Ok(dto) => {
-                    self.events.push_back(IosWorkerEvent::AttachmentUploaded {
-                        session_epoch: entry.session_epoch,
-                        local_id,
-                        upload_id,
-                        artifact_id: dto.artifact_id,
-                    });
-                }
-                Err(err) => {
-                    self.events
-                        .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                staged_file_path,
+                operation_snapshot,
+            } => {
+                let op_id = operation_snapshot
+                    .as_ref()
+                    .map(|s| s.attachment_operation_id);
+                self.cleanup_staged_for_op(op_id, staged_file_path.as_deref());
+                match serde_json::from_str::<WireUploadCompleteResponseDto>(body_str) {
+                    Ok(dto) => {
+                        self.events.push_back(IosWorkerEvent::AttachmentUploaded {
                             session_epoch: entry.session_epoch,
                             local_id,
-                            reason: format!("invalid_upload_complete_json: {err}"),
+                            upload_id,
+                            artifact_id: dto.artifact_id,
+                            operation_snapshot,
                         });
+                    }
+                    Err(err) => {
+                        self.events
+                            .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                                session_epoch: entry.session_epoch,
+                                local_id,
+                                reason: format!("invalid_upload_complete_json: {err}"),
+                                operation_snapshot,
+                            });
+                    }
                 }
-            },
+            }
             PendingOpKind::DownloadArtifact { artifact_id } => {
                 let mime_type = Self::header_ci(&resp.headers, "content-type")
                     .unwrap_or("application/octet-stream")
@@ -2545,6 +3394,43 @@ impl AppleUrlSessionTransportQueue {
                     result,
                     now_ms,
                 });
+            }
+            PendingOpKind::CancelTask { task_id, .. } => {
+                let state = serde_json::from_str::<WireTaskCancelResponseDto>(body_str)
+                    .ok()
+                    .and_then(|dto| dto.state.or(dto.status))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "CANCELLED".to_owned());
+                self.events.push_back(IosWorkerEvent::TaskControlConfirmed {
+                    session_epoch: entry.session_epoch,
+                    task_id,
+                    state,
+                });
+            }
+            PendingOpKind::ReconcileTaskStatus { task_id } => {
+                match serde_json::from_str::<WireTaskStatusResponseDto>(body_str) {
+                    Ok(dto) => {
+                        let state = dto
+                            .state
+                            .or_else(|| dto.run.and_then(|r| r.state))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "UNKNOWN".to_owned());
+                        self.events
+                            .push_back(IosWorkerEvent::TaskControlReconciled {
+                                session_epoch: entry.session_epoch,
+                                task_id,
+                                state,
+                            });
+                    }
+                    Err(err) => {
+                        self.events
+                            .push_back(IosWorkerEvent::TaskControlOutcomeUnknown {
+                                session_epoch: entry.session_epoch,
+                                task_id,
+                                reason: format!("invalid_task_status_json: {err}"),
+                            });
+                    }
+                }
             }
             PendingOpKind::Logout => {}
         }
@@ -2596,15 +3482,101 @@ impl AppleUrlSessionTransportQueue {
                     now_ms,
                 });
             }
-            PendingOpKind::UploadAttachmentInit { local_id, .. }
-            | PendingOpKind::UploadAttachmentChunk { local_id, .. }
-            | PendingOpKind::UploadAttachmentComplete { local_id, .. } => {
+            PendingOpKind::UploadAttachmentInit {
+                local_id,
+                source,
+                operation_snapshot,
+                ..
+            } => {
+                let op_id = operation_snapshot
+                    .as_ref()
+                    .map(|s| s.attachment_operation_id);
+                let path = match &source {
+                    UploadPayloadSource::ChunkedFile { file_path, .. } => Some(file_path.as_str()),
+                    UploadPayloadSource::InlineBase64 { .. } => None,
+                };
+                self.cleanup_staged_for_op(op_id, path);
                 self.events
                     .push_back(IosWorkerEvent::AttachmentUploadFailed {
                         session_epoch: entry.session_epoch,
                         local_id,
                         reason,
+                        operation_snapshot,
                     });
+            }
+            PendingOpKind::UploadAttachmentChunk {
+                local_id,
+                source,
+                operation_snapshot,
+                ..
+            } => {
+                let op_id = operation_snapshot
+                    .as_ref()
+                    .map(|s| s.attachment_operation_id);
+                let path = match &source {
+                    UploadPayloadSource::ChunkedFile { file_path, .. } => Some(file_path.as_str()),
+                    UploadPayloadSource::InlineBase64 { .. } => None,
+                };
+                self.cleanup_staged_for_op(op_id, path);
+                self.events
+                    .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                        session_epoch: entry.session_epoch,
+                        local_id,
+                        reason,
+                        operation_snapshot,
+                    });
+            }
+            PendingOpKind::UploadAttachmentComplete {
+                local_id,
+                staged_file_path,
+                operation_snapshot,
+                ..
+            } => {
+                let op_id = operation_snapshot
+                    .as_ref()
+                    .map(|s| s.attachment_operation_id);
+                self.cleanup_staged_for_op(op_id, staged_file_path.as_deref());
+                self.events
+                    .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                        session_epoch: entry.session_epoch,
+                        local_id,
+                        reason,
+                        operation_snapshot,
+                    });
+            }
+            PendingOpKind::CancelTask { task_id, .. } => {
+                if (500..=599).contains(&status) {
+                    self.events
+                        .push_back(IosWorkerEvent::TaskControlOutcomeUnknown {
+                            session_epoch: entry.session_epoch,
+                            task_id,
+                            reason,
+                        });
+                } else {
+                    self.events.push_back(IosWorkerEvent::TaskControlRejected {
+                        session_epoch: entry.session_epoch,
+                        task_id,
+                        status,
+                        reason,
+                    });
+                }
+            }
+            PendingOpKind::ReconcileTaskStatus { task_id } => {
+                if (500..=599).contains(&status) {
+                    self.events
+                        .push_back(IosWorkerEvent::TaskControlOutcomeUnknown {
+                            session_epoch: entry.session_epoch,
+                            task_id,
+                            reason,
+                        });
+                } else {
+                    self.events.push_back(IosWorkerEvent::TaskControlRejected {
+                        session_epoch: entry.session_epoch,
+                        task_id,
+                        status,
+                        reason,
+                    });
+                }
             }
             other => {
                 self.events.push_back(IosWorkerEvent::TransportError {
@@ -3035,6 +4007,22 @@ impl IosTransportBackend {
     pub fn sync_session_epoch(&mut self, epoch: u64) {
         match self {
             Self::UrlSessionQueue(q) => q.sync_session_epoch(epoch),
+            #[cfg(all(not(target_os = "ios"), feature = "allow-loopback-http"))]
+            Self::LoopbackWorker(_) => {}
+        }
+    }
+
+    pub fn sync_attachment_fence(&mut self, fence: AttachmentScopeFence) {
+        match self {
+            Self::UrlSessionQueue(q) => q.sync_attachment_fence(fence),
+            #[cfg(all(not(target_os = "ios"), feature = "allow-loopback-http"))]
+            Self::LoopbackWorker(_) => {}
+        }
+    }
+
+    pub fn cleanup_all_staged_files(&mut self) {
+        match self {
+            Self::UrlSessionQueue(q) => q.cleanup_all_staged_files(),
             #[cfg(all(not(target_os = "ios"), feature = "allow-loopback-http"))]
             Self::LoopbackWorker(_) => {}
         }
@@ -3665,6 +4653,23 @@ mod loopback_worker {
                         session_epoch,
                         local_id,
                         reason: "use URLSession transport queue for attachment uploads".to_owned(),
+                        operation_snapshot: None,
+                    });
+                }
+                IosWorkerCommand::CancelAttachmentUpload { .. } => {}
+                IosWorkerCommand::CancelTask {
+                    session_epoch,
+                    task_id,
+                    ..
+                }
+                | IosWorkerCommand::ReconcileTaskStatus {
+                    session_epoch,
+                    task_id,
+                } => {
+                    let _ = evt_tx.send(IosWorkerEvent::TaskControlOutcomeUnknown {
+                        session_epoch,
+                        task_id,
+                        reason: "use URLSession transport queue for task control".to_owned(),
                     });
                 }
                 IosWorkerCommand::RollbackStudioToLkg { session_epoch, .. } => {

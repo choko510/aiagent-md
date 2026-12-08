@@ -474,6 +474,44 @@ pub unsafe extern "C" fn aiagent_ios_reset_dom_patch_tracker(session: *mut AiAge
     }));
 }
 
+/// Captures an immutable `AttachmentOperationSnapshot` JSON bound to the live session,
+/// transport instance, auth/revocation epochs, origin, principal, workspace scope, and draft.
+///
+/// Fails closed if the session is null, destroyed, or not server-verified.
+/// The returned string must be freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_capture_attachment_snapshot_json(
+    session: *mut AiAgentIosSession,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let snap_res = match with_live_session(session, |inner, _| {
+            inner.capture_attachment_operation_snapshot()
+        }) {
+            Ok(res) => res,
+            Err(err) => return json_error_ptr(err),
+        };
+        match snap_res {
+            Ok(snapshot) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "snapshot": snapshot,
+                });
+                to_c_string_ptr(payload.to_string())
+            }
+            Err(err) => json_error_ptr(&err),
+        }
+    }));
+    result.unwrap_or_else(|_| {
+        json_error_ptr("internal panic in aiagent_ios_capture_attachment_snapshot_json")
+    })
+}
+
 /// Handles iOS `.background` transition: cancels all transport tasks & SSE, disconnects Observe WS,
 /// wipes Observe frames, and marks re-authorization required on next resume.
 ///

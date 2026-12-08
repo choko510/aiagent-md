@@ -16,21 +16,22 @@ pub use dom_patch::{
     MobileDomPatchTracker, MobileDomShellSnapshot, build_ios_dom_snapshot,
 };
 pub use ffi::{
-    AiAgentIosSession, MAX_FFI_INPUT_BYTES, aiagent_ios_create_session,
-    aiagent_ios_destroy_session, aiagent_ios_dispatch_json, aiagent_ios_free_string,
-    aiagent_ios_on_background, aiagent_ios_on_resume, aiagent_ios_poll_dom_patch_json,
-    aiagent_ios_poll_events_json, aiagent_ios_poll_transport_requests_json,
-    aiagent_ios_render_shell_html, aiagent_ios_reset_dom_patch_tracker,
-    aiagent_ios_submit_sse_event_json, aiagent_ios_submit_transport_response_json,
-    aiagent_ios_verify_session,
+    AiAgentIosSession, MAX_FFI_INPUT_BYTES, aiagent_ios_capture_attachment_snapshot_json,
+    aiagent_ios_create_session, aiagent_ios_destroy_session, aiagent_ios_dispatch_json,
+    aiagent_ios_free_string, aiagent_ios_on_background, aiagent_ios_on_resume,
+    aiagent_ios_poll_dom_patch_json, aiagent_ios_poll_events_json,
+    aiagent_ios_poll_transport_requests_json, aiagent_ios_render_shell_html,
+    aiagent_ios_reset_dom_patch_tracker, aiagent_ios_submit_sse_event_json,
+    aiagent_ios_submit_transport_response_json, aiagent_ios_verify_session,
 };
 pub use routes::{
     SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,
 };
 pub use session::{
     IosAction, IosDispatchResponse, IosLifecycleReport, IosPollEventsResponse,
-    IosPolledEventSummary, IosSecurityInvariants, IosSession, IosSessionSnapshot, IosThemePreset,
-    MIN_TOUCH_TARGET_PT, SafeAreaInsets,
+    IosPolledEventSummary, IosSecurityInvariants, IosSession, IosSessionSnapshot,
+    IosTaskControlRecord, IosTaskControlStatus, IosThemePreset, MIN_TOUCH_TARGET_PT,
+    SafeAreaInsets,
 };
 pub use shell_html::render_ios_shell_html;
 pub use transport_policy::{
@@ -38,8 +39,10 @@ pub use transport_policy::{
     validate_https_origin, validate_session_origin,
 };
 pub use worker::{
-    AppleUrlSessionTransportQueue, DEFAULT_ATTACHMENT_CHUNK_BYTES,
+    ATTACHMENT_STREAM_BUFFER_BYTES, AppleUrlSessionTransportQueue, AttachmentOperationSnapshot,
+    AttachmentScopeFence, AttachmentScopeMismatch, DEFAULT_ATTACHMENT_CHUNK_BYTES,
     IosPollTransportRequestsResponse, IosSseChunk, IosTransportRequest, IosTransportResponse,
     IosTransportSubmitResult, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES, MAX_RETRY_ATTEMPTS,
-    compute_backoff_ms,
+    StreamingSha256, cleanup_staged_attachment_file, compute_backoff_ms,
+    next_attachment_operation_id, verify_staged_attachment_slice,
 };
