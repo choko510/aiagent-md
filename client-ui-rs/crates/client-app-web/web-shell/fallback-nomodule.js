@@ -1,5 +1,5 @@
 (function () {
-  var fb = document.getElementById("v8-classic-fallback");
+  var fb = document.getElementById("classic-fallback");
   if (fb) {
     fb.hidden = false;
   }

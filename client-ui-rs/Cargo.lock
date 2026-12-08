@@ -609,6 +609,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 
@@ -640,6 +641,17 @@ dependencies = [
  "client-theme",
  "client-ui-model",
  "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "client-runtime"
+version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-transport",
+ "client-ui-model",
  "serde",
  "serde_json",
 ]

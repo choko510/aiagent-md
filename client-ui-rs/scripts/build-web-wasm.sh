@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build client-app-web for wasm32-unknown-unknown (release), bundle web-shell/ and .wasm
-# into the output directory (default: client-ui-rs/dist/rust-web), and report raw/gzip sizes + SHA-256.
+# Build client-app-web for wasm32-unknown-unknown (release), run wasm-bindgen to generate
+# pkg/client_app_web.js and pkg/client_app_web_bg.wasm, stage web-shell assets into OUT_DIR
+# (default: client-ui-rs/dist/rust-web), and report raw/gzip sizes + SHA-256.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 MANIFEST_PATH="${WORKSPACE_ROOT}/Cargo.toml"
+LOCKFILE_PATH="${WORKSPACE_ROOT}/Cargo.lock"
 
 TARGET="wasm32-unknown-unknown"
 PACKAGE="client-app-web"
@@ -94,14 +96,51 @@ if [[ ! -d "${WEB_SHELL_DIR}" ]]; then
   exit 1
 fi
 
+# Verify wasm-bindgen CLI availability and Cargo.lock version alignment
+EXPECTED_WBG_VER="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' "${LOCKFILE_PATH}" 2>/dev/null || true)"
+if ! command -v wasm-bindgen >/dev/null 2>&1; then
+  echo "[build-web-wasm] ERROR: wasm-bindgen CLI not found in PATH." >&2
+  if [[ -n "${EXPECTED_WBG_VER}" ]]; then
+    echo "[build-web-wasm] Install matching version: cargo install --locked wasm-bindgen-cli --version ${EXPECTED_WBG_VER}" >&2
+  fi
+  exit 1
+fi
+
+ACTUAL_WBG_VER="$(wasm-bindgen --version | awk '{print $2}')"
+if [[ -n "${EXPECTED_WBG_VER}" && "${ACTUAL_WBG_VER}" != "${EXPECTED_WBG_VER}" ]]; then
+  echo "[build-web-wasm] ERROR: wasm-bindgen CLI version mismatch (CLI=${ACTUAL_WBG_VER}, Cargo.lock=${EXPECTED_WBG_VER})." >&2
+  echo "[build-web-wasm] Install matching version: cargo install --locked wasm-bindgen-cli --version ${EXPECTED_WBG_VER}" >&2
+  exit 1
+fi
+
 echo "[build-web-wasm] Staging bundle into ${OUT_DIR}..."
 rm -rf "${OUT_DIR}"
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}/pkg"
 
 cp -R "${WEB_SHELL_DIR}/." "${OUT_DIR}/"
-cp -f "${WASM_FILE}" "${OUT_DIR}/$(basename "${WASM_FILE}")"
 
-STAGED_WASM="${OUT_DIR}/$(basename "${WASM_FILE}")"
+echo "[build-web-wasm] Running wasm-bindgen (${ACTUAL_WBG_VER}) -> ${OUT_DIR}/pkg..."
+wasm-bindgen \
+  --target web \
+  --no-typescript \
+  --out-dir "${OUT_DIR}/pkg" \
+  "${WASM_FILE}"
+
+STAGED_WASM="${OUT_DIR}/pkg/${WASM_CRATE_NAME}_bg.wasm"
+STAGED_JS="${OUT_DIR}/pkg/${WASM_CRATE_NAME}.js"
+
+for required in \
+  "${OUT_DIR}/index.html" \
+  "${OUT_DIR}/app.css" \
+  "${OUT_DIR}/bootstrap.mjs" \
+  "${OUT_DIR}/fallback-nomodule.js" \
+  "${STAGED_JS}" \
+  "${STAGED_WASM}"; do
+  if [[ ! -f "${required}" ]]; then
+    echo "[build-web-wasm] ERROR: Required deliverable missing: ${required}" >&2
+    exit 1
+  fi
+done
 
 sha256_of() {
   local file="$1"
@@ -124,7 +163,7 @@ GZIP_BYTES="$(gzip -9 -c "${STAGED_WASM}" | wc -c | tr -d '[:space:]')"
 WASM_SHA256="$(sha256_of "${STAGED_WASM}")"
 
 echo "[build-web-wasm] Bundle ready: ${OUT_DIR}"
-echo "[build-web-wasm] WASM artifact : $(basename "${STAGED_WASM}")"
+echo "[build-web-wasm] WASM artifact : pkg/$(basename "${STAGED_WASM}")"
 echo "[build-web-wasm]   raw size    : ${RAW_BYTES} bytes ($(format_mib "${RAW_BYTES}"))"
 echo "[build-web-wasm]   gzip size   : ${GZIP_BYTES} bytes ($(format_mib "${GZIP_BYTES}"))"
 echo "[build-web-wasm]   sha256      : ${WASM_SHA256}"

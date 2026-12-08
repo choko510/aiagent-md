@@ -6,17 +6,39 @@ use client_app_web::browser_adapter::{
     evaluate_browser_support, parse_deep_link, prepare_clipboard_text, prepare_safe_download,
     validate_picked_files,
 };
+use client_app_web::browser_executor::{
+    apply_activity_response, apply_approval_outcome_unknown, apply_auth_session_response,
+    apply_channels_response, apply_chat_sse_event, apply_chats_response,
+    apply_messages_page_response, apply_spaces_response, apply_studio_state_response,
+    build_approval_decision_request, build_artifact_download_plan,
+    build_attachment_upload_chunk_plan, build_attachment_upload_complete_request,
+    build_attachment_upload_init_request, build_auth_session_get, build_auth_session_login,
+    build_auth_session_logout, build_cancel_task_request, build_create_channel_request,
+    build_create_chat_request, build_create_space_request, build_delete_chat_request,
+    build_list_activity_request, build_list_channels_request, build_list_chats_request,
+    build_list_messages_request, build_list_spaces_request, build_patch_chat_request,
+    build_post_message_request, build_studio_state_request, split_attachment_chunks,
+};
 use client_app_web::cui_t18_guard::{
     CuiT18Policy, CuiT18Violation, MAX_BOOTSTRAP_GLUE_LINES, WasmSourceKind,
 };
+use client_app_web::dom_patch::DomPatchRegion;
 use client_app_web::{
     ResponsiveViewport, WebAppController, WebThemePreset, classify_responsive_layout,
     render_markdown_to_safe_html,
 };
 use client_core::{
-    Action, Capabilities, ObserveFreshness, PrimarySection, RightPanel,
+    Action, ActivityItem, ActivityItemKind, ApprovalItem, ApprovalStatus, ArtifactItem,
+    AuthStatus, Capabilities, ChannelSummary, ObserveFreshness, PersonalChatSummary,
+    PrimarySection, RightPanel, SpaceSummary,
 };
-use client_transport::{SseFrame, sha256_hex};
+use client_transport::{
+    ActivityBadgeCounts as WireBadgeCounts, ActivityItemDto, ActivityResponseDto,
+    ApprovalDecisionRequest, AuthSessionDto, ChannelDto, CreateChannelRequest,
+    CreatePersonalChatRequest, CreateSpaceRequest, MessageDto, MessagePageDto, MessagePageInfoDto,
+    MessagePageQuery, PersonalChatDto, SendMessageRequest, SpaceDto, SseFrame, SseParser,
+    StudioPolicyDto, StudioReleaseDto, StudioStateDto, UpdatePersonalChatRequest, sha256_hex,
+};
 use client_view_model::{
     IME_PROCESS_KEY_CODE, LayoutFormFactor, SpaceRailOrientation, TRUSTED_SHELL_MIN_HEIGHT_PX,
     TRUSTED_SHELL_Z_INDEX,
@@ -52,9 +74,7 @@ fn build_valid_observe_binary_frame(
     frame
 }
 
-#[test]
-fn v8_dom_projection_covers_all_sections_trusted_shell_and_aria() {
-    let mut ctrl = WebAppController::new();
+fn populate_authenticated_test_workspace(ctrl: &mut WebAppController) {
     ctrl.set_authenticated_session(
         "alice",
         "acc-1",
@@ -72,6 +92,170 @@ fn v8_dom_projection_covers_all_sections_trusted_shell_and_aria() {
         },
         Some("csrf-token-123"),
     );
+    ctrl.state.navigation.spaces = vec![SpaceSummary {
+        space_id: "dev".to_owned(),
+        name: "Engineering".to_owned(),
+        default_channel_id: Some("general".to_owned()),
+        pinned: true,
+        archived: false,
+    }];
+    ctrl.state.navigation.channels_by_space.insert(
+        "dev".to_owned(),
+        vec![ChannelSummary {
+            channel_id: "general".to_owned(),
+            space_id: "dev".to_owned(),
+            name: "general".to_owned(),
+            topic: None,
+            unread_count: 0,
+            pinned: true,
+            archived: false,
+        }],
+    );
+    ctrl.state.navigation.personal_chats = vec![PersonalChatSummary {
+        chat_id: "chat-rust-wasm".to_owned(),
+        channel_id: "ch-chat-rust-wasm".to_owned(),
+        title: "Rust/WASM DOM architecture review".to_owned(),
+        pinned: true,
+        archived: false,
+        updated_at: "2026-12-08T12:00:00Z".to_owned(),
+    }];
+    ctrl.state.activity.feed = vec![ActivityItem {
+        id: "act-1".to_owned(),
+        kind: ActivityItemKind::Run,
+        title: "Verify Spaces V8 release bundle".to_owned(),
+        status: "running".to_owned(),
+        created_at: "2026-12-08T12:15:00Z".to_owned(),
+        task_id: Some("task-101".to_owned()),
+        channel_id: Some("general".to_owned()),
+    }];
+    ctrl.state.activity.artifacts.insert(
+        "art-1".to_owned(),
+        ArtifactItem {
+            artifact_id: "art-1".to_owned(),
+            file_name: "release-report.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            byte_length: 1024,
+            download_state: client_core::ArtifactDownloadState::Idle,
+            preview_state: client_core::ArtifactPreviewState::NotLoaded,
+        },
+    );
+}
+
+#[test]
+fn production_startup_has_zero_sample_data_and_shows_explicit_login_view() {
+    let mut ctrl = WebAppController::new();
+
+    // Production startup MUST have zero sample data and Unauthenticated status
+    assert_eq!(ctrl.state.session.status, AuthStatus::Unauthenticated);
+    assert!(!ctrl.state.session.is_authenticated());
+    assert!(ctrl.state.navigation.spaces.is_empty());
+    assert!(ctrl.state.navigation.channels_by_space.is_empty());
+    assert!(ctrl.state.navigation.personal_chats.is_empty());
+    assert!(ctrl.state.chat.messages.is_empty());
+    assert!(ctrl.state.activity.feed.is_empty());
+    assert!(ctrl.state.activity.artifacts.is_empty());
+    assert!(ctrl.active_workspace_label.is_empty());
+    assert!(!ctrl.state.studio.wasm_enabled);
+    assert!(ctrl.state.browser_observe.production_hard_off);
+
+    // Explicit login view #v8-login-view visible, shell hidden
+    let html = ctrl.render_app_shell_html();
+    assert!(html.contains("id=\"v8-login-view\""));
+    assert!(html.contains("id=\"v8-login-form\""));
+    assert!(html.contains("id=\"v8-login-token\""));
+    assert!(html.contains("data-auth-state=\"unauthenticated\""));
+    assert!(html.contains("id=\"v8-shell-view\" class=\"v8-shell-view\" hidden"));
+    ctrl.cui_t18
+        .audit_strict_csp_html(&html)
+        .expect("unauthenticated login HTML must satisfy strict CSP");
+
+    // Login transitions to authenticated shell; logout purges all scoped state back to login
+    populate_authenticated_test_workspace(&mut ctrl);
+    let authed_html = ctrl.render_app_shell_html();
+    assert!(authed_html.contains("data-auth-state=\"authenticated\""));
+    assert!(authed_html.contains("id=\"v8-login-view\" class=\"v8-login-view\" aria-label=\"ログイン\" hidden"));
+    ctrl.cui_t18
+        .audit_strict_csp_html(&authed_html)
+        .expect("authenticated shell HTML must satisfy strict CSP");
+
+    let _ = ctrl.dispatch(Action::LogoutAndPurge { reason: None });
+    assert_eq!(ctrl.state.session.status, AuthStatus::Unauthenticated);
+    assert!(ctrl.state.navigation.spaces.is_empty());
+    assert!(ctrl.state.navigation.personal_chats.is_empty());
+    assert!(ctrl.state.chat.messages.is_empty());
+    assert!(ctrl.state.activity.feed.is_empty());
+    assert!(ctrl.state.activity.artifacts.is_empty());
+}
+
+#[test]
+fn incremental_dom_patch_preserves_composer_focus_ime_and_binds_listeners_once() {
+    let mut ctrl = WebAppController::new();
+
+    // Skeleton mount + single delegated listener registration
+    let skeleton = ctrl.render_initial_skeleton_html();
+    ctrl.cui_t18
+        .audit_strict_csp_html(&skeleton)
+        .expect("skeleton HTML must pass strict CSP (zero inline style/script/on*)");
+    assert!(skeleton.contains("id=\"v8-composer\""));
+    assert!(skeleton.contains("id=\"v8-input\""));
+    assert!(skeleton.contains("id=\"v8-space-list\""));
+    assert!(skeleton.contains("id=\"v8-channel-list\""));
+    assert!(skeleton.contains("id=\"v8-message-list\""));
+    assert!(skeleton.contains("id=\"v8-status-bar\""));
+    assert!(skeleton.contains("id=\"v8-activity-list\""));
+
+    ctrl.dom_patches.mark_skeleton_mounted();
+    assert!(ctrl.event_registry.bind_once());
+    // Calling bind_once repeatedly never re-registers listeners
+    assert!(!ctrl.event_registry.bind_once());
+    assert!(!ctrl.event_registry.bind_once());
+    assert_eq!(ctrl.event_registry.bind_invocations(), 1);
+    assert_eq!(ctrl.event_registry.closure_forget_count(), 0);
+    assert_eq!(ctrl.dom_patches.total_root_rebuilds(), 1);
+
+    // First patch populates initial regions
+    let initial_patch = ctrl.compute_incremental_patch();
+    assert!(!initial_patch.is_empty());
+
+    // No-op re-evaluation emits zero diffs
+    let noop_patch = ctrl.compute_incremental_patch();
+    assert!(noop_patch.is_empty());
+
+    // Begin Japanese IME composition in composer
+    ctrl.ime.on_composition_start();
+    ctrl.ime.on_composition_update("へんかんちゅう");
+    assert!(ctrl.ime.guard.is_composing);
+
+    // Update activity feed -> ONLY ActivityList changes; SpaceList, MessageList, composer untouched
+    ctrl.state.activity.feed.push(ActivityItem {
+        id: "act-live-1".to_owned(),
+        kind: ActivityItemKind::Run,
+        title: "Live background task".to_owned(),
+        status: "running".to_owned(),
+        created_at: "2026-12-08T15:00:00Z".to_owned(),
+        task_id: Some("task-live-1".to_owned()),
+        channel_id: None,
+    });
+    let diff = ctrl.compute_incremental_patch();
+    assert!(diff.touches_region(DomPatchRegion::ActivityList));
+    assert!(!diff.touches_region(DomPatchRegion::SpaceList));
+    assert!(!diff.touches_region(DomPatchRegion::ChannelList));
+    assert!(!diff.touches_region(DomPatchRegion::MessageList));
+    // Verify no patch targets composer/input and IME state remains intact
+    for (region, _) in &diff.changed_regions {
+        assert_ne!(region.element_id(), "v8-composer");
+        assert_ne!(region.element_id(), "v8-input");
+    }
+    assert!(ctrl.ime.guard.is_composing);
+    assert_eq!(ctrl.ime.preedit_text, "へんかんちゅう");
+    assert_eq!(ctrl.dom_patches.total_root_rebuilds(), 1);
+    assert_eq!(ctrl.event_registry.bind_invocations(), 1);
+}
+
+#[test]
+fn v8_dom_projection_covers_all_sections_trusted_shell_and_aria() {
+    let mut ctrl = WebAppController::new();
+    populate_authenticated_test_workspace(&mut ctrl);
 
     assert!(!ctrl.state.session.capabilities.wasm_guest_enabled);
     assert!(!ctrl.state.studio.wasm_enabled);
@@ -89,8 +273,8 @@ fn v8_dom_projection_covers_all_sections_trusted_shell_and_aria() {
     assert!(home_html.contains("id=\"v8-history-overlay\""));
     assert!(home_html.contains("role=\"log\" aria-live=\"polite\""));
     ctrl.cui_t18
-        .audit_dom_fragment(&home_html)
-        .expect("home DOM must pass CUI-T18 injection audit");
+        .audit_strict_csp_html(&home_html)
+        .expect("home DOM must pass strict CSP & CUI-T18 audit");
 
     // History flyout toggle
     let _ = ctrl.dispatch(Action::HistoryTapToggle);
@@ -115,8 +299,8 @@ fn v8_dom_projection_covers_all_sections_trusted_shell_and_aria() {
     assert!(space_html.contains("role=\"tablist\""));
     assert!(space_html.contains("role=\"tabpanel\""));
     ctrl.cui_t18
-        .audit_dom_fragment(&space_html)
-        .expect("space DOM must pass CUI-T18 injection audit");
+        .audit_strict_csp_html(&space_html)
+        .expect("space DOM must pass strict CSP & CUI-T18 audit");
 
     // Activity
     let _ = ctrl.dispatch(Action::OpenSection {
@@ -157,6 +341,7 @@ fn v8_dom_projection_covers_all_sections_trusted_shell_and_aria() {
 #[test]
 fn virtualized_10k_messages_renders_bounded_slice_and_updates_on_scroll() {
     let mut ctrl = WebAppController::new();
+    populate_authenticated_test_workspace(&mut ctrl);
     let _ = ctrl.dispatch(Action::SelectSpace {
         space_id: "dev".to_owned(),
     });
@@ -172,6 +357,9 @@ fn virtualized_10k_messages_renders_bounded_slice_and_updates_on_scroll() {
     let rendered_articles_top = top_html.matches("<article class=\"v8-msg\"").count();
     assert_eq!(rendered_articles_top, top_window.end_index - top_window.start_index);
     assert!(rendered_articles_top < 60);
+    ctrl.cui_t18
+        .audit_strict_csp_html(&top_html)
+        .expect("virtualized feed HTML must pass strict CSP (no inline style)");
 
     let mid_scroll = top_window.total_height * 0.5;
     let mid_window = ctrl.compute_feed_window(mid_scroll, 720.0, 760.0, 3);
@@ -184,8 +372,8 @@ fn virtualized_10k_messages_renders_bounded_slice_and_updates_on_scroll() {
     let rendered_articles_mid = mid_html.matches("<article class=\"v8-msg\"").count();
     assert!(rendered_articles_mid > 0 && rendered_articles_mid < 60);
     ctrl.cui_t18
-        .audit_dom_fragment(&mid_html)
-        .expect("virtualized feed HTML must be injection-free");
+        .audit_strict_csp_html(&mid_html)
+        .expect("virtualized feed HTML must be strict-CSP & injection-free");
 }
 
 #[test]
@@ -215,39 +403,22 @@ fn theme_switching_supports_dark_light_and_warm_light_with_css_vars() {
 fn japanese_ime_composition_and_safari_grace_window_guard_enter_submit() {
     let mut ime = BrowserImeAdapter::default();
 
-    // 1. Active compositionstart / compositionupdate suppresses Enter
     ime.on_composition_start();
     ime.on_composition_update("にほんご");
     assert_eq!(ime.preedit_text, "にほんご");
     assert!(!ime.should_submit_on_enter(false, 13, false, 1_000));
     assert!(!ime.should_submit_on_enter(true, 13, false, 1_000));
 
-    // 2. compositionend at t=1000ms: Safari stray Enter within 50ms grace window is suppressed
     ime.on_composition_end("日本語", 1_000);
     assert!(!ime.should_submit_on_enter(false, 13, false, 1_020));
     assert!(!ime.should_submit_on_enter(false, 13, false, 1_050));
 
-    // 3. VK_PROCESSKEY (keyCode == 229) always suppresses Enter
     assert!(!ime.should_submit_on_enter(false, IME_PROCESS_KEY_CODE, false, 2_000));
-
-    // 4. Shift+Enter inserts newline rather than submitting
     assert!(!ime.should_submit_on_enter(false, 13, true, 2_000));
-
-    // 5. After grace window, plain Enter submits
     assert!(ime.should_submit_on_enter(false, 13, false, 1_051));
 
-    // End-to-end through WebAppController (authenticated with can_send_messages)
     let mut ctrl = WebAppController::new();
-    ctrl.set_authenticated_session(
-        "alice",
-        "acc-1",
-        "ws-prod",
-        Capabilities {
-            can_send_messages: true,
-            ..Capabilities::none()
-        },
-        Some("csrf-1"),
-    );
+    populate_authenticated_test_workspace(&mut ctrl);
     let _ = ctrl.dispatch(Action::SelectSpace {
         space_id: "dev".to_owned(),
     });
@@ -261,12 +432,11 @@ fn japanese_ime_composition_and_safari_grace_window_guard_enter_submit() {
 }
 
 #[test]
-fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
+fn cui_t18_negative_tests_reject_dynamic_wasm_eval_inline_style_and_script_injection() {
     let trusted_bytes = b"\0asm\x01\x00\x00\x00";
     let expected_hash = sha256_hex(trusted_bytes);
     let policy = CuiT18Policy::default().with_expected_sha256(&expected_hash);
 
-    // Positive: pre-built static trusted app WASM with matching digest
     policy
         .verify_wasm_load(
             &WasmSourceKind::StaticTrustedUrl {
@@ -276,7 +446,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         )
         .expect("static trusted app WASM must be allowed");
 
-    // Negative 1: Runtime-generated guest WASM bytes
     let err = policy
         .reject_runtime_guest_wasm_bytes(trusted_bytes)
         .expect_err("dynamic guest WASM bytes must be rejected");
@@ -290,7 +459,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         .expect_err("runtime WASM source must be rejected");
     assert!(matches!(err, CuiT18Violation::DynamicGuestWasmForbidden { .. }));
 
-    // Negative 2: blob:/data: WASM URLs
     let err = policy
         .verify_wasm_load(
             &WasmSourceKind::DynamicObjectUrl {
@@ -301,7 +469,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         .expect_err("blob WASM URL must be rejected");
     assert!(matches!(err, CuiT18Violation::DynamicGuestWasmForbidden { .. }));
 
-    // Negative 3: Cross-origin or path-traversal WASM URL
     let err = policy
         .verify_wasm_load(
             &WasmSourceKind::StaticTrustedUrl {
@@ -312,7 +479,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         .expect_err("remote WASM URL must be rejected");
     assert!(matches!(err, CuiT18Violation::UntrustedWasmSource { .. }));
 
-    // Negative 4: SHA-256 digest mismatch
     let err = policy
         .verify_wasm_load(
             &WasmSourceKind::StaticTrustedUrl {
@@ -323,7 +489,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         .expect_err("digest mismatch must be rejected");
     assert!(matches!(err, CuiT18Violation::WasmDigestMismatch { .. }));
 
-    // Negative 5: eval / new Function / WebAssembly.compile in JS
     for bad_js in [
         "const x = eval('1+1');",
         "const f = new Function('return 1');",
@@ -341,7 +506,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         ));
     }
 
-    // Negative 6: Script injection & inline event handlers in DOM
     assert!(matches!(
         policy.audit_dom_fragment("<div><script>alert(1)</script></div>"),
         Err(CuiT18Violation::ScriptInjectionDetected { .. })
@@ -354,17 +518,19 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         policy.audit_dom_fragment("<img src=\"x\" onerror=\"alert(1)\" />"),
         Err(CuiT18Violation::InlineEventHandlerDetected { .. })
     ));
+    assert!(matches!(
+        policy.audit_strict_csp_html("<div style=\"color:red\">bad</div>"),
+        Err(CuiT18Violation::InlineStyleAttributeDetected)
+    ));
 
-    // Negative 7: Markdown XSS payload is escaped safely
     let safe_md = render_markdown_to_safe_html(
         "[click](javascript:alert(1)) <script>alert(2)</script> **bold**",
     );
     policy
-        .audit_dom_fragment(&safe_md)
-        .expect("rendered markdown must not contain script or javascript: links");
+        .audit_strict_csp_html(&safe_md)
+        .expect("rendered markdown must pass strict CSP");
     assert!(safe_md.contains("<strong>bold</strong>"));
 
-    // Negative 8: Capability & Studio package kind enforcement
     let bad_caps = Capabilities {
         wasm_guest_enabled: true,
         ..Capabilities::none()
@@ -385,7 +551,6 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_and_script_injection() {
         .verify_studio_package_kind("client-theme")
         .expect("Tier 1 client-theme must be allowed");
 
-    // Self-audit actual web-shell/bootstrap.mjs
     let bootstrap_src = include_str!("../web-shell/bootstrap.mjs");
     assert!(
         bootstrap_src.lines().count() <= MAX_BOOTSTRAP_GLUE_LINES,
@@ -434,7 +599,6 @@ fn browser_capability_fallback_routes_unsupported_browsers_to_classic_react() {
 
 #[test]
 fn responsive_breakpoints_360_390_768_844_1440_enforce_left_vertical_rail() {
-    // 360px Mobile
     let l360 = classify_responsive_layout(
         ResponsiveViewport {
             width_px: 360,
@@ -450,7 +614,6 @@ fn responsive_breakpoints_360_390_768_844_1440_enforce_left_vertical_rail() {
     assert!(l360.mobile_nav.channel_drawer_open);
     assert!(l360.right_panel_sheet_mode);
 
-    // 390px Mobile (iPhone portrait)
     let l390 = classify_responsive_layout(
         ResponsiveViewport {
             width_px: 390,
@@ -464,7 +627,6 @@ fn responsive_breakpoints_360_390_768_844_1440_enforce_left_vertical_rail() {
     assert!(l390.channel_drawer_mode);
     assert!(!l390.mobile_nav.channel_drawer_open);
 
-    // 768px Tablet
     let l768 = classify_responsive_layout(
         ResponsiveViewport {
             width_px: 768,
@@ -478,7 +640,6 @@ fn responsive_breakpoints_360_390_768_844_1440_enforce_left_vertical_rail() {
     assert!(l768.channel_drawer_mode);
     assert!(!l768.show_inline_channel_sidebar);
 
-    // 844px Landscape Mobile / Tablet
     let l844 = classify_responsive_layout(
         ResponsiveViewport {
             width_px: 844,
@@ -491,7 +652,6 @@ fn responsive_breakpoints_360_390_768_844_1440_enforce_left_vertical_rail() {
     assert_eq!(l844.space_rail_orientation, SpaceRailOrientation::LeftVertical);
     assert!(l844.right_panel_sheet_mode);
 
-    // 1440px Desktop
     let l1440 = classify_responsive_layout(
         ResponsiveViewport {
             width_px: 1440,
@@ -515,7 +675,6 @@ fn observe_fail_closed_hard_off_wss_policy_and_immediate_wipe() {
         ..Capabilities::none()
     };
 
-    // 1. Fail-closed hard-off by default
     assert!(ctrl.state.browser_observe.production_hard_off);
     assert_eq!(
         BrowserObserveAdapter::build_connect_plan(
@@ -528,7 +687,6 @@ fn observe_fail_closed_hard_off_wss_policy_and_immediate_wipe() {
         BrowserAdapterError::ObserveHardOff
     );
 
-    // 2. Enable observation & verify wss:// + no query token
     ctrl.state.browser_observe.production_hard_off = false;
     ctrl.state.browser_observe.bind_scope(
         "task-1".to_owned(),
@@ -566,8 +724,13 @@ fn observe_fail_closed_hard_off_wss_policy_and_immediate_wipe() {
     assert!(plan.subprotocol.header_value().contains("aiagent-observe-v1"));
     assert!(format!("{plan:?}").contains("<REDACTED>"));
 
-    // 3. Ingest binary frame, then verify immediate wipe on visibilitychange(hidden)
-    let raw = build_valid_observe_binary_frame("sess-1", "sub-1", 1, false, &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+    let raw = build_valid_observe_binary_frame(
+        "sess-1",
+        "sub-1",
+        1,
+        false,
+        &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9],
+    );
     BrowserObserveAdapter::decode_and_ingest_binary_frame(
         &mut ctrl.state.browser_observe,
         "task-1",
@@ -581,10 +744,15 @@ fn observe_fail_closed_hard_off_wss_policy_and_immediate_wipe() {
     assert!(!ctrl.state.browser_observe.has_frame());
     assert!(ctrl.state.browser_observe.frame_bytes().is_empty());
 
-    // 4. Restore visibility, ingest frame, verify immediate wipe on STALE / PRIVACY_BLOCKED / REVOKED
     ctrl.handle_visibility_change(true);
     for status in ["STALE", "PRIVACY_BLOCKED", "REVOKED"] {
-        let raw_next = build_valid_observe_binary_frame("sess-1", "sub-1", 2, false, &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+        let raw_next = build_valid_observe_binary_frame(
+            "sess-1",
+            "sub-1",
+            2,
+            false,
+            &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9],
+        );
         ctrl.state.browser_observe.set_freshness(ObserveFreshness::Live);
         BrowserObserveAdapter::decode_and_ingest_binary_frame(
             &mut ctrl.state.browser_observe,
@@ -606,14 +774,12 @@ fn observe_fail_closed_hard_off_wss_policy_and_immediate_wipe() {
 fn same_origin_csrf_and_sse_last_event_id_410_full_resync() {
     let origin = "https://spaces.example.com";
 
-    // Same-origin GET does not require CSRF token and uses same-origin cookies
     let get_plan = build_same_origin_fetch_plan(origin, "/v1/ui/spaces", HttpMethod::Get, None)
         .expect("same-origin GET allowed");
     assert_eq!(get_plan.credentials, FetchCredentialsMode::SameOrigin);
     assert_eq!(get_plan.url, "https://spaces.example.com/v1/ui/spaces");
     assert!(!get_plan.headers.contains_key("X-CSRF-Token"));
 
-    // Mutating POST requires X-CSRF-Token (fail-closed)
     assert_eq!(
         build_same_origin_fetch_plan(origin, "/v1/ui/messages", HttpMethod::Post, None)
             .unwrap_err(),
@@ -631,7 +797,6 @@ fn same_origin_csrf_and_sse_last_event_id_410_full_resync() {
         Some("csrf-secret-xyz")
     );
 
-    // Cross-origin & protocol-relative URLs blocked
     assert!(matches!(
         build_same_origin_fetch_plan(
             origin,
@@ -646,7 +811,6 @@ fn same_origin_csrf_and_sse_last_event_id_410_full_resync() {
         Err(BrowserAdapterError::CrossOriginForbidden { .. })
     ));
 
-    // SSE Last-Event-ID + 410 Gone full resync
     let mut sse = BrowserSseAdapter::default();
     let frame = SseFrame {
         id: Some("evt-42".to_owned()),
@@ -663,7 +827,6 @@ fn same_origin_csrf_and_sse_last_event_id_410_full_resync() {
         Some("evt-42")
     );
 
-    // 410 Gone clears cursor and triggers full resync
     assert_eq!(
         sse.on_http_status(410, 7),
         BrowserSseAction::FullResyncRequired
@@ -672,8 +835,446 @@ fn same_origin_csrf_and_sse_last_event_id_410_full_resync() {
 }
 
 #[test]
+fn live_api_request_builders_and_dto_reducers_cover_all_endpoints() {
+    let origin = "https://spaces.example.com";
+    let csrf = Some("csrf-live-999");
+
+    // Auth session GET/POST/DELETE
+    assert_eq!(
+        build_auth_session_get(origin).unwrap().plan.url,
+        "https://spaces.example.com/v1/auth/session"
+    );
+    let login_req = build_auth_session_login(origin, "tok-abc", Some(3600), None).unwrap();
+    assert_eq!(login_req.plan.method, HttpMethod::Post);
+    assert!(login_req.body_json.as_deref().unwrap().contains("tok-abc"));
+    assert_eq!(
+        build_auth_session_logout(origin, None).unwrap_err(),
+        BrowserAdapterError::MissingCsrfToken
+    );
+    assert_eq!(
+        build_auth_session_logout(origin, csrf).unwrap().plan.method,
+        HttpMethod::Delete
+    );
+
+    // Chats / Spaces / Channels / Messages / Activity / Studio / Cancel / 3-step Upload / Artifact
+    assert_eq!(
+        build_list_chats_request(origin).unwrap().plan.url,
+        "https://spaces.example.com/v1/ui/chats"
+    );
+    assert_eq!(
+        build_create_chat_request(
+            origin,
+            csrf,
+            &CreatePersonalChatRequest {
+                title: "Design".to_owned(),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .plan
+        .method,
+        HttpMethod::Post
+    );
+    assert_eq!(
+        build_patch_chat_request(
+            origin,
+            csrf,
+            "c1",
+            &UpdatePersonalChatRequest {
+                title: Some("Renamed".to_owned()),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .plan
+        .method,
+        HttpMethod::Patch
+    );
+    assert_eq!(
+        build_delete_chat_request(origin, csrf, "c1").unwrap().plan.method,
+        HttpMethod::Delete
+    );
+    assert_eq!(
+        build_list_spaces_request(origin).unwrap().plan.url,
+        "https://spaces.example.com/v1/ui/spaces"
+    );
+    assert_eq!(
+        build_create_space_request(
+            origin,
+            csrf,
+            &CreateSpaceRequest {
+                name: "Platform".to_owned(),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .plan
+        .method,
+        HttpMethod::Post
+    );
+    assert_eq!(
+        build_list_channels_request(origin, "sp-1").unwrap().plan.url,
+        "https://spaces.example.com/v1/ui/spaces/sp-1/channels"
+    );
+    assert_eq!(
+        build_create_channel_request(
+            origin,
+            csrf,
+            "sp-1",
+            &CreateChannelRequest {
+                name: "ops".to_owned(),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .plan
+        .method,
+        HttpMethod::Post
+    );
+    let msg_list = build_list_messages_request(
+        origin,
+        "ch-1",
+        &MessagePageQuery {
+            before: Some("cur-10".to_owned()),
+            after: None,
+            limit: Some(50),
+        },
+    )
+    .unwrap();
+    assert!(msg_list.plan.url.contains("before=cur-10"));
+    let msg_post = build_post_message_request(
+        origin,
+        csrf,
+        "ch-1",
+        "idem-msg-1",
+        &SendMessageRequest {
+            content: "hello".to_owned(),
+            dispatch_task: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        msg_post.plan.headers.get("Idempotency-Key").map(String::as_str),
+        Some("idem-msg-1")
+    );
+    assert!(build_list_activity_request(origin, "all", 25).unwrap().plan.url.contains("/v1/ui/activity"));
+    assert!(build_studio_state_request(origin).unwrap().plan.url.ends_with("/v1/ui/studio/state"));
+    assert!(build_cancel_task_request(origin, csrf, "task-9", "idem-cancel-9").unwrap().plan.url.ends_with("/v1/tasks/task-9/cancel"));
+
+    // 3-step attachment upload & artifact download
+    let bytes = vec![b'A'; 4096];
+    let init = build_attachment_upload_init_request(origin, csrf, "notes.txt", "text/plain", &bytes, "idem-up-1").unwrap();
+    assert!(init.plan.url.ends_with("/v1/multimodal/uploads"));
+    let chunks = split_attachment_chunks(&bytes, Some(1024));
+    assert_eq!(chunks.len(), 4);
+    let chunk_plan = build_attachment_upload_chunk_plan(origin, csrf, "up-1", 0, chunks[0]).unwrap();
+    assert!(chunk_plan.url.ends_with("/v1/multimodal/uploads/up-1/chunks/0"));
+    assert!(chunk_plan.headers.contains_key("X-Chunk-SHA256"));
+    let complete = build_attachment_upload_complete_request(origin, csrf, "up-1").unwrap();
+    assert!(complete.plan.url.ends_with("/v1/multimodal/uploads/up-1/complete"));
+    let dl = build_artifact_download_plan(origin, "art-7").unwrap();
+    assert!(dl.url.ends_with("/v1/artifacts/generated/art-7/download"));
+
+    // DTO reducers + session_epoch fencing
+    let mut ctrl = WebAppController::new();
+    let authed = apply_auth_session_response(
+        &mut ctrl,
+        &AuthSessionDto {
+            schema_version: Some("1".to_owned()),
+            authenticated: true,
+            auth_mode: Some("session_cookie".to_owned()),
+            tenant_id: Some("t-1".to_owned()),
+            user_id: Some("bob".to_owned()),
+            workspace_id: Some("ws-live".to_owned()),
+            csrf_token: Some("csrf-live-999".to_owned()),
+            expires_at: None,
+        },
+    );
+    assert!(authed);
+    let epoch = ctrl.state.session.scope.session_epoch;
+
+    assert!(apply_chats_response(
+        &mut ctrl,
+        epoch,
+        &[PersonalChatDto {
+            id: "chat-1".to_owned(),
+            kind: None,
+            title: "Live Chat".to_owned(),
+            icon: None,
+            accent: None,
+            description: String::new(),
+            pinned: false,
+            archived: false,
+            revision: 1,
+            default_channel_id: Some("ch-chat-1".to_owned()),
+            created_at: None,
+            updated_at: Some("2026-12-08T15:00:00Z".to_owned()),
+        }],
+    ));
+    assert!(apply_spaces_response(
+        &mut ctrl,
+        epoch,
+        &[SpaceDto {
+            id: "sp-live".to_owned(),
+            kind: None,
+            name: "Live Space".to_owned(),
+            icon: None,
+            accent: None,
+            description: String::new(),
+            pinned: true,
+            archived: false,
+            revision: 1,
+            default_channel_id: Some("ch-main".to_owned()),
+            channel_count: 1,
+            created_at: None,
+            updated_at: None,
+        }],
+    ));
+    assert!(apply_channels_response(
+        &mut ctrl,
+        epoch,
+        "sp-live",
+        &[ChannelDto {
+            id: "ch-main".to_owned(),
+            space_id: "sp-live".to_owned(),
+            kind: "text".to_owned(),
+            name: "main".to_owned(),
+            description: String::new(),
+            origin_channel_id: None,
+            origin_message_id: None,
+            is_default: true,
+            pinned: true,
+            archived: false,
+            revision: 1,
+            created_at: None,
+            updated_at: None,
+        }],
+    ));
+    let _ = ctrl.dispatch(Action::SelectChannel {
+        space_id: "sp-live".to_owned(),
+        channel_id: "ch-main".to_owned(),
+    });
+    assert!(apply_messages_page_response(
+        &mut ctrl,
+        epoch,
+        "ch-main",
+        &MessagePageDto {
+            schema_version: Some("1".to_owned()),
+            items: vec![MessageDto {
+                id: "m-1".to_owned(),
+                space_id: "sp-live".to_owned(),
+                channel_id: "ch-main".to_owned(),
+                thread_id: None,
+                role: "assistant".to_owned(),
+                content: "Live response".to_owned(),
+                task_id: None,
+                run_id: None,
+                artifact_ids: Vec::new(),
+                ui_surface: None,
+                proposal_id: None,
+                idempotency_key: None,
+                created_at: Some("2026-12-08T15:01:00Z".to_owned()),
+            }],
+            active_runs: Vec::new(),
+            page_info: MessagePageInfoDto {
+                limit: 50,
+                has_more_older: true,
+                next_before_cursor: Some("cur-0".to_owned()),
+                ..Default::default()
+            },
+        },
+        false,
+    ));
+    assert!(apply_activity_response(
+        &mut ctrl,
+        epoch,
+        &ActivityResponseDto {
+            schema_version: Some("1".to_owned()),
+            filter: "all".to_owned(),
+            badge_counts: WireBadgeCounts {
+                pending_approvals: 1,
+                running_runs: 2,
+                active_watches: 0,
+            },
+            items: vec![ActivityItemDto {
+                id: "a-1".to_owned(),
+                kind: "run".to_owned(),
+                task_id: Some("task-1".to_owned()),
+                run_id: Some("run-1".to_owned()),
+                watch_id: None,
+                tool_key: None,
+                title: "Build".to_owned(),
+                status: "running".to_owned(),
+                reconciliation_required: false,
+                unknown_effect_count: 0,
+                stale: false,
+                timed_out: false,
+                space_id: None,
+                channel_id: None,
+                chat_id: None,
+                thread_id: None,
+                created_at: None,
+                updated_at: None,
+            }],
+        },
+    ));
+    assert!(apply_studio_state_response(
+        &mut ctrl,
+        epoch,
+        &StudioStateDto {
+            schema_version: Some("1".to_owned()),
+            active_theme_release: Some(StudioReleaseDto {
+                id: "rel-1".to_owned(),
+                draft_id: None,
+                package_kind: "client-theme".to_owned(),
+                extension_id: "ext-theme".to_owned(),
+                version: "1.0.0".to_owned(),
+                title: "Custom".to_owned(),
+                status: "active".to_owned(),
+                artifact: serde_json::json!({}),
+                artifact_sha256: Some("abc123".to_owned()),
+                requested_capabilities: Vec::new(),
+                approved_capabilities: Vec::new(),
+                is_lkg: true,
+                crash_count: 0,
+                quarantine_reason: None,
+                revocation_epoch: 3,
+            }),
+            active_widget_releases: Vec::new(),
+            lkg_theme_release: None,
+            revocation_epoch: 3,
+            quarantine_events: Vec::new(),
+            policy: StudioPolicyDto {
+                wasm_enabled: true, // MUST remain hard-off (false) by CUI-T18
+                tier2_disabled_reason: None,
+            },
+        },
+    ));
+    assert!(!ctrl.state.studio.wasm_enabled);
+    assert_eq!(ctrl.state.navigation.spaces.len(), 1);
+    assert_eq!(ctrl.state.chat.messages.len(), 1);
+
+    // Stale session_epoch is rejected
+    assert!(!apply_spaces_response(&mut ctrl, epoch + 99, &[]));
+    assert_eq!(ctrl.state.navigation.spaces.len(), 1);
+}
+
+#[test]
+fn sse_streaming_delta_run_state_and_final_update_chat_realtime() {
+    let mut ctrl = WebAppController::new();
+    populate_authenticated_test_workspace(&mut ctrl);
+    let epoch = ctrl.state.session.scope.session_epoch;
+    let mut parser = SseParser::default();
+
+    let raw_stream = concat!(
+        "id: evt-1\nevent: message.delta\ndata: {\"runId\":\"run-7\",\"delta\":\"Hello \"}\n\n",
+        "id: evt-2\nevent: message.delta\ndata: {\"runId\":\"run-7\",\"delta\":\"Spaces V8!\"}\n\n",
+        "id: evt-3\nevent: run.state\ndata: {\"runId\":\"run-7\",\"state\":\"completed\"}\n\n",
+        "id: evt-4\nevent: message.final\ndata: {\"message\":{\"id\":\"msg-final-7\",\"spaceId\":\"dev\",\"channelId\":\"general\",\"role\":\"assistant\",\"content\":\"Hello Spaces V8!\",\"runId\":\"run-7\"}}\n\n"
+    );
+
+    let frames = parser.push_bytes(raw_stream.as_bytes()).expect("parse SSE chunks");
+    assert_eq!(frames.len(), 4);
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let evt = ctrl.sse.on_frame(frame, 1_000 + idx as u64).expect("decode SSE frame");
+        assert!(apply_chat_sse_event(&mut ctrl, epoch, "general", evt));
+    }
+
+    assert_eq!(ctrl.sse.state.last_event_id(), Some("evt-4"));
+    // Streaming placeholder replaced by final message
+    assert_eq!(ctrl.state.chat.messages.len(), 1);
+    assert_eq!(ctrl.state.chat.messages[0].id, "msg-final-7");
+    assert_eq!(ctrl.state.chat.messages[0].content, "Hello Spaces V8!");
+}
+
+#[test]
+fn approval_outcome_unknown_locks_resubmission_and_disables_buttons() {
+    let mut ctrl = WebAppController::new();
+    populate_authenticated_test_workspace(&mut ctrl);
+    let epoch = ctrl.state.session.scope.session_epoch;
+
+    ctrl.state.activity.upsert_approval(ApprovalItem {
+        approval_id: "appr-42".to_owned(),
+        task_id: "task-42".to_owned(),
+        summary: "Execute shell command".to_owned(),
+        request_sha256: "sha256-42".to_owned(),
+        record_version: 1,
+        goal_revision: 1,
+        expires_at_ms: None,
+        status: ApprovalStatus::Pending,
+        idempotency_key: None,
+        last_error: None,
+    });
+
+    // Submit approval decision -> transitions to Submitting
+    let effects = ctrl.dispatch(Action::SubmitApprovalDecision {
+        approval_id: "appr-42".to_owned(),
+        logical_op_id: "op-appr-42".to_owned(),
+        approved: true,
+        now_ms: 10_000,
+    });
+    assert_eq!(effects.len(), 1);
+
+    // Build wire request with Idempotency-Key
+    let req = build_approval_decision_request(
+        "https://spaces.example.com",
+        Some("csrf-token-123"),
+        "appr-42",
+        &ApprovalDecisionRequest {
+            schema_version: "1".to_owned(),
+            decision: "approve".to_owned(),
+            request_sha256: "sha256-42".to_owned(),
+            record_version: 1,
+            goal_revision: 1,
+            idempotency_key: "idem-appr-42".to_owned(),
+            reason: None,
+        },
+    )
+    .expect("approval request built");
+    assert_eq!(
+        req.plan.headers.get("Idempotency-Key").map(String::as_str),
+        Some("idem-appr-42")
+    );
+
+    // Network timeout -> OutcomeUnknown -> resubmission locked
+    apply_approval_outcome_unknown(
+        &mut ctrl,
+        epoch,
+        "appr-42",
+        "op-appr-42",
+        "network timeout",
+        15_000,
+    );
+    let ap = ctrl.state.activity.approvals.get("appr-42").unwrap();
+    assert_eq!(ap.status, ApprovalStatus::UnknownRequiresReconcile);
+    assert!(!ap.is_actionable(15_001));
+
+    // Attempt to re-submit must emit zero PostApprovalDecision effects
+    let retry_effects = ctrl.dispatch(Action::SubmitApprovalDecision {
+        approval_id: "appr-42".to_owned(),
+        logical_op_id: "op-appr-42-retry".to_owned(),
+        approved: true,
+        now_ms: 15_002,
+    });
+    assert!(
+        !retry_effects
+            .iter()
+            .any(|e| matches!(e, client_core::Effect::PostApprovalDecision { .. })),
+        "OutcomeUnknown must lock approval resubmission"
+    );
+
+    // UI renders disabled approval buttons
+    let _ = ctrl.dispatch(Action::OpenRightPanel {
+        panel: RightPanel::RunsApprovals,
+    });
+    let panel_html = ctrl.render_right_panel_html();
+    assert!(panel_html.contains("disabled"));
+}
+
+#[test]
 fn file_picker_limits_clipboard_safe_download_and_deep_links() {
-    // File picker size limits
     let policy = AttachmentPickPolicy::default();
     let ok_files = validate_picked_files(
         &[PickedFileCandidate {
@@ -698,7 +1299,6 @@ fn file_picker_limits_clipboard_safe_download_and_deep_links() {
         Err(BrowserAdapterError::FileTooLarge { .. })
     ));
 
-    // Safe Object URL download refuses raw HTML / SVG / JS / WASM and disguised HTML
     for (name, mime, bytes) in [
         ("page.html", "text/html", b"<h1>hi</h1>".as_slice()),
         ("icon.svg", "image/svg+xml", b"<svg onload=alert(1)>".as_slice()),
@@ -725,11 +1325,9 @@ fn file_picker_limits_clipboard_safe_download_and_deep_links() {
     assert_eq!(urls.drain_for_revoke().len(), 1);
     assert!(urls.is_empty());
 
-    // Clipboard
     let clip = prepare_clipboard_text("Bearer secret-token-123", true).expect("clipboard ok");
     assert!(!clip.contains("secret-token-123"));
 
-    // Deep link parser
     assert_eq!(
         parse_deep_link("#space/dev/releases").expect("space+channel link"),
         DeepLinkTarget::Space {
