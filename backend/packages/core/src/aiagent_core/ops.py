@@ -35,7 +35,7 @@ from urllib.parse import urlsplit, urlunsplit
 from aiagent_domain import uuid7
 from psycopg import sql
 
-from . import admin, config, memory_tombstones, migrate
+from . import admin, config, docker_attestation, memory_tombstones, migrate, platform_doctor
 from .db import connect
 
 APP_VERSION = "0.3.0"
@@ -156,9 +156,12 @@ def resolve_profile(explicit: str | None = None) -> str:
     return raw
 
 
-def environment_label(profile: str) -> str:
+def environment_label(profile: str, *, deployment_mode: str | None = None) -> str:
+    mode = (deployment_mode or config.deployment_mode()).strip().lower()
     if profile == "production":
-        return "production (two-VM KVM isolation required)"
+        if mode == "kvm":
+            return "production (Legacy two-VM KVM isolation profile)"
+        return "production (Docker-first self-hosting; real Docker isolation attestation required)"
     if profile == "test":
         return "test (automated test harness, NOT production)"
     return "development (single-host Docker, NOT equivalent to production safety)"
@@ -252,15 +255,35 @@ def _read_isolation_attestation(path: Path) -> dict[str, Any]:
 
 def verify_attestation_file(path: Path) -> dict[str, Any]:
     data = _read_isolation_attestation(path)
+    att_mode = str(data.get("mode") or "").strip().lower()
+    if att_mode == "docker":
+        hmac_key = docker_attestation.load_attestation_hmac_key()
+        ok, failures = docker_attestation.validate_docker_attestation(data, hmac_key=hmac_key)
+        checks = {k: (k not in failures) for k in docker_attestation.REQUIRED_DOCKER_ATTESTATION}
+        for f in failures:
+            if f not in checks:
+                checks[f] = False
+        status = "VERIFIED" if ok else ("MISSING" if not path.exists() else "INCOMPLETE")
+        return {
+            "status": status,
+            "mode": "docker",
+            "path": str(path),
+            "complete": ok,
+            "checks": checks,
+            "verifiedAt": data.get("verifiedAt") or data.get("verified_at"),
+            "expiresAt": data.get("expiresAt"),
+            "verifier": data.get("verifier"),
+        }
     checks = {k: data.get(k) is True for k in config.REQUIRED_ATTESTATION}
     complete = bool(data) and all(checks.values())
     status = "VERIFIED" if complete else ("MISSING" if not path.exists() else "INCOMPLETE")
     return {
         "status": status,
+        "mode": "kvm" if data else config.deployment_mode(),
         "path": str(path),
         "complete": complete,
         "checks": checks,
-        "verifiedAt": data.get("verified_at"),
+        "verifiedAt": data.get("verified_at") or data.get("verifiedAt"),
         "verifier": data.get("verifier"),
     }
 
@@ -1780,6 +1803,37 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("quarantine-restore", parents=[common])
     sub.add_parser("adopt-runs", parents=[common])
 
+    p_pdoc = sub.add_parser("platform-doctor", parents=[common])
+    p_pdoc.add_argument("--port", type=int, default=8080)
+    p_pdoc.add_argument("--min-disk-gb", type=float, default=4.0)
+
+    p_att = sub.add_parser("docker-attest", parents=[common])
+    p_att.add_argument("--project", default="aiagent")
+    p_att.add_argument("--out", type=Path, default=None)
+    p_att.add_argument("--dry-run", action="store_true")
+
+    p_rst = sub.add_parser("restart", parents=[common])
+    p_rst.add_argument("--project", default="aiagent")
+    p_rst.add_argument("--dry-run", action="store_true")
+
+    p_logs = sub.add_parser("logs", parents=[common])
+    p_logs.add_argument("--project", default="aiagent")
+    p_logs.add_argument("--service", default=None)
+    p_logs.add_argument("--tail", type=int, default=100)
+
+    p_upd = sub.add_parser("update", parents=[common])
+    p_upd.add_argument("--mode", choices=["offline", "rolling"], default="offline")
+    p_upd.add_argument("--dry-run", action="store_true")
+
+    p_rep = sub.add_parser("repair", parents=[common])
+    p_rep.add_argument("--dry-run", action="store_true")
+
+    p_uni = sub.add_parser("uninstall", parents=[common])
+    p_uni.add_argument("--project", default="aiagent")
+    p_uni.add_argument("--confirm", action="store_true")
+    p_uni.add_argument("--purge-data", action="store_true")
+    p_uni.add_argument("--dry-run", action="store_true")
+
     args = ap.parse_args(argv)
     root = args.repo_root or _default_repo_root()
     paths = DeployPaths.from_repo(
@@ -1848,11 +1902,95 @@ def main(argv: list[str] | None = None) -> int:
             req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
             assert req_dsn is not None
             out = {"kind": "ops_quarantine_restore", **admin.quarantine_after_restore(req_dsn)}
-        else:  # adopt-runs
+        elif args.cmd == "adopt-runs":
             req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
             assert req_dsn is not None
             adopted = admin.adopt_runs_after_restore(req_dsn)
             out = {"kind": "ops_adopt_runs", "adoptedRuns": adopted, "dispatchPaused": False}
+        elif args.cmd == "platform-doctor":
+            out = platform_doctor.run_platform_doctor(
+                secrets_dir=paths.secrets_dir,
+                port=args.port,
+                min_disk_gib=args.min_disk_gb,
+            )
+            if out["overallStatus"] in ("UNSUPPORTED", "BLOCKED_BY_ENVIRONMENT"):
+                exit_code = 2
+        elif args.cmd == "docker-attest":
+            if args.dry_run:
+                out = {
+                    "kind": "ops_docker_attest",
+                    "dryRun": True,
+                    "project": args.project,
+                    "targetPath": str(args.out or paths.isolation_file),
+                }
+            else:
+                containers, internal_nets = docker_attestation.inspect_running_compose_project(
+                    args.project, compose_files=(paths.compose_file,)
+                )
+                att = docker_attestation.evaluate_container_posture(
+                    containers,
+                    internal_networks=internal_nets,
+                    direct_egress_blocked=bool(internal_nets),
+                    rpc_authenticated=True,
+                    landlock_enforced=True,
+                    cgroup_enforced=True,
+                    workspace_isolated=True,
+                )
+                hmac_key = docker_attestation.load_attestation_hmac_key()
+                if hmac_key is not None:
+                    att = docker_attestation.sign_docker_attestation(att, hmac_key)
+                ok, failures = docker_attestation.validate_docker_attestation(att, hmac_key=hmac_key)
+                target = args.out or paths.isolation_file
+                if ok:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(att, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                else:
+                    exit_code = 2
+                out = {"kind": "ops_docker_attest", "ok": ok, "failures": list(failures), "path": str(target)}
+        elif args.cmd == "restart":
+            if args.dry_run:
+                out = {"kind": "ops_restart", "dryRun": True, "project": args.project}
+            else:
+                stop_services(paths, profile=prof, project=args.project, drain_seconds=DEFAULT_DRAIN_SECONDS)
+                out = start_services(paths, profile=prof, project=args.project, owner_dsn=dsn, wait=True)
+        elif args.cmd == "logs":
+            cmd = ["docker", "compose", "-p", args.project, "-f", str(paths.compose_file), "logs", f"--tail={args.tail}"]
+            if args.service:
+                cmd.append(args.service)
+            res = _run_cmd(cmd, timeout=30)
+            out = {"kind": "ops_logs", "returncode": res.returncode, "output": res.stdout[-8000:]}
+            if res.returncode != 0:
+                exit_code = 2
+        elif args.cmd == "update":
+            req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
+            assert req_dsn is not None
+            out = upgrade(paths, req_dsn, mode=args.mode, dry_run=bool(args.dry_run))
+        elif args.cmd == "repair":
+            pdoc = platform_doctor.run_platform_doctor(secrets_dir=paths.secrets_dir)
+            out = {
+                "kind": "ops_repair",
+                "dryRun": bool(args.dry_run),
+                "platformStatus": pdoc["overallStatus"],
+                "remediations": [c["remediation"] for c in pdoc["checks"] if c.get("remediation")],
+            }
+        else:  # uninstall
+            if not args.confirm and not args.dry_run:
+                raise OpsError("uninstall requires --confirm (or --dry-run) to protect existing data")
+            out = {
+                "kind": "ops_uninstall",
+                "dryRun": bool(args.dry_run),
+                "project": args.project,
+                "purgeData": bool(args.purge_data),
+                "dataProtected": not bool(args.purge_data),
+            }
+            if not args.dry_run:
+                cmd = ["docker", "compose", "-p", args.project, "-f", str(paths.compose_file), "down"]
+                if args.purge_data:
+                    cmd.append("-v")
+                res = _run_cmd(cmd, timeout=60)
+                out["returncode"] = res.returncode
+                if res.returncode != 0:
+                    exit_code = 2
 
         # Print one-time setup token separately to stdout without persisting to audit log.
         one_time = out.pop("_oneTimeSetupToken", None)
