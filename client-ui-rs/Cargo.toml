@@ -7,6 +7,7 @@ members = [
     "crates/client-view-model",
     "crates/client-render-egui",
     "crates/client-transport",
+    "crates/client-runtime",
     "crates/client-app-desktop",
     "crates/client-app-web",
     "crates/client-mobile-shell",
