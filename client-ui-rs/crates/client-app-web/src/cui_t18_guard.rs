@@ -19,6 +19,8 @@ pub const MAX_BOOTSTRAP_GLUE_LINES: usize = 120;
 pub const DEFAULT_ALLOWED_STATIC_WASM_PATHS: &[&str] = &[
     "/app/pkg/client_app_web_bg.wasm",
     "./pkg/client_app_web_bg.wasm",
+    "/rust-web/pkg/client_app_web_bg.wasm",
+    "/rust-web/client_app_web.wasm",
     "/pkg/client_app_web_bg.wasm",
     "/assets/pkg/client_app_web_bg.wasm",
 ];

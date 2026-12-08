@@ -57,7 +57,7 @@ from aiagent_domain.generated import (
 from aiagent_domain.rpcwire import RpcError
 from aiagent_multimodal.pipeline import ParserExecutor
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
@@ -3236,6 +3236,13 @@ def create_app(
             if (rust_dist_root / "index.html").is_file():
 
                 @app.get("/rust-web", include_in_schema=False)
+                async def rust_web_redirect() -> RedirectResponse:
+                    return RedirectResponse(
+                        url="/rust-web/",
+                        status_code=307,
+                        headers=_RUST_WEB_SECURITY_HEADERS,
+                    )
+
                 @app.get("/rust-web/", include_in_schema=False)
                 async def rust_web_index() -> FileResponse:
                     return FileResponse(
