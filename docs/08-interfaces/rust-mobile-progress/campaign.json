@@ -1,7 +1,7 @@
 {
   "campaign": "rust-first-mobile-productization",
   "repository": "choko510/aiagent-md",
-  "updated_at": "2026-12-07T23:12:00+09:00",
+  "updated_at": "2026-12-08T13:12:00+09:00",
   "baseline": {
     "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
     "main_schema_version": 52,
@@ -25,16 +25,58 @@
       "base_sha": "44f3d7b3a1ef368385d1de4ae8fd12d818ef1bf6",
       "status": "PASS",
       "subagents": {
-        "R0-A": { "branch": "feat/rust-mobile-r0-a-inventory", "sha": "ec9a35429a53c7fa42094a9f9ab7cf0a1a5857d4" },
-        "R0-B": { "branch": "feat/rust-mobile-r0-b-renderer-poc", "sha": "6c7ce06f3f1ec5ff33de6e24f865a3c74b0ce7d9" },
-        "R0-C": { "branch": "feat/rust-mobile-r0-c-security-ci-migration", "sha": "ec88d80913c701ee56a6b2d04675ee0ea92acbe6" }
+        "R0-A": {
+          "branch": "feat/rust-mobile-r0-a-inventory",
+          "sha": "ec9a35429a53c7fa42094a9f9ab7cf0a1a5857d4"
+        },
+        "R0-B": {
+          "branch": "feat/rust-mobile-r0-b-renderer-poc",
+          "sha": "6c7ce06f3f1ec5ff33de6e24f865a3c74b0ce7d9"
+        },
+        "R0-C": {
+          "branch": "feat/rust-mobile-r0-c-security-ci-migration",
+          "sha": "ec88d80913c701ee56a6b2d04675ee0ea92acbe6"
+        }
       }
     },
-    "R1": { "branch": "integration/rust-mobile-r1-core", "status": "PENDING" },
-    "R2": { "branch": "integration/rust-mobile-r2-windows", "status": "PENDING" },
-    "R3": { "branch": "integration/rust-mobile-r3-web", "status": "PENDING" },
-    "R4": { "branch": "integration/rust-mobile-r4-mobile", "status": "PENDING" },
-    "R5": { "branch": "integration/rust-mobile-r5-final", "status": "PENDING" }
+    "R1": {
+      "branch": "integration/rust-mobile-r1-core",
+      "base_sha": "1693a048402a612605edc0c17e1ad0af8a6c1d36",
+      "head_sha": "93558b27cac739abeb9f26d10074c27f37bcc9c3",
+      "status": "PASS"
+    },
+    "R2": {
+      "branch": "integration/rust-mobile-r2-windows",
+      "base_sha": "93558b27cac739abeb9f26d10074c27f37bcc9c3",
+      "head_sha": "29e70290ec9a4a2e7cf460d51007724800d7d51d",
+      "status": "PASS",
+      "subagents": {
+        "R2-A": {
+          "branch": "feat/rust-mobile-r2-a-desktop-core",
+          "sha": "c591e8084c52eda78a3141f40863c5c6d6a71ed6"
+        },
+        "R2-B": {
+          "branch": "feat/rust-mobile-r2-b-activity-observe",
+          "sha": "27549d0b7c7039e6b42dcfae18f3ded549ccd689"
+        },
+        "R2-C": {
+          "branch": "feat/rust-mobile-r2-c-studio-package",
+          "sha": "21bfd3cf6ccdcc3fe89a43e88ca10d418ac6eda8"
+        }
+      }
+    },
+    "R3": {
+      "branch": "integration/rust-mobile-r3-web",
+      "status": "PENDING"
+    },
+    "R4": {
+      "branch": "integration/rust-mobile-r4-mobile",
+      "status": "PENDING"
+    },
+    "R5": {
+      "branch": "integration/rust-mobile-r5-final",
+      "status": "PENDING"
+    }
   },
   "overall_verdict": "IN_PROGRESS"
 }
