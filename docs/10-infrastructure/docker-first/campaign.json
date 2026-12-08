@@ -1,0 +1,33 @@
+{
+  "campaignId": "docker-first-selfhosting-20261209",
+  "repository": "choko510/aiagent-md",
+  "baseBranch": "main",
+  "baseSha": "9bf0036d8b773752c3c511004e8341acfdc53393",
+  "branch": "integration/docker-first-selfhosting",
+  "schemaVersion": 62,
+  "startedAt": "2026-12-09T00:29:13+09:00",
+  "adrNumber": "ADR-043",
+  "supersedesAdr": ["ADR-018"],
+  "environment": {
+    "sandboxOs": "Linux 6.12.105+ x86_64",
+    "cpus": 2,
+    "ramGib": 7.8,
+    "pythonVersion": "3.13.18",
+    "postgresLocal": "15.20",
+    "dockerDaemonInSandbox": false,
+    "ciRunnerAvailable": "ubuntu-latest (GitHub Actions free tier with Docker + Compose v2 + Buildx + PG16)"
+  },
+  "openPrsAtStart": [149, 158, 160, 161, 164, 165, 166, 168],
+  "waves": {
+    "D0": "IN_PROGRESS",
+    "D1": "PENDING",
+    "D2": "PENDING",
+    "D3": "PENDING",
+    "D4": "PENDING",
+    "D5": "PENDING",
+    "D6": "PENDING",
+    "D7": "PENDING",
+    "D8": "PENDING"
+  },
+  "verdict": "IN_PROGRESS"
+}
