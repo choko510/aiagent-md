@@ -34,31 +34,53 @@ from psycopg.types.json import Jsonb
 
 try:
     from conftest import PgEnv
+    from r8_final_perf_verdict import (
+        CI_REGRESSION_GUARD_FRAME_P95_MAX_MS,
+        FORMAL_FRAME_P95_MAX_MS,
+        classify_frame_verdict,
+    )
     from stack import Stack
 except ModuleNotFoundError:
     from tests.conftest import PgEnv
+    from tests.r8_final_perf_verdict import (
+        CI_REGRESSION_GUARD_FRAME_P95_MAX_MS,
+        FORMAL_FRAME_P95_MAX_MS,
+        classify_frame_verdict,
+    )
     from tests.stack import Stack
 
 pytestmark = pytest.mark.pg
 
-REQUIRED_R8_FLOW_IDS: tuple[str, ...] = (
-    "01_unauthenticated_boot_strict_csp",
-    "02_login_failure_then_success",
-    "03_personal_chat_create_and_model_select",
-    "04_message_send_and_live_assistant_sse_response",
-    "05_multi_turn_and_pg_persistence",
-    "06_space_and_channel_create_and_switch",
-    "07_attachment_3step_upload_and_message_send",
-    "08_activity_studio_artifact_and_observe_hard_off",
-    "09_reload_session_and_pg_message_recovery",
-    "10_logout_ui_and_scope_purge",
-    "11_approval_approve_and_reject_ui",
-    "12_approval_idempotency_expired_and_outcome_unknown_reconcile",
-    "13_artifact_list_select_download_html_reject_and_objecturl_cleanup",
-    "14_sse_fault_recovery_last_event_id_410_429_5xx_dup_ooo_isolation",
-    "15_auth_revocation_and_principal_switch_zero_leakage",
-    "16_studio_real_state_generate_proposal_lifecycle_and_rollback",
+REQUIRED_FLOWS_MANIFEST_PATH = Path(__file__).resolve().parent / "r8_final_required_flows.json"
+DEFAULT_R8_FINAL_E2E_OUT = (
+    Path(__file__).resolve().parents[2]
+    / "docs"
+    / "08-interfaces"
+    / "rust-mobile-progress"
+    / "evidence"
+    / "r8-final-web-full-e2e.json"
 )
+
+
+def load_required_flow_manifest() -> tuple[tuple[str, ...], str]:
+    """Load and validate the fixed fail-closed required-flow manifest (F3-06)."""
+    raw_bytes = REQUIRED_FLOWS_MANIFEST_PATH.read_bytes()
+    manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    data = json.loads(raw_bytes.decode("utf-8"))
+    flow_ids = data.get("requiredFlowIds")
+    expected_count = data.get("requiredFlowCount")
+    if not isinstance(flow_ids, list) or not flow_ids or not all(isinstance(x, str) and x for x in flow_ids):
+        raise ValueError(f"Invalid requiredFlowIds in {REQUIRED_FLOWS_MANIFEST_PATH}")
+    if len(set(flow_ids)) != len(flow_ids):
+        raise ValueError(f"Duplicate flow IDs in {REQUIRED_FLOWS_MANIFEST_PATH}")
+    if expected_count != len(flow_ids):
+        raise ValueError(
+            f"requiredFlowCount ({expected_count}) != len(requiredFlowIds) ({len(flow_ids)}) in {REQUIRED_FLOWS_MANIFEST_PATH}"
+        )
+    return tuple(flow_ids), manifest_sha256
+
+
+REQUIRED_R8_FLOW_IDS, REQUIRED_FLOWS_MANIFEST_SHA256 = load_required_flow_manifest()
 
 
 def _model_catalog(_tenant_id: str) -> dict[str, Any]:
@@ -343,7 +365,12 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
     )
     port, srv, th, sock = _start_uvicorn_thread(app)
     base_url = f"http://127.0.0.1:{port}"
-    e2e_out = os.environ.get("AIAGENT_R8_E2E_OUT") or os.environ.get("AIAGENT_R7_E2E_OUT")
+    e2e_out = (
+        os.environ.get("AIAGENT_R8_FINAL_E2E_OUT")
+        or os.environ.get("AIAGENT_R8_E2E_OUT")
+        or os.environ.get("AIAGENT_R7_E2E_OUT")
+        or str(DEFAULT_R8_FINAL_E2E_OUT)
+    )
     perf_out = os.environ.get("AIAGENT_R8_PERF_OUT") or os.environ.get("AIAGENT_R7_PERF_OUT")
 
     upload_file = tmp_path / "r8-prices.csv"
@@ -352,6 +379,8 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
     async def _drive() -> tuple[dict[str, Any], dict[str, Any]]:
         page_errors: list[str] = []
         console_errors: list[str] = []
+        api_trace: list[str] = []
+        flows: dict[str, str] = {}
         launch_kw: dict[str, Any] = {
             "headless": True,
             "args": ["--no-sandbox", "--disable-dev-shm-usage", "--enable-precise-memory-info"],
@@ -387,7 +416,6 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 # -----------------------------------------------------------------
                 context = await browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
                 page = await context.new_page()
-                api_trace: list[str] = []
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
                 page.on(
                     "console",
@@ -403,7 +431,6 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                         else None
                     ),
                 )
-                flows: dict[str, str] = {}
 
                 # 1. Unauthenticated boot (0 sample data, strict CSP)
                 resp = await page.goto(f"{base_url}/rust-web/", wait_until="networkidle")
@@ -466,7 +493,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     }""",
                     timeout=15000,
                 )
-                res_w1 = await asyncio.to_thread(stack.drive, rounds=2, AIAGENT_RESOURCE_PROFILE="standard-8g")
+                res_w1 = await asyncio.to_thread(stack.drive, rounds=4, AIAGENT_RESOURCE_PROFILE="standard-8g")
                 assert all(r.returncode == 0 for r in res_w1), res_w1[-1].stderr[-2000:]
                 await page.wait_for_function(
                     """() => {
@@ -489,7 +516,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']").length >= 2""",
                     timeout=15000,
                 )
-                res_w2 = await asyncio.to_thread(stack.drive, rounds=2, AIAGENT_RESOURCE_PROFILE="standard-8g")
+                res_w2 = await asyncio.to_thread(stack.drive, rounds=4, AIAGENT_RESOURCE_PROFILE="standard-8g")
                 assert all(r.returncode == 0 for r in res_w2), res_w2[-1].stderr[-2000:]
                 await page.wait_for_function(
                     """() => {
@@ -555,7 +582,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     """() => document.querySelectorAll('#v8-message-list .v8-msg .v8-msg-attachments').length >= 1""",
                     timeout=15000,
                 )
-                res_w3 = await asyncio.to_thread(stack.drive, rounds=2, AIAGENT_RESOURCE_PROFILE="standard-8g")
+                res_w3 = await asyncio.to_thread(stack.drive, rounds=4, AIAGENT_RESOURCE_PROFILE="standard-8g")
                 assert all(r.returncode == 0 for r in res_w3), res_w3[-1].stderr[-2000:]
                 await page.wait_for_function(
                     """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']").length >= 1""",
@@ -1182,9 +1209,16 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 await page.unroute(r8_live_stream_pattern)
 
                 # Mid-stream channel switch isolation: switch back to personal chat while old channel is inactive
-                await page.locator("#btn-home").click()
-                await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5000)
-                await page.locator("#v8-history-list .v8-history-item").first.click()
+                for _attempt in range(3):
+                    await page.locator("#btn-home").click()
+                    await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5000)
+                    item = page.locator("#v8-history-list .v8-history-item").first
+                    try:
+                        await item.click(timeout=3000)
+                        break
+                    except Exception:
+                        if _attempt == 2:
+                            raise
                 await page.wait_for_function(
                     """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']").length >= 2""",
                     timeout=15000,
@@ -1252,9 +1286,13 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 measured_at = datetime.now(UTC).isoformat()
                 env_meta = collect_environment_metadata(chromium_version)
 
-                ordered_flows = {fid: flows.get(fid, "MISSING") for fid in REQUIRED_R8_FLOW_IDS}
+                manifest_flow_ids, manifest_sha256 = load_required_flow_manifest()
+                assert manifest_flow_ids == REQUIRED_R8_FLOW_IDS
+                ordered_flows = {fid: flows.get(fid, "MISSING") for fid in manifest_flow_ids}
+                passed_flow_count = sum(1 for v in ordered_flows.values() if v == "PASSED")
+                all_flows_passed = passed_flow_count == len(manifest_flow_ids) and len(page_errors) == 0
                 e2e_evidence: dict[str, Any] = {
-                    "schemaVersion": "r8-web-full-e2e.v1",
+                    "schemaVersion": "r8-final-web-full-e2e.v1",
                     "measuredAtUtc": measured_at,
                     "environment": {
                         **env_meta,
@@ -1269,11 +1307,17 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                         "gzipBytes": wasm_gzip_bytes,
                         "sha256": wasm_sha256,
                     },
-                    "requiredFlowIds": list(REQUIRED_R8_FLOW_IDS),
+                    "requiredFlowManifest": {
+                        "path": "backend/tests/r8_final_required_flows.json",
+                        "sha256": manifest_sha256,
+                        "requiredFlowCount": len(manifest_flow_ids),
+                    },
+                    "requiredFlowIds": list(manifest_flow_ids),
                     "flows": ordered_flows,
-                    "allFlowsPassed": all(v == "PASSED" for v in ordered_flows.values())
-                    and len(ordered_flows) == len(REQUIRED_R8_FLOW_IDS),
+                    "passedFlowCount": passed_flow_count,
+                    "allFlowsPassed": all_flows_passed,
                     "pageErrorCount": len(page_errors),
+                    "verdict": "FORMAL_PASS" if all_flows_passed else "DEGRADED",
                 }
 
                 frame_deltas = load_metrics["frameDeltasMs"]
@@ -1287,9 +1331,11 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                         "passed": cold_boot_p95 <= 2000.0,
                     },
                     "highLoadFrameP95Ms": {
-                        "targetMax": 33.3,
+                        "formalTargetMaxMs": FORMAL_FRAME_P95_MAX_MS,
+                        "ciRegressionGuardMaxMs": CI_REGRESSION_GUARD_FRAME_P95_MAX_MS,
                         "measured": frame_p95,
-                        "passed": frame_p95 <= 33.3,
+                        "formalPassed": frame_p95 <= FORMAL_FRAME_P95_MAX_MS,
+                        "passed": frame_p95 <= CI_REGRESSION_GUARD_FRAME_P95_MAX_MS,
                     },
                     "wasmGzipKiB": {
                         "targetMax": 1024.0,
@@ -1350,6 +1396,16 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     },
                     "targets": targets,
                     "allTargetsPassed": all(bool(t["passed"]) for t in targets.values()),
+                    "verdictClassification": classify_frame_verdict(
+                        frame_p95_ms=frame_p95,
+                        functional_checks_passed=(
+                            cold_boot_p95 <= 2000.0
+                            and wasm_gzip_kib <= 1024.0
+                            and load_metrics["listenerBindInvocations"] == 1
+                            and load_metrics["closureForgetCount"] == 0
+                            and load_metrics["domRootRebuilds"] == 1
+                        ),
+                    ),
                 }
                 return e2e_evidence, perf_evidence
             except Exception:

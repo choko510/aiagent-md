@@ -1,0 +1,286 @@
+{
+  "schemaVersion": "r8-final-runtime-sse-stress.v1",
+  "testCategory": "END_TO_END_RUNTIME_STREAMING_STRESS",
+  "testId": "R8-FINAL-F3-03-PRODUCTION-RUNTIME-SSE-STRESS",
+  "executedAtUtc": "2026-12-08T15:40:33.036263+00:00",
+  "pipelinePath": "Deterministic Fake Model Provider (mock_anthropic.py) -> Trusted Egress Proxy -> Production Model Gateway (AnthropicProvider) -> PG15 agent.run_stream_chunks -> Production Runtime Worker -> PG15 agent.ui_messages -> Production SSE Endpoint (/v1/ui/channels/{id}/stream) -> Browser Transport -> Rust Reducer -> DOM Patch",
+  "environment": {
+    "os": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "kernel": "6.12.105+",
+    "arch": "x86_64",
+    "cpuCount": 2,
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8481C",
+    "ramTotalMiB": 7947.7,
+    "python": "3.13.18",
+    "chromium": "158.0.8127.18",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "wasmBindgen": "wasm-bindgen 0.2.130"
+  },
+  "profiles": {
+    "50hz": {
+      "targetTier": "FORMAL_50HZ",
+      "runId": "01a25650-2079-7117-b8ca-e6d4de72fc10",
+      "chunkCountExpected": 60,
+      "rates": {
+        "modelInputRateHz": 50.84,
+        "backendEventPersistRateHz": 50.93,
+        "sseDeliveryRateHz": 48.55,
+        "clientReceiveRateHz": 48.55,
+        "domUpdateRateHz": 4.11,
+        "coalescingAllowedOnlyWithExactSha256Match": true
+      },
+      "counts": {
+        "providerEmittedChunks": 60,
+        "pgPersistedChunks": 60,
+        "clientSseUniqueDeltaChunks": 60,
+        "domMutationsObserved": 13
+      },
+      "contentIntegrity": {
+        "originalSha256": "abd894443ce2c15f3ce395180922209f0447b060c44d2ba616bc7d41fbc28ab6",
+        "providerEmittedSha256": "abd894443ce2c15f3ce395180922209f0447b060c44d2ba616bc7d41fbc28ab6",
+        "pgPersistedChunksSha256": "abd894443ce2c15f3ce395180922209f0447b060c44d2ba616bc7d41fbc28ab6",
+        "pgPersistedFinalMessageSha256": "abd894443ce2c15f3ce395180922209f0447b060c44d2ba616bc7d41fbc28ab6",
+        "clientReceivedSseDeltasSha256": "abd894443ce2c15f3ce395180922209f0447b060c44d2ba616bc7d41fbc28ab6",
+        "finalDomSha256": "abd894443ce2c15f3ce395180922209f0447b060c44d2ba616bc7d41fbc28ab6",
+        "allStagesSha256Match": true,
+        "pgZeroDrops": true,
+        "pgStrictSeqOrdering": true,
+        "clientStrictSeqOrdering": true,
+        "staleRunLeakageCount": 0,
+        "liveSseDeltasObserved": true
+      },
+      "imePreservation": {
+        "composerTextPreserved": true,
+        "composerFocusPreserved": true
+      },
+      "frames": {
+        "p50Ms": 16.7,
+        "p95Ms": 16.8,
+        "p99Ms": 17.1,
+        "longTaskCount": 0
+      },
+      "memory": {
+        "jsHeapBytes": 4460566,
+        "wasmLinearMemoryBytes": 1245184,
+        "domNodeCount": 134,
+        "messageElementCount": 2,
+        "listenerBindCount": 1,
+        "closureForgetCount": 0,
+        "messageCountState": 2,
+        "activeObjectUrlCount": 0,
+        "sseReconnectCount": 0,
+        "sseResyncCount": 0,
+        "virtualWindowStart": 0,
+        "virtualWindowEnd": 2,
+        "virtualWindowTotal": 2,
+        "browserRssBytes": 514347008
+      }
+    },
+    "100hz": {
+      "targetTier": "STRESS_100HZ",
+      "runId": "01a25650-2d68-7173-b699-0b5370e0a05d",
+      "chunkCountExpected": 100,
+      "rates": {
+        "modelInputRateHz": 101.0,
+        "backendEventPersistRateHz": 100.89,
+        "sseDeliveryRateHz": 96.8,
+        "clientReceiveRateHz": 96.8,
+        "domUpdateRateHz": 4.47,
+        "coalescingAllowedOnlyWithExactSha256Match": true
+      },
+      "counts": {
+        "providerEmittedChunks": 100,
+        "pgPersistedChunks": 100,
+        "clientSseUniqueDeltaChunks": 100,
+        "domMutationsObserved": 12
+      },
+      "contentIntegrity": {
+        "originalSha256": "9bc050da278be32b1d063abfc35ebeffa152eb8e2caa1b3796255520f8a4aab2",
+        "providerEmittedSha256": "9bc050da278be32b1d063abfc35ebeffa152eb8e2caa1b3796255520f8a4aab2",
+        "pgPersistedChunksSha256": "9bc050da278be32b1d063abfc35ebeffa152eb8e2caa1b3796255520f8a4aab2",
+        "pgPersistedFinalMessageSha256": "9bc050da278be32b1d063abfc35ebeffa152eb8e2caa1b3796255520f8a4aab2",
+        "clientReceivedSseDeltasSha256": "9bc050da278be32b1d063abfc35ebeffa152eb8e2caa1b3796255520f8a4aab2",
+        "finalDomSha256": "9bc050da278be32b1d063abfc35ebeffa152eb8e2caa1b3796255520f8a4aab2",
+        "allStagesSha256Match": true,
+        "pgZeroDrops": true,
+        "pgStrictSeqOrdering": true,
+        "clientStrictSeqOrdering": true,
+        "staleRunLeakageCount": 0,
+        "liveSseDeltasObserved": true
+      },
+      "imePreservation": {
+        "composerTextPreserved": true,
+        "composerFocusPreserved": true
+      },
+      "frames": {
+        "p50Ms": 16.7,
+        "p95Ms": 16.8,
+        "p99Ms": 17.2,
+        "longTaskCount": 0
+      },
+      "memory": {
+        "jsHeapBytes": 4178919,
+        "wasmLinearMemoryBytes": 1245184,
+        "domNodeCount": 146,
+        "messageElementCount": 4,
+        "listenerBindCount": 1,
+        "closureForgetCount": 0,
+        "messageCountState": 4,
+        "activeObjectUrlCount": 0,
+        "sseReconnectCount": 0,
+        "sseResyncCount": 0,
+        "virtualWindowStart": 0,
+        "virtualWindowEnd": 4,
+        "virtualWindowTotal": 4,
+        "browserRssBytes": 510885888
+      }
+    },
+    "burst": {
+      "targetTier": "STRESS_BURST",
+      "runId": "01a25650-3869-7367-b927-a88c90c78f9e",
+      "chunkCountExpected": 80,
+      "rates": {
+        "modelInputRateHz": 182386.48,
+        "backendEventPersistRateHz": 1810.41,
+        "sseDeliveryRateHz": 377.89,
+        "clientReceiveRateHz": 377.89,
+        "domUpdateRateHz": 3.65,
+        "coalescingAllowedOnlyWithExactSha256Match": true
+      },
+      "counts": {
+        "providerEmittedChunks": 80,
+        "pgPersistedChunks": 80,
+        "clientSseUniqueDeltaChunks": 80,
+        "domMutationsObserved": 6
+      },
+      "contentIntegrity": {
+        "originalSha256": "cfd6ced90c0d44f88f63a216f5c8709e3f824370f016b97f059b046cc974adcc",
+        "providerEmittedSha256": "cfd6ced90c0d44f88f63a216f5c8709e3f824370f016b97f059b046cc974adcc",
+        "pgPersistedChunksSha256": "cfd6ced90c0d44f88f63a216f5c8709e3f824370f016b97f059b046cc974adcc",
+        "pgPersistedFinalMessageSha256": "cfd6ced90c0d44f88f63a216f5c8709e3f824370f016b97f059b046cc974adcc",
+        "clientReceivedSseDeltasSha256": "cfd6ced90c0d44f88f63a216f5c8709e3f824370f016b97f059b046cc974adcc",
+        "finalDomSha256": "cfd6ced90c0d44f88f63a216f5c8709e3f824370f016b97f059b046cc974adcc",
+        "allStagesSha256Match": true,
+        "pgZeroDrops": true,
+        "pgStrictSeqOrdering": true,
+        "clientStrictSeqOrdering": true,
+        "staleRunLeakageCount": 0,
+        "liveSseDeltasObserved": true
+      },
+      "imePreservation": {
+        "composerTextPreserved": true,
+        "composerFocusPreserved": true
+      },
+      "frames": {
+        "p50Ms": 16.7,
+        "p95Ms": 17,
+        "p99Ms": 17.7,
+        "longTaskCount": 0
+      },
+      "memory": {
+        "jsHeapBytes": 4546960,
+        "wasmLinearMemoryBytes": 1310720,
+        "domNodeCount": 158,
+        "messageElementCount": 6,
+        "listenerBindCount": 1,
+        "closureForgetCount": 0,
+        "messageCountState": 6,
+        "activeObjectUrlCount": 0,
+        "sseReconnectCount": 0,
+        "sseResyncCount": 0,
+        "virtualWindowStart": 0,
+        "virtualWindowEnd": 6,
+        "virtualWindowTotal": 6,
+        "browserRssBytes": 513183744
+      }
+    },
+    "long_text": {
+      "targetTier": "STRESS_LONG_TEXT",
+      "runId": "01a25650-3f4f-7141-940a-03b93f27fd6d",
+      "chunkCountExpected": 40,
+      "rates": {
+        "modelInputRateHz": 68.36,
+        "backendEventPersistRateHz": 68.34,
+        "sseDeliveryRateHz": 95.31,
+        "clientReceiveRateHz": 95.31,
+        "domUpdateRateHz": 3.24,
+        "coalescingAllowedOnlyWithExactSha256Match": true
+      },
+      "counts": {
+        "providerEmittedChunks": 40,
+        "pgPersistedChunks": 40,
+        "clientSseUniqueDeltaChunks": 40,
+        "domMutationsObserved": 7
+      },
+      "contentIntegrity": {
+        "originalSha256": "53bc2bc132dc314a7d5721ebcb081bd0ca46d72eded4476b53329d340fb939bf",
+        "providerEmittedSha256": "53bc2bc132dc314a7d5721ebcb081bd0ca46d72eded4476b53329d340fb939bf",
+        "pgPersistedChunksSha256": "53bc2bc132dc314a7d5721ebcb081bd0ca46d72eded4476b53329d340fb939bf",
+        "pgPersistedFinalMessageSha256": "53bc2bc132dc314a7d5721ebcb081bd0ca46d72eded4476b53329d340fb939bf",
+        "clientReceivedSseDeltasSha256": "53bc2bc132dc314a7d5721ebcb081bd0ca46d72eded4476b53329d340fb939bf",
+        "finalDomSha256": "53bc2bc132dc314a7d5721ebcb081bd0ca46d72eded4476b53329d340fb939bf",
+        "allStagesSha256Match": true,
+        "pgZeroDrops": true,
+        "pgStrictSeqOrdering": true,
+        "clientStrictSeqOrdering": true,
+        "staleRunLeakageCount": 0,
+        "liveSseDeltasObserved": true
+      },
+      "imePreservation": {
+        "composerTextPreserved": true,
+        "composerFocusPreserved": true
+      },
+      "frames": {
+        "p50Ms": 16.7,
+        "p95Ms": 16.8,
+        "p99Ms": 18.4,
+        "longTaskCount": 0
+      },
+      "memory": {
+        "jsHeapBytes": 4475186,
+        "wasmLinearMemoryBytes": 1310720,
+        "domNodeCount": 170,
+        "messageElementCount": 8,
+        "listenerBindCount": 1,
+        "closureForgetCount": 0,
+        "messageCountState": 8,
+        "activeObjectUrlCount": 0,
+        "sseReconnectCount": 0,
+        "sseResyncCount": 0,
+        "virtualWindowStart": 0,
+        "virtualWindowEnd": 8,
+        "virtualWindowTotal": 8,
+        "browserRssBytes": 512708608
+      }
+    }
+  },
+  "isolationAndLifecycle": {
+    "crossChannelZeroLeakage": true,
+    "reloadReconnectVerified": true,
+    "logoutScopePurgeVerified": true
+  },
+  "pageErrorCount": 0,
+  "targets": {
+    "formal50HzModelTargetHz": 50.0,
+    "stress100HzModelTargetHz": 100.0,
+    "formalFrameP95MsMax": 16.7,
+    "ciRegressionGuardFrameP95MsMax": 50.0,
+    "requireFull5StageSha256Match": true,
+    "requireZeroPgDrops": true,
+    "requireImePreservation": true,
+    "requireZeroCrossChannelLeakage": true
+  },
+  "verdictClassification": {
+    "verdict": "PROVISIONAL_PASS",
+    "reason": "Met 60Hz jitter-aware <= 18.0ms frame p95 (17ms) and all integrity/CI checks, but missed strict 16.7ms or secondary formal target.",
+    "formalFrameTargetMs": 16.7,
+    "jitterAware60HzMaxMs": 18.0,
+    "ciRegressionGuardMaxMs": 50.0,
+    "measuredFrameP95Ms": 17,
+    "formalTargetPassed": false,
+    "jitterAware60HzPassed": true,
+    "ciRegressionGuardPassed": true,
+    "functionalChecksPassed": true
+  },
+  "verdict": "PROVISIONAL_PASS"
+}
