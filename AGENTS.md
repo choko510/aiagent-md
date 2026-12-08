@@ -43,3 +43,14 @@ Context実装は [docs/02-runtime/context-manager-and-compaction.md](docs/02-run
 ユーザー依頼がWeb/Android/desktop/iOSアプリ開発、継続的UI改善、8AIレビュー、Endless Runを含む場合、[DEV仕様索引](docs/16-app-development/README.md) と [CAM-01](docs/07-automation/endless-run-campaign.md) を読む。[DEV-10](docs/16-app-development/acceptance-and-rollout.md)のDEV-REQ→DEV-T/SC-24..31を守る。現存88個の基礎正本のState/Events/DB/APIをコピーして二重定義しない。型の提案は各OwnerのLocked合意前に確定しない。
 
 初期実装はProject+Git CAS→8 Task DAG→Design/Demo Approval→安全なPreview→Browser Debug→3 Reviewer/P0P1 repair→Campaignの順で縦切り。Reviewerは**最新同一SHA**に対して独立に実行、test/approvalが未実施のCycleはPASSや件数達成にしない。Developer Tool/Expert/Browser/Preview/Package/Git providerの追加は、Sentinel/Gateway/VM隔離・秘密保持・quota・効果UNKNOWNの不変条件を絶対に緩めない。Endlessは無制限Token/無期限Runではない。PR #71 Browser Live Observationの仕様はmainへマージ済みだが実装済みとは見なさず、snapshot E2EとObserve-only権限を維持する。
+
+## Campaign PR Consolidation Rules
+
+To prevent redundant open PR proliferation across multi-wave campaigns:
+
+- **One cumulative PR per development campaign**: Maintain a single cumulative Draft PR per long-running campaign rather than keeping superseded wave PRs open.
+- **Parallel execution via worktrees**: Up to 3 parallel contributors may work on independent worktrees/branches; the Orchestrator merges their branches into the single cumulative PR instead of leaving individual contributor PRs open.
+- **Superseded PR closure protocol**: If an individual or research PR is incorporated into the cumulative PR, verify commit ancestry or byte-identical artifact preservation first, record recovery metadata, never delete the original remote branch, and close the superseded PR with an explicit reference to the successor PR.
+- **No duplicate cumulative PRs**: Update the existing cumulative PR when possible rather than opening a new cumulative PR for follow-up waves.
+- **Allowed independent PR exceptions**: Independently mergeable Backend changes, urgent security fixes, separate product domains, distinct ownership boundaries, or changes requiring an explicit release/review boundary may remain independent PRs.
+- **Normal day-to-day development**: Prefer small, reviewable PRs for routine feature/UX work; do not force the cumulative-PR pattern onto ordinary single-task changes.
