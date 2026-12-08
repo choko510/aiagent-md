@@ -26,6 +26,7 @@ from typing import Any, Literal
 
 from .config import ConfigError
 from .config import profile as security_profile
+from .resource_governor import HostResourceGovernor, ResourceLimits
 
 if sys.platform != "win32":
     import resource as _posix_resource
@@ -832,6 +833,8 @@ class ResourceGovernor:
         self._recycle_count = 0
         self.leak_detector = LeakDetector()
 
+        self._host_governor = HostResourceGovernor(ResourceLimits())
+
     def _compute_usage_ratio(self, snap: ResourceSnapshot) -> tuple[float | None, bool]:
         """Return (usage_ratio, oom_triggered)."""
         oom_triggered = False
@@ -844,10 +847,13 @@ class ResourceGovernor:
             self._last_oom_total = ev.oom
             self._last_oom_kill_total = ev.oom_kill
 
-        if snap.cgroup.available and snap.cgroup.memory_current_bytes is not None:
-            denom = snap.cgroup.memory_max_bytes or (self.profile.effective_budget_mib * 1024 * 1024)
-            if denom > 0:
-                return snap.cgroup.memory_current_bytes / denom, oom_triggered
+        if (
+            snap.cgroup.available
+            and snap.cgroup.memory_current_bytes is not None
+            and snap.cgroup.memory_max_bytes is not None
+            and snap.cgroup.memory_max_bytes > 0
+        ):
+            return snap.cgroup.memory_current_bytes / snap.cgroup.memory_max_bytes, oom_triggered
 
         if snap.host_mem_total_bytes and snap.host_mem_available_bytes is not None:
             used = max(0, snap.host_mem_total_bytes - snap.host_mem_available_bytes)

@@ -509,3 +509,513 @@ class MemoryIndexWorker:
                 else None
             ),
         }
+
+
+class MemoryExtractionWorker:
+    """Consumes durable 'memory_extract' queue jobs under least-privilege aiagent_model_gateway role (R7-01/R9-04/Hotfix)."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        worker_id: str = "mem0-extractor",
+        complete_fn: Callable[..., str] | None = None,
+        ingest_put_fn: Callable[[str, str, str, str, str, str], str] | None = None,
+        key_ring: KeyRing | None = None,
+        poll_interval_s: float = 1.0,
+        retention_hours: int = 24,
+    ) -> None:
+        self.db = db
+        self.worker_id = worker_id
+        self.complete_fn = complete_fn
+        self.ingest_put_fn = ingest_put_fn
+        self.key_ring = key_ring
+        self.poll_interval_s = max(0.1, float(poll_interval_s))
+        self.retention_hours = max(1, int(retention_hours))
+
+    def _resolve_key_ring(self) -> KeyRing | None:
+        if self.key_ring is not None:
+            return self.key_ring
+        gw = getattr(self.complete_fn, "__self__", None)
+        raw = getattr(gw, "context_key", None) or getattr(gw, "context_keys", None) or getattr(gw, "ring", None)
+        if isinstance(raw, bytes):
+            return KeyRing.single(raw)
+        if isinstance(raw, KeyRing):
+            return raw
+        return None
+
+    @staticmethod
+    def _facts_aad(tenant_id: str, task_id: str, run_id: str, source_revision: int, key_id: str) -> bytes:
+        return f"mem_extract_exec:{tenant_id}:{task_id}:{run_id}:{source_revision}:{key_id}".encode()
+
+    def _encrypt_facts(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        run_id: str,
+        source_revision: int,
+        facts: list[dict[str, Any]],
+    ) -> tuple[str, bytes, bytes]:
+        ring = self._resolve_key_ring()
+        if ring is None:
+            raise RuntimeError("EXTRACTION_KEY_RING_UNCONFIGURED")
+        key_id = ring.active
+        cipher = ring.cipher(key_id)
+        nonce = os.urandom(12)
+        aad = self._facts_aad(tenant_id, task_id, run_id, source_revision, key_id)
+        pt = json.dumps(facts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ct = cipher.encrypt(nonce, pt, aad)
+        return key_id, nonce, ct
+
+    def _decrypt_facts(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        run_id: str,
+        source_revision: int,
+        key_id: str | None,
+        nonce: bytes | None,
+        ciphertext: bytes | None,
+    ) -> list[dict[str, Any]]:
+        if not key_id or not nonce or not ciphertext:
+            return []
+        ring = self._resolve_key_ring()
+        if ring is None:
+            raise RuntimeError("EXTRACTION_KEY_RING_UNCONFIGURED")
+        cipher = ring.cipher(str(key_id))
+        aad = self._facts_aad(tenant_id, task_id, run_id, source_revision, str(key_id))
+        pt = cipher.decrypt(bytes(nonce), bytes(ciphertext), aad)
+        parsed = json.loads(pt.decode("utf-8"))
+        return list(parsed) if isinstance(parsed, list) else []
+
+    def _invoke_complete(
+        self,
+        system_prompt: str,
+        conversation_text: str,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        task_id: str,
+        run_id: str,
+        source_revision: int,
+        on_dispatch: Callable[[str | None], None],
+    ) -> str:
+        import inspect
+
+        assert self.complete_fn is not None
+        try:
+            sig = inspect.signature(self.complete_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            accepts_kw = has_var_kw or "tenant_id" in params
+            accepts_dispatch = has_var_kw or "on_dispatch" in params
+        except (TypeError, ValueError):
+            accepts_kw = False
+            accepts_dispatch = False
+        if accepts_kw:
+            kw: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "owner_user_id": owner_id,
+                "workspace_id": workspace_id,
+                "task_id": task_id,
+                "run_id": run_id,
+                "source_revision": source_revision,
+            }
+            if accepts_dispatch:
+                kw["on_dispatch"] = on_dispatch
+            else:
+                on_dispatch(None)
+            return self.complete_fn(system_prompt, conversation_text, **kw)
+        on_dispatch(None)
+        return self.complete_fn(system_prompt, conversation_text)
+
+    def _record_exec_state(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        run_id: str,
+        source_revision: int,
+        action: str,
+        facts_key_id: str | None = None,
+        facts_nonce: bytes | None = None,
+        facts_ciphertext: bytes | None = None,
+        facts_expires_at: datetime | None = None,
+        attempt_id: str | None = None,
+        cost_micro_usd: int | None = None,
+    ) -> bool:
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT agent.memory_extract_record_execution_state("
+                "%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s::uuid, %s) AS ok",
+                (
+                    tenant_id,
+                    task_id,
+                    run_id,
+                    source_revision,
+                    self.worker_id,
+                    action,
+                    facts_key_id,
+                    facts_nonce,
+                    facts_ciphertext,
+                    facts_expires_at,
+                    attempt_id,
+                    cost_micro_usd,
+                ),
+            ).fetchone()
+            return bool(row and row["ok"])
+
+    def purge_expired_facts(self, *, limit: int = 200) -> int:
+        with self.db.tx() as c:
+            row = c.execute("SELECT agent.memory_extract_purge_expired_facts(%s) AS n", (limit,)).fetchone()
+            return int(row["n"]) if row is not None else 0
+
+    def run_once(self) -> int:
+        from aiagent_core.queue import QueuePort
+        from aiagent_domain import uuid7
+        from aiagent_memory.feedback_learning import FeedbackScope
+        from aiagent_memory.managed_mem0 import (
+            ManagedMem0Extractor,
+            MemoryPolicyMode,
+            load_pinned_mem0_prompts,
+            normalize_mem0_raw_output,
+        )
+
+        from .model_gateway import BackgroundExtractionUnknownError
+
+        if not config.memory_extraction_availability_decision(profile=config.profile())[0]:
+            return 0
+        try:
+            self.purge_expired_facts(limit=50)
+        except Exception:
+            pass
+        q = QueuePort(self.db)
+        job = q.dequeue("memory_extract", self.worker_id)
+        if job is None:
+            return 0
+        if self.complete_fn is None:
+            q.nack(job, "EXTRACTION_PROVIDER_UNCONFIGURED", retryable=True)
+            return 0
+        try:
+            payload = job.payload
+            tenant_id = str(payload.get("tenantId", ""))
+            owner_id = str(payload.get("ownerUserId", ""))
+            task_id = str(payload.get("taskId", ""))
+            run_id = str(payload.get("runId", ""))
+            expected_inc = int(payload.get("restoreIncarnation", 0) or 0)
+            with self.db.conn() as c:
+                src = c.execute(
+                    "SELECT workspace_id::text, goal_revision, goal_text, transcript_json, result_text,"
+                    " consent_ok, restore_incarnation"
+                    " FROM agent.memory_extract_fetch_run_context(%s::uuid, %s::uuid, %s::uuid, %s::uuid)",
+                    (tenant_id, owner_id, task_id, run_id),
+                ).fetchone()
+            if src is None or not bool(src["consent_ok"]):
+                if tenant_id and owner_id:
+                    with self.db.tx() as c:
+                        c.execute(
+                            "SELECT agent.memory_extract_purge_owner_facts(%s::uuid, %s::uuid)", (tenant_id, owner_id)
+                        )
+                q.ack(job, "SKIP_NO_CONSENT_OR_INACTIVE")
+                return 0
+            if expected_inc > 0 and int(src["restore_incarnation"]) != expected_inc:
+                q.ack(job, "STALE_RESTORE_INCARNATION")
+                return 0
+            ws_id = str(src["workspace_id"])
+            lines: list[str] = []
+            goal_text = str(src["goal_text"] or "").strip()
+            if goal_text:
+                lines.append(f"user: {goal_text}")
+            tx_items = src["transcript_json"] if isinstance(src["transcript_json"], list) else []
+            for entry in tx_items[-12:]:
+                if isinstance(entry, dict):
+                    kind = str(entry.get("kind", ""))
+                    content = str(entry.get("content") or "").strip()
+                    if kind in ("user", "assistant") and content:
+                        lines.append(f"{kind}: {content}")
+            result_text = str(src["result_text"] or "").strip()
+            if result_text:
+                lines.append(f"assistant: {result_text}")
+            conversation_text = "\n".join(lines)[:8000].strip()
+            if not conversation_text:
+                q.ack(job, "SKIP_EMPTY_CONVERSATION")
+                return 0
+
+            autosave_ok, _ = config.semantic_autosave_availability_decision(profile=config.profile())
+            if not autosave_ok:
+                q.ack(job, "SKIP_AUTOSAVE_DISABLED")
+                return 0
+            src_rev = max(1, int(src["goal_revision"]))
+
+            # Acquire durable execution state BEFORE any LLM call
+            with self.db.tx() as c:
+                acq = c.execute(
+                    "SELECT decision, facts_key_id, facts_nonce, facts_ciphertext, restore_incarnation"
+                    " FROM agent.memory_extract_acquire_execution("
+                    "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s)",
+                    (tenant_id, owner_id, ws_id, task_id, run_id, src_rev, expected_inc, self.worker_id, 120),
+                ).fetchone()
+            if acq is None:
+                q.nack(job, "ACQUIRE_FAILED", retryable=True)
+                return 0
+            decision = str(acq["decision"])
+            cur_inc = int(acq["restore_incarnation"])
+
+            if decision in (
+                "SKIP_COMPLETED",
+                "DENIED_SCOPE",
+                "DENIED_CONSENT",
+                "STALE_REVISION",
+                "STALE_INCARNATION",
+                "PARK_UNKNOWN",
+            ):
+                q.ack(job, decision)
+                return 0
+            if decision == "BUSY_IN_FLIGHT":
+                q.nack(job, "BUSY_IN_FLIGHT", retryable=True)
+                return 0
+
+            ext = ManagedMem0Extractor(mode=MemoryPolicyMode.CONSENTED_AUTOSAVE)
+            sanitized_facts: list[dict[str, Any]]
+            if decision == "REUSE_EXTRACTED":
+                sanitized_facts = self._decrypt_facts(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    source_revision=src_rev,
+                    key_id=acq["facts_key_id"],
+                    nonce=acq["facts_nonce"],
+                    ciphertext=acq["facts_ciphertext"],
+                )
+            elif decision == "PROCEED":
+                prompts = load_pinned_mem0_prompts(enabled=True)
+                system_prompt = prompts["user_extraction"]
+                dispatched_flag = False
+
+                def _mark_dispatched(att_id: str | None) -> None:
+                    nonlocal dispatched_flag
+                    dispatched_flag = True
+                    self._record_exec_state(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        action="DISPATCHED",
+                        attempt_id=att_id,
+                    )
+
+                try:
+                    raw_output = self._invoke_complete(
+                        system_prompt,
+                        conversation_text,
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=ws_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        on_dispatch=_mark_dispatched,
+                    )
+                except BackgroundExtractionUnknownError as unk:
+                    self._record_exec_state(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        action="UNKNOWN",
+                        attempt_id=unk.attempt_id,
+                    )
+                    q.ack(job, "PARK_UNKNOWN")
+                    return 0
+                except Exception:
+                    if dispatched_flag:
+                        self._record_exec_state(
+                            tenant_id=tenant_id,
+                            task_id=task_id,
+                            run_id=run_id,
+                            source_revision=src_rev,
+                            action="UNKNOWN",
+                        )
+                        q.ack(job, "PARK_UNKNOWN")
+                        return 0
+                    self._record_exec_state(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        action="RELEASE",
+                    )
+                    raise
+                normalized = normalize_mem0_raw_output(raw_output)
+                # Filter secrets & rejected/NOOP candidates BEFORE encrypting and persisting!
+                filtered_cands = (
+                    ext.extract_candidates(
+                        tenant_id=tenant_id,
+                        owner_user_id=owner_id,
+                        workspace_id=ws_id,
+                        scope=FeedbackScope.USER,
+                        scope_id=owner_id,
+                        source_ref=task_id,
+                        source_revision=src_rev,
+                        consent_granted=True,
+                        trusted_source=True,
+                        raw_facts=normalized,
+                        existing_entries={},
+                    )
+                    if normalized
+                    else []
+                )
+                sanitized_facts = [
+                    {
+                        "key": c.key,
+                        "value": c.value,
+                        "kind": c.kind.value,
+                        "confidence": c.confidence,
+                        "entities": list(c.entities),
+                    }
+                    for c in filtered_cands
+                    if c.rejection_reason is None and c.proposed_op.value != "NOOP" and c.consent_granted
+                ]
+                meta = getattr(getattr(self.complete_fn, "__self__", None), "_last_background_extraction_meta", None)
+                meta_dict = meta if isinstance(meta, dict) else {}
+                f_key_id: str | None = None
+                f_nonce: bytes | None = None
+                f_ct: bytes | None = None
+                f_exp: datetime | None = None
+                if sanitized_facts:
+                    f_key_id, f_nonce, f_ct = self._encrypt_facts(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        facts=sanitized_facts,
+                    )
+                    f_exp = datetime.now(UTC) + timedelta(hours=self.retention_hours)
+                self._record_exec_state(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    source_revision=src_rev,
+                    action="EXTRACTED",
+                    facts_key_id=f_key_id,
+                    facts_nonce=f_nonce,
+                    facts_ciphertext=f_ct,
+                    facts_expires_at=f_exp,
+                    attempt_id=meta_dict.get("attempt_id"),
+                    cost_micro_usd=meta_dict.get("cost_micro_usd"),
+                )
+            else:
+                q.nack(job, f"UNEXPECTED_DECISION:{decision}", retryable=True)
+                return 0
+
+            # Re-verify consent, latest revision, and restore_incarnation BEFORE canonical commit
+            with self.db.conn() as c:
+                recheck = c.execute(
+                    "SELECT goal_revision, consent_ok, restore_incarnation"
+                    " FROM agent.memory_extract_fetch_run_context(%s::uuid, %s::uuid, %s::uuid, %s::uuid)",
+                    (tenant_id, owner_id, task_id, run_id),
+                ).fetchone()
+            if (
+                recheck is None
+                or not bool(recheck["consent_ok"])
+                or max(1, int(recheck["goal_revision"])) != src_rev
+                or int(recheck["restore_incarnation"]) != cur_inc
+                or (expected_inc > 0 and int(recheck["restore_incarnation"]) != expected_inc)
+            ):
+                if recheck is None or not bool(recheck["consent_ok"]):
+                    with self.db.tx() as c:
+                        c.execute(
+                            "SELECT agent.memory_extract_purge_owner_facts(%s::uuid, %s::uuid)", (tenant_id, owner_id)
+                        )
+                q.ack(job, "STALE_OR_REVOKED_BEFORE_COMMIT")
+                return 0
+
+            cands = (
+                ext.extract_candidates(
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_id,
+                    workspace_id=ws_id,
+                    scope=FeedbackScope.USER,
+                    scope_id=owner_id,
+                    source_ref=task_id,
+                    source_revision=src_rev,
+                    consent_granted=True,
+                    trusted_source=True,
+                    raw_facts=sanitized_facts,
+                    existing_entries={},
+                )
+                if sanitized_facts
+                else []
+            )
+            saved_count = 0
+            if cands and self.ingest_put_fn is not None:
+                _, model_version, _ = config.configured_embedding_provider_and_model()
+                sem_ok = config.semantic_memory_availability_decision(profile=config.profile())[0]
+                now = datetime.now(UTC)
+                expires = now + timedelta(days=365)
+                for cand in cands:
+                    if (
+                        cand.rejection_reason is not None
+                        or cand.proposed_op.value == "NOOP"
+                        or not cand.consent_granted
+                    ):
+                        continue
+                    fact_text = f"{cand.key}: {cand.value}".strip()
+                    if not fact_text:
+                        continue
+                    digest = cand.content_hash or sha256(fact_text.encode("utf-8")).hexdigest()[:24]
+                    art_id = str(self.ingest_put_fn(tenant_id, owner_id, ws_id, task_id, fact_text, f"mem0:{digest}"))
+                    mem_id = str(uuid7())
+                    with self.db.tx() as c:
+                        row = c.execute(
+                            "SELECT memory_id, source_epoch, created FROM agent.memory_extract_commit_canonical_idempotent("
+                            "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s::uuid, %s::uuid,"
+                            " %s, %s, %s, %s, %s, %s)",
+                            (
+                                tenant_id,
+                                owner_id,
+                                ws_id,
+                                task_id,
+                                run_id,
+                                src_rev,
+                                digest,
+                                mem_id,
+                                art_id,
+                                "managed_mem0",
+                                "approved_setting",
+                                now,
+                                expires,
+                                model_version,
+                                sem_ok,
+                            ),
+                        ).fetchone()
+                    if row is not None and bool(row["created"]):
+                        saved_count += 1
+            # COMPLETED unconditionally erases stored encrypted facts & clears lease
+            self._record_exec_state(
+                tenant_id=tenant_id,
+                task_id=task_id,
+                run_id=run_id,
+                source_revision=src_rev,
+                action="COMPLETED",
+            )
+            q.ack(job, f"EXTRACTED:{saved_count}")
+            return saved_count
+        except Exception as exc:
+            _LOG.warning("memory extraction job failed: %s", type(exc).__name__)
+            q.nack(job, "EXTRACTION_ERROR", retryable=True)
+            return 0
+
+    async def run_loop(self, stopping: asyncio.Event) -> None:
+        while not stopping.is_set():
+            try:
+                await asyncio.to_thread(self.run_once)
+            except Exception as exc:
+                _LOG.warning("memory extraction loop error: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stopping.wait(), timeout=self.poll_interval_s)
+            except TimeoutError:
+                pass

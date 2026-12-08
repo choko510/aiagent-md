@@ -22,6 +22,7 @@ EVENT_KINDS = frozenset(
         "run.created",
         "run.claimed",
         "run.state_changed",
+        "goal.settlement_stuck",
         "run.checkpointed",
         "approval.requested",
         "approval.decided",

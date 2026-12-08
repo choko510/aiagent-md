@@ -18,6 +18,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from .device_routing import CrossDeviceHandoffManager, LocalCloudRouter
+
 DRIVER_AUTHORITY_DOMAIN = b"aiagent-device-driver-authority-v1\0"
 DEVICE_RECEIPT_DOMAIN = b"aiagent-device-receipt-v1\0"
 MAX_GRANT_TTL_MS = 120_000
@@ -435,6 +437,8 @@ class RpcDeviceDispatcher:
         self._rpc_key = rpc_key
         self._caller = caller
         self._timeout_s = timeout_s
+        self.router = LocalCloudRouter()
+        self.handoff_manager = CrossDeviceHandoffManager()
 
     async def dispatch_to_device(
         self,
@@ -445,6 +449,8 @@ class RpcDeviceDispatcher:
         envelope: dict[str, Any],
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
+        if device_id in self.router._emergency_stopped:
+            raise DeviceDispatchError(f"device {device_id!r} is emergency-stopped")
         from aiagent_core.rpc import RpcClient
         from aiagent_domain.rpcwire import RpcAuthError, RpcError
 

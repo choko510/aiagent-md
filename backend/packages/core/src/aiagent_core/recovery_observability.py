@@ -1,0 +1,104 @@
+"""Recovery incarnation fencing, production preflight check, and unified cost/latency observability (BE-55, BE-57, BE-58, BE-59)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class ProductionPreflightReport:
+    passed: bool
+    environment: str
+    missing_requirements: tuple[str, ...] = field(default_factory=tuple)
+
+
+def evaluate_production_preflight(
+    *,
+    profile: str,
+    kvm_attested: bool,
+    sentinel_reachable: bool,
+    rls_enabled: bool,
+    production_hard_off_intact: bool,
+) -> ProductionPreflightReport:
+    """Fail-closed production preflight: never downgrades security invariants."""
+    missing: list[str] = []
+    if profile == "production":
+        if not kvm_attested:
+            missing.append("kvm_isolation_attestation")
+        if not sentinel_reachable:
+            missing.append("sentinel_authority")
+        if not rls_enabled:
+            missing.append("postgres_rls")
+        if not production_hard_off_intact:
+            missing.append("production_hard_off_guard")
+    return ProductionPreflightReport(passed=len(missing) == 0, environment=profile, missing_requirements=tuple(missing))
+
+
+@dataclass
+class RestoreIncarnationFence:
+    """Prevents stale pre-restore workers or duplicate deliveries from mutating state after backup/restore."""
+
+    incarnation: int = 1
+    _processed_keys: set[str] = field(default_factory=set)
+    _revoked_leases: set[str] = field(default_factory=set)
+
+    def bump_incarnation_on_restore(self) -> int:
+        self.incarnation += 1
+        return self.incarnation
+
+    def revoke_lease(self, lease_id: str) -> None:
+        self._revoked_leases.add(lease_id)
+
+    def admit_mutation(self, *, worker_incarnation: int, lease_id: str, idempotency_key: str) -> tuple[bool, str]:
+        if worker_incarnation != self.incarnation:
+            return False, f"stale incarnation {worker_incarnation} != {self.incarnation}"
+        if lease_id in self._revoked_leases:
+            return False, f"lease {lease_id!r} revoked"
+        if idempotency_key in self._processed_keys:
+            return False, f"duplicate delivery {idempotency_key!r}"
+        self._processed_keys.add(idempotency_key)
+        return True, "admitted"
+
+
+@dataclass
+class CostLatencyRecord:
+    task_id: str
+    llm_calls: int
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    cost_micro_usd: int
+    latency_ms: float
+
+
+class ObservabilityCostTracer:
+    """Aggregates cost, token, cache, and latency metrics per campaign/task."""
+
+    def __init__(self) -> None:
+        self._records: list[CostLatencyRecord] = []
+
+    def record(self, rec: CostLatencyRecord) -> None:
+        self._records.append(rec)
+
+    def summary(self) -> dict[str, object]:
+        if not self._records:
+            return {
+                "count": 0,
+                "total_llm_calls": 0,
+                "total_cost_micro_usd": 0,
+                "p50_latency_ms": 0.0,
+                "p95_latency_ms": 0.0,
+            }
+        lats = sorted(r.latency_ms for r in self._records)
+        p50 = lats[len(lats) // 2]
+        p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))]
+        return {
+            "count": len(self._records),
+            "total_llm_calls": sum(r.llm_calls for r in self._records),
+            "total_input_tokens": sum(r.input_tokens for r in self._records),
+            "total_output_tokens": sum(r.output_tokens for r in self._records),
+            "total_cached_tokens": sum(r.cached_tokens for r in self._records),
+            "total_cost_micro_usd": sum(r.cost_micro_usd for r in self._records),
+            "p50_latency_ms": round(p50, 2),
+            "p95_latency_ms": round(p95, 2),
+        }
