@@ -2193,7 +2193,7 @@ mod wasm_entry {
                 ctrl.state.navigation.history_overlay.is_open = false;
             });
             if let Some(win) = web_sys::window() {
-                let _ = win.location().set_hash("");
+                wasm_net::set_programmatic_hash(&win, "");
             }
             patch_dom();
             return;
@@ -2296,7 +2296,7 @@ mod wasm_entry {
             && let Some(sp_id) = btn.get_attribute("data-space-id")
         {
             if let Some(win) = web_sys::window() {
-                let _ = win.location().set_hash(&format!("#/space/{sp_id}/{ch_id}"));
+                wasm_net::set_programmatic_hash(&win, &format!("#/space/{sp_id}/{ch_id}"));
             }
             let (effects, revoked_urls) = CONTROLLER.with(|c| {
                 let mut ctrl = c.borrow_mut();
@@ -2315,7 +2315,7 @@ mod wasm_entry {
         }
         if let Some(sp_id) = btn.get_attribute("data-space-id") {
             if let Some(win) = web_sys::window() {
-                let _ = win.location().set_hash(&format!("#/space/{sp_id}"));
+                wasm_net::set_programmatic_hash(&win, &format!("#/space/{sp_id}"));
             }
             let effects = CONTROLLER.with(|c| {
                 c.borrow_mut()
@@ -2327,7 +2327,7 @@ mod wasm_entry {
         }
         if let Some(chat_id) = btn.get_attribute("data-chat-id") {
             if let Some(win) = web_sys::window() {
-                let _ = win.location().set_hash(&format!("#/chat/{chat_id}"));
+                wasm_net::set_programmatic_hash(&win, &format!("#/chat/{chat_id}"));
             }
             let (effects, revoked_urls) = CONTROLLER.with(|c| {
                 let mut ctrl = c.borrow_mut();
@@ -2826,6 +2826,9 @@ mod wasm_entry {
             "hashchange",
             OwnedClosure::Event(Closure::new(move |_ev: Event| {
                 if let Ok(hash) = win_for_hash.location().hash() {
+                    if wasm_net::consume_programmatic_hash(&hash) {
+                        return;
+                    }
                     let effects = CONTROLLER.with(|c| {
                         c.borrow_mut()
                             .apply_deep_link(&hash)

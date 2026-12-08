@@ -1386,6 +1386,37 @@ pub mod wasm_net {
     thread_local! {
         static ACTIVE_SSE: RefCell<ActiveSseHandle> = RefCell::new(ActiveSseHandle::default());
         static ACTIVE_OBSERVE_WS: RefCell<Option<ObserveWsHandle>> = const { RefCell::new(None) };
+        static PROGRAMMATIC_HASHES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Updates `window.location.hash` programmatically without triggering a duplicate
+    /// `hashchange` deep-link dispatch (which would otherwise cancel an in-flight SSE stream).
+    pub fn set_programmatic_hash(win: &web_sys::Window, hash: &str) {
+        let current = win.location().hash().unwrap_or_default();
+        if current == hash {
+            return;
+        }
+        PROGRAMMATIC_HASHES.with(|q| {
+            let mut list = q.borrow_mut();
+            if list.len() >= 16 {
+                list.remove(0);
+            }
+            list.push(hash.to_owned());
+        });
+        let _ = win.location().set_hash(hash);
+    }
+
+    /// Returns `true` if `hash` matches a recent programmatic `set_programmatic_hash` call.
+    pub fn consume_programmatic_hash(hash: &str) -> bool {
+        PROGRAMMATIC_HASHES.with(|q| {
+            let mut list = q.borrow_mut();
+            if let Some(pos) = list.iter().position(|h| h == hash) {
+                list.drain(..=pos);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     pub fn app_origin() -> Result<String, String> {
@@ -1603,7 +1634,7 @@ pub mod wasm_net {
                     "ログアウトしました。再度ログインしてください。".to_owned();
             });
             if let Some(win) = web_sys::window() {
-                let _ = win.location().set_hash("");
+                set_programmatic_hash(&win, "");
             }
             revoke_object_urls(&urls_to_revoke);
             patch_ui();
@@ -1948,7 +1979,7 @@ pub mod wasm_net {
                                 }
                             });
                             if let Some(win) = web_sys::window() {
-                                let _ = win.location().set_hash(&format!("#/chat/{real_chat_id}"));
+                                set_programmatic_hash(&win, &format!("#/chat/{real_chat_id}"));
                             }
                             let send_req = SendMessageRequest {
                                 content,
@@ -2380,7 +2411,7 @@ pub mod wasm_net {
                                 "セッションが失効しました。再度ログインしてください。".to_owned();
                         });
                         if let Some(win) = web_sys::window() {
-                            let _ = win.location().set_hash("");
+                            set_programmatic_hash(&win, "");
                         }
                         revoke_object_urls(&urls_to_revoke);
                         patch_ui();
