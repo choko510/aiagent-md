@@ -226,18 +226,63 @@ fn main() {
     .expect("SendChannelMessage did not emit MessageSent");
 
     let mut sse_events_received = 0usize;
+    let mut sse_delta_events = 0usize;
+    let mut sse_run_state_events = 0usize;
+    let mut last_run_state = String::new();
+    let mut sse_final_events = 0usize;
     let mut assistant_reply_seen = false;
-    let sse_wait_until = Instant::now() + Duration::from_secs(5);
-    let reply_deadline = Instant::now() + Duration::from_secs(15);
+    let mut core_state = client_core::AppState::default();
+    let _ = client_core::reduce(
+        &mut core_state,
+        client_core::Action::LoginSucceeded {
+            auth_mode: client_core::AuthMode::SessionCookie,
+            principal_label: Some("desktop-harness".to_owned()),
+            account_id: "acct-harness".to_owned(),
+            tenant_id: None,
+            workspace_id: "ws-harness".to_owned(),
+            revocation_epoch: 1,
+            capabilities: client_core::Capabilities::default(),
+            csrf_token: None,
+            expires_at_ms: None,
+        },
+    );
+    core_state.session.scope.session_epoch = 2;
+    core_state.chat.channel_id = Some(channel.id.clone());
+    let sse_wait_until = Instant::now() + Duration::from_secs(8);
+    let reply_deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < reply_deadline {
         for ev in bridge.try_recv_events() {
-            if let BridgeEvent::SseEvent { event, .. } = ev {
+            if let BridgeEvent::SseEvent {
+                session_epoch,
+                event,
+            } = ev
+            {
                 sse_events_received += 1;
-                if let SseEventKind::MessageFinal { message } = event.kind
-                    && message.role == client_core::MessageRole::Assistant
-                {
-                    assistant_reply_seen = true;
+                match &event.kind {
+                    SseEventKind::MessageDelta { .. } => sse_delta_events += 1,
+                    SseEventKind::RunState { state, .. } => {
+                        sse_run_state_events += 1;
+                        last_run_state = state.clone();
+                    }
+                    SseEventKind::MessageFinal { message } => {
+                        sse_final_events += 1;
+                        if message.role == client_core::MessageRole::Assistant {
+                            assistant_reply_seen = true;
+                        }
+                    }
+                    _ => {}
                 }
+                let _ = client_core::reduce(
+                    &mut core_state,
+                    client_core::Action::SseEventReceived {
+                        session_epoch,
+                        event,
+                    },
+                );
+                let _ = client_core::reduce(
+                    &mut core_state,
+                    client_core::Action::DrainSseQueue { max_items: 32 },
+                );
             }
         }
         if assistant_reply_seen && sse_events_received > 0 {
@@ -284,8 +329,21 @@ fn main() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(
+        sse_events_received >= 1,
+        "expected >= 1 real SSE event from ProductBridge (got {sse_events_received})"
+    );
+    assert!(
         assistant_reply_seen,
-        "expected persisted assistant reply from Runtime Worker + Fake Model Provider"
+        "expected persisted assistant reply from Runtime Worker + Fake Model Provider (sse={sse_events_received}, delta={sse_delta_events}, run_state={sse_run_state_events}, final={sse_final_events}, last_run_state={last_run_state}, core_msgs={})",
+        core_state.chat.messages.len()
+    );
+    assert!(
+        core_state
+            .chat
+            .messages
+            .iter()
+            .any(|m| m.role == client_core::MessageRole::Assistant && !m.content.trim().is_empty()),
+        "expected client_core::AppState to contain finalized assistant message from real SSE"
     );
     bridge.send(BridgeCommand::CloseChannelSse);
 
@@ -517,6 +575,10 @@ fn main() {
         "counts": {
             "selectableModels": selectable_models.len(),
             "sseEventsReceived": sse_events_received,
+            "sseDeltaEvents": sse_delta_events,
+            "sseRunStateEvents": sse_run_state_events,
+            "sseFinalEvents": sse_final_events,
+            "coreRuntimeMessagesAfterSse": core_state.chat.messages.len(),
             "uploadedArtifactId": uploaded.artifact_id
         }
     });

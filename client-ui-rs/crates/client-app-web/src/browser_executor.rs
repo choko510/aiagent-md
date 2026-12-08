@@ -20,17 +20,19 @@ use client_core::{
     Action, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalItem,
     ApprovalSettleResult, ApprovalStatus, ArtifactDownloadState, ArtifactItem,
     ArtifactPreviewState, AuthStatus, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus,
-    Effect, KeysetPageInfo, MessageRole, PersonalChatSummary, SpaceSummary, StreamDeltaInput,
-    StudioPackageKind, StudioReleaseRecord, StudioReleaseStatus,
+    Effect, KeysetPageInfo, MessageRole, NoteSummary, PersonalChatSummary, SpaceSummary,
+    StreamDeltaInput, StudioPackageKind, StudioReleaseRecord, StudioReleaseStatus, ThreadSummary,
 };
 use client_transport::routes;
 use client_transport::{
     ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadInitRequest, AuthSessionDto,
-    ChannelDto, ChatSseEvent, CreateChannelRequest, CreatePersonalChatRequest, CreateSpaceRequest,
-    LoginRequestDto, MAX_ATTACHMENT_CHUNK_BYTES, MessageDto, MessagePageDto, MessagePageQuery,
-    PersonalChatDto, SendMessageRequest, SpaceDto, StudioGenerateRequest, StudioLifecycleRequest,
-    StudioReleaseDto, StudioRollbackRequest, StudioStateDto, TaskControlRequest,
-    UpdatePersonalChatRequest, sha256_hex,
+    ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
+    CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest, LoginRequestDto,
+    MAX_ATTACHMENT_CHUNK_BYTES, MessageDto, MessagePageDto, MessagePageQuery, NoteDto,
+    PersonalChatDto, SendMessageRequest, SendMessageResponse, SpaceDto, StudioGenerateRequest,
+    StudioLifecycleRequest, StudioReleaseDto, StudioRollbackRequest, StudioStateDto,
+    TaskControlRequest, ThreadDto, UpdateNoteRequest, UpdatePersonalChatRequest, WatchDto,
+    sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -570,6 +572,706 @@ pub fn build_backend_approval_decision_request(
     })
     .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
     Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+// ============================================================================
+// F2-02: Web Thread Management (Canonical Backend Thread APIs)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListEnvelopeDto {
+    #[serde(default)]
+    pub items: Vec<ThreadDto>,
+}
+
+pub fn build_list_threads_request(
+    app_origin: &str,
+    channel_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = routes::route_ui_channel_threads(&validate_segment(channel_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_create_thread_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    channel_id: &str,
+    req: &CreateThreadRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let trimmed = req.title.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserAdapterError::InvalidHeaderValue(
+            "thread title must not be empty".to_owned(),
+        ));
+    }
+    let path = routes::route_ui_channel_threads(&validate_segment(channel_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    let mut payload = serde_json::json!({ "title": trimmed });
+    if let Some(ref origin_id) = req.root_message_id
+        && !origin_id.trim().is_empty()
+    {
+        payload["originMessageId"] = serde_json::Value::String(origin_id.trim().to_owned());
+    }
+    let body = serde_json::to_string(&payload)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_list_thread_messages_request(
+    app_origin: &str,
+    thread_id: &str,
+    query: &MessagePageQuery,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_tid = validate_segment(thread_id)?;
+    let mut params = Vec::new();
+    if let Some(ref before) = query.before {
+        params.push(format!("before={}", encode_query_component(before)));
+    }
+    if let Some(ref after) = query.after {
+        params.push(format!("after={}", encode_query_component(after)));
+    }
+    if let Some(limit) = query.limit {
+        params.push(format!("limit={}", limit.clamp(1, 200)));
+    }
+    let qs = params.join("&");
+    let path = routes::route_ui_thread_messages(
+        &clean_tid,
+        if qs.is_empty() {
+            None
+        } else {
+            Some(qs.as_str())
+        },
+    );
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_post_thread_message_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    thread_id: &str,
+    req: &SendMessageRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_tid = validate_segment(thread_id)?;
+    let path = routes::route_ui_thread_messages(&clean_tid, None);
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    if let Some(ref idem) = req.idempotency_key {
+        plan.headers
+            .insert("Idempotency-Key".to_owned(), validate_header_value(idem)?);
+    }
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn apply_threads_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    channel_id: &str,
+    items: &[ThreadDto],
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    if ctrl.state.chat.channel_id.as_deref() != Some(channel_id) {
+        return false;
+    }
+    let list: Vec<ThreadSummary> = items
+        .iter()
+        .filter(|t| t.channel_id == channel_id)
+        .map(|t| ThreadSummary {
+            thread_id: t.id.clone(),
+            channel_id: t.channel_id.clone(),
+            title: t.title.clone(),
+            reply_count: 0,
+            archived: t.archived,
+        })
+        .collect();
+    ctrl.state
+        .navigation
+        .threads_by_channel
+        .insert(channel_id.to_owned(), list);
+    ctrl.thread_error = None;
+    ctrl.thread_loading = false;
+    true
+}
+
+pub fn apply_thread_created_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    channel_id: &str,
+    thread: &ThreadDto,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    if ctrl.state.chat.channel_id.as_deref() != Some(channel_id) {
+        return false;
+    }
+    let summary = ThreadSummary {
+        thread_id: thread.id.clone(),
+        channel_id: thread.channel_id.clone(),
+        title: thread.title.clone(),
+        reply_count: 0,
+        archived: thread.archived,
+    };
+    let entry = ctrl
+        .state
+        .navigation
+        .threads_by_channel
+        .entry(channel_id.to_owned())
+        .or_default();
+    if let Some(existing) = entry.iter_mut().find(|t| t.thread_id == summary.thread_id) {
+        *existing = summary;
+    } else {
+        entry.insert(0, summary);
+    }
+    select_thread(ctrl, &thread.id);
+    ctrl.thread_error = None;
+    true
+}
+
+pub fn select_thread(ctrl: &mut WebAppController, thread_id: &str) {
+    ctrl.active_thread_id = Some(thread_id.to_owned());
+    ctrl.state.chat.thread_id = Some(thread_id.to_owned());
+    ctrl.thread_unread_counts.remove(thread_id);
+    ctrl.thread_messages.clear();
+    ctrl.thread_error = None;
+    let _ = ctrl.dispatch(Action::OpenRightPanel {
+        panel: client_core::RightPanel::Thread {
+            thread_id: thread_id.to_owned(),
+        },
+    });
+}
+
+pub fn return_to_parent_channel(ctrl: &mut WebAppController) {
+    ctrl.active_thread_id = None;
+    ctrl.state.chat.thread_id = None;
+    ctrl.thread_messages.clear();
+    ctrl.thread_error = None;
+    let _ = ctrl.dispatch(Action::CloseRightPanel);
+}
+
+pub fn apply_thread_messages_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    thread_id: &str,
+    page: &MessagePageDto,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    if ctrl.active_thread_id.as_deref() != Some(thread_id) {
+        return false;
+    }
+    let msgs: Vec<ChatMessage> = page
+        .items
+        .iter()
+        .map(|dto| ChatMessage {
+            id: dto.id.clone(),
+            channel_id: dto.channel_id.clone(),
+            thread_id: dto.thread_id.clone().or_else(|| Some(thread_id.to_owned())),
+            role: match dto.role.to_ascii_lowercase().as_str() {
+                "user" => MessageRole::User,
+                "assistant" => MessageRole::Assistant,
+                "system" => MessageRole::System,
+                _ => MessageRole::System,
+            },
+            content: dto.content.clone(),
+            created_at: dto.created_at.clone().unwrap_or_default(),
+            updated_at: None,
+            run_id: dto.run_id.clone(),
+            reply_to_message_id: None,
+            artifact_ids: dto.artifact_ids.clone(),
+            ui_surface: None,
+            pinned: false,
+            delivery_status: DeliveryStatus::Sent,
+        })
+        .collect();
+    for threads in ctrl.state.navigation.threads_by_channel.values_mut() {
+        if let Some(th) = threads.iter_mut().find(|t| t.thread_id == thread_id) {
+            th.reply_count = msgs.len() as u32;
+        }
+    }
+    ctrl.thread_messages = msgs;
+    ctrl.thread_loading = false;
+    ctrl.thread_error = None;
+    true
+}
+
+pub fn apply_thread_reply_sent(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    thread_id: &str,
+    resp: &SendMessageResponse,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    if ctrl.active_thread_id.as_deref() != Some(thread_id) {
+        return false;
+    }
+    let dto = &resp.message;
+    let msg = ChatMessage {
+        id: dto.id.clone(),
+        channel_id: dto.channel_id.clone(),
+        thread_id: dto.thread_id.clone().or_else(|| Some(thread_id.to_owned())),
+        role: match dto.role.to_ascii_lowercase().as_str() {
+            "user" => MessageRole::User,
+            "assistant" => MessageRole::Assistant,
+            "system" => MessageRole::System,
+            _ => MessageRole::System,
+        },
+        content: dto.content.clone(),
+        created_at: dto.created_at.clone().unwrap_or_default(),
+        updated_at: None,
+        run_id: dto.run_id.clone(),
+        reply_to_message_id: None,
+        artifact_ids: dto.artifact_ids.clone(),
+        ui_surface: None,
+        pinned: false,
+        delivery_status: DeliveryStatus::Sent,
+    };
+    if !ctrl.thread_messages.iter().any(|m| m.id == msg.id) {
+        ctrl.thread_messages.push(msg);
+    }
+    for threads in ctrl.state.navigation.threads_by_channel.values_mut() {
+        if let Some(th) = threads.iter_mut().find(|t| t.thread_id == thread_id) {
+            th.reply_count = ctrl.thread_messages.len() as u32;
+        }
+    }
+    ctrl.thread_error = None;
+    true
+}
+
+// ============================================================================
+// F2-03: Web Note Management (Python Backend = Sole Source of Truth)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteListEnvelopeDto {
+    #[serde(default)]
+    pub items: Vec<NoteDto>,
+}
+
+fn validate_note_scope_kind(scope_kind: &str) -> Result<&'static str, BrowserAdapterError> {
+    match scope_kind.trim() {
+        "space" => Ok("space"),
+        "channel" => Ok("channel"),
+        "thread" => Ok("thread"),
+        "personal_chat" => Ok("personal_chat"),
+        other => Err(BrowserAdapterError::InvalidHeaderValue(format!(
+            "unsupported note scopeKind '{other}'"
+        ))),
+    }
+}
+
+pub fn build_list_notes_request(
+    app_origin: &str,
+    scope_kind: &str,
+    scope_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let kind = validate_note_scope_kind(scope_kind)?;
+    let sid = validate_segment(scope_id)?;
+    let path = routes::route_ui_notes_scoped(kind, &sid);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_create_note_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    req: &CreateNoteRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let kind = validate_note_scope_kind(&req.scope_kind)?;
+    let sid = validate_segment(&req.scope_id)?;
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(BrowserAdapterError::InvalidHeaderValue(
+            "note title must not be empty".to_owned(),
+        ));
+    }
+    let normalized = CreateNoteRequest {
+        scope_kind: kind.to_owned(),
+        scope_id: sid,
+        title: title.to_owned(),
+        body: req.body.clone(),
+    };
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_UI_NOTES,
+        HttpMethod::Post,
+        csrf_token,
+    )?;
+    let body = serde_json::to_string(&normalized)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_update_note_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    note_id: &str,
+    req: &UpdateNoteRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = routes::route_ui_note(&validate_segment(note_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Patch, csrf_token)?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_delete_note_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    note_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = routes::route_ui_note(&validate_segment(note_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Delete, csrf_token)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn apply_notes_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    scope_kind: &str,
+    scope_id: &str,
+    items: &[NoteDto],
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    ctrl.note_scope_kind = scope_kind.to_owned();
+    ctrl.note_scope_id = scope_id.to_owned();
+    ctrl.note_revisions.clear();
+    ctrl.state.navigation.notes = items
+        .iter()
+        .map(|n| {
+            ctrl.note_revisions.insert(n.id.clone(), n.revision);
+            NoteSummary {
+                note_id: n.id.clone(),
+                scope_kind: n.scope_kind.clone(),
+                scope_id: n.scope_id.clone(),
+                title: n.title.clone(),
+                content: n.body.clone(),
+                updated_at: n.updated_at.clone().unwrap_or_default(),
+            }
+        })
+        .collect();
+    if let Some(ref sel) = ctrl.selected_note_id
+        && !ctrl
+            .state
+            .navigation
+            .notes
+            .iter()
+            .any(|n| &n.note_id == sel)
+    {
+        ctrl.selected_note_id = None;
+    }
+    ctrl.note_error = None;
+    ctrl.note_conflict_message = None;
+    true
+}
+
+pub fn apply_note_upserted_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    note: &NoteDto,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    ctrl.note_revisions.insert(note.id.clone(), note.revision);
+    let summary = NoteSummary {
+        note_id: note.id.clone(),
+        scope_kind: note.scope_kind.clone(),
+        scope_id: note.scope_id.clone(),
+        title: note.title.clone(),
+        content: note.body.clone(),
+        updated_at: note.updated_at.clone().unwrap_or_default(),
+    };
+    if let Some(existing) = ctrl
+        .state
+        .navigation
+        .notes
+        .iter_mut()
+        .find(|n| n.note_id == summary.note_id)
+    {
+        *existing = summary;
+    } else {
+        ctrl.state.navigation.notes.insert(0, summary);
+    }
+    ctrl.selected_note_id = Some(note.id.clone());
+    ctrl.note_error = None;
+    ctrl.note_conflict_message = None;
+    true
+}
+
+pub fn apply_note_deleted_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    note_id: &str,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    ctrl.state.navigation.notes.retain(|n| n.note_id != note_id);
+    ctrl.note_revisions.remove(note_id);
+    if ctrl.selected_note_id.as_deref() == Some(note_id) {
+        ctrl.selected_note_id = None;
+    }
+    if ctrl.confirm_delete_note_id.as_deref() == Some(note_id) {
+        ctrl.confirm_delete_note_id = None;
+    }
+    ctrl.note_error = None;
+    ctrl.note_conflict_message = None;
+    true
+}
+
+pub fn apply_note_http_error(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    status: u16,
+    detail: &str,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    match status {
+        403 => {
+            ctrl.note_error = Some(format!("Permission denied (403): {detail}"));
+        }
+        409 => {
+            ctrl.note_conflict_message = Some(format!(
+                "Note update conflict (409): server has a newer revision. Reload before saving. ({detail})"
+            ));
+        }
+        _ => {
+            ctrl.note_error = Some(format!("Note operation failed (HTTP {status}): {detail}"));
+        }
+    }
+    true
+}
+
+// ============================================================================
+// F2-04: Web Watch Management (Distinct from Task / Run)
+// ============================================================================
+
+pub fn build_list_watches_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan =
+        build_same_origin_fetch_plan(app_origin, routes::ROUTE_WATCHES, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_create_watch_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    req: &CreateWatchRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let title = req.title.trim();
+    let prompt = req.prompt.trim();
+    if title.is_empty() || prompt.is_empty() {
+        return Err(BrowserAdapterError::InvalidHeaderValue(
+            "watch title and prompt must not be empty".to_owned(),
+        ));
+    }
+    let normalized = CreateWatchRequest {
+        title: title.to_owned(),
+        prompt: prompt.to_owned(),
+        interval_seconds: req.interval_seconds,
+        channel_id: req.channel_id.clone(),
+    };
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        routes::ROUTE_WATCHES,
+        HttpMethod::Post,
+        csrf_token,
+    )?;
+    let body = serde_json::to_string(&normalized)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_control_watch_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    watch_id: &str,
+    action: &str,
+    idempotency_key: Option<&str>,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(watch_id)?;
+    let norm_action = match action.trim().to_ascii_lowercase().as_str() {
+        "pause" => "pause",
+        "resume" => "resume",
+        other => {
+            return Err(BrowserAdapterError::InvalidHeaderValue(format!(
+                "unsupported watch action '{other}'"
+            )));
+        }
+    };
+    let path = routes::route_watch_action(&clean_id, norm_action);
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    if let Some(idem) = idempotency_key {
+        plan.headers
+            .insert("Idempotency-Key".to_owned(), validate_header_value(idem)?);
+    }
+    Ok(WebApiRequest::from_plan(plan, Some("{}".to_owned())))
+}
+
+pub fn build_delete_watch_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    watch_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = routes::route_watch(&validate_segment(watch_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Delete, csrf_token)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn parse_watches_list_value(raw: &serde_json::Value) -> Vec<WatchDto> {
+    let arr = raw
+        .get("items")
+        .or_else(|| raw.get("watches"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("watchId"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .or_else(|| item.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Watch")
+            .to_owned();
+        let status = item
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("active")
+            .to_owned();
+        let interval_seconds = item
+            .get("intervalSeconds")
+            .or_else(|| item.get("interval_seconds"))
+            .and_then(serde_json::Value::as_u64);
+        let created_at = item
+            .get("createdAt")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let updated_at = item
+            .get("updatedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        out.push(WatchDto {
+            id,
+            title,
+            status,
+            interval_seconds,
+            created_at,
+            updated_at,
+        });
+    }
+    out
+}
+
+pub fn apply_watches_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    watches: Vec<WatchDto>,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    let active_count = watches
+        .iter()
+        .filter(|w| {
+            let s = w.status.to_ascii_lowercase();
+            s == "active" || s == "running" || s == "enabled"
+        })
+        .count();
+    ctrl.watches = watches;
+    ctrl.state.activity.badge_counts.active_watches = active_count as u32;
+    ctrl.watch_error = None;
+    ctrl.watch_busy_ids.clear();
+    true
+}
+
+pub fn apply_watch_http_error(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    status: u16,
+    detail: &str,
+) -> bool {
+    if !ctrl
+        .state
+        .session
+        .scope
+        .matches_session_epoch(session_epoch)
+    {
+        return false;
+    }
+    ctrl.watch_busy_ids.clear();
+    if status == 403 {
+        ctrl.watch_error = Some(format!("Watch permission denied (403): {detail}"));
+    } else {
+        ctrl.watch_error = Some(format!("Watch operation failed (HTTP {status}): {detail}"));
+    }
+    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2041,23 +2743,22 @@ pub mod wasm_net {
                             reply_to_message_id: None,
                         };
                         let req_res = match thread_id.as_deref() {
-                            Some(tid) => {
-                                validate_segment(tid).and_then(|clean_tid| {
-                                    let clean_idem = validate_header_value(&idempotency_key)?;
-                                    let path = routes::route_ui_thread_messages(&clean_tid, None);
-                                    let mut plan = build_same_origin_fetch_plan(
-                                        &origin,
-                                        &path,
-                                        HttpMethod::Post,
-                                        csrf.as_deref(),
-                                    )?;
-                                    plan.headers.insert("Idempotency-Key".to_owned(), clean_idem);
-                                    let body = serde_json::to_string(&send_req).map_err(|e| {
-                                        BrowserAdapterError::InvalidHeaderValue(e.to_string())
-                                    })?;
-                                    Ok(WebApiRequest::from_plan(plan, Some(body)))
-                                })
-                            }
+                            Some(tid) => validate_segment(tid).and_then(|clean_tid| {
+                                let clean_idem = validate_header_value(&idempotency_key)?;
+                                let path = routes::route_ui_thread_messages(&clean_tid, None);
+                                let mut plan = build_same_origin_fetch_plan(
+                                    &origin,
+                                    &path,
+                                    HttpMethod::Post,
+                                    csrf.as_deref(),
+                                )?;
+                                plan.headers
+                                    .insert("Idempotency-Key".to_owned(), clean_idem);
+                                let body = serde_json::to_string(&send_req).map_err(|e| {
+                                    BrowserAdapterError::InvalidHeaderValue(e.to_string())
+                                })?;
+                                Ok(WebApiRequest::from_plan(plan, Some(body)))
+                            }),
                             None => build_post_message_request(
                                 &origin,
                                 csrf.as_deref(),
@@ -2066,8 +2767,9 @@ pub mod wasm_net {
                                 &send_req,
                             ),
                         };
-                        if let Ok(req) = req_res && let Ok((status, Some(resp))) =
-                            execute_api_json::<SendMessageResponse>(&req).await
+                        if let Ok(req) = req_res
+                            && let Ok((status, Some(resp))) =
+                                execute_api_json::<SendMessageResponse>(&req).await
                             && (200..300).contains(&status)
                         {
                             with_ctrl(&mut |c| {
@@ -3048,6 +3750,548 @@ pub mod wasm_net {
                         c.studio_last_proposal = Some(summary.clone());
                     }
                 });
+                patch_ui();
+            }
+        });
+    }
+
+    // --- F2-02: Thread Management live browser execution ---
+    pub fn spawn_list_threads(channel_id: String, with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+                c.thread_loading = true;
+            });
+            patch_ui();
+            if let Ok(req) = build_list_threads_request(&origin, &channel_id) {
+                match execute_api_json::<ThreadListEnvelopeDto>(&req).await {
+                    Ok((status, Some(dto))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_threads_response(c, epoch, &channel_id, &dto.items);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_loading = false;
+                                c.thread_error =
+                                    Some(format!("Failed to load threads (HTTP {status})"));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_loading = false;
+                                c.thread_error = Some(e.clone());
+                            }
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_create_thread(
+        channel_id: String,
+        title: String,
+        root_message_id: Option<String>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let payload = CreateThreadRequest {
+                title,
+                root_message_id,
+            };
+            if let Ok(req) =
+                build_create_thread_request(&origin, csrf.as_deref(), &channel_id, &payload)
+            {
+                match execute_api_json::<client_transport::ThreadEnvelope>(&req).await {
+                    Ok((status, Some(env))) if (200..300).contains(&status) => {
+                        let new_tid = env.thread.id.clone();
+                        with_ctrl(&mut |c| {
+                            let _ =
+                                apply_thread_created_response(c, epoch, &channel_id, &env.thread);
+                        });
+                        patch_ui();
+                        spawn_list_thread_messages(new_tid, with_ctrl, patch_ui);
+                        return;
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_error =
+                                    Some(format!("Failed to create thread (HTTP {status})"));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_error = Some(e.clone());
+                            }
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_list_thread_messages(
+        thread_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+                c.thread_loading = true;
+            });
+            patch_ui();
+            let query = MessagePageQuery {
+                before: None,
+                after: None,
+                limit: Some(50),
+            };
+            if let Ok(req) = build_list_thread_messages_request(&origin, &thread_id, &query) {
+                match execute_api_json::<MessagePageDto>(&req).await {
+                    Ok((status, Some(page))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_thread_messages_response(c, epoch, &thread_id, &page);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_loading = false;
+                                c.thread_error =
+                                    Some(format!("Failed to load thread history (HTTP {status})"));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_loading = false;
+                                c.thread_error = Some(e.clone());
+                            }
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_post_thread_reply(
+        thread_id: String,
+        content: String,
+        idempotency_key: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            let mut selected_model = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                selected_model = c.state.chat.selected_model.clone();
+            });
+            let payload = SendMessageRequest {
+                content,
+                model: selected_model,
+                artifact_ids: Vec::new(),
+                idempotency_key: Some(idempotency_key),
+                dispatch_task: Some(true),
+                reply_to_message_id: None,
+            };
+            if let Ok(req) =
+                build_post_thread_message_request(&origin, csrf.as_deref(), &thread_id, &payload)
+            {
+                match execute_api_json::<SendMessageResponse>(&req).await {
+                    Ok((status, Some(resp))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_thread_reply_sent(c, epoch, &thread_id, &resp);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_error =
+                                    Some(format!("Failed to post thread reply (HTTP {status})"));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            if c.state.session.scope.matches_session_epoch(epoch) {
+                                c.thread_error = Some(e.clone());
+                            }
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    // --- F2-03: Note Management live browser execution ---
+    pub fn spawn_list_notes(
+        scope_kind: String,
+        scope_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_list_notes_request(&origin, &scope_kind, &scope_id) {
+                match execute_api_json::<NoteListEnvelopeDto>(&req).await {
+                    Ok((status, Some(dto))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ =
+                                apply_notes_response(c, epoch, &scope_kind, &scope_id, &dto.items);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, status, "list notes failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_create_note(
+        scope_kind: String,
+        scope_id: String,
+        title: String,
+        body: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let payload = CreateNoteRequest {
+                scope_kind,
+                scope_id,
+                title,
+                body,
+            };
+            if let Ok(req) = build_create_note_request(&origin, csrf.as_deref(), &payload) {
+                match execute_api_json::<client_transport::NoteEnvelope>(&req).await {
+                    Ok((status, Some(env))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_upserted_response(c, epoch, &env.note);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, status, "create note failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_update_note(
+        note_id: String,
+        title: Option<String>,
+        body: Option<String>,
+        expected_revision: Option<i64>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let payload = UpdateNoteRequest {
+                title,
+                body,
+                expected_revision,
+            };
+            if let Ok(req) = build_update_note_request(&origin, csrf.as_deref(), &note_id, &payload)
+            {
+                match execute_api_json::<client_transport::NoteEnvelope>(&req).await {
+                    Ok((status, Some(env))) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_upserted_response(c, epoch, &env.note);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, status, "update note failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_delete_note(note_id: String, with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_delete_note_request(&origin, csrf.as_deref(), &note_id) {
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, _)) if (200..300).contains(&status) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_deleted_response(c, epoch, &note_id);
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, status, "delete note failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_note_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    // --- F2-04: Watch Management live browser execution ---
+    pub fn spawn_list_watches(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+            });
+            if let Ok(req) = build_list_watches_request(&origin) {
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, Some(val))) if (200..300).contains(&status) => {
+                        let watches = parse_watches_list_value(&val);
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watches_response(c, epoch, watches.clone());
+                        });
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, status, "list watches failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_create_watch(
+        title: String,
+        prompt: String,
+        interval_seconds: Option<u64>,
+        channel_id: Option<String>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let payload = CreateWatchRequest {
+                title,
+                prompt,
+                interval_seconds,
+                channel_id,
+            };
+            if let Ok(req) = build_create_watch_request(&origin, csrf.as_deref(), &payload) {
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, _)) if (200..300).contains(&status) => {
+                        spawn_list_watches(with_ctrl, patch_ui);
+                        spawn_refresh_activity(with_ctrl, patch_ui);
+                        return;
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, status, "create watch failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_control_watch(
+        watch_id: String,
+        action: String,
+        idempotency_key: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                c.watch_busy_ids.insert(watch_id.clone());
+            });
+            patch_ui();
+            if let Ok(req) = build_control_watch_request(
+                &origin,
+                csrf.as_deref(),
+                &watch_id,
+                &action,
+                Some(&idempotency_key),
+            ) {
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, _)) if (200..300).contains(&status) => {
+                        spawn_list_watches(with_ctrl, patch_ui);
+                        spawn_refresh_activity(with_ctrl, patch_ui);
+                        return;
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(
+                                c,
+                                epoch,
+                                status,
+                                &format!("watch {action} failed"),
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_delete_watch(watch_id: String, with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                c.watch_busy_ids.insert(watch_id.clone());
+            });
+            patch_ui();
+            if let Ok(req) = build_delete_watch_request(&origin, csrf.as_deref(), &watch_id) {
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((status, _)) if (200..300).contains(&status) => {
+                        spawn_list_watches(with_ctrl, patch_ui);
+                        spawn_refresh_activity(with_ctrl, patch_ui);
+                        return;
+                    }
+                    Ok((status, _)) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, status, "delete watch failed");
+                        });
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_watch_http_error(c, epoch, 0, &e);
+                        });
+                    }
+                }
                 patch_ui();
             }
         });

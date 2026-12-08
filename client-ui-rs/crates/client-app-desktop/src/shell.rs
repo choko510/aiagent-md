@@ -1,7 +1,5 @@
 use crate::cli::{EXPERIMENTAL_BADGE_TEXT, READ_ONLY_APPROVAL_NOTICE};
-use client_render_egui::{
-    TrustedShellChrome, TrustedShellEvents, TrustedShellState, to_color32,
-};
+use client_render_egui::{TrustedShellChrome, TrustedShellEvents, TrustedShellState, to_color32};
 use client_theme::ProtectedShellInvariants;
 use egui::{CornerRadius, Frame, Margin, Rect, RichText, Stroke};
 

@@ -1687,3 +1687,445 @@ fn r8_backend_approval_payload_reconcile_and_channel_sse_isolation() {
     assert!(ctrl.studio_releases.is_empty());
     assert_eq!(ctrl.object_urls.len(), 0);
 }
+
+#[test]
+fn f2_02_web_thread_management_end_to_end_and_scope_isolation() {
+    use client_app_web::browser_executor::{
+        apply_thread_created_response, apply_thread_messages_response, apply_thread_reply_sent,
+        apply_threads_response, build_create_thread_request, build_list_thread_messages_request,
+        build_list_threads_request, build_post_thread_message_request, return_to_parent_channel,
+        select_thread,
+    };
+    use client_core::{Action, Capabilities, RightPanel};
+    use client_transport::{
+        CreateThreadRequest, MessageDto, MessagePageDto, MessagePageQuery, SendMessageRequest,
+        SendMessageResponse, ThreadDto,
+    };
+
+    let mut ctrl = WebAppController::new();
+    ctrl.set_authenticated_session(
+        "alice",
+        "acct-1",
+        "ws-1",
+        Capabilities::default(),
+        Some("csrf-thread-1"),
+    );
+    let epoch = ctrl.state.session.scope.session_epoch;
+    ctrl.state.chat.channel_id = Some("ch-1".to_owned());
+
+    // Canonical route checks
+    let list_req = build_list_threads_request("https://app.example", "ch-1").unwrap();
+    assert_eq!(
+        list_req.plan.url,
+        "https://app.example/v1/ui/channels/ch-1/threads"
+    );
+
+    let create_req = build_create_thread_request(
+        "https://app.example",
+        Some("csrf-thread-1"),
+        "ch-1",
+        &CreateThreadRequest {
+            title: "Design Discussion".to_owned(),
+            root_message_id: Some("msg-1".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        create_req.plan.url,
+        "https://app.example/v1/ui/channels/ch-1/threads"
+    );
+    assert!(
+        create_req
+            .body_json
+            .as_deref()
+            .unwrap()
+            .contains("originMessageId")
+    );
+
+    // List threads applies only threads matching active channel (scope isolation)
+    let ok = apply_threads_response(
+        &mut ctrl,
+        epoch,
+        "ch-1",
+        &[
+            ThreadDto {
+                id: "th-1".to_owned(),
+                channel_id: "ch-1".to_owned(),
+                title: "Existing Thread".to_owned(),
+                root_message_id: None,
+                archived: false,
+                created_at: None,
+                updated_at: None,
+            },
+            ThreadDto {
+                id: "th-other".to_owned(),
+                channel_id: "ch-2".to_owned(),
+                title: "Other Channel Leak".to_owned(),
+                root_message_id: None,
+                archived: false,
+                created_at: None,
+                updated_at: None,
+            },
+        ],
+    );
+    assert!(ok);
+    assert_eq!(ctrl.state.navigation.threads_by_channel["ch-1"].len(), 1);
+    ctrl.thread_unread_counts.insert("th-1".to_owned(), 3);
+
+    // Create thread selects it and opens RightPanel::Thread
+    let created = ThreadDto {
+        id: "th-2".to_owned(),
+        channel_id: "ch-1".to_owned(),
+        title: "Design Discussion".to_owned(),
+        root_message_id: Some("msg-1".to_owned()),
+        archived: false,
+        created_at: None,
+        updated_at: None,
+    };
+    assert!(apply_thread_created_response(
+        &mut ctrl, epoch, "ch-1", &created
+    ));
+    assert_eq!(ctrl.active_thread_id.as_deref(), Some("th-2"));
+    assert_eq!(ctrl.state.chat.thread_id.as_deref(), Some("th-2"));
+
+    // Select th-1 clears unread badge
+    select_thread(&mut ctrl, "th-1");
+    assert!(!ctrl.thread_unread_counts.contains_key("th-1"));
+    assert!(matches!(
+        ctrl.state.navigation.right_panel,
+        RightPanel::Thread { ref thread_id } if thread_id == "th-1"
+    ));
+
+    // History reload + reply
+    let hist_req = build_list_thread_messages_request(
+        "https://app.example",
+        "th-1",
+        &MessagePageQuery {
+            before: None,
+            after: None,
+            limit: Some(50),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        hist_req.plan.url,
+        "https://app.example/v1/ui/threads/th-1/messages?limit=50"
+    );
+    let page = MessagePageDto {
+        items: vec![MessageDto {
+            id: "tm-1".to_owned(),
+            space_id: "sp-1".to_owned(),
+            channel_id: "ch-1".to_owned(),
+            thread_id: Some("th-1".to_owned()),
+            role: "user".to_owned(),
+            content: "Initial thread post".to_owned(),
+            task_id: None,
+            run_id: None,
+            artifact_ids: Vec::new(),
+            ui_surface: None,
+            proposal_id: None,
+            idempotency_key: None,
+            created_at: Some("2026-12-09T00:00:00Z".to_owned()),
+        }],
+        schema_version: Some("1.0".to_owned()),
+        active_runs: Vec::new(),
+        page_info: Default::default(),
+    };
+    assert!(apply_thread_messages_response(
+        &mut ctrl, epoch, "th-1", &page
+    ));
+    assert_eq!(ctrl.thread_messages.len(), 1);
+
+    let reply_req = build_post_thread_message_request(
+        "https://app.example",
+        Some("csrf-thread-1"),
+        "th-1",
+        &SendMessageRequest {
+            content: "Thread reply".to_owned(),
+            model: None,
+            artifact_ids: Vec::new(),
+            idempotency_key: Some("idem-th-1".to_owned()),
+            dispatch_task: Some(true),
+            reply_to_message_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reply_req.plan.url,
+        "https://app.example/v1/ui/threads/th-1/messages"
+    );
+    assert_eq!(
+        reply_req
+            .plan
+            .headers
+            .get("Idempotency-Key")
+            .map(String::as_str),
+        Some("idem-th-1")
+    );
+    let sent = SendMessageResponse {
+        message: MessageDto {
+            id: "tm-2".to_owned(),
+            space_id: "sp-1".to_owned(),
+            channel_id: "ch-1".to_owned(),
+            thread_id: Some("th-1".to_owned()),
+            role: "user".to_owned(),
+            content: "Thread reply".to_owned(),
+            task_id: None,
+            run_id: None,
+            artifact_ids: Vec::new(),
+            ui_surface: None,
+            proposal_id: None,
+            idempotency_key: Some("idem-th-1".to_owned()),
+            created_at: Some("2026-12-09T00:01:00Z".to_owned()),
+        },
+        schema_version: Some("1.0".to_owned()),
+        replayed: false,
+        task_dispatch_error: None,
+    };
+    assert!(apply_thread_reply_sent(&mut ctrl, epoch, "th-1", &sent));
+    assert_eq!(ctrl.thread_messages.len(), 2);
+
+    // Rendered UI contains thread list, reply form, return-to-channel, and reload history
+    let html = ctrl.render_right_panel_html();
+    assert!(html.contains("data-return-parent-channel"));
+    assert!(html.contains("data-reload-thread-history=\"th-1\""));
+    assert!(html.contains("v8-thread-reply-form"));
+    assert!(html.contains("Thread reply"));
+
+    // Return to parent channel clears thread scope
+    return_to_parent_channel(&mut ctrl);
+    assert!(ctrl.active_thread_id.is_none());
+    assert!(ctrl.state.chat.thread_id.is_none());
+    assert!(ctrl.thread_messages.is_empty());
+
+    // Logout purges everything
+    let _ = ctrl.dispatch(Action::LogoutAndPurge { reason: None });
+    let _ = ctrl.purge_ephemeral_ui_state();
+    assert!(ctrl.state.navigation.threads_by_channel.is_empty());
+}
+
+#[test]
+fn f2_03_web_note_management_crud_conflict_403_and_scope() {
+    use client_app_web::browser_executor::{
+        apply_note_deleted_response, apply_note_http_error, apply_note_upserted_response,
+        apply_notes_response, build_create_note_request, build_delete_note_request,
+        build_list_notes_request, build_update_note_request,
+    };
+    use client_core::{Action, Capabilities, RightPanel};
+    use client_transport::{CreateNoteRequest, NoteDto, UpdateNoteRequest};
+
+    let mut ctrl = WebAppController::new();
+    ctrl.set_authenticated_session(
+        "alice",
+        "acct-1",
+        "ws-1",
+        Capabilities::default(),
+        Some("csrf-note-1"),
+    );
+    let epoch = ctrl.state.session.scope.session_epoch;
+    ctrl.state.chat.channel_id = Some("ch-1".to_owned());
+
+    // Canonical request builders
+    let list_req = build_list_notes_request("https://app.example", "channel", "ch-1").unwrap();
+    assert_eq!(
+        list_req.plan.url,
+        "https://app.example/v1/ui/notes?scopeKind=channel&scopeId=ch-1"
+    );
+    let create_req = build_create_note_request(
+        "https://app.example",
+        Some("csrf-note-1"),
+        &CreateNoteRequest {
+            scope_kind: "channel".to_owned(),
+            scope_id: "ch-1".to_owned(),
+            title: "Architecture Note".to_owned(),
+            body: "Initial body".to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(create_req.plan.url, "https://app.example/v1/ui/notes");
+
+    // List + Create + Update + Conflict (409) + Permission Denied (403) + Two-Step Delete
+    let note1 = NoteDto {
+        id: "n-1".to_owned(),
+        scope_kind: "channel".to_owned(),
+        scope_id: "ch-1".to_owned(),
+        title: "Architecture Note".to_owned(),
+        body: "Initial body".to_owned(),
+        revision: 1,
+        created_at: None,
+        updated_at: Some("2026-12-09T00:00:00Z".to_owned()),
+    };
+    assert!(apply_notes_response(
+        &mut ctrl,
+        epoch,
+        "channel",
+        "ch-1",
+        &[note1]
+    ));
+    let _ = ctrl.dispatch(Action::OpenRightPanel {
+        panel: RightPanel::Notes {
+            scope_kind: "channel".to_owned(),
+            scope_id: "ch-1".to_owned(),
+        },
+    });
+    ctrl.selected_note_id = Some("n-1".to_owned());
+
+    let upd_req = build_update_note_request(
+        "https://app.example",
+        Some("csrf-note-1"),
+        "n-1",
+        &UpdateNoteRequest {
+            title: Some("Updated Note".to_owned()),
+            body: Some("Updated body".to_owned()),
+            expected_revision: Some(1),
+        },
+    )
+    .unwrap();
+    assert_eq!(upd_req.plan.url, "https://app.example/v1/ui/notes/n-1");
+    assert!(
+        upd_req
+            .body_json
+            .as_deref()
+            .unwrap()
+            .contains("expectedRevision")
+    );
+
+    // 409 conflict displays conflict banner with reload
+    assert!(apply_note_http_error(
+        &mut ctrl,
+        epoch,
+        409,
+        "stale revision"
+    ));
+    let html_conflict = ctrl.render_right_panel_html();
+    assert!(html_conflict.contains("data-note-conflict=\"1\""));
+    assert!(html_conflict.contains("data-reload-notes=\"1\""));
+
+    // 403 permission denial displays error banner
+    assert!(apply_note_http_error(&mut ctrl, epoch, 403, "forbidden"));
+    let html_403 = ctrl.render_right_panel_html();
+    assert!(html_403.contains("Permission denied (403)"));
+
+    // Successful update clears conflict/error and bumps revision
+    let note1_v2 = NoteDto {
+        id: "n-1".to_owned(),
+        scope_kind: "channel".to_owned(),
+        scope_id: "ch-1".to_owned(),
+        title: "Updated Note".to_owned(),
+        body: "Updated body".to_owned(),
+        revision: 2,
+        created_at: None,
+        updated_at: Some("2026-12-09T00:02:00Z".to_owned()),
+    };
+    assert!(apply_note_upserted_response(&mut ctrl, epoch, &note1_v2));
+    assert_eq!(ctrl.note_revisions.get("n-1"), Some(&2));
+    assert!(ctrl.note_conflict_message.is_none());
+    assert!(ctrl.note_error.is_none());
+
+    // Two-step delete confirmation renders Confirm Delete before DELETE request
+    ctrl.confirm_delete_note_id = Some("n-1".to_owned());
+    let html_confirm = ctrl.render_right_panel_html();
+    assert!(html_confirm.contains("data-confirm-delete-note=\"n-1\""));
+    let del_req =
+        build_delete_note_request("https://app.example", Some("csrf-note-1"), "n-1").unwrap();
+    assert_eq!(del_req.plan.url, "https://app.example/v1/ui/notes/n-1");
+    assert!(apply_note_deleted_response(&mut ctrl, epoch, "n-1"));
+    assert!(ctrl.state.navigation.notes.is_empty());
+    assert!(ctrl.confirm_delete_note_id.is_none());
+}
+
+#[test]
+fn f2_04_web_watch_management_crud_pause_resume_delete_and_activity_linkage() {
+    use client_app_web::browser_executor::{
+        apply_watch_http_error, apply_watches_response, build_control_watch_request,
+        build_create_watch_request, build_delete_watch_request, build_list_watches_request,
+        parse_watches_list_value,
+    };
+    use client_core::{Action, Capabilities, RightPanel};
+    use client_transport::CreateWatchRequest;
+
+    let mut ctrl = WebAppController::new();
+    ctrl.set_authenticated_session(
+        "alice",
+        "acct-1",
+        "ws-1",
+        Capabilities::default(),
+        Some("csrf-watch-1"),
+    );
+    let epoch = ctrl.state.session.scope.session_epoch;
+
+    let list_req = build_list_watches_request("https://app.example").unwrap();
+    assert_eq!(list_req.plan.url, "https://app.example/v1/watches");
+
+    let create_req = build_create_watch_request(
+        "https://app.example",
+        Some("csrf-watch-1"),
+        &CreateWatchRequest {
+            title: "CI Health".to_owned(),
+            prompt: "Monitor build failures".to_owned(),
+            interval_seconds: Some(3600),
+            channel_id: Some("ch-1".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(create_req.plan.url, "https://app.example/v1/watches");
+
+    let pause_req = build_control_watch_request(
+        "https://app.example",
+        Some("csrf-watch-1"),
+        "w-1",
+        "pause",
+        Some("idem-w-pause"),
+    )
+    .unwrap();
+    assert_eq!(
+        pause_req.plan.url,
+        "https://app.example/v1/watches/w-1/pause"
+    );
+
+    let resume_req = build_control_watch_request(
+        "https://app.example",
+        Some("csrf-watch-1"),
+        "w-1",
+        "resume",
+        Some("idem-w-resume"),
+    )
+    .unwrap();
+    assert_eq!(
+        resume_req.plan.url,
+        "https://app.example/v1/watches/w-1/resume"
+    );
+
+    let del_req =
+        build_delete_watch_request("https://app.example", Some("csrf-watch-1"), "w-1").unwrap();
+    assert_eq!(del_req.plan.url, "https://app.example/v1/watches/w-1");
+
+    // Parse backend list payload (supports watchId alias) and link to Activity badge count
+    let raw = serde_json::json!({
+        "items": [
+            { "watchId": "w-1", "title": "CI Health", "status": "active", "intervalSeconds": 3600 },
+            { "id": "w-2", "title": "Cost Guard", "status": "paused", "intervalSeconds": 7200 }
+        ]
+    });
+    let watches = parse_watches_list_value(&raw);
+    assert_eq!(watches.len(), 2);
+    assert!(apply_watches_response(&mut ctrl, epoch, watches));
+    assert_eq!(ctrl.state.activity.badge_counts.active_watches, 1);
+
+    let _ = ctrl.dispatch(Action::OpenRightPanel {
+        panel: RightPanel::RunsApprovals,
+    });
+    let html = ctrl.render_right_panel_html();
+    // Distinct Watches section (not conflated with Task/Run)
+    assert!(html.contains("data-watches-section=\"1\""));
+    assert!(html.contains("data-watch-action=\"pause\" data-watch-id=\"w-1\""));
+    assert!(html.contains("data-watch-action=\"resume\" data-watch-id=\"w-2\""));
+    assert!(html.contains("data-delete-watch=\"w-1\""));
+
+    // 403 error display
+    assert!(apply_watch_http_error(&mut ctrl, epoch, 403, "forbidden"));
+    assert!(
+        ctrl.render_right_panel_html()
+            .contains("Watch permission denied (403)")
+    );
+}

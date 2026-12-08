@@ -161,11 +161,27 @@ impl SseIngestionQueue {
         }
 
         if let Some(ref eid) = event.event_id {
-            if self.seen_event_ids.contains(eid) {
+            // WHATWG SSE parsers carry `Last-Event-ID` forward onto subsequent frames that omit `id:`
+            // (e.g. `run.state` and `message.final` following `message.delta`). Scope deduplication by
+            // event kind/identity so inherited `Last-Event-ID` never drops terminal `run.state` or `message.final`.
+            let dedup_key = match &event.kind {
+                SseEventKind::MessageDelta { .. } => format!("delta:{eid}"),
+                SseEventKind::RunState { run_id, state, .. } => {
+                    format!("run_state:{run_id}:{state}:{eid}")
+                }
+                SseEventKind::MessageFinal { message } => {
+                    format!("final:{}:{eid}", message.id)
+                }
+                SseEventKind::Heartbeat => format!("hb:{eid}"),
+                SseEventKind::RevocationEpoch { revocation_epoch } => {
+                    format!("rev:{revocation_epoch}:{eid}")
+                }
+            };
+            if self.seen_event_ids.contains(&dedup_key) {
                 self.metrics.duplicates_ignored = self.metrics.duplicates_ignored.saturating_add(1);
                 return SseIngestOutcome::DuplicateIgnored;
             }
-            self.record_seen_event_id(eid.clone());
+            self.record_seen_event_id(dedup_key);
             self.last_event_id = Some(eid.clone());
         }
 
@@ -340,5 +356,70 @@ impl SseIngestionQueue {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{ChatMessage, DeliveryStatus, MessageRole};
+
+    #[test]
+    fn inherited_last_event_id_does_not_drop_run_state_or_message_final() {
+        let mut q = SseIngestionQueue::default();
+        let delta = SseIncomingEvent {
+            event_id: Some("cur-1".to_owned()),
+            received_at_ms: 10,
+            kind: SseEventKind::MessageDelta {
+                run_id: "r1".to_owned(),
+                task_id: None,
+                reply_to_message_id: None,
+                chunk_id: "c1".to_owned(),
+                cursor: "cur-1".to_owned(),
+                seq: 1,
+                delta: "Hello".to_owned(),
+            },
+        };
+        assert_eq!(q.ingest(delta.clone()), SseIngestOutcome::Enqueued);
+        // Duplicate delta with same event_id is still ignored.
+        assert_eq!(q.ingest(delta), SseIngestOutcome::DuplicateIgnored);
+
+        // Subsequent run.state and message.final inherit Last-Event-ID "cur-1" per WHATWG SSE.
+        let run_state = SseIncomingEvent {
+            event_id: Some("cur-1".to_owned()),
+            received_at_ms: 11,
+            kind: SseEventKind::RunState {
+                run_id: "r1".to_owned(),
+                task_id: None,
+                state: "COMPLETED".to_owned(),
+            },
+        };
+        assert_eq!(q.ingest(run_state), SseIngestOutcome::Enqueued);
+
+        let final_ev = SseIncomingEvent {
+            event_id: Some("cur-1".to_owned()),
+            received_at_ms: 12,
+            kind: SseEventKind::MessageFinal {
+                message: Box::new(ChatMessage {
+                    id: "m-final-1".to_owned(),
+                    channel_id: "ch1".to_owned(),
+                    thread_id: None,
+                    role: MessageRole::Assistant,
+                    content: "Hello world".to_owned(),
+                    created_at: "2026-12-09T00:00:00Z".to_owned(),
+                    run_id: Some("r1".to_owned()),
+                    updated_at: None,
+                    ui_surface: None,
+                    reply_to_message_id: None,
+                    artifact_ids: Vec::new(),
+                    pinned: false,
+                    delivery_status: DeliveryStatus::Sent,
+                }),
+            },
+        };
+        assert_eq!(q.ingest(final_ev), SseIngestOutcome::Enqueued);
+        let drained = q.drain_ready(16);
+        assert_eq!(drained.len(), 3);
+        assert!(matches!(drained[2].kind, SseEventKind::MessageFinal { .. }));
     }
 }

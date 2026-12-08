@@ -50,8 +50,7 @@ impl ActivityFilter {
             Self::Watch => kind == "watch",
             Self::Approval => kind == "approval",
             Self::Completed => {
-                kind == "completed"
-                    || matches!(status.as_str(), "COMPLETED" | "SUCCEEDED" | "DONE")
+                kind == "completed" || matches!(status.as_str(), "COMPLETED" | "SUCCEEDED" | "DONE")
             }
         }
     }
@@ -434,15 +433,13 @@ pub fn render_activity_panel(
                                 .strong()
                                 .color(to_color32(pal.shell_text)),
                         );
-                        ui.label(
-                            RichText::new(eff_status.badge_label())
-                                .strong()
-                                .color(if is_locked {
-                                    to_color32(pal.stop_fg)
-                                } else {
-                                    to_color32(pal.shell_text)
-                                }),
-                        );
+                        ui.label(RichText::new(eff_status.badge_label()).strong().color(
+                            if is_locked {
+                                to_color32(pal.stop_fg)
+                            } else {
+                                to_color32(pal.shell_text)
+                            },
+                        ));
                     });
 
                     if is_locked {
@@ -459,9 +456,11 @@ pub fn render_activity_panel(
                             .color(to_color32(pal.stop_fg)),
                         );
                         if ui.button("Reconcile Status").clicked() {
-                            telemetry.actions.push(ActivityPanelAction::ReconcileApproval {
-                                approval_id: appr.approval_id.clone(),
-                            });
+                            telemetry
+                                .actions
+                                .push(ActivityPanelAction::ReconcileApproval {
+                                    approval_id: appr.approval_id.clone(),
+                                });
                         }
                     } else if appr.is_actionable(state.now_ms) {
                         telemetry.approve_buttons_enabled += 1;

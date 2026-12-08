@@ -132,6 +132,37 @@ struct SpacesWebView: UIViewRepresentable {
             "close_right_panel",
             "load_workspace",
             "fetch_messages",
+            // F2-02: Thread Management
+            "list_threads",
+            "create_thread",
+            "select_thread",
+            "reply_in_thread",
+            "return_to_parent_channel",
+            "reload_thread_history",
+            // F2-03: Note Management
+            "set_note_scope",
+            "list_notes",
+            "create_note",
+            "select_note",
+            "update_note",
+            "request_delete_note",
+            "cancel_delete_note",
+            "confirm_delete_note",
+            // F2-04: Watch Management
+            "list_watches",
+            "create_watch",
+            "pause_watch",
+            "resume_watch",
+            "delete_watch",
+            // F2-05: Declarative Studio (CUI-T18 compliant: Tier 0/1 only, zero dynamic Guest WASM)
+            "studio_refresh_state",
+            "studio_generate",
+            "studio_preview_draft",
+            "studio_approve_release",
+            "studio_release_action",
+            "studio_rollback",
+            "studio_enter_safe_start",
+            "studio_recover_lkg",
         ]
 
         weak var bridge: RustSessionBridge?

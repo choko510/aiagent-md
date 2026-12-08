@@ -121,8 +121,7 @@ impl LoopbackStudioHttpClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<T, TransportError> {
-        let mut stream = TcpStream::connect(&self.addr)
-            .map_err(TransportError::io)?;
+        let mut stream = TcpStream::connect(&self.addr).map_err(TransportError::io)?;
         let payload = body.unwrap_or(&[]);
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -133,13 +132,9 @@ impl LoopbackStudioHttpClient {
             .write_all(req.as_bytes())
             .map_err(TransportError::io)?;
         if !payload.is_empty() {
-            stream
-                .write_all(payload)
-                .map_err(TransportError::io)?;
+            stream.write_all(payload).map_err(TransportError::io)?;
         }
-        stream
-            .flush()
-            .map_err(TransportError::io)?;
+        stream.flush().map_err(TransportError::io)?;
 
         let mut raw = String::new();
         stream
@@ -148,8 +143,7 @@ impl LoopbackStudioHttpClient {
         let (_, json_body) = raw
             .split_once("\r\n\r\n")
             .ok_or_else(|| TransportError::io(std::io::Error::other("missing HTTP body")))?;
-        serde_json::from_str(json_body)
-            .map_err(|e| TransportError::io(std::io::Error::other(e)))
+        serde_json::from_str(json_body).map_err(|e| TransportError::io(std::io::Error::other(e)))
     }
 
     fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -203,7 +197,10 @@ impl StudioGatewayClient for LoopbackStudioHttpClient {
         release_id: &str,
         req: &StudioLifecycleRequest,
     ) -> Result<StudioReleaseActionResponse, TransportError> {
-        self.post_json(&format!("/v1/ui/studio/releases/{release_id}/activate"), req)
+        self.post_json(
+            &format!("/v1/ui/studio/releases/{release_id}/activate"),
+            req,
+        )
     }
 
     fn studio_revoke(
@@ -244,39 +241,37 @@ fn run_studio_headless_frame(
 
 #[test]
 fn studio_unapproved_preview_never_persists_proposed_spaces_or_channels() {
-    let (addr, shutdown) = spawn_studio_mock_server(|method, path, _body| {
-        match (method, path) {
-            ("POST", "/v1/ui/studio/space-proposal") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "readOnly": true,
-                    "mutated": false,
-                    "modelUsed": "gemini-2.5-pro",
-                    "proposal": {
-                        "spaces": ["ai-proposed-ops", "ai-proposed-research"],
-                        "channels": ["#incidents", "#papers"]
-                    }
-                }))
-                .unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/releases/rel-space-1/approve") => (
-                200,
-                serde_json::to_vec(&json!({
+    let (addr, shutdown) = spawn_studio_mock_server(|method, path, _body| match (method, path) {
+        ("POST", "/v1/ui/studio/space-proposal") => (
+            200,
+            serde_json::to_vec(&json!({
+                "readOnly": true,
+                "mutated": false,
+                "modelUsed": "gemini-2.5-pro",
+                "proposal": {
+                    "spaces": ["ai-proposed-ops", "ai-proposed-research"],
+                    "channels": ["#incidents", "#papers"]
+                }
+            }))
+            .unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/releases/rel-space-1/approve") => (
+            200,
+            serde_json::to_vec(&json!({
+                "status": "approved",
+                "release": {
+                    "id": "rel-space-1",
+                    "packageKind": "client_theme",
+                    "extensionId": "ext.space.1",
+                    "version": "1.0.0",
+                    "title": "Ops Theme",
                     "status": "approved",
-                    "release": {
-                        "id": "rel-space-1",
-                        "packageKind": "client_theme",
-                        "extensionId": "ext.space.1",
-                        "version": "1.0.0",
-                        "title": "Ops Theme",
-                        "status": "approved",
-                        "artifactSha256": "abc123"
-                    }
-                }))
-                .unwrap(),
-            ),
-            _ => (404, b"{}".to_vec()),
-        }
+                    "artifactSha256": "abc123"
+                }
+            }))
+            .unwrap(),
+        ),
+        _ => (404, b"{}".to_vec()),
     });
 
     let client = LoopbackStudioHttpClient { addr };
@@ -459,7 +454,10 @@ fn studio_template_fallback_does_not_spoof_llm_and_shows_explicit_label() {
         usage: None,
     };
     assert!(!is_template_fallback(&llm_resp));
-    assert_eq!(generation_provenance_label(&llm_resp), "LLM 生成 (gemini-2.5-pro)");
+    assert_eq!(
+        generation_provenance_label(&llm_resp),
+        "LLM 生成 (gemini-2.5-pro)"
+    );
 }
 
 #[test]
@@ -468,7 +466,9 @@ fn studio_bounded_ir_repair_budget_and_sha256_digest_verification() {
     panel.ir_progress.begin_generation();
     for attempt in 1..=DEFAULT_MAX_REPAIR_ATTEMPTS {
         assert_eq!(
-            panel.ir_progress.record_repair_attempt("schema validation failed"),
+            panel
+                .ir_progress
+                .record_repair_attempt("schema validation failed"),
             Ok(attempt)
         );
     }
@@ -515,109 +515,107 @@ fn studio_bounded_ir_repair_budget_and_sha256_digest_verification() {
 
 #[test]
 fn studio_full_gateway_rpc_lifecycle_and_headless_egui_rendering() {
-    let (addr, shutdown) = spawn_studio_mock_server(|method, path, _body| {
-        match (method, path) {
-            ("GET", "/v1/ui/studio/state") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "schemaVersion": "1",
-                    "revocationEpoch": 2,
-                    "activeThemeRelease": {
-                        "id": "rel-active-2",
-                        "packageKind": "client_theme",
-                        "extensionId": "ext.theme.active",
-                        "version": "1.2.0",
-                        "title": "Active Theme",
-                        "status": "active",
-                        "isLkg": false,
-                        "artifactSha256": "aaaa1111"
-                    },
-                    "lkgThemeRelease": {
-                        "id": "rel-lkg-1",
-                        "packageKind": "client_theme",
-                        "extensionId": "ext.theme.lkg",
-                        "version": "1.0.0",
-                        "title": "LKG Theme",
-                        "status": "active",
-                        "isLkg": true,
-                        "artifactSha256": "bbbb2222"
-                    },
-                    "quarantineEvents": [
-                        {
-                            "releaseId": "rel-bad-9",
-                            "extensionId": "ext.widget.bad",
-                            "packageKind": "ui_widget",
-                            "crashCount": 3,
-                            "reason": "render panic"
-                        }
-                    ],
-                    "policy": {
-                        "wasmEnabled": false,
-                        "tier2DisabledReason": "Windows preview Tier 2 parked"
-                    }
-                }))
-                .unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/generate") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "generationMode": "template",
-                    "aiGenerated": false,
-                    "fallbackReason": "no LLM key configured",
-                    "release": {
-                        "id": "rel-gen-3",
-                        "packageKind": "client_theme",
-                        "extensionId": "ext.theme.gen",
-                        "version": "1.3.0",
-                        "title": "Generated Template Theme",
-                        "status": "draft",
-                        "artifactSha256": "cccc3333"
-                    }
-                }))
-                .unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/space-proposal") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "readOnly": true,
-                    "mutated": false,
-                    "proposal": {
-                        "spaces": ["studio-sandbox"],
-                        "channels": ["#general"]
-                    }
-                }))
-                .unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/releases/rel-gen-3/approve") => (
-                200,
-                serde_json::to_vec(&json!({"status": "approved"})).unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/releases/rel-gen-3/install") => (
-                200,
-                serde_json::to_vec(&json!({"status": "installed"})).unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/releases/rel-gen-3/activate") => (
-                200,
-                serde_json::to_vec(&json!({
+    let (addr, shutdown) = spawn_studio_mock_server(|method, path, _body| match (method, path) {
+        ("GET", "/v1/ui/studio/state") => (
+            200,
+            serde_json::to_vec(&json!({
+                "schemaVersion": "1",
+                "revocationEpoch": 2,
+                "activeThemeRelease": {
+                    "id": "rel-active-2",
+                    "packageKind": "client_theme",
+                    "extensionId": "ext.theme.active",
+                    "version": "1.2.0",
+                    "title": "Active Theme",
                     "status": "active",
-                    "release": {
-                        "id": "rel-gen-3",
-                        "packageKind": "client_theme",
-                        "extensionId": "ext.theme.gen",
-                        "version": "1.3.0",
-                        "title": "Generated Template Theme",
-                        "status": "active",
-                        "artifactSha256": "cccc3333"
+                    "isLkg": false,
+                    "artifactSha256": "aaaa1111"
+                },
+                "lkgThemeRelease": {
+                    "id": "rel-lkg-1",
+                    "packageKind": "client_theme",
+                    "extensionId": "ext.theme.lkg",
+                    "version": "1.0.0",
+                    "title": "LKG Theme",
+                    "status": "active",
+                    "isLkg": true,
+                    "artifactSha256": "bbbb2222"
+                },
+                "quarantineEvents": [
+                    {
+                        "releaseId": "rel-bad-9",
+                        "extensionId": "ext.widget.bad",
+                        "packageKind": "ui_widget",
+                        "crashCount": 3,
+                        "reason": "render panic"
                     }
-                }))
-                .unwrap(),
-            ),
-            ("POST", "/v1/ui/studio/releases/rel-gen-3/revoke") => (
-                200,
-                serde_json::to_vec(&json!({"status": "revoked", "revocationEpoch": 3})).unwrap(),
-            ),
-            _ => (404, b"{}".to_vec()),
-        }
+                ],
+                "policy": {
+                    "wasmEnabled": false,
+                    "tier2DisabledReason": "Windows preview Tier 2 parked"
+                }
+            }))
+            .unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/generate") => (
+            200,
+            serde_json::to_vec(&json!({
+                "generationMode": "template",
+                "aiGenerated": false,
+                "fallbackReason": "no LLM key configured",
+                "release": {
+                    "id": "rel-gen-3",
+                    "packageKind": "client_theme",
+                    "extensionId": "ext.theme.gen",
+                    "version": "1.3.0",
+                    "title": "Generated Template Theme",
+                    "status": "draft",
+                    "artifactSha256": "cccc3333"
+                }
+            }))
+            .unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/space-proposal") => (
+            200,
+            serde_json::to_vec(&json!({
+                "readOnly": true,
+                "mutated": false,
+                "proposal": {
+                    "spaces": ["studio-sandbox"],
+                    "channels": ["#general"]
+                }
+            }))
+            .unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/releases/rel-gen-3/approve") => (
+            200,
+            serde_json::to_vec(&json!({"status": "approved"})).unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/releases/rel-gen-3/install") => (
+            200,
+            serde_json::to_vec(&json!({"status": "installed"})).unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/releases/rel-gen-3/activate") => (
+            200,
+            serde_json::to_vec(&json!({
+                "status": "active",
+                "release": {
+                    "id": "rel-gen-3",
+                    "packageKind": "client_theme",
+                    "extensionId": "ext.theme.gen",
+                    "version": "1.3.0",
+                    "title": "Generated Template Theme",
+                    "status": "active",
+                    "artifactSha256": "cccc3333"
+                }
+            }))
+            .unwrap(),
+        ),
+        ("POST", "/v1/ui/studio/releases/rel-gen-3/revoke") => (
+            200,
+            serde_json::to_vec(&json!({"status": "revoked", "revocationEpoch": 3})).unwrap(),
+        ),
+        _ => (404, b"{}".to_vec()),
     });
 
     let client = LoopbackStudioHttpClient { addr };

@@ -1,6 +1,4 @@
-use client_app_desktop::bench::{
-    BenchTracker, DesktopBenchReport, max_val, mean, percentile_95,
-};
+use client_app_desktop::bench::{BenchTracker, DesktopBenchReport, max_val, mean, percentile_95};
 use client_app_desktop::cli::{BenchMode, CliConfig, EXPERIMENTAL_BADGE_TEXT};
 use client_app_desktop::fonts::install_system_fonts;
 use client_app_desktop::state::DesktopAppState;
@@ -14,11 +12,7 @@ struct ExperimentalDesktopApp {
 }
 
 impl ExperimentalDesktopApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        cli: CliConfig,
-        process_start: Instant,
-    ) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cli: CliConfig, process_start: Instant) -> Self {
         let font_info = install_system_fonts(&cc.egui_ctx);
         let state = DesktopAppState::new(&cli, &cc.egui_ctx, font_info);
 
@@ -55,8 +49,20 @@ impl ExperimentalDesktopApp {
             frame_interval_mean_ms: mean(&self.tracker.frame_intervals_ms),
             frame_interval_p95_ms: percentile_95(&self.tracker.frame_intervals_ms),
             frame_interval_max_ms: max_val(&self.tracker.frame_intervals_ms),
-            max_visible_items: self.tracker.visible_counts.iter().copied().max().unwrap_or(0),
-            min_visible_items: self.tracker.visible_counts.iter().copied().min().unwrap_or(0),
+            max_visible_items: self
+                .tracker
+                .visible_counts
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0),
+            min_visible_items: self
+                .tracker
+                .visible_counts
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(0),
             total_virtual_height: self.state.virtualizer.total_height(),
             scroll_anchor_preserved: self.tracker.scroll_anchor_ok,
             safe_start_source: self.state.safe_start_source_label().to_string(),

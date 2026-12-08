@@ -19,11 +19,11 @@ use std::sync::{
 };
 #[cfg(feature = "allow-loopback-http")]
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "allow-loopback-http")]
 use std::time::Duration;
 #[cfg(feature = "allow-loopback-http")]
 use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_state_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -38,7 +38,10 @@ fn temp_state_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn run_headless_frame(ctx: &egui::Context, app: &mut DesktopAppState) -> (egui::FullOutput, FrameTelemetry) {
+fn run_headless_frame(
+    ctx: &egui::Context,
+    app: &mut DesktopAppState,
+) -> (egui::FullOutput, FrameTelemetry) {
     let input = RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -77,7 +80,10 @@ fn desktop_safe_start_recovers_from_malformed_and_crashed_theme() {
         ..Default::default()
     };
     let mut app = DesktopAppState::new(&cli, &ctx, LoadedFontInfo::default());
-    assert_eq!(app.safe_start_outcome.source, SafeStartSource::LastKnownGood);
+    assert_eq!(
+        app.safe_start_outcome.source,
+        SafeStartSource::LastKnownGood
+    );
     assert_eq!(app.theme.id, "builtin.light");
     assert_eq!(app.safe_start_outcome.quarantined_themes.len(), 1);
 
@@ -93,10 +99,14 @@ fn desktop_safe_start_recovers_from_malformed_and_crashed_theme() {
         r#"{"theme_id":"crashed.theme","manifest_sha256":"deadbeef","attempt_count":1,"pending":true}"#,
     )
     .unwrap();
-    let app2 = DesktopAppState::new(&CliConfig {
-        theme_dir: Some(theme_dir.clone()),
-        ..Default::default()
-    }, &ctx, LoadedFontInfo::default());
+    let app2 = DesktopAppState::new(
+        &CliConfig {
+            theme_dir: Some(theme_dir.clone()),
+            ..Default::default()
+        },
+        &ctx,
+        LoadedFontInfo::default(),
+    );
     assert!(app2.safe_start_outcome.recovered_from_crash);
     assert!(
         app2.safe_start_outcome
@@ -298,7 +308,10 @@ fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_er
     };
     let mut app1 = DesktopAppState::new(&cli1, &ctx1, LoadedFontInfo::default());
     // Must NOT optimistically start Authenticated or load offline sample data
-    assert!(matches!(app1.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(matches!(
+        app1.shell_state.auth_status,
+        AuthStatus::NeedsReauth { .. }
+    ));
     assert!(app1.chats.is_empty());
     assert!(app1.spaces.is_empty());
     assert!(app1.messages.is_empty());
@@ -309,7 +322,10 @@ fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_er
     );
 
     wait_for_live_sync(&mut app1);
-    assert!(matches!(app1.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(matches!(
+        app1.shell_state.auth_status,
+        AuthStatus::NeedsReauth { .. }
+    ));
     assert!(app1.shell_state.pending_approval.is_none());
     assert!(app1.chats.is_empty());
     assert!(app1.spaces.is_empty());
@@ -356,7 +372,10 @@ fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_er
     };
     let mut app2 = DesktopAppState::new(&cli2, &ctx2, LoadedFontInfo::default());
     wait_for_live_sync(&mut app2);
-    assert!(matches!(app2.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(matches!(
+        app2.shell_state.auth_status,
+        AuthStatus::NeedsReauth { .. }
+    ));
     assert!(app2.shell_state.pending_approval.is_none());
     assert!(app2.chats.is_empty());
     shutdown_err();
@@ -373,7 +392,10 @@ fn desktop_live_mode_does_not_show_fake_auth_or_sample_approvals_on_unauth_or_er
     let mut app3 = DesktopAppState::new(&cli3, &ctx3, LoadedFontInfo::default());
     assert!(app3.trusted_web_url.is_none());
     wait_for_live_sync(&mut app3);
-    assert!(matches!(app3.shell_state.auth_status, AuthStatus::NeedsReauth { .. }));
+    assert!(matches!(
+        app3.shell_state.auth_status,
+        AuthStatus::NeedsReauth { .. }
+    ));
     assert!(app3.shell_state.pending_approval.is_none());
     let _ = fs::remove_dir_all(&theme_dir3);
 }

@@ -55,13 +55,24 @@ impl ObserveWsSubprotocolHeader {
     /// Validates that a WebSocket URL never embeds tickets/tokens in query parameters.
     pub fn validate_ws_url(url: &str) -> Result<(), TransportError> {
         let lower = url.to_ascii_lowercase();
-        if !lower.starts_with("wss://") && !lower.starts_with("ws://127.0.0.1") && !lower.starts_with("ws://localhost") && !lower.starts_with("ws://[::1]") {
+        if !lower.starts_with("wss://")
+            && !lower.starts_with("ws://127.0.0.1")
+            && !lower.starts_with("ws://localhost")
+            && !lower.starts_with("ws://[::1]")
+        {
             return Err(TransportError::InvalidOrigin(
                 "observe WebSocket URL must use wss:// (or loopback ws:// in dev)".to_string(),
             ));
         }
         if let Some((_, query)) = lower.split_once('?') {
-            for forbidden in ["ticket=", "token=", "auth=", "authorization=", "key=", "secret="] {
+            for forbidden in [
+                "ticket=",
+                "token=",
+                "auth=",
+                "authorization=",
+                "key=",
+                "secret=",
+            ] {
                 if query.contains(forbidden) {
                     return Err(TransportError::Protocol(
                         "observe WebSocket URL must not embed credentials in query string"
@@ -311,8 +322,9 @@ impl ObserveFrameDecoder {
         }
 
         let meta_slice = &payload[4..body_offset];
-        let meta: ObserveFrameMeta = serde_json::from_slice(meta_slice)
-            .map_err(|e| TransportError::ObserveFrameError(format!("invalid frame meta JSON: {e}")))?;
+        let meta: ObserveFrameMeta = serde_json::from_slice(meta_slice).map_err(|e| {
+            TransportError::ObserveFrameError(format!("invalid frame meta JSON: {e}"))
+        })?;
 
         if meta.frame_type != "frame" {
             return Err(TransportError::ObserveFrameError(format!(

@@ -12,9 +12,8 @@ use client_runtime::{
     build_runtime_client,
 };
 use client_transport::{
-    TransportError,
     ChatSseEvent, DurableSseState, LoginRequestDto, MessagePageQuery, SendMessageRequest,
-    SseReconnectPolicy,
+    SseReconnectPolicy, TransportError,
 };
 use serde_json::json;
 use std::env;
@@ -36,10 +35,15 @@ fn main() {
     // 1. Unauthenticated probe must fail closed (HTTP 401 or authenticated=false).
     let unauth_closed = match client.get_auth_session() {
         Ok(s) => !s.authenticated,
-        Err(TransportError::HttpStatus { status: 401 | 403, .. }) => true,
+        Err(TransportError::HttpStatus {
+            status: 401 | 403, ..
+        }) => true,
         Err(other) => panic!("unexpected unauthenticated GET /v1/auth/session error: {other}"),
     };
-    assert!(unauth_closed, "expected unauthenticated session to fail closed");
+    assert!(
+        unauth_closed,
+        "expected unauthenticated session to fail closed"
+    );
 
     // 2. Real login via POST /v1/auth/session (cookie + X-CSRF-Token).
     let login = client
@@ -257,7 +261,9 @@ fn main() {
 
     let post_logout_closed = match client.get_auth_session() {
         Ok(s) => !s.authenticated,
-        Err(TransportError::HttpStatus { status: 401 | 403, .. }) => true,
+        Err(TransportError::HttpStatus {
+            status: 401 | 403, ..
+        }) => true,
         Err(other) => panic!("unexpected post-logout GET /v1/auth/session error: {other}"),
     };
     assert!(

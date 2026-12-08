@@ -6,6 +6,7 @@ pub mod dom_patch;
 pub mod html_shell;
 pub mod lifecycle;
 pub mod navigation;
+pub mod parity;
 
 pub use dom_patch::{
     MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
@@ -27,4 +28,9 @@ pub use navigation::{
     MIN_SPACE_RAIL_WIDTH_PX, MobileNavConfig, MobileNavigationState, MobilePlatform,
     SafeAreaInsets, SpaceRailPlacement, TapTargetSpec, compute_composer_geometry,
     validate_space_rail, validate_tap_target, validate_tap_targets,
+};
+pub use parity::{
+    MOBILE_PARITY_ALLOWED_WEB_ACTIONS, MobileParityAction, MobileParityDispatchOutcome,
+    MobileParityState, MobileParityTransportRequest, MobileStudioRelease, MobileStudioState,
+    MobileStudioTier, MobileWatchItem,
 };

@@ -19,9 +19,7 @@ use observe_panel::{
     TakeoverTrustedUiState, render_observe_panel,
 };
 use std::path::PathBuf;
-use workspace_links::{
-    WorkspaceDestination, WorkspaceLinksState, render_workspace_links_panel,
-};
+use workspace_links::{WorkspaceDestination, WorkspaceLinksState, render_workspace_links_panel};
 
 fn headless_input() -> RawInput {
     RawInput {
@@ -208,7 +206,9 @@ fn observe_panel_enforces_hard_off_and_wipes_texture_and_bytes_on_stale_privacy_
     let wire1 = ObserveFrameDecoder::encode_binary_frame(&meta1, &jpeg1).unwrap();
 
     // Rejected while production_hard_off == true
-    let err = state.ingest_ws_binary_frame(&ctx, "task-42", &wire1).unwrap_err();
+    let err = state
+        .ingest_ws_binary_frame(&ctx, "task-42", &wire1)
+        .unwrap_err();
     assert_eq!(err, ObservePanelError::ProductionHardOff);
     assert!(!state.has_texture());
     assert_eq!(state.frame_bytes_len(), 0);
@@ -225,7 +225,9 @@ fn observe_panel_enforces_hard_off_and_wipes_texture_and_bytes_on_stale_privacy_
 
     // 2. Enable observation for task-42 and ingest valid JPEG frame
     state.production_hard_off = false;
-    state.ingest_ws_binary_frame(&ctx, "task-42", &wire1).unwrap();
+    state
+        .ingest_ws_binary_frame(&ctx, "task-42", &wire1)
+        .unwrap();
     assert!(state.has_texture());
     assert!(state.has_color_image());
     assert_eq!(state.frame_bytes_len(), jpeg1.len());
@@ -247,7 +249,9 @@ fn observe_panel_enforces_hard_off_and_wipes_texture_and_bytes_on_stale_privacy_
     state.set_freshness(ObserveFreshness::Paused);
     let meta2 = sample_frame_meta(2, false, 1);
     let wire2 = ObserveFrameDecoder::encode_binary_frame(&meta2, &jpeg1).unwrap();
-    state.ingest_ws_binary_frame(&ctx, "task-42", &wire2).unwrap();
+    state
+        .ingest_ws_binary_frame(&ctx, "task-42", &wire2)
+        .unwrap();
     assert!(state.has_texture());
 
     let meta_blocked = sample_frame_meta(3, true, 1);
@@ -264,7 +268,9 @@ fn observe_panel_enforces_hard_off_and_wipes_texture_and_bytes_on_stale_privacy_
     state.set_freshness(ObserveFreshness::Paused);
     let meta4 = sample_frame_meta(4, false, 1);
     let wire4 = ObserveFrameDecoder::encode_binary_frame(&meta4, &jpeg1).unwrap();
-    state.ingest_ws_binary_frame(&ctx, "task-42", &wire4).unwrap();
+    state
+        .ingest_ws_binary_frame(&ctx, "task-42", &wire4)
+        .unwrap();
     assert!(state.has_texture());
 
     state.on_window_minimized(true);
@@ -275,7 +281,9 @@ fn observe_panel_enforces_hard_off_and_wipes_texture_and_bytes_on_stale_privacy_
     state.on_window_minimized(false);
     let meta5 = sample_frame_meta(5, false, 1);
     let wire5 = ObserveFrameDecoder::encode_binary_frame(&meta5, &jpeg1).unwrap();
-    state.ingest_ws_binary_frame(&ctx, "task-42", &wire5).unwrap();
+    state
+        .ingest_ws_binary_frame(&ctx, "task-42", &wire5)
+        .unwrap();
     assert!(state.has_texture());
 
     state.on_status_message(&ObserveStatusMessage {
@@ -306,7 +314,9 @@ fn observe_panel_enforces_hard_off_and_wipes_texture_and_bytes_on_stale_privacy_
     let mut meta6 = sample_frame_meta(6, false, 1);
     meta6.mime_type = "image/png".to_string();
     let wire6 = ObserveFrameDecoder::encode_binary_frame(&meta6, &huge_png).unwrap();
-    let dim_err = state.ingest_ws_binary_frame(&ctx, "task-42", &wire6).unwrap_err();
+    let dim_err = state
+        .ingest_ws_binary_frame(&ctx, "task-42", &wire6)
+        .unwrap_err();
     assert!(matches!(
         dim_err,
         ObservePanelError::InvalidImageDimensions {
@@ -404,9 +414,12 @@ fn artifact_panel_blocks_raw_html_execution_and_enforces_size_and_download_check
         validate_download_intent(&html_item, &valid_policy, None),
         Err(ArtifactDownloadError::DestinationConfirmationRequired)
     );
-    let ok_intent =
-        validate_download_intent(&html_item, &valid_policy, Some(PathBuf::from("C:/tmp/out.html")))
-            .unwrap();
+    let ok_intent = validate_download_intent(
+        &html_item,
+        &valid_policy,
+        Some(PathBuf::from("C:/tmp/out.html")),
+    )
+    .unwrap();
     assert!(ok_intent.requires_user_save_dialog);
 
     // 4. Headless UI render check

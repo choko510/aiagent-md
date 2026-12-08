@@ -114,7 +114,10 @@ impl DesktopImeController {
 }
 
 /// Extracts keyboard navigation shortcuts from `egui::Event`s.
-pub fn extract_keyboard_nav(events: &[egui::Event], composer_focused: bool) -> Vec<KeyboardNavCommand> {
+pub fn extract_keyboard_nav(
+    events: &[egui::Event],
+    composer_focused: bool,
+) -> Vec<KeyboardNavCommand> {
     let mut cmds = Vec::new();
     for event in events {
         if let egui::Event::Key {
@@ -249,7 +252,9 @@ mod tests {
 
         // 3. IME Commit("日本語") -> still suppressed within grace window (50ms).
         let out_commit = ime.process_egui_events(
-            &[egui::Event::Ime(egui::ImeEvent::Commit("日本語".to_string()))],
+            &[egui::Event::Ime(egui::ImeEvent::Commit(
+                "日本語".to_string(),
+            ))],
             1120,
         );
         assert!(out_commit.composition_ended);
@@ -291,10 +296,8 @@ mod tests {
             ]
         );
 
-        let tmp = std::env::temp_dir().join(format!(
-            "ime_clipboard_test_{}.md",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("ime_clipboard_test_{}.md", std::process::id()));
         std::fs::write(&tmp, b"# Hello").unwrap();
         let loaded = load_attachment_from_path(&tmp).unwrap();
         assert!(loaded.file_name.ends_with(".md"));

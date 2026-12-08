@@ -4,7 +4,10 @@ use client_transport::{
     DEFAULT_MAX_OBSERVE_FRAME_BYTES, ObserveClientCommand, ObserveFrameDecoder, ObserveFrameMeta,
     ObserveStatusMessage, TransportError,
 };
-use egui::{Color32, ColorImage, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, TextureOptions};
+use egui::{
+    Color32, ColorImage, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle,
+    TextureOptions,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -121,7 +124,10 @@ impl fmt::Display for ObservePanelError {
         match self {
             Self::ProductionHardOff => write!(f, "observation disabled by production_hard_off"),
             Self::SurfaceNotVisible => {
-                write!(f, "observation surface is hidden, minimized, or backgrounded")
+                write!(
+                    f,
+                    "observation surface is hidden, minimized, or backgrounded"
+                )
             }
             Self::HumanTakeoverActive => {
                 write!(f, "observation blocked while human takeover is active")
@@ -435,8 +441,7 @@ pub fn decode_frame_to_color_image(
     }
 
     let (width, height) = if image_bytes.starts_with(b"\xff\xd8\xff") {
-        parse_jpeg_dimensions(image_bytes)
-            .unwrap_or((meta.width.max(1), meta.height.max(1)))
+        parse_jpeg_dimensions(image_bytes).unwrap_or((meta.width.max(1), meta.height.max(1)))
     } else if image_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         parse_png_dimensions(image_bytes).ok_or_else(|| {
             ObservePanelError::UnsupportedOrCorruptImage("invalid PNG IHDR header".to_string())
@@ -571,24 +576,24 @@ pub fn render_observe_panel(
     } else {
         ui.horizontal(|ui| {
             if ui.button("Pause").clicked() {
-                telemetry
-                    .actions
-                    .push(ObservePanelAction::ClientCommand(ObserveClientCommand::Pause));
+                telemetry.actions.push(ObservePanelAction::ClientCommand(
+                    ObserveClientCommand::Pause,
+                ));
             }
             if ui.button("Resume").clicked() {
-                telemetry
-                    .actions
-                    .push(ObservePanelAction::ClientCommand(ObserveClientCommand::Resume));
+                telemetry.actions.push(ObservePanelAction::ClientCommand(
+                    ObserveClientCommand::Resume,
+                ));
             }
             if ui.button("Ping").clicked() {
-                telemetry
-                    .actions
-                    .push(ObservePanelAction::ClientCommand(ObserveClientCommand::Ping));
+                telemetry.actions.push(ObservePanelAction::ClientCommand(
+                    ObserveClientCommand::Ping,
+                ));
             }
             if ui.button("Close").clicked() {
-                telemetry
-                    .actions
-                    .push(ObservePanelAction::ClientCommand(ObserveClientCommand::Close));
+                telemetry.actions.push(ObservePanelAction::ClientCommand(
+                    ObserveClientCommand::Close,
+                ));
             }
         });
 

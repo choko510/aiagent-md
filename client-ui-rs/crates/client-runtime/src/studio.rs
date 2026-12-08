@@ -115,9 +115,9 @@ pub fn execute_studio_runtime_command(
         StudioRuntimeCommand::Generate(req) => Ok(StudioRuntimeOutcome::Generated(
             client.studio_generate(req)?,
         )),
-        StudioRuntimeCommand::Preview(req) => Ok(StudioRuntimeOutcome::Previewed(
-            client.studio_preview(req)?,
-        )),
+        StudioRuntimeCommand::Preview(req) => {
+            Ok(StudioRuntimeOutcome::Previewed(client.studio_preview(req)?))
+        }
         StudioRuntimeCommand::Approve {
             release_id,
             expected_artifact_sha256,

@@ -229,7 +229,9 @@ pub fn project_artifact_safely(
         };
     }
 
-    if mime_lower == "text/markdown" || name_lower.ends_with(".md") || name_lower.ends_with(".markdown")
+    if mime_lower == "text/markdown"
+        || name_lower.ends_with(".md")
+        || name_lower.ends_with(".markdown")
     {
         let (preview_text, truncated) = bounded_utf8_preview(bytes, MAX_SAFE_TEXT_PREVIEW_CHARS);
         let heading_count = preview_text
@@ -254,7 +256,9 @@ pub fn project_artifact_safely(
         };
     }
 
-    if mime_lower.starts_with("text/") || name_lower.ends_with(".txt") || name_lower.ends_with(".log")
+    if mime_lower.starts_with("text/")
+        || name_lower.ends_with(".txt")
+        || name_lower.ends_with(".log")
     {
         let (text, truncated) = bounded_utf8_preview(bytes, MAX_SAFE_TEXT_PREVIEW_CHARS);
         return ArtifactProjection::PlainText { text, truncated };
@@ -285,7 +289,8 @@ pub fn validate_download_intent(
             max_bytes: policy.max_download_bytes,
         });
     }
-    let dest = confirmed_destination.ok_or(ArtifactDownloadError::DestinationConfirmationRequired)?;
+    let dest =
+        confirmed_destination.ok_or(ArtifactDownloadError::DestinationConfirmationRequired)?;
     if dest.as_os_str().is_empty() {
         return Err(ArtifactDownloadError::DestinationConfirmationRequired);
     }
@@ -358,7 +363,10 @@ pub fn render_artifact_panel(
             telemetry.rendered_artifact_count += 1;
             let selected = state.selected_artifact_id.as_deref() == Some(item.artifact_id.as_str());
             if ui
-                .selectable_label(selected, format!("{} ({} B)", item.file_name, item.byte_length))
+                .selectable_label(
+                    selected,
+                    format!("{} ({} B)", item.file_name, item.byte_length),
+                )
                 .clicked()
             {
                 telemetry.actions.push(ArtifactPanelAction::SelectArtifact {
@@ -516,11 +524,8 @@ pub fn render_artifact_panel(
                     && ui
                         .button(format!("Confirm Save to {}", dest.display()))
                         .clicked()
-                    && let Ok(intent) = validate_download_intent(
-                        item,
-                        &state.download_policy,
-                        Some(dest.clone()),
-                    )
+                    && let Ok(intent) =
+                        validate_download_intent(item, &state.download_policy, Some(dest.clone()))
                 {
                     telemetry
                         .actions

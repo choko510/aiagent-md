@@ -1,6 +1,6 @@
-use client_core::{Action, ObserveFrameMeta as CoreObserveFrameMeta, ObserveFreshness};
 #[cfg(feature = "allow-loopback-http")]
 use client_core::zeroize_bytes;
+use client_core::{Action, ObserveFrameMeta as CoreObserveFrameMeta, ObserveFreshness};
 use client_transport::{
     DEFAULT_MAX_OBSERVE_FRAME_BYTES, ObserveFrameDecoder, ObserveFrameMeta as WireObserveFrameMeta,
     ObserveWsSubprotocolHeader, TransportError,

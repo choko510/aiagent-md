@@ -133,7 +133,8 @@ impl SecretStore for MemorySecretStore {
 /// Native OS bridge trait implemented by platform FFI layers (Windows DPAPI / Credential Manager,
 /// Android Keystore JNI bridge, iOS Keychain Swift/ObjC bridge).
 pub trait PlatformSecretBridge: Send + Sync {
-    fn read_secret(&self, service: &str, key: &str) -> Result<Option<SecretString>, TransportError>;
+    fn read_secret(&self, service: &str, key: &str)
+    -> Result<Option<SecretString>, TransportError>;
     fn write_secret(
         &self,
         service: &str,
@@ -217,7 +218,8 @@ impl fmt::Debug for WindowsCredentialStoreAdapter {
 impl SecretStore for WindowsCredentialStoreAdapter {
     fn get(&self, key: &str) -> Result<Option<SecretString>, TransportError> {
         validate_secret_key(key)?;
-        self.require_bridge()?.read_secret(&self.policy.service_name, key)
+        self.require_bridge()?
+            .read_secret(&self.policy.service_name, key)
     }
 
     fn set(&self, key: &str, value: &SecretString) -> Result<(), TransportError> {
@@ -314,7 +316,8 @@ impl fmt::Debug for AndroidKeystoreAdapter {
 impl SecretStore for AndroidKeystoreAdapter {
     fn get(&self, key: &str) -> Result<Option<SecretString>, TransportError> {
         validate_secret_key(key)?;
-        self.require_bridge()?.read_secret(&self.policy.key_alias, key)
+        self.require_bridge()?
+            .read_secret(&self.policy.key_alias, key)
     }
 
     fn set(&self, key: &str, value: &SecretString) -> Result<(), TransportError> {
@@ -393,7 +396,8 @@ impl IosKeychainAdapter {
     fn require_bridge(&self) -> Result<&dyn PlatformSecretBridge, TransportError> {
         self.bridge.as_deref().ok_or_else(|| {
             TransportError::SecretStoreError(
-                "iOS Keychain bridge is not attached (plaintext UserDefaults fallback forbidden)".to_string(),
+                "iOS Keychain bridge is not attached (plaintext UserDefaults fallback forbidden)"
+                    .to_string(),
             )
         })
     }

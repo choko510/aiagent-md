@@ -14,7 +14,9 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use crate::auth::{AuthCredentials, ProductClientConfig, ProductOrigin, RedirectPolicy, SecretString};
+use crate::auth::{
+    AuthCredentials, ProductClientConfig, ProductOrigin, RedirectPolicy, SecretString,
+};
 use crate::dto::{
     ActivityResponseDto, ApprovalDecisionRequest, ApprovalDecisionResponse, AttachmentChunkAckDto,
     AttachmentUploadCompleteResponse, AttachmentUploadInitRequest, AttachmentUploadInitResponse,
@@ -37,7 +39,10 @@ use crate::sha256::sha256_hex;
 use crate::sse_client::{DurableSseState, ProductSseStream};
 use reqwest::Method;
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, ORIGIN, SET_COOKIE};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, ORIGIN,
+    SET_COOKIE,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -167,9 +172,10 @@ impl ProductClient {
 
     pub fn set_credentials(&self, creds: AuthCredentials) -> Result<(), TransportError> {
         {
-            let mut guard = self.credentials.write().map_err(|_| {
-                TransportError::Protocol("credentials lock poisoned".to_string())
-            })?;
+            let mut guard = self
+                .credentials
+                .write()
+                .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
             *guard = creds;
         }
         self.persist_current_credentials()
@@ -193,16 +199,18 @@ impl ProductClient {
         };
         if let Some(cookie) = store.get(SECRET_KEY_SESSION_COOKIE)? {
             let csrf_token = store.get(SECRET_KEY_CSRF_TOKEN)?;
-            let mut guard = self.credentials.write().map_err(|_| {
-                TransportError::Protocol("credentials lock poisoned".to_string())
-            })?;
+            let mut guard = self
+                .credentials
+                .write()
+                .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
             *guard = AuthCredentials::SessionCookie { cookie, csrf_token };
             return Ok(true);
         }
         if let Some(bearer) = store.get(SECRET_KEY_BEARER_TOKEN)? {
-            let mut guard = self.credentials.write().map_err(|_| {
-                TransportError::Protocol("credentials lock poisoned".to_string())
-            })?;
+            let mut guard = self
+                .credentials
+                .write()
+                .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
             *guard = AuthCredentials::Bearer(bearer);
             return Ok(true);
         }
@@ -213,9 +221,10 @@ impl ProductClient {
         let Some(ref store) = self.secret_store else {
             return Ok(());
         };
-        let guard = self.credentials.read().map_err(|_| {
-            TransportError::Protocol("credentials lock poisoned".to_string())
-        })?;
+        let guard = self
+            .credentials
+            .read()
+            .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
         match &*guard {
             AuthCredentials::None => {
                 let _ = store.delete(SECRET_KEY_SESSION_COOKIE);
@@ -259,14 +268,8 @@ impl ProductClient {
         endpoint: &str,
         req: &LoginRequestDto,
     ) -> Result<AuthSessionDto, TransportError> {
-        let (headers, body) = self.send_json_raw(
-            Method::POST,
-            endpoint,
-            Some(req),
-            None,
-            "auth.login",
-            false,
-        )?;
+        let (headers, body) =
+            self.send_json_raw(Method::POST, endpoint, Some(req), None, "auth.login", false)?;
         let session: AuthSessionDto = serde_json::from_slice(&body)
             .map_err(|e| TransportError::Parse(redact_secret_text(&e.to_string())))?;
 
@@ -309,9 +312,10 @@ impl ProductClient {
         }
         let secret = SecretString::new(csrf.trim())?;
         {
-            let mut guard = self.credentials.write().map_err(|_| {
-                TransportError::Protocol("credentials lock poisoned".to_string())
-            })?;
+            let mut guard = self
+                .credentials
+                .write()
+                .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
             if let AuthCredentials::SessionCookie { csrf_token, .. } = &mut *guard {
                 *csrf_token = Some(secret);
             }
@@ -334,7 +338,8 @@ impl ProductClient {
         &self,
         req: &CreatePersonalChatRequest,
     ) -> Result<PersonalChatDto, TransportError> {
-        let env: PersonalChatEnvelope = self.post_json("/v1/ui/chats", req, None, "chats.create", false)?;
+        let env: PersonalChatEnvelope =
+            self.post_json("/v1/ui/chats", req, None, "chats.create", false)?;
         Ok(env.chat)
     }
 
@@ -446,8 +451,13 @@ impl ProductClient {
         &self,
         req: &CreateChannelRequest,
     ) -> Result<ChannelDto, TransportError> {
-        let env: ChannelEnvelope =
-            self.post_json("/v1/channels", req, None, "channels.create_standalone", false)?;
+        let env: ChannelEnvelope = self.post_json(
+            "/v1/channels",
+            req,
+            None,
+            "channels.create_standalone",
+            false,
+        )?;
         Ok(env.channel)
     }
 
@@ -861,7 +871,10 @@ impl ProductClient {
 
     /// Authorized download with strict size cap (`max_download_bytes`).
     /// `GET /v1/artifacts/generated/{artifact_id}/download`
-    pub fn download_artifact(&self, artifact_id: &str) -> Result<DownloadedArtifact, TransportError> {
+    pub fn download_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Result<DownloadedArtifact, TransportError> {
         validate_path_id(artifact_id, "artifact_id")?;
         let endpoint = format!("/v1/artifacts/generated/{artifact_id}/download");
         validate_product_endpoint_path(&endpoint)?;
@@ -903,7 +916,13 @@ impl ProductClient {
         &self,
         req: &StudioGenerateRequest,
     ) -> Result<StudioGenerateResponse, TransportError> {
-        self.post_json("/v1/ui/studio/generate", req, None, "studio.generate", false)
+        self.post_json(
+            "/v1/ui/studio/generate",
+            req,
+            None,
+            "studio.generate",
+            false,
+        )
     }
 
     /// `POST /v1/ui/studio/space-proposal` (read-only LLM Studio preview)
@@ -1049,7 +1068,10 @@ impl ProductClient {
             });
         }
 
-        if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        if let Some(ct) = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
             && !ct.to_ascii_lowercase().contains("text/event-stream")
         {
             return Err(TransportError::Protocol(format!(
@@ -1187,8 +1209,9 @@ impl ProductClient {
         if is_mutation {
             headers.insert(
                 ORIGIN,
-                HeaderValue::from_str(self.config.origin.origin())
-                    .map_err(|_| TransportError::InvalidOrigin("invalid Origin header".to_string()))?,
+                HeaderValue::from_str(self.config.origin.origin()).map_err(|_| {
+                    TransportError::InvalidOrigin("invalid Origin header".to_string())
+                })?,
             );
         }
 
@@ -1209,9 +1232,10 @@ impl ProductClient {
             );
         }
 
-        let creds = self.credentials.read().map_err(|_| {
-            TransportError::Protocol("credentials lock poisoned".to_string())
-        })?;
+        let creds = self
+            .credentials
+            .read()
+            .map_err(|_| TransportError::Protocol("credentials lock poisoned".to_string()))?;
         match &*creds {
             AuthCredentials::None => {}
             AuthCredentials::Bearer(tok) => {
@@ -1318,7 +1342,9 @@ fn map_reqwest_error(
     TransportError::Io(msg)
 }
 
-fn find_redirect_blocked_error<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a RedirectBlockedError> {
+fn find_redirect_blocked_error<'a>(
+    err: &'a (dyn StdError + 'static),
+) -> Option<&'a RedirectBlockedError> {
     let mut current: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(e) = current {
         if let Some(redir) = e.downcast_ref::<RedirectBlockedError>() {

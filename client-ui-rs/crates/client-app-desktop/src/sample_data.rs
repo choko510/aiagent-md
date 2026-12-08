@@ -326,7 +326,9 @@ pub fn generate_stress_messages(count: usize) -> Vec<MessageDto> {
         let content = if bucket < 25 {
             format!("金沢駅周辺の雪道状況と駐車場の空き予定を整理して (#{i})。")
         } else if bucket < 40 {
-            format!("Verify variable-height prefix-sum cache invalidation on viewport resize (#{i}).")
+            format!(
+                "Verify variable-height prefix-sum cache invalidation on viewport resize (#{i})."
+            )
         } else if bucket < 65 {
             format!(
                 "### 北陸ドライブ検討メモ #{i}\n- 予防的通行止めの確認\n- 立体駐車場の高さ制限 (`1.55m` / `2.1m`)\n- GUI 異常時も独立停止可能"
