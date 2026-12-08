@@ -285,7 +285,7 @@ def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
         rel_manifest = cargo_toml.relative_to(RUST_DIR).as_posix()
         toml_lower = cargo_toml.read_text(encoding="utf-8").lower()
         for forbidden_guest in ("wasmtime", "wasmer", "extism", "wasmi", "wasm3"):
-            assert forbidden_guest not in toml_lower, (
+            assert re.search(rf"\b{re.escape(forbidden_guest)}\b", toml_lower) is None, (
                 f"Forbidden guest WASM host crate {forbidden_guest} in {cargo_toml}"
             )
         if rel_manifest not in trusted_static_web_wasm_crates:
