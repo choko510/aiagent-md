@@ -9,6 +9,9 @@ members = [
     "crates/client-transport",
     "crates/client-app-desktop",
     "crates/client-app-web",
+    "crates/client-mobile-shell",
+    "crates/client-app-android",
+    "crates/client-app-ios",
 ]
 
 [workspace.package]
