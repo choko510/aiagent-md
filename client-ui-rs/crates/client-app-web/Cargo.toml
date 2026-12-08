@@ -1,0 +1,39 @@
+[package]
+name = "client-app-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-React Rust/WASM DOM application for Spaces V8 sharing client-core, client-view-model, client-theme, client-ui-model, and client-transport."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+client-core = { path = "../client-core" }
+client-theme = { path = "../client-theme" }
+client-transport = { path = "../client-transport" }
+client-ui-model = { path = "../client-ui-model" }
+client-view-model = { path = "../client-view-model" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "CompositionEvent",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "KeyboardEvent",
+    "Location",
+    "MouseEvent",
+    "Node",
+    "Performance",
+    "VisibilityState",
+    "Window",
+] }

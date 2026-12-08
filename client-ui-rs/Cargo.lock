@@ -570,6 +570,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "client-app-web"
+version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-theme",
+ "client-transport",
+ "client-ui-model",
+ "client-view-model",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "client-core"
 version = "0.1.0"
 dependencies = [
