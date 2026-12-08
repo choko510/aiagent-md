@@ -405,7 +405,7 @@ def test_r6a_a01_a02_memory_extraction_worker_persists_canonical_memory_records_
 
         # R7-01: Runs under least-privilege aiagent_model_gateway role (gw_db), NEVER owner_db!
         worker = MemoryExtractionWorker(
-            gw_db, worker_id="w-extract-1", complete_fn=_llm_extract, ingest_put_fn=_ingest_put
+            gw_db, worker_id="w-extract-1", complete_fn=_llm_extract, ingest_put_fn=_ingest_put, key_ring=ring
         )
         saved = 0
         for _ in range(10):
