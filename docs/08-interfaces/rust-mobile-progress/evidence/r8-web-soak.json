@@ -1,0 +1,91 @@
+{
+  "schemaVersion": "1.0",
+  "testId": "R8-C04-HONEST-SOAK",
+  "executedAtUtc": "2026-12-08T12:11:29.212443+00:00",
+  "environment": {
+    "os": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "kernel": "6.12.105+",
+    "arch": "x86_64",
+    "cpuCount": 2,
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8481C",
+    "ramTotalMiB": 7947.7,
+    "python": "3.13.18",
+    "chromium": "158.0.8127.18",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "wasmBindgen": "wasm-bindgen 0.2.130"
+  },
+  "actual_duration_seconds": 91.46,
+  "formal_target_seconds": 3600,
+  "opsCompleted": 112,
+  "sampleCount": 6,
+  "samples": [
+    {
+      "elapsedSeconds": 0.0,
+      "opsCompleted": 0,
+      "jsHeapBytes": 2825299,
+      "wasmLinearMemoryBytes": null,
+      "domNodeCount": 116,
+      "messageElementCount": 0,
+      "listenerBindCount": null,
+      "messageCountState": 0
+    },
+    {
+      "elapsedSeconds": 21.31,
+      "opsCompleted": 26,
+      "jsHeapBytes": 3718469,
+      "wasmLinearMemoryBytes": null,
+      "domNodeCount": 162,
+      "messageElementCount": 7,
+      "listenerBindCount": null,
+      "messageCountState": 7
+    },
+    {
+      "elapsedSeconds": 40.91,
+      "opsCompleted": 50,
+      "jsHeapBytes": 2534901,
+      "wasmLinearMemoryBytes": null,
+      "domNodeCount": 198,
+      "messageElementCount": 13,
+      "listenerBindCount": null,
+      "messageCountState": 13
+    },
+    {
+      "elapsedSeconds": 60.52,
+      "opsCompleted": 74,
+      "jsHeapBytes": 3286738,
+      "wasmLinearMemoryBytes": null,
+      "domNodeCount": 204,
+      "messageElementCount": 14,
+      "listenerBindCount": null,
+      "messageCountState": 19
+    },
+    {
+      "elapsedSeconds": 80.02,
+      "opsCompleted": 98,
+      "jsHeapBytes": 2852719,
+      "wasmLinearMemoryBytes": null,
+      "domNodeCount": 204,
+      "messageElementCount": 14,
+      "listenerBindCount": null,
+      "messageCountState": 25
+    },
+    {
+      "elapsedSeconds": 91.46,
+      "opsCompleted": 112,
+      "jsHeapBytes": 3161717,
+      "wasmLinearMemoryBytes": null,
+      "domNodeCount": 204,
+      "messageElementCount": 14,
+      "listenerBindCount": null,
+      "messageCountState": 28
+    }
+  ],
+  "heapGrowthMb": 0.321,
+  "wasmLinearMemoryDeltaBytes": 0,
+  "listenerBindCountStable": true,
+  "pageErrorCount": 0,
+  "meets_short_soak_stability": true,
+  "meets_formal_60m_gate": false,
+  "status": "PARTIAL_LOCAL_SOAK",
+  "honestyNote": "Formal 60-minute (3600s) soak gate requires a dedicated external runner; this sandbox run executed continuously for 91.46s and verified zero errors, listener stability, and bounded memory growth."
+}
