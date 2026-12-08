@@ -512,14 +512,14 @@ class MemoryIndexWorker:
 
 
 class MemoryExtractionWorker:
-    """Consumes durable 'memory_extract' queue jobs under least-privilege aiagent_model_gateway role (R7-01/R7-02)."""
+    """Consumes durable 'memory_extract' queue jobs under least-privilege aiagent_model_gateway role (R7-01/R9-04)."""
 
     def __init__(
         self,
         db: Database,
         *,
         worker_id: str = "mem0-extractor",
-        complete_fn: Callable[[str, str], str] | None = None,
+        complete_fn: Callable[..., str] | None = None,
         ingest_put_fn: Callable[[str, str, str, str, str, str], str] | None = None,
         poll_interval_s: float = 1.0,
     ) -> None:
@@ -529,6 +529,72 @@ class MemoryExtractionWorker:
         self.ingest_put_fn = ingest_put_fn
         self.poll_interval_s = max(0.1, float(poll_interval_s))
 
+    def _invoke_complete(
+        self,
+        system_prompt: str,
+        conversation_text: str,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        workspace_id: str,
+        task_id: str,
+        run_id: str,
+        source_revision: int,
+    ) -> str:
+        import inspect
+
+        assert self.complete_fn is not None
+        try:
+            sig = inspect.signature(self.complete_fn)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or "tenant_id" in params
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return self.complete_fn(
+                system_prompt,
+                conversation_text,
+                tenant_id=tenant_id,
+                owner_user_id=owner_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                run_id=run_id,
+                source_revision=source_revision,
+            )
+        return self.complete_fn(system_prompt, conversation_text)
+
+    def _record_exec_state(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        run_id: str,
+        source_revision: int,
+        action: str,
+        facts_json: Any = None,
+        attempt_id: str | None = None,
+        cost_micro_usd: int | None = None,
+    ) -> bool:
+        from psycopg.types.json import Jsonb as _Jsonb
+
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT agent.memory_extract_record_execution_state("
+                "%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s::jsonb, %s::uuid, %s) AS ok",
+                (
+                    tenant_id,
+                    task_id,
+                    run_id,
+                    source_revision,
+                    self.worker_id,
+                    action,
+                    _Jsonb(facts_json) if facts_json is not None else None,
+                    attempt_id,
+                    cost_micro_usd,
+                ),
+            ).fetchone()
+            return bool(row and row["ok"])
+
     def run_once(self) -> int:
         from aiagent_core.queue import QueuePort
         from aiagent_domain import uuid7
@@ -536,8 +602,11 @@ class MemoryExtractionWorker:
         from aiagent_memory.managed_mem0 import (
             ManagedMem0Extractor,
             MemoryPolicyMode,
-            extract_from_conversation_via_gateway,
+            load_pinned_mem0_prompts,
+            normalize_mem0_raw_output,
         )
+
+        from .model_gateway import BackgroundExtractionUnknownError
 
         if not config.memory_extraction_availability_decision(profile=config.profile())[0]:
             return 0
@@ -594,21 +663,124 @@ class MemoryExtractionWorker:
                 q.ack(job, "SKIP_AUTOSAVE_DISABLED")
                 return 0
             src_rev = max(1, int(src["goal_revision"]))
+
+            # R9-04: Acquire durable execution state BEFORE any LLM call
+            with self.db.tx() as c:
+                acq = c.execute(
+                    "SELECT decision, facts_json, restore_incarnation"
+                    " FROM agent.memory_extract_acquire_execution("
+                    "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s)",
+                    (tenant_id, owner_id, ws_id, task_id, run_id, src_rev, expected_inc, self.worker_id, 120),
+                ).fetchone()
+            if acq is None:
+                q.nack(job, "ACQUIRE_FAILED", retryable=True)
+                return 0
+            decision = str(acq["decision"])
+            cur_inc = int(acq["restore_incarnation"])
+
+            if decision in (
+                "SKIP_COMPLETED",
+                "DENIED_SCOPE",
+                "DENIED_CONSENT",
+                "STALE_REVISION",
+                "STALE_INCARNATION",
+                "PARK_UNKNOWN",
+            ):
+                q.ack(job, decision)
+                return 0
+            if decision == "BUSY_IN_FLIGHT":
+                q.nack(job, "BUSY_IN_FLIGHT", retryable=True)
+                return 0
+
+            normalized_facts: list[dict[str, Any]]
+            if decision == "REUSE_EXTRACTED":
+                raw_saved = acq["facts_json"]
+                normalized_facts = list(raw_saved) if isinstance(raw_saved, list) else []
+            elif decision == "PROCEED":
+                prompts = load_pinned_mem0_prompts(enabled=True)
+                system_prompt = prompts["user_extraction"]
+                try:
+                    raw_output = self._invoke_complete(
+                        system_prompt,
+                        conversation_text,
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        workspace_id=ws_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                    )
+                except BackgroundExtractionUnknownError as unk:
+                    self._record_exec_state(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        action="UNKNOWN",
+                        attempt_id=unk.attempt_id,
+                    )
+                    q.ack(job, "PARK_UNKNOWN")
+                    return 0
+                except Exception:
+                    self._record_exec_state(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        source_revision=src_rev,
+                        action="RELEASE",
+                    )
+                    raise
+                normalized_facts = normalize_mem0_raw_output(raw_output)
+                meta = getattr(getattr(self.complete_fn, "__self__", None), "_last_background_extraction_meta", None)
+                meta_dict = meta if isinstance(meta, dict) else {}
+                self._record_exec_state(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    source_revision=src_rev,
+                    action="EXTRACTED",
+                    facts_json=normalized_facts,
+                    attempt_id=meta_dict.get("attempt_id"),
+                    cost_micro_usd=meta_dict.get("cost_micro_usd"),
+                )
+            else:
+                q.nack(job, f"UNEXPECTED_DECISION:{decision}", retryable=True)
+                return 0
+
+            # Re-verify consent, latest revision, and restore_incarnation BEFORE canonical commit
+            with self.db.conn() as c:
+                recheck = c.execute(
+                    "SELECT goal_revision, consent_ok, restore_incarnation"
+                    " FROM agent.memory_extract_fetch_run_context(%s::uuid, %s::uuid, %s::uuid, %s::uuid)",
+                    (tenant_id, owner_id, task_id, run_id),
+                ).fetchone()
+            if (
+                recheck is None
+                or not bool(recheck["consent_ok"])
+                or max(1, int(recheck["goal_revision"])) != src_rev
+                or int(recheck["restore_incarnation"]) != cur_inc
+                or (expected_inc > 0 and int(recheck["restore_incarnation"]) != expected_inc)
+            ):
+                q.ack(job, "STALE_OR_REVOKED_BEFORE_COMMIT")
+                return 0
+
             ext = ManagedMem0Extractor(mode=MemoryPolicyMode.CONSENTED_AUTOSAVE)
-            cands = extract_from_conversation_via_gateway(
-                extractor=ext,
-                conversation_text=conversation_text,
-                model_gateway_complete=self.complete_fn,
-                tenant_id=tenant_id,
-                owner_user_id=owner_id,
-                workspace_id=ws_id,
-                scope=FeedbackScope.USER,
-                scope_id=owner_id,
-                source_ref=task_id,
-                source_revision=src_rev,
-                server_verified_consent=True,
-                server_verified_trusted_source=True,
-                existing_entries={},
+            cands = (
+                ext.extract_candidates(
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_id,
+                    workspace_id=ws_id,
+                    scope=FeedbackScope.USER,
+                    scope_id=owner_id,
+                    source_ref=task_id,
+                    source_revision=src_rev,
+                    consent_granted=True,
+                    trusted_source=True,
+                    raw_facts=normalized_facts,
+                    existing_entries={},
+                )
+                if normalized_facts
+                else []
             )
             saved_count = 0
             if cands and self.ingest_put_fn is not None:
@@ -654,6 +826,13 @@ class MemoryExtractionWorker:
                         ).fetchone()
                     if row is not None and bool(row["created"]):
                         saved_count += 1
+            self._record_exec_state(
+                tenant_id=tenant_id,
+                task_id=task_id,
+                run_id=run_id,
+                source_revision=src_rev,
+                action="COMPLETED",
+            )
             q.ack(job, f"EXTRACTED:{saved_count}")
             return saved_count
         except Exception as exc:

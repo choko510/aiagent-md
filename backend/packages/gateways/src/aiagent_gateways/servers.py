@@ -180,7 +180,7 @@ def build_model_server(
             task_id=str(body["taskId"]) if body.get("taskId") else None,
         )
 
-    srv.register("memory.semantic.retrieve", memory_semantic_retrieve, {"api"})
+    srv.register("memory.semantic.retrieve", memory_semantic_retrieve, {"api", "runtime"})
     if ingest is not None:
         srv.register("memory.artifact.put", ingest_handler(ingest), {"api"}, streaming=False)
     return srv
@@ -1045,6 +1045,38 @@ def build_providers_ready_check(
     return providers_ready
 
 
+def build_memory_extraction_worker(
+    db: Database,
+    gw: ModelGateway,
+    ingest: MemoryIngest,
+    *,
+    worker_id: str = "mem0-extract",
+) -> Any:
+    """Composition-root factory wiring MemoryExtractionWorker with real ModelGateway + MemoryIngest (P1-01)."""
+    from datetime import UTC, datetime
+
+    from .memory_indexer import MemoryExtractionWorker
+
+    def _ingest_put_canonical(tid: str, oid: str, wid: str, task_id: str, text: str, loc: str) -> str:
+        return ingest.put_source(
+            tenant_id=tid,
+            owner_id=oid,
+            workspace_id=wid,
+            task_id=task_id,
+            source_ref=task_id,
+            locator_ref=loc,
+            observed_at=datetime.now(UTC).isoformat(),
+            body=text.encode("utf-8"),
+        )
+
+    return MemoryExtractionWorker(
+        db,
+        worker_id=worker_id,
+        complete_fn=gw.complete_background_extraction_sync,
+        ingest_put_fn=_ingest_put_canonical,
+    )
+
+
 def main_model() -> None:
     setup("model_gateway")
     config.require_isolation("model_gateway")
@@ -1246,35 +1278,3 @@ def main_tool() -> None:
 
 if __name__ == "__main__":
     {"model": main_model, "tool": main_tool}[sys.argv[1]]()
-
-
-def build_memory_extraction_worker(
-    db: Database,
-    gw: ModelGateway,
-    ingest: MemoryIngest,
-    *,
-    worker_id: str = "mem0-extract",
-) -> Any:
-    """Composition-root factory wiring MemoryExtractionWorker with real ModelGateway + MemoryIngest (P1-01)."""
-    from datetime import UTC, datetime
-
-    from .memory_indexer import MemoryExtractionWorker
-
-    def _ingest_put_canonical(tid: str, oid: str, wid: str, task_id: str, text: str, loc: str) -> str:
-        return ingest.put_source(
-            tenant_id=tid,
-            owner_id=oid,
-            workspace_id=wid,
-            task_id=task_id,
-            source_ref=task_id,
-            locator_ref=loc,
-            observed_at=datetime.now(UTC).isoformat(),
-            body=text.encode("utf-8"),
-        )
-
-    return MemoryExtractionWorker(
-        db,
-        worker_id=worker_id,
-        complete_fn=gw.complete_background_extraction_sync,
-        ingest_put_fn=_ingest_put_canonical,
-    )

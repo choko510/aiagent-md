@@ -570,6 +570,29 @@ def build_completion_router(
 
     @router.post("/v1/memory/managed/retrieve")
     async def managed_memory_retrieve(body: ManagedMemoryRetrieveIn, sc: S) -> dict[str, Any]:
+        endpoint = os.environ.get("AIAGENT_MODEL_GATEWAY_ENDPOINT")
+        rpc_key = config.secret("AIAGENT_API_MODEL_RPC_KEY", required=False)
+        if endpoint and rpc_key is not None:
+            from aiagent_core.rpc import RpcClient
+
+            client = RpcClient(endpoint, "api", bytes.fromhex(rpc_key.reveal()))
+            res = await client.call(
+                "memory.semantic.retrieve",
+                {
+                    "tenantId": str(sc.tenant_id),
+                    "ownerUserId": str(sc.user_id),
+                    "workspaceId": str(sc.workspace_id),
+                    "query": body.query,
+                    "topK": body.top_k,
+                },
+            )
+            return {
+                "authority": "canonical_memory",
+                "usedKeywordFallback": bool(res.get("usedKeywordFallback", False)),
+                "retrievalMode": str(res.get("retrievalMode") or "pgvector_semantic"),
+                "reason": str(res.get("reason") or "OK"),
+                "items": list(res.get("items") or []),
+            }
         with get_db().tx(tenant=sc.tenant_id) as conn:
             resolved = PostgresFeedbackLearningStore(conn).resolve_deterministic(
                 tenant_id=str(sc.tenant_id),
@@ -599,6 +622,7 @@ def build_completion_router(
             max_tokens=body.max_tokens,
         )
         return {
+            "authority": "feedback_learning_fallback",
             "usedKeywordFallback": fallback,
             "retrievalMode": "keyword_fallback" if fallback else "pgvector_semantic",
             "items": [

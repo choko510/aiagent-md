@@ -847,10 +847,13 @@ class ResourceGovernor:
             self._last_oom_total = ev.oom
             self._last_oom_kill_total = ev.oom_kill
 
-        if snap.cgroup.available and snap.cgroup.memory_current_bytes is not None:
-            denom = snap.cgroup.memory_max_bytes or (self.profile.effective_budget_mib * 1024 * 1024)
-            if denom > 0:
-                return snap.cgroup.memory_current_bytes / denom, oom_triggered
+        if (
+            snap.cgroup.available
+            and snap.cgroup.memory_current_bytes is not None
+            and snap.cgroup.memory_max_bytes is not None
+            and snap.cgroup.memory_max_bytes > 0
+        ):
+            return snap.cgroup.memory_current_bytes / snap.cgroup.memory_max_bytes, oom_triggered
 
         if snap.host_mem_total_bytes and snap.host_mem_available_bytes is not None:
             used = max(0, snap.host_mem_total_bytes - snap.host_mem_available_bytes)
