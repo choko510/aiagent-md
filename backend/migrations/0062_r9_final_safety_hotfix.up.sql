@@ -462,6 +462,7 @@ DECLARE
   v_mem_spent bigint := 0;
   v_tenant_spent bigint := 0;
   v_open_reserved bigint := 0;
+  v_settled_unanchored bigint := 0;
   v_req bigint := greatest(0, coalesce(p_reserve_micro_usd, 0));
 BEGIN
   IF p_purpose NOT IN ('memory_extract', 'memory_search') THEN
@@ -515,13 +516,21 @@ BEGIN
      AND r.status IN ('RESERVED', 'UNKNOWN')
      AND r.created_at >= date_trunc('day', now());
 
+  -- Also include SETTLED owner-level (task_id IS NULL) background reservations not written to cost_usage_records
+  SELECT COALESCE(SUM(COALESCE(r.settled_micro_usd, r.reserved_micro_usd)), 0) INTO v_settled_unanchored
+    FROM agent.background_cost_reservations r
+   WHERE r.tenant_id = p_tenant
+     AND r.status = 'SETTLED'
+     AND r.task_id IS NULL
+     AND r.created_at >= date_trunc('day', now());
+
   IF p_memory_daily_limit_micro_usd IS NOT NULL THEN
     SELECT COALESCE(SUM(c.estimated_cost_micro_usd), 0) INTO v_mem_spent
       FROM agent.cost_usage_records c
      WHERE c.tenant_id = p_tenant
        AND c.metering_kind_code IN ('model_memory_extract_tokens', 'model_embed_tokens', 'model_memory_search_tokens')
        AND c.measured_at >= date_trunc('day', now());
-    IF v_mem_spent + v_open_reserved + v_req > p_memory_daily_limit_micro_usd THEN
+    IF v_mem_spent + v_settled_unanchored + v_open_reserved + v_req > p_memory_daily_limit_micro_usd THEN
       RETURN QUERY SELECT 'DENIED'::text, v_goal_id, 'MEMORY_BUDGET_EXHAUSTED'::text;
       RETURN;
     END IF;
@@ -532,7 +541,7 @@ BEGIN
       FROM agent.cost_usage_records c
      WHERE c.tenant_id = p_tenant
        AND c.measured_at >= date_trunc('day', now());
-    IF v_tenant_spent + v_open_reserved + v_req > p_tenant_daily_limit_micro_usd THEN
+    IF v_tenant_spent + v_settled_unanchored + v_open_reserved + v_req > p_tenant_daily_limit_micro_usd THEN
       RETURN QUERY SELECT 'DENIED'::text, v_goal_id, 'DAILY_COST_LIMIT_EXCEEDED'::text;
       RETURN;
     END IF;

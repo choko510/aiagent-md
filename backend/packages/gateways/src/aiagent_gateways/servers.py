@@ -178,6 +178,7 @@ def build_model_server(
             query=str(body["query"]),
             top_k=int(body.get("topK", 5)),
             task_id=str(body["taskId"]) if body.get("taskId") else None,
+            billing_task_id=str(body["billingTaskId"]) if body.get("billingTaskId") else None,
         )
 
     srv.register("memory.semantic.retrieve", memory_semantic_retrieve, {"api", "runtime"})
@@ -1069,7 +1070,7 @@ def build_memory_extraction_worker(
             body=text.encode("utf-8"),
         )
 
-    ring = getattr(ingest, "keys", None) or getattr(gw, "context_key", None)
+    ring = getattr(ingest, "ring", None) or getattr(gw, "context_key", None)
     return MemoryExtractionWorker(
         db,
         worker_id=worker_id,

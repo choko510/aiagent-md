@@ -2734,6 +2734,7 @@ class ModelGateway:
         query: str,
         top_k: int = 5,
         task_id: str | None = None,
+        billing_task_id: str | None = None,
     ) -> dict[str, Any]:
         """Owner-scoped pgvector semantic retrieval with canonical DB re-authorization, atomic cost enforcement, decryption hydration, and keyword fallback."""
         from aiagent_context.models import forbid_secrets as _forbid_secrets
@@ -2815,6 +2816,7 @@ class ModelGateway:
                     "items": items,
                 }
 
+        budget_task_id = billing_task_id or task_id
         est_embed_tokens = max(1, len(query) // 4 + 1)
         est_embed_cost = (embed_rate.estimate_micro_usd(est_embed_tokens, 0) or 0) if embed_rate is not None else 0
         search_res_id = str(uuid7())
@@ -2825,7 +2827,7 @@ class ModelGateway:
             reservation_id=search_res_id,
             owner_user_id=owner_user_id,
             workspace_id=workspace_id,
-            task_id=task_id,
+            task_id=budget_task_id,
             run_id=None,
             purpose="memory_search",
             reserve_micro_usd=est_embed_cost,
@@ -2911,7 +2913,7 @@ class ModelGateway:
                     actual_micro_usd=actual_embed_cost,
                 )
                 search_cost_reserved = False
-            if task_id:
+            if budget_task_id:
                 with self.db.tx() as c:
                     c.execute(
                         "INSERT INTO agent.cost_usage_records(tenant_id, id, task_id, run_id, usage_key,"
@@ -2922,7 +2924,7 @@ class ModelGateway:
                         (
                             tenant_id,
                             uuid7(),
-                            task_id,
+                            budget_task_id,
                             f"bg_search:{search_res_id}",
                             quality,
                             provider_name,
@@ -2999,7 +3001,7 @@ class ModelGateway:
                     action="UNKNOWN" if embed_sent else "RELEASE",
                 )
                 search_cost_reserved = False
-                if embed_sent and task_id:
+                if embed_sent and budget_task_id:
                     with self.db.tx() as c:
                         c.execute(
                             "INSERT INTO agent.cost_usage_records(tenant_id, id, task_id, run_id, usage_key,"
@@ -3007,7 +3009,14 @@ class ModelGateway:
                             " output_units, estimated_cost_micro_usd)"
                             " VALUES (%s::uuid, %s::uuid, %s::uuid, NULL, %s, 'model_memory_search_tokens',"
                             " 'UNKNOWN', %s, %s, NULL, NULL, NULL) ON CONFLICT DO NOTHING",
-                            (tenant_id, uuid7(), task_id, f"bg_search:{search_res_id}", provider_name, search_res_id),
+                            (
+                                tenant_id,
+                                uuid7(),
+                                budget_task_id,
+                                f"bg_search:{search_res_id}",
+                                provider_name,
+                                search_res_id,
+                            ),
                         )
             try:
                 fallback_items = self._authorized_keyword_fallback(

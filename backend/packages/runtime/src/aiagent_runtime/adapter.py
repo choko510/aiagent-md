@@ -335,6 +335,7 @@ class DeepAgentsRuntime:
                     "workspaceId": ws_id,
                     "query": query_text[:2000],
                     "topK": 5,
+                    "billingTaskId": claim.task_id,
                 },
             )
         except Exception:

@@ -1401,6 +1401,40 @@ w.run_once()
                 (ten["tenantId"], t2, r2),
             ).fetchone()
             assert fenced is not None and bool(fenced["ok"]) is False
+
+        # (c) Expired unsent IN_FLIGHT safely retries with PROCEED
+        with owner_db.tx() as c:
+            c3 = commands.create_task_tx(
+                c,
+                tenant_id=ten["tenantId"],
+                owner_user_id=ten["userId"],
+                workspace_id=ten["workspaceId"],
+                goal="Expired unsent IN_FLIGHT retry test",
+                profile="default",
+                actor={"type": "user", "id": ten["userId"]},
+            )
+            t3, r3 = str(c3["taskId"]), str(c3["runId"])
+            c.execute(
+                "UPDATE agent.runs SET status_code='SUCCEEDED', result_text='Done' WHERE tenant_id=%s::uuid AND id=%s::uuid",
+                (ten["tenantId"], r3),
+            )
+            c.execute(
+                "UPDATE agent.tasks SET status_code='SUCCEEDED' WHERE tenant_id=%s::uuid AND id=%s::uuid",
+                (ten["tenantId"], t3),
+            )
+            c.execute(
+                "INSERT INTO agent.memory_extraction_executions"
+                "(tenant_id, task_id, run_id, source_revision, status, worker_id, lease_until, restore_incarnation, facts_json)"
+                " VALUES (%s::uuid, %s::uuid, %s::uuid, 1, 'IN_FLIGHT', 'crashed-before-send', now() - interval '1 minute', %s, NULL)",
+                (ten["tenantId"], t3, r3, inc),
+            )
+        with mgw_db.tx() as c:
+            acq_retry = c.execute(
+                "SELECT decision FROM agent.memory_extract_acquire_execution("
+                "%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, 1, %s, 'retry-worker', 120)",
+                (ten["tenantId"], ten["userId"], ten["workspaceId"], t3, r3, inc),
+            ).fetchone()
+            assert acq_retry is not None and acq_retry["decision"] == "PROCEED"
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -1558,6 +1592,42 @@ async def test_r9_hotfix3_background_cost_enforcement_goal_memory_terminal_unkno
         assert ret["retrievalMode"] == "keyword_fallback"
         assert ret["usedKeywordFallback"] is True
         assert ret["reason"] == "MEMORY_BUDGET_EXHAUSTED"
+
+        # (d) P1-1 regression: sequential task_id IS NULL SETTLED semantic searches accumulate against daily memory budget
+        # Each 4-char query = 2 est tokens * 1_000_000 / 1_000_000 = 2 micro-USD; limit = 3 micro-USD -> 1st succeeds, 2nd denied!
+        monkeypatch.setenv("AIAGENT_MEMORY_DAILY_MICRO_USD_LIMIT", "3")
+        ret1 = await gw.retrieve_owner_memory(
+            tenant_id=ten["tenantId"],
+            owner_user_id=ten["userId"],
+            workspace_id=ten["workspaceId"],
+            query="matcha",
+            top_k=5,
+        )
+        assert ret1["reason"] != "MEMORY_BUDGET_EXHAUSTED"
+        ret2 = await gw.retrieve_owner_memory(
+            tenant_id=ten["tenantId"],
+            owner_user_id=ten["userId"],
+            workspace_id=ten["workspaceId"],
+            query="matcha",
+            top_k=5,
+        )
+        assert ret2["retrievalMode"] == "keyword_fallback"
+        assert ret2["usedKeywordFallback"] is True
+        assert ret2["reason"] == "MEMORY_BUDGET_EXHAUSTED"
+
+        # (e) P1-2 regression: billing_task_id binds runtime semantic search to terminal goal freeze
+        monkeypatch.setenv("AIAGENT_MEMORY_DAILY_MICRO_USD_LIMIT", "1000000")
+        ret_term = await gw.retrieve_owner_memory(
+            tenant_id=ten["tenantId"],
+            owner_user_id=ten["userId"],
+            workspace_id=ten["workspaceId"],
+            query="matcha",
+            top_k=5,
+            billing_task_id=tid,
+        )
+        assert ret_term["retrievalMode"] == "keyword_fallback"
+        assert ret_term["usedKeywordFallback"] is True
+        assert ret_term["reason"] == "TERMINAL_GOAL_BUDGET_FROZEN"
     finally:
         mgw_db.close()
         owner_db.close()
