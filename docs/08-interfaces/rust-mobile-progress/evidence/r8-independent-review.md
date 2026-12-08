@@ -32,4 +32,6 @@ Three independent read-only reviewers audited the R8 integration branch in paral
 - **P2s**: Derived C-03 `status` dynamically from all 5 `thresholdsPassed` flags; captured pre-logout `messagesInChannel` in `android_product_contract_harness.rs`; updated `campaign.md` title `(R0 – R8)` and R7 row SHA `5d92fc8`.
 
 ## Round 2 Re-Review
-- Pending verification on post-remediation HEAD.
+- Verified on `92271d77`: All code, security, concurrency, API-contract, and runbook remediations (Items 1–7 and Item 8 code/runbook) **PASS**.
+- Final 1:1 ledger sync applied for regenerated `r8-web-{large-history,streaming-stress,soak}.json` (`251.45 ms`/`92.93 ms`, `52.47 Hz`/`98.6 Hz`, `60.7 s`/`74` ops) and regenerated `r8-android-product-contract.json` (`messagesInChannel` captured pre-logout).
+- **Final Verdict**: `ACCEPT` (14/14 implementation & Linux-executable gates PASS; 6/6 strictly external target-OS/device/signing/60-min soak gates `PARKED_EXTERNAL`).

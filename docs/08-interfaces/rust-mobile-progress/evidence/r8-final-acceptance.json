@@ -18,7 +18,7 @@
       "G-16: macOS Xcode XCFramework Link & iOS Simulator Automated Tests",
       "G-17: Physical iOS Device URLSession/Keychain/IME & TestFlight Signing",
       "G-18: Android Emulator / Physical Device Gboard IME, SAF & Release AAB Signing",
-      "G-19: Formal 60-Minute (3600s) Continuous Web Soak Gate (local 91.46s PASS / PARTIAL_LOCAL_SOAK)",
+      "G-19: Formal 60-Minute (3600s) Continuous Web Soak Gate (local 60.7s PASS / PARTIAL_LOCAL_SOAK)",
       "G-20: Post-PR #162 Merge Migration Renumbering (0063-0065) & Final main Integration"
     ]
   },
@@ -29,8 +29,8 @@
     "webFullE2eFlowsPassed": 16,
     "webFullE2eFlowsTotal": 16,
     "web10kHistorySeededMessages": 10000,
-    "web50HzAchievedHz": 52.46,
-    "web100HzAchievedHz": 98.17,
+    "web50HzAchievedHz": 52.47,
+    "web100HzAchievedHz": 98.6,
     "webSoakActualSeconds": 60.7,
     "webSoakFormalTargetSeconds": 3600,
     "iosSessionIsolationTestsPassed": 30,
