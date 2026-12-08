@@ -8,9 +8,10 @@ use jni::objects::{JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 
 use crate::{
-    create_session, destroy_session, dispatch_json, get_status_json, on_lifecycle_background,
-    on_lifecycle_resume, poll_events_json, render_shell_html, should_submit_on_enter,
-    validate_origin_https_only,
+    create_session, destroy_session, dispatch_json, dispatch_webview_json, get_status_json,
+    login_with_token_json, on_lifecycle_background, on_lifecycle_resume, poll_events_json,
+    render_patch_json, render_shell_html, render_skeleton_html, should_submit_on_enter,
+    upload_attachment_file_json, validate_origin_https_only,
 };
 
 #[unsafe(no_mangle)]
@@ -40,6 +41,62 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDispatchJson<'ca
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeDispatchWebViewJson<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    action_json: JString<'caller>,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let payload: String = action_json.try_to_string(env)?;
+            let response = dispatch_webview_json(handle as u64, &payload);
+            JString::from_str(env, response)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeLoginWithToken<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    origin_url: JString<'caller>,
+    token: JString<'caller>,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let origin: String = origin_url.try_to_string(env)?;
+            let tok: String = token.try_to_string(env)?;
+            let response = login_with_token_json(handle as u64, &origin, &tok);
+            JString::from_str(env, response)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeUploadAttachmentFile<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    file_path: JString<'caller>,
+    file_name: JString<'caller>,
+    mime_type: JString<'caller>,
+    idempotency_key: JString<'caller>,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let path: String = file_path.try_to_string(env)?;
+            let name: String = file_name.try_to_string(env)?;
+            let mime: String = mime_type.try_to_string(env)?;
+            let idem: String = idempotency_key.try_to_string(env)?;
+            let response = upload_attachment_file_json(handle as u64, &path, &name, &mime, &idem);
+            JString::from_str(env, response)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativePollEventsJson<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -49,6 +106,34 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativePollEventsJson<'
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
             let events = poll_events_json(handle as u64);
             JString::from_str(env, events)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderSkeletonHtml<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let html = render_skeleton_html(handle as u64);
+            JString::from_str(env, html)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderPatchJson<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+) -> JString<'caller> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
+            let patch = render_patch_json(handle as u64);
+            JString::from_str(env, patch)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

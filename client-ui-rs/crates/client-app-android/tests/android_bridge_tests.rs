@@ -1,12 +1,21 @@
+use client_app_android::bridge_contract::{
+    MAX_WEB_BRIDGE_PAYLOAD_BYTES, webview_allowed_action_names,
+};
+use client_app_android::render::{MobileDomPatch, MobileDomPatchRegion};
 use client_app_android::{
     AndroidAppSession, AndroidCommand, AndroidDispatchResponse, AndroidLifecycleReport,
     AndroidStatusSnapshot, MIN_TOUCH_TARGET_DP, create_session, destroy_session, dispatch_json,
-    get_status_json, on_lifecycle_background, on_lifecycle_resume, poll_events_json,
-    render_shell_html, should_submit_on_enter, validate_origin_https_only, with_session,
+    dispatch_webview_json, get_status_json, login_with_token_json, on_lifecycle_background,
+    on_lifecycle_resume, poll_events_json, render_patch_json, render_shell_html,
+    render_skeleton_html, should_submit_on_enter, upload_attachment_file_json,
+    validate_origin_https_only, with_session,
 };
-use client_core::{ObserveFrameMeta, ObserveFreshness, ObserveRejectReason};
+use client_core::{ObserveFrameMeta, ObserveFreshness, ObserveRejectReason, StreamDeltaInput};
 use client_transport::SecretStore;
 use client_view_model::{ChannelDrawerEdge, SpaceRailOrientation};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
 
 #[test]
 fn session_lifecycle_create_dispatch_render_and_destroy() {
@@ -198,9 +207,9 @@ fn japanese_ime_composition_guard_prevents_premature_submit() {
     assert!(!should_submit_on_enter(handle, false, 229, false, 1_000));
     assert!(!should_submit_on_enter(handle, false, 13, true, 1_000));
 
-    let _ = dispatch_json(handle, r#"{"type":"composition_start"}"#);
+    let _ = dispatch_webview_json(handle, r#"{"type":"composition_start"}"#);
     assert!(!should_submit_on_enter(handle, false, 13, false, 1_010));
-    let _ = dispatch_json(handle, r#"{"type":"composition_end","now_ms":1020}"#);
+    let _ = dispatch_webview_json(handle, r#"{"type":"composition_end","now_ms":1020}"#);
     assert!(!should_submit_on_enter(handle, false, 13, false, 1_030));
 
     assert!(should_submit_on_enter(handle, false, 13, false, 1_500));
@@ -227,13 +236,320 @@ fn validates_keystore_fail_closed_policy_and_empty_poll() {
     destroy_session(handle);
 }
 
+#[test]
+fn b02_three_way_bridge_contract_parity_html_kotlin_and_rust() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let android_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("android/app/src/main");
+
+    let html_path = android_root.join("assets/spaces_v8_mobile.html");
+    let kt_path = android_root.join("java/com/aiagent/spaces/MainActivity.kt");
+
+    let html = fs::read_to_string(&html_path).expect("read spaces_v8_mobile.html");
+    let kt = fs::read_to_string(&kt_path).expect("read MainActivity.kt");
+
+    // Hard security invariants on Android host & asset files.
+    assert!(
+        !kt.contains("fun storeSecret"),
+        "storeSecret @JavascriptInterface is strictly forbidden"
+    );
+    assert!(
+        !html.contains("renderShellHtml"),
+        "full-root innerHTML = renderShellHtml() must be completely eliminated"
+    );
+    assert!(
+        html.contains("renderSkeletonHtml") && html.contains("renderPatchJson"),
+        "spaces_v8_mobile.html must use incremental skeleton + patch APIs"
+    );
+
+    // 1. Extract all actions sent by spaces_v8_mobile.html (`type: "..."`).
+    let mut html_actions = BTreeSet::new();
+    let needle = "type: \"";
+    let mut rest = html.as_str();
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        if let Some(end) = after.find('"') {
+            html_actions.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Extract ALLOWED_WEB_ACTIONS from MainActivity.kt.
+    let start_marker = "val ALLOWED_WEB_ACTIONS: Set<String> = setOf(";
+    let start_idx = kt
+        .find(start_marker)
+        .expect("MainActivity.kt must define ALLOWED_WEB_ACTIONS");
+    let after_start = &kt[start_idx + start_marker.len()..];
+    let end_idx = after_start
+        .find(')')
+        .expect("ALLOWED_WEB_ACTIONS closing paren");
+    let block = &after_start[..end_idx];
+
+    let mut kt_actions = BTreeSet::new();
+    let mut scan = block;
+    while let Some(q1) = scan.find('"') {
+        let after_q1 = &scan[q1 + 1..];
+        if let Some(q2) = after_q1.find('"') {
+            kt_actions.insert(after_q1[..q2].to_owned());
+            scan = &after_q1[q2 + 1..];
+        } else {
+            break;
+        }
+    }
+
+    // 3. Authoritative Rust WebViewAllowed actions.
+    let rust_actions: BTreeSet<String> = webview_allowed_action_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    assert_eq!(
+        rust_actions, kt_actions,
+        "Rust WebBridgeActionContract and MainActivity.ALLOWED_WEB_ACTIONS must match 100%"
+    );
+    assert_eq!(
+        rust_actions, html_actions,
+        "Rust WebBridgeActionContract and spaces_v8_mobile.html actions must match 100%"
+    );
+}
+
+#[test]
+fn b02_webview_bridge_rejects_duplicate_keys_unicode_escapes_oversized_privileged_and_unknown() {
+    let handle = create_session();
+
+    // Allowed WebView actions (including previously missing composition_start/end, cycle_theme, close_channel_drawer).
+    for payload in [
+        r#"{"type":"composition_start"}"#,
+        r#"{"type":"composition_end","now_ms":1234}"#,
+        r#"{"type":"cycle_theme"}"#,
+        r#"{"type":"toggle_channel_drawer"}"#,
+        r#"{"type":"close_channel_drawer"}"#,
+        r#"{"type":"open_home"}"#,
+        r#"{"type":"update_draft","text":"こんにちは"}"#,
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_str(&dispatch_webview_json(handle, payload)).expect("json");
+        assert_eq!(v["ok"], true, "expected allowed WebView action to succeed: {payload}");
+    }
+
+    // Duplicate JSON keys rejected (plain + Unicode-escaped key name).
+    for dup in [
+        r#"{"type":"open_home","type":"logout"}"#,
+        r#"{"type":"logout","type":"open_home"}"#,
+        r#"{"\u0074ype":"open_home","type":"cycle_theme"}"#,
+        r#"{"type":"update_draft","text":"a","text":"b"}"#,
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_str(&dispatch_webview_json(handle, dup)).expect("json");
+        assert_eq!(v["ok"], false, "duplicate key payload must be rejected: {dup}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("duplicate JSON key"),
+            "unexpected error for {dup}: {v}"
+        );
+    }
+
+    // Unicode-escape bypass attempts targeting privileged actions must be rejected.
+    for escaped in [
+        r#"{"type":"\u006cogout"}"#,
+        r#"{"type":"login\u005fwith\u005ftoken","token":"secret"}"#,
+        r#"{"type":"set\u005fbackend\u005forigin","origin_url":"https://evil.example.com"}"#,
+        r#"{"type":"enable\u005fobserve"}"#,
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_str(&dispatch_webview_json(handle, escaped)).expect("json");
+        assert_eq!(v["ok"], false, "Unicode-escaped privileged action must be rejected: {escaped}");
+    }
+
+    // Direct privileged actions rejected from WebView.
+    for privileged in [
+        r#"{"type":"login_with_token","token":"tok"}"#,
+        r#"{"type":"verify_session_with_server","bearer_token":"tok"}"#,
+        r#"{"type":"logout"}"#,
+        r#"{"type":"set_backend_origin","origin_url":"https://api.example.com"}"#,
+        r#"{"type":"enable_observe"}"#,
+        r#"{"type":"authenticate_session","principal":"a","account_id":"b","workspace_id":"c","csrf_token":null}"#,
+        r#"{"type":"reauthorize_session","principal":"a"}"#,
+        r#"{"type":"connect_streams"}"#,
+        r#"{"type":"load_workspace"}"#,
+        r#"{"type":"submit_approval_decision","approval_id":"ap-1","approved":true,"now_ms":1}"#,
+        r#"{"type":"open_observe_panel","session_id":"s","task_id":"t"}"#,
+        r#"{"type":"back_pressed"}"#,
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_str(&dispatch_webview_json(handle, privileged)).expect("json");
+        assert_eq!(v["ok"], false, "privileged action must be rejected from WebView: {privileged}");
+    }
+
+    // Unknown action rejected.
+    let unknown: serde_json::Value = serde_json::from_str(&dispatch_webview_json(
+        handle,
+        r#"{"type":"unknown_custom_action"}"#,
+    ))
+    .expect("json");
+    assert_eq!(unknown["ok"], false);
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown_action_denied")
+    );
+
+    // Oversized payload (> 64 KiB) rejected before parsing.
+    let huge_text = "a".repeat(MAX_WEB_BRIDGE_PAYLOAD_BYTES + 128);
+    let huge_payload = format!(r#"{{"type":"update_draft","text":"{huge_text}"}}"#);
+    let oversized: serde_json::Value =
+        serde_json::from_str(&dispatch_webview_json(handle, &huge_payload)).expect("json");
+    assert_eq!(oversized["ok"], false);
+    assert!(
+        oversized["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("payload_too_large")
+    );
+
+    destroy_session(handle);
+}
+
+#[test]
+fn b03_incremental_dom_patch_never_touches_composer_under_50hz_streaming() {
+    let handle = create_session();
+
+    let skeleton = render_skeleton_html(handle);
+    assert!(skeleton.contains("id=\"v8-space-list\""));
+    assert!(skeleton.contains("id=\"v8-channel-list\""));
+    assert!(skeleton.contains("id=\"v8-message-list\""));
+    assert!(skeleton.contains("id=\"v8-status-bar\""));
+    assert!(skeleton.contains("id=\"v8-activity-panel\""));
+    assert!(skeleton.contains("id=\"v8-composer\""));
+    assert!(skeleton.contains("id=\"v8-input\""));
+    assert!(skeleton.contains("id=\"v8-error-banner\""));
+
+    // First patch populates initial regions.
+    let initial: MobileDomPatch =
+        serde_json::from_str(&render_patch_json(handle)).expect("initial patch");
+    assert!(!initial.is_empty());
+    for item in &initial.changed_regions {
+        assert_ne!(item.element_id, "v8-composer");
+        assert_ne!(item.element_id, "v8-input");
+    }
+
+    // No-op patch when state has not changed.
+    let noop: MobileDomPatch =
+        serde_json::from_str(&render_patch_json(handle)).expect("noop patch");
+    assert!(noop.is_empty());
+
+    // Simulate 60 rapid streaming chunks (50Hz+ streaming): ONLY #v8-message-list should patch.
+    for seq in 1..=60u64 {
+        with_session(handle, |session| {
+            session.state.chat.apply_stream_delta(StreamDeltaInput {
+                run_id: "run-50hz".to_owned(),
+                task_id: Some("task-1".to_owned()),
+                reply_to_message_id: None,
+                chunk_id: format!("chunk-{seq}"),
+                cursor: Some(format!("cur-{seq}")),
+                seq,
+                delta: format!("token{seq} "),
+            });
+        })
+        .expect("session exists");
+
+        let patch: MobileDomPatch =
+            serde_json::from_str(&render_patch_json(handle)).expect("stream patch");
+        assert_eq!(patch.changed_regions.len(), 1);
+        assert!(patch.touches_region(MobileDomPatchRegion::MessageList));
+        assert!(!patch.attrs_changed);
+        for item in &patch.changed_regions {
+            assert_ne!(item.element_id, "v8-composer");
+            assert_ne!(item.element_id, "v8-input");
+        }
+    }
+
+    destroy_session(handle);
+}
+
+#[test]
+fn b01_origin_change_purges_previous_scope_and_session() {
+    let handle = create_session();
+
+    let r1: AndroidDispatchResponse = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"set_backend_origin","origin_url":"https://alpha.example.com"}"#,
+    ))
+    .unwrap();
+    assert!(r1.ok);
+
+    with_session(handle, |session| {
+        session.state.navigation.spaces.push(client_core::SpaceSummary {
+            space_id: "sp-alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            default_channel_id: None,
+            pinned: false,
+            archived: false,
+        });
+    });
+
+    let epoch_before = with_session(handle, |s| s.state.session.scope.session_epoch).unwrap();
+
+    // Switching origin must purge old spaces/scope and bump session_epoch.
+    let r2: AndroidDispatchResponse = serde_json::from_str(&dispatch_json(
+        handle,
+        r#"{"type":"set_backend_origin","origin_url":"https://beta.example.com"}"#,
+    ))
+    .unwrap();
+    assert!(r2.ok);
+    assert_eq!(
+        r2.status.backend_origin.as_deref(),
+        Some("https://beta.example.com")
+    );
+    assert_eq!(r2.status.spaces_count, 0);
+
+    let epoch_after = with_session(handle, |s| s.state.session.scope.session_epoch).unwrap();
+    assert!(epoch_after > epoch_before);
+
+    // Reject plaintext HTTP origin on nativeLoginWithToken.
+    let bad_login: serde_json::Value = serde_json::from_str(&login_with_token_json(
+        handle,
+        "http://insecure.example.com",
+        "tok",
+    ))
+    .unwrap();
+    assert_eq!(bad_login["ok"], false);
+
+    // Unauthenticated upload must fail closed and delete staged temp file.
+    let unauth_temp = std::env::temp_dir().join(format!(
+        "aiagent-android-unauth-att-{}.tmp",
+        std::process::id()
+    ));
+    fs::write(&unauth_temp, b"secret").unwrap();
+    let unauth_up: serde_json::Value = serde_json::from_str(&upload_attachment_file_json(
+        handle,
+        unauth_temp.to_str().unwrap(),
+        "secret.txt",
+        "text/plain",
+        "idem-unauth-1",
+    ))
+    .unwrap();
+    assert_eq!(unauth_up["ok"], false);
+    assert!(!unauth_temp.exists());
+
+    destroy_session(handle);
+}
+
 #[cfg(feature = "allow-loopback-http")]
 mod live_loopback_tests {
     use super::*;
     use client_app_android::AndroidPollEventsResponse;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -256,6 +572,44 @@ mod live_loopback_tests {
             }
         }
         last
+    }
+
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers_str = String::from_utf8_lossy(&raw[..end]);
+                for line in headers_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && raw.len() >= end + content_length
+            {
+                break;
+            }
+        }
+        let end = header_end.unwrap_or(raw.len());
+        let headers = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let body = raw[end..].to_vec();
+        (headers, body)
     }
 
     #[test]
@@ -282,12 +636,10 @@ mod live_loopback_tests {
                 let logout_cnt = Arc::clone(&logout_calls_srv);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
+                    let (req, _body) = read_full_http_request(&mut stream);
+                    if req.is_empty() {
                         return;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
                     let mut parts = first_line.split_whitespace();
                     let method = parts.next().unwrap_or("");
@@ -409,17 +761,13 @@ mod live_loopback_tests {
         });
 
         let handle = create_session();
-        let origin_cmd = format!(
-            r#"{{"type":"set_backend_origin","origin_url":"http://127.0.0.1:{port}"}}"#
-        );
-        let origin_resp: AndroidDispatchResponse =
-            serde_json::from_str(&dispatch_json(handle, &origin_cmd)).unwrap();
-        assert!(origin_resp.ok);
+        let origin_url = format!("http://127.0.0.1:{port}");
 
-        // 1. Real POST /v1/auth/session login.
-        let login_resp: AndroidDispatchResponse = serde_json::from_str(&dispatch_json(
+        // 1. Real POST /v1/auth/session login via nativeLoginWithToken.
+        let login_resp: AndroidDispatchResponse = serde_json::from_str(&login_with_token_json(
             handle,
-            r#"{"type":"login_with_token","token":"valid-login-tok"}"#,
+            &origin_url,
+            "valid-login-tok",
         ))
         .unwrap();
         assert!(login_resp.ok);
@@ -503,6 +851,286 @@ mod live_loopback_tests {
             r.events.iter().any(|e| e.kind == "logged_out")
         });
         assert!(logout_calls.load(Ordering::SeqCst) >= 1);
+
+        stop.store(true, Ordering::SeqCst);
+        destroy_session(handle);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn b04_real_saf_3step_attachment_upload_sha256_message_binding_and_cleanup() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let observed_init: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let observed_chunk_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_chunk_sha: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let observed_msg_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+
+        let init_ref = Arc::clone(&observed_init);
+        let chunk_bytes_ref = Arc::clone(&observed_chunk_bytes);
+        let chunk_sha_ref = Arc::clone(&observed_chunk_sha);
+        let msg_body_ref = Arc::clone(&observed_msg_body);
+
+        listener.set_nonblocking(true).unwrap();
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let init_c = Arc::clone(&init_ref);
+                let bytes_c = Arc::clone(&chunk_bytes_ref);
+                let sha_c = Arc::clone(&chunk_sha_ref);
+                let msg_c = Arc::clone(&msg_body_ref);
+
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let (req, body) = read_full_http_request(&mut stream);
+                    if req.is_empty() {
+                        return;
+                    }
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    match (method, path) {
+                        ("POST", "/v1/auth/session") => {
+                            let resp_body = r#"{"authenticated":true,"authMode":"bearer","tenantId":"t-att","userId":"alice","workspaceId":"ws-att","csrfToken":"csrf-att"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        ("POST", "/v1/multimodal/uploads") => {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                *init_c.lock().unwrap() = Some(val);
+                            }
+                            let resp_body =
+                                r#"{"uploadId":"up-saf-1","maxChunkBytes":1048576,"status":"initialized"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        ("PUT", "/v1/multimodal/uploads/up-saf-1/chunks/0") => {
+                            for line in req.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("x-chunk-sha256")
+                                {
+                                    *sha_c.lock().unwrap() = Some(v.trim().to_owned());
+                                }
+                            }
+                            bytes_c.lock().unwrap().extend_from_slice(&body);
+                            let resp_body = format!(
+                                r#"{{"uploadId":"up-saf-1","index":0,"receivedBytes":{}}}"#,
+                                body.len()
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        ("POST", "/v1/multimodal/uploads/up-saf-1/complete") => {
+                            let sha = sha_c
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_default();
+                            let len = bytes_c.lock().unwrap().len();
+                            let resp_body = format!(
+                                r#"{{"artifactId":"art-saf-99","sha256":"{sha}","byteLength":{len},"mediaType":"text/plain"}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        ("POST", "/v1/ui/channels/ch-att/messages") => {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                *msg_c.lock().unwrap() = Some(val);
+                            }
+                            let resp_body = r#"{"message":{"id":"msg-with-att-1","spaceId":"sp-1","channelId":"ch-att","role":"user","content":"Here is the file","artifactIds":["art-saf-99"],"createdAt":"2026-12-08T16:00:00Z"},"replayed":false}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        ("GET", p) if p.starts_with("/v1/ui/channels/ch-att/messages") => {
+                            let resp_body = r#"{"items":[],"activeRuns":[],"pageInfo":{"limit":50,"hasMoreBefore":false,"hasMoreAfter":false}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        ("DELETE", "/v1/auth/session") => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        _ => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                });
+            }
+        });
+
+        let handle = create_session();
+        let origin_url = format!("http://127.0.0.1:{port}");
+        let login: AndroidDispatchResponse =
+            serde_json::from_str(&login_with_token_json(handle, &origin_url, "att-tok")).unwrap();
+        assert!(login.ok);
+        let _ = poll_until(handle, Duration::from_secs(3), |r| {
+            matches!(r.status.auth_status, client_core::AuthStatus::Authenticated)
+        });
+
+        // Select channel ch-att.
+        let _ = dispatch_json(
+            handle,
+            r#"{"type":"select_channel","space_id":"sp-1","channel_id":"ch-att"}"#,
+        );
+
+        // Stage a real temp file simulating SAF copy into cacheDir.
+        let payload_bytes = b"Android SAF real upload payload bytes 0123456789\n".to_vec();
+        let temp_path = std::env::temp_dir().join(format!(
+            "aiagent-android-saf-test-{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&temp_path, &payload_bytes).expect("write temp SAF file");
+        assert!(temp_path.exists());
+
+        // Trigger real 3-step upload via nativeUploadAttachmentFile entrypoint.
+        let up_resp: AndroidDispatchResponse = serde_json::from_str(&upload_attachment_file_json(
+            handle,
+            temp_path.to_str().unwrap(),
+            "report.txt",
+            "text/plain",
+            "idem-saf-upload-1",
+        ))
+        .expect("upload response JSON");
+        assert!(up_resp.ok);
+
+        let uploaded = poll_until(handle, Duration::from_secs(3), |r| {
+            r.events.iter().any(|e| e.kind == "attachment_uploaded")
+        });
+        assert!(
+            uploaded
+                .events
+                .iter()
+                .any(|e| e.kind == "attachment_uploaded" && e.detail.as_deref() == Some("art-saf-99"))
+        );
+
+        // Verify temp file was automatically deleted after upload.
+        assert!(
+            !temp_path.exists(),
+            "staged SAF temp file must be deleted after upload"
+        );
+
+        // Verify init request metadata, chunk bytes, and X-Chunk-Sha256 header.
+        let init_val = observed_init
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upload init received");
+        assert_eq!(init_val["fileName"], "report.txt");
+        assert_eq!(init_val["declaredMediaType"], "text/plain");
+        assert_eq!(init_val["byteLength"], payload_bytes.len() as u64);
+        assert_eq!(init_val["idempotencyKey"], "idem-saf-upload-1");
+        let init_sha = init_val["sha256"].as_str().expect("sha256 hex").to_owned();
+        assert_eq!(init_sha.len(), 64);
+
+        assert_eq!(*observed_chunk_bytes.lock().unwrap(), payload_bytes);
+        assert_eq!(
+            observed_chunk_sha.lock().unwrap().as_deref(),
+            Some(init_sha.as_str())
+        );
+
+        // Submit message and verify `artifactIds` includes `art-saf-99`.
+        let send_resp: AndroidDispatchResponse = serde_json::from_str(&dispatch_webview_json(
+            handle,
+            r#"{"type":"submit_draft","text":"Here is the file","now_ms":5000}"#,
+        ))
+        .unwrap();
+        assert!(send_resp.ok);
+
+        let _ = poll_until(handle, Duration::from_secs(3), |r| {
+            r.events.iter().any(|e| e.kind == "message_sent")
+        });
+
+        let msg_body = observed_msg_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("message POST received");
+        assert_eq!(msg_body["artifactIds"], serde_json::json!(["art-saf-99"]));
+
+        // Verify invalid MIME rejects and still deletes temp file.
+        let bad_temp = std::env::temp_dir().join(format!(
+            "aiagent-android-saf-badmime-{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&bad_temp, b"abc").unwrap();
+        let bad_resp: AndroidDispatchResponse = serde_json::from_str(&upload_attachment_file_json(
+            handle,
+            bad_temp.to_str().unwrap(),
+            "bad.bin",
+            "invalid mime\r\n",
+            "idem-bad-1",
+        ))
+        .unwrap();
+        assert!(!bad_resp.ok);
+        assert!(
+            !bad_temp.exists(),
+            "temp file must be deleted on validation failure"
+        );
+
+        // Verify logout cancels active uploads and cleans up temp file.
+        let cancel_temp = std::env::temp_dir().join(format!(
+            "aiagent-android-saf-cancel-{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&cancel_temp, b"cancel-me").unwrap();
+        let _ = upload_attachment_file_json(
+            handle,
+            cancel_temp.to_str().unwrap(),
+            "cancel.txt",
+            "text/plain",
+            "idem-cancel-1",
+        );
+        let _ = dispatch_json(handle, r#"{"type":"logout"}"#);
+        let _ = poll_until(handle, Duration::from_secs(2), |r| {
+            r.events.iter().any(|e| e.kind == "logged_out")
+        });
+        // Give the upload thread a moment to drop its RAII guard if still running.
+        for _ in 0..20 {
+            if !cancel_temp.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !cancel_temp.exists(),
+            "temp file must be deleted after logout cancellation"
+        );
 
         stop.store(true, Ordering::SeqCst);
         destroy_session(handle);

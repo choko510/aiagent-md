@@ -7,111 +7,271 @@
   <link rel="stylesheet" href="https://appassets.androidplatform.net/assets/mobile.css" />
 </head>
 <body>
-  <div id="v8-root" data-renderer="rust-authored-dom"></div>
+  <div id="v8-root" data-renderer="rust-authored-incremental-dom"></div>
   <script>
     (function () {
       "use strict";
       var root = document.getElementById("v8-root");
+      var mounted = false;
+      var userScrolledUp = false;
+      var currentChannelId = null;
+
+      function showBanner(info) {
+        var banner = document.getElementById("v8-error-banner");
+        if (!banner) return;
+        if (!info) {
+          banner.hidden = true;
+          banner.textContent = "";
+          return;
+        }
+        var parts = [];
+        if (info.requires_reauth) {
+          parts.push("Re-authorization required.");
+        }
+        if (info.outcome_unknown) {
+          parts.push("Delivery status unknown; reconciliation required before retry.");
+        }
+        if (info.error) {
+          parts.push(String(info.error));
+        }
+        if (parts.length === 0) {
+          banner.hidden = true;
+          banner.textContent = "";
+          return;
+        }
+        banner.textContent = parts.join(" ");
+        banner.hidden = false;
+      }
+
+      function inspectBridgeResponse(raw) {
+        if (!raw) return null;
+        var parsed = null;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (_err) {
+          showBanner({ error: "Invalid bridge response from native core." });
+          return null;
+        }
+        if (!parsed.ok || parsed.error || parsed.requires_reauth || parsed.outcome_unknown) {
+          showBanner({
+            error: parsed.error || (!parsed.ok ? "Action rejected." : null),
+            requires_reauth: Boolean(parsed.requires_reauth),
+            outcome_unknown: Boolean(parsed.outcome_unknown)
+          });
+        } else {
+          showBanner(null);
+        }
+        return parsed;
+      }
 
       function dispatch(payload) {
-        if (!window.AiAgentBridge) return;
-        window.AiAgentBridge.dispatchJson(JSON.stringify(payload));
-        refresh();
+        if (!window.AiAgentBridge) return null;
+        var raw = window.AiAgentBridge.dispatchJson(JSON.stringify(payload));
+        var res = inspectBridgeResponse(raw);
+        applyPatch();
+        return res;
       }
 
-      function refresh() {
-        if (!window.AiAgentBridge || !root) return;
-        var active = document.activeElement;
-        var wasComposer = active && active.id === "v8-composer-input";
-        var draftValue = wasComposer ? active.value : null;
+      function dispatchSilent(payload) {
+        if (!window.AiAgentBridge) return null;
+        var raw = window.AiAgentBridge.dispatchJson(JSON.stringify(payload));
+        return inspectBridgeResponse(raw);
+      }
 
-        root.innerHTML = window.AiAgentBridge.renderShellHtml();
-
-        var input = document.getElementById("v8-composer-input");
-        if (input && wasComposer && draftValue !== null) {
-          input.value = draftValue;
-          input.focus();
+      function applyPatch() {
+        if (!window.AiAgentBridge || !mounted) return;
+        var raw = window.AiAgentBridge.renderPatchJson();
+        if (!raw) return;
+        var patch;
+        try {
+          patch = JSON.parse(raw);
+        } catch (_err) {
+          return;
         }
-        bindEvents();
+
+        var feed = document.getElementById("v8-feed");
+        var messageListUpdated = false;
+
+        if (Array.isArray(patch.changedRegions)) {
+          for (var i = 0; i < patch.changedRegions.length; i++) {
+            var item = patch.changedRegions[i];
+            if (!item || !item.elementId) continue;
+            // Hard safety guard: never patch composer or input elements.
+            if (item.elementId === "v8-composer" || item.elementId === "v8-input") continue;
+            var el = document.getElementById(item.elementId);
+            if (!el) continue;
+            if (item.isTextOnly) {
+              el.textContent = item.content || "";
+            } else {
+              el.innerHTML = item.content || "";
+            }
+            if (item.elementId === "v8-message-list") {
+              messageListUpdated = true;
+            }
+          }
+        }
+
+        if (patch.attrsChanged && patch.attrs) {
+          var attrs = patch.attrs;
+          var shell = document.getElementById("v8-mobile-shell");
+          if (shell) {
+            shell.setAttribute("data-drawer-state", attrs.drawerOpen ? "open" : "closed");
+            shell.setAttribute("data-requires-reauth", attrs.requiresReauth ? "true" : "false");
+            shell.setAttribute("data-observe-hard-off", attrs.observeHardOff ? "true" : "false");
+          }
+          var drawer = document.getElementById("v8-channel-drawer");
+          if (drawer) {
+            drawer.classList.toggle("is-open", Boolean(attrs.drawerOpen));
+          }
+          var toggleBtn = document.getElementById("v8-drawer-toggle");
+          if (toggleBtn) {
+            toggleBtn.setAttribute("aria-expanded", attrs.drawerOpen ? "true" : "false");
+          }
+          if (attrs.activeChannelId !== undefined) {
+            if (attrs.activeChannelId !== currentChannelId) {
+              currentChannelId = attrs.activeChannelId;
+              userScrolledUp = false;
+            }
+          }
+        }
+
+        if (messageListUpdated && feed && !userScrolledUp) {
+          feed.scrollTop = feed.scrollHeight;
+        }
       }
 
-      function bindEvents() {
-        root.querySelectorAll("[data-action]").forEach(function (el) {
-          el.addEventListener("click", function (ev) {
-            var action = el.getAttribute("data-action");
-            if (action === "toggle_channel_drawer") {
-              dispatch({ type: "toggle_channel_drawer" });
-            } else if (action === "close_channel_drawer") {
-              dispatch({ type: "close_channel_drawer" });
-            } else if (action === "open_home") {
-              dispatch({ type: "open_home" });
-            } else if (action === "cycle_theme") {
-              dispatch({ type: "cycle_theme" });
-            } else if (action === "select_space") {
-              dispatch({ type: "select_space", space_id: el.getAttribute("data-space-id") || "" });
-            } else if (action === "select_channel") {
-              dispatch({
-                type: "select_channel",
-                space_id: el.getAttribute("data-space-id") || "",
-                channel_id: el.getAttribute("data-channel-id") || ""
-              });
-            } else if (action === "pick_attachment") {
-              if (window.AiAgentBridge) window.AiAgentBridge.openDocumentPicker();
-            } else if (action === "submit_draft") {
+      function bindDelegatedEventsOnce() {
+        root.addEventListener("click", function (ev) {
+          var target = ev.target && ev.target.closest ? ev.target.closest("[data-action]") : null;
+          if (!target) return;
+          var action = target.getAttribute("data-action");
+          if (action === "toggle_channel_drawer") {
+            dispatch({ type: "toggle_channel_drawer" });
+          } else if (action === "close_channel_drawer") {
+            dispatch({ type: "close_channel_drawer" });
+          } else if (action === "open_home") {
+            dispatch({ type: "open_home" });
+          } else if (action === "cycle_theme") {
+            dispatch({ type: "cycle_theme" });
+          } else if (action === "select_space") {
+            dispatch({
+              type: "select_space",
+              space_id: target.getAttribute("data-space-id") || ""
+            });
+          } else if (action === "select_channel") {
+            dispatch({
+              type: "select_channel",
+              space_id: target.getAttribute("data-space-id") || "",
+              channel_id: target.getAttribute("data-channel-id") || ""
+            });
+          } else if (action === "fetch_messages") {
+            dispatch({
+              type: "fetch_messages",
+              channel_id: target.getAttribute("data-channel-id") || currentChannelId || "",
+              before: target.getAttribute("data-before") || null
+            });
+          } else if (action === "close_right_panel") {
+            dispatch({ type: "close_right_panel" });
+          } else if (action === "remove_attachment_draft") {
+            dispatch({
+              type: "remove_attachment_draft",
+              local_id: target.getAttribute("data-local-id") || ""
+            });
+          } else if (action === "cancel_attachment_upload") {
+            dispatch({
+              type: "cancel_attachment_upload",
+              local_id: target.getAttribute("data-local-id") || ""
+            });
+          } else if (action === "pick_attachment") {
+            if (window.AiAgentBridge) window.AiAgentBridge.openDocumentPicker();
+          }
+        });
+
+        root.addEventListener("submit", function (ev) {
+          var form = ev.target;
+          if (form && form.id === "v8-composer") {
+            ev.preventDefault();
+            submitComposer();
+          }
+        });
+
+        root.addEventListener("input", function (ev) {
+          if (ev.target && ev.target.id === "v8-input") {
+            dispatchSilent({ type: "update_draft", text: ev.target.value });
+          }
+        });
+
+        root.addEventListener("compositionstart", function (ev) {
+          if (ev.target && ev.target.id === "v8-input") {
+            dispatchSilent({ type: "composition_start" });
+          }
+        });
+
+        root.addEventListener("compositionend", function (ev) {
+          if (ev.target && ev.target.id === "v8-input") {
+            dispatchSilent({ type: "composition_end", now_ms: Date.now() });
+          }
+        });
+
+        root.addEventListener("keydown", function (ev) {
+          if (ev.target && ev.target.id === "v8-input" && ev.key === "Enter" && window.AiAgentBridge) {
+            var shouldSubmit = window.AiAgentBridge.shouldSubmitOnEnter(
+              Boolean(ev.isComposing),
+              ev.keyCode || 13,
+              Boolean(ev.shiftKey),
+              Date.now()
+            );
+            if (shouldSubmit) {
               ev.preventDefault();
               submitComposer();
             }
-          });
+          }
         });
 
-        var input = document.getElementById("v8-composer-input");
-        if (input) {
-          input.addEventListener("compositionstart", function () {
-            if (window.AiAgentBridge) {
-              window.AiAgentBridge.dispatchJson(JSON.stringify({ type: "composition_start" }));
-            }
-          });
-          input.addEventListener("compositionend", function () {
-            if (window.AiAgentBridge) {
-              window.AiAgentBridge.dispatchJson(
-                JSON.stringify({ type: "composition_end", now_ms: Date.now() })
-              );
-            }
-          });
-          input.addEventListener("keydown", function (ev) {
-            if (ev.key === "Enter" && window.AiAgentBridge) {
-              var shouldSubmit = window.AiAgentBridge.shouldSubmitOnEnter(
-                Boolean(ev.isComposing),
-                ev.keyCode || 13,
-                Boolean(ev.shiftKey),
-                Date.now()
-              );
-              if (shouldSubmit) {
-                ev.preventDefault();
-                submitComposer();
-              }
-            }
-          });
+        var feed = document.getElementById("v8-feed");
+        if (feed) {
+          feed.addEventListener("scroll", function () {
+            var distanceFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+            userScrolledUp = distanceFromBottom > 48;
+          }, { passive: true });
         }
       }
 
       function submitComposer() {
-        var input = document.getElementById("v8-composer-input");
+        var input = document.getElementById("v8-input");
         if (!input) return;
         var text = input.value;
-        if (!text.trim()) return;
-        dispatch({ type: "submit_draft", text: text, now_ms: Date.now() });
+        var res = dispatch({ type: "submit_draft", text: text, now_ms: Date.now() });
+        if (res && res.ok) {
+          input.value = "";
+          userScrolledUp = false;
+        }
       }
 
-      window.__v8Refresh = refresh;
+      function mountOnce() {
+        if (mounted || !window.AiAgentBridge || !root) return;
+        root.innerHTML = window.AiAgentBridge.renderSkeletonHtml();
+        mounted = true;
+        bindDelegatedEventsOnce();
+        applyPatch();
+      }
+
+      window.__v8ApplyPatch = function () {
+        if (!mounted) {
+          mountOnce();
+        } else {
+          applyPatch();
+        }
+      };
+      window.__v8ShowBanner = showBanner;
       window.__v8ApplyInsets = function (topDp, bottomDp, imeDp) {
         document.documentElement.style.setProperty("--inset-top", topDp + "px");
         document.documentElement.style.setProperty("--inset-bottom", bottomDp + "px");
         document.documentElement.style.setProperty("--inset-ime", imeDp + "px");
       };
 
-      document.addEventListener("DOMContentLoaded", refresh);
-      refresh();
+      document.addEventListener("DOMContentLoaded", mountOnce);
+      mountOnce();
     })();
   </script>
 </body>
