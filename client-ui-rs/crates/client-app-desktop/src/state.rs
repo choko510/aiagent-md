@@ -919,7 +919,40 @@ impl DesktopAppState {
             Effect::EmitNotice { message } => {
                 self.status_notice = message;
             }
-            _ => {}
+            Effect::CloseBrowserObserveSocket => {
+                self.observe_panel.wipe_texture_and_bytes();
+            }
+            Effect::PurgeSecretStore => {
+                self.last_bearer_token = None;
+                self.chat_ui.login_token.clear();
+            }
+            Effect::PurgeKvPrefix { .. } => {
+                self.selected_space_id = None;
+                self.selected_channel_id = None;
+            }
+            Effect::RevokeObjectUrls { .. } => {
+                self.artifact_panel = ArtifactPanelState::default();
+            }
+            Effect::PostApprovalDecision {
+                session_epoch,
+                approval_id,
+                decision,
+                idempotency_key,
+                ..
+            } => {
+                if self.is_live_mode {
+                    self.bridge.send(BridgeCommand::SubmitApprovalDecision {
+                        session_epoch,
+                        approval_id,
+                        decision: format!("{decision:?}").to_ascii_lowercase(),
+                        idempotency_key,
+                    });
+                }
+            }
+            Effect::PersistStudioRelease { .. } | Effect::RollbackStudioToLkg { .. } => {
+                self.status_notice = "Studio lifecycle effect routed via Studio panel gateway.".to_string();
+            }
+
         }
     }
 

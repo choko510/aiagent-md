@@ -355,16 +355,22 @@ class MainActivity : AppCompatActivity() {
             if (sessionHandle == 0L) {
                 return """{"ok":false,"error":"session_not_ready"}"""
             }
-            // Reject privileged auth/reauth/observe-override actions from WebView JS (must be native Keystore + server verified).
-            val lower = actionJson.lowercase()
-            if (
-                lower.contains("reauthorize_session") ||
-                lower.contains("authenticate_session") ||
-                lower.contains("enable_observe") ||
-                lower.contains("acknowledge_reauth") ||
-                lower.contains("verify_session_with_server")
-            ) {
-                return """{"ok":false,"error":"privileged_action_denied_from_webview"}"""
+            // Strict allowlist parsed via JSONObject (immune to Unicode-escape bypasses);
+            // privileged auth/reauth/origin/approval/observe actions are rejected from WebView JS.
+            val actionType = runCatching { JSONObject(actionJson).optString("type", "") }.getOrDefault("")
+            val allowedWebActions = setOf(
+                "select_space",
+                "select_channel",
+                "open_home",
+                "toggle_channel_drawer",
+                "set_theme",
+                "set_draft",
+                "submit_draft",
+                "ime_composition",
+                "poll_events"
+            )
+            if (actionType !in allowedWebActions) {
+                return """{"ok":false,"error":"privileged_or_unknown_action_denied_from_webview"}"""
             }
             return RustBridge.nativeDispatchJson(sessionHandle, actionJson)
         }
@@ -404,14 +410,6 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun validateOrigin(originUrl: String): Boolean {
             return RustBridge.nativeValidateOrigin(originUrl)
-        }
-
-        @JavascriptInterface
-        fun storeSecret(key: String, value: String): Boolean {
-            return runCatching {
-                secretStore.putSecret(key, value)
-                true
-            }.getOrDefault(false)
         }
 
         @JavascriptInterface

@@ -7,10 +7,11 @@ use crate::session::IosSession;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::Mutex;
 
 /// Opaque C-FFI handle to an [`IosSession`].
 pub struct AiAgentIosSession {
-    inner: IosSession,
+    inner: Mutex<IosSession>,
 }
 
 fn to_c_string_ptr(s: String) -> *mut c_char {
@@ -51,7 +52,7 @@ pub unsafe extern "C" fn aiagent_ios_create_session(
         let raw = unsafe { CStr::from_ptr(base_url) };
         let url_str = raw.to_str().ok()?;
         let session = IosSession::new(url_str).ok()?;
-        Some(Box::into_raw(Box::new(AiAgentIosSession { inner: session })))
+        Some(Box::into_raw(Box::new(AiAgentIosSession { inner: Mutex::new(session) })))
     });
     match result {
         Ok(Some(ptr)) => ptr,
@@ -80,12 +81,12 @@ pub unsafe extern "C" fn aiagent_ios_dispatch_json(
 
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller guarantees exclusive access to `session` and valid C string `action_json`.
-        let handle = unsafe { &mut *session };
+        let handle = unsafe { &*session };
         let raw = unsafe { CStr::from_ptr(action_json) };
         let Ok(json_str) = raw.to_str() else {
             return json_error_ptr("action_json is not valid UTF-8");
         };
-        let response = handle.inner.dispatch_json(json_str);
+        let response = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).dispatch_json(json_str);
         match serde_json::to_string(&response) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize response: {err}")),
@@ -114,7 +115,7 @@ pub unsafe extern "C" fn aiagent_ios_verify_session(
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller guarantees exclusive access to `session` and valid optional C strings.
-        let handle = unsafe { &mut *session };
+        let handle = unsafe { &*session };
         let bearer = if bearer_token.is_null() {
             None
         } else {
@@ -131,7 +132,7 @@ pub unsafe extern "C" fn aiagent_ios_verify_session(
                 Err(_) => return json_error_ptr("csrf_token is not valid UTF-8"),
             }
         };
-        let response = handle.inner.verify_session_with_server(bearer, None, csrf);
+        let response = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).verify_session_with_server(bearer, None, csrf);
         match serde_json::to_string(&response) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize response: {err}")),
@@ -155,8 +156,8 @@ pub unsafe extern "C" fn aiagent_ios_poll_events_json(
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller guarantees exclusive access to `session`.
-        let handle = unsafe { &mut *session };
-        let response = handle.inner.poll_events();
+        let handle = unsafe { &*session };
+        let response = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).poll_events();
         match serde_json::to_string(&response) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize poll response: {err}")),
@@ -181,7 +182,7 @@ pub unsafe extern "C" fn aiagent_ios_render_shell_html(
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller guarantees valid pointer to `AiAgentIosSession`.
         let handle = unsafe { &*session };
-        to_c_string_ptr(handle.inner.render_shell_html())
+        to_c_string_ptr(handle.inner.lock().unwrap_or_else(|e| e.into_inner()).render_shell_html())
     }));
     result.unwrap_or(ptr::null_mut())
 }
@@ -202,8 +203,8 @@ pub unsafe extern "C" fn aiagent_ios_on_background(
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller guarantees exclusive access to `session`.
-        let handle = unsafe { &mut *session };
-        let report = handle.inner.on_background();
+        let handle = unsafe { &*session };
+        let report = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).on_background();
         match serde_json::to_string(&report) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize lifecycle report: {err}")),
@@ -226,8 +227,8 @@ pub unsafe extern "C" fn aiagent_ios_on_resume(session: *mut AiAgentIosSession) 
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller guarantees exclusive access to `session`.
-        let handle = unsafe { &mut *session };
-        let report = handle.inner.on_resume();
+        let handle = unsafe { &*session };
+        let report = handle.inner.lock().unwrap_or_else(|e| e.into_inner()).on_resume();
         match serde_json::to_string(&report) {
             Ok(serialized) => to_c_string_ptr(serialized),
             Err(err) => json_error_ptr(&format!("failed to serialize lifecycle report: {err}")),
@@ -250,9 +251,11 @@ pub unsafe extern "C" fn aiagent_ios_destroy_session(session: *mut AiAgentIosSes
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller transfers ownership back to Rust for destruction.
-        let mut boxed = unsafe { Box::from_raw(session) };
-        boxed.inner.cancel_active_sse_stream();
-        boxed.inner.app.browser_observe.wipe();
+        let boxed = unsafe { Box::from_raw(session) };
+        let mut guard = boxed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_active_sse_stream();
+        guard.app.browser_observe.wipe();
+        drop(guard);
         drop(boxed);
     }));
 }
