@@ -275,18 +275,41 @@ def test_cui_t18_static_wasm_guest_exclusion_audit() -> None:
             f"Forbidden WASM dependency in web/package.json: {dep_name}"
         )
 
-    # 5) Inspect client-ui-rs Cargo.toml manifests & Cargo.lock for WASM guest host runtimes
+    # 5) Inspect client-ui-rs Cargo.toml manifests & Cargo.lock for WASM guest host runtimes.
+    # Distinguish trusted first-party static Web app WASM (strictly limited to client-app-web)
+    # from Wave 5 dynamic guest WASM host runtimes (forbidden everywhere).
+    trusted_static_web_wasm_crates = frozenset({"crates/client-app-web/Cargo.toml"})
     cargo_files = [RUST_DIR / "Cargo.toml", *RUST_DIR.glob("crates/*/Cargo.toml")]
     for cargo_toml in cargo_files:
         assert cargo_toml.is_file()
-        toml_text = cargo_toml.read_text(encoding="utf-8")
-        for forbidden in ("wasmtime", "wasmer", "wasm-bindgen", "extism"):
-            assert forbidden not in toml_text.lower(), f"Forbidden WASM crate {forbidden} in {cargo_toml}"
+        rel_manifest = cargo_toml.relative_to(RUST_DIR).as_posix()
+        toml_lower = cargo_toml.read_text(encoding="utf-8").lower()
+        for forbidden_guest in ("wasmtime", "wasmer", "extism", "wasmi", "wasm3"):
+            assert forbidden_guest not in toml_lower, (
+                f"Forbidden guest WASM host crate {forbidden_guest} in {cargo_toml}"
+            )
+        if rel_manifest not in trusted_static_web_wasm_crates:
+            assert "wasm-bindgen" not in toml_lower, (
+                f"wasm-bindgen is only permitted in trusted static web crate {sorted(trusted_static_web_wasm_crates)}, "
+                f"found in {cargo_toml}"
+            )
+
+    # Verify client-app-web enforces CUI-T18 static-only guard and forbids dynamic guest WASM / eval
+    cui_guard_rs = RUST_DIR / "crates/client-app-web/src/cui_t18_guard.rs"
+    assert cui_guard_rs.is_file(), "client-app-web must retain CUI-T18 static-only separation guard"
+    guard_text = cui_guard_rs.read_text(encoding="utf-8")
+    assert "DynamicGuestWasmForbidden" in guard_text or "guest" in guard_text.lower()
+
+    bootstrap_mjs = RUST_DIR / "crates/client-app-web/web-shell/bootstrap.mjs"
+    assert bootstrap_mjs.is_file()
+    bootstrap_text = bootstrap_mjs.read_text(encoding="utf-8")
+    assert "eval(" not in bootstrap_text and "new Function" not in bootstrap_text
+    assert "./pkg/client_app_web.js" in bootstrap_text
 
     cargo_lock = RUST_DIR / "Cargo.lock"
     if cargo_lock.is_file():
         lock_text = cargo_lock.read_text(encoding="utf-8")
-        for forbidden_pkg in ('name = "wasmtime"', 'name = "wasmer"', 'name = "extism"'):
+        for forbidden_pkg in ('name = "wasmtime"', 'name = "wasmer"', 'name = "extism"', 'name = "wasmi"'):
             assert forbidden_pkg not in lock_text, f"Forbidden guest WASM package {forbidden_pkg} in Cargo.lock"
 
 
