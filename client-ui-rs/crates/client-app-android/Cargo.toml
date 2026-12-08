@@ -3,8 +3,17 @@ name = "client-app-android"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Android Rust-first shared core and JNI bridge for Spaces V8 (zero React WebView wrapping)."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+client-core = { path = "../client-core" }
+client-theme = { path = "../client-theme" }
+client-transport = { path = "../client-transport" }
+client-ui-model = { path = "../client-ui-model" }
+client-view-model = { path = "../client-view-model" }
+jni = "0.22"
+serde.workspace = true
+serde_json.workspace = true

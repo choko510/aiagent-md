@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Spaces V8 Android</title>
+  <link rel="stylesheet" href="https://appassets.androidplatform.net/assets/mobile.css" />
+</head>
+<body>
+  <div id="v8-root" data-renderer="rust-authored-dom"></div>
+  <script>
+    (function () {
+      "use strict";
+      var root = document.getElementById("v8-root");
+
+      function dispatch(payload) {
+        if (!window.AiAgentBridge) return;
+        window.AiAgentBridge.dispatchJson(JSON.stringify(payload));
+        refresh();
+      }
+
+      function refresh() {
+        if (!window.AiAgentBridge || !root) return;
+        var active = document.activeElement;
+        var wasComposer = active && active.id === "v8-composer-input";
+        var draftValue = wasComposer ? active.value : null;
+
+        root.innerHTML = window.AiAgentBridge.renderShellHtml();
+
+        var input = document.getElementById("v8-composer-input");
+        if (input && wasComposer && draftValue !== null) {
+          input.value = draftValue;
+          input.focus();
+        }
+        bindEvents();
+      }
+
+      function bindEvents() {
+        root.querySelectorAll("[data-action]").forEach(function (el) {
+          el.addEventListener("click", function (ev) {
+            var action = el.getAttribute("data-action");
+            if (action === "toggle_channel_drawer") {
+              dispatch({ type: "toggle_channel_drawer" });
+            } else if (action === "close_channel_drawer") {
+              dispatch({ type: "close_channel_drawer" });
+            } else if (action === "open_home") {
+              dispatch({ type: "open_home" });
+            } else if (action === "cycle_theme") {
+              dispatch({ type: "cycle_theme" });
+            } else if (action === "select_space") {
+              dispatch({ type: "select_space", space_id: el.getAttribute("data-space-id") || "" });
+            } else if (action === "select_channel") {
+              dispatch({
+                type: "select_channel",
+                space_id: el.getAttribute("data-space-id") || "",
+                channel_id: el.getAttribute("data-channel-id") || ""
+              });
+            } else if (action === "pick_attachment") {
+              if (window.AiAgentBridge) window.AiAgentBridge.openDocumentPicker();
+            } else if (action === "submit_draft") {
+              ev.preventDefault();
+              submitComposer();
+            }
+          });
+        });
+
+        var input = document.getElementById("v8-composer-input");
+        if (input) {
+          input.addEventListener("compositionstart", function () {
+            if (window.AiAgentBridge) {
+              window.AiAgentBridge.dispatchJson(JSON.stringify({ type: "composition_start" }));
+            }
+          });
+          input.addEventListener("compositionend", function () {
+            if (window.AiAgentBridge) {
+              window.AiAgentBridge.dispatchJson(
+                JSON.stringify({ type: "composition_end", now_ms: Date.now() })
+              );
+            }
+          });
+          input.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter" && window.AiAgentBridge) {
+              var shouldSubmit = window.AiAgentBridge.shouldSubmitOnEnter(
+                Boolean(ev.isComposing),
+                ev.keyCode || 13,
+                Boolean(ev.shiftKey),
+                Date.now()
+              );
+              if (shouldSubmit) {
+                ev.preventDefault();
+                submitComposer();
+              }
+            }
+          });
+        }
+      }
+
+      function submitComposer() {
+        var input = document.getElementById("v8-composer-input");
+        if (!input) return;
+        var text = input.value;
+        if (!text.trim()) return;
+        dispatch({ type: "submit_draft", text: text, now_ms: Date.now() });
+      }
+
+      window.__v8Refresh = refresh;
+      window.__v8ApplyInsets = function (topDp, bottomDp, imeDp) {
+        document.documentElement.style.setProperty("--inset-top", topDp + "px");
+        document.documentElement.style.setProperty("--inset-bottom", bottomDp + "px");
+        document.documentElement.style.setProperty("--inset-ime", imeDp + "px");
+      };
+
+      document.addEventListener("DOMContentLoaded", refresh);
+      refresh();
+    })();
+  </script>
+</body>
+</html>
