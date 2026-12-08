@@ -202,13 +202,25 @@ RESOURCE_PROFILES: dict[ResourceProfileName, ResourceProfile] = {
 }
 
 
+RESOURCE_PROFILE_ALIASES: dict[str, ResourceProfileName] = {
+    "core-2g": "development-core-2g",
+    "standard-4g": "development-4g",
+    "expanded-8g": "standard-8g",
+}
+
+
+def _normalize_profile_name(raw: str) -> ResourceProfileName:
+    canonical = RESOURCE_PROFILE_ALIASES.get(raw, raw)
+    if canonical not in RESOURCE_PROFILES:
+        raise ConfigError(f"unknown AIAGENT_RESOURCE_PROFILE {raw!r}")
+    return canonical  # type: ignore[return-value]
+
+
 def active_resource_profile_name() -> ResourceProfileName:
     raw = os.environ.get("AIAGENT_RESOURCE_PROFILE", "").strip()
     if not raw:
         return DEFAULT_RESOURCE_PROFILE
-    if raw not in RESOURCE_PROFILES:
-        raise ConfigError(f"unknown AIAGENT_RESOURCE_PROFILE {raw!r}")
-    return raw  # type: ignore[return-value]
+    return _normalize_profile_name(raw)
 
 
 def active_resource_profile() -> ResourceProfile:
@@ -224,9 +236,7 @@ def db_pool_max_size(role: str, *, default: int | None = None) -> int:
         return min(int(raw), _MAX_POOL_CAP)
     prof_name = os.environ.get("AIAGENT_RESOURCE_PROFILE", "").strip()
     if prof_name:
-        if prof_name not in RESOURCE_PROFILES:
-            raise ConfigError(f"unknown AIAGENT_RESOURCE_PROFILE {prof_name!r}")
-        prof = RESOURCE_PROFILES[prof_name]  # type: ignore[index]
+        prof = RESOURCE_PROFILES[_normalize_profile_name(prof_name)]
         if role in prof.db_pools:
             return int(prof.db_pools[role])
     if default is not None:
