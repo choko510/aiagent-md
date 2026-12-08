@@ -555,6 +555,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "client-app-android"
+version = "0.1.0"
+
+[[package]]
 name = "client-app-desktop"
 version = "0.1.0"
 dependencies = [
@@ -565,6 +569,19 @@ dependencies = [
  "client-ui-model",
  "eframe",
  "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "client-app-ios"
+version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-theme",
+ "client-transport",
+ "client-ui-model",
+ "client-view-model",
  "serde",
  "serde_json",
 ]
@@ -594,6 +611,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "client-mobile-shell"
+version = "0.1.0"
 
 [[package]]
 name = "client-render-egui"
