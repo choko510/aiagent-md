@@ -1,7 +1,7 @@
 {
   "campaign": "rust-first-mobile-productization",
   "repository": "choko510/aiagent-md",
-  "updated_at": "2026-12-08T17:45:00+09:00",
+  "updated_at": "2026-12-08T21:20:00+09:00",
   "baseline": {
     "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
     "main_schema_version": 52,
@@ -166,6 +166,45 @@
         "docs/08-interfaces/rust-mobile-progress/evidence/r7-mobile-build.json",
         "docs/08-interfaces/rust-mobile-progress/evidence/r7-security-audit.json",
         "docs/08-interfaces/rust-mobile-progress/evidence/r7-final-acceptance.json"
+      ]
+    },
+    "R8": {
+      "branch": "integration/rust-mobile-r5-final",
+      "base_sha": "5d92fc87464a52663b447e62f4bb7d98b18d8a9b",
+      "phase0_sha": "c4f7cbeb1181323bd1a8a1033630c74b5e7f8dbd",
+      "status": "PASS_WITH_EXTERNAL_GATES",
+      "gates": {
+        "implementation_and_linux_verified": "14/14 PASS",
+        "external_os_device_signing_soak": "6/6 PARKED_EXTERNAL"
+      },
+      "subagents": {
+        "R8-A": {
+          "branch": "feat/rust-mobile-r8-a-ios",
+          "sha": "8b9d02c"
+        },
+        "R8-B": {
+          "branch": "feat/rust-mobile-r8-b-native",
+          "sha": "3befdca"
+        },
+        "R8-C": {
+          "branch": "feat/rust-mobile-r8-c-web",
+          "sha": "ff8f81b8495234bf3310bb36a1b7ad99b11c5a41"
+        }
+      },
+      "evidence": [
+        "evidence/r8-ios-session-isolation.json",
+        "evidence/r8-ios-transport-contract.json",
+        "evidence/r8-android-product-contract.json",
+        "evidence/r8-desktop-product-bridge.json",
+        "evidence/r8-native-runtime-e2e.json",
+        "evidence/r8-mobile-build.json",
+        "evidence/r8-web-full-e2e.json",
+        "evidence/r8-web-performance.json",
+        "evidence/r8-web-large-history.json",
+        "evidence/r8-web-streaming-stress.json",
+        "evidence/r8-web-soak.json",
+        "evidence/r8-security-audit.json",
+        "evidence/r8-final-acceptance.json"
       ]
     }
   },

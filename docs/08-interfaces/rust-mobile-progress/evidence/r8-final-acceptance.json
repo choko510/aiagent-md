@@ -1,0 +1,46 @@
+{
+  "schemaVersion": "r8-final-acceptance.v1",
+  "evaluatedAtUtc": "2026-12-08T12:20:00Z",
+  "branch": "integration/rust-mobile-r5-final",
+  "pullRequest": "https://github.com/choko510/aiagent-md/pull/168",
+  "prStatus": "DRAFT_OPEN",
+  "implementationAndLinuxGates": {
+    "passed": 14,
+    "total": 14,
+    "status": "PASS"
+  },
+  "externalTargetOsAndSigningGates": {
+    "parkedExternal": 6,
+    "total": 6,
+    "status": "PARKED_EXTERNAL",
+    "items": [
+      "G-15: Windows 11 Native GUI, MS-IME, Credential Manager & Authenticode Signing",
+      "G-16: macOS Xcode XCFramework Link & iOS Simulator Automated Tests",
+      "G-17: Physical iOS Device URLSession/Keychain/IME & TestFlight Signing",
+      "G-18: Android Emulator / Physical Device Gboard IME, SAF & Release AAB Signing",
+      "G-19: Formal 60-Minute (3600s) Continuous Web Soak Gate (local 91.46s PASS / PARTIAL_LOCAL_SOAK)",
+      "G-20: Post-PR #162 Merge Migration Renumbering (0063-0065) & Final main Integration"
+    ]
+  },
+  "verifiedTotals": {
+    "rustWorkspaceTestsPassed": 166,
+    "rustWorkspaceTestsFailed": 0,
+    "clippyWarnings": 0,
+    "webFullE2eFlowsPassed": 16,
+    "webFullE2eFlowsTotal": 16,
+    "web10kHistorySeededMessages": 10000,
+    "web50HzAchievedHz": 52.46,
+    "web100HzAchievedHz": 98.17,
+    "webSoakActualSeconds": 91.46,
+    "webSoakFormalTargetSeconds": 3600,
+    "iosSessionIsolationTestsPassed": 30,
+    "iosTransportContractFlowsPassed": 6,
+    "androidProductContractFlowsPassed": 14,
+    "desktopProductBridgeFlowsPassed": 12,
+    "nativeRuntimeE2eFlowsPassed": 10,
+    "androidDebugApkBytes": 21312320,
+    "webDiffFiles": 0,
+    "backendMigrationsDiffFiles": 0
+  },
+  "verdict": "IMPLEMENTATION_COMPLETE_PENDING_EXTERNAL_GATES"
+}

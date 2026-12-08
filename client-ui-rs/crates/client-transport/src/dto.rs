@@ -610,6 +610,7 @@ pub struct TaskControlRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchDto {
+    #[serde(alias = "watchId")]
     pub id: String,
     #[serde(default)]
     pub title: String,
