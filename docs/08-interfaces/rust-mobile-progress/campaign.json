@@ -1,7 +1,7 @@
 {
   "campaign": "rust-first-mobile-productization",
   "repository": "choko510/aiagent-md",
-  "updated_at": "2026-12-08T13:32:00+09:00",
+  "updated_at": "2026-12-08T13:55:00+09:00",
   "baseline": {
     "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
     "main_schema_version": 52,
@@ -83,7 +83,23 @@
     },
     "R4": {
       "branch": "integration/rust-mobile-r4-mobile",
-      "status": "PENDING"
+      "base_sha": "d86abee2672a950a356582d75b92d85751a5f54c",
+      "head_sha": "808f6e696d8cef01b398b8392c126f9b2313a23b",
+      "status": "PASS",
+      "subagents": {
+        "R4-A": {
+          "branch": "feat/rust-mobile-r4-a-android",
+          "sha": "8a960c7ce648747121db0f0802552a6aba891c2b"
+        },
+        "R4-B": {
+          "branch": "feat/rust-mobile-r4-b-ios",
+          "sha": "2ec0b649acb9da115894e1ed46b6117c58717c6a"
+        },
+        "R4-C": {
+          "branch": "feat/rust-mobile-r4-c-mobile-ux",
+          "sha": "718a4283be981d855a034d97f96943631782f15c"
+        }
+      }
     },
     "R5": {
       "branch": "integration/rust-mobile-r5-final",
