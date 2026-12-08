@@ -148,7 +148,7 @@ def test_pg_rust_desktop_product_bridge_harness(
         assert result["allFlowsPassed"] is True
         assert result["windowsGuiE2eStatus"] == "PARKED_EXTERNAL"
         assert result["flows"]["canonicalModelsFetched"] is True
-        assert result["flows"]["realSseAndAssistantReplyPersisted"] is True
+        assert result["flows"]["assistantReplyPersisted"] is True
         assert result["flows"]["attachment3StepUpload"] is True
         assert result["flows"]["logoutIdentityRotationAndFailClosed"] is True
 

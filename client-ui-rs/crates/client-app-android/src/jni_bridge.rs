@@ -16,11 +16,7 @@ use crate::{
 
 #[inline]
 fn decode_handle(handle: jlong) -> u64 {
-    if handle <= 0 {
-        0
-    } else {
-        decode_handle(handle)
-    }
+    u64::try_from(handle).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -258,4 +254,19 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeValidateOrigin<'
             })
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_handle;
+
+    #[test]
+    fn decode_handle_is_non_recursive_and_rejects_non_positive() {
+        assert_eq!(decode_handle(-1), 0);
+        assert_eq!(decode_handle(i64::MIN), 0);
+        assert_eq!(decode_handle(0), 0);
+        assert_eq!(decode_handle(1), 1);
+        assert_eq!(decode_handle(42), 42);
+        assert_eq!(decode_handle(i64::MAX), i64::MAX as u64);
+    }
 }

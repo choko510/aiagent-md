@@ -3,17 +3,18 @@
   "counts": {
     "selectableModels": 1,
     "sseEventsReceived": 0,
-    "uploadedArtifactId": "01a25574-5e55-713b-9031-5c188c3ee4e5"
+    "uploadedArtifactId": "01a255a7-d2da-7000-b3e7-6715bda10ec4"
   },
-  "elapsedMs": 3037,
+  "elapsedMs": 5870,
   "flows": {
+    "assistantReplyPersisted": true,
     "attachment3StepUpload": true,
     "canonicalModelsFetched": true,
     "loginAndLiveSyncCompleted": true,
     "logoutIdentityRotationAndFailClosed": true,
     "noteCrud": true,
     "personalChatCrud": true,
-    "realSseAndAssistantReplyPersisted": true,
+    "realSseReceived": false,
     "spaceAndChannelCreated": true,
     "studioStateRefreshed": true,
     "threadCreated": true,

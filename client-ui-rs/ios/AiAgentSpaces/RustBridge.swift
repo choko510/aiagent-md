@@ -292,8 +292,13 @@ final class RustSessionBridge: ObservableObject {
            let json = String(data: data, encoding: .utf8) {
             dispatchJSONAsync(json) { [weak self] _ in
                 guard let self else { return }
-                self.transportAdapter?.invalidate(reason: "logout")
+                let oldAdapter = self.transportAdapter
                 self.transportAdapter = Self.makeTransportAdapter(owner: self)
+                // Allow the queued DELETE /v1/auth/session request a bounded 350ms window
+                // to reach the server while local state and Keychain are already purged fail-closed.
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
+                    oldAdapter?.invalidate(reason: "logout")
+                }
             }
         } else {
             transportAdapter?.invalidate(reason: "logout")

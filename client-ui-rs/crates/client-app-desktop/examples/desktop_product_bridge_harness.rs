@@ -227,6 +227,7 @@ fn main() {
 
     let mut sse_events_received = 0usize;
     let mut assistant_reply_seen = false;
+    let sse_wait_until = Instant::now() + Duration::from_secs(5);
     let reply_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < reply_deadline {
         for ev in bridge.try_recv_events() {
@@ -239,8 +240,12 @@ fn main() {
                 }
             }
         }
-        if assistant_reply_seen {
+        if assistant_reply_seen && sse_events_received > 0 {
             break;
+        }
+        if Instant::now() < sse_wait_until {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
         }
         bridge.send(BridgeCommand::FetchChannelMessagesPage {
             session_epoch: 2,
@@ -500,7 +505,8 @@ fn main() {
             "canonicalModelsFetched": !selectable_models.is_empty(),
             "personalChatCrud": true,
             "spaceAndChannelCreated": true,
-            "realSseAndAssistantReplyPersisted": assistant_reply_seen,
+            "realSseReceived": sse_events_received > 0,
+            "assistantReplyPersisted": assistant_reply_seen,
             "threadCreated": true,
             "noteCrud": true,
             "watchCrudPauseResumeDelete": true,

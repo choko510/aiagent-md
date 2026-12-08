@@ -288,6 +288,16 @@ pub enum WorkerCommand {
         identity: TransportIdentityEnvelope,
         title: String,
     },
+    CreatePersonalChatAndSendMessage {
+        session_epoch: u64,
+        identity: TransportIdentityEnvelope,
+        title: String,
+        content: String,
+        model: Option<String>,
+        artifact_ids: Vec<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
     UpdatePersonalChat {
         session_epoch: u64,
         identity: TransportIdentityEnvelope,
@@ -1159,6 +1169,74 @@ fn run_worker_loop(cmd_rx: Receiver<WorkerCommand>, evt_tx: Sender<WorkerEvent>)
                         session_epoch,
                         identity,
                         "load_workspace",
+                        err.to_string(),
+                    ),
+                }
+            }
+            WorkerCommand::CreatePersonalChatAndSendMessage {
+                session_epoch,
+                identity,
+                title,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                let Some(ref prod) = client else {
+                    emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_personal_chat_and_send",
+                        "backend_origin_not_configured",
+                    );
+                    continue;
+                };
+                let chat_req = CreatePersonalChatRequest {
+                    title,
+                    ..Default::default()
+                };
+                match prod.create_chat(&chat_req) {
+                    Ok(chat) => {
+                        let real_channel_id = chat.default_channel_id.clone().unwrap_or_else(|| chat.id.clone());
+                        let _ = evt_tx.send(WorkerEvent::PersonalChatCreated {
+                            session_epoch,
+                            identity: identity.clone(),
+                            chat: map_chat_dto(chat),
+                        });
+                        let req = SendMessageRequest {
+                            content,
+                            model,
+                            artifact_ids,
+                            idempotency_key: Some(idempotency_key.clone()),
+                            dispatch_task: Some(true),
+                            reply_to_message_id: None,
+                        };
+                        match prod.send_channel_message(&real_channel_id, &req) {
+                            Ok(resp) => {
+                                let _ = evt_tx.send(WorkerEvent::MessageSent {
+                                    session_epoch,
+                                    identity,
+                                    channel_id: real_channel_id,
+                                    logical_op_id,
+                                    message: Box::new(map_message_dto(resp.message)),
+                                });
+                            }
+                            Err(err) => emit_transport_err(
+                                &evt_tx,
+                                session_epoch,
+                                identity,
+                                "send_message",
+                                err.to_string(),
+                            ),
+                        }
+                    }
+                    Err(err) => emit_transport_err(
+                        &evt_tx,
+                        session_epoch,
+                        identity,
+                        "create_personal_chat",
                         err.to_string(),
                     ),
                 }

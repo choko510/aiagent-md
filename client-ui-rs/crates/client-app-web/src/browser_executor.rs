@@ -1990,7 +1990,7 @@ pub mod wasm_net {
                     Effect::PostMessage {
                         session_epoch,
                         channel_id,
-                        thread_id: _,
+                        thread_id,
                         content,
                         model,
                         artifact_ids,
@@ -2009,13 +2009,33 @@ pub mod wasm_net {
                             dispatch_task: Some(true),
                             reply_to_message_id: None,
                         };
-                        if let Ok(req) = build_post_message_request(
-                            &origin,
-                            csrf.as_deref(),
-                            &channel_id,
-                            &idempotency_key,
-                            &send_req,
-                        ) && let Ok((status, Some(resp))) =
+                        let req_res = match thread_id.as_deref() {
+                            Some(tid) => {
+                                validate_segment(tid).and_then(|clean_tid| {
+                                    let clean_idem = validate_header_value(&idempotency_key)?;
+                                    let path = routes::route_ui_thread_messages(&clean_tid, None);
+                                    let mut plan = build_same_origin_fetch_plan(
+                                        &origin,
+                                        &path,
+                                        HttpMethod::Post,
+                                        csrf.as_deref(),
+                                    )?;
+                                    plan.headers.insert("Idempotency-Key".to_owned(), clean_idem);
+                                    let body = serde_json::to_string(&send_req).map_err(|e| {
+                                        BrowserAdapterError::InvalidHeaderValue(e.to_string())
+                                    })?;
+                                    Ok(WebApiRequest::from_plan(plan, Some(body)))
+                                })
+                            }
+                            None => build_post_message_request(
+                                &origin,
+                                csrf.as_deref(),
+                                &channel_id,
+                                &idempotency_key,
+                                &send_req,
+                            ),
+                        };
+                        if let Ok(req) = req_res && let Ok((status, Some(resp))) =
                             execute_api_json::<SendMessageResponse>(&req).await
                             && (200..300).contains(&status)
                         {

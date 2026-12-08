@@ -463,6 +463,8 @@ fn main() {
     });
     assert!(!reverified.status.requires_reauth);
 
+    let pre_logout_messages_in_channel = session.state.chat.messages.len();
+
     // 14. Logout -> TransportIdentityEnvelope rotated & post-logout fail-closed.
     assert!(session.execute_command(AndroidCommand::Logout).ok);
     let (_, lo_seen) = poll_until(&mut session, Duration::from_secs(5), |_, seen| {
@@ -505,7 +507,7 @@ fn main() {
         },
         "counts": {
             "selectableModels": models_count,
-            "messagesInChannel": session.state.chat.messages.len(),
+            "messagesInChannel": pre_logout_messages_in_channel,
             "uploadedArtifactId": artifact_id
         }
     });

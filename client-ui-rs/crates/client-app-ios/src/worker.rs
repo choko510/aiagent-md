@@ -1736,11 +1736,20 @@ impl AppleUrlSessionTransportQueue {
 
     /// Processes a raw HTTP response delivered by Swift `URLSession`.
     pub fn submit_response(&mut self, resp: IosTransportResponse) -> IosTransportSubmitResult {
-        if let Some(ref incoming_identity) = resp.identity
-            && self
-                .identity_envelope()
-                .verify_match(incoming_identity)
-                .is_err()
+        let Some(ref incoming_identity) = resp.identity else {
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        };
+        if self
+            .identity_envelope()
+            .verify_match(incoming_identity)
+            .is_err()
         {
             return IosTransportSubmitResult {
                 ok: true,
@@ -2609,11 +2618,20 @@ impl AppleUrlSessionTransportQueue {
 
     /// Processes a raw SSE chunk or lifecycle update from Swift `URLSessionDataDelegate`.
     pub fn submit_sse_chunk(&mut self, sse: IosSseChunk) -> IosTransportSubmitResult {
-        if let Some(ref incoming_identity) = sse.identity
-            && self
-                .identity_envelope()
-                .verify_match(incoming_identity)
-                .is_err()
+        let Some(ref incoming_identity) = sse.identity else {
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        };
+        if self
+            .identity_envelope()
+            .verify_match(incoming_identity)
+            .is_err()
         {
             return IosTransportSubmitResult {
                 ok: true,

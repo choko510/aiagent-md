@@ -954,7 +954,6 @@ impl AndroidAppSession {
                 }
                 Effect::CreatePersonalChatAndPostMessage {
                     session_epoch,
-                    channel_id,
                     content,
                     model,
                     artifact_ids,
@@ -963,10 +962,16 @@ impl AndroidAppSession {
                     ..
                 } => {
                     if self.is_authenticated_and_ready() {
-                        let _ = self.worker.send(WorkerCommand::SendMessage {
+                        let derived_title: String = content.trim().chars().take(48).collect();
+                        let title = if derived_title.is_empty() {
+                            "New Chat".to_owned()
+                        } else {
+                            derived_title
+                        };
+                        let _ = self.worker.send(WorkerCommand::CreatePersonalChatAndSendMessage {
                             session_epoch: *session_epoch,
                             identity: identity.clone(),
-                            channel_id: channel_id.clone(),
+                            title,
                             content: content.clone(),
                             model: model.clone(),
                             artifact_ids: artifact_ids.clone(),

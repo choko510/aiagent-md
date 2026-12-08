@@ -23,7 +23,7 @@
     ]
   },
   "verifiedTotals": {
-    "rustWorkspaceTestsPassed": 166,
+    "rustWorkspaceTestsPassed": 167,
     "rustWorkspaceTestsFailed": 0,
     "clippyWarnings": 0,
     "webFullE2eFlowsPassed": 16,
@@ -31,14 +31,14 @@
     "web10kHistorySeededMessages": 10000,
     "web50HzAchievedHz": 52.46,
     "web100HzAchievedHz": 98.17,
-    "webSoakActualSeconds": 91.46,
+    "webSoakActualSeconds": 60.7,
     "webSoakFormalTargetSeconds": 3600,
     "iosSessionIsolationTestsPassed": 30,
     "iosTransportContractFlowsPassed": 6,
     "androidProductContractFlowsPassed": 14,
     "desktopProductBridgeFlowsPassed": 12,
     "nativeRuntimeE2eFlowsPassed": 10,
-    "androidDebugApkBytes": 21312320,
+    "androidDebugApkBytes": 21326904,
     "webDiffFiles": 0,
     "backendMigrationsDiffFiles": 0
   },

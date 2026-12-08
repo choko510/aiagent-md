@@ -473,7 +473,7 @@ impl BridgeEvent {
 
 pub struct ProductBridge {
     cmd_tx: Sender<BridgeCommand>,
-    event_rx: Receiver<BridgeEvent>,
+    event_rx: Receiver<(TransportIdentityEnvelope, BridgeEvent)>,
     active_identity: Arc<Mutex<TransportIdentityEnvelope>>,
     worker_handle: Option<JoinHandle<()>>,
 }
@@ -481,7 +481,7 @@ pub struct ProductBridge {
 impl ProductBridge {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCommand>();
-        let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
+        let (raw_event_tx, event_rx) = mpsc::channel::<(TransportIdentityEnvelope, BridgeEvent)>();
         let initial_identity = TransportIdentityEnvelope::new(
             SessionInstanceId::next(),
             TransportInstanceId::next(),
@@ -490,6 +490,11 @@ impl ProductBridge {
         );
         let active_identity = Arc::new(Mutex::new(initial_identity));
         let identity_for_worker = Arc::clone(&active_identity);
+        let event_tx = IdentityEventSender {
+            tx: raw_event_tx,
+            active_identity: Arc::clone(&active_identity),
+            pinned_identity: None,
+        };
         let worker_handle = thread::spawn(move || {
             run_worker_loop(cmd_rx, event_tx, ctx, identity_for_worker);
         });
@@ -524,8 +529,10 @@ impl ProductBridge {
 
     pub fn try_recv_events(&self) -> Vec<BridgeEvent> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.event_rx.try_recv() {
-            out.push(ev);
+        while let Ok((ev_identity, ev)) = self.event_rx.try_recv() {
+            if self.verify_event_identity(&ev_identity).is_ok() {
+                out.push(ev);
+            }
         }
         out
     }
@@ -556,9 +563,41 @@ fn rotate_bridge_identity(
     );
 }
 
+#[derive(Clone)]
+struct IdentityEventSender {
+    tx: Sender<(TransportIdentityEnvelope, BridgeEvent)>,
+    active_identity: Arc<Mutex<TransportIdentityEnvelope>>,
+    pinned_identity: Option<TransportIdentityEnvelope>,
+}
+
+impl IdentityEventSender {
+    fn send(&self, ev: BridgeEvent) -> bool {
+        let id = self.pinned_identity.clone().unwrap_or_else(|| {
+            self.active_identity
+                .lock()
+                .expect("product bridge identity mutex poisoned")
+                .clone()
+        });
+        self.tx.send((id, ev)).is_ok()
+    }
+
+    fn pinned_for_current(&self) -> Self {
+        let current = self
+            .active_identity
+            .lock()
+            .expect("product bridge identity mutex poisoned")
+            .clone();
+        Self {
+            tx: self.tx.clone(),
+            active_identity: Arc::clone(&self.active_identity),
+            pinned_identity: Some(current),
+        }
+    }
+}
+
 fn run_worker_loop(
     cmd_rx: Receiver<BridgeCommand>,
-    event_tx: Sender<BridgeEvent>,
+    event_tx: IdentityEventSender,
     ctx: egui::Context,
     active_identity: Arc<Mutex<TransportIdentityEnvelope>>,
 ) {
@@ -1076,7 +1115,7 @@ fn run_worker_loop(
                     }
                     let cancel = durable.cancel_handle();
                     active_sse_cancel = Some(Arc::clone(&cancel));
-                    let tx = event_tx.clone();
+                    let tx = event_tx.pinned_for_current();
                     let ctx_clone = ctx.clone();
 
                     thread::spawn(move || {
@@ -1596,7 +1635,7 @@ fn list_watches_compat(c: &ProductClient) -> Result<Vec<WatchDto>, TransportErro
     Ok(out)
 }
 
-fn send_err(tx: &Sender<BridgeEvent>, session_epoch: u64, context: &str, err: TransportError) {
+fn send_err(tx: &IdentityEventSender, session_epoch: u64, context: &str, err: TransportError) {
     match err {
         TransportError::HttpStatus {
             status: 401 | 403,

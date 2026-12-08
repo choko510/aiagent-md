@@ -97,14 +97,18 @@ def _seed_space_and_channel(
 
 def _sample_browser_memory_js() -> str:
     return """() => {
-        const diag = window.__RUST_V8_DIAG__ ? JSON.parse(window.__RUST_V8_DIAG__.statusJson()) : {};
+        const diagObj = window.__RUST_V8_DIAG__;
+        const diag = diagObj ? JSON.parse(diagObj.statusJson()) : {};
+        const wasmBytes = (diagObj && typeof diagObj.wasmMemoryBytes === 'function')
+            ? diagObj.wasmMemoryBytes()
+            : null;
         const jsHeap = (performance && performance.memory) ? performance.memory.usedJSHeapSize : null;
         return {
             jsHeapBytes: jsHeap,
-            wasmLinearMemoryBytes: diag.wasmLinearMemoryBytes ?? null,
+            wasmLinearMemoryBytes: wasmBytes,
             domNodeCount: document.querySelectorAll('*').length,
             messageElementCount: document.querySelectorAll('#v8-message-list .v8-msg').length,
-            listenerBindCount: diag.listenerBindCount ?? null,
+            listenerBindCount: diag.listenerBindInvocations ?? null,
             messageCountState: diag.messageCount ?? null,
         };
     }"""
@@ -481,7 +485,18 @@ def test_r8_c03_real_backend_sse_50hz_and_100hz_streaming_stress(
                             and results_by_mode["100hz"]["composerFocusPreserved"]
                         ),
                     },
-                    "status": "PASSED",
+                    "status": "PASSED"
+                    if (
+                        results_by_mode["50hz"]["achievedHz"] >= 45.0
+                        and results_by_mode["100hz"]["achievedHz"] >= 80.0
+                        and p95_50 <= 50.0
+                        and p95_100 <= 50.0
+                        and results_by_mode["50hz"]["composerTextPreserved"]
+                        and results_by_mode["100hz"]["composerTextPreserved"]
+                        and results_by_mode["50hz"]["composerFocusPreserved"]
+                        and results_by_mode["100hz"]["composerFocusPreserved"]
+                    )
+                    else "FAILED",
                 }
             finally:
                 await browser.close()
@@ -497,7 +512,7 @@ def test_r8_c03_real_backend_sse_50hz_and_100hz_streaming_stress(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     assert report["pageErrorCount"] == 0
-    assert report["thresholdsPassed"]["composerPreserved"]
+    assert all(report["thresholdsPassed"].values()), f"C-03 threshold failed: {report['thresholdsPassed']}"
     assert report["bursts"]["50hz"]["finalMarkerRendered"]
     assert report["bursts"]["100hz"]["finalMarkerRendered"]
 
@@ -603,12 +618,16 @@ def test_r8_c04_honest_continuous_mixed_traffic_soak(
                 first_heap = samples[0].get("jsHeapBytes") or 0
                 last_heap = samples[-1].get("jsHeapBytes") or 0
                 heap_growth_mb = round((last_heap - first_heap) / (1024 * 1024), 3)
-                first_wasm = samples[0].get("wasmLinearMemoryBytes") or 0
-                last_wasm = samples[-1].get("wasmLinearMemoryBytes") or 0
-                listener_counts = [
-                    s.get("listenerBindCount") for s in samples if s.get("listenerBindCount") is not None
-                ]
-                listener_stable = all(c == 1 for c in listener_counts) if listener_counts else True
+                assert all(s.get("wasmLinearMemoryBytes") is not None for s in samples), (
+                    "wasmMemoryBytes() must be non-null"
+                )
+                assert all(s.get("listenerBindCount") is not None for s in samples), (
+                    "listenerBindInvocations must be non-null"
+                )
+                first_wasm = int(samples[0]["wasmLinearMemoryBytes"])
+                last_wasm = int(samples[-1]["wasmLinearMemoryBytes"])
+                listener_counts = [int(s["listenerBindCount"]) for s in samples]
+                listener_stable = len(listener_counts) >= 2 and all(c == 1 for c in listener_counts)
 
                 short_stable = (
                     len(page_errors) == 0

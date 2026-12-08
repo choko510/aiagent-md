@@ -6,7 +6,7 @@ Every item below has its implementation code, unit/contract harnesses, and Linux
 
 ## 1. Windows Native GUI & Packaging Acceptance (Windows 11 x64 Host)
 
-- **Prerequisites**: Windows 11 x64, MSVC toolchain, GitHub Actions `workflow_dispatch` with `run_windows_release: true` (or local Windows host).
+- **Prerequisites**: Windows 11 x64, MSVC toolchain, GitHub Actions `workflow_dispatch` with `run_windows_and_ios: true` (or local Windows host).
 - **Commands**:
   ```powershell
   cd client-ui-rs
@@ -29,7 +29,7 @@ Every item below has its implementation code, unit/contract harnesses, and Linux
   cd client-ui-rs
   ./scripts/build-ios-xcframework.sh
   # Open / build client-ui-rs/ios/ Xcode project targeting iOS Simulator and iOS Device
-  xcodebuild test -project ios/AiAgentMobile.xcodeproj -scheme AiAgentMobile -destination 'platform=iOS Simulator,name=iPhone 16'
+  xcodebuild test -project ios/AiAgentSpaces.xcodeproj -scheme AiAgentSpaces -destination 'platform=iOS Simulator,name=iPhone 16'
   ```
 - **Manual / Simulator / Device Checks**:
   1. Verify XCFramework links cleanly (`aarch64-apple-ios` + `aarch64-apple-ios-sim`) with zero undefined symbols against `include/client_app_ios.h`.
@@ -62,8 +62,8 @@ Every item below has its implementation code, unit/contract harnesses, and Linux
 - **Prerequisites**: Dedicated CI runner or staging host with >= 65 min wall-clock budget, PG15 + Chromium Headless Shell.
 - **Command**:
   ```bash
-  AIAGENT_RUST_WEB_DIST_DIR=client-ui-rs/crates/client-app-web/dist \
-  AIAGENT_SOAK_DURATION_SECONDS=3600 \
+  AIAGENT_RUST_WEB_DIST_DIR=client-ui-rs/dist/rust-web \
+  AIAGENT_R8_SOAK_SECONDS=3600 \
   backend/.venv/bin/pytest backend/tests/test_rust_web_scale_and_soak_pg.py -k soak -s
   ```
 - **Acceptance Criteria**:

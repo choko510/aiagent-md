@@ -1638,7 +1638,7 @@ impl RuntimeExecutor {
                     Ok(c) => {
                         let c = Arc::new(c);
                         let req = LoginRequestDto { token, ttl_seconds };
-                        match c.login(&req) {
+                        match c.create_session(&req) {
                             Ok(_) => match perform_full_sync(&c) {
                                 Ok(payload) => {
                                     let synced_env = self.envelope_for_sync(&envelope, &payload);

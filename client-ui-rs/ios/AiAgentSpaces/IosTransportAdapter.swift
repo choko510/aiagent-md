@@ -376,7 +376,8 @@ final class IosTransportAdapter: NSObject {
                 return
             }
             if state.generation < self.minActiveGeneration
-                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId) {
+                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId)
+                || (self.activeTransportInstanceId != nil && self.activeTransportInstanceId != state.identity.transportInstanceId) {
                 self.activeTasks.removeValue(forKey: taskId)
                 self.taskByIdentifier.removeValue(forKey: taskId)
                 completionHandler(.cancel)
@@ -430,7 +431,8 @@ final class IosTransportAdapter: NSObject {
         stateQueue.async { [weak self] in
             guard let self, !self.isInvalidated, var state = self.activeTasks[taskId] else { return }
             if state.generation < self.minActiveGeneration
-                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId) {
+                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId)
+                || (self.activeTransportInstanceId != nil && self.activeTransportInstanceId != state.identity.transportInstanceId) {
                 dataTask.cancel()
                 self.activeTasks.removeValue(forKey: taskId)
                 self.taskByIdentifier.removeValue(forKey: taskId)
@@ -484,7 +486,8 @@ final class IosTransportAdapter: NSObject {
             self.taskByIdentifier.removeValue(forKey: taskId)
 
             if state.generation < self.minActiveGeneration
-                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId) {
+                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId)
+                || (self.activeTransportInstanceId != nil && self.activeTransportInstanceId != state.identity.transportInstanceId) {
                 return
             }
 

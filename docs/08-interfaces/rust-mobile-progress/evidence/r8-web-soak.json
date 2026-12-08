@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.0",
   "testId": "R8-C04-HONEST-SOAK",
-  "executedAtUtc": "2026-12-08T12:11:29.212443+00:00",
+  "executedAtUtc": "2026-12-08T12:31:19.399919+00:00",
   "environment": {
     "os": "Linux-6.12.105+-x86_64-with-glibc2.36",
     "kernel": "6.12.105+",
@@ -14,78 +14,68 @@
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "wasmBindgen": "wasm-bindgen 0.2.130"
   },
-  "actual_duration_seconds": 91.46,
+  "actual_duration_seconds": 60.7,
   "formal_target_seconds": 3600,
-  "opsCompleted": 112,
-  "sampleCount": 6,
+  "opsCompleted": 74,
+  "sampleCount": 5,
   "samples": [
     {
       "elapsedSeconds": 0.0,
       "opsCompleted": 0,
-      "jsHeapBytes": 2825299,
-      "wasmLinearMemoryBytes": null,
+      "jsHeapBytes": 2801078,
+      "wasmLinearMemoryBytes": 1245184,
       "domNodeCount": 116,
       "messageElementCount": 0,
-      "listenerBindCount": null,
+      "listenerBindCount": 1,
       "messageCountState": 0
     },
     {
-      "elapsedSeconds": 21.31,
+      "elapsedSeconds": 21.4,
       "opsCompleted": 26,
-      "jsHeapBytes": 3718469,
-      "wasmLinearMemoryBytes": null,
+      "jsHeapBytes": 3669397,
+      "wasmLinearMemoryBytes": 1245184,
       "domNodeCount": 162,
       "messageElementCount": 7,
-      "listenerBindCount": null,
+      "listenerBindCount": 1,
       "messageCountState": 7
     },
     {
-      "elapsedSeconds": 40.91,
+      "elapsedSeconds": 41.18,
       "opsCompleted": 50,
-      "jsHeapBytes": 2534901,
-      "wasmLinearMemoryBytes": null,
+      "jsHeapBytes": 2545825,
+      "wasmLinearMemoryBytes": 1310720,
       "domNodeCount": 198,
       "messageElementCount": 13,
-      "listenerBindCount": null,
+      "listenerBindCount": 1,
       "messageCountState": 13
     },
     {
-      "elapsedSeconds": 60.52,
+      "elapsedSeconds": 60.7,
       "opsCompleted": 74,
-      "jsHeapBytes": 3286738,
-      "wasmLinearMemoryBytes": null,
+      "jsHeapBytes": 3416086,
+      "wasmLinearMemoryBytes": 1310720,
       "domNodeCount": 204,
       "messageElementCount": 14,
-      "listenerBindCount": null,
+      "listenerBindCount": 1,
       "messageCountState": 19
     },
     {
-      "elapsedSeconds": 80.02,
-      "opsCompleted": 98,
-      "jsHeapBytes": 2852719,
-      "wasmLinearMemoryBytes": null,
+      "elapsedSeconds": 60.7,
+      "opsCompleted": 74,
+      "jsHeapBytes": 3423774,
+      "wasmLinearMemoryBytes": 1310720,
       "domNodeCount": 204,
       "messageElementCount": 14,
-      "listenerBindCount": null,
-      "messageCountState": 25
-    },
-    {
-      "elapsedSeconds": 91.46,
-      "opsCompleted": 112,
-      "jsHeapBytes": 3161717,
-      "wasmLinearMemoryBytes": null,
-      "domNodeCount": 204,
-      "messageElementCount": 14,
-      "listenerBindCount": null,
-      "messageCountState": 28
+      "listenerBindCount": 1,
+      "messageCountState": 19
     }
   ],
-  "heapGrowthMb": 0.321,
-  "wasmLinearMemoryDeltaBytes": 0,
+  "heapGrowthMb": 0.594,
+  "wasmLinearMemoryDeltaBytes": 65536,
   "listenerBindCountStable": true,
   "pageErrorCount": 0,
   "meets_short_soak_stability": true,
   "meets_formal_60m_gate": false,
   "status": "PARTIAL_LOCAL_SOAK",
-  "honestyNote": "Formal 60-minute (3600s) soak gate requires a dedicated external runner; this sandbox run executed continuously for 91.46s and verified zero errors, listener stability, and bounded memory growth."
+  "honestyNote": "Formal 60-minute (3600s) soak gate requires a dedicated external runner; this sandbox run executed continuously for 60.7s and verified zero errors, listener stability, and bounded memory growth."
 }

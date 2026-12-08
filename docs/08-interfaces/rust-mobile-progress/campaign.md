@@ -1,4 +1,4 @@
-# aiagent-md — Rust-first / Mobile Productization Campaign 台帳 (R0 – R7)
+# aiagent-md — Rust-first / Mobile Productization Campaign 台帳 (R0 – R8)
 
 - **Repository**: `choko510/aiagent-md`
 - **基準 `origin/main` SHA**: `9665cdcc4337afbf6ab425970a7fbdc2769b0282` (`APP_SCHEMA_VERSION=52`)
@@ -18,10 +18,10 @@
 | R4 | `integration/rust-mobile-r4-mobile` | `d86abee` | `808f6e6` | `PASS` | Android (Gradle/JNI/ローカルバンドル WebView/debug APK) & iOS (Xcode/Swift/C-FFI/ローカルバンドル WebView) |
 | R5 | `integration/rust-mobile-r5-final` | `025f44a` | `ac3be36` | `PASS` | 共通化監査、性能実測、CI/セキュリティ監査、最終累積 Draft PR #168 |
 | R6 | `integration/rust-mobile-r5-final` (PR #168) | `ac3be36` | `575ad70` | `PASS` | 共有 `client-runtime`、Web 実通信+実 PG/Chromium E2E、Android 実 Gradle APK、iOS 実通信ワーカー、CI 15/15 PASS |
-| R7 | `integration/rust-mobile-r5-final` (PR #168) | `575ad70` | *(finalizing)* | `PASS` | iOS `URLSession` Adapter + ネイティブ認証 + FFI 寿命安全、Android ネイティブ認証 + 14 Action 三者整合 + 差分 DOM/IME + 実 SAF 3-step Upload + APK 実ビルド、Web フル UI 10 フロー実 PG15+Chromium E2E + 実性能 + CUI-T18 構造化監査 + CI ゲート化、Native Runtime 実 PG15 ハーネス |
+| R7 | `integration/rust-mobile-r5-final` (PR #168) | `575ad70` | `5d92fc8` | `PASS` | iOS `URLSession` Adapter + ネイティブ認証 + FFI 寿命安全、Android ネイティブ認証 + 14 Action 三者整合 + 差分 DOM/IME + 実 SAF 3-step Upload + APK 実ビルド、Web フル UI 10 フロー実 PG15+Chromium E2E + 実性能 + CUI-T18 構造化監査 + CI ゲート化、Native Runtime 実 PG15 ハーネス |
 
 ## R8 — Final Product Hardening & Executable Acceptance
 
 - **Status**: `PASS_WITH_EXTERNAL_GATES` (14/14 implementation & Linux-executable gates `PASS`; 6/6 target-OS/device/signing/60-min soak gates `PARKED_EXTERNAL`)
 - **Summary**: See `r8.md`, `target-gates.md`, `product-reachability.md`, `runtime-unification.md`, `backend-162-compatibility.md`, and `external-acceptance-runbook.md`.
-- **Key Metrics**: 166/166 workspace tests PASS, 0 clippy warnings, 16/16 Web PG15+Chromium E2E flows PASS, 10,000-message PG15 history PASS, 50Hz/100Hz SSE stress PASS, 91.46s local soak (`PARTIAL_LOCAL_SOAK`), iOS 30/30 isolation + 6/6 PG15 contract PASS, Android 14/14 PG15 contract + APK `21,312,320 B` PASS, Desktop `ProductBridge` 12/12 PG15 PASS.
+- **Key Metrics**: 167/167 workspace tests PASS, 0 clippy warnings, 16/16 Web PG15+Chromium E2E flows PASS, 10,000-message PG15 history PASS, 50Hz/100Hz SSE stress PASS, 60.7s local soak (`PARTIAL_LOCAL_SOAK`), iOS 30/30 isolation + 6/6 PG15 contract PASS, Android 14/14 PG15 contract + APK `21,326,904 B` PASS, Desktop `ProductBridge` 12/12 PG15 PASS.
