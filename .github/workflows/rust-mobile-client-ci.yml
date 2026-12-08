@@ -62,8 +62,22 @@ jobs:
         run: cargo check --release --locked -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios
 
   rust-web-wasm:
-    name: Web Rust/WASM Build, Real Chromium Boot & Backend /rust-web Route Tests
+    name: Web Rust/WASM Build, Real PG15+Chromium Full-UI E2E & CUI-T18 Audit
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -88,49 +102,32 @@ jobs:
           ./scripts/build-web-wasm.sh --out-dir dist/rust-web
           test -f dist/rust-web/pkg/client_app_web.js
           test -f dist/rust-web/pkg/client_app_web_bg.wasm
-      - name: Backend /rust-web route tests & Real Chromium WASM Boot Smoke
+      - name: Backend /rust-web Route, CUI-T18 Structured Audit & Fail-Closed PG15+Chromium Full-UI E2E
         working-directory: backend
+        env:
+          CI: "true"
+          AIAGENT_TEST_PG_URL: "postgresql://postgres:pw@127.0.0.1:5432/postgres"
+          AIAGENT_RUST_WEB_DIST_DIR: "../client-ui-rs/dist/rust-web"
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
           uv sync --frozen
           uv run pytest tests/test_rust_web_route.py -v
-          uv run playwright install chromium
+          uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
+          uv run playwright install chromium --with-deps
+          uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
           uv run python - << 'PYEOF'
-          import asyncio, http.server, socketserver, threading
-          from pathlib import Path
-          from playwright.async_api import async_playwright
-
-          dist = (Path("..") / "client-ui-rs" / "dist" / "rust-web").resolve()
-          class Handler(http.server.SimpleHTTPRequestHandler):
-              def __init__(self, *a, **kw):
-                  super().__init__(*a, directory=str(dist), **kw)
-              def end_headers(self):
-                  self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; object-src 'none'")
-                  super().end_headers()
-              def log_message(self, *a): pass
-
-          httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
-          port = httpd.server_address[1]
-          th = threading.Thread(target=httpd.serve_forever, daemon=True)
-          th.start()
-
-          async def check():
-              errors = []
-              async with async_playwright() as p:
-                  b = await p.chromium.launch(headless=True)
-                  page = await b.new_page()
-                  page.on("pageerror", lambda e: errors.append(str(e)))
-                  await page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
-                  await page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
-                  assert await page.locator("#v8-message-list .v8-msg").count() == 0
-                  assert errors == [], f"WASM page errors: {errors}"
-                  await b.close()
-          try:
-              asyncio.run(check())
-              print("CHROMIUM_WASM_BOOT_SMOKE_PASS")
-          finally:
-              httpd.shutdown()
+          import xml.etree.ElementTree as ET
+          root = ET.parse("/tmp/rust-web-pg-e2e.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          assert total >= 1, f"Fail-closed gate: expected >= 1 collected E2E test, got {total}"
+          assert skipped == 0, f"Fail-closed gate: skipped tests forbidden ({skipped})"
+          assert failures == 0 and errors == 0, f"Fail-closed gate: failures={failures}, errors={errors}"
+          print(f"RUST_WEB_PG_E2E_FAIL_CLOSED_PASS tests={total} skipped={skipped}")
           PYEOF
 
   rust-android-debug:

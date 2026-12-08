@@ -1344,3 +1344,153 @@ fn file_picker_limits_clipboard_safe_download_and_deep_links() {
     assert!(parse_deep_link("#space/../etc/passwd").is_err());
     assert!(parse_deep_link("#space/<script>").is_err());
 }
+
+
+#[test]
+fn c05_all_15_effects_are_explicitly_classified_and_ui_forms_exist() {
+    use client_app_web::browser_executor::{
+        ArtifactListEntryDto, ArtifactListResponseDto, ModelCatalogEntryDto,
+        ModelCatalogResponseDto, apply_artifacts_response, apply_models_response,
+        build_list_artifacts_request, build_list_models_request, classify_effect_handler,
+    };
+    use client_app_web::WebAppController;
+    use client_core::{Capabilities, Effect};
+
+    let all_effects = vec![
+        Effect::CancelAllInFlightRequests {
+            reason: "logout".to_owned(),
+        },
+        Effect::CloseSseStream,
+        Effect::CloseBrowserObserveSocket,
+        Effect::PurgeSecretStore,
+        Effect::PurgeKvPrefix {
+            prefix: "v8:".to_owned(),
+        },
+        Effect::RevokeObjectUrls {
+            urls: vec!["blob:test".to_owned()],
+        },
+        Effect::FetchChannelMessages {
+            session_epoch: 1,
+            channel_id: "ch-1".to_owned(),
+            thread_id: None,
+            before: None,
+            after: None,
+        },
+        Effect::CreatePersonalChatAndPostMessage {
+            session_epoch: 1,
+            chat_id: "chat-1".to_owned(),
+            channel_id: "ch-1".to_owned(),
+            content: "hi".to_owned(),
+            model: Some("fake-gateway".to_owned()),
+            artifact_ids: vec![],
+            idempotency_key: "k1".to_owned(),
+            logical_op_id: "op1".to_owned(),
+        },
+        Effect::PostMessage {
+            session_epoch: 1,
+            channel_id: "ch-1".to_owned(),
+            thread_id: None,
+            content: "hi".to_owned(),
+            model: Some("fake-gateway".to_owned()),
+            artifact_ids: vec![],
+            idempotency_key: "k2".to_owned(),
+            logical_op_id: "op2".to_owned(),
+        },
+        Effect::ConnectSseStream {
+            session_epoch: 1,
+            channel_id: "ch-1".to_owned(),
+            last_event_id: None,
+        },
+        Effect::ReloadFullSnapshot {
+            session_epoch: 1,
+            reason: "resync".to_owned(),
+        },
+        Effect::PostApprovalDecision {
+            session_epoch: 1,
+            approval_id: "ap-1".to_owned(),
+            decision: "approve".to_owned(),
+            request_sha256: "abc".to_owned(),
+            record_version: 1,
+            goal_revision: 1,
+            idempotency_key: "k3".to_owned(),
+            logical_op_id: "op3".to_owned(),
+        },
+        Effect::PersistStudioRelease {
+            session_epoch: 1,
+            draft_id: "rel-1".to_owned(),
+            artifact_sha256: "sha".to_owned(),
+        },
+        Effect::RollbackStudioToLkg {
+            session_epoch: 1,
+            release_id: None,
+        },
+        Effect::EmitNotice {
+            message: "ok".to_owned(),
+        },
+    ];
+    assert_eq!(all_effects.len(), 15);
+    let names: std::collections::BTreeSet<&str> =
+        all_effects.iter().map(classify_effect_handler).collect();
+    assert_eq!(names.len(), 15);
+
+    let mut ctrl = WebAppController::new();
+    let skeleton = ctrl.render_initial_skeleton_html();
+    for required_id in [
+        "id=\"btn-new-chat\"",
+        "id=\"v8-new-space-form\"",
+        "id=\"v8-new-channel-form\"",
+        "id=\"v8-model-select\"",
+        "id=\"v8-file-input\"",
+        "id=\"btn-logout\"",
+    ] {
+        assert!(
+            skeleton.contains(required_id),
+            "skeleton missing required control {required_id}"
+        );
+    }
+
+    ctrl.set_authenticated_session("op", "u1", "ws1", Capabilities::default(), Some("csrf-1"));
+    let epoch = ctrl.state.session.scope.session_epoch;
+    let m_req = build_list_models_request("https://app.example.test").unwrap();
+    assert!(m_req.plan.url.ends_with("/v1/models"));
+    assert!(apply_models_response(
+        &mut ctrl,
+        epoch,
+        &ModelCatalogResponseDto {
+            models: vec![
+                ModelCatalogEntryDto {
+                    model: "fake-gateway".to_owned(),
+                    enabled: true,
+                    selectable: true,
+                },
+                ModelCatalogEntryDto {
+                    model: "fake-gateway-fast".to_owned(),
+                    enabled: true,
+                    selectable: true,
+                },
+            ],
+        },
+    ));
+    assert_eq!(ctrl.available_models.len(), 2);
+    assert_eq!(
+        ctrl.state.chat.selected_model.as_deref(),
+        Some("fake-gateway")
+    );
+
+    let a_req = build_list_artifacts_request("https://app.example.test", 20).unwrap();
+    assert!(a_req.plan.url.contains("/v1/ui/artifacts?limit=20"));
+    assert!(apply_artifacts_response(
+        &mut ctrl,
+        epoch,
+        &ArtifactListResponseDto {
+            items: vec![ArtifactListEntryDto {
+                artifact_id: "art-1".to_owned(),
+                file_name: Some("report.txt".to_owned()),
+                mime_type: Some("text/plain".to_owned()),
+                media_type: None,
+                byte_length: Some(42),
+            }],
+        },
+    ));
+    assert!(ctrl.state.activity.artifacts.contains_key("art-1"));
+}

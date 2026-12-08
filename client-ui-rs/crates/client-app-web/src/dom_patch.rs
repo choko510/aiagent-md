@@ -111,6 +111,7 @@ pub enum DomPatchRegion {
     ApprovalBadge,
     TakeoverBadge,
     AttachmentDrafts,
+    ModelSelect,
 }
 
 impl DomPatchRegion {
@@ -135,6 +136,7 @@ impl DomPatchRegion {
             Self::ApprovalBadge => "v8-approval-badge",
             Self::TakeoverBadge => "v8-takeover-badge",
             Self::AttachmentDrafts => "v8-attachment-drafts",
+            Self::ModelSelect => "v8-model-select",
         }
     }
 
@@ -173,6 +175,8 @@ pub struct DomAttributesSnapshot {
     pub has_approval_badge: bool,
     pub has_takeover_badge: bool,
     pub login_busy: bool,
+    pub new_space_form_open: bool,
+    pub new_channel_form_open: bool,
 }
 
 /// Complete snapshot of all patchable DOM regions & attributes.
@@ -314,6 +318,14 @@ pub fn render_skeleton_html(
                   <div id=\"v8-channels-header\" class=\"v8-channels-header\">#</div>\
                   <button id=\"btn-create-channel\" type=\"button\" class=\"v8-btn\" aria-label=\"チャンネル作成\">+</button>\
                 </div>\
+                <form id=\"v8-new-space-form\" class=\"v8-inline-form\" aria-label=\"スペース作成フォーム\" hidden>\
+                  <input id=\"v8-new-space-name\" name=\"name\" type=\"text\" class=\"v8-inline-input\" placeholder=\"新しいスペース名\" required />\
+                  <button id=\"btn-new-space-submit\" type=\"submit\" class=\"v8-btn-primary\">スペース作成</button>\
+                </form>\
+                <form id=\"v8-new-channel-form\" class=\"v8-inline-form\" aria-label=\"チャンネル作成フォーム\" hidden>\
+                  <input id=\"v8-new-channel-name\" name=\"name\" type=\"text\" class=\"v8-inline-input\" placeholder=\"新しいチャンネル名\" required />\
+                  <button id=\"btn-new-channel-submit\" type=\"submit\" class=\"v8-btn-primary\">チャンネル作成</button>\
+                </form>\
                 <ul id=\"v8-channel-list\" class=\"v8-channel-list\" role=\"list\"></ul>\
               </aside>\
               <aside id=\"v8-history-overlay\" class=\"v8-history-overlay\" aria-label=\"最近のチャット履歴\" aria-hidden=\"true\" hidden>\
@@ -350,6 +362,7 @@ pub fn render_skeleton_html(
                 </section>\
                 <div id=\"v8-attachment-drafts\" class=\"v8-attachment-drafts\" aria-label=\"添付ファイル一覧\"></div>\
                 <form id=\"v8-composer\" class=\"v8-composer\" data-placement=\"centered\">\
+                  <select id=\"v8-model-select\" class=\"v8-model-select\" aria-label=\"モデル選択\"></select>\
                   <input id=\"v8-file-input\" type=\"file\" class=\"v8-file-input\" multiple hidden />\
                   <button id=\"btn-attach\" type=\"button\" class=\"v8-btn\" aria-label=\"ファイル添付\">添付</button>\
                   <textarea id=\"v8-input\" rows=\"2\" aria-label=\"メッセージ入力\" placeholder=\"メッセージを入力（Shift+Enterで改行）\"></textarea>\

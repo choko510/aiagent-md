@@ -1,15 +1,23 @@
-"""Real PostgreSQL + multi-process Stack + Chromium E2E tests for Rust/WASM Web (/rust-web/)."""
+"""Real PostgreSQL + multi-process Stack + Chromium full-UI E2E & performance tests for Rust/WASM Web (/rust-web/).
+
+All product flows are driven exclusively through real browser UI interactions (clicks, form inputs,
+select changes, file input selection) routed through Rust/WASM (`browser_executor.rs`) — zero
+`page.evaluate("fetch(...)")` API shortcuts.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +50,18 @@ def _model_catalog(_tenant_id: str) -> dict[str, Any]:
                 "externalRecipient": False,
                 "capabilities": None,
                 "rate": {"configured": False},
-            }
+            },
+            {
+                "model": "fake-gateway-fast",
+                "enabled": True,
+                "revision": "1",
+                "status": "READY_DEV",
+                "reason": "OK",
+                "selectable": True,
+                "externalRecipient": False,
+                "capabilities": None,
+                "rate": {"configured": False},
+            },
         ],
     }
 
@@ -77,26 +96,48 @@ def _resolve_chromium_executable() -> str | None:
     return shutil.which("chromium") or shutil.which("google-chrome")
 
 
-def test_pg_chromium_rust_wasm_web_12_flows_and_perf(
+def _percentile(values: list[float], pct: float) -> float:
+    assert values, "cannot compute percentile of empty list"
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(ordered[idx], 2)
+
+
+def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
     stack: Stack,
     pg: PgEnv,
     dbs: dict[str, Database],
     tmp_path: Path,
 ) -> None:
-    """Real PostgreSQL + FastAPI + Queue + Runtime Worker + Fake Model Provider + Chromium WASM E2E.
+    """Real PostgreSQL + FastAPI + Queue + Runtime Worker + Fake Model Provider + Chromium WASM full-UI E2E.
 
-    Covers all 12 R6-D flows:
-    1. Login  2. Personal chat create  3. Message send  4. Task/Run generation
-    5. SSE AI response  6. Persistent reflection  7. Multi-turn context reference
-    8. Space/Channel ops  9. Attachment & Artifact  10. Approval/Stop control
-    11. Reconnect (reload recovery)  12. Logout & scope purge
+    Covers all 10 C-02 flows purely through public browser UI interactions + C-03 real performance metrics:
+    1. Unauthenticated boot (0 sample items, strict CSP)
+    2. Invalid token login failure -> valid token login success
+    3. Personal chat create, switch & model selection (#v8-model-select)
+    4. Message send -> real SSE / Runtime Worker / Fake Model Provider assistant DOM response
+    5. Multi-turn send & PostgreSQL persistence
+    6. Space create (#v8-new-space-form), Channel create (#v8-new-channel-form), Channel switch
+    7. File attachment (#v8-file-input) -> 3-step Upload -> attachment-bearing message send
+    8. Activity / Studio / Artifact panels & Observe production hard-off
+    9. Reload recovery (session cookie + PostgreSQL persisted messages restored)
+    10. Logout button (#btn-logout) -> #v8-login-view + scope purge (0 DOM messages + re-auth check)
     """
-    playwright_async = pytest.importorskip("playwright.async_api")
-    async_playwright = playwright_async.async_playwright
+    fail_closed = bool(os.environ.get("CI") or os.environ.get("AIAGENT_RUST_WEB_DIST_DIR"))
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as exc:
+        if fail_closed:
+            pytest.fail(f"playwright.async_api is required in fail-closed CI mode: {exc}")
+        pytest.skip(f"playwright.async_api unavailable: {exc}")
 
     rust_dist = _resolve_rust_web_dist()
-    if not (rust_dist / "index.html").is_file() or not (rust_dist / "pkg" / "client_app_web_bg.wasm").is_file():
-        pytest.skip(f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh")
+    wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
+    if not (rust_dist / "index.html").is_file() or not wasm_path.is_file():
+        msg = f"Rust/WASM dist bundle not built at {rust_dist}; run client-ui-rs/scripts/build-web-wasm.sh"
+        if fail_closed:
+            pytest.fail(msg)
+        pytest.skip(msg)
 
     t1 = admin.provision_tenant(pg.owner)
     old_env = {
@@ -122,12 +163,18 @@ def test_pg_chromium_rust_wasm_web_12_flows_and_perf(
     )
     port, srv, th, sock = _start_uvicorn_thread(app)
     base_url = f"http://127.0.0.1:{port}"
-    perf_out = os.environ.get("AIAGENT_R6_PERF_OUT")
+    e2e_out = os.environ.get("AIAGENT_R7_E2E_OUT")
+    perf_out = os.environ.get("AIAGENT_R7_PERF_OUT")
 
-    async def _drive() -> dict[str, Any]:
+    upload_file = tmp_path / "r7-prices.csv"
+    upload_file.write_text("item,price\nquantum_widget,4200\n", encoding="utf-8")
+
+    async def _drive() -> tuple[dict[str, Any], dict[str, Any]]:
         page_errors: list[str] = []
-        console_errors: list[str] = []
-        launch_kw: dict[str, Any] = {"headless": True, "args": ["--no-sandbox", "--disable-dev-shm-usage"]}
+        launch_kw: dict[str, Any] = {
+            "headless": True,
+            "args": ["--no-sandbox", "--disable-dev-shm-usage", "--enable-precise-memory-info"],
+        }
         if os.environ.get("AIAGENT_USE_SYSTEM_CHROMIUM") == "1":
             exe = _resolve_chromium_executable()
             if exe:
@@ -135,215 +182,412 @@ def test_pg_chromium_rust_wasm_web_12_flows_and_perf(
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(**launch_kw)
-            context = await browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
-            page = await context.new_page()
-            page.on("pageerror", lambda err: page_errors.append(str(err)))
-            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
             try:
-                # 0. Cold boot of real Rust/WASM app (unauthenticated -> login view, ZERO sample data)
-                t0 = time.perf_counter()
+                # -----------------------------------------------------------------
+                # C-03: Measure Cold Boot across 5 fresh browser contexts
+                # -----------------------------------------------------------------
+                cold_boot_trials_ms: list[float] = []
+                for _ in range(5):
+                    boot_ctx = await browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
+                    boot_page = await boot_ctx.new_page()
+                    boot_page.on("pageerror", lambda err: page_errors.append(str(err)))
+                    try:
+                        t0 = time.perf_counter()
+                        bresp = await boot_page.goto(f"{base_url}/rust-web/", wait_until="networkidle")
+                        assert bresp is not None and bresp.status == 200
+                        await boot_page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
+                        cold_boot_trials_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
+                    finally:
+                        await boot_ctx.close()
+
+                # -----------------------------------------------------------------
+                # Main E2E Context (10 full-UI flows, zero fetch() shortcuts)
+                # -----------------------------------------------------------------
+                context = await browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
+                page = await context.new_page()
+                api_trace: list[str] = []
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.on(
+                    "response",
+                    lambda r: api_trace.append(f"{r.request.method} {r.url.split('127.0.0.1')[1] if '127.0.0.1' in r.url else r.url} -> {r.status}")
+                    if "/v1/" in r.url
+                    else None,
+                )
+                flows: dict[str, str] = {}
+
+                # 1. Unauthenticated boot (0 sample data, strict CSP)
                 resp = await page.goto(f"{base_url}/rust-web/", wait_until="networkidle")
                 assert resp is not None and resp.status == 200
                 csp = resp.headers.get("content-security-policy", "")
                 assert "'wasm-unsafe-eval'" in csp
                 assert "'unsafe-eval'" not in csp
-
                 await page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
-                boot_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
                 assert await page.locator("#v8-shell-view").get_attribute("hidden") is not None
                 assert await page.locator("#v8-message-list .v8-msg").count() == 0
+                flows["01_unauthenticated_boot_strict_csp"] = "PASS"
 
-                # 1. Flow 1: Real login via #v8-login-form -> POST /v1/auth/session
+                # 2. Invalid token login failure -> valid token login success
+                await page.locator("#v8-login-token").fill("aiag_invalid_token_r7")
+                await page.locator("#btn-login-submit").click()
+                await page.wait_for_function(
+                    """() => {
+                        const err = document.querySelector('#v8-login-error');
+                        return err && err.textContent && err.textContent.trim().length > 0;
+                    }""",
+                    timeout=10000,
+                )
+                assert await page.locator("#v8-login-view").get_attribute("hidden") is None
+                assert await page.locator("#v8-shell-view").get_attribute("hidden") is not None
+
                 await page.locator("#v8-login-token").fill(t1["token"])
-                await page.locator("#v8-login-form button[type='submit']").click()
+                await page.locator("#btn-login-submit").click()
                 await page.locator("#v8-shell-view:not([hidden])").wait_for(timeout=15000)
                 assert await page.locator("#v8-login-view").get_attribute("hidden") is not None
+                flows["02_login_failure_then_success"] = "PASS"
 
-                # Verify incremental DOM focus preservation on #v8-input
+                # 3. Personal chat create, switch & model selection (#v8-model-select)
+                await page.wait_for_function(
+                    """() => document.querySelectorAll('#v8-model-select option[value="fake-gateway"]').length > 0""",
+                    timeout=10000,
+                )
+                await page.locator("#v8-model-select").select_option("fake-gateway")
+                selected_model = await page.locator("#v8-model-select").input_value()
+                assert selected_model == "fake-gateway"
+
+                await page.locator("#btn-home").click()
+                await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5000)
+                await page.locator("#btn-new-chat").click()
                 await page.locator("#v8-input").focus()
                 assert await page.evaluate("document.activeElement && document.activeElement.id") == "v8-input"
+                flows["03_personal_chat_create_and_model_select"] = "PASS"
 
-                cookies = await context.cookies()
-                csrf_cookie = next((c["value"] for c in cookies if "csrf" in c["name"].lower()), "")
-
-                # 2-7. Flows 2..7: Personal chat create -> Message send -> Task/Run -> SSE AI response ->
-                # Persistent reflection -> Multi-turn reference
+                # 4. Message send -> real SSE / Runtime Worker / Fake Model Provider assistant response
                 await page.locator("#v8-input").fill("こんにちは、最初の質問です。合言葉は ALPHA-77 です。")
-                await page.locator("#btn-send").click()
+                async with page.expect_response(
+                    lambda r: r.request.method == "POST" and "/messages" in r.url and r.status == 201,
+                    timeout=15000,
+                ):
+                    await page.locator("#btn-send").click()
 
                 await page.wait_for_function(
                     """() => {
-                        const list = document.querySelector('#v8-message-list');
-                        return list && list.innerText.includes('ALPHA-77');
+                        const users = document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']");
+                        return Array.from(users).some(el => el.innerText.includes('ALPHA-77'));
                     }""",
-                    timeout=20000,
+                    timeout=15000,
                 )
+                res_w1 = await asyncio.to_thread(stack.worker)
+                assert res_w1.returncode == 0, res_w1.stderr[-2000:]
+                await page.wait_for_function(
+                    """() => {
+                        const assistants = document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']");
+                        return assistants.length >= 1 && assistants[0].innerText.trim().length > 0;
+                    }""",
+                    timeout=25000,
+                )
+                flows["04_message_send_and_live_assistant_sse_response"] = "PASS"
 
+                # 5. Multi-turn send & PostgreSQL persistence + personal chat history switch
                 await page.locator("#v8-input").focus()
                 assert await page.evaluate("document.activeElement && document.activeElement.id") == "v8-input"
-
                 await page.locator("#v8-input").fill("さきほどの合言葉を繰り返してください。")
-                await page.locator("#btn-send").click()
+                async with page.expect_response(
+                    lambda r: r.request.method == "POST" and "/messages" in r.url and r.status == 201,
+                    timeout=15000,
+                ):
+                    await page.locator("#btn-send").click()
+                await page.wait_for_function(
+                    """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']").length >= 2""",
+                    timeout=15000,
+                )
+                res_w2 = await asyncio.to_thread(stack.worker)
+                assert res_w2.returncode == 0, res_w2.stderr[-2000:]
+
                 await page.wait_for_function(
                     """() => {
-                        const list = document.querySelector('#v8-message-list');
-                        return list && list.innerText.includes('繰り返してください');
+                        const users = document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']");
+                        const assistants = document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']");
+                        return users.length >= 2 && assistants.length >= 2;
                     }""",
-                    timeout=20000,
+                    timeout=25000,
+                )
+                # Verify personal chat appears in history overlay and can be switched via UI
+                await page.locator("#btn-home").click()
+                await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5000)
+                assert await page.locator("#v8-history-list .v8-history-item").count() >= 1
+                await page.locator("#v8-history-list .v8-history-item").first.click()
+                await page.wait_for_function(
+                    """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']").length >= 2""",
+                    timeout=15000,
+                )
+                flows["05_multi_turn_and_pg_persistence"] = "PASS"
+
+                # 6. Space create (#v8-new-space-form), Channel create (#v8-new-channel-form), Channel switch
+                await page.locator("#btn-create-space").click()
+                await page.locator("#v8-new-space-form:not([hidden])").wait_for(timeout=5000)
+                await page.locator("#v8-new-space-name").fill("R7 E2E Space")
+                await page.locator("#btn-new-space-submit").click()
+                await page.wait_for_function(
+                    """() => document.querySelectorAll('#v8-space-list .v8-space-btn').length >= 1""",
+                    timeout=15000,
                 )
 
-                # Flows 8..10: Space/Channel CRUD, 3-step Attachment Upload, Activity/Studio/Policy
-                api_results = await page.evaluate(
-                    """async (csrfFallback) => {
-                        const sessRes = await fetch('/v1/auth/session', { credentials: 'include' });
-                        const sess = await sessRes.json();
-                        const resolvedCsrf = sess.csrfToken || csrfFallback || '';
-                        const headers = (extra = {}) => {
-                            const h = { 'Content-Type': 'application/json', ...extra };
-                            if (resolvedCsrf) h['X-CSRF-Token'] = resolvedCsrf;
-                            return h;
-                        };
-
-                        const chatsRes = await fetch('/v1/ui/chats', { credentials: 'include' });
-                        const chats = await chatsRes.json();
-
-                        // Flow 8: Space & Channel CRUD
-                        const spRes = await fetch('/v1/ui/spaces', {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers: headers(),
-                            body: JSON.stringify({ name: 'R6 E2E Space', description: 'Live PG E2E' }),
-                        });
-                        const spJson = await spRes.json();
-                        const spaceId = spJson.space ? spJson.space.id : spJson.id;
-                        const chRes = await fetch(`/v1/ui/spaces/${spaceId}/channels`, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers: headers(),
-                            body: JSON.stringify({ name: 'r6-live', kind: 'text' }),
-                        });
-
-                        // Flow 9: 3-step Attachment Upload init
-                        const payload = 'hello-r6-attachment';
-                        const enc = new TextEncoder().encode(payload);
-                        const hashBuf = await crypto.subtle.digest('SHA-256', enc);
-                        const sha256 = Array.from(new Uint8Array(hashBuf))
-                            .map(b => b.toString(16).padStart(2, '0')).join('');
-                        const initRes = await fetch('/v1/multimodal/uploads', {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers: headers(),
-                            body: JSON.stringify({
-                                fileName: 'r6-note.txt',
-                                declaredMediaType: 'text/plain',
-                                byteLength: enc.byteLength,
-                                sha256,
-                                idempotencyKey: 'r6-e2e-upload-1',
-                            }),
-                        });
-
-                        // Flow 10: Activity & Studio state
-                        const actRes = await fetch('/v1/ui/activity?filter=all&limit=20', { credentials: 'include' });
-                        const actJson = await actRes.json();
-                        const studioRes = await fetch('/v1/ui/studio/state', { credentials: 'include' });
-                        const studioJson = await studioRes.json();
-
-                        return {
-                            sessStatus: sessRes.status,
-                            authenticated: sess.authenticated,
-                            chatsCount: (chats.items || []).length,
-                            spaceStatus: spRes.status,
-                            spaceId,
-                            channelStatus: chRes.status,
-                            uploadInitStatus: initRes.status,
-                            activityStatus: actRes.status,
-                            activityItems: (actJson.items || []).length,
-                            studioStatus: studioRes.status,
-                            wasmGuestEnabled: studioJson.policy ? studioJson.policy.wasmEnabled : false,
-                        };
-                    }""",
-                    csrf_cookie,
+                await page.locator("#btn-create-channel").click()
+                await page.locator("#v8-new-channel-form:not([hidden])").wait_for(timeout=5000)
+                await page.locator("#v8-new-channel-name").fill("r7-live")
+                await page.locator("#btn-new-channel-submit").click()
+                await page.wait_for_function(
+                    """() => Array.from(document.querySelectorAll('#v8-channel-list .v8-channel-btn'))
+                        .some(el => el.innerText.includes('r7-live'))""",
+                    timeout=15000,
                 )
-                assert api_results["sessStatus"] == 200 and api_results["authenticated"] is True
-                assert api_results["chatsCount"] >= 1
-                assert api_results["spaceStatus"] in (200, 201), api_results
-                assert api_results["channelStatus"] in (200, 201), api_results
-                assert api_results["uploadInitStatus"] in (200, 201), api_results
-                assert api_results["activityStatus"] == 200
-                assert api_results["studioStatus"] == 200
-                assert api_results["wasmGuestEnabled"] is False
+                await page.locator("#v8-channel-list .v8-channel-btn", has_text="r7-live").click()
+                await page.wait_for_function(
+                    """() => {
+                        const t = document.querySelector('#v8-title');
+                        return t && t.textContent && t.textContent.includes('Space:');
+                    }""",
+                    timeout=10000,
+                )
+                flows["06_space_and_channel_create_and_switch"] = "PASS"
 
-                # Real browser performance measurement (frame p95, DOM nodes, JS heap)
-                perf_metrics = await page.evaluate(
+                # 7. File attachment (#v8-file-input) -> 3-step Upload -> message send with attachment
+                await page.locator("#v8-file-input").set_input_files(str(upload_file))
+                await page.wait_for_function(
+                    """() => Array.from(document.querySelectorAll('#v8-attachment-drafts .v8-attachment-chip'))
+                        .some(el => el.innerText.includes('r7-prices.csv'))""",
+                    timeout=15000,
+                )
+                await page.locator("#v8-input").fill("添付ファイルの内容を確認してください。")
+                async with page.expect_response(
+                    lambda r: r.request.method == "POST" and "/messages" in r.url and r.status == 201,
+                    timeout=15000,
+                ):
+                    await page.locator("#btn-send").click()
+                await page.wait_for_function(
+                    """() => document.querySelectorAll('#v8-message-list .v8-msg .v8-msg-attachments').length >= 1""",
+                    timeout=15000,
+                )
+                res_w3 = await asyncio.to_thread(stack.worker)
+                assert res_w3.returncode == 0, res_w3.stderr[-2000:]
+                await page.wait_for_function(
+                    """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']").length >= 1""",
+                    timeout=25000,
+                )
+                flows["07_attachment_3step_upload_and_message_send"] = "PASS"
+
+                # 8. Activity / Studio / Artifact panels & Observe production hard-off
+                await page.locator("#btn-nav-activity").click()
+                await page.locator("#v8-activity:not([hidden])").wait_for(timeout=5000)
+                await page.wait_for_function(
+                    """() => document.querySelectorAll('#v8-activity-list .v8-activity-item').length >= 1""",
+                    timeout=15000,
+                )
+
+                await page.locator("#btn-nav-studio").click()
+                await page.locator("#v8-studio:not([hidden])").wait_for(timeout=5000)
+                assert await page.locator("#v8-studio").get_attribute("data-wasm-enabled") == "false"
+                studio_text = await page.locator("#v8-studio-body").inner_text()
+                assert "Tier 1" in studio_text
+
+                await page.locator("#btn-open-artifacts").click()
+                await page.locator("#v8-side:not([hidden])").wait_for(timeout=5000)
+                await page.wait_for_function(
+                    """() => document.querySelectorAll('#v8-tab-body .v8-artifact-item').length >= 1""",
+                    timeout=15000,
+                )
+
+                await page.locator("#btn-open-observe").click()
+                await page.locator("#v8-observe-panel").wait_for(timeout=5000)
+                assert await page.locator("#v8-observe-panel").get_attribute("data-status") == "HARD_OFF"
+                observe_text = await page.locator("#v8-observe-panel").inner_text()
+                assert "HARD_OFF" in observe_text
+                flows["08_activity_studio_artifact_and_observe_hard_off"] = "PASS"
+
+                # Return to personal chat before reload so persisted multi-turn messages are restored
+                await page.locator("#btn-home").click()
+                await page.locator("#v8-history-overlay:not([hidden])").wait_for(timeout=5000)
+                await page.locator("#v8-history-list .v8-history-item").first.click()
+                await page.wait_for_function(
+                    """() => document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']").length >= 2""",
+                    timeout=15000,
+                )
+
+                # -----------------------------------------------------------------
+                # C-03: High-load Frame p95 (scroll + Japanese IME + rapid updates)
+                #       + Separate JS Heap & WASM Linear Memory + DOM/Listener counts
+                # -----------------------------------------------------------------
+                load_metrics = await page.evaluate(
                     """async () => {
+                        const feed = document.querySelector('#v8-feed');
+                        const input = document.querySelector('#v8-input');
                         const frames = [];
                         let last = performance.now();
-                        for (let i = 0; i < 15; i++) {
+                        for (let i = 0; i < 30; i++) {
+                            if (feed) {
+                                feed.scrollTop = (i % 5) * 80;
+                                feed.dispatchEvent(new Event('scroll'));
+                            }
+                            if (input) {
+                                if (i % 6 === 0) {
+                                    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+                                } else if (i % 6 === 2) {
+                                    input.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'にほんご変換' }));
+                                } else if (i % 6 === 4) {
+                                    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語変換' }));
+                                }
+                                input.value = '負荷計測テスト ' + i;
+                                input.dispatchEvent(new Event('input', { bubbles: true }));
+                            }
                             await new Promise(r => requestAnimationFrame(r));
                             const now = performance.now();
                             frames.push(now - last);
                             last = now;
                         }
-                        frames.sort((a, b) => a - b);
-                        const p95 = frames[Math.min(frames.length - 1, Math.floor(frames.length * 0.95))];
-                        const mem = performance.memory ? {
-                            usedJSHeapSize: performance.memory.usedJSHeapSize,
-                            totalJSHeapSize: performance.memory.totalJSHeapSize,
+                        if (input) {
+                            input.value = '';
+                            input.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
+                        const diag = window.__RUST_V8_DIAG__;
+                        const statusObj = diag && typeof diag.statusJson === 'function'
+                            ? JSON.parse(diag.statusJson())
+                            : {};
+                        const wasmLinearMemoryBytes = diag && typeof diag.wasmMemoryBytes === 'function'
+                            ? diag.wasmMemoryBytes()
+                            : 0;
+                        const jsHeap = performance.memory ? {
+                            usedJSHeapSizeBytes: performance.memory.usedJSHeapSize,
+                            totalJSHeapSizeBytes: performance.memory.totalJSHeapSize,
+                            jsHeapSizeLimitBytes: performance.memory.jsHeapSizeLimit,
                         } : null;
                         return {
-                            domNodes: document.querySelectorAll('*').length,
-                            frameP95Ms: Math.round(p95 * 100) / 100,
-                            jsHeap: mem,
+                            frameDeltasMs: frames.map(v => Math.round(v * 100) / 100),
+                            domNodeCount: document.querySelectorAll('*').length,
+                            jsHeap,
+                            wasmLinearMemoryBytes,
+                            listenerBindInvocations: statusObj.listenerBindInvocations ?? null,
+                            closureForgetCount: statusObj.closureForgetCount ?? null,
+                            domPatchesApplied: statusObj.domPatchesApplied ?? null,
+                            domRootRebuilds: statusObj.domRootRebuilds ?? null,
                         };
                     }"""
                 )
+                assert load_metrics["listenerBindInvocations"] == 1
+                assert load_metrics["closureForgetCount"] == 0
+                assert load_metrics["domRootRebuilds"] == 1
+                assert load_metrics["wasmLinearMemoryBytes"] > 0
 
-                # Flow 11: Reconnect / Reload recovery (persisted session restores shell)
+                # 9. Reload recovery (session cookie restored + PostgreSQL persisted messages restored)
                 await page.reload(wait_until="networkidle")
                 await page.locator("#v8-shell-view:not([hidden])").wait_for(timeout=15000)
-
-                # Flow 12: Logout & scope purge (DELETE /v1/auth/session -> login view + 0 messages)
-                logout_status = await page.evaluate(
-                    """async (csrfFallback) => {
-                        const sr = await fetch('/v1/auth/session', { credentials: 'include' });
-                        const sj = await sr.json();
-                        const csrf = sj.csrfToken || csrfFallback || '';
-                        const h = {};
-                        if (csrf) h['X-CSRF-Token'] = csrf;
-                        const r = await fetch('/v1/auth/session', {
-                            method: 'DELETE',
-                            credentials: 'include',
-                            headers: h,
-                        });
-                        return r.status;
+                await page.wait_for_function(
+                    """() => {
+                        const users = document.querySelectorAll("#v8-message-list .v8-msg[data-role='user']");
+                        const assistants = document.querySelectorAll("#v8-message-list .v8-msg[data-role='assistant']");
+                        return users.length >= 2 && assistants.length >= 2;
                     }""",
-                    csrf_cookie,
+                    timeout=20000,
                 )
-                assert logout_status in (200, 204)
+                flows["09_reload_session_and_pg_message_recovery"] = "PASS"
+
+                # 10. Logout button (#btn-logout) -> #v8-login-view & scope purge (0 DOM items + re-auth check)
+                await page.locator("#btn-logout").click()
+                await page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
+                assert await page.locator("#v8-shell-view").get_attribute("hidden") is not None
+                assert await page.locator("#v8-message-list .v8-msg").count() == 0
+                assert await page.locator("#v8-space-list .v8-space-btn").count() == 0
+                assert await page.locator("#v8-channel-list .v8-channel-btn").count() == 0
+
+                # Reload after logout must remain unauthenticated
                 await page.reload(wait_until="networkidle")
                 await page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
                 assert await page.locator("#v8-message-list .v8-msg").count() == 0
+                flows["10_logout_ui_and_scope_purge"] = "PASS"
 
                 assert page_errors == [], f"Uncaught page errors in Rust/WASM Web app: {page_errors}"
 
-                wasm_path = rust_dist / "pkg" / "client_app_web_bg.wasm"
-                return {
-                    "bootMs": boot_ms,
-                    "wasmRawBytes": wasm_path.stat().st_size,
-                    "wasmSha256": hashlib.sha256(wasm_path.read_bytes()).hexdigest(),
-                    "apiResults": api_results,
-                    "perfMetrics": perf_metrics,
-                    "consoleErrors": console_errors,
+                wasm_bytes = wasm_path.read_bytes()
+                wasm_raw_bytes = len(wasm_bytes)
+                wasm_gzip_bytes = len(gzip.compress(wasm_bytes, compresslevel=9))
+                wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
+                measured_at = datetime.now(UTC).isoformat()
+
+                e2e_evidence: dict[str, Any] = {
+                    "schemaVersion": "r7-web-e2e.v1",
+                    "measuredAtUtc": measured_at,
+                    "environment": {
+                        "backend": "PostgreSQL 15 + pgvector + FastAPI + Queue + Runtime Worker + Fake Model Provider",
+                        "client": "Rust/WASM client-app-web (Chromium Playwright)",
+                        "uiDrivenOnly": True,
+                        "directFetchBypassCount": 0,
+                    },
+                    "wasmArtifact": {
+                        "file": "pkg/client_app_web_bg.wasm",
+                        "rawBytes": wasm_raw_bytes,
+                        "gzipBytes": wasm_gzip_bytes,
+                        "sha256": wasm_sha256,
+                    },
+                    "flows": flows,
+                    "allFlowsPassed": all(v == "PASS" for v in flows.values()) and len(flows) == 10,
+                    "pageErrorCount": len(page_errors),
                 }
+
+                frame_deltas = load_metrics["frameDeltasMs"]
+                perf_evidence: dict[str, Any] = {
+                    "schemaVersion": "r7-web-performance.v1",
+                    "measuredAtUtc": measured_at,
+                    "wasmArtifact": {
+                        "file": "pkg/client_app_web_bg.wasm",
+                        "rawBytes": wasm_raw_bytes,
+                        "gzipBytes": wasm_gzip_bytes,
+                        "sha256": wasm_sha256,
+                    },
+                    "coldBoot": {
+                        "trials": len(cold_boot_trials_ms),
+                        "rawMs": cold_boot_trials_ms,
+                        "p50Ms": _percentile(cold_boot_trials_ms, 50.0),
+                        "p95Ms": _percentile(cold_boot_trials_ms, 95.0),
+                    },
+                    "highLoadFrame": {
+                        "scenario": "scroll + Japanese IME composition events + rapid composer input updates",
+                        "sampleCount": len(frame_deltas),
+                        "p50Ms": _percentile(frame_deltas, 50.0),
+                        "p95Ms": _percentile(frame_deltas, 95.0),
+                        "maxMs": max(frame_deltas),
+                    },
+                    "memory": {
+                        "jsHeap": load_metrics["jsHeap"],
+                        "wasmLinearMemoryBytes": load_metrics["wasmLinearMemoryBytes"],
+                    },
+                    "domAndListeners": {
+                        "domNodeCount": load_metrics["domNodeCount"],
+                        "listenerBindInvocations": load_metrics["listenerBindInvocations"],
+                        "closureForgetCount": load_metrics["closureForgetCount"],
+                        "domPatchesApplied": load_metrics["domPatchesApplied"],
+                        "domRootRebuilds": load_metrics["domRootRebuilds"],
+                    },
+                    "soak60Min": {
+                        "status": "NOT_RUN",
+                        "reason": "60-minute soak test is intentionally excluded from standard PR CI runs.",
+                    },
+                }
+                return e2e_evidence, perf_evidence
+            except Exception:
+                print("FLOWS_SO_FAR:", flows, flush=True)
+                print("API_TRACE:", api_trace, flush=True)
+                print("PAGE_ERRORS:", page_errors, flush=True)
+                raise
             finally:
                 await browser.close()
 
     try:
-        summary = asyncio.run(_drive())
+        e2e_evidence, perf_evidence = asyncio.run(_drive())
+        if e2e_out:
+            Path(e2e_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(e2e_out).write_text(json.dumps(e2e_evidence, indent=2) + "\n", encoding="utf-8")
         if perf_out:
             Path(perf_out).parent.mkdir(parents=True, exist_ok=True)
-            Path(perf_out).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            Path(perf_out).write_text(json.dumps(perf_evidence, indent=2) + "\n", encoding="utf-8")
     finally:
         srv.should_exit = True
         th.join(timeout=5.0)
