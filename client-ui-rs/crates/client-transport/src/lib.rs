@@ -7,6 +7,7 @@ pub mod http;
 pub mod observe_ws;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod product_http;
+pub mod routes;
 pub mod secret_store;
 pub mod sha256;
 pub mod sse;
@@ -27,10 +28,9 @@ pub use dto::{
     NoteDto, NoteEnvelope, PersonalChatDto, PersonalChatEnvelope, SendMessageRequest,
     SendMessageResponse, SpaceDto, SpaceEnvelope, StudioGenerateRequest, StudioGenerateResponse,
     StudioLifecycleRequest, StudioPolicyDto, StudioPreviewRequest, StudioPreviewResponse,
-    StudioQuarantineEventDto, StudioReleaseActionResponse, StudioReleaseDto,
-    StudioRollbackRequest, StudioStateDto, TaskControlRequest, ThreadDto, ThreadEnvelope,
-    UpdateChannelRequest, UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest,
-    WatchDto,
+    StudioQuarantineEventDto, StudioReleaseActionResponse, StudioReleaseDto, StudioRollbackRequest,
+    StudioStateDto, TaskControlRequest, ThreadDto, ThreadEnvelope, UpdateChannelRequest,
+    UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
 };
 pub use error::{TransportError, redact_secret_text};
 pub use http::{HttpResponse, ReadOnlyUiClient, SseStreamReader};
@@ -41,6 +41,18 @@ pub use observe_ws::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use product_http::{ProductClient, validate_product_endpoint_path};
+pub use routes::{
+    ROUTE_ARTIFACTS_GENERATED, ROUTE_AUTH_LOGIN, ROUTE_AUTH_SESSION, ROUTE_CHANNELS_STANDALONE,
+    ROUTE_MODELS, ROUTE_MODELS_HEALTH, ROUTE_MULTIMODAL_UPLOADS, ROUTE_UI_ACTIVITY, ROUTE_UI_CHATS,
+    ROUTE_UI_NOTES, ROUTE_UI_SPACES, ROUTE_UI_STUDIO_GENERATE, ROUTE_UI_STUDIO_ROLLBACK,
+    ROUTE_UI_STUDIO_SPACE_PROPOSAL, ROUTE_UI_STUDIO_STATE, ROUTE_WATCHES, SessionInstanceId,
+    TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,
+    route_approval_decision, route_artifact_download, route_multimodal_upload_chunk,
+    route_multimodal_upload_complete, route_studio_release_action, route_task_action,
+    route_ui_activity, route_ui_channel, route_ui_channel_messages, route_ui_channel_stream,
+    route_ui_channel_threads, route_ui_chat, route_ui_note, route_ui_notes_scoped, route_ui_space,
+    route_ui_space_channels, route_ui_thread_messages, route_watch, route_watch_action,
+};
 pub use secret_store::{
     AndroidKeystoreAdapter, AndroidKeystorePolicy, IosKeychainAdapter, IosKeychainPolicy,
     MemorySecretStore, PlatformSecretBridge, SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN,
@@ -52,6 +64,6 @@ pub use sse::{
     MAX_SSE_EVENT_BYTES, MAX_SSE_LINE_BYTES, MAX_SSE_QUEUE_LEN, OverflowPolicy, QueuePushOutcome,
     QueuedSseItem, SseCoalescingQueue, SseFrame, SseParser, SseQueueMetrics,
 };
-pub use sse_client::{ChatSseEvent, DurableSseState, SseDisconnectReason, SseReconnectPolicy};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sse_client::ProductSseStream;
+pub use sse_client::{ChatSseEvent, DurableSseState, SseDisconnectReason, SseReconnectPolicy};

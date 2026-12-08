@@ -1,0 +1,337 @@
+//! Canonical Backend API route constants/builders and cross-platform transport identity envelopes.
+//!
+//! Single source of truth for REST/SSE endpoint paths shared across Desktop (Windows/Linux),
+//! Web (WASM), Android, and iOS so platform workers cannot drift from the Python Backend contract.
+//!
+//! Also provides monotonic, non-reused [`SessionInstanceId`] and [`TransportInstanceId`] types
+//! plus [`TransportIdentityEnvelope`] to guarantee that stale responses from an earlier session,
+//! origin, or transport instance can NEVER contaminate the active session (including A->B->A
+//! origin switches or FFI handle reuse).
+
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// ============================================================================
+// Canonical Backend API Routes (Python Backend = Source of Truth)
+// ============================================================================
+
+pub const ROUTE_AUTH_LOGIN: &str = "/v1/auth/login";
+pub const ROUTE_AUTH_SESSION: &str = "/v1/auth/session";
+pub const ROUTE_MODELS: &str = "/v1/models";
+pub const ROUTE_MODELS_HEALTH: &str = "/v1/models/health";
+pub const ROUTE_UI_CHATS: &str = "/v1/ui/chats";
+pub const ROUTE_UI_SPACES: &str = "/v1/ui/spaces";
+pub const ROUTE_CHANNELS_STANDALONE: &str = "/v1/channels";
+pub const ROUTE_UI_NOTES: &str = "/v1/ui/notes";
+pub const ROUTE_UI_ACTIVITY: &str = "/v1/ui/activity";
+pub const ROUTE_WATCHES: &str = "/v1/watches";
+pub const ROUTE_MULTIMODAL_UPLOADS: &str = "/v1/multimodal/uploads";
+pub const ROUTE_ARTIFACTS_GENERATED: &str = "/v1/artifacts/generated";
+pub const ROUTE_UI_STUDIO_STATE: &str = "/v1/ui/studio/state";
+pub const ROUTE_UI_STUDIO_GENERATE: &str = "/v1/ui/studio/generate";
+pub const ROUTE_UI_STUDIO_SPACE_PROPOSAL: &str = "/v1/ui/studio/space-proposal";
+pub const ROUTE_UI_STUDIO_ROLLBACK: &str = "/v1/ui/studio/rollback";
+
+#[must_use]
+pub fn route_ui_chat(chat_id: &str) -> String {
+    format!("{ROUTE_UI_CHATS}/{chat_id}")
+}
+
+#[must_use]
+pub fn route_ui_space(space_id: &str) -> String {
+    format!("{ROUTE_UI_SPACES}/{space_id}")
+}
+
+#[must_use]
+pub fn route_ui_space_channels(space_id: &str) -> String {
+    format!("{ROUTE_UI_SPACES}/{space_id}/channels")
+}
+
+#[must_use]
+pub fn route_ui_channel(channel_id: &str) -> String {
+    format!("/v1/ui/channels/{channel_id}")
+}
+
+#[must_use]
+pub fn route_ui_channel_messages(channel_id: &str, query_string: Option<&str>) -> String {
+    match query_string.filter(|q| !q.is_empty()) {
+        Some(qs) => format!("/v1/ui/channels/{channel_id}/messages?{qs}"),
+        None => format!("/v1/ui/channels/{channel_id}/messages"),
+    }
+}
+
+#[must_use]
+pub fn route_ui_channel_stream(channel_id: &str, query_string: Option<&str>) -> String {
+    match query_string.filter(|q| !q.is_empty()) {
+        Some(qs) => format!("/v1/ui/channels/{channel_id}/stream?{qs}"),
+        None => format!("/v1/ui/channels/{channel_id}/stream"),
+    }
+}
+
+#[must_use]
+pub fn route_ui_channel_threads(channel_id: &str) -> String {
+    format!("/v1/ui/channels/{channel_id}/threads")
+}
+
+#[must_use]
+pub fn route_ui_thread_messages(thread_id: &str, query_string: Option<&str>) -> String {
+    match query_string.filter(|q| !q.is_empty()) {
+        Some(qs) => format!("/v1/ui/threads/{thread_id}/messages?{qs}"),
+        None => format!("/v1/ui/threads/{thread_id}/messages"),
+    }
+}
+
+#[must_use]
+pub fn route_ui_note(note_id: &str) -> String {
+    format!("{ROUTE_UI_NOTES}/{note_id}")
+}
+
+#[must_use]
+pub fn route_ui_notes_scoped(scope_kind: &str, scope_id: &str) -> String {
+    format!("{ROUTE_UI_NOTES}?scopeKind={scope_kind}&scopeId={scope_id}")
+}
+
+#[must_use]
+pub fn route_ui_activity(filter: &str, limit: usize) -> String {
+    format!("{ROUTE_UI_ACTIVITY}?filter={filter}&limit={limit}")
+}
+
+#[must_use]
+pub fn route_watch(watch_id: &str) -> String {
+    format!("{ROUTE_WATCHES}/{watch_id}")
+}
+
+#[must_use]
+pub fn route_watch_action(watch_id: &str, action: &str) -> String {
+    format!("{ROUTE_WATCHES}/{watch_id}/{action}")
+}
+
+#[must_use]
+pub fn route_task_action(task_id: &str, action: &str) -> String {
+    format!("/v1/tasks/{task_id}/{action}")
+}
+
+#[must_use]
+pub fn route_approval_decision(approval_id: &str) -> String {
+    format!("/v1/approvals/{approval_id}/decision")
+}
+
+#[must_use]
+pub fn route_multimodal_upload_chunk(upload_id: &str, chunk_index: usize) -> String {
+    format!("{ROUTE_MULTIMODAL_UPLOADS}/{upload_id}/chunks/{chunk_index}")
+}
+
+#[must_use]
+pub fn route_multimodal_upload_complete(upload_id: &str) -> String {
+    format!("{ROUTE_MULTIMODAL_UPLOADS}/{upload_id}/complete")
+}
+
+#[must_use]
+pub fn route_artifact_download(artifact_id: &str) -> String {
+    format!("{ROUTE_ARTIFACTS_GENERATED}/{artifact_id}/download")
+}
+
+#[must_use]
+pub fn route_studio_release_action(release_id: &str, action: &str) -> String {
+    format!("/v1/ui/studio/releases/{release_id}/{action}")
+}
+
+// ============================================================================
+// Monotonic Non-Reused Session & Transport Identity Envelopes
+// ============================================================================
+
+static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TRANSPORT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-unique, strictly monotonic, never-reused identifier for a client session instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionInstanceId(u64);
+
+impl SessionInstanceId {
+    /// Allocates a brand-new, never-reused session instance identifier.
+    #[must_use]
+    pub fn next() -> Self {
+        Self(NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Process-unique, strictly monotonic, never-reused identifier for a platform transport adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TransportInstanceId(u64);
+
+impl TransportInstanceId {
+    /// Allocates a brand-new, never-reused transport instance identifier.
+    #[must_use]
+    pub fn next() -> Self {
+        Self(NEXT_TRANSPORT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Reason a transport response or SSE event was rejected as stale/mismatched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportIdentityMismatch {
+    SessionInstanceMismatch {
+        expected: SessionInstanceId,
+        actual: SessionInstanceId,
+    },
+    TransportInstanceMismatch {
+        expected: TransportInstanceId,
+        actual: TransportInstanceId,
+    },
+    GenerationMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    OriginMismatch {
+        expected: String,
+        actual: String,
+    },
+}
+
+/// Full identity envelope stamped on every outbound request and verified on every inbound
+/// response/SSE event before mutating session state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportIdentityEnvelope {
+    pub session_instance_id: SessionInstanceId,
+    pub transport_instance_id: TransportInstanceId,
+    pub session_generation: u64,
+    pub canonical_origin: String,
+}
+
+impl TransportIdentityEnvelope {
+    #[must_use]
+    pub fn new(
+        session_instance_id: SessionInstanceId,
+        transport_instance_id: TransportInstanceId,
+        session_generation: u64,
+        canonical_origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_instance_id,
+            transport_instance_id,
+            session_generation,
+            canonical_origin: canonical_origin.into(),
+        }
+    }
+
+    /// Strictly verifies that `incoming` matches `self` on ALL four dimensions:
+    /// session instance ID, transport instance ID, generation counter, and canonical origin.
+    pub fn verify_match(&self, incoming: &Self) -> Result<(), TransportIdentityMismatch> {
+        if self.session_instance_id != incoming.session_instance_id {
+            return Err(TransportIdentityMismatch::SessionInstanceMismatch {
+                expected: self.session_instance_id,
+                actual: incoming.session_instance_id,
+            });
+        }
+        if self.transport_instance_id != incoming.transport_instance_id {
+            return Err(TransportIdentityMismatch::TransportInstanceMismatch {
+                expected: self.transport_instance_id,
+                actual: incoming.transport_instance_id,
+            });
+        }
+        if self.session_generation != incoming.session_generation {
+            return Err(TransportIdentityMismatch::GenerationMismatch {
+                expected: self.session_generation,
+                actual: incoming.session_generation,
+            });
+        }
+        if self.canonical_origin != incoming.canonical_origin {
+            return Err(TransportIdentityMismatch::OriginMismatch {
+                expected: self.canonical_origin.clone(),
+                actual: incoming.canonical_origin.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_routes_match_python_backend_contract() {
+        assert_eq!(ROUTE_MODELS, "/v1/models");
+        assert_eq!(ROUTE_AUTH_LOGIN, "/v1/auth/login");
+        assert_eq!(ROUTE_AUTH_SESSION, "/v1/auth/session");
+        assert_eq!(route_ui_chat("c1"), "/v1/ui/chats/c1");
+        assert_eq!(
+            route_ui_channel_messages("ch1", None),
+            "/v1/ui/channels/ch1/messages"
+        );
+        assert_eq!(
+            route_ui_channel_messages("ch1", Some("limit=50")),
+            "/v1/ui/channels/ch1/messages?limit=50"
+        );
+        assert_eq!(
+            route_ui_channel_stream("ch1", Some("last_event_id=9")),
+            "/v1/ui/channels/ch1/stream?last_event_id=9"
+        );
+        assert_eq!(
+            route_multimodal_upload_chunk("up1", 0),
+            "/v1/multimodal/uploads/up1/chunks/0"
+        );
+        assert_eq!(
+            route_multimodal_upload_complete("up1"),
+            "/v1/multimodal/uploads/up1/complete"
+        );
+        assert_eq!(
+            route_artifact_download("art1"),
+            "/v1/artifacts/generated/art1/download"
+        );
+        assert_eq!(route_approval_decision("ap1"), "/v1/approvals/ap1/decision");
+    }
+
+    #[test]
+    fn identity_envelope_rejects_a_to_b_to_a_and_stale_generation() {
+        let s1 = SessionInstanceId::next();
+        let s2 = SessionInstanceId::next();
+        assert_ne!(s1, s2);
+
+        let t1 = TransportInstanceId::next();
+        let t2 = TransportInstanceId::next();
+        assert_ne!(t1, t2);
+
+        // Origin A -> B -> A with new session instance ID still rejects old A response!
+        let old_a = TransportIdentityEnvelope::new(s1, t1, 1, "https://a.example.com");
+        let new_a = TransportIdentityEnvelope::new(s2, t2, 1, "https://a.example.com");
+        assert!(matches!(
+            new_a.verify_match(&old_a),
+            Err(TransportIdentityMismatch::SessionInstanceMismatch { .. })
+        ));
+
+        // Same session/transport/origin, stale generation rejects.
+        let gen2 = TransportIdentityEnvelope::new(s2, t2, 2, "https://a.example.com");
+        assert!(matches!(
+            gen2.verify_match(&new_a),
+            Err(TransportIdentityMismatch::GenerationMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+    }
+}

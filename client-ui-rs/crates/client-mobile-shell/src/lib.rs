@@ -1,10 +1,16 @@
 //! Shared pure-Rust Mobile UX, Discord-style navigation invariants, lifecycle state machine,
-//! and locally bundled zero-React HTML/CSS shell contract for Android, iOS, and Mobile Web.
+//! incremental DOM patch contract, and locally bundled zero-React HTML/CSS shell contract
+//! for Android, iOS, and Mobile Web.
 
+pub mod dom_patch;
 pub mod html_shell;
 pub mod lifecycle;
 pub mod navigation;
 
+pub use dom_patch::{
+    MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
+    MobileDomPatchTracker, MobileDomShellSnapshot,
+};
 pub use html_shell::{
     BUILTIN_WARM_LIGHT_JSON, MOBILE_SHELL_CSP, MobileAssetResponse, MobileShellRenderInput,
     MobileThemePreset, MobileTimelineMessage, builtin_warm_light, render_mobile_shell_asset,
