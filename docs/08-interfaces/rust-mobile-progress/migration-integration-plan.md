@@ -180,6 +180,6 @@ Rust-first / Mobile Productization Campaign（R キャンペーン）では、Ba
    - PR #166 で整備済みの既存契約（`/v1/auth/session`, `/v1/ui/*`, `/v1/ui/studio/*`, `/v1/tasks/*`, `/v1/approvals/*`, `/v1/browser-sessions/*`, `/v1/system/status`）を再利用する。
    - やむを得ず新規 Migration が必要になった場合は、ADR を起票し、PR #162 / #166 の統合順序確定後にのみ追加する。
 2. **PR #162 依存機能の Capability Gate 分離**:
-   - PR #162 で追加される機能群（`persistent_goals` `/v1/goals/*`, `feedback_learning` `/v1/feedback-learning/*`, `managed_memory` `/v1/memory/managed/*`, `telegram_pairing` `/v1/channels/telegram/*`, `notification_digest` `/v1/notifications/evaluate`）は、Rust クライアントの必須前提にしない。
+   - PR #162 で追加される機能群（`persistent_goals` `/v1/goals/*`, `feedback_learning` `/v1/feedback-learning/*`, `managed_memory` `/v1/memory/managed/*`, `telegram_pairing` `/v1/channels/telegram/*`, `notification_digest` `/v1/notifications/evaluate`）は、Rust クライアントの必須にしない。
    - クライアントは起動時の `/v1/system/status`（`appSchemaVersion` / `capabilities`）または該当エンドポイントの `404 Not Found` / `501 Not Implemented` に基づき `BackendCapabilities` フラグを保持する。
    - 未提供 Capability に対応する UI パネル・操作は **非表示または明示的な無効表示（fail-closed）** とし、クラッシュ・無限リトライ・偽成功表示を一切行わない。

@@ -57,7 +57,7 @@ from aiagent_domain.generated import (
 from aiagent_domain.rpcwire import RpcError
 from aiagent_multimodal.pipeline import ParserExecutor
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
