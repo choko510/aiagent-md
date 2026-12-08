@@ -469,6 +469,34 @@ def _strict_optional_bool(body: dict[str, Any], key: str, *, default: bool = Fal
     return val
 
 
+_RUST_WEB_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'wasm-unsafe-eval'; "
+        "style-src 'self'; "
+        "img-src 'self' blob: data:; "
+        "connect-src 'self' wss: https:; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+_RUST_WEB_MEDIA_TYPES: dict[str, str] = {
+    ".wasm": "application/wasm",
+    ".mjs": "application/javascript",
+    ".js": "application/javascript",
+    ".css": "text/css",
+}
+
+
+def _rust_web_feature_enabled(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return os.environ.get("AIAGENT_RUST_WEB_ENABLED", "").strip().lower() in {"1", "true"}
+
+
 def create_app(
     db: Database | None = None,
     *,
@@ -489,6 +517,8 @@ def create_app(
     dev_debug_probe_fn: Any = None,
     tool_gateway: Any = None,
     web_dist_dir: Path | None = None,
+    rust_web_dist_dir: Path | None = None,
+    rust_web_enabled: bool | None = None,
     multimodal_blob_root: Path | None = None,
     multimodal_executor: ParserExecutor | None = None,
     browser_observe_hub: BrowserObserveHub | None = None,
@@ -3191,6 +3221,42 @@ def create_app(
                 if not candidate.is_relative_to(assets_dir) or not candidate.is_file():
                     raise HTTPException(404)
                 return FileResponse(candidate)
+
+    # Optional feature-flagged Rust/WASM Web UI serving on isolated /rust-web route
+    if _rust_web_feature_enabled(rust_web_enabled):
+        resolved_rust_dist = (
+            Path(rust_web_dist_dir)
+            if rust_web_dist_dir is not None
+            else (
+                Path(os.environ["AIAGENT_RUST_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_RUST_WEB_DIST_DIR") else None
+            )
+        )
+        if resolved_rust_dist is not None:
+            rust_dist_root = resolved_rust_dist.resolve()
+            if (rust_dist_root / "index.html").is_file():
+
+                @app.get("/rust-web", include_in_schema=False)
+                @app.get("/rust-web/", include_in_schema=False)
+                async def rust_web_index() -> FileResponse:
+                    return FileResponse(
+                        rust_dist_root / "index.html",
+                        media_type="text/html; charset=utf-8",
+                        headers=_RUST_WEB_SECURITY_HEADERS,
+                    )
+
+                @app.get("/rust-web/{asset_path:path}", include_in_schema=False)
+                async def rust_web_assets(asset_path: str) -> FileResponse:
+                    if not asset_path or "\x00" in asset_path or ".." in Path(asset_path).parts:
+                        raise HTTPException(404)
+                    candidate = (rust_dist_root / asset_path).resolve()
+                    if not candidate.is_relative_to(rust_dist_root) or not candidate.is_file():
+                        raise HTTPException(404)
+                    media_type = _RUST_WEB_MEDIA_TYPES.get(candidate.suffix.lower())
+                    return FileResponse(
+                        candidate,
+                        media_type=media_type,
+                        headers=_RUST_WEB_SECURITY_HEADERS,
+                    )
 
     return app
 
