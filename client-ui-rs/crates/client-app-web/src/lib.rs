@@ -2,30 +2,43 @@
 //!
 //! Directly shares `client-core`, `client-view-model`, `client-theme`, `client-ui-model`,
 //! and `client-transport` across host tests and `wasm32-unknown-unknown` browser execution.
+//!
+//! Production guarantees:
+//! - Zero sample/seed data in default startup (`WebAppController::new()` / `mount_spaces_v8_web()`).
+//! - Explicit login screen (`#v8-login-view`) verified against `GET /v1/auth/session`.
+//! - Live browser `fetch` / `ReadableStream` SSE / `WebSocket` Observe Effect Executor.
+//! - Incremental DOM patching (zero full-root `innerHTML` teardown, zero `Closure::forget()` leaks).
+//! - Strict CSP compliance (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`).
 
 pub mod browser_adapter;
+pub mod browser_executor;
 pub mod cui_t18_guard;
+pub mod dom_patch;
 
 use crate::browser_adapter::{
     AttachmentPickPolicy, BrowserAdapterError, BrowserImeAdapter, BrowserObserveAdapter,
     BrowserSseAdapter, DeepLinkTarget, ObjectUrlRegistry, parse_deep_link,
 };
 use crate::cui_t18_guard::{CuiT18Policy, CuiT18Status};
+use crate::dom_patch::{
+    DelegatedEventRegistry, DomAttributesSnapshot, DomPatchPlan, DomPatchRegion, DomPatchTracker,
+    DomShellSnapshot, render_skeleton_html,
+};
 use client_core::{
-    Action, ActivityItem, ActivityItemKind, AppState, ApprovalStatus, ArtifactItem, AuthMode,
-    AuthStatus, Capabilities, ChannelSummary, ChatMessage, ComposerPlacement, DeliveryStatus,
-    Effect, MessageRole, ObserveFreshness, PersonalChatSummary, PrimarySection, RightPanel,
-    SpaceSummary, StudioPackageKind, TakeoverTrustedState, VirtualWindow, reduce,
+    Action, AppState, ApprovalStatus, AuthMode, AuthStatus, Capabilities, ChatMessage,
+    ComposerPlacement, DeliveryStatus, Effect, MessageRole, ObserveFreshness, PrimarySection,
+    RightPanel, StudioPackageKind, TakeoverTrustedState, VirtualWindow, reduce,
 };
 use client_theme::{ThemeSnapshot, builtin_dark, builtin_light, parse_and_validate_theme};
 use client_view_model::{
     BrowserTakeoverBanner, BrowserTakeoverState, ChannelDrawerEdge, DesignTokensProjection,
     EmergencyStopControl, LayoutFormFactor, MarkdownBlock, MarkdownInline, MobileNavigationLayout,
-    SpaceRailOrientation, TRUSTED_SHELL_MIN_HEIGHT_PX,
-    TRUSTED_SHELL_Z_INDEX, TrustedApprovalBanner, TrustedAuthStatus, TrustedShellViewModel,
-    escape_html, parse_markdown, sanitize_markdown_url,
+    SpaceRailOrientation, TRUSTED_SHELL_MIN_HEIGHT_PX, TRUSTED_SHELL_Z_INDEX,
+    TrustedApprovalBanner, TrustedAuthStatus, TrustedShellViewModel, escape_html, parse_markdown,
+    sanitize_markdown_url,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Validated Warm Light theme manifest (WCAG >= 4.5 contrast, protected shell invariants preserved).
 pub const BUILTIN_WARM_LIGHT_JSON: &str = r##"{
@@ -204,11 +217,6 @@ pub struct ResponsiveLayout {
 }
 
 /// Classifies a viewport width into Desktop / Tablet / Mobile responsive layout.
-///
-/// Breakpoints:
-/// - `< 768px` (e.g., `360px`, `390px`): `Mobile` (LeftVertical rail + slide-over channel drawer + sheet right panel)
-/// - `768px..1024px` (e.g., `768px`, `844px`): `Tablet` (LeftVertical rail + collapsible channel drawer + overlay right panel)
-/// - `>= 1024px` (e.g., `1440px`): `Desktop` (LeftVertical rail + persistent inline channel sidebar + docked right panel)
 #[must_use]
 pub fn classify_responsive_layout(
     viewport: ResponsiveViewport,
@@ -248,18 +256,25 @@ pub fn classify_responsive_layout(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebAppStatusSnapshot {
+    pub authenticated: bool,
     pub theme_id: String,
     pub theme_preset: WebThemePreset,
     pub section: PrimarySection,
     pub form_factor: LayoutFormFactor,
     pub viewport_width_px: u32,
     pub space_rail_orientation: SpaceRailOrientation,
+    pub space_count: usize,
+    pub personal_chat_count: usize,
     pub message_count: usize,
     pub observe_hard_off: bool,
     pub observe_freshness: ObserveFreshness,
     pub observe_has_frame: bool,
     pub studio_wasm_enabled: bool,
     pub cui_t18: CuiT18Status,
+    pub listener_bind_invocations: usize,
+    pub closure_forget_count: usize,
+    pub dom_patches_applied: usize,
+    pub dom_root_rebuilds: usize,
 }
 
 /// Host & WASM shared controller for the Spaces V8 Rust/WASM DOM Web App.
@@ -276,6 +291,11 @@ pub struct WebAppController {
     pub pick_policy: AttachmentPickPolicy,
     pub scroll_y: f32,
     pub active_workspace_label: String,
+    pub login_busy: bool,
+    pub login_error: Option<String>,
+    pub login_status_message: String,
+    pub dom_patches: DomPatchTracker,
+    pub event_registry: DelegatedEventRegistry,
 }
 
 impl Default for WebAppController {
@@ -285,101 +305,14 @@ impl Default for WebAppController {
 }
 
 impl WebAppController {
-    /// Creates a new [`WebAppController`] seeded with V8 Spaces, Channels, History, Activity,
-    /// Artifacts, Studio (`wasm_enabled = false`), and Observe (`production_hard_off = true`).
+    /// Creates a production [`WebAppController`] with ZERO sample data and `AuthStatus::Unauthenticated`.
+    ///
+    /// - Spaces, channels, personal chats, messages, activity feed, and artifacts start completely empty.
+    /// - Studio `wasm_enabled = false` and Browser Observe `production_hard_off = true` (fail-closed).
     #[must_use]
     pub fn new() -> Self {
         let mut state = AppState::default();
-        state.navigation.spaces = vec![
-            SpaceSummary {
-                space_id: "dev".to_owned(),
-                name: "Engineering".to_owned(),
-                default_channel_id: Some("general".to_owned()),
-                pinned: true,
-                archived: false,
-            },
-            SpaceSummary {
-                space_id: "ops".to_owned(),
-                name: "Operations".to_owned(),
-                default_channel_id: Some("incidents".to_owned()),
-                pinned: false,
-                archived: false,
-            },
-        ];
-        state.navigation.channels_by_space.insert(
-            "dev".to_owned(),
-            vec![
-                ChannelSummary {
-                    channel_id: "general".to_owned(),
-                    space_id: "dev".to_owned(),
-                    name: "general".to_owned(),
-                    topic: Some("Core Rust-first product updates".to_owned()),
-                    unread_count: 0,
-                    pinned: true,
-                    archived: false,
-                },
-                ChannelSummary {
-                    channel_id: "releases".to_owned(),
-                    space_id: "dev".to_owned(),
-                    name: "releases".to_owned(),
-                    topic: Some("WASM & mobile release gates".to_owned()),
-                    unread_count: 2,
-                    pinned: false,
-                    archived: false,
-                },
-            ],
-        );
-        state.navigation.channels_by_space.insert(
-            "ops".to_owned(),
-            vec![ChannelSummary {
-                channel_id: "incidents".to_owned(),
-                space_id: "ops".to_owned(),
-                name: "incidents".to_owned(),
-                topic: Some("Live operational status".to_owned()),
-                unread_count: 1,
-                pinned: true,
-                archived: false,
-            }],
-        );
-        state.navigation.personal_chats = vec![
-            PersonalChatSummary {
-                chat_id: "chat-rust-wasm".to_owned(),
-                channel_id: "ch-chat-rust-wasm".to_owned(),
-                title: "Rust/WASM DOM architecture review".to_owned(),
-                pinned: true,
-                archived: false,
-                updated_at: "2026-12-08T12:00:00Z".to_owned(),
-            },
-            PersonalChatSummary {
-                chat_id: "chat-theme-v8".to_owned(),
-                channel_id: "ch-chat-theme-v8".to_owned(),
-                title: "Warm Light palette contrast audit".to_owned(),
-                pinned: false,
-                archived: false,
-                updated_at: "2026-12-08T11:30:00Z".to_owned(),
-            },
-        ];
-        state.activity.feed = vec![ActivityItem {
-            id: "act-1".to_owned(),
-            kind: ActivityItemKind::Run,
-            title: "Verify Spaces V8 release bundle".to_owned(),
-            status: "running".to_owned(),
-            created_at: "2026-12-08T12:15:00Z".to_owned(),
-            task_id: Some("task-101".to_owned()),
-            channel_id: Some("general".to_owned()),
-        }];
-        state.activity.artifacts.insert(
-            "art-1".to_owned(),
-            ArtifactItem {
-                artifact_id: "art-1".to_owned(),
-                file_name: "release-report.txt".to_owned(),
-                mime_type: "text/plain".to_owned(),
-                byte_length: 1024,
-                download_state: client_core::ArtifactDownloadState::Idle,
-                preview_state: client_core::ArtifactPreviewState::NotLoaded,
-            },
-        );
-        // CUI-T18 & Observe fail-closed defaults
+        state.session.status = AuthStatus::Unauthenticated;
         state.studio.wasm_enabled = false;
         state.browser_observe.production_hard_off = true;
 
@@ -394,8 +327,19 @@ impl WebAppController {
             cui_t18: CuiT18Policy::default(),
             pick_policy: AttachmentPickPolicy::default(),
             scroll_y: 0.0,
-            active_workspace_label: "ws-default".to_owned(),
+            active_workspace_label: String::new(),
+            login_busy: false,
+            login_error: None,
+            login_status_message: "セッションを確認しています...".to_owned(),
+            dom_patches: DomPatchTracker::default(),
+            event_registry: DelegatedEventRegistry::default(),
         }
+    }
+
+    /// Returns the active session's `X-CSRF-Token` if authenticated and present.
+    #[must_use]
+    pub fn csrf_token_str(&self) -> Option<&str> {
+        self.state.session.csrf_token.as_ref().map(|s| s.expose())
     }
 
     /// Dispatches a `client_core::Action` through the shared pure reducer.
@@ -456,20 +400,6 @@ impl WebAppController {
         self.design_tokens().to_css_root_block()
     }
 
-    /// Renders inline `style="..."` CSS custom properties for `document.documentElement`.
-    #[must_use]
-    pub fn theme_inline_style(&self) -> String {
-        let tokens = self.design_tokens();
-        let mut out = String::new();
-        for (k, v) in &tokens.css_custom_properties {
-            out.push_str(k);
-            out.push(':');
-            out.push_str(v);
-            out.push(';');
-        }
-        out
-    }
-
     /// Updates viewport dimensions and returns the new [`ResponsiveLayout`].
     pub fn set_viewport(&mut self, width_px: u32, height_px: u32) -> ResponsiveLayout {
         self.viewport = ResponsiveViewport {
@@ -493,25 +423,23 @@ impl WebAppController {
     pub fn apply_deep_link(
         &mut self,
         raw_hash: &str,
-    ) -> Result<DeepLinkTarget, BrowserAdapterError> {
+    ) -> Result<(DeepLinkTarget, Vec<Effect>), BrowserAdapterError> {
         let target = parse_deep_link(raw_hash)?;
-        match &target {
-            DeepLinkTarget::Home => {
-                let _ = self.dispatch(Action::OpenHome);
-            }
+        let effects = match &target {
+            DeepLinkTarget::Home => self.dispatch(Action::OpenHome),
             DeepLinkTarget::Space {
                 space_id,
                 channel_id,
             } => {
                 if let Some(ch) = channel_id {
-                    let _ = self.dispatch(Action::SelectChannel {
+                    self.dispatch(Action::SelectChannel {
                         space_id: space_id.clone(),
                         channel_id: ch.clone(),
-                    });
+                    })
                 } else {
-                    let _ = self.dispatch(Action::SelectSpace {
+                    self.dispatch(Action::SelectSpace {
                         space_id: space_id.clone(),
-                    });
+                    })
                 }
             }
             DeepLinkTarget::Chat { chat_id } => {
@@ -523,34 +451,28 @@ impl WebAppController {
                     .find(|c| c.chat_id == *chat_id)
                     .map(|c| c.channel_id.clone())
                     .unwrap_or_else(|| format!("ch-{chat_id}"));
-                let _ = self.dispatch(Action::SelectPersonalChat {
+                self.dispatch(Action::SelectPersonalChat {
                     chat_id: chat_id.clone(),
                     channel_id,
-                });
+                })
             }
-            DeepLinkTarget::Activity => {
-                let _ = self.dispatch(Action::OpenSection {
-                    section: PrimarySection::Activity,
-                });
-            }
-            DeepLinkTarget::Studio => {
-                let _ = self.dispatch(Action::OpenSection {
-                    section: PrimarySection::Studio,
-                });
-            }
+            DeepLinkTarget::Activity => self.dispatch(Action::OpenSection {
+                section: PrimarySection::Activity,
+            }),
+            DeepLinkTarget::Studio => self.dispatch(Action::OpenSection {
+                section: PrimarySection::Studio,
+            }),
             DeepLinkTarget::Observe {
                 session_id,
                 task_id,
-            } => {
-                let _ = self.dispatch(Action::OpenRightPanel {
-                    panel: RightPanel::BrowserObserve {
-                        session_id: session_id.clone(),
-                        task_id: task_id.clone(),
-                    },
-                });
-            }
-        }
-        Ok(target)
+            } => self.dispatch(Action::OpenRightPanel {
+                panel: RightPanel::BrowserObserve {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                },
+            }),
+        };
+        Ok((target, effects))
     }
 
     /// Handles browser `visibilitychange` — immediately wipes any Browser Live Observation frame when hidden.
@@ -566,15 +488,15 @@ impl WebAppController {
     }
 
     /// Processes a composer `Enter` keydown event with Japanese IME & Safari grace window protection.
-    /// Returns `true` when the message was submitted.
-    pub fn handle_composer_enter(
+    /// Returns `(submitted, effects)` so the caller can execute real network POST effects.
+    pub fn handle_composer_enter_with_effects(
         &mut self,
         draft_text: &str,
         event_is_composing: bool,
         key_code: u32,
         shift_key: bool,
         now_ms: u64,
-    ) -> bool {
+    ) -> (bool, Vec<Effect>) {
         let _ = self.dispatch(Action::UpdateDraft {
             text: draft_text.to_owned(),
         });
@@ -582,10 +504,10 @@ impl WebAppController {
             .ime
             .should_submit_on_enter(event_is_composing, key_code, shift_key, now_ms)
         {
-            return false;
+            return (false, Vec::new());
         }
         if draft_text.trim().is_empty() {
-            return false;
+            return (false, Vec::new());
         }
         let op_id = format!("web-msg-{now_ms}-{}", self.state.chat.messages.len());
         let effects = self.dispatch(Action::SubmitDraft {
@@ -593,7 +515,7 @@ impl WebAppController {
             now_ms,
         });
         let mut submitted = false;
-        for effect in effects {
+        for effect in &effects {
             match effect {
                 Effect::PostMessage {
                     channel_id,
@@ -608,11 +530,11 @@ impl WebAppController {
                     ..
                 } => {
                     self.state.chat.messages.push(ChatMessage {
-                        id: logical_op_id,
-                        channel_id,
+                        id: logical_op_id.clone(),
+                        channel_id: channel_id.clone(),
                         thread_id: self.state.chat.thread_id.clone(),
                         role: MessageRole::User,
-                        content,
+                        content: content.clone(),
                         created_at: format!("{now_ms}"),
                         updated_at: None,
                         reply_to_message_id: None,
@@ -627,10 +549,30 @@ impl WebAppController {
                 _ => {}
             }
         }
-        submitted
+        (submitted, effects)
     }
 
-    /// Seeds 10,000 synthetic messages into `client_core::ChatTimelineState` for virtualization benchmarks & tests.
+    /// Compatibility helper returning only whether the composer submitted.
+    pub fn handle_composer_enter(
+        &mut self,
+        draft_text: &str,
+        event_is_composing: bool,
+        key_code: u32,
+        shift_key: bool,
+        now_ms: u64,
+    ) -> bool {
+        self.handle_composer_enter_with_effects(
+            draft_text,
+            event_is_composing,
+            key_code,
+            shift_key,
+            now_ms,
+        )
+        .0
+    }
+
+    /// Seeds 10,000 synthetic messages into `client_core::ChatTimelineState` strictly for
+    /// explicit virtualization benchmarks & host tests (never invoked on production startup).
     pub fn seed_synthetic_10k_messages(&mut self, channel_id: &str) {
         self.state.chat.channel_id = Some(channel_id.to_owned());
         self.state.chat.messages.clear();
@@ -708,7 +650,16 @@ impl WebAppController {
                     .tenant_id
                     .clone()
                     .unwrap_or_else(|| "tenant-default".to_owned()),
-                workspace_id: self.active_workspace_label.clone(),
+                workspace_id: if self.active_workspace_label.is_empty() {
+                    self.state
+                        .session
+                        .scope
+                        .workspace_id
+                        .clone()
+                        .unwrap_or_default()
+                } else {
+                    self.active_workspace_label.clone()
+                },
             },
             AuthStatus::NeedsReauth { reason } => TrustedAuthStatus::NeedsReauth {
                 reason: reason.clone(),
@@ -776,18 +727,25 @@ impl WebAppController {
     pub fn status_snapshot(&self) -> WebAppStatusSnapshot {
         let layout = self.responsive_layout();
         WebAppStatusSnapshot {
+            authenticated: self.state.session.is_authenticated(),
             theme_id: self.state.active_theme.id.clone(),
             theme_preset: self.theme_preset,
             section: self.state.navigation.section.clone(),
             form_factor: layout.form_factor,
             viewport_width_px: self.viewport.width_px,
             space_rail_orientation: layout.space_rail_orientation,
+            space_count: self.state.navigation.spaces.len(),
+            personal_chat_count: self.state.navigation.personal_chats.len(),
             message_count: self.state.chat.messages.len(),
             observe_hard_off: self.state.browser_observe.production_hard_off,
             observe_freshness: self.state.browser_observe.freshness,
             observe_has_frame: self.state.browser_observe.has_frame(),
             studio_wasm_enabled: self.state.studio.wasm_enabled,
             cui_t18: self.cui_t18.status(),
+            listener_bind_invocations: self.event_registry.bind_invocations(),
+            closure_forget_count: self.event_registry.closure_forget_count(),
+            dom_patches_applied: self.dom_patches.total_patches_applied(),
+            dom_root_rebuilds: self.dom_patches.total_root_rebuilds(),
         }
     }
 
@@ -797,89 +755,38 @@ impl WebAppController {
     }
 
     // ========================================================================
-    // Deterministic ARIA-Complete DOM Projection (Safe HTML, Zero Script Injection)
+    // Region-level Strict-CSP HTML Renderers (Zero Inline Style / Script)
     // ========================================================================
 
-    /// Renders the non-overridable Trusted Shell Bar (`z-index: 10000`, `min-height: 44px`).
     #[must_use]
-    pub fn render_trusted_shell_html(&self) -> String {
-        let ts = self.trusted_shell_view_model();
-        let auth_label = match &ts.auth_status {
-            TrustedAuthStatus::Authenticated {
-                principal_label,
-                workspace_id,
-                ..
-            } => format!(
-                "{} @ {}",
-                escape_html(principal_label),
-                escape_html(workspace_id)
-            ),
-            TrustedAuthStatus::NeedsReauth { reason } => {
-                format!("Re-auth required: {}", escape_html(reason))
-            }
-            TrustedAuthStatus::SignedOut => "Signed out".to_owned(),
-        };
-
-        let approval_badge = if ts.pending_approvals.is_empty() {
-            String::new()
+    pub fn render_login_view_html(&self) -> String {
+        let hidden_attr = if self.state.session.is_authenticated() {
+            " hidden"
         } else {
-            format!(
-                "<span class=\"v8-trusted-badge\" role=\"status\" aria-live=\"assertive\">Approvals: {}</span>",
-                ts.pending_approvals.len()
-            )
+            ""
         };
-
-        let takeover_badge = match &ts.browser_takeover.state {
-            BrowserTakeoverState::Active { session_id, .. } => format!(
-                "<span class=\"v8-trusted-takeover\" role=\"status\">TAKEOVER ACTIVE ({})</span>",
-                escape_html(session_id)
-            ),
-            BrowserTakeoverState::Requested { session_id, .. } => format!(
-                "<span class=\"v8-trusted-takeover\" role=\"status\">TAKEOVER REQUESTED ({})</span>",
-                escape_html(session_id)
-            ),
-            BrowserTakeoverState::Inactive => String::new(),
-        };
-
+        let err_text = self.login_error.as_deref().unwrap_or("");
         format!(
-            "<header id=\"v8-trusted-shell\" class=\"v8-trusted-shell\" role=\"banner\" aria-label=\"Trusted Shell Bar\" data-z-index=\"{}\" data-min-height=\"{}\" data-cui-t18-locked=\"{}\">\
-             <div class=\"v8-trusted-left\">\
-               <button id=\"btn-emergency-stop\" type=\"button\" class=\"v8-emergency-stop\" aria-label=\"{}\">{}</button>\
-               <span class=\"v8-trusted-auth\" data-testid=\"trusted-auth\">{}</span>\
-               {approval_badge}\
-               {takeover_badge}\
-             </div>\
-             <div class=\"v8-trusted-right\">\
-               <span class=\"v8-trusted-theme\" data-theme=\"{}\">Theme: {}</span>\
-               <button id=\"btn-theme-cycle\" type=\"button\" class=\"v8-btn\" aria-label=\"テーマ切替\">切替</button>\
-             </div>\
-             </header>",
-            TRUSTED_SHELL_Z_INDEX,
-            TRUSTED_SHELL_MIN_HEIGHT_PX as u32,
-            !self.state.studio.wasm_enabled && !self.state.session.capabilities.wasm_guest_enabled,
-            escape_html(&ts.emergency_stop.aria_label),
-            escape_html(&ts.emergency_stop.label),
-            auth_label,
-            escape_html(self.theme_preset.id()),
-            escape_html(self.theme_preset.label()),
+            "<section id=\"v8-login-view\" class=\"v8-login-view\" aria-label=\"ログイン\"{hidden_attr}>\
+              <div class=\"v8-login-card\">\
+                <h1 class=\"v8-login-title\">Spaces V8</h1>\
+                <p id=\"v8-login-status\" class=\"v8-login-status\" role=\"status\" aria-live=\"polite\">{}</p>\
+                <form id=\"v8-login-form\" class=\"v8-login-form\" autocomplete=\"off\">\
+                  <label class=\"v8-login-label\" for=\"v8-login-token\">アクセストークン</label>\
+                  <input id=\"v8-login-token\" name=\"token\" type=\"password\" class=\"v8-login-input\" placeholder=\"認証トークンを入力\" required />\
+                  <p id=\"v8-login-error\" class=\"v8-login-error\" role=\"alert\" aria-live=\"assertive\">{}</p>\
+                  <button id=\"btn-login-submit\" type=\"submit\" class=\"v8-btn-primary\">ログイン</button>\
+                </form>\
+              </div>\
+            </section>",
+            escape_html(&self.login_status_message),
+            escape_html(err_text),
         )
     }
 
-    /// Renders the Discord-style Left Vertical Space Rail (never top-horizontal).
     #[must_use]
-    pub fn render_space_rail_html(&self) -> String {
-        let mut buf = String::with_capacity(1024);
-        let is_home = matches!(
-            self.state.navigation.section,
-            PrimarySection::Home | PrimarySection::PersonalChat { .. }
-        );
-        let history_open = self.state.navigation.history_overlay.is_open;
-        buf.push_str("<nav id=\"v8-rail\" class=\"v8-rail\" aria-label=\"スペースナビゲーション\" data-orientation=\"left-vertical\">");
-        buf.push_str(&format!(
-            "<button id=\"btn-home\" type=\"button\" class=\"v8-rail-btn\" aria-label=\"ホームとチャット履歴\" aria-expanded=\"{history_open}\" aria-current=\"{}\">Home</button>",
-            if is_home { "page" } else { "false" }
-        ));
-
+    pub fn render_space_list_items_html(&self) -> String {
+        let mut buf = String::new();
         for space in &self.state.navigation.spaces {
             if space.archived {
                 continue;
@@ -897,32 +804,12 @@ impl WebAppController {
                 escape_html(&monogram),
             ));
         }
-
-        let utility_items = [
-            ("btn-nav-activity", "activity", "Activity", matches!(self.state.navigation.section, PrimarySection::Activity)),
-            ("btn-nav-studio", "studio", "Studio", matches!(self.state.navigation.section, PrimarySection::Studio)),
-            ("btn-nav-workspace", "workspace", "Workspace", matches!(self.state.navigation.section, PrimarySection::Console | PrimarySection::Device | PrimarySection::Ntlint | PrimarySection::Marketplace)),
-        ];
-        for (id, key, label, active) in utility_items {
-            buf.push_str(&format!(
-                "<button id=\"{id}\" type=\"button\" class=\"v8-rail-btn\" data-section=\"{key}\" aria-label=\"{label}\" aria-current=\"{}\">{label}</button>",
-                if active { "page" } else { "false" }
-            ));
-        }
-        buf.push_str("</nav>");
         buf
     }
 
-    /// Renders the Home History flyout overlay (`200ms` hover / immediate tap).
     #[must_use]
-    pub fn render_history_overlay_html(&self) -> String {
-        let open = self.state.navigation.history_overlay.is_open;
-        let hidden_attr = if open { "" } else { " hidden" };
-        let mut buf = format!(
-            "<aside id=\"v8-history-overlay\" class=\"v8-history-overlay\" aria-label=\"最近のチャット履歴\" aria-hidden=\"{}\"{hidden_attr}>",
-            !open
-        );
-        buf.push_str("<div class=\"v8-history-header\">チャット履歴</div><ul class=\"v8-history-list\" role=\"list\">");
+    pub fn render_history_list_items_html(&self) -> String {
+        let mut buf = String::new();
         for chat in &self.state.navigation.personal_chats {
             if chat.archived {
                 continue;
@@ -933,40 +820,39 @@ impl WebAppController {
                 escape_html(&chat.title),
             ));
         }
-        buf.push_str("</ul></aside>");
+        if buf.is_empty() {
+            buf.push_str("<li class=\"v8-empty-state\">チャット履歴はありません</li>");
+        }
         buf
     }
 
-    /// Renders the Spaces Channel list (inline sidebar on Desktop, slide-over Drawer on Mobile/Tablet).
     #[must_use]
-    pub fn render_channel_panel_html(&self) -> String {
-        let layout = self.responsive_layout();
-        let mode = if layout.channel_drawer_mode {
-            "drawer"
-        } else {
-            "inline"
-        };
-        let visible = layout.show_inline_channel_sidebar || layout.mobile_nav.channel_drawer_open;
-        let hidden_attr = if visible { "" } else { " hidden" };
-        let active_space = match &self.state.navigation.section {
-            PrimarySection::Space { space_id, .. } => space_id.as_str(),
-            _ => "dev",
-        };
+    pub fn active_space_id_opt(&self) -> Option<&str> {
+        match &self.state.navigation.section {
+            PrimarySection::Space { space_id, .. } => Some(space_id.as_str()),
+            _ => self
+                .state
+                .navigation
+                .spaces
+                .first()
+                .map(|s| s.space_id.as_str()),
+        }
+    }
+
+    #[must_use]
+    pub fn render_channel_list_items_html(&self) -> String {
         let active_channel = match &self.state.navigation.section {
             PrimarySection::Space { channel_id, .. } => channel_id.as_deref(),
             _ => None,
         };
-
-        let mut buf = format!(
-            "<aside id=\"v8-channels\" class=\"v8-channels\" aria-label=\"チャンネル一覧\" data-mode=\"{mode}\" aria-hidden=\"{}\"{hidden_attr}>",
-            !visible
-        );
-        buf.push_str(&format!(
-            "<div class=\"v8-channels-header\"># {}</div><ul class=\"v8-channel-list\" role=\"list\">",
-            escape_html(active_space)
-        ));
-        if let Some(channels) = self.state.navigation.channels_by_space.get(active_space) {
+        let mut buf = String::new();
+        if let Some(space_id) = self.active_space_id_opt()
+            && let Some(channels) = self.state.navigation.channels_by_space.get(space_id)
+        {
             for ch in channels {
+                if ch.archived {
+                    continue;
+                }
                 let selected = active_channel == Some(ch.channel_id.as_str());
                 buf.push_str(&format!(
                     "<li><button type=\"button\" class=\"v8-channel-btn\" data-space-id=\"{}\" data-channel-id=\"{}\" aria-current=\"{}\"># {}</button></li>",
@@ -977,11 +863,103 @@ impl WebAppController {
                 ));
             }
         }
-        buf.push_str("</ul></aside>");
+        if buf.is_empty() {
+            buf.push_str("<li class=\"v8-empty-state\">チャンネルはありません</li>");
+        }
         buf
     }
 
-    /// Renders only the visible virtual slice of messages with top/bottom spacers (`10,000+` capable).
+    #[must_use]
+    pub fn render_activity_list_items_html(&self) -> String {
+        let mut buf = String::new();
+        for it in &self.state.activity.feed {
+            let cancel_btn = it
+                .task_id
+                .as_ref()
+                .filter(|_| it.status.eq_ignore_ascii_case("running"))
+                .map(|tid| {
+                    format!(
+                        " <button type=\"button\" class=\"v8-btn\" data-cancel-task=\"{}\">停止</button>",
+                        escape_html(tid)
+                    )
+                })
+                .unwrap_or_default();
+            buf.push_str(&format!(
+                "<li class=\"v8-activity-item\" data-activity-id=\"{}\"><span>{} — {}</span>{cancel_btn}</li>",
+                escape_html(&it.id),
+                escape_html(&it.title),
+                escape_html(&it.status),
+            ));
+        }
+        if buf.is_empty() {
+            buf.push_str("<li class=\"v8-empty-state\">アクティビティはありません</li>");
+        }
+        buf
+    }
+
+    #[must_use]
+    pub fn render_studio_body_html(&self) -> String {
+        let draft_status = self
+            .state
+            .studio
+            .current_draft
+            .as_ref()
+            .map(|d| format!("Draft {} ({:?})", escape_html(&d.draft_id), d.status))
+            .unwrap_or_else(|| "No active draft".to_owned());
+        let active_theme_rel = self
+            .state
+            .studio
+            .active_theme_release
+            .as_ref()
+            .map(|r| escape_html(&r.release_id))
+            .unwrap_or_else(|| "builtin".to_owned());
+        format!(
+            "<h2>AI Customization Studio (Tier 1 Declarative Only)</h2>\
+             <p>{draft_status}</p>\
+             <p>Active Theme Release: {active_theme_rel} / Revocation Epoch: {}</p>\
+             <p>Supported packages: {:?}, {:?}, {:?}</p>\
+             <div class=\"v8-studio-actions\">\
+               <button type=\"button\" class=\"v8-btn\" data-studio-rollback=\"lkg\">LKG ロールバック</button>\
+             </div>",
+            self.state.studio.revocation_epoch,
+            StudioPackageKind::ClientTheme,
+            StudioPackageKind::ClientUi,
+            StudioPackageKind::EphemeralReply,
+        )
+    }
+
+    #[must_use]
+    pub fn render_workspace_body_html(&self) -> String {
+        let ws = if self.active_workspace_label.is_empty() {
+            "(未選択)"
+        } else {
+            &self.active_workspace_label
+        };
+        format!(
+            "<h2>Workspace: {}</h2>\
+             <p>Session epoch: {} / Revocation epoch: {}</p>",
+            escape_html(ws),
+            self.state.session.scope.session_epoch,
+            self.state.session.scope.revocation_epoch,
+        )
+    }
+
+    #[must_use]
+    pub fn render_attachment_drafts_html(&self) -> String {
+        let mut buf = String::new();
+        for att in &self.state.chat.attachments {
+            buf.push_str(&format!(
+                "<span class=\"v8-attachment-chip\" data-local-id=\"{}\">{} ({} B)</span>",
+                escape_html(&att.local_id),
+                escape_html(&att.file_name),
+                att.byte_length,
+            ));
+        }
+        buf
+    }
+
+    /// Renders only the visible virtual slice of messages with strict-CSP-compliant spacers
+    /// (zero inline `style="..."` attributes).
     pub fn render_feed_slice_html(
         &mut self,
         scroll_y: f32,
@@ -992,7 +970,7 @@ impl WebAppController {
         let window = self.compute_feed_window(scroll_y, viewport_height, content_width, overscan);
         let mut buf = String::with_capacity(4096);
         buf.push_str(&format!(
-            "<div class=\"v8-spacer-top\" style=\"height:{}px\" data-start=\"{}\" data-end=\"{}\" data-total=\"{}\"></div>",
+            "<div class=\"v8-spacer-top\" data-spacer-height=\"{}\" data-start=\"{}\" data-end=\"{}\" data-total=\"{}\"></div>",
             window.top_spacer.round() as u64,
             window.start_index,
             window.end_index,
@@ -1020,24 +998,14 @@ impl WebAppController {
         }
 
         buf.push_str(&format!(
-            "<div class=\"v8-spacer-bottom\" style=\"height:{}px\"></div>",
+            "<div class=\"v8-spacer-bottom\" data-spacer-height=\"{}\"></div>",
             window.bottom_spacer.round() as u64,
         ));
         buf
     }
 
-    /// Renders the contextual Right Panel (`Thread`, `Notes`, `Artifacts`, `RunsApprovals`, `BrowserObserve`).
     #[must_use]
-    pub fn render_right_panel_html(&self) -> String {
-        let open = !matches!(self.state.navigation.right_panel, RightPanel::Closed);
-        let hidden_attr = if open { "" } else { " hidden" };
-        let layout = self.responsive_layout();
-        let mode = if layout.right_panel_sheet_mode {
-            "sheet"
-        } else {
-            "docked"
-        };
-
+    pub fn render_right_panel_tabs_html(&self) -> String {
         let active_tab = match &self.state.navigation.right_panel {
             RightPanel::Thread { .. } => "thread",
             RightPanel::Notes { .. } => "notes",
@@ -1046,7 +1014,6 @@ impl WebAppController {
             RightPanel::BrowserObserve { .. } => "observe",
             RightPanel::Closed => "none",
         };
-
         let tabs = [
             ("thread", "Thread"),
             ("notes", "Notes"),
@@ -1054,7 +1021,6 @@ impl WebAppController {
             ("runs", "Runs & Approvals"),
             ("observe", "Observe"),
         ];
-
         let mut tabs_html = String::new();
         for (id, label) in tabs {
             let selected = active_tab == id;
@@ -1062,8 +1028,12 @@ impl WebAppController {
                 "<button type=\"button\" role=\"tab\" aria-selected=\"{selected}\" data-panel-tab=\"{id}\">{label}</button>"
             ));
         }
+        tabs_html
+    }
 
-        let body_html = match &self.state.navigation.right_panel {
+    #[must_use]
+    pub fn render_right_panel_body_html(&self) -> String {
+        match &self.state.navigation.right_panel {
             RightPanel::Artifacts { .. } => {
                 let items: String = self
                     .state
@@ -1072,14 +1042,24 @@ impl WebAppController {
                     .values()
                     .map(|a| {
                         format!(
-                            "<li class=\"v8-artifact-item\" data-artifact-id=\"{}\">{} ({} B)</li>",
+                            "<li class=\"v8-artifact-item\" data-artifact-id=\"{}\">\
+                              <span>{} ({} B)</span>\
+                              <button type=\"button\" class=\"v8-btn\" data-download-artifact=\"{}\" data-artifact-name=\"{}\" data-artifact-mime=\"{}\">DL</button>\
+                             </li>",
                             escape_html(&a.artifact_id),
                             escape_html(&a.file_name),
-                            a.byte_length
+                            a.byte_length,
+                            escape_html(&a.artifact_id),
+                            escape_html(&a.file_name),
+                            escape_html(&a.mime_type),
                         )
                     })
                     .collect();
-                format!("<section aria-label=\"Artifacts\"><ul role=\"list\">{items}</ul></section>")
+                if items.is_empty() {
+                    "<section aria-label=\"Artifacts\"><p class=\"v8-empty-state\">成果物はありません</p></section>".to_owned()
+                } else {
+                    format!("<section aria-label=\"Artifacts\"><ul role=\"list\">{items}</ul></section>")
+                }
             }
             RightPanel::BrowserObserve {
                 session_id,
@@ -1108,14 +1088,41 @@ impl WebAppController {
                     escape_html(task_id),
                 )
             }
-            RightPanel::RunsApprovals => format!(
-                "<section aria-label=\"Runs and Approvals\">\
-                 <p>Running: {} / Pending Approvals: {} / Watches: {}</p>\
-                 </section>",
-                self.state.activity.badge_counts.running_runs,
-                self.state.activity.badge_counts.pending_approvals,
-                self.state.activity.badge_counts.active_watches,
-            ),
+            RightPanel::RunsApprovals => {
+                let mut approvals_html = String::new();
+                for ap in self.state.activity.approvals.values() {
+                    let locked = matches!(
+                        ap.status,
+                        ApprovalStatus::Submitting
+                            | ApprovalStatus::UnknownRequiresReconcile
+                            | ApprovalStatus::Approved
+                            | ApprovalStatus::Rejected
+                            | ApprovalStatus::Expired
+                    );
+                    let disabled_attr = if locked { " disabled" } else { "" };
+                    approvals_html.push_str(&format!(
+                        "<li class=\"v8-approval-item\" data-approval-id=\"{}\" data-approval-status=\"{:?}\">\
+                          <p>{}</p>\
+                          <button type=\"button\" class=\"v8-btn-primary\" data-approval-decision=\"approve\" data-approval-id=\"{}\"{disabled_attr}>承認</button>\
+                          <button type=\"button\" class=\"v8-btn\" data-approval-decision=\"reject\" data-approval-id=\"{}\"{disabled_attr}>却下</button>\
+                         </li>",
+                        escape_html(&ap.approval_id),
+                        ap.status,
+                        escape_html(&ap.summary),
+                        escape_html(&ap.approval_id),
+                        escape_html(&ap.approval_id),
+                    ));
+                }
+                format!(
+                    "<section aria-label=\"Runs and Approvals\">\
+                     <p>Running: {} / Pending Approvals: {} / Watches: {}</p>\
+                     <ul class=\"v8-approval-list\" role=\"list\">{approvals_html}</ul>\
+                     </section>",
+                    self.state.activity.badge_counts.running_runs,
+                    self.state.activity.badge_counts.pending_approvals,
+                    self.state.activity.badge_counts.active_watches,
+                )
+            }
             RightPanel::Notes { scope_id, .. } => format!(
                 "<section aria-label=\"Notes\"><p>Notes scope: {}</p></section>",
                 escape_html(scope_id)
@@ -1125,31 +1132,188 @@ impl WebAppController {
                 escape_html(thread_id)
             ),
             RightPanel::Closed => String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn render_trusted_shell_html(&self) -> String {
+        let ts = self.trusted_shell_view_model();
+        let auth_label = match &ts.auth_status {
+            TrustedAuthStatus::Authenticated {
+                principal_label,
+                workspace_id,
+                ..
+            } => format!(
+                "{} @ {}",
+                escape_html(principal_label),
+                escape_html(workspace_id)
+            ),
+            TrustedAuthStatus::NeedsReauth { reason } => {
+                format!("Re-auth required: {}", escape_html(reason))
+            }
+            TrustedAuthStatus::SignedOut => "Signed out".to_owned(),
+        };
+
+        let approval_badge = if ts.pending_approvals.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<span id=\"v8-approval-badge\" class=\"v8-trusted-badge\" role=\"status\" aria-live=\"assertive\">Approvals: {}</span>",
+                ts.pending_approvals.len()
+            )
+        };
+
+        let takeover_badge = match &ts.browser_takeover.state {
+            BrowserTakeoverState::Active { session_id, .. } => format!(
+                "<span id=\"v8-takeover-badge\" class=\"v8-trusted-takeover\" role=\"status\">TAKEOVER ACTIVE ({})</span>",
+                escape_html(session_id)
+            ),
+            BrowserTakeoverState::Requested { session_id, .. } => format!(
+                "<span id=\"v8-takeover-badge\" class=\"v8-trusted-takeover\" role=\"status\">TAKEOVER REQUESTED ({})</span>",
+                escape_html(session_id)
+            ),
+            BrowserTakeoverState::Inactive => String::new(),
         };
 
         format!(
-            "<aside id=\"v8-side\" class=\"v8-side\" aria-label=\"詳細パネル\" data-mode=\"{mode}\" aria-hidden=\"{}\"{hidden_attr}>\
-             <div id=\"v8-tabs\" role=\"tablist\" aria-label=\"詳細タブ\">{tabs_html}</div>\
-             <div id=\"v8-tab-body\" role=\"tabpanel\">{body_html}</div>\
-             </aside>",
-            !open
+            "<header id=\"v8-trusted-shell\" class=\"v8-trusted-shell\" role=\"banner\" aria-label=\"Trusted Shell Bar\" data-z-index=\"{}\" data-min-height=\"{}\" data-cui-t18-locked=\"{}\">\
+             <div class=\"v8-trusted-left\">\
+               <button id=\"btn-emergency-stop\" type=\"button\" class=\"v8-emergency-stop\" aria-label=\"{}\">{}</button>\
+               <span id=\"v8-status-bar\" class=\"v8-trusted-auth\" data-testid=\"trusted-auth\" role=\"status\" aria-live=\"polite\">{}</span>\
+               {approval_badge}\
+               {takeover_badge}\
+             </div>\
+             <div class=\"v8-trusted-right\">\
+               <span id=\"v8-theme-label\" class=\"v8-trusted-theme\" data-theme=\"{}\">Theme: {}</span>\
+               <button id=\"btn-theme-cycle\" type=\"button\" class=\"v8-btn\" aria-label=\"テーマ切替\">切替</button>\
+               <button id=\"btn-logout\" type=\"button\" class=\"v8-btn\" aria-label=\"ログアウト\">ログアウト</button>\
+             </div>\
+             </header>",
+            TRUSTED_SHELL_Z_INDEX,
+            TRUSTED_SHELL_MIN_HEIGHT_PX as u32,
+            !self.state.studio.wasm_enabled && !self.state.session.capabilities.wasm_guest_enabled,
+            escape_html(&ts.emergency_stop.aria_label),
+            escape_html(&ts.emergency_stop.label),
+            auth_label,
+            escape_html(self.theme_preset.id()),
+            escape_html(self.theme_preset.label()),
         )
     }
 
-    /// Renders the complete Spaces V8 application shell HTML.
-    pub fn render_app_shell_html(&mut self) -> String {
-        let layout = self.responsive_layout();
-        let form_factor_attr = match layout.form_factor {
-            LayoutFormFactor::Desktop => "desktop",
-            LayoutFormFactor::Tablet => "tablet",
-            LayoutFormFactor::Mobile => "mobile",
-        };
-        let composer_mode = match self.state.navigation.composer_placement {
-            ComposerPlacement::Centered => "centered",
-            ComposerPlacement::Bottom => "bottom",
-        };
+    #[must_use]
+    pub fn render_space_rail_html(&self) -> String {
+        let is_home = matches!(
+            self.state.navigation.section,
+            PrimarySection::Home | PrimarySection::PersonalChat { .. }
+        );
+        let history_open = self.state.navigation.history_overlay.is_open;
+        let spaces_html = self.render_space_list_items_html();
+        let utility_items = [
+            (
+                "btn-nav-activity",
+                "activity",
+                "Activity",
+                matches!(self.state.navigation.section, PrimarySection::Activity),
+            ),
+            (
+                "btn-nav-studio",
+                "studio",
+                "Studio",
+                matches!(self.state.navigation.section, PrimarySection::Studio),
+            ),
+            (
+                "btn-nav-workspace",
+                "workspace",
+                "Workspace",
+                matches!(
+                    self.state.navigation.section,
+                    PrimarySection::Console
+                        | PrimarySection::Device
+                        | PrimarySection::Ntlint
+                        | PrimarySection::Marketplace
+                ),
+            ),
+        ];
+        let mut util_html = String::new();
+        for (id, key, label, active) in utility_items {
+            util_html.push_str(&format!(
+                "<button id=\"{id}\" type=\"button\" class=\"v8-rail-btn\" data-section=\"{key}\" aria-label=\"{label}\" aria-current=\"{}\">{label}</button>",
+                if active { "page" } else { "false" }
+            ));
+        }
+        format!(
+            "<nav id=\"v8-rail\" class=\"v8-rail\" aria-label=\"スペースナビゲーション\" data-orientation=\"left-vertical\">\
+             <button id=\"btn-home\" type=\"button\" class=\"v8-rail-btn\" aria-label=\"ホームとチャット履歴\" aria-expanded=\"{history_open}\" aria-current=\"{}\">Home</button>\
+             <div id=\"v8-space-list\" class=\"v8-space-list\" role=\"group\" aria-label=\"スペース一覧\">{spaces_html}</div>\
+             {util_html}\
+             </nav>",
+            if is_home { "page" } else { "false" },
+        )
+    }
 
-        let header_title = match &self.state.navigation.section {
+    #[must_use]
+    pub fn render_history_overlay_html(&self) -> String {
+        let open = self.state.navigation.history_overlay.is_open;
+        let hidden_attr = if open { "" } else { " hidden" };
+        format!(
+            "<aside id=\"v8-history-overlay\" class=\"v8-history-overlay\" aria-label=\"最近のチャット履歴\" aria-hidden=\"{}\"{hidden_attr}>\
+             <div class=\"v8-history-header\">チャット履歴</div>\
+             <ul id=\"v8-history-list\" class=\"v8-history-list\" role=\"list\">{}</ul>\
+             </aside>",
+            !open,
+            self.render_history_list_items_html(),
+        )
+    }
+
+    #[must_use]
+    pub fn render_channel_panel_html(&self) -> String {
+        let layout = self.responsive_layout();
+        let mode = if layout.channel_drawer_mode {
+            "drawer"
+        } else {
+            "inline"
+        };
+        let visible = layout.show_inline_channel_sidebar || layout.mobile_nav.channel_drawer_open;
+        let hidden_attr = if visible { "" } else { " hidden" };
+        let header = self
+            .active_space_id_opt()
+            .map(|s| format!("# {}", escape_html(s)))
+            .unwrap_or_else(|| "#".to_owned());
+
+        format!(
+            "<aside id=\"v8-channels\" class=\"v8-channels\" aria-label=\"チャンネル一覧\" data-mode=\"{mode}\" aria-hidden=\"{}\"{hidden_attr}>\
+             <div id=\"v8-channels-header\" class=\"v8-channels-header\">{header}</div>\
+             <ul id=\"v8-channel-list\" class=\"v8-channel-list\" role=\"list\">{}</ul>\
+             </aside>",
+            !visible,
+            self.render_channel_list_items_html(),
+        )
+    }
+
+    #[must_use]
+    pub fn render_right_panel_html(&self) -> String {
+        let open = !matches!(self.state.navigation.right_panel, RightPanel::Closed);
+        let hidden_attr = if open { "" } else { " hidden" };
+        let layout = self.responsive_layout();
+        let mode = if layout.right_panel_sheet_mode {
+            "sheet"
+        } else {
+            "docked"
+        };
+        format!(
+            "<aside id=\"v8-side\" class=\"v8-side\" aria-label=\"詳細パネル\" data-mode=\"{mode}\" aria-hidden=\"{}\"{hidden_attr}>\
+             <div id=\"v8-tabs\" role=\"tablist\" aria-label=\"詳細タブ\">{}</div>\
+             <div id=\"v8-tab-body\" role=\"tabpanel\">{}</div>\
+             </aside>",
+            !open,
+            self.render_right_panel_tabs_html(),
+            self.render_right_panel_body_html(),
+        )
+    }
+
+    #[must_use]
+    pub fn current_header_title(&self) -> String {
+        match &self.state.navigation.section {
             PrimarySection::Home => "Home — 新しいチャット".to_owned(),
             PrimarySection::PersonalChat { chat_id, .. } => format!("Chat: {chat_id}"),
             PrimarySection::Space {
@@ -1165,58 +1329,173 @@ impl WebAppController {
             PrimarySection::Ntlint => "Workspace Ntlint".to_owned(),
             PrimarySection::Marketplace => "Workspace Marketplace".to_owned(),
             PrimarySection::Device => "Workspace Devices".to_owned(),
+        }
+    }
+
+    /// Builds a full [`DomShellSnapshot`] for incremental DOM diffing.
+    pub fn build_dom_snapshot(&mut self) -> DomShellSnapshot {
+        let layout = self.responsive_layout();
+        let ts = self.trusted_shell_view_model();
+        let form_factor = match layout.form_factor {
+            LayoutFormFactor::Desktop => "desktop",
+            LayoutFormFactor::Tablet => "tablet",
+            LayoutFormFactor::Mobile => "mobile",
+        };
+        let composer_placement = match self.state.navigation.composer_placement {
+            ComposerPlacement::Centered => "centered",
+            ComposerPlacement::Bottom => "bottom",
+        };
+        let active_section_kind = match &self.state.navigation.section {
+            PrimarySection::Activity => "activity",
+            PrimarySection::Studio => "studio",
+            PrimarySection::Console
+            | PrimarySection::Ntlint
+            | PrimarySection::Marketplace
+            | PrimarySection::Device => "workspace",
+            PrimarySection::Home
+            | PrimarySection::PersonalChat { .. }
+            | PrimarySection::Space { .. } => "chat",
+        };
+        let auth_text = match &ts.auth_status {
+            TrustedAuthStatus::Authenticated {
+                principal_label,
+                workspace_id,
+                ..
+            } => format!("{principal_label} @ {workspace_id}"),
+            TrustedAuthStatus::NeedsReauth { reason } => format!("Re-auth required: {reason}"),
+            TrustedAuthStatus::SignedOut => "Signed out".to_owned(),
+        };
+        let approval_badge_text = if ts.pending_approvals.is_empty() {
+            String::new()
+        } else {
+            format!("Approvals: {}", ts.pending_approvals.len())
+        };
+        let takeover_badge_text = match &ts.browser_takeover.state {
+            BrowserTakeoverState::Active { session_id, .. } => {
+                format!("TAKEOVER ACTIVE ({session_id})")
+            }
+            BrowserTakeoverState::Requested { session_id, .. } => {
+                format!("TAKEOVER REQUESTED ({session_id})")
+            }
+            BrowserTakeoverState::Inactive => String::new(),
+        };
+        let channels_header = self
+            .active_space_id_opt()
+            .map(|s| format!("# {s}"))
+            .unwrap_or_else(|| "#".to_owned());
+
+        let feed_html = self.render_feed_slice_html(
+            self.scroll_y,
+            self.viewport.height_px.max(360) as f32,
+            self.viewport.width_px.max(320) as f32,
+            4,
+        );
+
+        let mut regions = BTreeMap::new();
+        regions.insert(DomPatchRegion::SpaceList, self.render_space_list_items_html());
+        regions.insert(DomPatchRegion::ChannelList, self.render_channel_list_items_html());
+        regions.insert(DomPatchRegion::ChannelsHeader, channels_header);
+        regions.insert(DomPatchRegion::HistoryList, self.render_history_list_items_html());
+        regions.insert(DomPatchRegion::MessageList, feed_html);
+        regions.insert(DomPatchRegion::StatusBar, auth_text);
+        regions.insert(DomPatchRegion::ActivityList, self.render_activity_list_items_html());
+        regions.insert(DomPatchRegion::StudioBody, self.render_studio_body_html());
+        regions.insert(DomPatchRegion::WorkspaceBody, self.render_workspace_body_html());
+        regions.insert(DomPatchRegion::RightTabs, self.render_right_panel_tabs_html());
+        regions.insert(DomPatchRegion::RightTabBody, self.render_right_panel_body_html());
+        regions.insert(DomPatchRegion::MainTitle, self.current_header_title());
+        regions.insert(
+            DomPatchRegion::LoginError,
+            self.login_error.clone().unwrap_or_default(),
+        );
+        regions.insert(DomPatchRegion::LoginStatus, self.login_status_message.clone());
+        regions.insert(
+            DomPatchRegion::ThemeLabel,
+            format!("Theme: {}", self.theme_preset.label()),
+        );
+        regions.insert(DomPatchRegion::ApprovalBadge, approval_badge_text.clone());
+        regions.insert(DomPatchRegion::TakeoverBadge, takeover_badge_text.clone());
+        regions.insert(
+            DomPatchRegion::AttachmentDrafts,
+            self.render_attachment_drafts_html(),
+        );
+
+        let attrs = DomAttributesSnapshot {
+            authenticated: self.state.session.is_authenticated(),
+            theme_id: self.theme_preset.id().to_owned(),
+            form_factor: form_factor.to_owned(),
+            composer_placement: composer_placement.to_owned(),
+            active_section_kind: active_section_kind.to_owned(),
+            channel_panel_mode: if layout.channel_drawer_mode {
+                "drawer".to_owned()
+            } else {
+                "inline".to_owned()
+            },
+            channel_panel_visible: layout.show_inline_channel_sidebar
+                || layout.mobile_nav.channel_drawer_open,
+            history_open: self.state.navigation.history_overlay.is_open,
+            right_panel_mode: if layout.right_panel_sheet_mode {
+                "sheet".to_owned()
+            } else {
+                "docked".to_owned()
+            },
+            right_panel_open: !matches!(self.state.navigation.right_panel, RightPanel::Closed),
+            emergency_stop_active: ts.emergency_stop.active,
+            studio_wasm_enabled: self.state.studio.wasm_enabled,
+            cui_t18_locked: !self.state.studio.wasm_enabled
+                && !self.state.session.capabilities.wasm_guest_enabled,
+            has_approval_badge: !approval_badge_text.is_empty(),
+            has_takeover_badge: !takeover_badge_text.is_empty(),
+            login_busy: self.login_busy,
         };
 
+        DomShellSnapshot { regions, attrs }
+    }
+
+    /// Computes minimal incremental DOM diffs without rebuilding the root or composer.
+    pub fn compute_incremental_patch(&mut self) -> DomPatchPlan {
+        let snapshot = self.build_dom_snapshot();
+        self.dom_patches.diff_and_commit(snapshot)
+    }
+
+    /// Renders the complete Spaces V8 application HTML snapshot (for host SSR/verification tests).
+    /// Unauthenticated state renders `#v8-login-view` visible and `#v8-shell-view` hidden.
+    pub fn render_app_shell_html(&mut self) -> String {
+        let layout = self.responsive_layout();
+        let form_factor_attr = match layout.form_factor {
+            LayoutFormFactor::Desktop => "desktop",
+            LayoutFormFactor::Tablet => "tablet",
+            LayoutFormFactor::Mobile => "mobile",
+        };
+        let composer_mode = match self.state.navigation.composer_placement {
+            ComposerPlacement::Centered => "centered",
+            ComposerPlacement::Bottom => "bottom",
+        };
+        let authenticated = self.state.session.is_authenticated();
+        let auth_attr = if authenticated {
+            "authenticated"
+        } else {
+            "unauthenticated"
+        };
+        let shell_hidden = if authenticated { "" } else { " hidden" };
+        let header_title = self.current_header_title();
+
         let main_body = match &self.state.navigation.section {
-            PrimarySection::Activity => {
-                let items: String = self
-                    .state
-                    .activity
-                    .feed
-                    .iter()
-                    .map(|it| {
-                        format!(
-                            "<li class=\"v8-activity-item\">{} — {}</li>",
-                            escape_html(&it.title),
-                            escape_html(&it.status)
-                        )
-                    })
-                    .collect();
-                format!(
-                    "<section id=\"v8-activity\" aria-label=\"Activity\"><ul role=\"list\">{items}</ul></section>"
-                )
-            }
-            PrimarySection::Studio => {
-                let draft_status = self
-                    .state
-                    .studio
-                    .current_draft
-                    .as_ref()
-                    .map(|d| format!("Draft {} ({:?})", escape_html(&d.draft_id), d.status))
-                    .unwrap_or_else(|| "No active draft".to_owned());
-                format!(
-                    "<section id=\"v8-studio\" aria-label=\"AI Customization Studio\" data-wasm-enabled=\"{}\">\
-                     <h2>AI Customization Studio (Tier 1 Declarative Only)</h2>\
-                     <p>{draft_status}</p>\
-                     <p>Supported packages: {:?}, {:?}, {:?}</p>\
-                     </section>",
-                    self.state.studio.wasm_enabled,
-                    StudioPackageKind::ClientTheme,
-                    StudioPackageKind::ClientUi,
-                    StudioPackageKind::EphemeralReply,
-                )
-            }
+            PrimarySection::Activity => format!(
+                "<section id=\"v8-activity\" aria-label=\"Activity\"><ul id=\"v8-activity-list\" role=\"list\">{}</ul></section>",
+                self.render_activity_list_items_html()
+            ),
+            PrimarySection::Studio => format!(
+                "<section id=\"v8-studio\" aria-label=\"AI Customization Studio\" data-wasm-enabled=\"{}\"><div id=\"v8-studio-body\">{}</div></section>",
+                self.state.studio.wasm_enabled,
+                self.render_studio_body_html(),
+            ),
             PrimarySection::Console
             | PrimarySection::Ntlint
             | PrimarySection::Marketplace
             | PrimarySection::Device => format!(
-                "<section id=\"v8-workspace\" aria-label=\"Workspace\">\
-                 <h2>Workspace: {}</h2>\
-                 <p>Session epoch: {} / Revocation epoch: {}</p>\
-                 </section>",
-                escape_html(&self.active_workspace_label),
-                self.state.session.scope.session_epoch,
-                self.state.session.scope.revocation_epoch,
+                "<section id=\"v8-workspace\" aria-label=\"Workspace\"><div id=\"v8-workspace-body\">{}</div></section>",
+                self.render_workspace_body_html(),
             ),
             PrimarySection::Home
             | PrimarySection::PersonalChat { .. }
@@ -1228,45 +1507,71 @@ impl WebAppController {
                     4,
                 );
                 format!(
-                    "<div id=\"v8-feed\" class=\"v8-feed\" role=\"log\" aria-live=\"polite\" tabindex=\"0\">{feed_html}</div>"
+                    "<div id=\"v8-feed\" class=\"v8-feed\" role=\"log\" aria-live=\"polite\" tabindex=\"0\"><div id=\"v8-message-list\" class=\"v8-message-list\">{feed_html}</div></div>"
                 )
             }
         };
 
         format!(
-            "<div id=\"v8-root\" class=\"v8-root\" data-form-factor=\"{form_factor_attr}\" data-theme=\"{}\">\
+            "<div id=\"v8-root\" class=\"v8-root\" data-form-factor=\"{form_factor_attr}\" data-theme=\"{}\" data-auth-state=\"{auth_attr}\">\
              {}\
-             <div class=\"v8-body\">\
+             <div id=\"v8-shell-view\" class=\"v8-shell-view\"{shell_hidden}>\
                {}\
-               {}\
-               {}\
-               <main id=\"v8-main\" class=\"v8-main\" aria-label=\"メインコンテンツ\">\
-                 <div class=\"v8-main-header\">\
-                   <button id=\"btn-drawer\" type=\"button\" class=\"v8-btn\" aria-label=\"チャンネルドロワー開閉\" aria-expanded=\"{}\">Channels</button>\
-                   <h1 id=\"v8-title\" class=\"v8-title\">{}</h1>\
-                   <div class=\"v8-main-actions\">\
-                     <button id=\"btn-seed-10k\" type=\"button\" class=\"v8-btn\">10k検証</button>\
-                     <button id=\"btn-open-artifacts\" type=\"button\" class=\"v8-btn\">Artifacts</button>\
-                     <button id=\"btn-open-observe\" type=\"button\" class=\"v8-btn\">Observe</button>\
+               <div class=\"v8-body\">\
+                 {}\
+                 {}\
+                 {}\
+                 <main id=\"v8-main\" class=\"v8-main\" aria-label=\"メインコンテンツ\">\
+                   <div class=\"v8-main-header\">\
+                     <button id=\"btn-drawer\" type=\"button\" class=\"v8-btn\" aria-label=\"チャンネルドロワー開閉\" aria-expanded=\"{}\">Channels</button>\
+                     <h1 id=\"v8-title\" class=\"v8-title\">{}</h1>\
+                     <div class=\"v8-main-actions\">\
+                       <button id=\"btn-load-older\" type=\"button\" class=\"v8-btn\">過去ログ</button>\
+                       <button id=\"btn-open-artifacts\" type=\"button\" class=\"v8-btn\">Artifacts</button>\
+                       <button id=\"btn-open-runs\" type=\"button\" class=\"v8-btn\">Approvals</button>\
+                       <button id=\"btn-open-observe\" type=\"button\" class=\"v8-btn\">Observe</button>\
+                     </div>\
                    </div>\
-                 </div>\
-                 {main_body}\
-                 <form id=\"v8-composer\" class=\"v8-composer\" data-placement=\"{composer_mode}\">\
-                   <textarea id=\"v8-input\" rows=\"2\" aria-label=\"メッセージ入力\" placeholder=\"メッセージを入力（Shift+Enterで改行）\"></textarea>\
-                   <button id=\"btn-send\" type=\"submit\" class=\"v8-btn-primary\">送信</button>\
-                 </form>\
-               </main>\
-               {}\
+                   {main_body}\
+                   <div id=\"v8-attachment-drafts\" class=\"v8-attachment-drafts\" aria-label=\"添付ファイル一覧\">{}</div>\
+                   <form id=\"v8-composer\" class=\"v8-composer\" data-placement=\"{composer_mode}\">\
+                     <input id=\"v8-file-input\" type=\"file\" class=\"v8-file-input\" multiple hidden />\
+                     <button id=\"btn-attach\" type=\"button\" class=\"v8-btn\" aria-label=\"ファイル添付\">添付</button>\
+                     <textarea id=\"v8-input\" rows=\"2\" aria-label=\"メッセージ入力\" placeholder=\"メッセージを入力（Shift+Enterで改行）\"></textarea>\
+                     <button id=\"btn-send\" type=\"submit\" class=\"v8-btn-primary\">送信</button>\
+                   </form>\
+                 </main>\
+                 {}\
+               </div>\
              </div>\
              </div>",
             escape_html(self.theme_preset.id()),
+            self.render_login_view_html(),
             self.render_trusted_shell_html(),
             self.render_space_rail_html(),
             self.render_channel_panel_html(),
             self.render_history_overlay_html(),
             self.channel_drawer_open,
             escape_html(&header_title),
+            self.render_attachment_drafts_html(),
             self.render_right_panel_html(),
+        )
+    }
+
+    /// Generates the one-time strict-CSP skeleton HTML for initial DOM mount.
+    #[must_use]
+    pub fn render_initial_skeleton_html(&self) -> String {
+        let layout = self.responsive_layout();
+        let ff = match layout.form_factor {
+            LayoutFormFactor::Desktop => "desktop",
+            LayoutFormFactor::Tablet => "tablet",
+            LayoutFormFactor::Mobile => "mobile",
+        };
+        render_skeleton_html(
+            self.theme_preset.id(),
+            ff,
+            TRUSTED_SHELL_Z_INDEX,
+            TRUSTED_SHELL_MIN_HEIGHT_PX as u32,
         )
     }
 }
@@ -1387,22 +1692,69 @@ fn render_inlines(inlines: &[MarkdownInline], out: &mut String) {
 
 // ============================================================================
 // WASM Browser Entrypoints (`#[cfg(target_arch = "wasm32")]`)
+// Zero full-root re-renders, zero `Closure::forget()` leaks, strict CSP.
 // ============================================================================
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_entry {
     use super::*;
+    use crate::browser_adapter::{PickedFileCandidate, validate_picked_files};
+    use crate::browser_executor::wasm_net;
+    use js_sys::Uint8Array;
     use std::cell::RefCell;
-    use std::rc::Rc;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::{JsFuture, spawn_local};
     use web_sys::{
-        CompositionEvent, Document, Element, HtmlTextAreaElement, KeyboardEvent, VisibilityState,
-        Window,
+        CompositionEvent, Document, Element, Event, EventTarget, HtmlElement, HtmlInputElement,
+        HtmlTextAreaElement, KeyboardEvent, SubmitEvent, VisibilityState, Window,
     };
+
+    enum OwnedClosure {
+        Event(Closure<dyn FnMut(Event)>),
+        Submit(Closure<dyn FnMut(SubmitEvent)>),
+        Keyboard(Closure<dyn FnMut(KeyboardEvent)>),
+        Composition(Closure<dyn FnMut(CompositionEvent)>),
+    }
+
+    impl OwnedClosure {
+        fn as_js_function(&self) -> &js_sys::Function {
+            match self {
+                Self::Event(c) => c.as_ref().unchecked_ref(),
+                Self::Submit(c) => c.as_ref().unchecked_ref(),
+                Self::Keyboard(c) => c.as_ref().unchecked_ref(),
+                Self::Composition(c) => c.as_ref().unchecked_ref(),
+            }
+        }
+    }
+
+    struct EventBinding {
+        target: EventTarget,
+        event_name: &'static str,
+        closure: OwnedClosure,
+    }
+
+    impl Drop for EventBinding {
+        fn drop(&mut self) {
+            let _ = self.target.remove_event_listener_with_callback(
+                self.event_name,
+                self.closure.as_js_function(),
+            );
+        }
+    }
+
+    /// Owns all delegated event listeners bound once at mount time (zero `Closure::forget()`).
+    struct MountedDomHandles {
+        _bindings: Vec<EventBinding>,
+    }
 
     thread_local! {
         static CONTROLLER: RefCell<WebAppController> = RefCell::new(WebAppController::new());
+        static MOUNTED_HANDLES: RefCell<Option<MountedDomHandles>> = const { RefCell::new(None) };
+    }
+
+    fn with_controller(f: &mut dyn FnMut(&mut WebAppController)) {
+        CONTROLLER.with(|c| f(&mut c.borrow_mut()));
     }
 
     fn now_ms() -> u64 {
@@ -1430,211 +1782,669 @@ mod wasm_entry {
         });
     }
 
-    fn apply_theme_to_dom(doc: &Document) -> Result<(), JsValue> {
-        if let Some(el) = doc.document_element() {
-            let style = CONTROLLER.with(|c| c.borrow().theme_inline_style());
-            el.set_attribute("style", &style)?;
+    fn set_hidden_by_id(doc: &Document, id: &str, hidden: bool) {
+        if let Some(el) = doc.get_element_by_id(id) {
+            if hidden {
+                let _ = el.set_attribute("hidden", "");
+                let _ = el.set_attribute("aria-hidden", "true");
+            } else {
+                let _ = el.remove_attribute("hidden");
+                let _ = el.set_attribute("aria-hidden", "false");
+            }
         }
+    }
+
+    /// Incrementally patches ONLY changed DOM regions and attributes.
+    /// NEVER replaces `#rust-v8-root`, `#v8-composer`, or `#v8-input` (focus & IME safe).
+    fn patch_dom() {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let plan = CONTROLLER.with(|c| c.borrow_mut().compute_incremental_patch());
+        if plan.is_empty() {
+            return;
+        }
+
+        // Apply strict-CSP theme attribute on <html> (zero inline style="...")
+        if let Some(html_el) = doc.document_element() {
+            let _ = html_el.set_attribute("data-theme", &plan.attrs.theme_id);
+        }
+
+        if plan.attrs_changed {
+            if let Some(root) = doc.get_element_by_id("v8-root") {
+                let _ = root.set_attribute("data-theme", &plan.attrs.theme_id);
+                let _ = root.set_attribute("data-form-factor", &plan.attrs.form_factor);
+                let _ = root.set_attribute(
+                    "data-auth-state",
+                    if plan.attrs.authenticated {
+                        "authenticated"
+                    } else {
+                        "unauthenticated"
+                    },
+                );
+            }
+            set_hidden_by_id(&doc, "v8-login-view", plan.attrs.authenticated);
+            set_hidden_by_id(&doc, "v8-shell-view", !plan.attrs.authenticated);
+
+            set_hidden_by_id(
+                &doc,
+                "v8-chat-section",
+                plan.attrs.active_section_kind != "chat",
+            );
+            set_hidden_by_id(
+                &doc,
+                "v8-activity",
+                plan.attrs.active_section_kind != "activity",
+            );
+            set_hidden_by_id(
+                &doc,
+                "v8-studio",
+                plan.attrs.active_section_kind != "studio",
+            );
+            set_hidden_by_id(
+                &doc,
+                "v8-workspace",
+                plan.attrs.active_section_kind != "workspace",
+            );
+
+            if let Some(ch_panel) = doc.get_element_by_id("v8-channels") {
+                let _ = ch_panel.set_attribute("data-mode", &plan.attrs.channel_panel_mode);
+            }
+            set_hidden_by_id(&doc, "v8-channels", !plan.attrs.channel_panel_visible);
+            set_hidden_by_id(&doc, "v8-history-overlay", !plan.attrs.history_open);
+
+            if let Some(side) = doc.get_element_by_id("v8-side") {
+                let _ = side.set_attribute("data-mode", &plan.attrs.right_panel_mode);
+            }
+            set_hidden_by_id(&doc, "v8-side", !plan.attrs.right_panel_open);
+
+            set_hidden_by_id(&doc, "v8-approval-badge", !plan.attrs.has_approval_badge);
+            set_hidden_by_id(&doc, "v8-takeover-badge", !plan.attrs.has_takeover_badge);
+
+            if let Some(composer) = doc.get_element_by_id("v8-composer") {
+                let _ = composer.set_attribute("data-placement", &plan.attrs.composer_placement);
+            }
+            if let Some(studio) = doc.get_element_by_id("v8-studio") {
+                let _ = studio.set_attribute(
+                    "data-wasm-enabled",
+                    if plan.attrs.studio_wasm_enabled {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+            }
+            if let Some(ts_el) = doc.get_element_by_id("v8-trusted-shell") {
+                let _ = ts_el.set_attribute(
+                    "data-cui-t18-locked",
+                    if plan.attrs.cui_t18_locked {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+            }
+            if let Some(btn) = doc.get_element_by_id("btn-login-submit") {
+                if plan.attrs.login_busy {
+                    let _ = btn.set_attribute("disabled", "");
+                } else {
+                    let _ = btn.remove_attribute("disabled");
+                }
+            }
+        }
+
+        for (region, content) in plan.changed_regions {
+            if let Some(el) = doc.get_element_by_id(region.element_id()) {
+                if region.is_text_only() {
+                    el.set_text_content(Some(&content));
+                } else {
+                    el.set_inner_html(&content);
+                }
+            }
+        }
+    }
+
+    fn bind_event(
+        bindings: &mut Vec<EventBinding>,
+        target: &EventTarget,
+        event_name: &'static str,
+        closure: OwnedClosure,
+    ) -> Result<(), JsValue> {
+        target.add_event_listener_with_callback(event_name, closure.as_js_function())?;
+        bindings.push(EventBinding {
+            target: target.clone(),
+            event_name,
+            closure,
+        });
         Ok(())
     }
 
-    fn render_root(doc: &Document) -> Result<(), JsValue> {
-        apply_theme_to_dom(doc)?;
-        if let Some(root) = doc.get_element_by_id("rust-v8-root") {
-            let html = CONTROLLER.with(|c| c.borrow_mut().render_app_shell_html());
-            root.set_inner_html(&html);
-            bind_dom_events(doc)?;
+    fn handle_delegated_click(ev: Event) {
+        let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        let Some(btn) = target
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-download-artifact], [data-cancel-task], [data-studio-rollback]")
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+
+        let id = btn.id();
+        if id == "btn-logout" {
+            wasm_net::spawn_logout_and_purge(with_controller, patch_dom);
+            return;
         }
-        Ok(())
-    }
-
-    fn bind_dom_events(doc: &Document) -> Result<(), JsValue> {
-        let doc_rc = Rc::new(doc.clone());
-
-        if let Some(btn) = doc.get_element_by_id("btn-home") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let _ = c.borrow_mut().dispatch(Action::HistoryTapToggle);
-                });
-                let _ = render_root(&d);
+        if id == "btn-theme-cycle" {
+            CONTROLLER.with(|c| {
+                c.borrow_mut().cycle_theme();
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-theme-cycle") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    c.borrow_mut().cycle_theme();
-                });
-                let _ = render_root(&d);
+        if id == "btn-home" {
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().dispatch(Action::HistoryTapToggle);
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-drawer") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    c.borrow_mut().toggle_channel_drawer();
-                });
-                let _ = render_root(&d);
+        if id == "btn-drawer" {
+            CONTROLLER.with(|c| {
+                c.borrow_mut().toggle_channel_drawer();
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-seed-10k") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let mut ctrl = c.borrow_mut();
-                    let _ = ctrl.dispatch(Action::SelectSpace {
-                        space_id: "dev".to_owned(),
-                    });
-                    ctrl.seed_synthetic_10k_messages("general");
-                });
-                let _ = render_root(&d);
+        if id == "btn-attach" {
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-file-input")
+                && let Ok(html_el) = input_el.dyn_into::<HtmlElement>()
+            {
+                html_el.click();
+            }
+            return;
+        }
+        if id == "btn-emergency-stop" {
+            let mut active_task_ids = Vec::new();
+            CONTROLLER.with(|c| {
+                let ctrl = c.borrow();
+                for item in &ctrl.state.activity.feed {
+                    if item.status.eq_ignore_ascii_case("running")
+                        && let Some(ref tid) = item.task_id
+                    {
+                        active_task_ids.push(tid.clone());
+                    }
+                }
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            let t = now_ms();
+            for (i, tid) in active_task_ids.into_iter().enumerate() {
+                wasm_net::spawn_cancel_task(
+                    tid,
+                    format!("estop-{t}-{i}"),
+                    with_controller,
+                    patch_dom,
+                );
+            }
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-open-observe") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let _ = c.borrow_mut().dispatch(Action::OpenRightPanel {
-                        panel: RightPanel::BrowserObserve {
-                            session_id: "obs-local".to_owned(),
-                            task_id: "task-101".to_owned(),
-                        },
-                    });
-                });
-                let _ = render_root(&d);
+        if id == "btn-create-space" {
+            if let Some(win) = web_sys::window()
+                && let Ok(Some(name)) = win.prompt_with_message("新しいスペース名を入力してください")
+                && !name.trim().is_empty()
+            {
+                wasm_net::spawn_create_space(name.trim().to_owned(), with_controller, patch_dom);
+            }
+            return;
+        }
+        if id == "btn-create-channel" {
+            let space_id = CONTROLLER.with(|c| c.borrow().active_space_id_opt().map(str::to_owned));
+            if let Some(sid) = space_id
+                && let Some(win) = web_sys::window()
+                && let Ok(Some(name)) =
+                    win.prompt_with_message("新しいチャンネル名を入力してください")
+                && !name.trim().is_empty()
+            {
+                wasm_net::spawn_create_channel(
+                    sid,
+                    name.trim().to_owned(),
+                    with_controller,
+                    patch_dom,
+                );
+            }
+            return;
+        }
+        if id == "btn-new-chat" {
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().dispatch(Action::OpenHome);
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-open-artifacts") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let _ = c.borrow_mut().dispatch(Action::OpenRightPanel {
-                        panel: RightPanel::Artifacts {
-                            scope_kind: "channel".to_owned(),
-                            scope_id: "general".to_owned(),
-                        },
-                    });
-                });
-                let _ = render_root(&d);
+        if id == "btn-load-older" {
+            let effects = CONTROLLER.with(|c| {
+                let ctrl = c.borrow();
+                if let Some(ch_id) = ctrl.state.chat.channel_id.clone() {
+                    vec![Effect::FetchChannelMessages {
+                        session_epoch: ctrl.state.session.scope.session_epoch,
+                        channel_id: ch_id,
+                        thread_id: ctrl.state.chat.thread_id.clone(),
+                        before: ctrl.state.chat.cursor.before.clone(),
+                        after: None,
+                    }]
+                } else {
+                    Vec::new()
+                }
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-nav-activity") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let _ = c.borrow_mut().dispatch(Action::OpenSection {
-                        section: PrimarySection::Activity,
-                    });
-                });
-                let _ = render_root(&d);
+        if id == "btn-open-artifacts" {
+            let scope_id = CONTROLLER.with(|c| {
+                c.borrow()
+                    .state
+                    .chat
+                    .channel_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned())
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
-
-        if let Some(btn) = doc.get_element_by_id("btn-nav-studio") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let _ = c.borrow_mut().dispatch(Action::OpenSection {
-                        section: PrimarySection::Studio,
-                    });
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().dispatch(Action::OpenRightPanel {
+                    panel: RightPanel::Artifacts {
+                        scope_kind: "channel".to_owned(),
+                        scope_id,
+                    },
                 });
-                let _ = render_root(&d);
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
         }
-
-        if let Some(btn) = doc.get_element_by_id("btn-nav-workspace") {
-            let d = Rc::clone(&doc_rc);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                CONTROLLER.with(|c| {
-                    let _ = c.borrow_mut().dispatch(Action::OpenSection {
-                        section: PrimarySection::Console,
-                    });
+        if id == "btn-open-runs" {
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().dispatch(Action::OpenRightPanel {
+                    panel: RightPanel::RunsApprovals,
                 });
-                let _ = render_root(&d);
             });
-            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
         }
-
-        if let Some(feed) = doc.get_element_by_id("v8-feed") {
-            let feed_clone: Element = feed.clone();
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                let top = feed_clone.scroll_top().max(0) as f32;
-                let vh = feed_clone.client_height().max(320) as f32;
-                let vw = feed_clone.client_width().max(320) as f32;
-                let html = CONTROLLER.with(|c| {
-                    c.borrow_mut().render_feed_slice_html(top, vh, vw, 4)
+        if id == "btn-open-observe" {
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().dispatch(Action::OpenRightPanel {
+                    panel: RightPanel::BrowserObserve {
+                        session_id: "observe".to_owned(),
+                        task_id: "active".to_owned(),
+                    },
                 });
-                feed_clone.set_inner_html(&html);
             });
-            feed.add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref())?;
-            cb.forget();
+            patch_dom();
+            return;
+        }
+        if id == "btn-nav-activity" {
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut().dispatch(Action::OpenSection {
+                    section: PrimarySection::Activity,
+                })
+            });
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
+        }
+        if id == "btn-nav-studio" {
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut().dispatch(Action::OpenSection {
+                    section: PrimarySection::Studio,
+                })
+            });
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
+        }
+        if id == "btn-nav-workspace" {
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut().dispatch(Action::OpenSection {
+                    section: PrimarySection::Console,
+                })
+            });
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
         }
 
-        if let Some(el) = doc.get_element_by_id("v8-input")
-            && let Ok(textarea) = el.dyn_into::<HtmlTextAreaElement>()
+        if let Some(ch_id) = btn.get_attribute("data-channel-id")
+            && let Some(sp_id) = btn.get_attribute("data-space-id")
         {
-            let on_start = Closure::<dyn FnMut(CompositionEvent)>::new(move |_ev| {
-                CONTROLLER.with(|c| c.borrow_mut().ime.on_composition_start());
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut().dispatch(Action::SelectChannel {
+                    space_id: sp_id,
+                    channel_id: ch_id,
+                })
             });
-            textarea.add_event_listener_with_callback(
-                "compositionstart",
-                on_start.as_ref().unchecked_ref(),
-            )?;
-            on_start.forget();
-
-            let on_update = Closure::<dyn FnMut(CompositionEvent)>::new(move |ev: CompositionEvent| {
-                let data = ev.data().unwrap_or_default();
-                CONTROLLER.with(|c| c.borrow_mut().ime.on_composition_update(data));
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
+        }
+        if let Some(sp_id) = btn.get_attribute("data-space-id") {
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut()
+                    .dispatch(Action::SelectSpace { space_id: sp_id })
             });
-            textarea.add_event_listener_with_callback(
-                "compositionupdate",
-                on_update.as_ref().unchecked_ref(),
-            )?;
-            on_update.forget();
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
+        }
+        if let Some(chat_id) = btn.get_attribute("data-chat-id") {
+            let effects = CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                let ch_id = ctrl
+                    .state
+                    .navigation
+                    .personal_chats
+                    .iter()
+                    .find(|x| x.chat_id == chat_id)
+                    .map(|x| x.channel_id.clone())
+                    .unwrap_or_else(|| format!("ch-{chat_id}"));
+                ctrl.dispatch(Action::SelectPersonalChat {
+                    chat_id,
+                    channel_id: ch_id,
+                })
+            });
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
+        }
+        if let Some(tab) = btn.get_attribute("data-panel-tab") {
+            let panel = match tab.as_str() {
+                "artifacts" => RightPanel::Artifacts {
+                    scope_kind: "channel".to_owned(),
+                    scope_id: "current".to_owned(),
+                },
+                "runs" => RightPanel::RunsApprovals,
+                "observe" => RightPanel::BrowserObserve {
+                    session_id: "observe".to_owned(),
+                    task_id: "active".to_owned(),
+                },
+                "notes" => RightPanel::Notes {
+                    scope_kind: "channel".to_owned(),
+                    scope_id: "current".to_owned(),
+                },
+                "thread" => RightPanel::Thread {
+                    thread_id: "current".to_owned(),
+                },
+                _ => RightPanel::Closed,
+            };
+            CONTROLLER.with(|c| {
+                let _ = c.borrow_mut().dispatch(Action::OpenRightPanel { panel });
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(decision) = btn.get_attribute("data-approval-decision")
+            && let Some(approval_id) = btn.get_attribute("data-approval-id")
+        {
+            let t = now_ms();
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut().dispatch(Action::SubmitApprovalDecision {
+                    approval_id: approval_id.clone(),
+                    logical_op_id: format!("appr-{approval_id}-{t}"),
+                    approved: decision == "approve",
+                    now_ms: t,
+                })
+            });
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+            return;
+        }
+        if let Some(art_id) = btn.get_attribute("data-download-artifact") {
+            let name = btn
+                .get_attribute("data-artifact-name")
+                .unwrap_or_else(|| "artifact.bin".to_owned());
+            let mime = btn
+                .get_attribute("data-artifact-mime")
+                .unwrap_or_else(|| "application/octet-stream".to_owned());
+            wasm_net::spawn_download_artifact_safe(art_id, name, mime, with_controller);
+            return;
+        }
+        if let Some(task_id) = btn.get_attribute("data-cancel-task") {
+            let t = now_ms();
+            wasm_net::spawn_cancel_task(
+                task_id,
+                format!("cancel-{t}"),
+                with_controller,
+                patch_dom,
+            );
+            return;
+        }
+        if btn.get_attribute("data-studio-rollback").is_some() {
+            let effects = CONTROLLER.with(|c| {
+                c.borrow_mut().dispatch(Action::StudioRollbackToLkg {
+                    confirm_reauth: true,
+                })
+            });
+            patch_dom();
+            wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+        }
+    }
 
-            let on_end = Closure::<dyn FnMut(CompositionEvent)>::new(move |ev: CompositionEvent| {
-                let data = ev.data().unwrap_or_default();
+    fn handle_delegated_submit(ev: SubmitEvent) {
+        let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        let id = target.id();
+        if id == "v8-login-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-login-token")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let token = input.value();
+                input.set_value("");
+                wasm_net::spawn_login_with_token(token, with_controller, patch_dom);
+            }
+            return;
+        }
+        if id == "v8-composer" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(ta_el) = doc.get_element_by_id("v8-input")
+                && let Ok(textarea) = ta_el.dyn_into::<HtmlTextAreaElement>()
+            {
+                let draft = textarea.value();
                 let t = now_ms();
-                CONTROLLER.with(|c| c.borrow_mut().ime.on_composition_end(data, t));
-            });
-            textarea.add_event_listener_with_callback(
-                "compositionend",
-                on_end.as_ref().unchecked_ref(),
-            )?;
-            on_end.forget();
+                let (submitted, effects) = CONTROLLER.with(|c| {
+                    c.borrow_mut()
+                        .handle_composer_enter_with_effects(&draft, false, 13, false, t)
+                });
+                if submitted {
+                    textarea.set_value("");
+                    patch_dom();
+                    wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+                }
+            }
+        }
+    }
 
-            let d = Rc::clone(&doc_rc);
-            let ta_clone = textarea.clone();
-            let on_keydown = Closure::<dyn FnMut(KeyboardEvent)>::new(move |ev: KeyboardEvent| {
-                if ev.key() == "Enter" {
+    fn handle_delegated_change(ev: Event) {
+        let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        if target.id() != "v8-file-input" {
+            return;
+        }
+        let Ok(input) = target.dyn_into::<HtmlInputElement>() else {
+            return;
+        };
+        let Some(files) = input.files() else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        for i in 0..files.length() {
+            if let Some(file) = files.get(i) {
+                candidates.push(PickedFileCandidate {
+                    file_name: file.name(),
+                    mime_type: file.type_(),
+                    byte_len: file.size() as u64,
+                });
+            }
+        }
+        let policy = CONTROLLER.with(|c| c.borrow().pick_policy);
+        if validate_picked_files(&candidates, &policy).is_err() {
+            input.set_value("");
+            return;
+        }
+        let t = now_ms();
+        for i in 0..files.length() {
+            if let Some(file) = files.get(i) {
+                let fname = file.name();
+                let mtype = if file.type_().is_empty() {
+                    "application/octet-stream".to_owned()
+                } else {
+                    file.type_()
+                };
+                let idem = format!("upload-{t}-{i}");
+                spawn_local(async move {
+                    if let Ok(buf_val) = JsFuture::from(file.array_buffer()).await {
+                        let bytes = Uint8Array::new(&buf_val).to_vec();
+                        wasm_net::spawn_upload_attachment(
+                            fname,
+                            mtype,
+                            bytes,
+                            idem,
+                            with_controller,
+                            patch_dom,
+                        );
+                    }
+                });
+            }
+        }
+        input.set_value("");
+    }
+
+    /// Mounts the Spaces V8 Rust/WASM Web App ONCE with incremental DOM patching,
+    /// single-bind delegated listeners (zero `Closure::forget()`), and live session probe.
+    #[wasm_bindgen]
+    pub fn mount_spaces_v8_web() -> Result<(), JsValue> {
+        let already_mounted = MOUNTED_HANDLES.with(|m| m.borrow().is_some());
+        if already_mounted {
+            patch_dom();
+            return Ok(());
+        }
+
+        let Some(window) = web_sys::window() else {
+            return Ok(());
+        };
+        let Some(doc) = window.document() else {
+            return Ok(());
+        };
+        let Some(root_mount) = doc.get_element_by_id("rust-v8-root") else {
+            return Ok(());
+        };
+
+        sync_viewport(&window);
+
+        // 1. Mount skeleton DOM exactly ONCE (never destroyed on state updates).
+        let skeleton = CONTROLLER.with(|c| {
+            let mut ctrl = c.borrow_mut();
+            ctrl.dom_patches.mark_skeleton_mounted();
+            ctrl.event_registry.bind_once();
+            ctrl.render_initial_skeleton_html()
+        });
+        root_mount.set_inner_html(&skeleton);
+
+        // 2. Bind delegated listeners ONCE and retain owned Closure handles (zero `forget()`).
+        let mut bindings = Vec::with_capacity(12);
+        let root_target: EventTarget = root_mount.clone().into();
+
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "click",
+            OwnedClosure::Event(Closure::new(handle_delegated_click)),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "submit",
+            OwnedClosure::Submit(Closure::new(handle_delegated_submit)),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "change",
+            OwnedClosure::Event(Closure::new(handle_delegated_change)),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "input",
+            OwnedClosure::Event(Closure::new(|ev: Event| {
+                if let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                    && el.id() == "v8-input"
+                    && let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>()
+                {
+                    let val = ta.value();
+                    CONTROLLER.with(|c| {
+                        let _ = c.borrow_mut().dispatch(Action::UpdateDraft { text: val });
+                    });
+                }
+            })),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "compositionstart",
+            OwnedClosure::Composition(Closure::new(|ev: CompositionEvent| {
+                if let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                    && el.id() == "v8-input"
+                {
+                    CONTROLLER.with(|c| c.borrow_mut().ime.on_composition_start());
+                }
+            })),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "compositionupdate",
+            OwnedClosure::Composition(Closure::new(|ev: CompositionEvent| {
+                if let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                    && el.id() == "v8-input"
+                {
+                    let data = ev.data().unwrap_or_default();
+                    CONTROLLER.with(|c| c.borrow_mut().ime.on_composition_update(data));
+                }
+            })),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "compositionend",
+            OwnedClosure::Composition(Closure::new(|ev: CompositionEvent| {
+                if let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                    && el.id() == "v8-input"
+                {
+                    let data = ev.data().unwrap_or_default();
                     let t = now_ms();
-                    let submitted = CONTROLLER.with(|c| {
-                        c.borrow_mut().handle_composer_enter(
-                            &ta_clone.value(),
+                    CONTROLLER.with(|c| c.borrow_mut().ime.on_composition_end(data, t));
+                }
+            })),
+        )?;
+        bind_event(
+            &mut bindings,
+            &root_target,
+            "keydown",
+            OwnedClosure::Keyboard(Closure::new(|ev: KeyboardEvent| {
+                if ev.key() != "Enter" {
+                    return;
+                }
+                if let Some(el) = ev.target().and_then(|t| t.dyn_into::<Element>().ok())
+                    && el.id() == "v8-input"
+                    && let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>()
+                {
+                    let t = now_ms();
+                    let (submitted, effects) = CONTROLLER.with(|c| {
+                        c.borrow_mut().handle_composer_enter_with_effects(
+                            &ta.value(),
                             ev.is_composing(),
                             ev.key_code(),
                             ev.shift_key(),
@@ -1643,79 +2453,100 @@ mod wasm_entry {
                     });
                     if submitted {
                         ev.prevent_default();
-                        ta_clone.set_value("");
-                        let _ = render_root(&d);
+                        ta.set_value("");
+                        patch_dom();
+                        wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
                     }
                 }
-            });
-            textarea
-                .add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref())?;
-            on_keydown.forget();
+            })),
+        )?;
+
+        if let Some(feed_el) = doc.get_element_by_id("v8-feed") {
+            let feed_clone = feed_el.clone();
+            let feed_target: EventTarget = feed_el.into();
+            bind_event(
+                &mut bindings,
+                &feed_target,
+                "scroll",
+                OwnedClosure::Event(Closure::new(move |_ev: Event| {
+                    let top = feed_clone.scroll_top().max(0) as f32;
+                    let vh = feed_clone.client_height().max(320) as f32;
+                    let vw = feed_clone.client_width().max(320) as f32;
+                    let html = CONTROLLER
+                        .with(|c| c.borrow_mut().render_feed_slice_html(top, vh, vw, 4));
+                    if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                        && let Some(msg_list) = doc.get_element_by_id("v8-message-list")
+                    {
+                        msg_list.set_inner_html(&html);
+                    }
+                })),
+            )?;
         }
 
+        let doc_target: EventTarget = doc.clone().into();
+        let doc_for_vis = doc.clone();
+        bind_event(
+            &mut bindings,
+            &doc_target,
+            "visibilitychange",
+            OwnedClosure::Event(Closure::new(move |_ev: Event| {
+                let visible = doc_for_vis.visibility_state() == VisibilityState::Visible;
+                CONTROLLER.with(|c| c.borrow_mut().handle_visibility_change(visible));
+                if !visible {
+                    wasm_net::close_observe_ws();
+                }
+                patch_dom();
+            })),
+        )?;
+
+        let win_target: EventTarget = window.clone().into();
+        let win_for_resize = window.clone();
+        bind_event(
+            &mut bindings,
+            &win_target,
+            "resize",
+            OwnedClosure::Event(Closure::new(move |_ev: Event| {
+                sync_viewport(&win_for_resize);
+                patch_dom();
+            })),
+        )?;
+
+        let win_for_hash = window.clone();
+        bind_event(
+            &mut bindings,
+            &win_target,
+            "hashchange",
+            OwnedClosure::Event(Closure::new(move |_ev: Event| {
+                if let Ok(hash) = win_for_hash.location().hash() {
+                    let effects = CONTROLLER.with(|c| {
+                        c.borrow_mut()
+                            .apply_deep_link(&hash)
+                            .map(|(_, eff)| eff)
+                            .unwrap_or_default()
+                    });
+                    patch_dom();
+                    wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+                }
+            })),
+        )?;
+
+        MOUNTED_HANDLES.with(|m| {
+            *m.borrow_mut() = Some(MountedDomHandles {
+                _bindings: bindings,
+            });
+        });
+
+        // 3. Initial incremental patch (shows #v8-login-view while probing session).
+        patch_dom();
+
+        // 4. Probe GET /v1/auth/session via real same-origin fetch.
+        wasm_net::spawn_bootstrap_session(with_controller, patch_dom);
         Ok(())
     }
 
     #[wasm_bindgen(start)]
     pub fn start() -> Result<(), JsValue> {
-        let Some(window) = web_sys::window() else {
-            return Ok(());
-        };
-        let Some(doc) = window.document() else {
-            return Ok(());
-        };
-
-        sync_viewport(&window);
-        if let Ok(hash) = window.location().hash()
-            && !hash.is_empty()
-        {
-            CONTROLLER.with(|c| {
-                let _ = c.borrow_mut().apply_deep_link(&hash);
-            });
-        }
-
-        // Bind global visibilitychange -> immediate Observe frame wipe
-        {
-            let d = doc.clone();
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                let visible = d.visibility_state() == VisibilityState::Visible;
-                CONTROLLER.with(|c| c.borrow_mut().handle_visibility_change(visible));
-                let _ = render_root(&d);
-            });
-            doc.add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
-
-        // Bind window resize -> responsive layout update
-        {
-            let w = window.clone();
-            let d = doc.clone();
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                sync_viewport(&w);
-                let _ = render_root(&d);
-            });
-            window.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
-
-        // Bind hashchange -> deep link navigation
-        {
-            let w = window.clone();
-            let d = doc.clone();
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                if let Ok(hash) = w.location().hash() {
-                    CONTROLLER.with(|c| {
-                        let _ = c.borrow_mut().apply_deep_link(&hash);
-                    });
-                    let _ = render_root(&d);
-                }
-            });
-            window.add_event_listener_with_callback("hashchange", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
-
-        render_root(&doc)?;
-        Ok(())
+        mount_spaces_v8_web()
     }
 
     #[wasm_bindgen]
@@ -1728,35 +2559,20 @@ mod wasm_entry {
         CONTROLLER.with(|c| {
             c.borrow_mut().cycle_theme();
         });
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            render_root(&doc)?;
-        }
-        Ok(web_app_status_json())
-    }
-
-    #[wasm_bindgen]
-    pub fn web_app_seed_10k() -> Result<String, JsValue> {
-        CONTROLLER.with(|c| {
-            let mut ctrl = c.borrow_mut();
-            let _ = ctrl.dispatch(Action::SelectSpace {
-                space_id: "dev".to_owned(),
-            });
-            ctrl.seed_synthetic_10k_messages("general");
-        });
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            render_root(&doc)?;
-        }
+        patch_dom();
         Ok(web_app_status_json())
     }
 
     #[wasm_bindgen]
     pub fn web_app_apply_hash(hash: &str) -> Result<String, JsValue> {
-        CONTROLLER.with(|c| {
-            let _ = c.borrow_mut().apply_deep_link(hash);
+        let effects = CONTROLLER.with(|c| {
+            c.borrow_mut()
+                .apply_deep_link(hash)
+                .map(|(_, eff)| eff)
+                .unwrap_or_default()
         });
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            render_root(&doc)?;
-        }
+        patch_dom();
+        wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
         Ok(web_app_status_json())
     }
 

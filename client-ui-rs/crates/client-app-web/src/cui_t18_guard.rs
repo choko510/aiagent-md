@@ -6,6 +6,7 @@
 //!   or `wasm_guest_enabled` capability flags) is strictly rejected (fail-closed).
 //! - Dynamic code evaluation (`eval`, `new Function`, string `setTimeout`/`setInterval`) and
 //!   arbitrary script injection (`<script>`, `javascript:`, inline `on*=` handlers) are rejected.
+//! - Strict CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`) forbids inline `style=`.
 
 use client_core::Capabilities;
 use client_transport::sha256_hex;
@@ -47,6 +48,7 @@ pub enum CuiT18Violation {
     DynamicCodeEvaluationForbidden { pattern: String },
     ScriptInjectionDetected { pattern: String },
     InlineEventHandlerDetected { attribute: String },
+    InlineStyleAttributeDetected,
     UntrustedPackageKind { kind: String },
     CapabilityEscalationAttempt { capability: String },
     BootstrapGlueBudgetExceeded { lines: usize, max_lines: usize },
@@ -85,6 +87,9 @@ impl fmt::Display for CuiT18Violation {
                     "CUI-T18 violation: inline DOM event handler '{attribute}' is forbidden"
                 )
             }
+            Self::InlineStyleAttributeDetected => f.write_str(
+                "CUI-T18/CSP violation: inline style attribute is forbidden under strict style-src 'self'",
+            ),
             Self::UntrustedPackageKind { kind } => {
                 write!(
                     f,
@@ -344,6 +349,30 @@ impl CuiT18Policy {
             i += 1;
         }
 
+        Ok(())
+    }
+
+    /// Audits an HTML/DOM fragment under strict CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`),
+    /// rejecting both script injection / inline handlers AND inline `style="..."` attributes.
+    pub fn audit_strict_csp_html(&self, html: &str) -> Result<(), CuiT18Violation> {
+        self.audit_dom_fragment(html)?;
+        let lower = html.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut i = 0;
+        while i + 6 < bytes.len() {
+            if (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n')
+                && &bytes[i + 1..i + 6] == b"style"
+            {
+                let mut j = i + 6;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    return Err(CuiT18Violation::InlineStyleAttributeDetected);
+                }
+            }
+            i += 1;
+        }
         Ok(())
     }
 }

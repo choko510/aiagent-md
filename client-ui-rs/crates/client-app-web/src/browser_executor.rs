@@ -1,0 +1,2033 @@
+//! Live Browser Network & Effect Executor (`browser_executor`).
+//!
+//! - Shared (host + wasm32) request builders and `session_epoch`-fenced DTO reducers
+//!   for all Spaces V8 endpoints (`/v1/auth/session`, `/v1/ui/chats`, `/v1/ui/spaces`,
+//!   `/v1/ui/spaces/{id}/channels`, `/v1/ui/channels/{id}/messages`,
+//!   `/v1/ui/channels/{id}/stream`, `/v1/ui/activity`, `/v1/ui/studio/*`,
+//!   `/v1/approvals/{id}/decision`, `/v1/tasks/{id}/cancel`, `/v1/multimodal/uploads*`,
+//!   `/v1/artifacts/generated/{id}/download`).
+//! - `#[cfg(target_arch = "wasm32")]` live execution via `web_sys::Window::fetch_with_request`
+//!   (`credentials: "include"` + same-origin verification + `X-CSRF-Token`),
+//!   `ReadableStreamDefaultReader` incremental SSE streaming, `web_sys::WebSocket`
+//!   Observe stream (fail-closed `production_hard_off` default), 3-step attachment uploads,
+//!   and safe inert `Blob` / Object URL artifact downloads.
+
+use crate::WebAppController;
+use crate::browser_adapter::{
+    BrowserAdapterError, FetchRequestPlan, HttpMethod, build_same_origin_fetch_plan,
+};
+use client_core::{
+    Action, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalSettleResult,
+    AuthStatus, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus, KeysetPageInfo,
+    MessageRole, PersonalChatSummary, SpaceSummary, StreamDeltaInput, StudioPackageKind,
+    StudioReleaseRecord, StudioReleaseStatus,
+};
+use client_transport::{
+    ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadInitRequest, AuthSessionDto,
+    ChannelDto, ChatSseEvent, CreateChannelRequest, CreatePersonalChatRequest, CreateSpaceRequest,
+    LoginRequestDto, MAX_ATTACHMENT_CHUNK_BYTES, MessageDto, MessagePageDto, MessagePageQuery,
+    PersonalChatDto, SendMessageRequest, SpaceDto, StudioGenerateRequest, StudioLifecycleRequest,
+    StudioReleaseDto, StudioRollbackRequest, StudioStateDto, TaskControlRequest,
+    UpdatePersonalChatRequest, sha256_hex,
+};
+use std::collections::BTreeMap;
+
+/// Serialized HTTP request specification ready for browser `fetch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebApiRequest {
+    pub plan: FetchRequestPlan,
+    pub body_json: Option<String>,
+    pub allow_missing_csrf_for_login: bool,
+}
+
+impl WebApiRequest {
+    fn from_plan(plan: FetchRequestPlan, body_json: Option<String>) -> Self {
+        Self {
+            plan,
+            body_json,
+            allow_missing_csrf_for_login: false,
+        }
+    }
+}
+
+/// Builds a same-origin `GET /v1/auth/session` probe request (`credentials: "include"`).
+pub fn build_auth_session_get(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(app_origin, "/v1/auth/session", HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+/// Builds a same-origin `POST /v1/auth/session` login request.
+///
+/// Login bootstraps the session cookie and CSRF token, so `X-CSRF-Token` is attached when
+/// already present and omitted only when unauthenticated.
+pub fn build_auth_session_login(
+    app_origin: &str,
+    token: &str,
+    ttl_seconds: Option<u64>,
+    existing_csrf: Option<&str>,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserAdapterError::InvalidHeaderValue(
+            "login token must not be empty".to_owned(),
+        ));
+    }
+    let mut plan = if let Some(csrf) = existing_csrf.filter(|s| !s.trim().is_empty()) {
+        build_same_origin_fetch_plan(app_origin, "/v1/auth/session", HttpMethod::Post, Some(csrf))?
+    } else {
+        // Validate same-origin URL via GET builder, then convert to POST for unauthenticated login bootstrap.
+        let mut p =
+            build_same_origin_fetch_plan(app_origin, "/v1/auth/session", HttpMethod::Get, None)?;
+        p.method = HttpMethod::Post;
+        p.headers
+            .insert("Content-Type".to_owned(), "application/json".to_owned());
+        p
+    };
+    plan.headers
+        .insert("Content-Type".to_owned(), "application/json".to_owned());
+    let body = serde_json::to_string(&LoginRequestDto {
+        token: trimmed.to_owned(),
+        ttl_seconds,
+    })
+    .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest {
+        plan,
+        body_json: Some(body),
+        allow_missing_csrf_for_login: true,
+    })
+}
+
+/// Builds a same-origin `DELETE /v1/auth/session` logout request (requires `X-CSRF-Token`).
+pub fn build_auth_session_logout(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        "/v1/auth/session",
+        HttpMethod::Delete,
+        csrf_token,
+    )?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_list_chats_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(app_origin, "/v1/ui/chats", HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_create_chat_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    req: &CreatePersonalChatRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan =
+        build_same_origin_fetch_plan(app_origin, "/v1/ui/chats", HttpMethod::Post, csrf_token)?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_patch_chat_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    chat_id: &str,
+    req: &UpdatePersonalChatRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = format!("/v1/ui/chats/{}", validate_segment(chat_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Patch, csrf_token)?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_delete_chat_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    chat_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = format!("/v1/ui/chats/{}", validate_segment(chat_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Delete, csrf_token)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_list_spaces_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(app_origin, "/v1/ui/spaces", HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_create_space_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    req: &CreateSpaceRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan =
+        build_same_origin_fetch_plan(app_origin, "/v1/ui/spaces", HttpMethod::Post, csrf_token)?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_list_channels_request(
+    app_origin: &str,
+    space_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = format!("/v1/ui/spaces/{}/channels", validate_segment(space_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_create_channel_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    space_id: &str,
+    req: &CreateChannelRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let path = format!("/v1/ui/spaces/{}/channels", validate_segment(space_id)?);
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_list_messages_request(
+    app_origin: &str,
+    channel_id: &str,
+    query: &MessagePageQuery,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_ch = validate_segment(channel_id)?;
+    let mut params = Vec::new();
+    if let Some(ref before) = query.before {
+        params.push(format!("before={}", encode_query_component(before)));
+    }
+    if let Some(ref after) = query.after {
+        params.push(format!("after={}", encode_query_component(after)));
+    }
+    if let Some(limit) = query.limit {
+        params.push(format!("limit={}", limit.clamp(1, 200)));
+    }
+    let path = if params.is_empty() {
+        format!("/v1/ui/channels/{clean_ch}/messages")
+    } else {
+        format!("/v1/ui/channels/{clean_ch}/messages?{}", params.join("&"))
+    };
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_post_message_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    channel_id: &str,
+    idempotency_key: &str,
+    req: &SendMessageRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_ch = validate_segment(channel_id)?;
+    let clean_idem = validate_header_value(idempotency_key)?;
+    let path = format!("/v1/ui/channels/{clean_ch}/messages");
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    plan.headers.insert("Idempotency-Key".to_owned(), clean_idem);
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_list_activity_request(
+    app_origin: &str,
+    filter: &str,
+    limit: usize,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let filter_val = match filter {
+        "all" | "approvals" | "runs" | "watches" | "notifications" => filter,
+        _ => "all",
+    };
+    let path = format!("/v1/ui/activity?filter={filter_val}&limit={}", limit.clamp(1, 200));
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_studio_state_request(app_origin: &str) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan =
+        build_same_origin_fetch_plan(app_origin, "/v1/ui/studio/state", HttpMethod::Get, None)?;
+    Ok(WebApiRequest::from_plan(plan, None))
+}
+
+pub fn build_studio_generate_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    req: &StudioGenerateRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        "/v1/ui/studio/generate",
+        HttpMethod::Post,
+        csrf_token,
+    )?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_studio_release_action_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    release_id: &str,
+    action: &str,
+    req: &StudioLifecycleRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(release_id)?;
+    let clean_action = match action {
+        "approve" | "install" | "activate" | "revoke" => action,
+        other => {
+            return Err(BrowserAdapterError::InvalidDeepLink(format!(
+                "unsupported studio action '{other}'"
+            )));
+        }
+    };
+    let path = format!("/v1/ui/studio/releases/{clean_id}/{clean_action}");
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_studio_rollback_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    req: &StudioRollbackRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let plan = build_same_origin_fetch_plan(
+        app_origin,
+        "/v1/ui/studio/rollback",
+        HttpMethod::Post,
+        csrf_token,
+    )?;
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_approval_decision_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    approval_id: &str,
+    req: &ApprovalDecisionRequest,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(approval_id)?;
+    let clean_idem = validate_header_value(&req.idempotency_key)?;
+    let path = format!("/v1/approvals/{clean_id}/decision");
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    plan.headers.insert("Idempotency-Key".to_owned(), clean_idem);
+    let body = serde_json::to_string(req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+pub fn build_cancel_task_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    task_id: &str,
+    idempotency_key: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(task_id)?;
+    let clean_idem = validate_header_value(idempotency_key)?;
+    let path = format!("/v1/tasks/{clean_id}/cancel");
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    plan.headers
+        .insert("Idempotency-Key".to_owned(), clean_idem.clone());
+    let body = serde_json::to_string(&TaskControlRequest {
+        idempotency_key: clean_idem,
+        instruction: None,
+    })
+    .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+/// 3-Step Attachment Upload Step 1: `POST /v1/multimodal/uploads`
+pub fn build_attachment_upload_init_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    file_name: &str,
+    declared_media_type: &str,
+    bytes: &[u8],
+    idempotency_key: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_idem = validate_header_value(idempotency_key)?;
+    let mut plan = build_same_origin_fetch_plan(
+        app_origin,
+        "/v1/multimodal/uploads",
+        HttpMethod::Post,
+        csrf_token,
+    )?;
+    plan.headers
+        .insert("Idempotency-Key".to_owned(), clean_idem.clone());
+    let req = AttachmentUploadInitRequest {
+        file_name: file_name.to_owned(),
+        declared_media_type: declared_media_type.to_owned(),
+        byte_length: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+        idempotency_key: clean_idem,
+    };
+    let body = serde_json::to_string(&req)
+        .map_err(|e| BrowserAdapterError::InvalidHeaderValue(e.to_string()))?;
+    Ok(WebApiRequest::from_plan(plan, Some(body)))
+}
+
+/// 3-Step Attachment Upload Step 2: `PUT /v1/multimodal/uploads/{upload_id}/chunks/{index}`
+pub fn build_attachment_upload_chunk_plan(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    upload_id: &str,
+    chunk_index: u32,
+    chunk_bytes: &[u8],
+) -> Result<FetchRequestPlan, BrowserAdapterError> {
+    let clean_id = validate_segment(upload_id)?;
+    let path = format!("/v1/multimodal/uploads/{clean_id}/chunks/{chunk_index}");
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Put, csrf_token)?;
+    plan.headers.insert(
+        "Content-Type".to_owned(),
+        "application/octet-stream".to_owned(),
+    );
+    plan.headers
+        .insert("X-Chunk-SHA256".to_owned(), sha256_hex(chunk_bytes));
+    Ok(plan)
+}
+
+/// 3-Step Attachment Upload Step 3: `POST /v1/multimodal/uploads/{upload_id}/complete`
+pub fn build_attachment_upload_complete_request(
+    app_origin: &str,
+    csrf_token: Option<&str>,
+    upload_id: &str,
+) -> Result<WebApiRequest, BrowserAdapterError> {
+    let clean_id = validate_segment(upload_id)?;
+    let path = format!("/v1/multimodal/uploads/{clean_id}/complete");
+    let plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Post, csrf_token)?;
+    Ok(WebApiRequest::from_plan(plan, Some("{}".to_owned())))
+}
+
+/// Safe artifact download path: `GET /v1/artifacts/generated/{artifact_id}/download`
+pub fn build_artifact_download_plan(
+    app_origin: &str,
+    artifact_id: &str,
+) -> Result<FetchRequestPlan, BrowserAdapterError> {
+    let clean_id = validate_segment(artifact_id)?;
+    let path = format!("/v1/artifacts/generated/{clean_id}/download");
+    let mut plan = build_same_origin_fetch_plan(app_origin, &path, HttpMethod::Get, None)?;
+    plan.headers.insert("Accept".to_owned(), "*/*".to_owned());
+    Ok(plan)
+}
+
+/// Computes chunk slices for 3-step upload respecting `MAX_ATTACHMENT_CHUNK_BYTES`.
+#[must_use]
+pub fn split_attachment_chunks(bytes: &[u8], max_chunk_bytes: Option<usize>) -> Vec<&[u8]> {
+    let chunk_size = max_chunk_bytes
+        .unwrap_or(MAX_ATTACHMENT_CHUNK_BYTES)
+        .clamp(1, MAX_ATTACHMENT_CHUNK_BYTES);
+    bytes.chunks(chunk_size).collect()
+}
+
+// ============================================================================
+// Pure DTO -> WebAppController State Reducers (session_epoch-fenced)
+// ============================================================================
+
+/// Applies a `GET/POST /v1/auth/session` response to [`WebAppController`].
+/// Returns `true` if the session is authenticated.
+pub fn apply_auth_session_response(ctrl: &mut WebAppController, dto: &AuthSessionDto) -> bool {
+    if !dto.authenticated {
+        ctrl.login_error = None;
+        if ctrl.state.session.is_authenticated() {
+            let _ = ctrl.dispatch(Action::LogoutAndPurge { reason: None });
+        } else {
+            ctrl.state.session.status = AuthStatus::Unauthenticated;
+        }
+        ctrl.login_status_message = "認証が必要です。トークンを入力してログインしてください。".to_owned();
+        return false;
+    }
+
+    let principal = dto
+        .user_id
+        .clone()
+        .unwrap_or_else(|| "operator".to_owned());
+    let account_id = dto
+        .user_id
+        .clone()
+        .unwrap_or_else(|| "account-default".to_owned());
+    let workspace_id = dto
+        .workspace_id
+        .clone()
+        .unwrap_or_else(|| "ws-default".to_owned());
+
+    let caps = Capabilities {
+        can_send_messages: true,
+        can_approve: true,
+        can_manage_studio: true,
+        can_observe_browser: false, // fail-closed unless explicitly granted
+        can_takeover_browser: false,
+        can_manage_devices: true,
+        can_use_marketplace: true,
+        can_use_ntlint: true,
+        wasm_guest_enabled: false, // CUI-T18 hard-off
+    };
+
+    ctrl.set_authenticated_session(
+        &principal,
+        &account_id,
+        &workspace_id,
+        caps,
+        dto.csrf_token.as_deref(),
+    );
+    if let Some(ref tenant_id) = dto.tenant_id {
+        ctrl.state.session.scope.tenant_id = Some(tenant_id.clone());
+    }
+    ctrl.login_error = None;
+    ctrl.login_status_message = "ログイン済み".to_owned();
+    true
+}
+
+/// Applies `GET /v1/ui/chats` response if `session_epoch` matches.
+pub fn apply_chats_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    items: &[PersonalChatDto],
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    ctrl.state.navigation.personal_chats = items
+        .iter()
+        .map(|c| PersonalChatSummary {
+            chat_id: c.id.clone(),
+            channel_id: c
+                .default_channel_id
+                .clone()
+                .unwrap_or_else(|| format!("ch-{}", c.id)),
+            title: c.title.clone(),
+            pinned: c.pinned,
+            archived: c.archived,
+            updated_at: c.updated_at.clone().unwrap_or_default(),
+        })
+        .collect();
+    true
+}
+
+/// Applies `GET /v1/ui/spaces` response if `session_epoch` matches.
+pub fn apply_spaces_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    items: &[SpaceDto],
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    ctrl.state.navigation.spaces = items
+        .iter()
+        .map(|s| SpaceSummary {
+            space_id: s.id.clone(),
+            name: s.name.clone(),
+            default_channel_id: s.default_channel_id.clone(),
+            pinned: s.pinned,
+            archived: s.archived,
+        })
+        .collect();
+    true
+}
+
+/// Applies `GET /v1/ui/spaces/{space_id}/channels` response if `session_epoch` matches.
+pub fn apply_channels_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    space_id: &str,
+    items: &[ChannelDto],
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    let mapped: Vec<ChannelSummary> = items
+        .iter()
+        .map(|c| ChannelSummary {
+            channel_id: c.id.clone(),
+            space_id: c.space_id.clone(),
+            name: c.name.clone(),
+            topic: if c.description.is_empty() {
+                None
+            } else {
+                Some(c.description.clone())
+            },
+            unread_count: 0,
+            pinned: c.pinned,
+            archived: c.archived,
+        })
+        .collect();
+    ctrl.state
+        .navigation
+        .channels_by_space
+        .insert(space_id.to_owned(), mapped);
+    true
+}
+
+/// Converts a wire [`MessageDto`] into a `client_core::ChatMessage`.
+#[must_use]
+pub fn dto_to_chat_message(dto: &MessageDto) -> ChatMessage {
+    let role = match dto.role.to_ascii_lowercase().as_str() {
+        "user" => MessageRole::User,
+        "system" => MessageRole::System,
+        _ => MessageRole::Assistant,
+    };
+    ChatMessage {
+        id: dto.id.clone(),
+        channel_id: dto.channel_id.clone(),
+        thread_id: dto.thread_id.clone(),
+        role,
+        content: dto.content.clone(),
+        created_at: dto.created_at.clone().unwrap_or_default(),
+        updated_at: None,
+        reply_to_message_id: None,
+        run_id: dto.run_id.clone(),
+        delivery_status: DeliveryStatus::Sent,
+        artifact_ids: dto.artifact_ids.clone(),
+        ui_surface: None,
+        pinned: false,
+    }
+}
+
+/// Applies `GET /v1/ui/channels/{id}/messages` Keyset page if `session_epoch` matches.
+pub fn apply_messages_page_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    channel_id: &str,
+    page: &MessagePageDto,
+    preserve_older: bool,
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    let items: Vec<ChatMessage> = page.items.iter().map(dto_to_chat_message).collect();
+    let page_info = KeysetPageInfo {
+        limit: page.page_info.limit as u32,
+        has_more_before: page.page_info.has_more_older,
+        has_more_after: page.page_info.has_more_newer,
+        oldest_cursor: page.page_info.oldest_cursor.clone(),
+        newest_cursor: page.page_info.newest_cursor.clone(),
+        next_before_cursor: page.page_info.next_before_cursor.clone(),
+        next_after_cursor: page.page_info.next_after_cursor.clone(),
+    };
+    let _ = ctrl.dispatch(Action::MessagesPageLoaded {
+        session_epoch,
+        channel_id: channel_id.to_owned(),
+        items,
+        page_info,
+        preserve_older,
+    });
+    true
+}
+
+/// Applies `GET /v1/ui/activity` response if `session_epoch` matches.
+pub fn apply_activity_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    resp: &ActivityResponseDto,
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    let items: Vec<ActivityItem> = resp
+        .items
+        .iter()
+        .map(|it| {
+            let kind = match it.kind.to_ascii_lowercase().as_str() {
+                "approval" => ActivityItemKind::Approval,
+                "watch" => ActivityItemKind::Watch,
+                "completed" => ActivityItemKind::Completed,
+                "system" | "notification" => ActivityItemKind::System,
+                _ => ActivityItemKind::Run,
+            };
+            ActivityItem {
+                id: it.id.clone(),
+                kind,
+                title: it.title.clone(),
+                status: it.status.clone(),
+                created_at: it.created_at.clone().unwrap_or_default(),
+                task_id: it.task_id.clone(),
+                channel_id: it.channel_id.clone(),
+            }
+        })
+        .collect();
+    let badge_counts = ActivityBadgeCounts {
+        pending_approvals: resp.badge_counts.pending_approvals as u32,
+        running_runs: resp.badge_counts.running_runs as u32,
+        active_watches: resp.badge_counts.active_watches as u32,
+    };
+    let _ = ctrl.dispatch(Action::ActivityLoaded {
+        session_epoch,
+        items,
+        badge_counts,
+    });
+    true
+}
+
+fn dto_to_studio_release(dto: &StudioReleaseDto) -> StudioReleaseRecord {
+    let package_kind = match dto.package_kind.to_ascii_lowercase().as_str() {
+        "client-ui" | "client_ui" => StudioPackageKind::ClientUi,
+        "ephemeral-reply" | "ephemeral_reply" => StudioPackageKind::EphemeralReply,
+        _ => StudioPackageKind::ClientTheme,
+    };
+    let status = match dto.status.to_ascii_lowercase().as_str() {
+        "approved" => StudioReleaseStatus::Approved,
+        "installed" => StudioReleaseStatus::Installed,
+        "active" => StudioReleaseStatus::Active,
+        "revoked" => StudioReleaseStatus::Revoked,
+        "quarantined" => StudioReleaseStatus::Quarantined,
+        _ => StudioReleaseStatus::Draft,
+    };
+    StudioReleaseRecord {
+        release_id: dto.id.clone(),
+        package_kind,
+        artifact_sha256: dto.artifact_sha256.clone().unwrap_or_default(),
+        status,
+        capabilities: dto.approved_capabilities.clone(),
+        revocation_epoch: dto.revocation_epoch,
+    }
+}
+
+/// Applies `GET /v1/ui/studio/state` response (always enforcing CUI-T18 `wasm_enabled = false`).
+pub fn apply_studio_state_response(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    dto: &StudioStateDto,
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    ctrl.state.studio.wasm_enabled = false;
+    ctrl.state.studio.revocation_epoch = dto.revocation_epoch;
+    ctrl.state.studio.active_theme_release =
+        dto.active_theme_release.as_ref().map(dto_to_studio_release);
+    ctrl.state.studio.lkg_theme_release =
+        dto.lkg_theme_release.as_ref().map(dto_to_studio_release);
+    ctrl.state.studio.active_widget_releases = dto
+        .active_widget_releases
+        .iter()
+        .map(dto_to_studio_release)
+        .collect();
+    ctrl.state.studio.quarantined_release_ids = dto
+        .quarantine_events
+        .iter()
+        .map(|q| q.release_id.clone())
+        .collect();
+    true
+}
+
+/// Applies a live parsed [`ChatSseEvent`] (`MessageDelta`, `RunState`, `MessageFinal`)
+/// into `WebAppController` chat state if `session_epoch` matches.
+pub fn apply_chat_sse_event(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    channel_id: &str,
+    event: ChatSseEvent,
+) -> bool {
+    if !ctrl.state.session.scope.matches_session_epoch(session_epoch) {
+        return false;
+    }
+    match event {
+        ChatSseEvent::MessageDelta {
+            run_id,
+            task_id,
+            reply_to_message_id,
+            chunk_id,
+            cursor,
+            seq,
+            delta,
+        } => {
+            let effective_seq = seq.unwrap_or_else(|| {
+                ctrl.state
+                    .chat
+                    .active_streams
+                    .get(&run_id)
+                    .map(|s| s.last_seq.saturating_add(1))
+                    .unwrap_or(1)
+            });
+            let effective_chunk_id =
+                chunk_id.unwrap_or_else(|| format!("{run_id}-seq-{effective_seq}"));
+            ctrl.state.chat.apply_stream_delta(StreamDeltaInput {
+                run_id: run_id.clone(),
+                task_id,
+                reply_to_message_id,
+                chunk_id: effective_chunk_id,
+                cursor,
+                seq: effective_seq,
+                delta,
+            });
+            // Mirror accumulated streaming text into a live streaming ChatMessage row.
+            if let Some(buf) = ctrl.state.chat.active_streams.get(&run_id) {
+                let stream_msg = ChatMessage {
+                    id: format!("stream-{run_id}"),
+                    channel_id: channel_id.to_owned(),
+                    thread_id: ctrl.state.chat.thread_id.clone(),
+                    role: MessageRole::Assistant,
+                    content: buf.accumulated_text.clone(),
+                    created_at: "streaming".to_owned(),
+                    updated_at: None,
+                    reply_to_message_id: buf.reply_to_message_id.clone(),
+                    run_id: Some(run_id),
+                    delivery_status: DeliveryStatus::Sending,
+                    artifact_ids: Vec::new(),
+                    ui_surface: None,
+                    pinned: false,
+                };
+                ctrl.state.chat.upsert_message(stream_msg);
+            }
+            true
+        }
+        ChatSseEvent::RunState {
+            run_id,
+            task_id,
+            state,
+        } => {
+            ctrl.state.chat.apply_run_state(run_id, task_id, state);
+            true
+        }
+        ChatSseEvent::MessageFinal { message } => {
+            if let Some(ref run_id) = message.run_id {
+                let stream_placeholder_id = format!("stream-{run_id}");
+                ctrl.state
+                    .chat
+                    .messages
+                    .retain(|m| m.id != stream_placeholder_id);
+            }
+            let chat_msg = dto_to_chat_message(&message);
+            ctrl.state.chat.apply_message_final(chat_msg);
+            true
+        }
+        ChatSseEvent::Unknown { .. } => false,
+    }
+}
+
+/// Settles an approval decision as `OutcomeUnknown` (`TransportUnknown`), locking resubmission
+/// until server reconciliation confirms state.
+pub fn apply_approval_outcome_unknown(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    approval_id: &str,
+    logical_op_id: &str,
+    reason: &str,
+    now_ms: u64,
+) {
+    let _ = ctrl.dispatch(Action::ApprovalDecisionSettled {
+        session_epoch,
+        approval_id: approval_id.to_owned(),
+        logical_op_id: logical_op_id.to_owned(),
+        result: ApprovalSettleResult::TransportUnknown {
+            reason: reason.to_owned(),
+        },
+        now_ms,
+    });
+}
+
+fn validate_segment(seg: &str) -> Result<String, BrowserAdapterError> {
+    let s = seg.trim();
+    if s.is_empty()
+        || s.len() > 128
+        || s == "."
+        || s == ".."
+        || s.contains("..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(BrowserAdapterError::InvalidDeepLink(format!(
+            "invalid path segment '{s}'"
+        )));
+    }
+    Ok(s.to_owned())
+}
+
+fn validate_header_value(val: &str) -> Result<String, BrowserAdapterError> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return Err(BrowserAdapterError::InvalidHeaderValue(
+            "header value is empty or contains CRLF".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Helper to build a query header map for tests and diagnostics.
+#[must_use]
+pub fn redacted_request_headers(plan: &FetchRequestPlan) -> BTreeMap<String, String> {
+    plan.headers
+        .iter()
+        .map(|(k, v)| {
+            if k.eq_ignore_ascii_case("X-CSRF-Token") || k.eq_ignore_ascii_case("Authorization") {
+                (k.clone(), "<REDACTED>".to_owned())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+// ============================================================================
+// Live WASM Browser Execution Layer (`#[cfg(target_arch = "wasm32")]`)
+// ============================================================================
+
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_net {
+    use super::*;
+    use crate::browser_adapter::{
+        BrowserObserveAdapter, BrowserSseAction, prepare_safe_download,
+    };
+    use client_core::Effect;
+    use client_transport::{
+        ApprovalDecisionResponse, AttachmentUploadCompleteResponse, AttachmentUploadInitResponse,
+        CreateSpaceResponse, ItemsEnvelope, PersonalChatEnvelope, SendMessageResponse, SseParser,
+        StudioGenerateResponse, StudioReleaseActionResponse,
+    };
+    use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
+    use serde::de::DeserializeOwned;
+    use std::cell::RefCell;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::{JsFuture, spawn_local};
+    use web_sys::{
+        BinaryType, Blob, BlobPropertyBag, Headers, HtmlAnchorElement, MessageEvent,
+        ReadableStreamDefaultReader, Request, RequestCredentials, RequestInit, Response, Url,
+        WebSocket,
+    };
+
+    pub type ControllerAccessor = fn(&mut dyn FnMut(&mut WebAppController));
+
+    /// Owned WebSocket + event closure handles dropped cleanly on close/logout (zero `forget()`).
+    pub struct ObserveWsHandle {
+        pub ws: WebSocket,
+        _on_message: Closure<dyn FnMut(MessageEvent)>,
+        _on_error: Closure<dyn FnMut(web_sys::Event)>,
+        _on_close: Closure<dyn FnMut(web_sys::Event)>,
+    }
+
+    impl Drop for ObserveWsHandle {
+        fn drop(&mut self) {
+            self.ws.set_onmessage(None);
+            self.ws.set_onerror(None);
+            self.ws.set_onclose(None);
+            let _ = self.ws.close();
+        }
+    }
+
+    /// Active SSE stream reader + monotonic generation counter for cancellation.
+    #[derive(Default)]
+    pub struct ActiveSseHandle {
+        pub generation: u64,
+        pub channel_id: Option<String>,
+        pub reader: Option<ReadableStreamDefaultReader>,
+    }
+
+    impl ActiveSseHandle {
+        pub fn cancel(&mut self) {
+            self.generation = self.generation.saturating_add(1);
+            self.channel_id = None;
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.cancel();
+            }
+        }
+    }
+
+    thread_local! {
+        static ACTIVE_SSE: RefCell<ActiveSseHandle> = RefCell::new(ActiveSseHandle::default());
+        static ACTIVE_OBSERVE_WS: RefCell<Option<ObserveWsHandle>> = const { RefCell::new(None) };
+    }
+
+    pub fn app_origin() -> Result<String, String> {
+        let win = web_sys::window().ok_or_else(|| "window unavailable".to_owned())?;
+        win.location()
+            .origin()
+            .map_err(|e| format!("location.origin failed: {e:?}"))
+    }
+
+    pub fn close_sse_stream() {
+        ACTIVE_SSE.with(|s| s.borrow_mut().cancel());
+    }
+
+    pub fn close_observe_ws() {
+        ACTIVE_OBSERVE_WS.with(|w| {
+            let _ = w.borrow_mut().take();
+        });
+    }
+
+    pub fn revoke_object_urls(urls: &[String]) {
+        for url in urls {
+            let _ = Url::revoke_object_url(url);
+        }
+    }
+
+    /// Executes a validated same-origin `fetch` with `credentials: "include"`.
+    pub async fn execute_fetch_raw(
+        plan: &FetchRequestPlan,
+        body_text: Option<&str>,
+        body_bytes: Option<&[u8]>,
+    ) -> Result<Response, String> {
+        let win = web_sys::window().ok_or_else(|| "window unavailable".to_owned())?;
+        let init = RequestInit::new();
+        init.set_method(plan.method.as_str());
+        init.set_credentials(RequestCredentials::Include);
+
+        let headers = Headers::new().map_err(|e| format!("Headers::new failed: {e:?}"))?;
+        for (k, v) in &plan.headers {
+            headers
+                .set(k, v)
+                .map_err(|e| format!("Headers::set({k}) failed: {e:?}"))?;
+        }
+        init.set_headers(&headers);
+
+        if let Some(text) = body_text {
+            init.set_body(&JsValue::from_str(text));
+        } else if let Some(bytes) = body_bytes {
+            let arr = Uint8Array::from(bytes);
+            init.set_body(&arr.into());
+        }
+
+        let request = Request::new_with_str_and_init(&plan.url, &init)
+            .map_err(|e| format!("Request::new failed: {e:?}"))?;
+        let resp_val = JsFuture::from(win.fetch_with_request(&request))
+            .await
+            .map_err(|e| format!("fetch failed: {e:?}"))?;
+        resp_val
+            .dyn_into::<Response>()
+            .map_err(|_| "fetch response cast failed".to_owned())
+    }
+
+    pub async fn execute_api_json<T: DeserializeOwned>(
+        req: &WebApiRequest,
+    ) -> Result<(u16, Option<T>), String> {
+        let resp = execute_fetch_raw(&req.plan, req.body_json.as_deref(), None).await?;
+        let status = resp.status();
+        let text_promise = resp.text().map_err(|e| format!("resp.text failed: {e:?}"))?;
+        let text_val = JsFuture::from(text_promise)
+            .await
+            .map_err(|e| format!("resp.text await failed: {e:?}"))?;
+        let text = text_val.as_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Ok((status, None));
+        }
+        if text.trim().is_empty() {
+            return Ok((status, None));
+        }
+        let parsed = serde_json::from_str::<T>(&text)
+            .map_err(|e| format!("JSON decode failed (HTTP {status}): {e}"))?;
+        Ok((status, Some(parsed)))
+    }
+
+    /// Probes `GET /v1/auth/session` on startup. If authenticated, fetches live
+    /// `/v1/ui/chats`, `/v1/ui/spaces`, `/v1/ui/activity`, and `/v1/ui/studio/state`.
+    pub fn spawn_bootstrap_session(
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                with_ctrl(&mut |c| {
+                    c.login_status_message = "ブラウザ環境を初期化できませんでした。".to_owned();
+                });
+                patch_ui();
+                return;
+            };
+            let Ok(req) = build_auth_session_get(&origin) else {
+                return;
+            };
+            match execute_api_json::<AuthSessionDto>(&req).await {
+                Ok((200, Some(dto))) => {
+                    let mut epoch = 0;
+                    let mut authed = false;
+                    with_ctrl(&mut |c| {
+                        authed = apply_auth_session_response(c, &dto);
+                        epoch = c.state.session.scope.session_epoch;
+                    });
+                    patch_ui();
+                    if authed {
+                        fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+                    }
+                }
+                Ok(_) => {
+                    with_ctrl(&mut |c| {
+                        c.state.session.status = AuthStatus::Unauthenticated;
+                        c.login_status_message =
+                            "未認証です。アクセストークンを入力してログインしてください。".to_owned();
+                    });
+                    patch_ui();
+                }
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.state.session.status = AuthStatus::Unauthenticated;
+                        c.login_status_message =
+                            "セッション確認に失敗しました。トークンでログインしてください。".to_owned();
+                        c.login_error = Some(err.clone());
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Executes `POST /v1/auth/session` with user-entered token, then loads workspace data.
+    pub fn spawn_login_with_token(
+        token: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut existing_csrf = None;
+            with_ctrl(&mut |c| {
+                c.login_busy = true;
+                c.login_error = None;
+                c.login_status_message = "ログイン中...".to_owned();
+                existing_csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            patch_ui();
+
+            let req = match build_auth_session_login(&origin, &token, None, existing_csrf.as_deref())
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.login_busy = false;
+                        c.login_error = Some(err.to_string());
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
+
+            match execute_api_json::<AuthSessionDto>(&req).await {
+                Ok((status, Some(dto))) if (200..300).contains(&status) && dto.authenticated => {
+                    let mut epoch = 0;
+                    with_ctrl(&mut |c| {
+                        c.login_busy = false;
+                        let _ = apply_auth_session_response(c, &dto);
+                        epoch = c.state.session.scope.session_epoch;
+                    });
+                    patch_ui();
+                    fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+                }
+                Ok((status, _)) => {
+                    with_ctrl(&mut |c| {
+                        c.login_busy = false;
+                        c.login_error =
+                            Some(format!("ログインに失敗しました (HTTP {status})。トークンを確認してください。"));
+                        c.login_status_message = "未認証".to_owned();
+                    });
+                    patch_ui();
+                }
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        c.login_busy = false;
+                        c.login_error = Some(format!("通信エラー: {err}"));
+                        c.login_status_message = "未認証".to_owned();
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Executes `DELETE /v1/auth/session` and purges all scoped state, SSE, WS, and Object URLs.
+    pub fn spawn_logout_and_purge(
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            if let Ok(origin) = app_origin()
+                && let Ok(req) = build_auth_session_logout(&origin, csrf.as_deref())
+            {
+                let _ = execute_fetch_raw(&req.plan, None, None).await;
+            }
+            close_sse_stream();
+            close_observe_ws();
+            let mut urls_to_revoke = Vec::new();
+            with_ctrl(&mut |c| {
+                let _ = c.dispatch(Action::LogoutAndPurge { reason: None });
+                urls_to_revoke = c.object_urls.drain_for_revoke();
+                c.active_workspace_label.clear();
+                c.login_busy = false;
+                c.login_error = None;
+                c.login_status_message = "ログアウトしました。再度ログインしてください。".to_owned();
+            });
+            revoke_object_urls(&urls_to_revoke);
+            patch_ui();
+        });
+    }
+
+    /// Fetches `/v1/ui/chats`, `/v1/ui/spaces`, `/v1/ui/activity`, and `/v1/ui/studio/state`.
+    pub async fn fetch_initial_workspace_data(
+        origin: &str,
+        session_epoch: u64,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        if let Ok(req) = build_list_chats_request(origin)
+            && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<PersonalChatDto>>(&req).await
+        {
+            with_ctrl(&mut |c| {
+                let _ = apply_chats_response(c, session_epoch, &env.items);
+            });
+        }
+
+        let mut space_ids = Vec::new();
+        if let Ok(req) = build_list_spaces_request(origin)
+            && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<SpaceDto>>(&req).await
+        {
+            space_ids = env.items.iter().map(|s| s.id.clone()).collect();
+            with_ctrl(&mut |c| {
+                let _ = apply_spaces_response(c, session_epoch, &env.items);
+            });
+        }
+
+        for sid in &space_ids {
+            if let Ok(req) = build_list_channels_request(origin, sid)
+                && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<ChannelDto>>(&req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_channels_response(c, session_epoch, sid, &env.items);
+                });
+            }
+        }
+
+        if let Ok(req) = build_list_activity_request(origin, "all", 50)
+            && let Ok((200, Some(dto))) = execute_api_json::<ActivityResponseDto>(&req).await
+        {
+            with_ctrl(&mut |c| {
+                let _ = apply_activity_response(c, session_epoch, &dto);
+            });
+        }
+
+        if let Ok(req) = build_studio_state_request(origin)
+            && let Ok((200, Some(dto))) = execute_api_json::<StudioStateDto>(&req).await
+        {
+            with_ctrl(&mut |c| {
+                let _ = apply_studio_state_response(c, session_epoch, &dto);
+            });
+        }
+
+        patch_ui();
+    }
+
+    /// Executes `client_core::Effect` commands against real browser APIs.
+    pub fn spawn_execute_effects(
+        effects: Vec<Effect>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        if effects.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            for effect in effects {
+                match effect {
+                    Effect::CloseSseStream => close_sse_stream(),
+                    Effect::CloseBrowserObserveSocket => close_observe_ws(),
+                    Effect::RevokeObjectUrls { urls } => revoke_object_urls(&urls),
+                    Effect::FetchChannelMessages {
+                        session_epoch,
+                        channel_id,
+                        before,
+                        after,
+                        ..
+                    } => {
+                        let preserve_older = before.is_some();
+                        let query = MessagePageQuery {
+                            before,
+                            after,
+                            limit: Some(50),
+                        };
+                        if let Ok(req) = build_list_messages_request(&origin, &channel_id, &query)
+                            && let Ok((200, Some(page))) =
+                                execute_api_json::<MessagePageDto>(&req).await
+                        {
+                            with_ctrl(&mut |c| {
+                                let _ = apply_messages_page_response(
+                                    c,
+                                    session_epoch,
+                                    &channel_id,
+                                    &page,
+                                    preserve_older,
+                                );
+                            });
+                            patch_ui();
+                        }
+                    }
+                    Effect::CreatePersonalChatAndPostMessage {
+                        session_epoch,
+                        content,
+                        model,
+                        artifact_ids,
+                        idempotency_key,
+                        ..
+                    } => {
+                        let mut csrf = None;
+                        with_ctrl(&mut |c| {
+                            csrf = c.csrf_token_str().map(str::to_owned);
+                        });
+                        let title: String = content.chars().take(48).collect();
+                        let create_req = CreatePersonalChatRequest {
+                            title: if title.trim().is_empty() {
+                                "New Chat".to_owned()
+                            } else {
+                                title
+                            },
+                            ..CreatePersonalChatRequest::default()
+                        };
+                        if let Ok(req) =
+                            build_create_chat_request(&origin, csrf.as_deref(), &create_req)
+                            && let Ok((status, Some(env))) =
+                                execute_api_json::<PersonalChatEnvelope>(&req).await
+                            && (200..300).contains(&status)
+                        {
+                            let ch_id = env
+                                .chat
+                                .default_channel_id
+                                .clone()
+                                .unwrap_or_else(|| format!("ch-{}", env.chat.id));
+                            let send_req = SendMessageRequest {
+                                content,
+                                model,
+                                artifact_ids,
+                                idempotency_key: Some(idempotency_key.clone()),
+                                dispatch_task: Some(true),
+                                reply_to_message_id: None,
+                            };
+                            if let Ok(msg_req) = build_post_message_request(
+                                &origin,
+                                csrf.as_deref(),
+                                &ch_id,
+                                &idempotency_key,
+                                &send_req,
+                            ) && let Ok((mstatus, Some(resp))) =
+                                execute_api_json::<SendMessageResponse>(&msg_req).await
+                                && (200..300).contains(&mstatus)
+                            {
+                                with_ctrl(&mut |c| {
+                                    if c.state.session.scope.matches_session_epoch(session_epoch) {
+                                        c.state
+                                            .chat
+                                            .upsert_message(dto_to_chat_message(&resp.message));
+                                    }
+                                });
+                            }
+                            patch_ui();
+                            spawn_sse_stream(
+                                origin.clone(),
+                                session_epoch,
+                                ch_id,
+                                with_ctrl,
+                                patch_ui,
+                            );
+                        }
+                    }
+                    Effect::PostMessage {
+                        session_epoch,
+                        channel_id,
+                        content,
+                        model,
+                        artifact_ids,
+                        idempotency_key,
+                        ..
+                    } => {
+                        let mut csrf = None;
+                        with_ctrl(&mut |c| {
+                            csrf = c.csrf_token_str().map(str::to_owned);
+                        });
+                        let send_req = SendMessageRequest {
+                            content,
+                            model,
+                            artifact_ids,
+                            idempotency_key: Some(idempotency_key.clone()),
+                            dispatch_task: Some(true),
+                            reply_to_message_id: None,
+                        };
+                        if let Ok(req) = build_post_message_request(
+                            &origin,
+                            csrf.as_deref(),
+                            &channel_id,
+                            &idempotency_key,
+                            &send_req,
+                        ) && let Ok((status, Some(resp))) =
+                            execute_api_json::<SendMessageResponse>(&req).await
+                            && (200..300).contains(&status)
+                        {
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(session_epoch) {
+                                    c.state
+                                        .chat
+                                        .upsert_message(dto_to_chat_message(&resp.message));
+                                }
+                            });
+                            patch_ui();
+                        }
+                    }
+                    Effect::ConnectSseStream {
+                        session_epoch,
+                        channel_id,
+                        ..
+                    } => {
+                        spawn_sse_stream(
+                            origin.clone(),
+                            session_epoch,
+                            channel_id,
+                            with_ctrl,
+                            patch_ui,
+                        );
+                    }
+                    Effect::ReloadFullSnapshot { session_epoch, .. } => {
+                        fetch_initial_workspace_data(&origin, session_epoch, with_ctrl, patch_ui)
+                            .await;
+                    }
+                    Effect::PostApprovalDecision {
+                        session_epoch,
+                        approval_id,
+                        decision,
+                        request_sha256,
+                        record_version,
+                        goal_revision,
+                        idempotency_key,
+                        logical_op_id,
+                    } => {
+                        let mut csrf = None;
+                        with_ctrl(&mut |c| {
+                            csrf = c.csrf_token_str().map(str::to_owned);
+                        });
+                        let req_body = ApprovalDecisionRequest {
+                            schema_version: "1".to_owned(),
+                            decision: decision.clone(),
+                            request_sha256,
+                            record_version: record_version as i64,
+                            goal_revision: goal_revision as i64,
+                            idempotency_key,
+                            reason: None,
+                        };
+                        let now_ms = web_sys::window()
+                            .and_then(|w| w.performance())
+                            .map(|p| p.now() as u64)
+                            .unwrap_or(0);
+                        match build_approval_decision_request(
+                            &origin,
+                            csrf.as_deref(),
+                            &approval_id,
+                            &req_body,
+                        ) {
+                            Ok(req) => match execute_api_json::<ApprovalDecisionResponse>(&req).await
+                            {
+                                Ok((status, Some(_))) if (200..300).contains(&status) => {
+                                    let res = if decision == "approve" {
+                                        ApprovalSettleResult::ConfirmedApproved
+                                    } else {
+                                        ApprovalSettleResult::ConfirmedRejected
+                                    };
+                                    with_ctrl(&mut |c| {
+                                        let _ = c.dispatch(Action::ApprovalDecisionSettled {
+                                            session_epoch,
+                                            approval_id: approval_id.clone(),
+                                            logical_op_id: logical_op_id.clone(),
+                                            result: res.clone(),
+                                            now_ms,
+                                        });
+                                    });
+                                }
+                                Ok((409 | 410, _)) => {
+                                    with_ctrl(&mut |c| {
+                                        let _ = c.dispatch(Action::ApprovalDecisionSettled {
+                                            session_epoch,
+                                            approval_id: approval_id.clone(),
+                                            logical_op_id: logical_op_id.clone(),
+                                            result: ApprovalSettleResult::Expired,
+                                            now_ms,
+                                        });
+                                    });
+                                }
+                                Ok((status, _)) => {
+                                    with_ctrl(&mut |c| {
+                                        apply_approval_outcome_unknown(
+                                            c,
+                                            session_epoch,
+                                            &approval_id,
+                                            &logical_op_id,
+                                            &format!("HTTP {status} outcome unknown"),
+                                            now_ms,
+                                        );
+                                    });
+                                }
+                                Err(err) => {
+                                    with_ctrl(&mut |c| {
+                                        apply_approval_outcome_unknown(
+                                            c,
+                                            session_epoch,
+                                            &approval_id,
+                                            &logical_op_id,
+                                            &err,
+                                            now_ms,
+                                        );
+                                    });
+                                }
+                            },
+                            Err(err) => {
+                                with_ctrl(&mut |c| {
+                                    apply_approval_outcome_unknown(
+                                        c,
+                                        session_epoch,
+                                        &approval_id,
+                                        &logical_op_id,
+                                        &err.to_string(),
+                                        now_ms,
+                                    );
+                                });
+                            }
+                        }
+                        patch_ui();
+                    }
+                    Effect::RollbackStudioToLkg {
+                        session_epoch,
+                        release_id,
+                    } => {
+                        let mut csrf = None;
+                        with_ctrl(&mut |c| {
+                            csrf = c.csrf_token_str().map(str::to_owned);
+                        });
+                        let req_body = StudioRollbackRequest {
+                            confirm_reauth: true,
+                            target_release_id: release_id,
+                        };
+                        if let Ok(req) =
+                            build_studio_rollback_request(&origin, csrf.as_deref(), &req_body)
+                            && let Ok((200, Some(_))) =
+                                execute_api_json::<StudioReleaseActionResponse>(&req).await
+                            && let Ok(state_req) = build_studio_state_request(&origin)
+                            && let Ok((200, Some(st))) =
+                                execute_api_json::<StudioStateDto>(&state_req).await
+                        {
+                            with_ctrl(&mut |c| {
+                                let _ = apply_studio_state_response(c, session_epoch, &st);
+                            });
+                            patch_ui();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Real SSE streaming via `fetch("/v1/ui/channels/{id}/stream")` + `ReadableStreamDefaultReader`.
+    pub fn spawn_sse_stream(
+        origin: String,
+        session_epoch: u64,
+        channel_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let generation = ACTIVE_SSE.with(|s| {
+            let mut h = s.borrow_mut();
+            h.cancel();
+            h.channel_id = Some(channel_id.clone());
+            h.generation
+        });
+
+        spawn_local(async move {
+            let mut stream_plan = None;
+            with_ctrl(&mut |c| {
+                stream_plan = c.sse.build_stream_request(&origin, &channel_id).ok();
+            });
+            let Some(plan) = stream_plan else {
+                return;
+            };
+
+            let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
+                return;
+            };
+            let status = resp.status();
+            let mut action = BrowserSseAction::Connected;
+            with_ctrl(&mut |c| {
+                action = c.sse.on_http_status(status, generation);
+            });
+
+            match action {
+                BrowserSseAction::FullResyncRequired => {
+                    // 410 Gone: cursor expired -> full snapshot reload
+                    fetch_initial_workspace_data(&origin, session_epoch, with_ctrl, patch_ui).await;
+                    let query = MessagePageQuery {
+                        before: None,
+                        after: None,
+                        limit: Some(50),
+                    };
+                    if let Ok(req) = build_list_messages_request(&origin, &channel_id, &query)
+                        && let Ok((200, Some(page))) =
+                            execute_api_json::<MessagePageDto>(&req).await
+                    {
+                        with_ctrl(&mut |c| {
+                            let _ = apply_messages_page_response(
+                                c,
+                                session_epoch,
+                                &channel_id,
+                                &page,
+                                false,
+                            );
+                        });
+                        patch_ui();
+                    }
+                    return;
+                }
+                BrowserSseAction::NeedsReauth => {
+                    with_ctrl(&mut |c| {
+                        let _ = c.dispatch(Action::LogoutAndPurge {
+                            reason: Some("Session expired during SSE stream".to_owned()),
+                        });
+                    });
+                    patch_ui();
+                    return;
+                }
+                BrowserSseAction::Connected => {}
+                _ => return,
+            }
+
+            let Some(body) = resp.body() else {
+                return;
+            };
+            let Ok(reader) = body.get_reader().dyn_into::<ReadableStreamDefaultReader>() else {
+                return;
+            };
+            ACTIVE_SSE.with(|s| {
+                let mut h = s.borrow_mut();
+                if h.generation == generation {
+                    h.reader = Some(reader.clone());
+                }
+            });
+
+            let mut parser = SseParser::default();
+            loop {
+                let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                if !still_current {
+                    let _ = reader.cancel();
+                    break;
+                }
+                let Ok(chunk_val) = JsFuture::from(reader.read()).await else {
+                    break;
+                };
+                let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+                let Ok(value) = Reflect::get(&chunk_val, &JsValue::from_str("value")) else {
+                    continue;
+                };
+                if value.is_undefined() || value.is_null() {
+                    continue;
+                }
+                let bytes = Uint8Array::new(&value).to_vec();
+                if let Ok(frames) = parser.push_bytes(&bytes) {
+                    let mut changed = false;
+                    let now_ms = web_sys::window()
+                        .and_then(|w| w.performance())
+                        .map(|p| p.now() as u64)
+                        .unwrap_or(0);
+                    for frame in frames {
+                        with_ctrl(&mut |c| {
+                            if let Ok(evt) = c.sse.on_frame(&frame, now_ms)
+                                && apply_chat_sse_event(c, session_epoch, &channel_id, evt)
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                    if changed {
+                        patch_ui();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Connects a fail-closed `wss://` (or loopback `ws://`) Browser Live Observation socket.
+    /// Always refuses when `production_hard_off` is true.
+    pub fn connect_observe_ws(
+        ws_url: &str,
+        ticket: &str,
+        task_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) -> Result<(), BrowserAdapterError> {
+        let mut plan_res = Err(BrowserAdapterError::ObserveHardOff);
+        with_ctrl(&mut |c| {
+            plan_res = BrowserObserveAdapter::build_connect_plan(
+                ws_url,
+                ticket,
+                &c.state.browser_observe,
+                &c.state.session.capabilities,
+            );
+        });
+        let plan = plan_res?;
+
+        close_observe_ws();
+
+        let protocols = Array::new();
+        for proto in plan.subprotocol.header_value().split(',') {
+            let trimmed = proto.trim();
+            if !trimmed.is_empty() {
+                protocols.push(&JsValue::from_str(trimmed));
+            }
+        }
+        let ws = WebSocket::new_with_str_sequence(&plan.url, &protocols)
+            .map_err(|e| BrowserAdapterError::ObserveProtocol(format!("WebSocket::new: {e:?}")))?;
+        ws.set_binary_type(BinaryType::Arraybuffer);
+
+        let task_for_msg = task_id.clone();
+        let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
+            let data = ev.data();
+            if let Ok(abuf) = data.clone().dyn_into::<ArrayBuffer>() {
+                let bytes = Uint8Array::new(&abuf).to_vec();
+                with_ctrl(&mut |c| {
+                    let rev = c.state.session.scope.revocation_epoch;
+                    let _ = BrowserObserveAdapter::decode_and_ingest_binary_frame(
+                        &mut c.state.browser_observe,
+                        &task_for_msg,
+                        rev,
+                        &bytes,
+                    );
+                });
+                patch_ui();
+            } else if let Some(text) = data.as_string()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(state_str) = val
+                    .get("state")
+                    .or_else(|| val.get("status"))
+                    .and_then(|v| v.as_str())
+            {
+                with_ctrl(&mut |c| {
+                    let _ = c.handle_observe_status(state_str);
+                });
+                patch_ui();
+            }
+        });
+        ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+
+        let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            with_ctrl(&mut |c| {
+                let _ = c.handle_observe_status("DISCONNECTED");
+            });
+            patch_ui();
+        });
+        ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+        let on_close = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            with_ctrl(&mut |c| {
+                let _ = c.handle_observe_status("DISCONNECTED");
+            });
+            patch_ui();
+        });
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+
+        ACTIVE_OBSERVE_WS.with(|slot| {
+            *slot.borrow_mut() = Some(ObserveWsHandle {
+                ws,
+                _on_message: on_message,
+                _on_error: on_error,
+                _on_close: on_close,
+            });
+        });
+        Ok(())
+    }
+
+    /// 3-Step Attachment Upload (`init` -> `chunks/{i}` -> `complete`).
+    pub fn spawn_upload_attachment(
+        file_name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+        idempotency_key: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let Ok(init_req) = build_attachment_upload_init_request(
+                &origin,
+                csrf.as_deref(),
+                &file_name,
+                &media_type,
+                &bytes,
+                &idempotency_key,
+            ) else {
+                return;
+            };
+            let Ok((status, Some(init_resp))) =
+                execute_api_json::<AttachmentUploadInitResponse>(&init_req).await
+            else {
+                return;
+            };
+            if !(200..300).contains(&status) {
+                return;
+            }
+            let chunks = split_attachment_chunks(&bytes, init_resp.max_chunk_bytes);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let Ok(chunk_plan) = build_attachment_upload_chunk_plan(
+                    &origin,
+                    csrf.as_deref(),
+                    &init_resp.upload_id,
+                    idx as u32,
+                    chunk,
+                ) else {
+                    return;
+                };
+                let Ok(resp) = execute_fetch_raw(&chunk_plan, None, Some(chunk)).await else {
+                    return;
+                };
+                if !(200..300).contains(&resp.status()) {
+                    return;
+                }
+            }
+            let Ok(complete_req) = build_attachment_upload_complete_request(
+                &origin,
+                csrf.as_deref(),
+                &init_resp.upload_id,
+            ) else {
+                return;
+            };
+            if let Ok((cstatus, Some(done))) =
+                execute_api_json::<AttachmentUploadCompleteResponse>(&complete_req).await
+                && (200..300).contains(&cstatus)
+            {
+                with_ctrl(&mut |c| {
+                    let _ = c.dispatch(Action::AddAttachmentDraft {
+                        draft: client_core::AttachmentDraft {
+                            local_id: init_resp.upload_id.clone(),
+                            file_name: file_name.clone(),
+                            media_type: media_type.clone(),
+                            byte_length: bytes.len() as u64,
+                            sha256: done.sha256.clone(),
+                            upload_id: Some(init_resp.upload_id.clone()),
+                            artifact_id: Some(done.artifact_id.clone()),
+                            progress_bytes: bytes.len() as u64,
+                            status: client_core::AttachmentUploadStatus::Completed,
+                            preview_object_url: None,
+                        },
+                    });
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    /// Safe artifact download refusing raw HTML/SVG/JS/WASM execution via `prepare_safe_download`.
+    pub fn spawn_download_artifact_safe(
+        artifact_id: String,
+        file_name: String,
+        declared_mime: String,
+        with_ctrl: ControllerAccessor,
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let Ok(plan) = build_artifact_download_plan(&origin, &artifact_id) else {
+                return;
+            };
+            let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
+                return;
+            };
+            if !(200..300).contains(&resp.status()) {
+                return;
+            }
+            let Ok(abuf_promise) = resp.array_buffer() else {
+                return;
+            };
+            let Ok(abuf_val) = JsFuture::from(abuf_promise).await else {
+                return;
+            };
+            let bytes = Uint8Array::new(&abuf_val).to_vec();
+            let Ok(safe_plan) = prepare_safe_download(&file_name, &declared_mime, &bytes) else {
+                return;
+            };
+            let parts = Array::new();
+            let u8_arr = Uint8Array::from(bytes.as_slice());
+            parts.push(&u8_arr);
+            let bag = BlobPropertyBag::new();
+            bag.set_type(&safe_plan.safe_mime_type);
+            let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
+                return;
+            };
+            let Ok(obj_url) = Url::create_object_url_with_blob(&blob) else {
+                return;
+            };
+            with_ctrl(&mut |c| {
+                c.object_urls.register(obj_url.clone());
+                let _ = c.dispatch(Action::RegisterObjectUrl {
+                    url: obj_url.clone(),
+                });
+            });
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Ok(el) = doc.create_element("a")
+                && let Ok(anchor) = el.dyn_into::<HtmlAnchorElement>()
+            {
+                anchor.set_href(&obj_url);
+                anchor.set_download(&safe_plan.file_name);
+                anchor.click();
+            }
+        });
+    }
+
+    /// Cancels a running task (`POST /v1/tasks/{id}/cancel`).
+    pub fn spawn_cancel_task(
+        task_id: String,
+        idempotency_key: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            if let Ok(req) =
+                build_cancel_task_request(&origin, csrf.as_deref(), &task_id, &idempotency_key)
+            {
+                let _ = execute_fetch_raw(&req.plan, req.body_json.as_deref(), None).await;
+                patch_ui();
+            }
+        });
+    }
+
+    /// Creates a space (`POST /v1/ui/spaces`) and updates state.
+    pub fn spawn_create_space(
+        name: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let req_body = CreateSpaceRequest {
+                name,
+                ..CreateSpaceRequest::default()
+            };
+            if let Ok(req) = build_create_space_request(&origin, csrf.as_deref(), &req_body)
+                && let Ok((status, Some(_resp))) =
+                    execute_api_json::<CreateSpaceResponse>(&req).await
+                && (200..300).contains(&status)
+            {
+                fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+            }
+        });
+    }
+
+    /// Creates a channel (`POST /v1/ui/spaces/{id}/channels`) and refreshes channels.
+    pub fn spawn_create_channel(
+        space_id: String,
+        name: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let req_body = CreateChannelRequest {
+                name,
+                ..CreateChannelRequest::default()
+            };
+            if let Ok(req) =
+                build_create_channel_request(&origin, csrf.as_deref(), &space_id, &req_body)
+                && let Ok(resp) = execute_fetch_raw(&req.plan, req.body_json.as_deref(), None).await
+                && (200..300).contains(&resp.status())
+                && let Ok(list_req) = build_list_channels_request(&origin, &space_id)
+                && let Ok((200, Some(env))) =
+                    execute_api_json::<ItemsEnvelope<ChannelDto>>(&list_req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_channels_response(c, epoch, &space_id, &env.items);
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    /// Studio generate RPC (`POST /v1/ui/studio/generate`).
+    pub fn spawn_studio_generate(
+        package_kind: String,
+        prompt: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let req_body = StudioGenerateRequest {
+                package_kind,
+                prompt,
+                ..StudioGenerateRequest::default()
+            };
+            if let Ok(req) = build_studio_generate_request(&origin, csrf.as_deref(), &req_body)
+                && let Ok((status, Some(_))) =
+                    execute_api_json::<StudioGenerateResponse>(&req).await
+                && (200..300).contains(&status)
+                && let Ok(st_req) = build_studio_state_request(&origin)
+                && let Ok((200, Some(st))) = execute_api_json::<StudioStateDto>(&st_req).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_studio_state_response(c, epoch, &st);
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    #[allow(dead_code)]
+    fn _ensure_object_import(_: &Object) {}
+}
