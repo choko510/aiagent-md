@@ -16,7 +16,7 @@
 
 | Crate | 主な責務 | 外部依存 | ソース / テスト行数 | テスト件数 (`cargo test`) | モジュール構成 |
 | --- | --- | --- | ---: | ---: | --- |
-| `client-ui-model` | Canonical UI IR v1 (`aiagent.basic.v1`) の型定義・厳格 JSON パーサ・バリデータ・境界キュー（TS `web/src/ui-engine/` と完全パリティ） | `serde`, `serde_json` | 4,132 / 695 | **8** (`tests/parity_tests.rs`) | `json_scanner`, `queue`, `types`, `validator` |
+| `client-ui-model` | Canonical UI IR v1 (`aiagent.basic.v1`) の型定義・厳格 JSON パーサ・バリデータ・境界キュー（React-classic `web/src/ui-engine/` と完全パリティ） | `serde`, `serde_json` | 4,132 / 695 | **8** (`tests/parity_tests.rs`) | `json_scanner`, `queue`, `types`, `validator` |
 | `client-theme` | テーママニフェスト検証・4種ビルトインテーマ・WCAG コントラスト検査・SHA-256・LKG / Safe-Start クラッシュ隔離 | `client-ui-model`, `serde`, `serde_json` | 1,127 / 174 | **6** (unit 1: `sha256::tests::nist_sha256_vectors`, int 5: `tests/theme_and_safe_start_tests.rs`) | `builtins`, `safe_start`, `sha256`, `snapshot` |
 | `client-render-egui` | IR v1 の 19 コンポーネント描画、データバインディング解決、テーマ→egui 反映、非改変 `TrustedShellChrome` | `client-ui-model`, `client-theme`, `egui`, `serde`, `serde_json` | 1,349 / 241 | **4** (`tests/render_tests.rs`) | `binding`, `catalog`, `theme_bridge`, `trusted_shell` |
 | `client-transport` | Read-Only HTTP/1.1 (`GET` 専用) クライアント、SSE パーサ・`revocationEpoch` フェンス付き coalescing queue、認証シークレット赤字化 | `client-ui-model`, `serde`, `serde_json` | 1,935 / 653 | **8** (`tests/transport_tests.rs`) | `auth`, `dto`, `error`, `http`, `sse` |

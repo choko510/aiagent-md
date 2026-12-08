@@ -295,8 +295,6 @@ P1はSealed Original/Redacted Projection、Protected-only A0/A2、Historical/Cur
 | `docs/08-interfaces/rest-api.md` | A | FastAPI実装境界、外部HTTP契約は不変 |
 | `docs/08-interfaces/task-and-watch-dashboard.md` | B | Web UI（React/TS）の調査と構成 |
 | `docs/08-interfaces/web-chat-interface.md` | A | Next.js Server境界→FastAPI認可、UIはReact TS |
-| `docs/08-interfaces/rust-mobile-progress/r0-a-inventory.md` | B | 既存クラシック React/TS UI 棚卸し記録（Backend は Python 継続） |
-| `docs/08-interfaces/rust-mobile-progress/r0.md` | B | Rust-first クライアント PoC 統合記録（クラシック React/TS は互換維持） |
 | `docs/09-security/authentication-and-user-isolation.md` | A/C | Better Auth（TS）を既定不採用、Python AuthProviderライブラリはC |
 | `docs/09-security/network-egress-and-ssrf.md` | B | Cell内Python/Node通信もSentinel対象（妥当） |
 | `docs/09-security/runtime-cell-isolation.md` | B | Cell内Node.js実行は妥当。Python同一言語でも境界非統合の注記を追加 |
