@@ -17,3 +17,4 @@
 | R3 | `integration/rust-mobile-r3-web` | `b19f4b4` | `594e250` | `PASS` | Web Rust/WASM DOM 主系実装（独立ルート・feature flag、CUI-T18 分離、classic fallback） |
 | R4 | `integration/rust-mobile-r4-mobile` | `d86abee` | `808f6e6` | `PASS` | Android (Gradle/JNI/ローカルバンドル WebView/debug APK) & iOS (Xcode/Swift/C-FFI/ローカルバンドル WebView) |
 | R5 | `integration/rust-mobile-r5-final` | `025f44a` | `f7859fe`+ | `PASS` | 共通化監査、性能実測、CI/セキュリティ監査、最終累積 Draft PR |
+| R6 | `integration/rust-mobile-r5-final` (PR #168) | `ac3be36` | *(finalizing)* | `PASS` | 共有 `client-runtime`、Web 実通信+実 PG/Chromium 12 フロー E2E、Android 実 Gradle APK、iOS 実通信ワーカー、CUI-T18 CI 是正 |

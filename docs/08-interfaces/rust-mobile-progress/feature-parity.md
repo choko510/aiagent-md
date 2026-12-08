@@ -48,3 +48,28 @@
 | **Web Rust/WASM** | 0 | 0 | 0 | 16 | 未着手（`client-ui-model` / `client-theme` / `client-render-egui` の wasm32 ビルド対応から開始） |
 | **Android** | 0 | 0 | 0 | 16 | 未着手（R1 共通 Rust コア・Transport 構築後に接続） |
 | **iOS** | 0 | 0 | 0 | 16 | 未着手（R1 共通 Rust コア・Transport 構築後に接続） |
+
+## R6 最終 RF-T01–RF-T18 ターゲット別評価マトリクス
+
+> 凡例: `PASS` = 実コード実装＋自動試験/実測で検証済み / `MOCK_ONLY` = 実通信ワーカー実装済みだがモック HTTP 検証のみ（実 PG 対向は未実施） / `PARKED_EXTERNAL` = 外部 OS/Emulator/Simulator/実機/署名鍵の制約で未検証 / `NOT_RUN` = 未実測
+
+| ID | 検証項目 | Windows (`egui`) | Web (`Rust/WASM`) | Android (`JNI+APK`) | iOS (`C-FFI+Xcode`) | 根拠・証跡 |
+|---|---|---|---|---|---|---|
+| RF-T01 | 本番起動（サンプル排除・実認証） | PASS | **PASS (実PG+Chromium)** | PASS (`worker.rs` 実認証) | PASS (`worker.rs` 実認証) | `test_rust_web_pg_e2e.py`, `runtime_executor_tests.rs`, `android_bridge_tests.rs`, `ios_ffi_tests.rs` |
+| RF-T02 | Personal Chat 1話題1チャット・作成/一覧 | PASS | **PASS (実PG+Chromium)** | MOCK_ONLY | MOCK_ONLY | `client-runtime/executor.rs`, `browser_executor.rs`, `test_rust_web_pg_e2e.py` |
+| RF-T03 | メッセージ送信・`Idempotency-Key`・Task/Run | PASS | **PASS (実PG+Chromium)** | MOCK_ONLY | MOCK_ONLY | `test_rust_web_pg_e2e.py` (Turn 1/2), `runtime_executor_tests.rs` |
+| RF-T04 | Durable SSE (`Last-Event-ID` / `410 Gone`) | PASS | **PASS (実PG+Chromium)** | MOCK_ONLY | MOCK_ONLY | `browser_executor.rs`, `client-runtime/executor.rs`, `android/ios worker.rs` |
+| RF-T05 | Keyset Cursor ページング・10k 仮想化 | PASS (`desktop_tests`) | PASS (`web_app_tests`, 実ブラウザ 10k Soak は `NOT_RUN`) | PASS (`client-core`) | PASS (`client-core`) | `core_tests.rs`, `desktop_tests.rs`, `web_app_tests.rs` |
+| RF-T06 | Space / Channel / Thread / Note CRUD | PASS | **PASS (実PG+Chromium)** | MOCK_ONLY | MOCK_ONLY | `test_rust_web_pg_e2e.py` (`201`), `runtime_executor_tests.rs` |
+| RF-T07 | 3-step 添付アップロード・Artifact 安全プレビュー | PASS (生 HTML 拒否) | **PASS (実PG+Chromium)** | MOCK_ONLY | MOCK_ONLY | `test_rust_web_pg_e2e.py` (`201`), `client-runtime/artifact.rs`, `artifact_panel.rs` |
+| RF-T08 | Activity / Watch / Approval `OutcomeUnknown` / Stop | PASS (連打防止+再送ロック) | **PASS (実PG+Chromium)** | MOCK_ONLY | MOCK_ONLY | `activity_panel.rs`, `runtime_executor_tests.rs`, `web_app_tests.rs` |
+| RF-T09 | AI Customization Studio (承認/有効化/失効/LKG) | PASS (`product_desktop_tests`) | **PASS (実PG+Chromium)** | PASS (`client-core`) | PASS (`client-core`) | `studio_panel.rs`, `client-runtime/studio.rs`, `test_rust_web_pg_e2e.py` |
+| RF-T10 | Browser Observe hard-off & 即時フレーム消去 | PASS (`r2_panels_tests`) | PASS (`web_app_tests`) | PASS (`android_bridge_tests`) | PASS (`ios_ffi_tests` Release hard-off) | `observe_panel.rs`, `client-runtime/observe.rs`, `session.rs` |
+| RF-T11 | 日本語 IME 変換保護・インクリメンタル DOM | PASS (`ime_clipboard.rs`) | **PASS (実Chromiumフォーカス維持)** | PASS (`MainActivity.kt` + `mobile-shell`) | PASS (`SpacesWebView.swift`) | `dom_patch.rs`, `test_rust_web_pg_e2e.py` |
+| RF-T12 | Discord 型左縦 Space rail・44pt/48dp タップ目標 | PASS | PASS (`app.css`) | PASS (`client-mobile-shell` + `mobile.css`) | PASS (`client-mobile-shell` + `shell_html.rs`) | `mobile_shell_tests.rs` (上部横並び server rail 禁止テスト) |
+| RF-T13 | Background 切断・即時ワイプ・Resume 実再認可 | PASS (最小化ワイプ) | PASS (`visibilitychange` ワイプ) | PASS (実サーバー `GET /v1/auth/session` 検証必須) | PASS (実サーバー検証+Keychain 必須) | `android/ios worker.rs`, `MainActivity.kt`, `AiAgentSpacesApp.swift` |
+| RF-T14 | CUI-T18 静的 WASM 分離・Wave 5 ゲスト除外 | PASS | **PASS (実CSP+監査テスト)** | PASS | PASS | `test_ui_wave4_mobile_and_policy_e2e.py`, `cui_t18_guard.rs` |
+| RF-T15 | Release 厳格 HTTPS-only / ATS / Secret 秘匿 | PASS (`cargo check --release`) | **PASS (same-origin+CSRF)** | PASS (`network_security_config.xml` + Keystore) | PASS (`Info.plist` ATS + Keychain) | `product_bridge.rs`, `client-runtime/scope.rs`, `KeystoreSecretStore.kt`, `KeychainSecretStore.swift` |
+| RF-T16 | Classic React `/` 無改変・Fallback 共存 | PASS (`workspace_links.rs`) | **PASS (`test_rust_web_route.py` 12/12)** | PASS (React WebView ラップ禁止) | PASS (React WebView ラップ禁止) | `git diff --stat 44f3d7b..HEAD -- web/` = 0 files |
+| RF-T17 | PR #162 Migration 非干渉 (`APP_SCHEMA_VERSION=55`) | PASS | PASS | PASS | PASS | `git diff --stat 44f3d7b..HEAD -- backend/migrations/` = 0 files |
+| RF-T18 | 実ビルド・CI・実機/署名外部ゲート分離 | PASS (`windows-latest` CI PASS / 署名 `PARKED_EXTERNAL`) | **PASS (WASM+Chromium CI)** | **PASS (`app-debug.apk` 実ビルド / Emulator・署名 `PARKED_EXTERNAL`)** | `PARKED_EXTERNAL` (`aarch64-apple-ios` check PASS / `xcodebuild` macOS 必須) | `.github/workflows/rust-mobile-client-ci.yml`, `r6.md` |

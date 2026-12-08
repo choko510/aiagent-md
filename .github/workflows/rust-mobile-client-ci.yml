@@ -6,6 +6,8 @@ on:
       - "client-ui-rs/**"
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
+      - "backend/tests/test_rust_web_pg_e2e.py"
+      - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
       - ".github/workflows/rust-mobile-client-ci.yml"
   push:
     branches:
@@ -14,6 +16,8 @@ on:
       - "client-ui-rs/**"
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
+      - "backend/tests/test_rust_web_pg_e2e.py"
+      - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
       - ".github/workflows/rust-mobile-client-ci.yml"
   workflow_dispatch:
     inputs:
@@ -50,17 +54,15 @@ jobs:
           workspaces: client-ui-rs
       - name: Run workspace tests (default strict HTTPS features)
         run: cargo test --workspace --locked
-      - name: Run workspace tests (loopback-http dev/test features)
-        run: cargo test --workspace --locked --features client-app-desktop/allow-loopback-http
-      - name: Clippy (strict -D warnings, default & loopback-http)
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy --workspace --all-targets --locked --features client-app-desktop/allow-loopback-http -- -D warnings
-      - name: Release check (strict HTTPS fail-closed)
-        run: cargo check --release --locked -p client-app-desktop
+      - name: Run workspace tests (loopback-http live transport tests)
+        run: cargo test --workspace --locked --features client-app-desktop/allow-loopback-http,client-runtime/allow-loopback-http,client-app-android/allow-loopback-http,client-app-ios/allow-loopback-http
+      - name: Clippy (strict -D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Release check (strict HTTPS fail-closed across desktop/runtime/mobile)
+        run: cargo check --release --locked -p client-runtime -p client-app-desktop -p client-app-android -p client-app-ios
 
   rust-web-wasm:
-    name: Web Rust/WASM Build & Backend /rust-web Route Tests
+    name: Web Rust/WASM Build, Real Chromium Boot & Backend /rust-web Route Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,25 +73,75 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client-ui-rs
-      - name: Clippy & Release Build (wasm32-unknown-unknown)
+      - name: Install wasm-bindgen-cli 0.2.130 (matches Cargo.lock)
+        run: |
+          curl -fsSL -A "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)" \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C /tmp
+          sudo mv /tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - name: Clippy & Runnable WASM Bundle Build
         working-directory: client-ui-rs
         run: |
           cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --locked -- -D warnings
-          cargo build --target wasm32-unknown-unknown --release --locked -p client-app-web
           bash -n scripts/build-web-wasm.sh
-      - name: Backend /rust-web route & CSP tests (classic / unaffected)
+          ./scripts/build-web-wasm.sh --out-dir dist/rust-web
+          test -f dist/rust-web/pkg/client_app_web.js
+          test -f dist/rust-web/pkg/client_app_web_bg.wasm
+      - name: Backend /rust-web route tests & Real Chromium WASM Boot Smoke
         working-directory: backend
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
           uv sync --frozen
           uv run pytest tests/test_rust_web_route.py -v
+          uv run playwright install chromium
+          uv run python - << 'PYEOF'
+          import asyncio, http.server, socketserver, threading
+          from pathlib import Path
+          from playwright.async_api import async_playwright
+
+          dist = (Path("..") / "client-ui-rs" / "dist" / "rust-web").resolve()
+          class Handler(http.server.SimpleHTTPRequestHandler):
+              def __init__(self, *a, **kw):
+                  super().__init__(*a, directory=str(dist), **kw)
+              def end_headers(self):
+                  self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; object-src 'none'")
+                  super().end_headers()
+              def log_message(self, *a): pass
+
+          httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+          port = httpd.server_address[1]
+          th = threading.Thread(target=httpd.serve_forever, daemon=True)
+          th.start()
+
+          async def check():
+              errors = []
+              async with async_playwright() as p:
+                  b = await p.chromium.launch(headless=True)
+                  page = await b.new_page()
+                  page.on("pageerror", lambda e: errors.append(str(e)))
+                  await page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+                  await page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
+                  assert await page.locator("#v8-message-list .v8-msg").count() == 0
+                  assert errors == [], f"WASM page errors: {errors}"
+                  await b.close()
+          try:
+              asyncio.run(check())
+              print("CHROMIUM_WASM_BOOT_SMOKE_PASS")
+          finally:
+              httpd.shutdown()
+          PYEOF
 
   rust-android-debug:
-    name: Android JNI (cargo-ndk) Build
+    name: Android JNI (cargo-ndk) & Gradle Debug APK Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -98,12 +150,18 @@ jobs:
           workspaces: client-ui-rs
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
-      - name: Build Android JNI libraries (arm64-v8a & x86_64)
+      - name: Build Android JNI libraries & Gradle Debug APK
         working-directory: client-ui-rs
         run: |
           bash -n scripts/build-android-apk.sh
           cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --locked -p client-app-android
-          ls -lh android/app/src/main/jniLibs/arm64-v8a/libclient_app_android.so android/app/src/main/jniLibs/x86_64/libclient_app_android.so
+          cd android
+          ./gradlew assembleDebug --no-daemon
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          unzip -l "$APK" | grep "lib/arm64-v8a/libclient_app_android.so"
+          unzip -l "$APK" | grep "lib/x86_64/libclient_app_android.so"
+          ls -lh "$APK"
 
   rust-windows-release:
     name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)

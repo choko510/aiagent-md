@@ -1,7 +1,7 @@
 {
   "campaign": "rust-first-mobile-productization",
   "repository": "choko510/aiagent-md",
-  "updated_at": "2026-12-08T14:04:00+09:00",
+  "updated_at": "2026-12-08T16:04:00+09:00",
   "baseline": {
     "main_sha": "9665cdcc4337afbf6ab425970a7fbdc2769b0282",
     "main_schema_version": 52,
@@ -109,6 +109,30 @@
         ".github/workflows/rust-mobile-client-ci.yml",
         "docs/08-interfaces/rust-mobile-progress/r5.md",
         "docs/08-interfaces/rust-mobile-progress/evidence/r5-bench.json"
+      ]
+    },
+    "R6": {
+      "branch": "integration/rust-mobile-r5-final",
+      "pr_number": 168,
+      "base_sha": "ac3be3628c904c9610f90879637fb1f7a1f6b6c1",
+      "status": "PASS",
+      "subagents": {
+        "R6-A": {
+          "branch": "feat/rust-mobile-r6-a-runtime",
+          "sha": "77ae616d57a3a5c9b1794b785183e7af121b4490"
+        },
+        "R6-B": {
+          "branch": "feat/rust-mobile-r6-b-web-live",
+          "sha": "2ebe8e1cd77f81ef7a28d902f24e16619a58a29f"
+        },
+        "R6-C": {
+          "branch": "feat/rust-mobile-r6-c-mobile-live",
+          "sha": "371bf891d7ad2a5eff3630783ac94985160d9d37"
+        }
+      },
+      "evidence": [
+        "docs/08-interfaces/rust-mobile-progress/r6.md",
+        "docs/08-interfaces/rust-mobile-progress/evidence/r6-chromium-e2e-perf.json"
       ]
     }
   },
