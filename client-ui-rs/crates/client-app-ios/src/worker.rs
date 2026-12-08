@@ -11,6 +11,13 @@
 //! - On non-iOS hosts with `allow-loopback-http` enabled for `http://127.0.0.1` integration tests,
 //!   a background `client_transport::ProductClient` worker thread is also available.
 
+use crate::routes::{
+    ROUTE_AUTH_SESSION, ROUTE_MODELS, ROUTE_MULTIMODAL_UPLOADS, ROUTE_UI_CHATS, ROUTE_UI_SPACES,
+    ROUTE_UI_STUDIO_ROLLBACK, ROUTE_UI_STUDIO_STATE, SessionInstanceId, TransportIdentityEnvelope,
+    TransportInstanceId, route_approval_decision, route_artifact_download,
+    route_multimodal_upload_chunk, route_multimodal_upload_complete, route_ui_activity,
+    route_ui_channel_messages, route_ui_channel_stream, route_ui_space_channels,
+};
 use client_core::{
     ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalSettleResult, AuthMode,
     Capabilities, ChannelSummary, ChatMessage, DeliveryStatus, KeysetPageInfo, MessageRole,
@@ -24,6 +31,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum automatic retry attempts for transient 429 / 5xx responses on retryable requests.
 pub const MAX_RETRY_ATTEMPTS: u32 = 3;
+
+/// Maximum supported attachment upload size on iOS (25 MiB).
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Default per-chunk upload size (1 MiB) so no single FFI or HTTP chunk approaches the 4 MiB cap.
+pub const DEFAULT_ATTACHMENT_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Hard upper bound per chunk upload (2 MiB).
+pub const MAX_ATTACHMENT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Computes bounded exponential backoff delay in milliseconds (500ms * 2^attempt, capped at 30s),
 /// honoring numeric `Retry-After` seconds when provided by the server.
@@ -70,6 +86,7 @@ pub struct IosTransportRequest {
     pub request_id: String,
     pub generation: u64,
     pub session_epoch: u64,
+    pub identity: TransportIdentityEnvelope,
     pub method: String,
     pub url: String,
     pub headers: BTreeMap<String, String>,
@@ -77,6 +94,15 @@ pub struct IosTransportRequest {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
+    /// Optional local file path for streaming chunked attachment uploads without Base64 JSON blowup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_file_path: Option<String>,
+    /// Byte offset inside `upload_file_path` for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_file_offset: Option<u64>,
+    /// Exact byte length to read from `upload_file_path` for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_file_length: Option<u64>,
     pub is_sse: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
@@ -90,6 +116,7 @@ pub struct IosPollTransportRequestsResponse {
     pub generation: u64,
     pub session_epoch: u64,
     pub cancelled_before_generation: u64,
+    pub identity: TransportIdentityEnvelope,
     pub requests: Vec<IosTransportRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -103,6 +130,8 @@ pub struct IosTransportResponse {
     pub generation: u64,
     #[serde(default)]
     pub session_epoch: Option<u64>,
+    #[serde(default)]
+    pub identity: Option<TransportIdentityEnvelope>,
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
@@ -120,6 +149,8 @@ pub struct IosSseChunk {
     pub generation: u64,
     #[serde(default)]
     pub session_epoch: Option<u64>,
+    #[serde(default)]
+    pub identity: Option<TransportIdentityEnvelope>,
     #[serde(default)]
     pub chunk: Option<String>,
     #[serde(default)]
@@ -187,6 +218,16 @@ pub enum IosWorkerCommand {
         idempotency_key: String,
         logical_op_id: String,
     },
+    CreatePersonalChatAndSendMessage {
+        session_epoch: u64,
+        chat_id: String,
+        channel_id: String,
+        content: String,
+        model: Option<String>,
+        artifact_ids: Vec<String>,
+        idempotency_key: String,
+        logical_op_id: String,
+    },
     UploadAttachment {
         session_epoch: u64,
         local_id: String,
@@ -195,6 +236,22 @@ pub enum IosWorkerCommand {
         byte_length: u64,
         content_base64: String,
         sha256: String,
+    },
+    StartChunkedAttachmentUpload {
+        session_epoch: u64,
+        local_id: String,
+        filename: String,
+        mime_type: String,
+        byte_length: u64,
+        sha256: String,
+        file_path: String,
+        chunk_size: usize,
+        chunk_sha256s: Vec<String>,
+        idempotency_key: String,
+    },
+    RollbackStudioToLkg {
+        session_epoch: u64,
+        release_id: Option<String>,
     },
     DownloadArtifact {
         session_epoch: u64,
@@ -295,6 +352,17 @@ pub enum IosWorkerEvent {
         reason: String,
         outcome_unknown: bool,
     },
+    PersonalChatCreated {
+        session_epoch: u64,
+        chat: PersonalChatSummary,
+    },
+    AttachmentUploadProgress {
+        session_epoch: u64,
+        local_id: String,
+        upload_id: String,
+        uploaded_bytes: u64,
+        total_bytes: u64,
+    },
     AttachmentUploaded {
         session_epoch: u64,
         local_id: String,
@@ -357,6 +425,21 @@ pub enum IosWorkerEvent {
 // ============================================================================
 
 #[derive(Debug, Clone)]
+enum UploadPayloadSource {
+    InlineBase64 {
+        content_base64: String,
+        sha256: String,
+        byte_length: u64,
+    },
+    ChunkedFile {
+        file_path: String,
+        byte_length: u64,
+        chunk_size: usize,
+        chunk_sha256s: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum PendingOpKind {
     LoginWithToken,
     VerifySession,
@@ -369,9 +452,17 @@ enum PendingOpKind {
     LoadActivity,
     LoadModels,
     LoadStudioState,
+    RollbackStudioToLkg,
     FetchMessages {
         channel_id: String,
         preserve_older: bool,
+    },
+    CreatePersonalChatAndSendMessage {
+        content: String,
+        model: Option<String>,
+        artifact_ids: Vec<String>,
+        idempotency_key: String,
+        logical_op_id: String,
     },
     SendMessage {
         channel_id: String,
@@ -379,12 +470,18 @@ enum PendingOpKind {
     },
     UploadAttachmentInit {
         local_id: String,
-        content_base64: String,
-        sha256: String,
+        source: UploadPayloadSource,
+        idempotency_key: String,
     },
     UploadAttachmentChunk {
         local_id: String,
         upload_id: String,
+        chunk_index: usize,
+        total_chunks: usize,
+        uploaded_bytes_after_chunk: u64,
+        total_bytes: u64,
+        source: UploadPayloadSource,
+        idempotency_key: String,
     },
     UploadAttachmentComplete {
         local_id: String,
@@ -413,7 +510,9 @@ impl PendingOpKind {
             Self::LoadActivity => "load_activity",
             Self::LoadModels => "load_models",
             Self::LoadStudioState => "load_studio_state",
+            Self::RollbackStudioToLkg => "rollback_studio_to_lkg",
             Self::FetchMessages { .. } => "fetch_messages",
+            Self::CreatePersonalChatAndSendMessage { .. } => "create_personal_chat_and_send",
             Self::SendMessage { .. } => "send_message",
             Self::UploadAttachmentInit { .. } => "upload_init",
             Self::UploadAttachmentChunk { .. } => "upload_chunk",
@@ -446,6 +545,7 @@ impl PendingOpKind {
 struct InFlightRequest {
     generation: u64,
     session_epoch: u64,
+    identity: TransportIdentityEnvelope,
     attempt: u32,
     kind: PendingOpKind,
     method: String,
@@ -453,12 +553,16 @@ struct InFlightRequest {
     extra_headers: BTreeMap<String, String>,
     body: Option<String>,
     body_base64: Option<String>,
+    upload_file_path: Option<String>,
+    upload_file_offset: Option<u64>,
+    upload_file_length: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 struct ActiveSseStream {
     generation: u64,
     session_epoch: u64,
+    identity: TransportIdentityEnvelope,
     channel_id: String,
     revocation_epoch: u64,
     last_event_id: Option<String>,
@@ -472,6 +576,7 @@ impl ActiveSseStream {
     fn new(
         generation: u64,
         session_epoch: u64,
+        identity: TransportIdentityEnvelope,
         channel_id: String,
         revocation_epoch: u64,
         last_event_id: Option<String>,
@@ -479,6 +584,7 @@ impl ActiveSseStream {
         Self {
             generation,
             session_epoch,
+            identity,
             channel_id,
             revocation_epoch,
             last_event_id,
@@ -527,7 +633,12 @@ impl ActiveSseStream {
                 "id" => self.cur_id = Some(value.to_owned()),
                 "event" => self.cur_event = Some(value.to_owned()),
                 "data" => self.cur_data_lines.push(value.to_owned()),
-                _ => {}
+                "retry" => {
+                    // Server reconnect hint; reconnect policy is governed by Rust backoff state.
+                }
+                other => {
+                    let _ = other;
+                }
             }
         }
 
@@ -739,8 +850,34 @@ struct WireUploadCompleteResponseDto {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireModelDto {
-    id: String,
+struct WirePersonalChatEnvelopeDto {
+    chat: WirePersonalChatDto,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireModelEntryDto {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+impl WireModelEntryDto {
+    fn into_model_id(self) -> Option<String> {
+        self.model
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.id.filter(|s| !s.trim().is_empty()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireModelsResponseDto {
+    #[serde(default)]
+    models: Vec<WireModelEntryDto>,
+    #[serde(default)]
+    items: Vec<WireModelEntryDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -754,6 +891,8 @@ struct WireStudioStateDto {
 #[derive(Debug)]
 pub struct AppleUrlSessionTransportQueue {
     base_url: String,
+    session_instance_id: SessionInstanceId,
+    transport_instance_id: TransportInstanceId,
     next_request_seq: u64,
     generation: u64,
     cancelled_before_generation: u64,
@@ -777,8 +916,18 @@ impl Drop for AppleUrlSessionTransportQueue {
 impl AppleUrlSessionTransportQueue {
     #[must_use]
     pub fn new(base_url: String) -> Self {
+        Self::new_with_session_instance(base_url, SessionInstanceId::next())
+    }
+
+    #[must_use]
+    pub fn new_with_session_instance(
+        base_url: String,
+        session_instance_id: SessionInstanceId,
+    ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
+            session_instance_id,
+            transport_instance_id: TransportInstanceId::next(),
             next_request_seq: 1,
             generation: 1,
             cancelled_before_generation: 0,
@@ -792,6 +941,26 @@ impl AppleUrlSessionTransportQueue {
             sse_streams: HashMap::new(),
             events: VecDeque::new(),
         }
+    }
+
+    #[must_use]
+    pub fn identity_envelope(&self) -> TransportIdentityEnvelope {
+        TransportIdentityEnvelope::new(
+            self.session_instance_id,
+            self.transport_instance_id,
+            self.generation,
+            self.base_url.clone(),
+        )
+    }
+
+    #[must_use]
+    pub const fn session_instance_id(&self) -> SessionInstanceId {
+        self.session_instance_id
+    }
+
+    #[must_use]
+    pub const fn transport_instance_id(&self) -> TransportInstanceId {
+        self.transport_instance_id
     }
 
     pub fn generation(&self) -> u64 {
@@ -885,18 +1054,52 @@ impl AppleUrlSessionTransportQueue {
         attempt: u32,
         retry_after_ms: Option<u64>,
     ) {
+        self.enqueue_http_with_file_slice(
+            session_epoch,
+            method,
+            endpoint,
+            extra_headers,
+            body,
+            body_base64,
+            None,
+            None,
+            None,
+            kind,
+            attempt,
+            retry_after_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_http_with_file_slice(
+        &mut self,
+        session_epoch: u64,
+        method: &str,
+        endpoint: String,
+        extra_headers: BTreeMap<String, String>,
+        body: Option<String>,
+        body_base64: Option<String>,
+        upload_file_path: Option<String>,
+        upload_file_offset: Option<u64>,
+        upload_file_length: Option<u64>,
+        kind: PendingOpKind,
+        attempt: u32,
+        retry_after_ms: Option<u64>,
+    ) {
         let seq = self.next_request_seq;
         self.next_request_seq = self.next_request_seq.saturating_add(1);
         let request_id = format!("ios-req-{seq}");
         let url = format!("{}{}", self.base_url, endpoint);
         let headers = self.build_headers(method, &extra_headers, body.is_some());
         let generation = self.generation;
+        let identity = self.identity_envelope();
 
         self.in_flight.insert(
             request_id.clone(),
             InFlightRequest {
                 generation,
                 session_epoch,
+                identity: identity.clone(),
                 attempt,
                 kind,
                 method: method.to_owned(),
@@ -904,17 +1107,24 @@ impl AppleUrlSessionTransportQueue {
                 extra_headers,
                 body: body.clone(),
                 body_base64: body_base64.clone(),
+                upload_file_path: upload_file_path.clone(),
+                upload_file_offset,
+                upload_file_length,
             },
         );
         self.outbound_queue.push_back(IosTransportRequest {
             request_id,
             generation,
             session_epoch,
+            identity,
             method: method.to_owned(),
             url,
             headers,
             body,
             body_base64,
+            upload_file_path,
+            upload_file_offset,
+            upload_file_length,
             is_sse: false,
             retry_after_ms,
         });
@@ -936,7 +1146,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "POST",
-                    "/v1/auth/session".to_owned(),
+                    ROUTE_AUTH_SESSION.to_owned(),
                     BTreeMap::new(),
                     Some(body),
                     None,
@@ -960,7 +1170,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "GET",
-                    "/v1/auth/session".to_owned(),
+                    ROUTE_AUTH_SESSION.to_owned(),
                     BTreeMap::new(),
                     None,
                     None,
@@ -976,7 +1186,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "GET",
-                    "/v1/ui/spaces".to_owned(),
+                    ROUTE_UI_SPACES.to_owned(),
                     BTreeMap::new(),
                     None,
                     None,
@@ -987,7 +1197,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "GET",
-                    "/v1/ui/chats".to_owned(),
+                    ROUTE_UI_CHATS.to_owned(),
                     BTreeMap::new(),
                     None,
                     None,
@@ -998,7 +1208,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "GET",
-                    "/v1/ui/activity?filter=all&limit=100".to_owned(),
+                    route_ui_activity("all", 100),
                     BTreeMap::new(),
                     None,
                     None,
@@ -1009,7 +1219,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "GET",
-                    "/v1/ui/models".to_owned(),
+                    ROUTE_MODELS.to_owned(),
                     BTreeMap::new(),
                     None,
                     None,
@@ -1020,7 +1230,7 @@ impl AppleUrlSessionTransportQueue {
                 self.enqueue_http(
                     session_epoch,
                     "GET",
-                    "/v1/ui/studio/state".to_owned(),
+                    ROUTE_UI_STUDIO_STATE.to_owned(),
                     BTreeMap::new(),
                     None,
                     None,
@@ -1036,7 +1246,7 @@ impl AppleUrlSessionTransportQueue {
                 if self.logged_out {
                     return;
                 }
-                let endpoint = format!("/v1/ui/spaces/{space_id}/channels");
+                let endpoint = route_ui_space_channels(&space_id);
                 self.enqueue_http(
                     session_epoch,
                     "GET",
@@ -1066,7 +1276,8 @@ impl AppleUrlSessionTransportQueue {
                 if let Some(a) = after {
                     params.push(format!("after={a}"));
                 }
-                let endpoint = format!("/v1/ui/channels/{channel_id}/messages?{}", params.join("&"));
+                let qs = params.join("&");
+                let endpoint = route_ui_channel_messages(&channel_id, Some(&qs));
                 self.enqueue_http(
                     session_epoch,
                     "GET",
@@ -1104,7 +1315,7 @@ impl AppleUrlSessionTransportQueue {
                     "dispatchTask": true,
                 })
                 .to_string();
-                let endpoint = format!("/v1/ui/channels/{channel_id}/messages");
+                let endpoint = route_ui_channel_messages(&channel_id, None);
                 self.enqueue_http(
                     session_epoch,
                     "POST",
@@ -1114,6 +1325,46 @@ impl AppleUrlSessionTransportQueue {
                     None,
                     PendingOpKind::SendMessage {
                         channel_id,
+                        logical_op_id,
+                    },
+                    0,
+                    None,
+                );
+            }
+            IosWorkerCommand::CreatePersonalChatAndSendMessage {
+                session_epoch,
+                chat_id: _,
+                channel_id: _,
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
+            } => {
+                if self.logged_out {
+                    return;
+                }
+                let title: String = {
+                    let trimmed = content.trim();
+                    if trimmed.is_empty() {
+                        "New Chat".to_owned()
+                    } else {
+                        trimmed.chars().take(48).collect()
+                    }
+                };
+                let body = serde_json::json!({ "title": title }).to_string();
+                self.enqueue_http(
+                    session_epoch,
+                    "POST",
+                    ROUTE_UI_CHATS.to_owned(),
+                    BTreeMap::new(),
+                    Some(body),
+                    None,
+                    PendingOpKind::CreatePersonalChatAndSendMessage {
+                        content,
+                        model,
+                        artifact_ids,
+                        idempotency_key,
                         logical_op_id,
                     },
                     0,
@@ -1132,25 +1383,101 @@ impl AppleUrlSessionTransportQueue {
                 if self.logged_out {
                     return;
                 }
+                let idempotency_key = format!("ios-upload-{local_id}");
+                let mut extra = BTreeMap::new();
+                extra.insert("Idempotency-Key".to_owned(), idempotency_key.clone());
                 let body = serde_json::json!({
                     "fileName": filename,
+                    "declaredMediaType": mime_type,
                     "mediaType": mime_type,
                     "byteLength": byte_length,
                     "sha256": sha256,
+                    "idempotencyKey": idempotency_key,
                 })
                 .to_string();
                 self.enqueue_http(
                     session_epoch,
                     "POST",
-                    "/v1/multimodal/uploads".to_owned(),
-                    BTreeMap::new(),
+                    ROUTE_MULTIMODAL_UPLOADS.to_owned(),
+                    extra,
                     Some(body),
                     None,
                     PendingOpKind::UploadAttachmentInit {
                         local_id,
-                        content_base64,
-                        sha256,
+                        source: UploadPayloadSource::InlineBase64 {
+                            content_base64,
+                            sha256,
+                            byte_length,
+                        },
+                        idempotency_key,
                     },
+                    0,
+                    None,
+                );
+            }
+            IosWorkerCommand::StartChunkedAttachmentUpload {
+                session_epoch,
+                local_id,
+                filename,
+                mime_type,
+                byte_length,
+                sha256,
+                file_path,
+                chunk_size,
+                chunk_sha256s,
+                idempotency_key,
+            } => {
+                if self.logged_out {
+                    return;
+                }
+                let mut extra = BTreeMap::new();
+                extra.insert("Idempotency-Key".to_owned(), idempotency_key.clone());
+                let body = serde_json::json!({
+                    "fileName": filename,
+                    "declaredMediaType": mime_type,
+                    "mediaType": mime_type,
+                    "byteLength": byte_length,
+                    "sha256": sha256,
+                    "idempotencyKey": idempotency_key,
+                })
+                .to_string();
+                self.enqueue_http(
+                    session_epoch,
+                    "POST",
+                    ROUTE_MULTIMODAL_UPLOADS.to_owned(),
+                    extra,
+                    Some(body),
+                    None,
+                    PendingOpKind::UploadAttachmentInit {
+                        local_id,
+                        source: UploadPayloadSource::ChunkedFile {
+                            file_path,
+                            byte_length,
+                            chunk_size,
+                            chunk_sha256s,
+                        },
+                        idempotency_key,
+                    },
+                    0,
+                    None,
+                );
+            }
+            IosWorkerCommand::RollbackStudioToLkg {
+                session_epoch,
+                release_id,
+            } => {
+                if self.logged_out {
+                    return;
+                }
+                let body = serde_json::json!({ "releaseId": release_id }).to_string();
+                self.enqueue_http(
+                    session_epoch,
+                    "POST",
+                    ROUTE_UI_STUDIO_ROLLBACK.to_owned(),
+                    BTreeMap::new(),
+                    Some(body),
+                    None,
+                    PendingOpKind::RollbackStudioToLkg,
                     0,
                     None,
                 );
@@ -1162,7 +1489,7 @@ impl AppleUrlSessionTransportQueue {
                 if self.logged_out {
                     return;
                 }
-                let endpoint = format!("/v1/artifacts/generated/{artifact_id}/download");
+                let endpoint = route_artifact_download(&artifact_id);
                 self.enqueue_http(
                     session_epoch,
                     "GET",
@@ -1200,7 +1527,7 @@ impl AppleUrlSessionTransportQueue {
                     "idempotencyKey": idempotency_key,
                 })
                 .to_string();
-                let endpoint = format!("/v1/approvals/{approval_id}/decision");
+                let endpoint = route_approval_decision(&approval_id);
                 self.enqueue_http(
                     session_epoch,
                     "POST",
@@ -1239,13 +1566,16 @@ impl AppleUrlSessionTransportQueue {
                     extra.insert("Last-Event-ID".to_owned(), cursor.clone());
                 }
                 let headers = self.build_headers("GET", &extra, false);
-                let url = format!("{}/v1/ui/channels/{channel_id}/stream", self.base_url);
+                let endpoint = route_ui_channel_stream(&channel_id, None);
+                let url = format!("{}{}", self.base_url, endpoint);
                 let generation = self.generation;
+                let identity = self.identity_envelope();
                 self.sse_streams.insert(
                     request_id.clone(),
                     ActiveSseStream::new(
                         generation,
                         session_epoch,
+                        identity.clone(),
                         channel_id,
                         revocation_epoch,
                         last_event_id,
@@ -1255,11 +1585,15 @@ impl AppleUrlSessionTransportQueue {
                     request_id,
                     generation,
                     session_epoch,
+                    identity,
                     method: "GET".to_owned(),
                     url,
                     headers,
                     body: None,
                     body_base64: None,
+                    upload_file_path: None,
+                    upload_file_offset: None,
+                    upload_file_length: None,
                     is_sse: true,
                     retry_after_ms: None,
                 });
@@ -1276,29 +1610,38 @@ impl AppleUrlSessionTransportQueue {
                 self.next_request_seq = self.next_request_seq.saturating_add(1);
                 let request_id = format!("ios-req-{seq}");
                 let generation = self.generation;
+                let identity = self.identity_envelope();
                 self.in_flight.insert(
                     request_id.clone(),
                     InFlightRequest {
                         generation,
                         session_epoch,
+                        identity: identity.clone(),
                         attempt: 0,
                         kind: PendingOpKind::Logout,
                         method: "DELETE".to_owned(),
-                        endpoint: "/v1/auth/session".to_owned(),
+                        endpoint: ROUTE_AUTH_SESSION.to_owned(),
                         extra_headers: BTreeMap::new(),
                         body: None,
                         body_base64: None,
+                        upload_file_path: None,
+                        upload_file_offset: None,
+                        upload_file_length: None,
                     },
                 );
                 self.outbound_queue.push_back(IosTransportRequest {
                     request_id,
                     generation,
                     session_epoch,
+                    identity,
                     method: "DELETE".to_owned(),
-                    url: format!("{}/v1/auth/session", self.base_url),
+                    url: format!("{}{}", self.base_url, ROUTE_AUTH_SESSION),
                     headers: logout_headers,
                     body: None,
                     body_base64: None,
+                    upload_file_path: None,
+                    upload_file_offset: None,
+                    upload_file_length: None,
                     is_sse: false,
                     retry_after_ms: None,
                 });
@@ -1314,6 +1657,7 @@ impl AppleUrlSessionTransportQueue {
             generation: self.generation,
             session_epoch: self.current_session_epoch,
             cancelled_before_generation: self.cancelled_before_generation,
+            identity: self.identity_envelope(),
             requests,
             error: None,
         }
@@ -1342,10 +1686,11 @@ impl AppleUrlSessionTransportQueue {
 
     fn emit_auth_session(&mut self, session_epoch: u64, dto: WireAuthSessionDto) {
         if !dto.authenticated {
-            self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                session_epoch,
-                reason: "server_reported_unauthenticated".to_owned(),
-            });
+            self.events
+                .push_back(IosWorkerEvent::SessionVerificationFailed {
+                    session_epoch,
+                    reason: "server_reported_unauthenticated".to_owned(),
+                });
             return;
         }
         if let Some(ref csrf) = dto.csrf_token
@@ -1355,8 +1700,7 @@ impl AppleUrlSessionTransportQueue {
         }
         let auth_mode = match dto.auth_mode.as_deref() {
             Some(m)
-                if m.eq_ignore_ascii_case("session_cookie")
-                    || m.eq_ignore_ascii_case("cookie") =>
+                if m.eq_ignore_ascii_case("session_cookie") || m.eq_ignore_ascii_case("cookie") =>
             {
                 AuthMode::SessionCookie
             }
@@ -1392,6 +1736,22 @@ impl AppleUrlSessionTransportQueue {
 
     /// Processes a raw HTTP response delivered by Swift `URLSession`.
     pub fn submit_response(&mut self, resp: IosTransportResponse) -> IosTransportSubmitResult {
+        if let Some(ref incoming_identity) = resp.identity
+            && self
+                .identity_envelope()
+                .verify_match(incoming_identity)
+                .is_err()
+        {
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
         if resp.generation < self.cancelled_before_generation {
             return IosTransportSubmitResult {
                 ok: true,
@@ -1413,6 +1773,19 @@ impl AppleUrlSessionTransportQueue {
                 error: None,
             };
         };
+
+        if let Some(ref incoming_identity) = resp.identity
+            && entry.identity.verify_match(incoming_identity).is_err()
+        {
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
 
         if entry.generation != resp.generation
             || entry.generation < self.cancelled_before_generation
@@ -1475,12 +1848,14 @@ impl AppleUrlSessionTransportQueue {
         {
             match entry.kind {
                 PendingOpKind::LoginWithToken | PendingOpKind::VerifySession => {
-                    self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                        session_epoch: entry.session_epoch,
-                        reason: err_msg,
-                    });
+                    self.events
+                        .push_back(IosWorkerEvent::SessionVerificationFailed {
+                            session_epoch: entry.session_epoch,
+                            reason: err_msg,
+                        });
                 }
-                PendingOpKind::SendMessage { logical_op_id, .. } => {
+                PendingOpKind::SendMessage { logical_op_id, .. }
+                | PendingOpKind::CreatePersonalChatAndSendMessage { logical_op_id, .. } => {
                     self.events.push_back(IosWorkerEvent::MessageSendFailed {
                         session_epoch: entry.session_epoch,
                         logical_op_id,
@@ -1505,11 +1880,12 @@ impl AppleUrlSessionTransportQueue {
                 PendingOpKind::UploadAttachmentInit { local_id, .. }
                 | PendingOpKind::UploadAttachmentChunk { local_id, .. }
                 | PendingOpKind::UploadAttachmentComplete { local_id, .. } => {
-                    self.events.push_back(IosWorkerEvent::AttachmentUploadFailed {
-                        session_epoch: entry.session_epoch,
-                        local_id,
-                        reason: err_msg,
-                    });
+                    self.events
+                        .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                            session_epoch: entry.session_epoch,
+                            local_id,
+                            reason: err_msg,
+                        });
                 }
                 other => {
                     self.events.push_back(IosWorkerEvent::TransportError {
@@ -1532,10 +1908,11 @@ impl AppleUrlSessionTransportQueue {
         // Handle 401 Unauthorized / 403 Forbidden: fail closed, cancel SSE, require reauth.
         if resp.status == 401 || resp.status == 403 {
             self.cancel_sse_streams();
-            self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                session_epoch: entry.session_epoch,
-                reason: format!("http_status_{}", resp.status),
-            });
+            self.events
+                .push_back(IosWorkerEvent::SessionVerificationFailed {
+                    session_epoch: entry.session_epoch,
+                    reason: format!("http_status_{}", resp.status),
+                });
             return IosTransportSubmitResult {
                 ok: true,
                 ignored_stale: false,
@@ -1553,13 +1930,16 @@ impl AppleUrlSessionTransportQueue {
                 let delay_ms = compute_backoff_ms(entry.attempt, retry_after);
                 let next_attempt = entry.attempt.saturating_add(1);
                 let op_label = entry.kind.label().to_owned();
-                self.enqueue_http(
+                self.enqueue_http_with_file_slice(
                     entry.session_epoch,
                     &entry.method,
                     entry.endpoint,
                     entry.extra_headers,
                     entry.body,
                     entry.body_base64,
+                    entry.upload_file_path,
+                    entry.upload_file_offset,
+                    entry.upload_file_length,
                     entry.kind,
                     next_attempt,
                     Some(delay_ms),
@@ -1617,10 +1997,11 @@ impl AppleUrlSessionTransportQueue {
                 match serde_json::from_str::<WireAuthSessionDto>(body_str) {
                     Ok(dto) => self.emit_auth_session(entry.session_epoch, dto),
                     Err(err) => {
-                        self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                            session_epoch: entry.session_epoch,
-                            reason: format!("invalid_auth_json: {err}"),
-                        });
+                        self.events
+                            .push_back(IosWorkerEvent::SessionVerificationFailed {
+                                session_epoch: entry.session_epoch,
+                                reason: format!("invalid_auth_json: {err}"),
+                            });
                     }
                 }
             }
@@ -1628,10 +2009,11 @@ impl AppleUrlSessionTransportQueue {
                 match serde_json::from_str::<WireAuthSessionDto>(body_str) {
                     Ok(dto) => self.emit_auth_session(entry.session_epoch, dto),
                     Err(err) => {
-                        self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                            session_epoch: entry.session_epoch,
-                            reason: format!("invalid_auth_json: {err}"),
-                        });
+                        self.events
+                            .push_back(IosWorkerEvent::SessionVerificationFailed {
+                                session_epoch: entry.session_epoch,
+                                reason: format!("invalid_auth_json: {err}"),
+                            });
                     }
                 }
             }
@@ -1655,7 +2037,7 @@ impl AppleUrlSessionTransportQueue {
                             spaces,
                         });
                         for space_id in space_ids {
-                            let endpoint = format!("/v1/ui/spaces/{space_id}/channels");
+                            let endpoint = route_ui_space_channels(&space_id);
                             self.enqueue_http(
                                 entry.session_epoch,
                                 "GET",
@@ -1714,7 +2096,9 @@ impl AppleUrlSessionTransportQueue {
                 }
             }
             PendingOpKind::LoadChats => {
-                if let Ok(env) = serde_json::from_str::<WireItemsEnvelope<WirePersonalChatDto>>(body_str) {
+                if let Ok(env) =
+                    serde_json::from_str::<WireItemsEnvelope<WirePersonalChatDto>>(body_str)
+                {
                     let chats = env
                         .items
                         .into_iter()
@@ -1748,14 +2132,13 @@ impl AppleUrlSessionTransportQueue {
                             channel_id: item.channel_id,
                         })
                         .collect();
-                    let badge_counts = act.badge_counts.map_or_else(
-                        ActivityBadgeCounts::default,
-                        |b| ActivityBadgeCounts {
-                            pending_approvals: b.pending_approvals,
-                            running_runs: b.running_runs,
-                            active_watches: b.active_watches,
-                        },
-                    );
+                    let badge_counts =
+                        act.badge_counts
+                            .map_or_else(ActivityBadgeCounts::default, |b| ActivityBadgeCounts {
+                                pending_approvals: b.pending_approvals,
+                                running_runs: b.running_runs,
+                                active_watches: b.active_watches,
+                            });
                     self.events.push_back(IosWorkerEvent::ActivityLoaded {
                         session_epoch: entry.session_epoch,
                         items,
@@ -1764,15 +2147,23 @@ impl AppleUrlSessionTransportQueue {
                 }
             }
             PendingOpKind::LoadModels => {
-                if let Ok(env) = serde_json::from_str::<WireItemsEnvelope<WireModelDto>>(body_str) {
-                    let models = env.items.into_iter().map(|m| m.id).collect();
+                if let Ok(env) = serde_json::from_str::<WireModelsResponseDto>(body_str) {
+                    let raw_list = if !env.models.is_empty() {
+                        env.models
+                    } else {
+                        env.items
+                    };
+                    let models: Vec<String> = raw_list
+                        .into_iter()
+                        .filter_map(WireModelEntryDto::into_model_id)
+                        .collect();
                     self.events.push_back(IosWorkerEvent::ModelsLoaded {
                         session_epoch: entry.session_epoch,
                         models,
                     });
                 }
             }
-            PendingOpKind::LoadStudioState => {
+            PendingOpKind::LoadStudioState | PendingOpKind::RollbackStudioToLkg => {
                 if let Ok(dto) = serde_json::from_str::<WireStudioStateDto>(body_str) {
                     self.events.push_back(IosWorkerEvent::StudioStateLoaded {
                         session_epoch: entry.session_epoch,
@@ -1783,41 +2174,99 @@ impl AppleUrlSessionTransportQueue {
             PendingOpKind::FetchMessages {
                 channel_id,
                 preserve_older,
+            } => match serde_json::from_str::<WireMessagesPageDto>(body_str) {
+                Ok(page) => {
+                    let items = page
+                        .items
+                        .into_iter()
+                        .map(WireMessageDto::into_chat_message)
+                        .collect();
+                    let pi = page.page_info;
+                    let page_info = KeysetPageInfo {
+                        limit: pi.as_ref().map_or(50, |p| p.limit),
+                        has_more_before: pi.as_ref().is_some_and(|p| p.has_more_older),
+                        has_more_after: pi.as_ref().is_some_and(|p| p.has_more_newer),
+                        oldest_cursor: pi.as_ref().and_then(|p| p.oldest_cursor.clone()),
+                        newest_cursor: pi.as_ref().and_then(|p| p.newest_cursor.clone()),
+                        next_before_cursor: pi.as_ref().and_then(|p| p.next_before_cursor.clone()),
+                        next_after_cursor: pi.as_ref().and_then(|p| p.next_after_cursor.clone()),
+                    };
+                    self.events.push_back(IosWorkerEvent::MessagesLoaded {
+                        session_epoch: entry.session_epoch,
+                        channel_id,
+                        items,
+                        page_info,
+                        preserve_older,
+                    });
+                }
+                Err(err) => {
+                    self.events.push_back(IosWorkerEvent::TransportError {
+                        session_epoch: entry.session_epoch,
+                        operation: "fetch_messages".to_owned(),
+                        message: format!("invalid_messages_json: {err}"),
+                    });
+                }
+            },
+            PendingOpKind::CreatePersonalChatAndSendMessage {
+                content,
+                model,
+                artifact_ids,
+                idempotency_key,
+                logical_op_id,
             } => {
-                match serde_json::from_str::<WireMessagesPageDto>(body_str) {
-                    Ok(page) => {
-                        let items = page
-                            .items
-                            .into_iter()
-                            .map(WireMessageDto::into_chat_message)
-                            .collect();
-                        let pi = page.page_info;
-                        let page_info = KeysetPageInfo {
-                            limit: pi.as_ref().map_or(50, |p| p.limit),
-                            has_more_before: pi.as_ref().is_some_and(|p| p.has_more_older),
-                            has_more_after: pi.as_ref().is_some_and(|p| p.has_more_newer),
-                            oldest_cursor: pi.as_ref().and_then(|p| p.oldest_cursor.clone()),
-                            newest_cursor: pi.as_ref().and_then(|p| p.newest_cursor.clone()),
-                            next_before_cursor: pi
-                                .as_ref()
-                                .and_then(|p| p.next_before_cursor.clone()),
-                            next_after_cursor: pi
-                                .as_ref()
-                                .and_then(|p| p.next_after_cursor.clone()),
+                let parsed_chat = serde_json::from_str::<WirePersonalChatEnvelopeDto>(body_str)
+                    .map(|env| env.chat)
+                    .or_else(|_| serde_json::from_str::<WirePersonalChatDto>(body_str));
+                match parsed_chat {
+                    Ok(chat_dto) => {
+                        let real_channel_id = chat_dto
+                            .default_channel_id
+                            .clone()
+                            .unwrap_or_else(|| chat_dto.id.clone());
+                        let summary = PersonalChatSummary {
+                            chat_id: chat_dto.id,
+                            channel_id: real_channel_id.clone(),
+                            title: chat_dto.title,
+                            pinned: chat_dto.pinned,
+                            archived: chat_dto.archived,
+                            updated_at: chat_dto.updated_at.unwrap_or_default(),
                         };
-                        self.events.push_back(IosWorkerEvent::MessagesLoaded {
+                        self.events.push_back(IosWorkerEvent::PersonalChatCreated {
                             session_epoch: entry.session_epoch,
-                            channel_id,
-                            items,
-                            page_info,
-                            preserve_older,
+                            chat: summary,
                         });
+                        let mut extra = BTreeMap::new();
+                        extra.insert("Idempotency-Key".to_owned(), idempotency_key.clone());
+                        let body = serde_json::json!({
+                            "content": content,
+                            "model": model,
+                            "artifactIds": artifact_ids,
+                            "idempotencyKey": idempotency_key,
+                            "dispatchTask": true,
+                        })
+                        .to_string();
+                        let endpoint = route_ui_channel_messages(&real_channel_id, None);
+                        self.enqueue_http(
+                            entry.session_epoch,
+                            "POST",
+                            endpoint,
+                            extra,
+                            Some(body),
+                            None,
+                            PendingOpKind::SendMessage {
+                                channel_id: real_channel_id,
+                                logical_op_id,
+                            },
+                            0,
+                            None,
+                        );
                     }
                     Err(err) => {
-                        self.events.push_back(IosWorkerEvent::TransportError {
+                        self.events.push_back(IosWorkerEvent::MessageSendFailed {
                             session_epoch: entry.session_epoch,
-                            operation: "fetch_messages".to_owned(),
-                            message: format!("invalid_messages_json: {err}"),
+                            logical_op_id,
+                            reason: format!("invalid_create_chat_json: {err}"),
+                            outcome_unknown: false,
                         });
                     }
                 }
@@ -1825,106 +2274,224 @@ impl AppleUrlSessionTransportQueue {
             PendingOpKind::SendMessage {
                 channel_id,
                 logical_op_id,
-            } => {
-                match serde_json::from_str::<WireSendMessageResponseDto>(body_str) {
-                    Ok(dto) => {
-                        self.events.push_back(IosWorkerEvent::MessageSent {
-                            session_epoch: entry.session_epoch,
-                            channel_id,
-                            logical_op_id,
-                            message: Box::new(dto.message.into_chat_message()),
-                        });
-                    }
-                    Err(err) => {
-                        self.events.push_back(IosWorkerEvent::MessageSendFailed {
-                            session_epoch: entry.session_epoch,
-                            logical_op_id,
-                            reason: format!("invalid_message_json: {err}"),
-                            outcome_unknown: false,
-                        });
-                    }
+            } => match serde_json::from_str::<WireSendMessageResponseDto>(body_str) {
+                Ok(dto) => {
+                    self.events.push_back(IosWorkerEvent::MessageSent {
+                        session_epoch: entry.session_epoch,
+                        channel_id,
+                        logical_op_id,
+                        message: Box::new(dto.message.into_chat_message()),
+                    });
                 }
-            }
+                Err(err) => {
+                    self.events.push_back(IosWorkerEvent::MessageSendFailed {
+                        session_epoch: entry.session_epoch,
+                        logical_op_id,
+                        reason: format!("invalid_message_json: {err}"),
+                        outcome_unknown: false,
+                    });
+                }
+            },
             PendingOpKind::UploadAttachmentInit {
                 local_id,
-                content_base64,
-                sha256,
-            } => {
-                match serde_json::from_str::<WireUploadInitResponseDto>(body_str) {
-                    Ok(dto) => {
-                        let mut extra = BTreeMap::new();
-                        extra.insert("X-Chunk-Sha256".to_owned(), sha256);
-                        extra.insert(
-                            "Content-Type".to_owned(),
-                            "application/octet-stream".to_owned(),
-                        );
-                        let endpoint = format!("/v1/multimodal/uploads/{}/chunks/0", dto.upload_id);
-                        self.enqueue_http(
-                            entry.session_epoch,
-                            "PUT",
-                            endpoint,
-                            extra,
-                            None,
-                            Some(content_base64),
-                            PendingOpKind::UploadAttachmentChunk {
-                                local_id,
-                                upload_id: dto.upload_id,
-                            },
-                            0,
-                            None,
-                        );
+                source,
+                idempotency_key,
+            } => match serde_json::from_str::<WireUploadInitResponseDto>(body_str) {
+                Ok(dto) => {
+                    let upload_id = dto.upload_id;
+                    match &source {
+                        UploadPayloadSource::InlineBase64 {
+                            content_base64,
+                            sha256,
+                            byte_length,
+                        } => {
+                            let mut extra = BTreeMap::new();
+                            extra.insert("X-Chunk-Sha256".to_owned(), sha256.clone());
+                            extra.insert(
+                                "Content-Type".to_owned(),
+                                "application/octet-stream".to_owned(),
+                            );
+                            let endpoint = route_multimodal_upload_chunk(&upload_id, 0);
+                            let body_b64 = content_base64.clone();
+                            let total_bytes = *byte_length;
+                            self.enqueue_http(
+                                entry.session_epoch,
+                                "PUT",
+                                endpoint,
+                                extra,
+                                None,
+                                Some(body_b64),
+                                PendingOpKind::UploadAttachmentChunk {
+                                    local_id,
+                                    upload_id,
+                                    chunk_index: 0,
+                                    total_chunks: 1,
+                                    uploaded_bytes_after_chunk: total_bytes,
+                                    total_bytes,
+                                    source,
+                                    idempotency_key,
+                                },
+                                0,
+                                None,
+                            );
+                        }
+                        UploadPayloadSource::ChunkedFile {
+                            file_path,
+                            byte_length,
+                            chunk_size,
+                            chunk_sha256s,
+                        } => {
+                            let total_chunks = chunk_sha256s.len();
+                            let first_len = (*chunk_size as u64).min(*byte_length);
+                            let mut extra = BTreeMap::new();
+                            extra.insert("X-Chunk-Sha256".to_owned(), chunk_sha256s[0].clone());
+                            extra.insert(
+                                "Content-Type".to_owned(),
+                                "application/octet-stream".to_owned(),
+                            );
+                            let endpoint = route_multimodal_upload_chunk(&upload_id, 0);
+                            let path_clone = file_path.clone();
+                            let total_bytes = *byte_length;
+                            self.enqueue_http_with_file_slice(
+                                entry.session_epoch,
+                                "PUT",
+                                endpoint,
+                                extra,
+                                None,
+                                None,
+                                Some(path_clone),
+                                Some(0),
+                                Some(first_len),
+                                PendingOpKind::UploadAttachmentChunk {
+                                    local_id,
+                                    upload_id,
+                                    chunk_index: 0,
+                                    total_chunks,
+                                    uploaded_bytes_after_chunk: first_len,
+                                    total_bytes,
+                                    source,
+                                    idempotency_key,
+                                },
+                                0,
+                                None,
+                            );
+                        }
                     }
-                    Err(err) => {
-                        self.events.push_back(IosWorkerEvent::AttachmentUploadFailed {
+                }
+                Err(err) => {
+                    self.events
+                        .push_back(IosWorkerEvent::AttachmentUploadFailed {
                             session_epoch: entry.session_epoch,
                             local_id,
                             reason: format!("invalid_upload_init_json: {err}"),
                         });
-                    }
                 }
-            }
+            },
             PendingOpKind::UploadAttachmentChunk {
                 local_id,
                 upload_id,
+                chunk_index,
+                total_chunks,
+                uploaded_bytes_after_chunk,
+                total_bytes,
+                source,
+                idempotency_key,
             } => {
-                let endpoint = format!("/v1/multimodal/uploads/{upload_id}/complete");
-                self.enqueue_http(
-                    entry.session_epoch,
-                    "POST",
-                    endpoint,
-                    BTreeMap::new(),
-                    Some("{}".to_owned()),
-                    None,
-                    PendingOpKind::UploadAttachmentComplete {
-                        local_id,
-                        upload_id,
-                    },
-                    0,
-                    None,
-                );
+                self.events
+                    .push_back(IosWorkerEvent::AttachmentUploadProgress {
+                        session_epoch: entry.session_epoch,
+                        local_id: local_id.clone(),
+                        upload_id: upload_id.clone(),
+                        uploaded_bytes: uploaded_bytes_after_chunk,
+                        total_bytes,
+                    });
+                let next_index = chunk_index + 1;
+                if next_index < total_chunks
+                    && let UploadPayloadSource::ChunkedFile {
+                        ref file_path,
+                        byte_length,
+                        chunk_size,
+                        ref chunk_sha256s,
+                    } = source
+                {
+                    let offset = (next_index as u64).saturating_mul(chunk_size as u64);
+                    let remaining = byte_length.saturating_sub(offset);
+                    let next_len = (chunk_size as u64).min(remaining);
+                    let mut extra = BTreeMap::new();
+                    extra.insert(
+                        "X-Chunk-Sha256".to_owned(),
+                        chunk_sha256s[next_index].clone(),
+                    );
+                    extra.insert(
+                        "Content-Type".to_owned(),
+                        "application/octet-stream".to_owned(),
+                    );
+                    let endpoint = route_multimodal_upload_chunk(&upload_id, next_index);
+                    let path_clone = file_path.clone();
+                    self.enqueue_http_with_file_slice(
+                        entry.session_epoch,
+                        "PUT",
+                        endpoint,
+                        extra,
+                        None,
+                        None,
+                        Some(path_clone),
+                        Some(offset),
+                        Some(next_len),
+                        PendingOpKind::UploadAttachmentChunk {
+                            local_id,
+                            upload_id,
+                            chunk_index: next_index,
+                            total_chunks,
+                            uploaded_bytes_after_chunk: offset.saturating_add(next_len),
+                            total_bytes,
+                            source,
+                            idempotency_key,
+                        },
+                        0,
+                        None,
+                    );
+                } else {
+                    let endpoint = route_multimodal_upload_complete(&upload_id);
+                    let mut extra = BTreeMap::new();
+                    extra.insert("Idempotency-Key".to_owned(), idempotency_key);
+                    self.enqueue_http(
+                        entry.session_epoch,
+                        "POST",
+                        endpoint,
+                        extra,
+                        Some("{}".to_owned()),
+                        None,
+                        PendingOpKind::UploadAttachmentComplete {
+                            local_id,
+                            upload_id,
+                        },
+                        0,
+                        None,
+                    );
+                }
             }
             PendingOpKind::UploadAttachmentComplete {
                 local_id,
                 upload_id,
-            } => {
-                match serde_json::from_str::<WireUploadCompleteResponseDto>(body_str) {
-                    Ok(dto) => {
-                        self.events.push_back(IosWorkerEvent::AttachmentUploaded {
-                            session_epoch: entry.session_epoch,
-                            local_id,
-                            upload_id,
-                            artifact_id: dto.artifact_id,
-                        });
-                    }
-                    Err(err) => {
-                        self.events.push_back(IosWorkerEvent::AttachmentUploadFailed {
+            } => match serde_json::from_str::<WireUploadCompleteResponseDto>(body_str) {
+                Ok(dto) => {
+                    self.events.push_back(IosWorkerEvent::AttachmentUploaded {
+                        session_epoch: entry.session_epoch,
+                        local_id,
+                        upload_id,
+                        artifact_id: dto.artifact_id,
+                    });
+                }
+                Err(err) => {
+                    self.events
+                        .push_back(IosWorkerEvent::AttachmentUploadFailed {
                             session_epoch: entry.session_epoch,
                             local_id,
                             reason: format!("invalid_upload_complete_json: {err}"),
                         });
-                    }
                 }
-            }
+            },
             PendingOpKind::DownloadArtifact { artifact_id } => {
                 let mime_type = Self::header_ci(&resp.headers, "content-type")
                     .unwrap_or("application/octet-stream")
@@ -1986,12 +2553,14 @@ impl AppleUrlSessionTransportQueue {
     fn emit_terminal_http_error(&mut self, entry: InFlightRequest, status: u16, reason: String) {
         match entry.kind {
             PendingOpKind::LoginWithToken | PendingOpKind::VerifySession => {
-                self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                    session_epoch: entry.session_epoch,
-                    reason,
-                });
+                self.events
+                    .push_back(IosWorkerEvent::SessionVerificationFailed {
+                        session_epoch: entry.session_epoch,
+                        reason,
+                    });
             }
-            PendingOpKind::SendMessage { logical_op_id, .. } => {
+            PendingOpKind::SendMessage { logical_op_id, .. }
+            | PendingOpKind::CreatePersonalChatAndSendMessage { logical_op_id, .. } => {
                 self.events.push_back(IosWorkerEvent::MessageSendFailed {
                     session_epoch: entry.session_epoch,
                     logical_op_id,
@@ -2021,11 +2590,12 @@ impl AppleUrlSessionTransportQueue {
             PendingOpKind::UploadAttachmentInit { local_id, .. }
             | PendingOpKind::UploadAttachmentChunk { local_id, .. }
             | PendingOpKind::UploadAttachmentComplete { local_id, .. } => {
-                self.events.push_back(IosWorkerEvent::AttachmentUploadFailed {
-                    session_epoch: entry.session_epoch,
-                    local_id,
-                    reason,
-                });
+                self.events
+                    .push_back(IosWorkerEvent::AttachmentUploadFailed {
+                        session_epoch: entry.session_epoch,
+                        local_id,
+                        reason,
+                    });
             }
             other => {
                 self.events.push_back(IosWorkerEvent::TransportError {
@@ -2039,6 +2609,22 @@ impl AppleUrlSessionTransportQueue {
 
     /// Processes a raw SSE chunk or lifecycle update from Swift `URLSessionDataDelegate`.
     pub fn submit_sse_chunk(&mut self, sse: IosSseChunk) -> IosTransportSubmitResult {
+        if let Some(ref incoming_identity) = sse.identity
+            && self
+                .identity_envelope()
+                .verify_match(incoming_identity)
+                .is_err()
+        {
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
         if self.logged_out || sse.generation < self.cancelled_before_generation {
             return IosTransportSubmitResult {
                 ok: true,
@@ -2061,8 +2647,20 @@ impl AppleUrlSessionTransportQueue {
             };
         };
 
-        if stream.generation != sse.generation
-            || stream.session_epoch != self.current_session_epoch
+        if let Some(ref incoming_identity) = sse.identity
+            && stream.identity.verify_match(incoming_identity).is_err()
+        {
+            return IosTransportSubmitResult {
+                ok: true,
+                ignored_stale: true,
+                retry_scheduled: false,
+                retry_after_ms: None,
+                event_count: 0,
+                error: None,
+            };
+        }
+
+        if stream.generation != sse.generation || stream.session_epoch != self.current_session_epoch
         {
             self.sse_streams.remove(&sse.request_id);
             return IosTransportSubmitResult {
@@ -2103,10 +2701,11 @@ impl AppleUrlSessionTransportQueue {
                 status_code: status,
             });
             if status == 401 || status == 403 {
-                self.events.push_back(IosWorkerEvent::SessionVerificationFailed {
-                    session_epoch,
-                    reason: format!("sse_http_status_{status}"),
-                });
+                self.events
+                    .push_back(IosWorkerEvent::SessionVerificationFailed {
+                        session_epoch,
+                        reason: format!("sse_http_status_{status}"),
+                    });
             }
             self.events.push_back(IosWorkerEvent::SseDisconnected {
                 session_epoch,
@@ -2213,7 +2812,9 @@ fn parse_wire_sse_frame(
     let val: serde_json::Value = serde_json::from_str(data).ok()?;
 
     if (ev == "revocation_epoch" || val.get("revocationEpoch").is_some())
-        && let Some(epoch) = val.get("revocationEpoch").and_then(serde_json::Value::as_u64)
+        && let Some(epoch) = val
+            .get("revocationEpoch")
+            .and_then(serde_json::Value::as_u64)
     {
         return Some(SseIncomingEvent {
             event_id,
@@ -2254,7 +2855,10 @@ fn parse_wire_sse_frame(
             .or_else(|| val.get("reply_to_message_id"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        let seq = val.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let seq = val
+            .get("seq")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         let chunk_id = val
             .get("chunkId")
             .or_else(|| val.get("chunk_id"))
@@ -2335,14 +2939,44 @@ pub enum IosTransportBackend {
 
 impl IosTransportBackend {
     #[must_use]
-    pub fn new(base_url: String) -> Self {
+    pub fn new(base_url: String, session_instance_id: SessionInstanceId) -> Self {
         #[cfg(all(not(target_os = "ios"), feature = "allow-loopback-http"))]
         {
             if base_url.starts_with("http://") {
                 return Self::LoopbackWorker(loopback_worker::IosLoopbackWorker::spawn(base_url));
             }
         }
-        Self::UrlSessionQueue(AppleUrlSessionTransportQueue::new(base_url))
+        Self::UrlSessionQueue(AppleUrlSessionTransportQueue::new_with_session_instance(
+            base_url,
+            session_instance_id,
+        ))
+    }
+
+    #[must_use]
+    pub fn new_url_session_queue(base_url: String, session_instance_id: SessionInstanceId) -> Self {
+        Self::UrlSessionQueue(AppleUrlSessionTransportQueue::new_with_session_instance(
+            base_url,
+            session_instance_id,
+        ))
+    }
+
+    #[must_use]
+    #[allow(unused_variables)]
+    pub fn identity_envelope(
+        &self,
+        fallback_session_id: SessionInstanceId,
+        fallback_origin: &str,
+    ) -> TransportIdentityEnvelope {
+        match self {
+            Self::UrlSessionQueue(q) => q.identity_envelope(),
+            #[cfg(all(not(target_os = "ios"), feature = "allow-loopback-http"))]
+            Self::LoopbackWorker(_) => TransportIdentityEnvelope::new(
+                fallback_session_id,
+                TransportInstanceId::from_raw(0),
+                1,
+                fallback_origin.to_owned(),
+            ),
+        }
     }
 
     pub fn send(&mut self, cmd: IosWorkerCommand) -> Result<(), String> {
@@ -2397,6 +3031,12 @@ impl IosTransportBackend {
                 generation: 0,
                 session_epoch: 0,
                 cancelled_before_generation: 0,
+                identity: TransportIdentityEnvelope::new(
+                    SessionInstanceId::from_raw(0),
+                    TransportInstanceId::from_raw(0),
+                    0,
+                    String::new(),
+                ),
                 requests: Vec::new(),
                 error: None,
             },
@@ -2416,7 +3056,9 @@ impl IosTransportBackend {
                 retry_scheduled: false,
                 retry_after_ms: None,
                 event_count: 0,
-                error: Some("loopback worker does not accept external transport responses".to_owned()),
+                error: Some(
+                    "loopback worker does not accept external transport responses".to_owned(),
+                ),
             },
         }
     }
@@ -2672,17 +3314,16 @@ mod loopback_worker {
                         });
                         continue;
                     };
-                    let cred_result = if let Some(cookie) =
-                        session_cookie.filter(|s| !s.trim().is_empty())
-                    {
-                        AuthCredentials::session_cookie(cookie, csrf_token)
-                    } else if let Some(token) = bearer_token.filter(|s| !s.trim().is_empty()) {
-                        AuthCredentials::bearer(token)
-                    } else {
-                        Err(TransportError::Protocol(
-                            "missing credentials for server session verification".to_owned(),
-                        ))
-                    };
+                    let cred_result =
+                        if let Some(cookie) = session_cookie.filter(|s| !s.trim().is_empty()) {
+                            AuthCredentials::session_cookie(cookie, csrf_token)
+                        } else if let Some(token) = bearer_token.filter(|s| !s.trim().is_empty()) {
+                            AuthCredentials::bearer(token)
+                        } else {
+                            Err(TransportError::Protocol(
+                                "missing credentials for server session verification".to_owned(),
+                            ))
+                        };
                     match cred_result {
                         Ok(creds) => {
                             if let Err(err) = prod.set_credentials(creds) {
@@ -2910,7 +3551,94 @@ mod loopback_worker {
                         }
                     }
                 }
+                IosWorkerCommand::CreatePersonalChatAndSendMessage {
+                    session_epoch,
+                    content,
+                    model,
+                    artifact_ids,
+                    idempotency_key,
+                    logical_op_id,
+                    ..
+                } => {
+                    let Some(ref prod) = client else {
+                        continue;
+                    };
+                    let title: String = {
+                        let trimmed = content.trim();
+                        if trimmed.is_empty() {
+                            "New Chat".to_owned()
+                        } else {
+                            trimmed.chars().take(48).collect()
+                        }
+                    };
+                    let create_req = client_transport::CreatePersonalChatRequest {
+                        title,
+                        icon: None,
+                        accent: None,
+                        description: None,
+                    };
+                    match prod.create_chat(&create_req) {
+                        Ok(chat_dto) => {
+                            let real_channel_id = chat_dto
+                                .default_channel_id
+                                .clone()
+                                .unwrap_or_else(|| chat_dto.id.clone());
+                            let _ = evt_tx.send(IosWorkerEvent::PersonalChatCreated {
+                                session_epoch,
+                                chat: PersonalChatSummary {
+                                    chat_id: chat_dto.id,
+                                    channel_id: real_channel_id.clone(),
+                                    title: chat_dto.title,
+                                    pinned: chat_dto.pinned,
+                                    archived: chat_dto.archived,
+                                    updated_at: chat_dto.updated_at.unwrap_or_default(),
+                                },
+                            });
+                            let req = SendMessageRequest {
+                                content,
+                                model,
+                                artifact_ids,
+                                idempotency_key: Some(idempotency_key),
+                                dispatch_task: Some(true),
+                                reply_to_message_id: None,
+                            };
+                            match prod.send_channel_message(&real_channel_id, &req) {
+                                Ok(resp) => {
+                                    let _ = evt_tx.send(IosWorkerEvent::MessageSent {
+                                        session_epoch,
+                                        channel_id: real_channel_id,
+                                        logical_op_id,
+                                        message: Box::new(map_message_dto(resp.message)),
+                                    });
+                                }
+                                Err(err) => {
+                                    let outcome_unknown =
+                                        matches!(err, TransportError::OutcomeUnknown { .. });
+                                    let _ = evt_tx.send(IosWorkerEvent::MessageSendFailed {
+                                        session_epoch,
+                                        logical_op_id,
+                                        reason: err.to_string(),
+                                        outcome_unknown,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = evt_tx.send(IosWorkerEvent::MessageSendFailed {
+                                session_epoch,
+                                logical_op_id,
+                                reason: err.to_string(),
+                                outcome_unknown: false,
+                            });
+                        }
+                    }
+                }
                 IosWorkerCommand::UploadAttachment {
+                    session_epoch,
+                    local_id,
+                    ..
+                }
+                | IosWorkerCommand::StartChunkedAttachmentUpload {
                     session_epoch,
                     local_id,
                     ..
@@ -2919,6 +3647,13 @@ mod loopback_worker {
                         session_epoch,
                         local_id,
                         reason: "use URLSession transport queue for attachment uploads".to_owned(),
+                    });
+                }
+                IosWorkerCommand::RollbackStudioToLkg { session_epoch, .. } => {
+                    let _ = evt_tx.send(IosWorkerEvent::TransportError {
+                        session_epoch,
+                        operation: "rollback_studio_to_lkg".to_owned(),
+                        message: "use URLSession transport queue for studio rollback".to_owned(),
                     });
                 }
                 IosWorkerCommand::DownloadArtifact {
@@ -2932,7 +3667,9 @@ mod loopback_worker {
                         let _ = evt_tx.send(IosWorkerEvent::ArtifactDownloaded {
                             session_epoch,
                             artifact_id,
-                            mime_type: dl.content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
+                            mime_type: dl
+                                .content_type
+                                .unwrap_or_else(|| "application/octet-stream".to_owned()),
                             bytes: dl.bytes,
                         });
                     }
@@ -3020,22 +3757,25 @@ mod loopback_worker {
                                     loop {
                                         if cancel_flag.load(Ordering::SeqCst) {
                                             stream.cancel();
-                                            let _ = tx_clone.send(IosWorkerEvent::SseDisconnected {
-                                                session_epoch,
-                                                reason: "cancelled".to_owned(),
-                                            });
+                                            let _ =
+                                                tx_clone.send(IosWorkerEvent::SseDisconnected {
+                                                    session_epoch,
+                                                    reason: "cancelled".to_owned(),
+                                                });
                                             break;
                                         }
                                         match stream.next_frame() {
                                             Ok(Some(frame)) => {
-                                                if let Ok(chat_evt) = ChatSseEvent::from_frame(&frame)
+                                                if let Ok(chat_evt) =
+                                                    ChatSseEvent::from_frame(&frame)
                                                     && let Some(incoming) =
                                                         map_sse_event(frame.id, chat_evt)
                                                 {
-                                                    let _ = tx_clone.send(IosWorkerEvent::SseEvent {
-                                                        session_epoch,
-                                                        event: incoming,
-                                                    });
+                                                    let _ =
+                                                        tx_clone.send(IosWorkerEvent::SseEvent {
+                                                            session_epoch,
+                                                            event: incoming,
+                                                        });
                                                 }
                                             }
                                             Ok(None) => {

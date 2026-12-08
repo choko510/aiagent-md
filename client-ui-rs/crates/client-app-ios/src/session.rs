@@ -2,18 +2,21 @@
 //! `client-theme`, `client-ui-model`, the production `AppleUrlSessionTransportQueue`,
 //! and strict HTTPS / lifecycle security invariants.
 
+use crate::dom_patch::{MobileDomPatch, MobileDomPatchTracker, build_ios_dom_snapshot};
+use crate::routes::{SessionInstanceId, TransportIdentityEnvelope};
 use crate::shell_html::render_ios_shell_html;
 use crate::transport_policy::{
     IOS_APP_SCHEME, IosKeychainContract, is_allowed_webview_navigation, validate_session_origin,
 };
 use crate::worker::{
-    IosPollTransportRequestsResponse, IosSseChunk, IosTransportBackend, IosTransportResponse,
-    IosTransportSubmitResult, IosWorkerCommand, IosWorkerEvent,
+    DEFAULT_ATTACHMENT_CHUNK_BYTES, IosPollTransportRequestsResponse, IosSseChunk,
+    IosTransportBackend, IosTransportResponse, IosTransportSubmitResult, IosWorkerCommand,
+    IosWorkerEvent, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES,
 };
 use client_core::{
     Action, ActivityItemKind, AppState, ApprovalItem, ApprovalStatus, AttachmentDraft,
-    AttachmentUploadStatus, AuthStatus, Effect, ObserveFrameMeta, ObserveFreshness,
-    PrimarySection, RightPanel, SecretString, reduce,
+    AttachmentUploadStatus, AuthStatus, Effect, ObserveFrameMeta, ObserveFreshness, PrimarySection,
+    RightPanel, SecretString, reduce,
 };
 #[cfg(debug_assertions)]
 use client_core::{ChannelSummary, SpaceSummary};
@@ -82,7 +85,7 @@ pub enum IosAction {
     SelectModel {
         model: String,
     },
-    /// Uploads an attachment via the 3-step `/v1/multimodal/uploads` pipeline.
+    /// Uploads an attachment via the 3-step `/v1/multimodal/uploads` pipeline (small inline Base64).
     UploadAttachment {
         local_id: String,
         filename: String,
@@ -90,6 +93,19 @@ pub enum IosAction {
         byte_length: u64,
         content_base64: String,
         sha256: String,
+    },
+    /// Uploads an attachment up to 25 MiB via the 3-step `/v1/multimodal/uploads` pipeline using
+    /// file-slice chunk streaming (zero >4 MiB Base64 JSON blowup across FFI).
+    StartChunkedAttachmentUpload {
+        local_id: String,
+        filename: String,
+        mime_type: String,
+        byte_length: u64,
+        sha256: String,
+        file_path: String,
+        #[serde(default)]
+        chunk_size: Option<usize>,
+        chunk_sha256s: Vec<String>,
     },
     /// Downloads an artifact preview from `GET /v1/artifacts/generated/{id}/download`.
     DownloadArtifact {
@@ -207,6 +223,8 @@ pub struct IosSecurityInvariants {
 #[serde(rename_all = "snake_case")]
 pub struct IosSessionSnapshot {
     pub base_url: String,
+    pub session_instance_id: u64,
+    pub transport_instance_id: u64,
     pub form_factor: LayoutFormFactor,
     pub auth_status: AuthStatus,
     pub session_epoch: u64,
@@ -282,6 +300,7 @@ pub struct IosLifecycleReport {
 #[derive(Debug)]
 pub struct IosSession {
     pub base_url: String,
+    pub session_instance_id: SessionInstanceId,
     pub app: AppState,
     pub mobile_layout: MobileNavigationLayout,
     pub safe_area_insets: SafeAreaInsets,
@@ -292,6 +311,11 @@ pub struct IosSession {
     pub observe_wipe_count: u64,
     pub keychain_contract: IosKeychainContract,
     pub available_models: Vec<String>,
+    pub pending_secret_store_purge: bool,
+    pub pending_kv_purge_prefixes: Vec<String>,
+    pub revoked_object_urls: Vec<String>,
+    pub notices: Vec<String>,
+    dom_patch_tracker: MobileDomPatchTracker,
     logged_out: bool,
     sse_cancel_flag: Arc<AtomicBool>,
     worker: IosTransportBackend,
@@ -302,7 +326,19 @@ impl IosSession {
     /// and fail-closed defaults (Observe hard-off, Discord left vertical Space rail,
     /// left channel drawer, >= 44pt touch targets).
     pub fn new(base_url: &str) -> Result<Self, String> {
+        Self::new_internal(base_url, false)
+    }
+
+    /// Creates an iOS session unconditionally backed by [`crate::AppleUrlSessionTransportQueue`]
+    /// (used by the Linux-hosted Apple Transport Queue contract harness to exercise the exact
+    /// iOS request/response/SSE queue against a real loopback backend).
+    pub fn new_with_url_session_queue(base_url: &str) -> Result<Self, String> {
+        Self::new_internal(base_url, true)
+    }
+
+    fn new_internal(base_url: &str, force_url_session_queue: bool) -> Result<Self, String> {
         let normalized_origin = validate_session_origin(base_url)?;
+        let session_instance_id = SessionInstanceId::next();
         let mut app = AppState::default();
         // Enforce production hard-off default explicitly.
         app.browser_observe.production_hard_off = true;
@@ -317,11 +353,19 @@ impl IosSession {
             right_panel_sheet_open: false,
         };
 
-        let mut worker = IosTransportBackend::new(normalized_origin.clone());
+        let mut worker = if force_url_session_queue {
+            IosTransportBackend::new_url_session_queue(
+                normalized_origin.clone(),
+                session_instance_id,
+            )
+        } else {
+            IosTransportBackend::new(normalized_origin.clone(), session_instance_id)
+        };
         worker.sync_session_epoch(app.session.scope.session_epoch);
 
         Ok(Self {
             base_url: normalized_origin,
+            session_instance_id,
             app,
             mobile_layout,
             safe_area_insets: SafeAreaInsets::default(),
@@ -332,10 +376,33 @@ impl IosSession {
             observe_wipe_count: 0,
             keychain_contract: IosKeychainContract::default(),
             available_models: Vec::new(),
+            pending_secret_store_purge: false,
+            pending_kv_purge_prefixes: Vec::new(),
+            revoked_object_urls: Vec::new(),
+            notices: Vec::new(),
+            dom_patch_tracker: MobileDomPatchTracker::default(),
             logged_out: false,
             sse_cancel_flag: Arc::new(AtomicBool::new(false)),
             worker,
         })
+    }
+
+    /// Returns the current transport identity envelope bound to this session instance.
+    #[must_use]
+    pub fn identity_envelope(&self) -> TransportIdentityEnvelope {
+        self.worker
+            .identity_envelope(self.session_instance_id, &self.base_url)
+    }
+
+    /// Computes minimal incremental DOM patch diffs since the last applied snapshot.
+    pub fn compute_dom_patch(&mut self) -> MobileDomPatch {
+        let snapshot = build_ios_dom_snapshot(self);
+        self.dom_patch_tracker.diff_and_commit(snapshot)
+    }
+
+    /// Resets the incremental DOM patch tracker (e.g., on full WebView skeleton remount).
+    pub fn reset_dom_patch_tracker(&mut self) {
+        self.dom_patch_tracker.reset();
     }
 
     /// Returns the currently selected Space ID, if the active section is a Space.
@@ -343,7 +410,14 @@ impl IosSession {
     pub fn active_space_id(&self) -> Option<String> {
         match &self.app.navigation.section {
             PrimarySection::Space { space_id, .. } => Some(space_id.clone()),
-            _ => None,
+            PrimarySection::Home
+            | PrimarySection::PersonalChat { .. }
+            | PrimarySection::Activity
+            | PrimarySection::Studio
+            | PrimarySection::Console
+            | PrimarySection::Ntlint
+            | PrimarySection::Marketplace
+            | PrimarySection::Device => None,
         }
     }
 
@@ -357,8 +431,11 @@ impl IosSession {
             .iter()
             .filter(|a| a.artifact_id.is_some())
             .count();
+        let identity = self.identity_envelope();
         IosSessionSnapshot {
             base_url: self.base_url.clone(),
+            session_instance_id: identity.session_instance_id.as_u64(),
+            transport_instance_id: identity.transport_instance_id.as_u64(),
             form_factor: LayoutFormFactor::Mobile,
             auth_status: self.app.session.status.clone(),
             session_epoch: self.app.session.scope.session_epoch,
@@ -495,17 +572,16 @@ impl IosSession {
                         });
                     }
                 }
-                Effect::PostMessage {
-                    session_epoch,
-                    channel_id,
-                    content,
-                    model,
-                    artifact_ids,
-                    idempotency_key,
-                    logical_op_id,
-                    ..
+                Effect::PurgeSecretStore => {
+                    self.pending_secret_store_purge = true;
                 }
-                | Effect::CreatePersonalChatAndPostMessage {
+                Effect::PurgeKvPrefix { prefix } => {
+                    self.pending_kv_purge_prefixes.push(prefix.clone());
+                }
+                Effect::RevokeObjectUrls { urls } => {
+                    self.revoked_object_urls.extend(urls.iter().cloned());
+                }
+                Effect::PostMessage {
                     session_epoch,
                     channel_id,
                     content,
@@ -525,6 +601,31 @@ impl IosSession {
                             idempotency_key: idempotency_key.clone(),
                             logical_op_id: logical_op_id.clone(),
                         });
+                    }
+                }
+                Effect::CreatePersonalChatAndPostMessage {
+                    session_epoch,
+                    chat_id,
+                    channel_id,
+                    content,
+                    model,
+                    artifact_ids,
+                    idempotency_key,
+                    logical_op_id,
+                } => {
+                    if self.is_authenticated_and_ready() {
+                        let _ =
+                            self.worker
+                                .send(IosWorkerCommand::CreatePersonalChatAndSendMessage {
+                                    session_epoch: *session_epoch,
+                                    chat_id: chat_id.clone(),
+                                    channel_id: channel_id.clone(),
+                                    content: content.clone(),
+                                    model: model.clone(),
+                                    artifact_ids: artifact_ids.clone(),
+                                    idempotency_key: idempotency_key.clone(),
+                                    logical_op_id: logical_op_id.clone(),
+                                });
                     }
                 }
                 Effect::ConnectSseStream {
@@ -564,28 +665,47 @@ impl IosSession {
                         });
                     }
                 }
-                Effect::ReloadFullSnapshot { session_epoch, .. }
-                    if self.is_authenticated_and_ready() =>
-                {
-                    let _ = self.worker.send(IosWorkerCommand::LoadWorkspace {
-                        session_epoch: *session_epoch,
-                    });
-                    if let Some(ch_id) = self
-                        .app
-                        .navigation
-                        .active_channel_id()
-                        .map(str::to_owned)
-                        .or_else(|| self.app.chat.channel_id.clone())
-                    {
-                        let _ = self.worker.send(IosWorkerCommand::FetchMessages {
+                Effect::ReloadFullSnapshot { session_epoch, .. } => {
+                    if self.is_authenticated_and_ready() {
+                        let _ = self.worker.send(IosWorkerCommand::LoadWorkspace {
                             session_epoch: *session_epoch,
-                            channel_id: ch_id,
-                            before: None,
-                            after: None,
+                        });
+                        if let Some(ch_id) = self
+                            .app
+                            .navigation
+                            .active_channel_id()
+                            .map(str::to_owned)
+                            .or_else(|| self.app.chat.channel_id.clone())
+                        {
+                            let _ = self.worker.send(IosWorkerCommand::FetchMessages {
+                                session_epoch: *session_epoch,
+                                channel_id: ch_id,
+                                before: None,
+                                after: None,
+                            });
+                        }
+                    }
+                }
+                Effect::PersistStudioRelease { draft_id, .. } => {
+                    // Studio WASM release publishing is hard-off on iOS; surface an explicit notice.
+                    self.notices.push(format!(
+                        "Studio release persistence is disabled on iOS (draft={draft_id})"
+                    ));
+                }
+                Effect::RollbackStudioToLkg {
+                    session_epoch,
+                    release_id,
+                } => {
+                    if self.is_authenticated_and_ready() {
+                        let _ = self.worker.send(IosWorkerCommand::RollbackStudioToLkg {
+                            session_epoch: *session_epoch,
+                            release_id: release_id.clone(),
                         });
                     }
                 }
-                _ => {}
+                Effect::EmitNotice { message } => {
+                    self.notices.push(message.clone());
+                }
             }
         }
     }
@@ -597,7 +717,10 @@ impl IosSession {
     /// - Requires server re-verification upon next `.active` resume
     pub fn on_background(&mut self) -> IosLifecycleReport {
         let _ = reduce(&mut self.app, Action::AppBackgrounded);
-        let _ = reduce(&mut self.app, Action::AppVisibilityChanged { visible: false });
+        let _ = reduce(
+            &mut self.app,
+            Action::AppVisibilityChanged { visible: false },
+        );
 
         self.cancel_all_transport();
         self.observe_ws_connected = false;
@@ -626,7 +749,10 @@ impl IosSession {
     /// - Keeps SSE and Observe WS disconnected fail-closed until `GET /v1/auth/session` 200 OK completes
     /// - Requires re-authorization (`reauth_required = true`)
     pub fn on_resume(&mut self) -> IosLifecycleReport {
-        let _ = reduce(&mut self.app, Action::AppVisibilityChanged { visible: true });
+        let _ = reduce(
+            &mut self.app,
+            Action::AppVisibilityChanged { visible: true },
+        );
 
         self.cancel_active_sse_stream();
         self.observe_ws_connected = false;
@@ -751,9 +877,8 @@ impl IosSession {
             }
             IosAction::LoadWorkspace => {
                 if !self.is_authenticated_and_ready() {
-                    error = Some(
-                        "session must be server-verified before loading workspace".to_owned(),
-                    );
+                    error =
+                        Some("session must be server-verified before loading workspace".to_owned());
                 } else if let Err(err) = self.worker.send(IosWorkerCommand::LoadWorkspace {
                     session_epoch: self.app.session.scope.session_epoch,
                 }) {
@@ -766,9 +891,8 @@ impl IosSession {
                 after,
             } => {
                 if !self.is_authenticated_and_ready() {
-                    error = Some(
-                        "session must be server-verified before fetching messages".to_owned(),
-                    );
+                    error =
+                        Some("session must be server-verified before fetching messages".to_owned());
                 } else if let Err(err) = self.worker.send(IosWorkerCommand::FetchMessages {
                     session_epoch: self.app.session.scope.session_epoch,
                     channel_id,
@@ -816,6 +940,71 @@ impl IosSession {
                         content_base64,
                         sha256,
                     }) {
+                        error = Some(err);
+                    }
+                }
+            }
+            IosAction::StartChunkedAttachmentUpload {
+                local_id,
+                filename,
+                mime_type,
+                byte_length,
+                sha256,
+                file_path,
+                chunk_size,
+                chunk_sha256s,
+            } => {
+                let resolved_chunk_size = chunk_size
+                    .unwrap_or(DEFAULT_ATTACHMENT_CHUNK_BYTES)
+                    .clamp(1, MAX_ATTACHMENT_CHUNK_BYTES);
+                let expected_chunks = byte_length.div_ceil(resolved_chunk_size as u64) as usize;
+                if !self.is_authenticated_and_ready() {
+                    error = Some(
+                        "session must be server-verified before uploading attachments".to_owned(),
+                    );
+                } else if byte_length == 0 || byte_length > MAX_ATTACHMENT_BYTES {
+                    error = Some(format!(
+                        "attachment byte_length must be 1..={MAX_ATTACHMENT_BYTES} bytes (25 MiB cap)"
+                    ));
+                } else if file_path.trim().is_empty() || file_path.chars().any(char::is_control) {
+                    error = Some("invalid attachment file_path".to_owned());
+                } else if chunk_sha256s.len() != expected_chunks
+                    || chunk_sha256s.iter().any(|h| h.trim().len() != 64)
+                {
+                    error = Some(format!(
+                        "chunk_sha256s count ({}) must equal expected chunks ({expected_chunks}) with 64-hex digests",
+                        chunk_sha256s.len()
+                    ));
+                } else {
+                    let draft = AttachmentDraft {
+                        local_id: local_id.clone(),
+                        file_name: filename.clone(),
+                        media_type: mime_type.clone(),
+                        byte_length,
+                        sha256: Some(sha256.clone()),
+                        upload_id: None,
+                        artifact_id: None,
+                        progress_bytes: 0,
+                        status: AttachmentUploadStatus::Uploading,
+                        preview_object_url: None,
+                    };
+                    let _ = reduce(&mut self.app, Action::AddAttachmentDraft { draft });
+                    let idempotency_key = format!("ios-upload-{local_id}");
+                    if let Err(err) =
+                        self.worker
+                            .send(IosWorkerCommand::StartChunkedAttachmentUpload {
+                                session_epoch: self.app.session.scope.session_epoch,
+                                local_id,
+                                filename,
+                                mime_type,
+                                byte_length,
+                                sha256,
+                                file_path,
+                                chunk_size: resolved_chunk_size,
+                                chunk_sha256s,
+                                idempotency_key,
+                            })
+                    {
                         error = Some(err);
                     }
                 }
@@ -948,9 +1137,8 @@ impl IosSession {
                 text,
             } => {
                 if !self.is_authenticated_and_ready() {
-                    error = Some(
-                        "session must be server-verified before sending messages".to_owned(),
-                    );
+                    error =
+                        Some("session must be server-verified before sending messages".to_owned());
                 } else {
                     if let Some(t) = text {
                         let _ = reduce(&mut self.app, Action::UpdateDraft { text: t });
@@ -1455,6 +1643,60 @@ impl IosSession {
                         detail: Some(reason),
                     });
                 }
+                IosWorkerEvent::PersonalChatCreated {
+                    session_epoch,
+                    chat,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    let chat_id = chat.chat_id.clone();
+                    let channel_id = chat.channel_id.clone();
+                    if !self
+                        .app
+                        .navigation
+                        .personal_chats
+                        .iter()
+                        .any(|c| c.chat_id == chat_id)
+                    {
+                        self.app.navigation.personal_chats.push(chat);
+                    }
+                    self.app.navigation.section = PrimarySection::PersonalChat {
+                        chat_id: chat_id.clone(),
+                        channel_id: channel_id.clone(),
+                    };
+                    self.app.chat.channel_id = Some(channel_id.clone());
+                    summaries.push(IosPolledEventSummary {
+                        kind: "personal_chat_created".to_owned(),
+                        detail: Some(format!("{chat_id}:{channel_id}")),
+                    });
+                }
+                IosWorkerEvent::AttachmentUploadProgress {
+                    session_epoch,
+                    local_id,
+                    upload_id,
+                    uploaded_bytes,
+                    total_bytes,
+                } => {
+                    if session_epoch != current_epoch {
+                        continue;
+                    }
+                    if let Some(att) = self
+                        .app
+                        .chat
+                        .attachments
+                        .iter_mut()
+                        .find(|a| a.local_id == local_id)
+                    {
+                        att.upload_id = Some(upload_id);
+                        att.progress_bytes = uploaded_bytes.min(total_bytes);
+                        att.status = AttachmentUploadStatus::Uploading;
+                    }
+                    summaries.push(IosPolledEventSummary {
+                        kind: "attachment_upload_progress".to_owned(),
+                        detail: Some(format!("{uploaded_bytes}/{total_bytes}")),
+                    });
+                }
                 IosWorkerEvent::AttachmentUploaded {
                     session_epoch,
                     local_id,
@@ -1496,7 +1738,9 @@ impl IosSession {
                         .iter_mut()
                         .find(|a| a.local_id == local_id)
                     {
-                        att.status = AttachmentUploadStatus::Failed { reason: reason.clone() };
+                        att.status = AttachmentUploadStatus::Failed {
+                            reason: reason.clone(),
+                        };
                     }
                     summaries.push(IosPolledEventSummary {
                         kind: "attachment_upload_failed".to_owned(),

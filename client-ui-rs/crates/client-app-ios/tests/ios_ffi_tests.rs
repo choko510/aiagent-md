@@ -72,9 +72,10 @@ fn discord_left_vertical_space_rail_drawer_and_touch_target_invariants() {
     assert!(!handle.is_null());
 
     let seed = CString::new(r#"{"type":"seed_demo_workspace"}"#).unwrap();
-    let seed_resp: IosDispatchResponse =
-        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_dispatch_json(handle, seed.as_ptr())) })
-            .unwrap();
+    let seed_resp: IosDispatchResponse = serde_json::from_str(&unsafe {
+        take_c_string(aiagent_ios_dispatch_json(handle, seed.as_ptr()))
+    })
+    .unwrap();
     assert!(seed_resp.ok);
     assert_eq!(
         seed_resp.state.security_invariants.space_rail_orientation,
@@ -147,10 +148,9 @@ fn observe_is_hard_off_by_default_and_background_wipes_frame_and_rejects_local_r
     assert!(!handle.is_null());
 
     // 1. Default state: unauthenticated, Observe hard-off; connecting streams fails closed.
-    let try_connect = CString::new(
-        r#"{"type":"connect_streams","connect_sse":true,"connect_observe_ws":true}"#,
-    )
-    .unwrap();
+    let try_connect =
+        CString::new(r#"{"type":"connect_streams","connect_sse":true,"connect_observe_ws":true}"#)
+            .unwrap();
     let conn_resp: IosDispatchResponse = serde_json::from_str(&unsafe {
         take_c_string(aiagent_ios_dispatch_json(handle, try_connect.as_ptr()))
     })
@@ -200,7 +200,10 @@ fn observe_is_hard_off_by_default_and_background_wipes_frame_and_rejects_local_r
     .unwrap();
     assert!(frame_resp.ok);
     assert!(frame_resp.state.security_invariants.observe_has_frame);
-    assert_eq!(frame_resp.state.security_invariants.observe_frame_bytes_len, 8);
+    assert_eq!(
+        frame_resp.state.security_invariants.observe_frame_bytes_len,
+        8
+    );
 
     // 3. Background transition MUST disconnect SSE & Observe WS AND immediately wipe frame buffer.
     let bg_report: IosLifecycleReport =
@@ -233,10 +236,9 @@ fn observe_is_hard_off_by_default_and_background_wipes_frame_and_rejects_local_r
     assert!(!ack_resp.ok, "local acknowledge_reauth must fail closed");
     assert!(ack_resp.state.reauth_required);
 
-    let poll_resp: IosPollEventsResponse = serde_json::from_str(&unsafe {
-        take_c_string(aiagent_ios_poll_events_json(handle))
-    })
-    .unwrap();
+    let poll_resp: IosPollEventsResponse =
+        serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+            .unwrap();
     assert!(poll_resp.ok);
 
     unsafe { aiagent_ios_destroy_session(handle) };
@@ -269,7 +271,9 @@ fn japanese_ime_composition_and_custom_scheme_navigation_guard() {
     .unwrap();
     assert!(!end_resp.state.ime_composing);
 
-    assert!(is_allowed_webview_navigation("aiagent-app://shell/index.html"));
+    assert!(is_allowed_webview_navigation(
+        "aiagent-app://shell/index.html"
+    ));
     assert!(!is_allowed_webview_navigation("https://evil.example.com"));
     assert!(!is_allowed_webview_navigation("http://localhost:3000"));
     assert!(!is_allowed_webview_navigation("javascript:alert(1)"));
@@ -311,10 +315,9 @@ mod live_loopback_tests {
         F: FnMut(&IosPollEventsResponse) -> bool,
     {
         let start = Instant::now();
-        let mut last: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let mut last: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         if pred(&last) {
             return last;
         }
@@ -504,13 +507,16 @@ mod live_loopback_tests {
         // 2. LoadWorkspace + SelectChannel + SSE + SubmitDraft.
         let load_ws = CString::new(r#"{"type":"load_workspace"}"#).unwrap();
         let _ = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, load_ws.as_ptr())) };
-        let ws = unsafe { poll_until(handle, Duration::from_secs(3), |r| r.state.spaces_count == 1) };
+        let ws = unsafe {
+            poll_until(handle, Duration::from_secs(3), |r| {
+                r.state.spaces_count == 1
+            })
+        };
         assert_eq!(ws.state.spaces_count, 1);
 
-        let sel_ch = CString::new(
-            r#"{"type":"select_channel","space_id":"sp-ios","channel_id":"ch-ios"}"#,
-        )
-        .unwrap();
+        let sel_ch =
+            CString::new(r#"{"type":"select_channel","space_id":"sp-ios","channel_id":"ch-ios"}"#)
+                .unwrap();
         let _ = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, sel_ch.as_ptr())) };
         let sse = unsafe { poll_until(handle, Duration::from_secs(2), |r| r.state.sse_connected) };
         assert!(sse.state.sse_connected);
@@ -623,11 +629,11 @@ mod r7_a_ffi_and_transport_tests {
                         r#"{{"type":"update_draft","text":"thread-{i}-{iter}"}}"#
                     ))
                     .unwrap();
-                    let _ = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, act.as_ptr())) };
+                    let _ =
+                        unsafe { take_c_string(aiagent_ios_dispatch_json(handle, act.as_ptr())) };
                     let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
-                    let _ = unsafe {
-                        take_c_string(aiagent_ios_poll_transport_requests_json(handle))
-                    };
+                    let _ =
+                        unsafe { take_c_string(aiagent_ios_poll_transport_requests_json(handle)) };
                     let html_ptr = unsafe { aiagent_ios_render_shell_html(handle) };
                     if !html_ptr.is_null() {
                         unsafe { aiagent_ios_free_string(html_ptr) };
@@ -675,9 +681,8 @@ mod r7_a_ffi_and_transport_tests {
             r#"{"request_id":"ios-sse-1","generation":1,"connected":true,"disconnected":false}"#,
         )
         .unwrap();
-        let post_sse = unsafe {
-            take_c_string(aiagent_ios_submit_sse_event_json(handle, late_sse.as_ptr()))
-        };
+        let post_sse =
+            unsafe { take_c_string(aiagent_ios_submit_sse_event_json(handle, late_sse.as_ptr())) };
         assert!(post_sse.contains(r#""ok":false"#));
 
         assert!(unsafe { aiagent_ios_render_shell_html(handle) }.is_null());
@@ -714,9 +719,8 @@ mod r7_a_ffi_and_transport_tests {
         };
         assert!(resp_bad_tr.contains(r#""ok":false"#));
 
-        let resp_bad_sse = unsafe {
-            take_c_string(aiagent_ios_submit_sse_event_json(handle, bad_json.as_ptr()))
-        };
+        let resp_bad_sse =
+            unsafe { take_c_string(aiagent_ios_submit_sse_event_json(handle, bad_json.as_ptr())) };
         assert!(resp_bad_sse.contains(r#""ok":false"#));
 
         // 3. Oversized input (> 4 MiB)
@@ -764,7 +768,10 @@ mod r7_a_ffi_and_transport_tests {
         assert_eq!(polled.requests.len(), 1);
         let login_req = &polled.requests[0];
         assert_eq!(login_req.method, "POST");
-        assert_eq!(login_req.url, "https://spaces.aiagent.example/v1/auth/session");
+        assert_eq!(
+            login_req.url,
+            "https://spaces.aiagent.example/v1/auth/session"
+        );
         assert!(!login_req.is_sse);
 
         let login_http_resp = serde_json::json!({
@@ -787,10 +794,9 @@ mod r7_a_ffi_and_transport_tests {
         .unwrap();
         assert!(sub.ok && !sub.ignored_stale);
 
-        let evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert!(evts.events.iter().any(|e| e.kind == "session_verified"));
         assert!(matches!(
             evts.state.auth_status,
@@ -817,7 +823,7 @@ mod r7_a_ffi_and_transport_tests {
                 r#"{"items":[]}"#
             } else if req.url.contains("/v1/ui/activity") {
                 r#"{"badgeCounts":{"pendingApprovals":1,"runningRuns":0,"activeWatches":0},"items":[{"id":"appr-1","kind":"approval","title":"Deploy release","status":"pending","taskId":"task-1","channelId":"ch-1"}]}"#
-            } else if req.url.ends_with("/v1/ui/models") {
+            } else if req.url.ends_with("/v1/models") {
                 r#"{"items":[{"id":"gemini-2.5-pro"}]}"#
             } else {
                 r#"{"activeReleaseId":"rel-1"}"#
@@ -832,7 +838,10 @@ mod r7_a_ffi_and_transport_tests {
             });
             let c = CString::new(resp.to_string()).unwrap();
             let _ = unsafe {
-                take_c_string(aiagent_ios_submit_transport_response_json(handle, c.as_ptr()))
+                take_c_string(aiagent_ios_submit_transport_response_json(
+                    handle,
+                    c.as_ptr(),
+                ))
             };
         }
 
@@ -842,7 +851,11 @@ mod r7_a_ffi_and_transport_tests {
         })
         .unwrap();
         assert_eq!(ch_reqs.requests.len(), 1);
-        assert!(ch_reqs.requests[0].url.ends_with("/v1/ui/spaces/sp-1/channels"));
+        assert!(
+            ch_reqs.requests[0]
+                .url
+                .ends_with("/v1/ui/spaces/sp-1/channels")
+        );
         let ch_resp = serde_json::json!({
             "request_id": ch_reqs.requests[0].request_id,
             "generation": ch_reqs.requests[0].generation,
@@ -853,22 +866,23 @@ mod r7_a_ffi_and_transport_tests {
         });
         let c_ch = CString::new(ch_resp.to_string()).unwrap();
         let _ = unsafe {
-            take_c_string(aiagent_ios_submit_transport_response_json(handle, c_ch.as_ptr()))
+            take_c_string(aiagent_ios_submit_transport_response_json(
+                handle,
+                c_ch.as_ptr(),
+            ))
         };
 
-        let ws_evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let ws_evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert_eq!(ws_evts.state.spaces_count, 1);
         assert_eq!(ws_evts.state.approvals_count, 1);
         assert_eq!(ws_evts.state.available_models, vec!["gemini-2.5-pro"]);
 
         // 3. SelectChannel -> queues FetchMessages + ConnectSse
-        let sel_ch = CString::new(
-            r#"{"type":"select_channel","space_id":"sp-1","channel_id":"ch-1"}"#,
-        )
-        .unwrap();
+        let sel_ch =
+            CString::new(r#"{"type":"select_channel","space_id":"sp-1","channel_id":"ch-1"}"#)
+                .unwrap();
         let _ = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, sel_ch.as_ptr())) };
         let sel_reqs: IosPollTransportRequestsResponse = serde_json::from_str(&unsafe {
             take_c_string(aiagent_ios_poll_transport_requests_json(handle))
@@ -897,10 +911,9 @@ mod r7_a_ffi_and_transport_tests {
         })
         .unwrap();
         assert!(sse_sub.ok && sse_sub.event_count >= 2);
-        let sse_evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let sse_evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert!(sse_evts.state.sse_connected);
 
         // 4. SendMessage -> verifies Idempotency-Key & X-CSRF-Token headers
@@ -938,10 +951,9 @@ mod r7_a_ffi_and_transport_tests {
                 c_msg.as_ptr(),
             ))
         };
-        let msg_evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let msg_evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert!(msg_evts.events.iter().any(|e| e.kind == "message_sent"));
 
         // 5. SSE 410 Gone -> triggers ReloadFullSnapshot (re-enqueues workspace + messages)
@@ -955,10 +967,9 @@ mod r7_a_ffi_and_transport_tests {
         });
         let c_410 = CString::new(sse_410.to_string()).unwrap();
         let _ = unsafe { take_c_string(aiagent_ios_submit_sse_event_json(handle, c_410.as_ptr())) };
-        let evts_410: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let evts_410: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert!(!evts_410.state.sse_connected);
         assert!(
             evts_410
@@ -1014,7 +1025,11 @@ mod r7_a_ffi_and_transport_tests {
         .unwrap();
         let chunk_req = &up_chunk_reqs.requests[0];
         assert_eq!(chunk_req.method, "PUT");
-        assert!(chunk_req.url.ends_with("/v1/multimodal/uploads/up-1/chunks/0"));
+        assert!(
+            chunk_req
+                .url
+                .ends_with("/v1/multimodal/uploads/up-1/chunks/0")
+        );
         assert!(chunk_req.headers.contains_key("X-Chunk-Sha256"));
         let chunk_resp = serde_json::json!({
             "request_id": chunk_req.request_id,
@@ -1036,7 +1051,11 @@ mod r7_a_ffi_and_transport_tests {
         })
         .unwrap();
         let done_req = &up_done_reqs.requests[0];
-        assert!(done_req.url.ends_with("/v1/multimodal/uploads/up-1/complete"));
+        assert!(
+            done_req
+                .url
+                .ends_with("/v1/multimodal/uploads/up-1/complete")
+        );
         let done_resp = serde_json::json!({
             "request_id": done_req.request_id,
             "generation": done_req.generation,
@@ -1051,11 +1070,15 @@ mod r7_a_ffi_and_transport_tests {
                 CString::new(done_resp.to_string()).unwrap().as_ptr(),
             ))
         };
-        let up_evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
-        assert!(up_evts.events.iter().any(|e| e.kind == "attachment_uploaded"));
+        let up_evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
+        assert!(
+            up_evts
+                .events
+                .iter()
+                .any(|e| e.kind == "attachment_uploaded")
+        );
         assert_eq!(up_evts.state.uploaded_artifacts_count, 1);
 
         // 7. SubmitApprovalDecision -> POST /v1/approvals/appr-1/decision
@@ -1088,11 +1111,15 @@ mod r7_a_ffi_and_transport_tests {
                 CString::new(appr_resp.to_string()).unwrap().as_ptr(),
             ))
         };
-        let appr_evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
-        assert!(appr_evts.events.iter().any(|e| e.kind == "approval_settled"));
+        let appr_evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
+        assert!(
+            appr_evts
+                .events
+                .iter()
+                .any(|e| e.kind == "approval_settled")
+        );
 
         // 8. Logout -> DELETE /v1/auth/session + reconnect strictly forbidden afterwards
         let logout = CString::new(r#"{"type":"logout_and_purge","reason":"user_logout"}"#).unwrap();
@@ -1118,10 +1145,9 @@ mod r7_a_ffi_and_transport_tests {
                 CString::new(logout_resp.to_string()).unwrap().as_ptr(),
             ))
         };
-        let logout_evts: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let logout_evts: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert!(logout_evts.events.iter().any(|e| e.kind == "logged_out"));
 
         // Attempt to reconnect SSE after logout -> MUST fail closed and queue 0 requests.
@@ -1173,8 +1199,7 @@ mod r7_a_ffi_and_transport_tests {
         let _ = unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) };
 
         // 1. Trigger FetchMessages -> simulate 429 with Retry-After: 2 -> must schedule retry with 2000ms
-        let fetch =
-            CString::new(r#"{"type":"fetch_messages","channel_id":"ch-retry"}"#).unwrap();
+        let fetch = CString::new(r#"{"type":"fetch_messages","channel_id":"ch-retry"}"#).unwrap();
         let _ = unsafe { take_c_string(aiagent_ios_dispatch_json(handle, fetch.as_ptr())) };
         let f_reqs: IosPollTransportRequestsResponse = serde_json::from_str(&unsafe {
             take_c_string(aiagent_ios_poll_transport_requests_json(handle))
@@ -1275,10 +1300,9 @@ mod r7_a_ffi_and_transport_tests {
         })
         .unwrap();
         assert!(sub_403.ok && !sub_403.retry_scheduled);
-        let evts_403: IosPollEventsResponse = serde_json::from_str(&unsafe {
-            take_c_string(aiagent_ios_poll_events_json(handle))
-        })
-        .unwrap();
+        let evts_403: IosPollEventsResponse =
+            serde_json::from_str(&unsafe { take_c_string(aiagent_ios_poll_events_json(handle)) })
+                .unwrap();
         assert!(evts_403.state.reauth_required);
         assert!(
             evts_403

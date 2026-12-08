@@ -6,28 +6,27 @@
 //! - Minimum touch target >= 44pt (`44px` CSS logical pixels) on every interactive element
 //! - iOS safe-area insets (`env(safe-area-inset-*)` + dynamic bridge overrides)
 //! - Japanese IME composition guard (`compositionstart`/`compositionend` + 50ms Safari guard)
+//! - Incremental Mobile DOM Patch (`window.aiagentApplyDomPatch`) that NEVER touches `#v8-composer`
+//!   or `#v8-input`, preserving composer focus, caret, selection, IME composition, and scroll state
 //! - Trusted shell bar (`z-index >= TRUSTED_SHELL_Z_INDEX`, `min-height >= TRUSTED_SHELL_MIN_HEIGHT_PX`)
 //! - Strict CSP with zero external network script/style/frame loads
 
+use crate::dom_patch::{
+    render_activity_panel_html, render_attachment_drafts_html, render_channel_list_html,
+    render_message_list_html, render_space_list_html, render_status_bar_html,
+    render_theme_tokens_css,
+};
 use crate::session::{IosSession, MIN_TOUCH_TARGET_PT};
-use client_core::ObserveFreshness;
 use client_view_model::{
-    ChannelDrawerEdge, DEFAULT_SAFARI_IME_GUARD_MS, DesignTokensProjection, IME_PROCESS_KEY_CODE,
-    SpaceRailOrientation, TRUSTED_SHELL_MIN_HEIGHT_PX, TRUSTED_SHELL_Z_INDEX, escape_html,
+    ChannelDrawerEdge, DEFAULT_SAFARI_IME_GUARD_MS, IME_PROCESS_KEY_CODE, SpaceRailOrientation,
+    TRUSTED_SHELL_MIN_HEIGHT_PX, TRUSTED_SHELL_Z_INDEX, escape_html,
 };
 
 /// Renders the complete self-contained HTML5 document for `aiagent-app://shell/index.html`.
 #[must_use]
 pub fn render_ios_shell_html(session: &IosSession) -> String {
-    let tokens = DesignTokensProjection::from_theme(&session.app.active_theme);
-    let mut css_vars = String::new();
-    for (k, v) in &tokens.css_custom_properties {
-        css_vars.push_str(&format!("  {k}: {v};\n"));
-    }
+    let theme_tokens_css = render_theme_tokens_css(session);
     let layout = &session.mobile_layout;
-    let insets = &session.safe_area_insets;
-    let active_space = session.active_space_id();
-    let active_channel = session.app.navigation.active_channel_id();
 
     let rail_orientation = match layout.space_rail_orientation {
         SpaceRailOrientation::LeftVertical => "left-vertical",
@@ -40,91 +39,24 @@ pub fn render_ios_shell_html(session: &IosSession) -> String {
     } else {
         "false"
     };
-
-    let mut space_buttons_html = String::new();
-    for space in &session.app.navigation.spaces {
-        let is_selected = active_space.as_deref() == Some(space.space_id.as_str());
-        let selected_class = if is_selected {
-            "space-item active"
-        } else {
-            "space-item"
-        };
-        let aria_current = if is_selected {
-            " aria-current=\"page\""
-        } else {
-            ""
-        };
-        let monogram: String = space
-            .name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "S".to_string());
-        let id_esc = escape_html(&space.space_id);
-        let name_esc = escape_html(&space.name);
-        let mono_esc = escape_html(&monogram);
-        space_buttons_html.push_str(&format!(
-            "<button type=\"button\" class=\"{selected_class}\" data-space-id=\"{id_esc}\" aria-label=\"Space: {name_esc}\"{aria_current} data-action=\"select_space\">{mono_esc}</button>"
-        ));
-    }
-
-    let mut channel_items_html = String::new();
-    let channels_for_space = active_space
-        .as_deref()
-        .and_then(|sid| session.app.navigation.channels_by_space.get(sid));
-    if let Some(channels) = channels_for_space {
-        for ch in channels {
-            let selected_class = if active_channel == Some(ch.channel_id.as_str()) {
-                "channel-item active"
-            } else {
-                "channel-item"
-            };
-            let sp_esc = escape_html(&ch.space_id);
-            let ch_esc = escape_html(&ch.channel_id);
-            let name_esc = escape_html(&ch.name);
-            channel_items_html.push_str(&format!(
-                "<button type=\"button\" class=\"{selected_class}\" data-channel-id=\"{ch_esc}\" aria-label=\"Channel: {name_esc}\" data-action=\"select_channel\" data-space-id=\"{sp_esc}\"># {name_esc}</button>"
-            ));
-        }
-    }
-
-    let mut messages_html = String::new();
-    for msg in &session.app.chat.messages {
-        let role_label = match msg.role {
-            client_core::MessageRole::User => "User",
-            client_core::MessageRole::Assistant => "Assistant",
-            client_core::MessageRole::System => "System",
-        };
-        let content_esc = escape_html(&msg.content);
-        messages_html.push_str(&format!(
-            "<article class=\"message-card\" aria-label=\"{role_label} message\"><div class=\"message-role\">{role_label}</div><div class=\"message-body\">{content_esc}</div></article>"
-        ));
-    }
-    if messages_html.is_empty() {
-        messages_html.push_str(
-            "<div class=\"empty-timeline\" role=\"status\">Select a channel or start a conversation.</div>",
-        );
-    }
-
-    let observe_status = if session.app.browser_observe.production_hard_off {
-        "HARD_OFF"
+    let right_panel_open_attr = if layout.right_panel_sheet_open {
+        "true"
     } else {
-        match session.app.browser_observe.freshness {
-            ObserveFreshness::Live => "LIVE",
-            ObserveFreshness::Stale => "STALE",
-            ObserveFreshness::PrivacyBlocked => "PRIVACY_BLOCKED",
-            ObserveFreshness::Revoked => "REVOKED",
-            ObserveFreshness::Paused => "PAUSED",
-            ObserveFreshness::Disconnected => "DISCONNECTED",
-        }
+        "false"
+    };
+    let reauth_attr = if session.reauth_required {
+        "true"
+    } else {
+        "false"
     };
 
-    let reauth_banner_html = if session.reauth_required {
-        "<div class=\"reauth-banner\" role=\"alert\" data-reauth-required=\"true\"><span>Session paused in background. Re-authorization required before reconnecting streams.</span><button type=\"button\" class=\"touch-btn\" aria-label=\"Re-authorize session\" data-action=\"request_native_reauth\">Re-authorize</button></div>"
-    } else {
-        ""
-    };
-
+    let space_list_html = render_space_list_html(session);
+    let channel_list_html = render_channel_list_html(session);
+    let message_list_html = render_message_list_html(session);
+    let status_bar_html = render_status_bar_html(session);
+    let activity_panel_html = render_activity_panel_html(session);
+    let attachment_drafts_html = render_attachment_drafts_html(session);
+    let theme_label_esc = escape_html(&session.app.active_theme.id);
     let draft_esc = escape_html(&session.app.chat.draft_text);
     let base_url_esc = escape_html(&session.base_url);
     let touch_px = MIN_TOUCH_TARGET_PT;
@@ -137,15 +69,10 @@ pub fn render_ios_shell_html(session: &IosSession) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
 <title>AiAgent Spaces (iOS Rust Core)</title>
+<style id="rust-theme-tokens">
+{theme_tokens_css}
+</style>
 <style>
-:root {{
-{css_vars}
-  --ios-safe-top: max(env(safe-area-inset-top, 0px), {safe_top}px);
-  --ios-safe-bottom: max(env(safe-area-inset-bottom, 0px), {safe_bottom}px);
-  --ios-safe-left: max(env(safe-area-inset-left, 0px), {safe_left}px);
-  --ios-safe-right: max(env(safe-area-inset-right, 0px), {safe_right}px);
-  --min-touch-target: {touch_px}px;
-}}
 * {{ box-sizing: border-box; }}
 html, body {{
   margin: 0;
@@ -210,6 +137,20 @@ html, body {{
 .channel-drawer[data-open="true"] {{
   display: flex;
 }}
+.activity-panel {{
+  width: 240px;
+  flex-shrink: 0;
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 8px;
+  background: var(--aiagent-color-surface, #18181c);
+  border-left: 1px solid var(--aiagent-color-border, #2e2e36);
+  overflow-y: auto;
+}}
+.activity-panel[data-open="true"] {{
+  display: flex;
+}}
 .main-pane {{
   flex: 1;
   display: flex;
@@ -223,6 +164,18 @@ html, body {{
   display: flex;
   flex-direction: column;
   gap: 10px;
+}}
+.attachment-drafts {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 12px;
+}}
+.attachment-chip {{
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--aiagent-color-elevated, #24242b);
 }}
 .composer {{
   display: flex;
@@ -291,31 +244,36 @@ html, body {{
 }}
 </style>
 </head>
-<body data-origin="{base_url_esc}" data-min-touch-target-pt="{touch_px}">
+<body data-origin="{base_url_esc}" data-min-touch-target-pt="{touch_px}" data-theme="{theme_label_esc}" data-reauth-required="{reauth_attr}">
 <div class="app-root" data-space-rail-orientation="{rail_orientation}" data-channel-drawer-edge="{drawer_edge}">
   <header class="trusted-shell-header" role="banner" aria-label="Trusted Shell Header">
     <button type="button" class="touch-btn" aria-label="Toggle channel drawer" data-action="toggle_channel_drawer">Channels</button>
-    <span class="observe-badge" data-observe-status="{observe_status}" aria-label="Browser observation status">Observe: {observe_status}</span>
+    <div id="v8-status-bar">{status_bar_html}</div>
+    <span id="v8-theme-label" hidden>{theme_label_esc}</span>
     <button type="button" class="touch-btn" aria-label="Attach file" data-action="open_document_picker">Attach</button>
   </header>
-  {reauth_banner_html}
   <div class="shell-body">
-    <nav class="space-rail" data-space-rail-orientation="{rail_orientation}" aria-label="Spaces">
-      <button type="button" class="space-item" aria-label="Home" data-action="open_home">H</button>
-      {space_buttons_html}
+    <nav id="v8-space-list" class="space-rail" data-space-rail-orientation="{rail_orientation}" aria-label="Spaces">
+      {space_list_html}
     </nav>
-    <aside class="channel-drawer" data-channel-drawer-edge="{drawer_edge}" data-open="{drawer_open_attr}" aria-label="Channel List">
-      {channel_items_html}
+    <aside id="v8-channel-list" class="channel-drawer" data-channel-drawer-edge="{drawer_edge}" data-open="{drawer_open_attr}" aria-label="Channel List">
+      {channel_list_html}
     </aside>
     <main class="main-pane" role="main" aria-label="Conversation">
-      <section class="timeline" aria-label="Messages">
-        {messages_html}
+      <section id="v8-message-list" class="timeline" aria-label="Messages">
+        {message_list_html}
       </section>
-      <form class="composer" onsubmit="return aiagentSubmitComposer(event)">
-        <textarea id="composer-input" class="composer-input" rows="1" aria-label="Message input" placeholder="メッセージを入力…">{draft_esc}</textarea>
+      <div id="v8-attachment-drafts" class="attachment-drafts" aria-label="Pending attachments">
+        {attachment_drafts_html}
+      </div>
+      <form id="v8-composer" class="composer" onsubmit="return aiagentSubmitComposer(event)">
+        <textarea id="v8-input" class="composer-input" rows="1" aria-label="Message input" placeholder="メッセージを入力…">{draft_esc}</textarea>
         <button type="submit" class="touch-btn" aria-label="Send message">Send</button>
       </form>
     </main>
+    <aside id="v8-activity-panel" class="activity-panel" data-open="{right_panel_open_attr}" aria-label="Activity Panel">
+      {activity_panel_html}
+    </aside>
   </div>
 </div>
 <script>
@@ -324,6 +282,7 @@ html, body {{
   let lastCompositionEndMs = 0;
   const SAFARI_IME_GUARD_MS = {ime_guard_ms};
   const IME_PROCESS_KEY = {ime_process_key};
+  const FORBIDDEN_PATCH_IDS = Object.freeze({{ 'v8-composer': true, 'v8-input': true }});
 
   window.aiagentDispatch = function(payload) {{
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aiagentBridge) {{
@@ -331,7 +290,53 @@ html, body {{
     }}
   }};
 
-  const input = document.getElementById('composer-input');
+  // Incremental DOM patch entrypoint: updates ONLY changed regions and shell attributes
+  // without reloading the WebView or touching #v8-composer / #v8-input (preserving focus,
+  // caret, text selection, Japanese IME composition, and timeline scroll position).
+  window.aiagentApplyDomPatch = function(patch) {{
+    if (!patch || typeof patch !== 'object') return false;
+    var timeline = document.getElementById('v8-message-list');
+    var wasNearBottom = true;
+    var prevScrollTop = 0;
+    if (timeline) {{
+      prevScrollTop = timeline.scrollTop;
+      wasNearBottom = (timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight) <= 48;
+    }}
+
+    if (Array.isArray(patch.changedRegions)) {{
+      for (var i = 0; i < patch.changedRegions.length; i++) {{
+        var item = patch.changedRegions[i];
+        if (!item || !item.elementId || FORBIDDEN_PATCH_IDS[item.elementId]) continue;
+        var el = document.getElementById(item.elementId);
+        if (!el) continue;
+        if (item.isTextOnly) {{
+          el.textContent = item.content || '';
+        }} else {{
+          el.innerHTML = item.content || '';
+        }}
+      }}
+    }}
+
+    if (patch.attrsChanged && patch.attrs) {{
+      var drawer = document.getElementById('v8-channel-list');
+      if (drawer) drawer.setAttribute('data-open', patch.attrs.drawerOpen ? 'true' : 'false');
+      var panel = document.getElementById('v8-activity-panel');
+      if (panel) panel.setAttribute('data-open', patch.attrs.rightPanelOpen ? 'true' : 'false');
+      document.body.setAttribute('data-reauth-required', patch.attrs.requiresReauth ? 'true' : 'false');
+      if (patch.attrs.themeId) document.body.setAttribute('data-theme', patch.attrs.themeId);
+    }}
+
+    if (timeline) {{
+      if (wasNearBottom) {{
+        timeline.scrollTop = timeline.scrollHeight;
+      }} else {{
+        timeline.scrollTop = prevScrollTop;
+      }}
+    }}
+    return true;
+  }};
+
+  const input = document.getElementById('v8-input');
   if (input) {{
     input.addEventListener('compositionstart', function() {{
       isComposing = true;
@@ -359,7 +364,7 @@ html, body {{
 
   window.aiagentSubmitComposer = function(e) {{
     if (e && e.preventDefault) e.preventDefault();
-    const el = document.getElementById('composer-input');
+    const el = document.getElementById('v8-input');
     const text = el ? el.value : '';
     window.aiagentDispatch({{
       type: 'submit_draft',
@@ -385,24 +390,24 @@ document.addEventListener('click', function(ev) {{
 </script>
 </body>
 </html>"##,
-        css_vars = css_vars,
-        safe_top = insets.top_pt,
-        safe_bottom = insets.bottom_pt,
-        safe_left = insets.left_pt,
-        safe_right = insets.right_pt,
+        theme_tokens_css = theme_tokens_css,
         touch_px = touch_px,
         trusted_z = TRUSTED_SHELL_Z_INDEX,
         trusted_min_h = TRUSTED_SHELL_MIN_HEIGHT_PX,
         base_url_esc = base_url_esc,
+        theme_label_esc = theme_label_esc,
+        reauth_attr = reauth_attr,
         rail_orientation = rail_orientation,
         drawer_edge = drawer_edge,
-        observe_status = observe_status,
-        reauth_banner_html = reauth_banner_html,
-        space_buttons_html = space_buttons_html,
+        status_bar_html = status_bar_html,
+        space_list_html = space_list_html,
         drawer_open_attr = drawer_open_attr,
-        channel_items_html = channel_items_html,
-        messages_html = messages_html,
+        channel_list_html = channel_list_html,
+        message_list_html = message_list_html,
+        attachment_drafts_html = attachment_drafts_html,
         draft_esc = draft_esc,
+        right_panel_open_attr = right_panel_open_attr,
+        activity_panel_html = activity_panel_html,
         ime_guard_ms = DEFAULT_SAFARI_IME_GUARD_MS,
         ime_process_key = IME_PROCESS_KEY_CODE,
     )

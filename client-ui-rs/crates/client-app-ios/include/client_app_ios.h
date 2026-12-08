@@ -12,8 +12,9 @@ extern "C" {
  * Opaque handle to a Rust-managed iOS Spaces V8 session.
  * Created with aiagent_ios_create_session and destroyed with aiagent_ios_destroy_session.
  *
- * Thread-safe and lifetime-safe: concurrent calls and delayed callbacks after destruction
- * fail closed without dereferencing freed memory.
+ * ABA-safe, thread-safe, and lifetime-safe: handles are backed by a strictly monotonic,
+ * never-reused 64-bit registry key rather than recycled heap addresses. Concurrent calls
+ * and delayed callbacks after destruction fail closed without dereferencing freed memory.
  */
 typedef struct AiAgentIosSession AiAgentIosSession;
 
@@ -63,14 +64,15 @@ char *aiagent_ios_poll_events_json(AiAgentIosSession *session);
  * by the Swift URLSession transport adapter (IosTransportAdapter.swift).
  *
  * @param session Valid session handle from aiagent_ios_create_session.
- * @return Heap-allocated NUL-terminated UTF-8 JSON payload containing request array and
- *         generation/epoch cancellation fences. Must be freed with aiagent_ios_free_string.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON payload containing request array,
+ *         TransportIdentityEnvelope, and generation/epoch cancellation fences.
+ *         Must be freed with aiagent_ios_free_string.
  */
 char *aiagent_ios_poll_transport_requests_json(AiAgentIosSession *session);
 
 /**
  * Submits a raw HTTP response executed by Swift URLSession back into the Rust state machine.
- * Stale generation/epoch responses are discarded cleanly in Rust.
+ * Stale session/transport/origin/generation/epoch responses are discarded cleanly in Rust.
  *
  * @param session Valid session handle from aiagent_ios_create_session.
  * @param response_json NUL-terminated UTF-8 JSON IosTransportResponse payload.
@@ -104,6 +106,23 @@ char *aiagent_ios_submit_sse_event_json(
 char *aiagent_ios_render_shell_html(AiAgentIosSession *session);
 
 /**
+ * Computes and returns a minimal incremental MobileDomPatch JSON payload for
+ * window.aiagentApplyDomPatch(...) in iOS WKWebView without full WebView reload.
+ * Never patches #v8-composer or #v8-input, preserving IME composition, focus, caret, and selection.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON MobileDomPatch string.
+ *         Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_poll_dom_patch_json(AiAgentIosSession *session);
+
+/**
+ * Resets the incremental DOM patch tracker (e.g., before a full WebView skeleton remount).
+ * Safe to call with NULL or a destroyed handle.
+ */
+void aiagent_ios_reset_dom_patch_tracker(AiAgentIosSession *session);
+
+/**
  * Handles iOS background transition: cancels all in-flight HTTP/SSE requests, disconnects Observe WS,
  * wipes Observe frame/texture buffers immediately, and flags re-authorization required for resume.
  *
@@ -124,6 +143,7 @@ char *aiagent_ios_on_resume(AiAgentIosSession *session);
 /**
  * Destroys an iOS session handle, cancels all in-flight HTTP/SSE streams, and zeroizes all
  * sensitive in-memory state. Safe to call with NULL or repeatedly (idempotent).
+ * Destroyed handles are never reused.
  */
 void aiagent_ios_destroy_session(AiAgentIosSession *session);
 

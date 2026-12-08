@@ -2,25 +2,44 @@ import Foundation
 
 /// Thin OS/ATS/TLS `URLSession` transport adapter for `client-app-ios`.
 ///
-/// Architecture invariants (see `adr-ios-transport.md`):
+/// Architecture & security invariants (see `adr-ios-transport.md` and R8 A-01 / A-03 / A-08):
 /// - Holds ZERO business state (all auth, workspace, chat, approval, SSE, retry, and Observe logic
 ///   lives exclusively in Rust `client-app-ios`).
+/// - Uses a weak delegate proxy (`WeakURLSessionDelegateProxy`) so `URLSession` NEVER strongly
+///   retains `IosTransportAdapter` (eliminating the classic `URLSession` retain cycle).
 /// - Uses `URLSessionConfiguration.ephemeral` (no disk cache, no persistent cookie storage).
 /// - Enforces strict Apple ATS & system TLS trust evaluation (NEVER bypasses TLS validation).
-/// - Forbids plaintext `http://` requests and rejects cross-origin or HTTPS->HTTP redirects
-///   fail-closed so `Authorization`, `Cookie`, and `X-CSRF-Token` are never leaked across origins.
-/// - Cancels all in-flight `URLSessionTask` instances immediately on `.background`, `logout`,
-///   origin switch, or `deinit`.
-final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+/// - Forbids plaintext `http://` requests, rejects credential-bearing query strings fail-closed,
+///   and blocks ALL HTTP redirects fail-closed (`completionHandler(nil)`) so `Authorization`,
+///   `Cookie`, and `X-CSRF-Token` are never replayed or leaked across redirects.
+/// - Stamps and echoes `TransportIdentityEnvelope` (`sessionInstanceId`, `transportInstanceId`,
+///   `sessionGeneration`, `canonicalOrigin`) on every HTTP/SSE task and cancels tasks from older
+///   session/transport instances immediately.
+/// - Supports file-slice chunk streaming (`upload_file_path` + offset + length, <= 2 MiB/chunk)
+///   for attachments up to 25 MiB without >4 MiB Base64 JSON FFI blowup.
+/// - Calls `urlSession.invalidateAndCancel()` explicitly on `invalidate(reason:)` (logout,
+///   origin switch, and `deinit`).
+final class IosTransportAdapter: NSObject {
+    struct TransportIdentity: Codable, Equatable {
+        let sessionInstanceId: UInt64
+        let transportInstanceId: UInt64
+        let sessionGeneration: UInt64
+        let canonicalOrigin: String
+    }
+
     struct QueuedRequest: Decodable {
         let request_id: String
         let generation: UInt64
         let session_epoch: UInt64
+        let identity: TransportIdentity
         let method: String
         let url: String
         let headers: [String: String]
         let body: String?
         let body_base64: String?
+        let upload_file_path: String?
+        let upload_file_offset: UInt64?
+        let upload_file_length: UInt64?
         let is_sse: Bool
         let retry_after_ms: UInt64?
     }
@@ -30,6 +49,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         let generation: UInt64
         let session_epoch: UInt64
         let cancelled_before_generation: UInt64
+        let identity: TransportIdentity
         let requests: [QueuedRequest]
         let error: String?
     }
@@ -38,6 +58,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         let requestId: String
         let generation: UInt64
         let sessionEpoch: UInt64
+        let identity: TransportIdentity
         let isSSE: Bool
         let originalOrigin: String
         var statusCode: Int = 0
@@ -46,19 +67,77 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         var sseConnectedSent: Bool = false
     }
 
+    /// Weak proxy breaking the `URLSession` -> `delegate` strong reference cycle.
+    private final class WeakURLSessionDelegateProxy: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+        weak var owner: IosTransportAdapter?
+
+        init(owner: IosTransportAdapter) {
+            self.owner = owner
+            super.init()
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // Fail-closed: never follow HTTP redirects on credentialed API/SSE requests.
+            let _ = (session, task, response, request)
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let owner else {
+                completionHandler(.cancel)
+                return
+            }
+            owner.handleDidReceiveResponse(dataTask: dataTask, response: response, completionHandler: completionHandler)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            owner?.handleDidReceiveData(dataTask: dataTask, data: data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            owner?.handleDidComplete(task: task, error: error)
+        }
+    }
+
     typealias ResponseSubmitHandler = (_ responseJSON: String) -> Void
     typealias SseSubmitHandler = (_ sseEventJSON: String) -> Void
+
+    private static let maxUploadChunkBytes = 2 * 1024 * 1024
+    private static let forbiddenQueryTokenKeys: Set<String> = [
+        "token",
+        "access_token",
+        "bearer",
+        "api_key",
+        "apikey",
+        "csrf",
+        "csrf_token",
+        "session_token",
+    ]
 
     private let stateQueue = DispatchQueue(
         label: "com.aiagent.spaces.ios-transport-adapter",
         qos: .userInitiated
     )
     private let delegateOperationQueue: OperationQueue
-    private var urlSession: URLSession!
+    private var urlSession: URLSession?
+    private var isInvalidated: Bool = false
 
     private var activeTasks: [Int: ActiveTaskState] = [:]
     private var taskByIdentifier: [Int: URLSessionDataTask] = [:]
     private var minActiveGeneration: UInt64 = 0
+    private var activeSessionInstanceId: UInt64?
+    private var activeTransportInstanceId: UInt64?
 
     private let onSubmitResponse: ResponseSubmitHandler
     private let onSubmitSseEvent: SseSubmitHandler
@@ -82,16 +161,38 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
+
+        let proxy = WeakURLSessionDelegateProxy(owner: self)
         self.urlSession = URLSession(
             configuration: config,
-            delegate: self,
+            delegate: proxy,
             delegateQueue: delegateOperationQueue
         )
     }
 
     deinit {
-        cancelAll(reason: "adapter_deinit")
         urlSession?.invalidateAndCancel()
+        urlSession = nil
+        delegateOperationQueue.cancelAllOperations()
+    }
+
+    /// Permanently invalidates the underlying `URLSession`, cancels every in-flight task, and
+    /// drops all queued delegate callbacks (called on logout, origin switch, and bridge deinit).
+    func invalidate(reason: String) {
+        let _ = reason
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.isInvalidated = true
+            self.minActiveGeneration &+= 1
+            for (_, task) in self.taskByIdentifier {
+                task.cancel()
+            }
+            self.taskByIdentifier.removeAll()
+            self.activeTasks.removeAll()
+            self.urlSession?.invalidateAndCancel()
+            self.urlSession = nil
+            self.delegateOperationQueue.cancelAllOperations()
+        }
     }
 
     /// Processes a JSON payload returned by `aiagent_ios_poll_transport_requests_json`.
@@ -100,6 +201,20 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
               let envelope = try? JSONDecoder().decode(PollRequestsEnvelope.self, from: data),
               envelope.ok else {
             return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self, !self.isInvalidated else { return }
+            let envId = envelope.identity
+            if self.activeSessionInstanceId != envId.sessionInstanceId
+                || self.activeTransportInstanceId != envId.transportInstanceId {
+                self.activeSessionInstanceId = envId.sessionInstanceId
+                self.activeTransportInstanceId = envId.transportInstanceId
+                self.cancelTasksNotMatching(
+                    sessionInstanceId: envId.sessionInstanceId,
+                    transportInstanceId: envId.transportInstanceId
+                )
+            }
         }
 
         if envelope.cancelled_before_generation > 0 {
@@ -129,7 +244,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         }
     }
 
-    /// Immediately cancels every active `URLSessionDataTask` (called on `.background`, `logout`, `deinit`).
+    /// Immediately cancels every active `URLSessionDataTask` (called on `.background`).
     func cancelAll(reason: String) {
         let _ = reason
         stateQueue.async { [weak self] in
@@ -140,6 +255,20 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
             }
             self.taskByIdentifier.removeAll()
             self.activeTasks.removeAll()
+        }
+    }
+
+    private func cancelTasksNotMatching(sessionInstanceId: UInt64, transportInstanceId: UInt64) {
+        let staleIds = activeTasks
+            .filter {
+                $0.value.identity.sessionInstanceId != sessionInstanceId
+                    || $0.value.identity.transportInstanceId != transportInstanceId
+            }
+            .map { $0.key }
+        for taskId in staleIds {
+            taskByIdentifier[taskId]?.cancel()
+            taskByIdentifier.removeValue(forKey: taskId)
+            activeTasks.removeValue(forKey: taskId)
         }
     }
 
@@ -158,7 +287,14 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
     }
 
     private func startRequestOnStateQueue(_ req: QueuedRequest) {
+        guard !isInvalidated, let session = urlSession else { return }
         if req.generation < minActiveGeneration {
+            return
+        }
+        if let activeSid = activeSessionInstanceId, activeSid != req.identity.sessionInstanceId {
+            return
+        }
+        if let activeTid = activeTransportInstanceId, activeTid != req.identity.transportInstanceId {
             return
         }
 
@@ -173,6 +309,15 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
             return
         }
 
+        // Security invariant (A-08): forbid credential-bearing query parameters.
+        if Self.containsForbiddenQueryToken(url: url) {
+            submitLocalError(
+                for: req,
+                message: "rejected_query_string_credential"
+            )
+            return
+        }
+
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = req.method
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
@@ -181,18 +326,31 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
             urlRequest.setValue(headerVal, forHTTPHeaderField: headerKey)
         }
 
-        if let b64 = req.body_base64, let rawData = Data(base64Encoded: b64) {
+        if let filePath = req.upload_file_path,
+           let offset = req.upload_file_offset,
+           let length = req.upload_file_length {
+            guard length > 0, length <= UInt64(Self.maxUploadChunkBytes) else {
+                submitLocalError(for: req, message: "invalid_upload_chunk_length")
+                return
+            }
+            guard let sliceData = Self.readFileSlice(path: filePath, offset: offset, length: Int(length)) else {
+                submitLocalError(for: req, message: "failed_to_read_upload_chunk_from_file")
+                return
+            }
+            urlRequest.httpBody = sliceData
+        } else if let b64 = req.body_base64, let rawData = Data(base64Encoded: b64) {
             urlRequest.httpBody = rawData
         } else if let bodyText = req.body {
             urlRequest.httpBody = bodyText.data(using: .utf8)
         }
 
-        let task = urlSession.dataTask(with: urlRequest)
+        let task = session.dataTask(with: urlRequest)
         let taskId = task.taskIdentifier
         activeTasks[taskId] = ActiveTaskState(
             requestId: req.request_id,
             generation: req.generation,
             sessionEpoch: req.session_epoch,
+            identity: req.identity,
             isSSE: req.is_sse,
             originalOrigin: origin
         )
@@ -200,37 +358,11 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         task.resume()
     }
 
-    // MARK: - URLSessionTaskDelegate (Cross-Origin Redirect Protection)
+    // MARK: - Delegate Handlers (invoked via WeakURLSessionDelegateProxy)
 
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        stateQueue.async { [weak self] in
-            guard let self,
-                  let state = self.activeTasks[task.taskIdentifier],
-                  let targetURL = request.url,
-                  let targetScheme = targetURL.scheme?.lowercased(),
-                  targetScheme == "https",
-                  let targetOrigin = Self.canonicalOrigin(for: targetURL),
-                  targetOrigin == state.originalOrigin else {
-                // Fail-closed: never follow non-HTTPS or cross-origin redirects with credentials.
-                completionHandler(nil)
-                return
-            }
-            completionHandler(request)
-        }
-    }
-
-    // MARK: - URLSessionDataDelegate
-
-    func urlSession(
-        _ session: URLSession,
+    private func handleDidReceiveResponse(
         dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
+        response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         let taskId = dataTask.taskIdentifier
@@ -239,11 +371,12 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         let headers = Self.extractHeaders(httpResp)
 
         stateQueue.async { [weak self] in
-            guard let self, var state = self.activeTasks[taskId] else {
+            guard let self, !self.isInvalidated, var state = self.activeTasks[taskId] else {
                 completionHandler(.cancel)
                 return
             }
-            if state.generation < self.minActiveGeneration {
+            if state.generation < self.minActiveGeneration
+                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId) {
                 self.activeTasks.removeValue(forKey: taskId)
                 self.taskByIdentifier.removeValue(forKey: taskId)
                 completionHandler(.cancel)
@@ -261,6 +394,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                         requestId: state.requestId,
                         generation: state.generation,
                         sessionEpoch: state.sessionEpoch,
+                        identity: state.identity,
                         status: 200,
                         connected: true,
                         disconnected: false,
@@ -275,6 +409,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                         requestId: state.requestId,
                         generation: state.generation,
                         sessionEpoch: state.sessionEpoch,
+                        identity: state.identity,
                         status: statusCode,
                         connected: false,
                         disconnected: true,
@@ -290,11 +425,12 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    private func handleDidReceiveData(dataTask: URLSessionDataTask, data: Data) {
         let taskId = dataTask.taskIdentifier
         stateQueue.async { [weak self] in
-            guard let self, var state = self.activeTasks[taskId] else { return }
-            if state.generation < self.minActiveGeneration {
+            guard let self, !self.isInvalidated, var state = self.activeTasks[taskId] else { return }
+            if state.generation < self.minActiveGeneration
+                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId) {
                 dataTask.cancel()
                 self.activeTasks.removeValue(forKey: taskId)
                 self.taskByIdentifier.removeValue(forKey: taskId)
@@ -306,6 +442,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                         requestId: state.requestId,
                         generation: state.generation,
                         sessionEpoch: state.sessionEpoch,
+                        identity: state.identity,
                         status: nil,
                         connected: false,
                         disconnected: false,
@@ -323,10 +460,10 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                         requestId: state.requestId,
                         generation: state.generation,
                         sessionEpoch: state.sessionEpoch,
+                        identity: state.identity,
                         status: 0,
                         headers: [:],
-                        bodyText: nil,
-                        bodyBase64: nil,
+                        body: nil,
                         error: "http_response_exceeds_4mib_cap"
                     )
                     return
@@ -337,16 +474,17 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    private func handleDidComplete(task: URLSessionTask, error: Error?) {
         let taskId = task.taskIdentifier
         stateQueue.async { [weak self] in
-            guard let self, let state = self.activeTasks.removeValue(forKey: taskId) else {
+            guard let self, !self.isInvalidated, let state = self.activeTasks.removeValue(forKey: taskId) else {
                 self?.taskByIdentifier.removeValue(forKey: taskId)
                 return
             }
             self.taskByIdentifier.removeValue(forKey: taskId)
 
-            if state.generation < self.minActiveGeneration {
+            if state.generation < self.minActiveGeneration
+                || (self.activeSessionInstanceId != nil && self.activeSessionInstanceId != state.identity.sessionInstanceId) {
                 return
             }
 
@@ -356,6 +494,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                         requestId: state.requestId,
                         generation: state.generation,
                         sessionEpoch: state.sessionEpoch,
+                        identity: state.identity,
                         status: nil,
                         connected: false,
                         disconnected: true,
@@ -372,6 +511,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                     requestId: state.requestId,
                     generation: state.generation,
                     sessionEpoch: state.sessionEpoch,
+                    identity: state.identity,
                     status: nil,
                     connected: false,
                     disconnected: true,
@@ -385,6 +525,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                     requestId: state.requestId,
                     generation: state.generation,
                     sessionEpoch: state.sessionEpoch,
+                    identity: state.identity,
                     status: error == nil ? state.statusCode : 0,
                     headers: state.responseHeaders,
                     body: bodyText,
@@ -402,6 +543,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                 requestId: req.request_id,
                 generation: req.generation,
                 sessionEpoch: req.session_epoch,
+                identity: req.identity,
                 status: nil,
                 connected: false,
                 disconnected: true,
@@ -413,6 +555,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
                 requestId: req.request_id,
                 generation: req.generation,
                 sessionEpoch: req.session_epoch,
+                identity: req.identity,
                 status: 0,
                 headers: [:],
                 body: nil,
@@ -425,6 +568,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         requestId: String,
         generation: UInt64,
         sessionEpoch: UInt64,
+        identity: TransportIdentity,
         status: Int,
         headers: [String: String],
         body: String?,
@@ -434,6 +578,12 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
             "request_id": requestId,
             "generation": generation,
             "session_epoch": sessionEpoch,
+            "identity": [
+                "sessionInstanceId": identity.sessionInstanceId,
+                "transportInstanceId": identity.transportInstanceId,
+                "sessionGeneration": identity.sessionGeneration,
+                "canonicalOrigin": identity.canonicalOrigin,
+            ],
             "status": status,
             "headers": headers,
         ]
@@ -453,6 +603,7 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
         requestId: String,
         generation: UInt64,
         sessionEpoch: UInt64,
+        identity: TransportIdentity,
         status: Int?,
         connected: Bool,
         disconnected: Bool,
@@ -463,6 +614,12 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
             "request_id": requestId,
             "generation": generation,
             "session_epoch": sessionEpoch,
+            "identity": [
+                "sessionInstanceId": identity.sessionInstanceId,
+                "transportInstanceId": identity.transportInstanceId,
+                "sessionGeneration": identity.sessionGeneration,
+                "canonicalOrigin": identity.canonicalOrigin,
+            ],
             "connected": connected,
             "disconnected": disconnected,
         ]
@@ -479,6 +636,35 @@ final class IosTransportAdapter: NSObject, URLSessionDataDelegate, URLSessionTas
            let json = String(data: data, encoding: .utf8) {
             onSubmitSseEvent(json)
         }
+    }
+
+    private static func readFileSlice(path: String, offset: UInt64, length: Int) -> Data? {
+        guard length > 0, length <= maxUploadChunkBytes else { return nil }
+        let fileURL = URL(fileURLWithPath: path)
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: offset)
+            guard let chunk = try handle.read(upToCount: length), chunk.count == length else {
+                return nil
+            }
+            return chunk
+        } catch {
+            return nil
+        }
+    }
+
+    private static func containsForbiddenQueryToken(url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems else {
+            return false
+        }
+        for item in items {
+            if forbiddenQueryTokenKeys.contains(item.name.lowercased()) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func extractHeaders(_ response: HTTPURLResponse?) -> [String: String] {
