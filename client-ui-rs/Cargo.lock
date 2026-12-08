@@ -586,6 +586,15 @@ dependencies = [
 [[package]]
 name = "client-app-ios"
 version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-theme",
+ "client-transport",
+ "client-ui-model",
+ "client-view-model",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "client-app-web"
@@ -616,6 +625,13 @@ dependencies = [
 [[package]]
 name = "client-mobile-shell"
 version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-theme",
+ "client-view-model",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "client-render-egui"

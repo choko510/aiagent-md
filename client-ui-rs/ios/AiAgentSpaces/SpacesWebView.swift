@@ -1,0 +1,180 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import WebKit
+
+/// Thin UIKit/WKWebView container rendering the Rust-authored `aiagent-app://` shell.
+///
+/// Preserves:
+/// - Native `UITextInput` / `markedTextRange` Japanese IME composition inside WKWebView
+/// - Interactive back swipe (`allowsBackForwardNavigationGestures = true`)
+/// - Safe area insets forwarded to Rust CSS custom properties
+/// - VoiceOver accessibility landmarks & labels
+/// - `UIDocumentPickerViewController` native iOS file attachment picking
+struct SpacesWebView: UIViewRepresentable {
+    @ObservedObject var bridge: RustSessionBridge
+    let safeAreaInsets: EdgeInsets
+    let onRequestReauth: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(bridge: bridge, onRequestReauth: onRequestReauth)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        let contentController = WKUserContentController()
+        contentController.add(context.coordinator, name: Coordinator.bridgeHandlerName)
+        config.userContentController = contentController
+
+        let schemeHandler = LocalSchemeHandler {
+            bridge.renderShellHTML()
+        }
+        context.coordinator.schemeHandler = schemeHandler
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: LocalSchemeHandler.scheme)
+
+        // Isolate storage to non-persistent data store so no web credentials persist outside Keychain.
+        config.websiteDataStore = .nonPersistent()
+
+        let webView = SpacesIMEWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = schemeHandler
+        webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+
+        // VoiceOver accessibility configuration: keep inner Rust-authored ARIA landmarks navigable.
+        webView.isAccessibilityElement = false
+        webView.accessibilityLabel = "AiAgent Spaces Workspace"
+        webView.accessibilityHint = "Use the left vertical Space rail and channel drawer to navigate."
+
+        context.coordinator.webView = webView
+        webView.load(URLRequest(url: LocalSchemeHandler.shellEntryURL))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        let top = Int(safeAreaInsets.top.rounded())
+        let bottom = Int(safeAreaInsets.bottom.rounded())
+        let left = Int(safeAreaInsets.leading.rounded())
+        let right = Int(safeAreaInsets.trailing.rounded())
+
+        if context.coordinator.lastInsets != (top, bottom, left, right) {
+            context.coordinator.lastInsets = (top, bottom, left, right)
+            bridge.updateSafeAreaInsets(top: top, bottom: bottom, left: left, right: right)
+        }
+
+        // Do not reload DOM while Japanese IME has an active markedText composition range.
+        if let imeView = webView as? SpacesIMEWebView, imeView.hasActiveMarkedText {
+            return
+        }
+
+        if context.coordinator.lastRenderedRevision != bridge.shellRevision {
+            context.coordinator.lastRenderedRevision = bridge.shellRevision
+            webView.load(URLRequest(url: LocalSchemeHandler.shellEntryURL))
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKScriptMessageHandler, UIDocumentPickerDelegate {
+        static let bridgeHandlerName = "aiagentBridge"
+
+        let bridge: RustSessionBridge
+        let onRequestReauth: () -> Void
+        var schemeHandler: LocalSchemeHandler?
+        weak var webView: WKWebView?
+        var lastRenderedRevision: UInt64 = 0
+        var lastInsets: (Int, Int, Int, Int) = (-1, -1, -1, -1)
+
+        init(bridge: RustSessionBridge, onRequestReauth: @escaping () -> Void) {
+            self.bridge = bridge
+            self.onRequestReauth = onRequestReauth
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard message.name == Self.bridgeHandlerName,
+                  let body = message.body as? String else {
+                return
+            }
+
+            if let data = body.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let type = obj["type"] as? String {
+                if type == "open_document_picker" {
+                    presentDocumentPicker()
+                    return
+                }
+                if type == "request_native_reauth" {
+                    onRequestReauth()
+                    return
+                }
+            }
+
+            bridge.dispatchJSON(body)
+        }
+
+        private func presentDocumentPicker() {
+            guard let presenter = topViewController() else { return }
+            let picker = UIDocumentPickerViewController(
+                forOpeningContentTypes: [.item, .plainText, .pdf, .image],
+                asCopy: true
+            )
+            picker.allowsMultipleSelection = false
+            picker.delegate = self
+            presenter.present(picker, animated: true)
+        }
+
+        func documentPicker(
+            _ controller: UIDocumentPickerViewController,
+            didPickDocumentsAt urls: [URL]
+        ) {
+            guard let url = urls.first else { return }
+            let filename = url.lastPathComponent
+            let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
+            let sizeBytes = UInt64(max(0, resourceValues?.fileSize ?? 0))
+            let mimeType = resourceValues?.contentType?.preferredMIMEType ?? "application/octet-stream"
+            bridge.attachPickedFile(
+                localId: UUID().uuidString,
+                filename: filename,
+                mimeType: mimeType,
+                sizeBytes: sizeBytes
+            )
+        }
+
+        private func topViewController() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let root = scenes.first(where: { $0.activationState == .foregroundActive })?
+                .windows.first(where: { $0.isKeyWindow })?.rootViewController
+            var current = root
+            while let presented = current?.presentedViewController {
+                current = presented
+            }
+            return current
+        }
+    }
+}
+
+/// WKWebView subclass that detects active `UITextInput` `markedTextRange` so SwiftUI
+/// updates never clobber in-progress Japanese IME composition.
+final class SpacesIMEWebView: WKWebView {
+    var hasActiveMarkedText: Bool {
+        if let responder = firstResponder(in: self) as? UITextInput {
+            return responder.markedTextRange != nil
+        }
+        return false
+    }
+
+    private func firstResponder(in view: UIView) -> UIResponder? {
+        if view.isFirstResponder {
+            return view
+        }
+        for subview in view.subviews {
+            if let found = firstResponder(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+}
