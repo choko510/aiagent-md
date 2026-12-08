@@ -1,30 +1,34 @@
-# Target Acceptance Gates Ledger (20-Gate R8 Model)
+# Target Acceptance Gates — R8-Final Independent 4-Target Matrix
 
-This ledger separates **implementation & Linux-executable gates** (14 gates) from **strictly external OS/device/signing/60-min soak gates** (6 gates). No missing implementation or stub is classified as `PARKED_EXTERNAL`.
+- **Updated At (UTC)**: `2026-12-08T16:07:27Z`
+- **Code & Test HEAD**: `64b90d6a8374652eccc0fb5a0df24979fbb618f1`
+- **Honesty Policy**: No `PARTIAL`, `NOT_RUN`, or `PARKED_EXTERNAL` gate is promoted to `PASS`. Linux contract/bridge harnesses are strictly separated from target-OS GUI/Simulator/Emulator/Real-Device E2E. Chromium `CompositionEvent` is strictly separated from physical OS Japanese IME. `120.81s` local soak is strictly `PARTIAL` (`formal60mStatus: NOT_RUN`).
 
-| Gate ID | Gate Name | Category | Status | Primary Evidence |
+## 1. 4-Target × 22 Independent Gates
+
+| Gate | Windows (Desktop egui) | Web (Rust/WASM) | Android (JNI + WebView) | iOS (C-FFI + WKWebView) |
 | --- | --- | --- | --- | --- |
-| G-01 | Workspace Unit, Integration & Clippy (12 crates, strict HTTPS + loopback) | Core / Build | `PASS` | 167 passed, 0 failed; clippy 0 warnings (`--locked`) |
-| G-02 | Canonical Backend API Route Unification (`client-transport::routes`) | Architecture | `PASS` | `client-transport/src/routes.rs`, `product-reachability.md` |
-| G-03 | Exhaustive Effect Execution (Zero `_ => {}` Silent Drops) | Architecture | `PASS` | Verified across `client-runtime`, `web`, `android`, `ios`, `desktop` |
-| G-04 | Shared Mobile DOM Patch Contract (`client-mobile-shell::dom_patch`) | Mobile UI | `PASS` | Adopted by Android & iOS; `#v8-composer`/`#v8-input` excluded |
-| G-05 | iOS Session Instance Identity & Origin A->B->A Isolation | iOS Safety | `PASS` | `evidence/r8-ios-session-isolation.json` (14 A-01 + 16 other tests) |
-| G-06 | iOS Monotonic FFI Handle Registry (ABA-proof) & C99 ABI Sync | iOS Safety | `PASS` | `client_app_ios.h` (`cc -std=c99 -Werror`), `a02_ffi_handles_*` |
-| G-07 | iOS 25 MiB Chunked Attachment Upload & Apple Transport PG15 Contract | iOS Contract | `PASS` | `evidence/r8-ios-transport-contract.json` (6/6 flows, 14 routes, 15 SSE) |
-| G-08 | Android Full Reachability, SAF Streaming & Live PG15 Contract | Android Contract | `PASS` | `evidence/r8-android-product-contract.json` (14/14 flows) |
-| G-09 | Android JNI (`arm64-v8a` + `x86_64`) & Debug APK Build (`apksigner`) | Android Build | `PASS` | `evidence/r8-mobile-build.json` (`21,326,904 B`, `CN=Android Debug`) |
-| G-10 | Desktop `ProductBridge` & Shared `client-runtime` Live PG15 Harnesses | Desktop Contract | `PASS` | `evidence/r8-desktop-product-bridge.json` (12/12), `r8-native-runtime-e2e.json` (10/10) |
-| G-11 | Web Full-UI 16-Flow Real PG15 + Chromium E2E & CI Fail-Closed | Web E2E | `PASS` | `evidence/r8-web-full-e2e.json` (16/16 flows, 0 page errors) |
-| G-12 | Web Performance, 10k Variable-Length PG15 History & 50Hz/100Hz SSE Stress | Web Perf | `PASS` | `r8-web-performance.json`, `r8-web-large-history.json`, `r8-web-streaming-stress.json` |
-| G-13 | Security Boundaries (CUI-T18, Observe Hard-Off, Zero `web/` & `migrations/` Diff) | Security | `PASS` | `evidence/r8-security-audit.json`, `test_cui_t18_structured_dependency_audit_regressions` |
-| G-14 | PR #162 (`integration/be-wave9-final`) Compatibility & Rebase Plan | Compatibility | `PASS` | `backend-162-compatibility.md` (zero API contract conflicts) |
-| G-15 | Windows 11 Native GUI, MS-IME, Credential Manager & Authenticode Signing | External Gate | `PARKED_EXTERNAL` | `external-acceptance-runbook.md` §1 (opt-in `workflow_dispatch` preserved) |
-| G-16 | macOS Xcode XCFramework Link & iOS Simulator Automated Tests | External Gate | `PARKED_EXTERNAL` | `external-acceptance-runbook.md` §2 (`aarch64-apple-ios` check PASS on Linux) |
-| G-17 | Physical iOS Device `URLSession`/Keychain/IME & TestFlight Signing | External Gate | `PARKED_EXTERNAL` | `external-acceptance-runbook.md` §2 |
-| G-18 | Android Emulator / Physical Device Gboard IME, SAF & Release AAB Signing | External Gate | `PARKED_EXTERNAL` | `external-acceptance-runbook.md` §3 |
-| G-19 | Formal 60-Minute (3600s) Continuous Web Soak Gate | External Gate | `PARKED_EXTERNAL` | `evidence/r8-web-soak.json` (`PARTIAL_LOCAL_SOAK`: 60.7s PASS locally; 3600s external) |
-| G-20 | Post-PR #162 Merge Migration Renumbering (`0063`–`0065`) & Final `main` Integration | External Gate | `PARKED_EXTERNAL` | `backend-162-compatibility.md` §2, `external-acceptance-runbook.md` §5 |
+| `SOURCE_IMPLEMENTED` | `PASS` | `PASS` | `PASS` | `PASS` |
+| `PRODUCTION_TRANSPORT_IMPLEMENTED` | `PASS` | `PASS` | `PASS` | `PASS` |
+| `FRESH_INSTALL_AUTH_FLOW_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
+| `UI_FEATURE_REACHABILITY_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
+| `EFFECT_EXHAUSTIVENESS_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
+| `BUILD_PASS` | `PASS` (Linux + CI Windows smoke) | `PASS` (WASM Release `401.6 KiB` gz) | `PASS` (JNI `.so` + Debug APK) | `PASS` (`aarch64-apple-ios` check + C99) |
+| `APP_LAUNCH_PASS` | `PARKED_EXTERNAL` | `PASS` (Chromium WASM) | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
+| `CONTRACT_HARNESS_PASS` | `PASS` (`10/10` runtime) | `PASS` (`16/16` manifest) | `PASS` (`14/14` PG15) | `PASS` (`10/10` Apple queue PG15) |
+| `PRODUCT_BRIDGE_E2E_PASS` | `PASS` (`13/13`, `realSseReceived=true`, `11` SSE events) | `PASS` (`16/16`) | `PASS` (`14/14`) | `PASS` (`10/10`, Task Control verified) |
+| `BACKEND_CORE_E2E_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
+| `BACKEND_FULL_E2E_PASS` | `PASS` (headless bridge) | `PASS` (`16/16` full UI) | `PASS` (Linux contract) | `PASS` (Linux queue contract) |
+| `SECURITY_REGRESSION_PASS` | `PASS` | `PASS` | `PASS` | `PASS` (`37/37` isolation + F1-01..05) |
+| `IME_PASS` | `PARTIAL` (unit guard; OS IME external) | `PARTIAL` (`CompositionEvent` PASS; physical OS IME external) | `PARTIAL` (guard PASS; physical IME external) | `PARTIAL` (guard PASS; physical IME external) |
+| `PERFORMANCE_PASS` | `PARTIAL` (10k unit virtualizer; Win GPU FPS external) | `PASS` (`FORMAL_PASS` E2E; `PROVISIONAL_PASS` stress) | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
+| `LARGE_HISTORY_PASS` | `PARTIAL` (10k unit virtualizer) | `PASS` (`10,000` PG15 rows, `pagesLoaded=8`, `50->400`, `12` DOM nodes) | `NOT_RUN` | `NOT_RUN` |
+| `STREAMING_STRESS_PASS` | `PARTIAL` (unit + 11 live SSE events) | `PASS` (Client SSE + Production Runtime Worker 50/100Hz/burst/long-text, 5-stage SHA-256 100%) | `PARTIAL` (unit 50Hz DOM patch) | `PARTIAL` (unit incremental DOM patch) |
+| `SOAK_PASS` | `NOT_RUN` | `PARTIAL` (`120.81s`, `175` backend-verified ops, `0` errors; formal `3600s` `NOT_RUN`) | `NOT_RUN` | `NOT_RUN` |
+| `SIMULATOR_OR_EMULATOR_PASS` | `N/A` | `N/A` | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
+| `REAL_DEVICE_PASS` | `PARKED_EXTERNAL` | `PARTIAL` (headless Chromium PASS; real mobile browser external) | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
+| `SIGNED_RELEASE_READY` | `PARKED_EXTERNAL` | `N/A` (same-origin served by FastAPI) | `PARKED_EXTERNAL` (Debug APK only) | `PARKED_EXTERNAL` |
 
-## Gate Summary
-- **Implementation & Linux-Executable Gates (G-01..G-14)**: **14 / 14 PASS**
-- **Strictly External OS / Device / Signing / 60-min Soak / Post-#162 Merge Gates (G-15..G-20)**: **6 / 6 `PARKED_EXTERNAL`** (documented with exact commands in `external-acceptance-runbook.md`).
+## 2. Campaign Verdict Summary
+- **Product Verdict**: `RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES` (all P0/P1 code defects remediated, 192 workspace + 3 loopback Rust tests PASS, 0 clippy warnings, Desktop real SSE `true`, Web 10k pagination + Production Runtime SSE 5-stage SHA-256 PASS; physical OS/device/signing & formal 60-minute soak remain external gates).
+- **Backend Integration Verdict**: `STATIC_COMPATIBILITY_PASS` + `INTEGRATION_HARNESS_PASS` (`67/67` live PG15 tests on merged Schema 65) + `MIGRATION_ACCEPTANCE_PASS` + `FINAL_MAIN_INTEGRATION_PENDING`.

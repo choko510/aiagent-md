@@ -208,5 +208,9 @@
       ]
     }
   },
-  "overall_verdict": "RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES"
+  "overall_verdict": "RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "currentWave": "R8-Final",
+  "r8FinalHead": "64b90d6a8374652eccc0fb5a0df24979fbb618f1",
+  "r8FinalProductVerdict": "RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "updatedAtUtc": "2026-12-08T16:07:27Z"
 }

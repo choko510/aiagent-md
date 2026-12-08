@@ -1,46 +1,51 @@
 {
-  "schemaVersion": "r8-final-acceptance.v1",
-  "evaluatedAtUtc": "2026-12-08T12:20:00Z",
-  "branch": "integration/rust-mobile-r5-final",
-  "pullRequest": "https://github.com/choko510/aiagent-md/pull/168",
-  "prStatus": "DRAFT_OPEN",
-  "implementationAndLinuxGates": {
-    "passed": 14,
-    "total": 14,
-    "status": "PASS"
+  "schemaVersion": "1.0",
+  "generatedAtUtc": "2026-12-08T16:07:27Z",
+  "codeAndTestHead": "64b90d6a8374652eccc0fb5a0df24979fbb618f1",
+  "pr168Url": "https://github.com/choko510/aiagent-md/pull/168",
+  "pr162Url": "https://github.com/choko510/aiagent-md/pull/162",
+  "verdicts": {
+    "productVerdict": "RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+    "prConsolidationVerdict": "PENDING_FINAL_REVIEW_AND_BASE_MIGRATION",
+    "backendIntegrationVerdict": [
+      "STATIC_COMPATIBILITY_PASS",
+      "INTEGRATION_HARNESS_PASS",
+      "MIGRATION_ACCEPTANCE_PASS",
+      "FINAL_MAIN_INTEGRATION_PENDING"
+    ],
+    "independentReviewVerdict": "PENDING_ROUND_1"
   },
-  "externalTargetOsAndSigningGates": {
-    "parkedExternal": 6,
-    "total": 6,
-    "status": "PARKED_EXTERNAL",
-    "items": [
-      "G-15: Windows 11 Native GUI, MS-IME, Credential Manager & Authenticode Signing",
-      "G-16: macOS Xcode XCFramework Link & iOS Simulator Automated Tests",
-      "G-17: Physical iOS Device URLSession/Keychain/IME & TestFlight Signing",
-      "G-18: Android Emulator / Physical Device Gboard IME, SAF & Release AAB Signing",
-      "G-19: Formal 60-Minute (3600s) Continuous Web Soak Gate (local 60.7s PASS / PARTIAL_LOCAL_SOAK)",
-      "G-20: Post-PR #162 Merge Migration Renumbering (0063-0065) & Final main Integration"
-    ]
+  "rustWorkspace": {
+    "crates": 12,
+    "workspaceTestsPassed": 192,
+    "loopbackFeatureTestsExtraPassed": 3,
+    "testsFailed": 0,
+    "clippyWorkspaceWarnings": 0,
+    "clippyWasmWarnings": 0,
+    "iosTargetCheckPassed": true,
+    "c99HeaderStrictPassed": true
   },
-  "verifiedTotals": {
-    "rustWorkspaceTestsPassed": 167,
-    "rustWorkspaceTestsFailed": 0,
-    "clippyWarnings": 0,
-    "webFullE2eFlowsPassed": 16,
-    "webFullE2eFlowsTotal": 16,
-    "web10kHistorySeededMessages": 10000,
-    "web50HzAchievedHz": 52.47,
-    "web100HzAchievedHz": 98.6,
-    "webSoakActualSeconds": 60.7,
-    "webSoakFormalTargetSeconds": 3600,
-    "iosSessionIsolationTestsPassed": 30,
-    "iosTransportContractFlowsPassed": 6,
-    "androidProductContractFlowsPassed": 14,
-    "desktopProductBridgeFlowsPassed": 12,
-    "nativeRuntimeE2eFlowsPassed": 10,
-    "androidDebugApkBytes": 21326904,
-    "webDiffFiles": 0,
-    "backendMigrationsDiffFiles": 0
+  "trackCommits": {
+    "phase0PrInventoryAndRecovery": "963d07028d0c9c4814066cdcd72afe607a73adc3",
+    "section5Be162VerificationDocs": "4bdace04640d6910dd7b3139495f2873a9aa5f58",
+    "f1MobileSafety": "d1969dab0b9105cb57ebb5ef405a78151d075547",
+    "f2ProductParity": "c6ea621e613235fe37233f6a224758f7aba55f17",
+    "f3WebAcceptance": "7337b0ed5cab3c6feec1b99131123bb08a1b8d83",
+    "orchestratorPostMergeFix": "64b90d6a8374652eccc0fb5a0df24979fbb618f1"
   },
-  "verdict": "IMPLEMENTATION_COMPLETE_PENDING_EXTERNAL_GATES"
+  "evidenceIndex": [
+    "evidence/r8-final-mobile-scope-isolation.json",
+    "evidence/r8-final-attachment-cleanup.json",
+    "evidence/r8-final-product-parity.json",
+    "evidence/r8-final-desktop-sse.json",
+    "evidence/r8-final-web-full-e2e.json",
+    "evidence/r8-final-web-large-history.json",
+    "evidence/r8-final-client-sse-stress.json",
+    "evidence/r8-final-runtime-sse-stress.json",
+    "evidence/r8-final-web-soak.json",
+    "evidence/r8-final-backend-integration.json",
+    "evidence/r8-final-migration-verification.json",
+    "evidence/r8-final-pr-inventory.json",
+    "evidence/r8-final-document-preservation.json"
+  ]
 }
