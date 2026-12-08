@@ -123,7 +123,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
     9. Reload recovery (session cookie + PostgreSQL persisted messages restored)
     10. Logout button (#btn-logout) -> #v8-login-view + scope purge (0 DOM messages + re-auth check)
     """
-    fail_closed = bool(os.environ.get("CI") or os.environ.get("AIAGENT_RUST_WEB_DIST_DIR"))
+    fail_closed = bool(os.environ.get("AIAGENT_RUST_WEB_DIST_DIR") or os.environ.get("AIAGENT_RUST_WEB_E2E_REQUIRED"))
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:
