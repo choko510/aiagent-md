@@ -1,9 +1,8 @@
-use crate::activity_panel::{ActivityPanelAction, ActivityPanelState, ApprovalPanelItem, render_activity_panel};
+use crate::activity_panel::{
+    ActivityPanelAction, ActivityPanelState, ApprovalPanelItem, render_activity_panel,
+};
 use crate::artifact_panel::{ArtifactPanelState, render_artifact_panel};
 use crate::chat_view::{ChatUiIntent, ChatViewUiState, render_chat_center_panel};
-use crate::observe_panel::{ObservePanelAction, ObservePanelState, render_observe_panel};
-use crate::studio_panel::StudioPanelState;
-use crate::workspace_links::{WorkspaceLinksAction, WorkspaceLinksState, render_workspace_links_panel};
 use crate::cli::CliConfig;
 use crate::fonts::LoadedFontInfo;
 use crate::ime_clipboard::{
@@ -14,32 +13,39 @@ use crate::navigation_view::{
     NavUiIntent, NavigationUiDrafts, render_history_overlay, render_left_navigation_sidebar,
     render_right_contextual_panel,
 };
+use crate::observe_panel::{ObservePanelAction, ObservePanelState, render_observe_panel};
 use crate::product_bridge::{
     BridgeCommand, BridgeEvent, PersistedDesktopUiState, ProductBridge, core_to_dto_message,
     dto_to_core_activity, dto_to_core_channel, dto_to_core_chat, dto_to_core_message,
-    dto_to_core_note, dto_to_core_page_info, dto_to_core_space, dto_to_core_thread,
-    is_stale_epoch, load_persisted_ui_state, make_login_action, save_persisted_ui_state,
+    dto_to_core_note, dto_to_core_page_info, dto_to_core_space, dto_to_core_thread, is_stale_epoch,
+    load_persisted_ui_state, make_login_action, save_persisted_ui_state,
 };
 use crate::sample_data::{build_offline_dataset, sample_preview_surface};
 use crate::shell::{DesktopShellRenderTelemetry, render_trusted_desktop_shell_bar};
+use crate::studio_panel::StudioPanelState;
 use crate::virtualizer::MessageVirtualizer;
+use crate::workspace_links::{
+    WorkspaceLinksAction, WorkspaceLinksState, render_workspace_links_panel,
+};
 use client_core::{
-    Action, AppState, AttachmentDraft, AttachmentUploadStatus, Effect, KeysetPageInfo,
-    RightPanel, reduce,
+    Action, AppState, AttachmentDraft, AttachmentUploadStatus, Effect, KeysetPageInfo, RightPanel,
+    reduce,
 };
 use client_render_egui::{
     AuthStatus, PendingApprovalBanner, RenderOutput, SurfaceRenderState, SurfaceRenderer,
     TrustedShellState, apply_theme_to_egui, to_color32,
 };
 use client_theme::{
-    ProtectedShellInvariants, SafeStartController, SafeStartOutcome, SafeStartSource, ThemeSnapshot,
-    builtin_snapshots,
+    ProtectedShellInvariants, SafeStartController, SafeStartOutcome, SafeStartSource,
+    ThemeSnapshot, builtin_snapshots,
 };
 use client_transport::{
     ActivityResponseDto, ChannelDto, MessageDto, OriginConfig, OverflowPolicy, PersonalChatDto,
     SpaceDto, SseCoalescingQueue, StudioStateDto,
 };
-use client_ui_model::{ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value};
+use client_ui_model::{
+    ActionIntentV1, CanonicalUiSurfaceV1, ValidationResult, validate_surface_value,
+};
 use egui::{Frame, Margin, RichText, ScrollArea, Stroke};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -193,8 +199,7 @@ impl DesktopAppState {
             virtualizer.sync_messages(&dataset.messages, 780.0);
             let pending = derive_pending_approval(&dataset.activity);
 
-            core.navigation.personal_chats =
-                dataset.chats.iter().map(dto_to_core_chat).collect();
+            core.navigation.personal_chats = dataset.chats.iter().map(dto_to_core_chat).collect();
             core.navigation.spaces = dataset.spaces.iter().map(dto_to_core_space).collect();
             for ch in &dataset.channels {
                 core.navigation
@@ -346,7 +351,10 @@ impl DesktopAppState {
             self.core.active_theme = snap;
             apply_theme_to_egui(ctx, &self.theme);
             let _ = self.safe_start.mark_startup_succeeded(&self.theme);
-            self.status_notice = format!("Switched theme to {} (Safe-Start LKG updated)", self.theme.id);
+            self.status_notice = format!(
+                "Switched theme to {} (Safe-Start LKG updated)",
+                self.theme.id
+            );
         }
     }
 
@@ -404,8 +412,7 @@ impl DesktopAppState {
 
                 self.core.navigation.personal_chats =
                     self.chats.iter().map(dto_to_core_chat).collect();
-                self.core.navigation.spaces =
-                    self.spaces.iter().map(dto_to_core_space).collect();
+                self.core.navigation.spaces = self.spaces.iter().map(dto_to_core_space).collect();
                 self.core.navigation.channels_by_space.clear();
                 for ch in &self.channels {
                     self.core
@@ -428,8 +435,7 @@ impl DesktopAppState {
                         self.core.navigation.select_channel(sp_id, ch_id.clone());
                     }
                     self.core.chat.channel_id = Some(ch_id.clone());
-                    let core_msgs: Vec<_> =
-                        self.messages.iter().map(dto_to_core_message).collect();
+                    let core_msgs: Vec<_> = self.messages.iter().map(dto_to_core_message).collect();
                     let page_info = dto_to_core_page_info(&payload.page_info);
                     self.core.chat.merge_page(core_msgs, page_info, false);
                     self.bridge.send(BridgeCommand::OpenChannelSse {
@@ -492,8 +498,7 @@ impl DesktopAppState {
                 spaces,
             } => {
                 self.spaces = spaces;
-                self.core.navigation.spaces =
-                    self.spaces.iter().map(dto_to_core_space).collect();
+                self.core.navigation.spaces = self.spaces.iter().map(dto_to_core_space).collect();
             }
             BridgeEvent::SpaceCreated {
                 session_epoch: _,
@@ -567,7 +572,9 @@ impl DesktopAppState {
                     .navigation
                     .personal_chats
                     .insert(0, dto_to_core_chat(&chat));
-                self.core.navigation.transition_home_to_chat(chat.id, ch_id.clone());
+                self.core
+                    .navigation
+                    .transition_home_to_chat(chat.id, ch_id.clone());
                 self.core.chat.channel_id = Some(ch_id.clone());
                 self.selected_channel_id = Some(ch_id.clone());
                 self.bridge.send(BridgeCommand::OpenChannelSse {
@@ -733,7 +740,10 @@ impl DesktopAppState {
                 session_epoch: _,
                 note,
             } => {
-                self.core.navigation.notes.insert(0, dto_to_core_note(&note));
+                self.core
+                    .navigation
+                    .notes
+                    .insert(0, dto_to_core_note(&note));
                 self.status_notice = format!("Saved note '{}'", note.title);
             }
             BridgeEvent::ActivityRefreshed { activity, .. } => {
@@ -771,6 +781,37 @@ impl DesktopAppState {
                 if let Some(banner) = &self.studio_panel.status_banner {
                     self.status_notice = banner.clone();
                 }
+            }
+            BridgeEvent::ModelsLoaded { catalog, .. } => {
+                let selectable = catalog.selectable_models();
+                if let Some(first) = selectable.first()
+                    && self.core.chat.selected_model.is_none()
+                {
+                    self.core.chat.selected_model = Some(first.clone());
+                }
+            }
+            BridgeEvent::NoteUpdated { note, .. } => {
+                self.status_notice = format!("Note '{}' updated.", note.title);
+            }
+            BridgeEvent::NoteDeleted { note_id, .. } => {
+                self.status_notice = format!("Note '{note_id}' deleted.");
+            }
+            BridgeEvent::WatchesLoaded { watches, .. } => {
+                self.status_notice = format!("Loaded {} watches.", watches.len());
+            }
+            BridgeEvent::WatchCreated { watch, .. } => {
+                self.status_notice = format!("Watch '{}' created.", watch.title);
+            }
+            BridgeEvent::ArtifactDownloaded {
+                artifact_id,
+                byte_length,
+                ..
+            } => {
+                self.status_notice =
+                    format!("Downloaded artifact '{artifact_id}' ({byte_length} bytes).");
+            }
+            BridgeEvent::LoggedOut { .. } => {
+                self.status_notice = "Signed out.".to_string();
             }
         }
     }
@@ -950,9 +991,9 @@ impl DesktopAppState {
                 }
             }
             Effect::PersistStudioRelease { .. } | Effect::RollbackStudioToLkg { .. } => {
-                self.status_notice = "Studio lifecycle effect routed via Studio panel gateway.".to_string();
+                self.status_notice =
+                    "Studio lifecycle effect routed via Studio panel gateway.".to_string();
             }
-
         }
     }
 
@@ -1019,7 +1060,8 @@ impl DesktopAppState {
         let mut telemetry = FrameTelemetry::default();
 
         // Process IME events & keyboard navigation & file drops
-        let (events, dropped_files) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
+        let (events, dropped_files) =
+            ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
         let ime_out = self.ime.process_egui_events(&events, now_ms);
         if ime_out.composition_started {
             self.dispatch_core_action(Action::ImeCompositionStart);
@@ -1328,7 +1370,7 @@ impl DesktopAppState {
                                     self.observe_panel.bind_task_scope(task_id, self.studio.revocation_epoch);
                                     self.center_view = CenterView::Observe;
                                 }
-                                _ => {}
+                                ActivityPanelAction::SelectRun { .. } => {}
                             }
                         }
                     }

@@ -61,7 +61,10 @@ fn enforces_discord_left_vertical_space_rail_and_48dp_touch_targets() {
     let session = AndroidAppSession::new();
     let layout = session.mobile_layout();
 
-    assert_eq!(layout.space_rail_orientation, SpaceRailOrientation::LeftVertical);
+    assert_eq!(
+        layout.space_rail_orientation,
+        SpaceRailOrientation::LeftVertical
+    );
     assert_eq!(layout.channel_drawer_edge, ChannelDrawerEdge::Left);
     assert!(layout.space_rail_visible);
     assert!(layout.min_touch_target_dp >= 48);
@@ -82,14 +85,20 @@ fn rejects_local_only_auth_and_reauth_without_server_verification() {
         r#"{"type":"authenticate_session","principal":"alice","account_id":"acc-1","workspace_id":"ws-1","csrf_token":"csrf-123"}"#,
     ))
     .expect("fake auth response");
-    assert!(!fake_auth.ok, "local-only authenticate_session must fail closed");
+    assert!(
+        !fake_auth.ok,
+        "local-only authenticate_session must fail closed"
+    );
 
     let fake_reauth: AndroidDispatchResponse = serde_json::from_str(&dispatch_json(
         handle,
         r#"{"type":"reauthorize_session","principal":"alice"}"#,
     ))
     .expect("fake reauth response");
-    assert!(!fake_reauth.ok, "local-only reauthorize_session must fail closed");
+    assert!(
+        !fake_reauth.ok,
+        "local-only reauthorize_session must fail closed"
+    );
 
     // Streams cannot connect without server verification.
     let blocked_connect: AndroidDispatchResponse =
@@ -126,10 +135,11 @@ fn observe_defaults_to_production_hard_off_and_background_wipes_frames() {
             page_generation: 1,
             safe_origin: Some("https://example.com".to_owned()),
         };
-        let res = session
-            .state
-            .browser_observe
-            .ingest_frame("task-1", 1, meta.clone(), vec![1, 2, 3]);
+        let res =
+            session
+                .state
+                .browser_observe
+                .ingest_frame("task-1", 1, meta.clone(), vec![1, 2, 3]);
         assert_eq!(res, Err(ObserveRejectReason::ProductionHardOff));
         assert!(!session.state.browser_observe.has_frame());
 
@@ -334,7 +344,10 @@ fn b02_webview_bridge_rejects_duplicate_keys_unicode_escapes_oversized_privilege
     ] {
         let v: serde_json::Value =
             serde_json::from_str(&dispatch_webview_json(handle, payload)).expect("json");
-        assert_eq!(v["ok"], true, "expected allowed WebView action to succeed: {payload}");
+        assert_eq!(
+            v["ok"], true,
+            "expected allowed WebView action to succeed: {payload}"
+        );
     }
 
     // Duplicate JSON keys rejected (plain + Unicode-escaped key name).
@@ -346,7 +359,10 @@ fn b02_webview_bridge_rejects_duplicate_keys_unicode_escapes_oversized_privilege
     ] {
         let v: serde_json::Value =
             serde_json::from_str(&dispatch_webview_json(handle, dup)).expect("json");
-        assert_eq!(v["ok"], false, "duplicate key payload must be rejected: {dup}");
+        assert_eq!(
+            v["ok"], false,
+            "duplicate key payload must be rejected: {dup}"
+        );
         assert!(
             v["error"]
                 .as_str()
@@ -365,7 +381,10 @@ fn b02_webview_bridge_rejects_duplicate_keys_unicode_escapes_oversized_privilege
     ] {
         let v: serde_json::Value =
             serde_json::from_str(&dispatch_webview_json(handle, escaped)).expect("json");
-        assert_eq!(v["ok"], false, "Unicode-escaped privileged action must be rejected: {escaped}");
+        assert_eq!(
+            v["ok"], false,
+            "Unicode-escaped privileged action must be rejected: {escaped}"
+        );
     }
 
     // Direct privileged actions rejected from WebView.
@@ -385,7 +404,10 @@ fn b02_webview_bridge_rejects_duplicate_keys_unicode_escapes_oversized_privilege
     ] {
         let v: serde_json::Value =
             serde_json::from_str(&dispatch_webview_json(handle, privileged)).expect("json");
-        assert_eq!(v["ok"], false, "privileged action must be rejected from WebView: {privileged}");
+        assert_eq!(
+            v["ok"], false,
+            "privileged action must be rejected from WebView: {privileged}"
+        );
     }
 
     // Unknown action rejected.
@@ -487,13 +509,17 @@ fn b01_origin_change_purges_previous_scope_and_session() {
     assert!(r1.ok);
 
     with_session(handle, |session| {
-        session.state.navigation.spaces.push(client_core::SpaceSummary {
-            space_id: "sp-alpha".to_owned(),
-            name: "Alpha".to_owned(),
-            default_channel_id: None,
-            pinned: false,
-            archived: false,
-        });
+        session
+            .state
+            .navigation
+            .spaces
+            .push(client_core::SpaceSummary {
+                space_id: "sp-alpha".to_owned(),
+                name: "Alpha".to_owned(),
+                default_channel_id: None,
+                pinned: false,
+                archived: false,
+            });
     });
 
     let epoch_before = with_session(handle, |s| s.state.session.scope.session_epoch).unwrap();
@@ -549,8 +575,8 @@ mod live_loopback_tests {
     use client_app_android::AndroidPollEventsResponse;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -912,8 +938,7 @@ mod live_loopback_tests {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
                                 *init_c.lock().unwrap() = Some(val);
                             }
-                            let resp_body =
-                                r#"{"uploadId":"up-saf-1","maxChunkBytes":1048576,"status":"initialized"}"#;
+                            let resp_body = r#"{"uploadId":"up-saf-1","maxChunkBytes":1048576,"status":"initialized"}"#;
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 resp_body.len(),
@@ -942,11 +967,7 @@ mod live_loopback_tests {
                             let _ = stream.write_all(resp.as_bytes());
                         }
                         ("POST", "/v1/multimodal/uploads/up-saf-1/complete") => {
-                            let sha = sha_c
-                                .lock()
-                                .unwrap()
-                                .clone()
-                                .unwrap_or_default();
+                            let sha = sha_c.lock().unwrap().clone().unwrap_or_default();
                             let len = bytes_c.lock().unwrap().len();
                             let resp_body = format!(
                                 r#"{{"artifactId":"art-saf-99","sha256":"{sha}","byteLength":{len},"mediaType":"text/plain"}}"#
@@ -1036,7 +1057,8 @@ mod live_loopback_tests {
             uploaded
                 .events
                 .iter()
-                .any(|e| e.kind == "attachment_uploaded" && e.detail.as_deref() == Some("art-saf-99"))
+                .any(|e| e.kind == "attachment_uploaded"
+                    && e.detail.as_deref() == Some("art-saf-99"))
         );
 
         // Verify temp file was automatically deleted after upload.
@@ -1136,4 +1158,170 @@ mod live_loopback_tests {
         destroy_session(handle);
         let _ = server.join();
     }
+}
+
+#[test]
+fn r8_b02_origin_a_to_b_to_a_rotates_identity_envelope_and_rejects_stale_a() {
+    let mut session = AndroidAppSession::new();
+    let initial_id = session.identity_envelope().clone();
+
+    let r1 = session.execute_command(AndroidCommand::SetBackendOrigin {
+        origin_url: "https://origin-a.example.invalid".to_owned(),
+    });
+    assert!(r1.ok);
+    let env_a1 = session.identity_envelope().clone();
+    assert_ne!(
+        env_a1.transport_instance_id,
+        initial_id.transport_instance_id
+    );
+    assert_eq!(env_a1.canonical_origin, "https://origin-a.example.invalid");
+
+    let r2 = session.execute_command(AndroidCommand::SetBackendOrigin {
+        origin_url: "https://origin-b.example.invalid".to_owned(),
+    });
+    assert!(r2.ok);
+    let env_b = session.identity_envelope().clone();
+    assert_ne!(env_b.transport_instance_id, env_a1.transport_instance_id);
+    assert!(session.verify_event_identity(&env_a1).is_err());
+
+    // Switch back to origin A (A -> B -> A): old A envelope MUST still be rejected!
+    let r3 = session.execute_command(AndroidCommand::SetBackendOrigin {
+        origin_url: "https://origin-a.example.invalid".to_owned(),
+    });
+    assert!(r3.ok);
+    let env_a2 = session.identity_envelope().clone();
+    assert_eq!(env_a2.canonical_origin, "https://origin-a.example.invalid");
+    assert_ne!(env_a2.transport_instance_id, env_a1.transport_instance_id);
+    assert!(env_a2.session_generation > env_a1.session_generation);
+    assert!(session.verify_event_identity(&env_a1).is_err());
+    assert!(session.verify_event_identity(&env_b).is_err());
+    assert!(session.verify_event_identity(&env_a2).is_ok());
+
+    // Logout also rotates transport identity so pre-logout async replies are rejected.
+    let _ = session.execute_command(AndroidCommand::Logout);
+    assert!(session.verify_event_identity(&env_a2).is_err());
+}
+
+#[test]
+fn r8_b02_jni_handle_lifecycle_monotonic_no_aba_and_safe_post_destroy() {
+    let h1 = create_session();
+    let h2 = create_session();
+    assert!(
+        h1 > 0 && h2 > h1,
+        "handles must be strictly monotonic and never reused"
+    );
+
+    destroy_session(h1);
+    // Double-destroy must be a safe no-op.
+    destroy_session(h1);
+
+    let h3 = create_session();
+    assert!(
+        h3 > h2 && h3 != h1,
+        "destroyed handle ID must never be reused (no ABA)"
+    );
+
+    // Post-destroy operations on h1 must fail closed without panicking.
+    let disp: serde_json::Value =
+        serde_json::from_str(&dispatch_json(h1, r#"{"type":"open_home"}"#)).unwrap();
+    assert_eq!(disp["ok"], false);
+    assert_eq!(disp["error"], "unknown_session_handle");
+
+    let poll: serde_json::Value = serde_json::from_str(&poll_events_json(h1)).unwrap();
+    assert_eq!(poll["ok"], false);
+
+    let status: serde_json::Value = serde_json::from_str(&get_status_json(h1)).unwrap();
+    assert_eq!(status["error"], "unknown_session_handle");
+
+    assert!(!should_submit_on_enter(h1, false, 13, false, 1000));
+
+    destroy_session(h2);
+    destroy_session(h3);
+}
+
+#[test]
+fn r8_b03_streaming_sha256_and_saf_upload_memory_audit() {
+    use client_app_android::worker::{StreamingSha256, stream_file_sha256_and_len};
+    use std::sync::atomic::AtomicBool;
+
+    // NIST FIPS 180-4 vectors for incremental streaming hasher.
+    assert_eq!(
+        StreamingSha256::new().finalize_hex(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let mut h = StreamingSha256::new();
+    h.update(b"a");
+    h.update(b"bc");
+    assert_eq!(
+        h.finalize_hex(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // Multi-chunk (> 64 KiB) file streams cleanly with exact length and digest.
+    let tmp = std::env::temp_dir().join(format!("r8-b03-stream-{}.bin", std::process::id()));
+    let payload = vec![0x5au8; 150 * 1024];
+    std::fs::write(&tmp, &payload).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (len, hex) = stream_file_sha256_and_len(&tmp, 256 * 1024, &cancel).unwrap();
+    assert_eq!(len, payload.len() as u64);
+    assert_eq!(hex.len(), 64);
+
+    // Enforces max_bytes cap.
+    let over = stream_file_sha256_and_len(&tmp, 100 * 1024, &cancel).unwrap_err();
+    assert!(over.contains("attachment_exceeds_max_size"));
+
+    // Respects cancel_flag.
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancelled = stream_file_sha256_and_len(&tmp, 256 * 1024, &cancel).unwrap_err();
+    assert_eq!(cancelled, "upload_cancelled");
+    let _ = std::fs::remove_file(&tmp);
+
+    // Audit Kotlin MainActivity.kt SAF path: must stream in 64 KiB chunks without readBytes() or Base64.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let main_kt = std::fs::read_to_string(
+        manifest_dir.join("../../android/app/src/main/java/com/aiagent/spaces/MainActivity.kt"),
+    )
+    .expect("read MainActivity.kt");
+    assert!(main_kt.contains("contentResolver.openInputStream(uri)"));
+    assert!(main_kt.contains("ByteArray(64 * 1024)"));
+    assert!(
+        !main_kt.contains("readBytes()"),
+        "Kotlin SAF must never buffer entire file via readBytes()"
+    );
+    assert!(
+        !main_kt.contains("Base64"),
+        "Kotlin SAF must never duplicate attachment bytes via Base64"
+    );
+}
+
+#[test]
+fn r8_b06_android_uses_shared_client_mobile_shell_dom_patch_types() {
+    // Type-identity check: Android re-exports the exact types from client-mobile-shell.
+    let shared: client_mobile_shell::dom_patch::MobileDomPatch =
+        client_app_android::render::MobileDomPatch::default();
+    assert!(shared.is_empty());
+}
+
+#[test]
+fn r8_b07_native_security_regressions_query_token_and_new_native_only_commands() {
+    // Origin with query token must be rejected.
+    assert!(validate_origin_https_only("https://spaces.example.invalid/?token=secret").is_err());
+
+    // Newly wired product mutations MUST be rejected from WebView JS (NativeOnly).
+    let handle = create_session();
+    for action in [
+        r#"{"type":"create_space","name":"hacked"}"#,
+        r#"{"type":"delete_space","space_id":"sp-1"}"#,
+        r#"{"type":"control_task","task_id":"t-1","action":"cancel","idempotency_key":"k1"}"#,
+        r#"{"type":"studio_rollback","confirm_reauth":true}"#,
+        r#"{"type":"fetch_models"}"#,
+    ] {
+        let resp: serde_json::Value =
+            serde_json::from_str(&dispatch_webview_json(handle, action)).unwrap();
+        assert_eq!(
+            resp["ok"], false,
+            "WebView must reject NativeOnly action: {action}"
+        );
+    }
+    destroy_session(handle);
 }

@@ -6,19 +6,24 @@ pub use client_runtime::{
     dto_to_core_page_info, dto_to_core_space, dto_to_core_thread, is_stale_epoch,
     make_login_action,
 };
-use client_runtime::{SyncFailure, build_runtime_client, perform_full_sync};
+pub use client_runtime::{
+    ModelCatalogDto, SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch,
+    TransportInstanceId,
+};
+use client_runtime::{SyncFailure, build_runtime_client, fetch_model_catalog, perform_full_sync};
 use client_transport::{
-    ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse, ChannelDto,
-    ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
-    CreateSpaceRequest, CreateThreadRequest, DurableSseState, LoginRequestDto, MessagePageDto,
-    MessagePageQuery, NoteDto, PersonalChatDto, ProductClient, SendMessageRequest,
-    SendMessageResponse, SpaceDto, SseReconnectPolicy, TaskControlRequest, ThreadDto,
-    TransportError, UpdateChannelRequest, UpdatePersonalChatRequest, UpdateSpaceRequest,
+    ActivityResponseDto, ApprovalDecisionRequest, AttachmentUploadCompleteResponse,
+    AuthCredentials, ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest,
+    CreatePersonalChatRequest, CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest,
+    DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
+    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseReconnectPolicy,
+    TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest, UpdateNoteRequest,
+    UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
@@ -218,13 +223,49 @@ pub enum BridgeCommand {
         session_epoch: u64,
         command: StudioCommand,
     },
+    FetchModels {
+        session_epoch: u64,
+    },
+    UpdateNote {
+        session_epoch: u64,
+        note_id: String,
+        title: Option<String>,
+        body: Option<String>,
+    },
+    DeleteNote {
+        session_epoch: u64,
+        note_id: String,
+    },
+    ListWatches {
+        session_epoch: u64,
+    },
+    CreateWatch {
+        session_epoch: u64,
+        title: String,
+        prompt: String,
+        interval_seconds: Option<u64>,
+        channel_id: Option<String>,
+    },
+    DownloadArtifact {
+        session_epoch: u64,
+        artifact_id: String,
+    },
+    Logout {
+        session_epoch: u64,
+    },
     Shutdown,
 }
 
 impl std::fmt::Debug for BridgeCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ConnectAndSync { session_epoch, server_url, bearer_token, cookie, csrf_token } => f
+            Self::ConnectAndSync {
+                session_epoch,
+                server_url,
+                bearer_token,
+                cookie,
+                csrf_token,
+            } => f
                 .debug_struct("ConnectAndSync")
                 .field("session_epoch", session_epoch)
                 .field("server_url", server_url)
@@ -232,7 +273,12 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("cookie", &cookie.as_ref().map(|_| "[REDACTED]"))
                 .field("csrf_token", &csrf_token.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
-            Self::Login { session_epoch, server_url, ttl_seconds, .. } => f
+            Self::Login {
+                session_epoch,
+                server_url,
+                ttl_seconds,
+                ..
+            } => f
                 .debug_struct("Login")
                 .field("session_epoch", session_epoch)
                 .field("server_url", server_url)
@@ -356,6 +402,35 @@ pub enum BridgeEvent {
         session_epoch: u64,
         outcome: StudioCommandOutcome,
     },
+    ModelsLoaded {
+        session_epoch: u64,
+        catalog: ModelCatalogDto,
+    },
+    NoteUpdated {
+        session_epoch: u64,
+        note: NoteDto,
+    },
+    NoteDeleted {
+        session_epoch: u64,
+        note_id: String,
+    },
+    WatchesLoaded {
+        session_epoch: u64,
+        watches: Vec<WatchDto>,
+    },
+    WatchCreated {
+        session_epoch: u64,
+        watch: WatchDto,
+    },
+    ArtifactDownloaded {
+        session_epoch: u64,
+        artifact_id: String,
+        content_type: Option<String>,
+        byte_length: usize,
+    },
+    LoggedOut {
+        session_epoch: u64,
+    },
 }
 
 impl BridgeEvent {
@@ -384,7 +459,14 @@ impl BridgeEvent {
             | Self::NoteCreated { session_epoch, .. }
             | Self::ActivityRefreshed { session_epoch, .. }
             | Self::ApprovalOutcomeUnknown { session_epoch, .. }
-            | Self::StudioOutcome { session_epoch, .. } => *session_epoch,
+            | Self::StudioOutcome { session_epoch, .. }
+            | Self::ModelsLoaded { session_epoch, .. }
+            | Self::NoteUpdated { session_epoch, .. }
+            | Self::NoteDeleted { session_epoch, .. }
+            | Self::WatchesLoaded { session_epoch, .. }
+            | Self::WatchCreated { session_epoch, .. }
+            | Self::ArtifactDownloaded { session_epoch, .. }
+            | Self::LoggedOut { session_epoch, .. } => *session_epoch,
         }
     }
 }
@@ -392,6 +474,7 @@ impl BridgeEvent {
 pub struct ProductBridge {
     cmd_tx: Sender<BridgeCommand>,
     event_rx: Receiver<BridgeEvent>,
+    active_identity: Arc<Mutex<TransportIdentityEnvelope>>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -399,14 +482,40 @@ impl ProductBridge {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCommand>();
         let (event_tx, event_rx) = mpsc::channel::<BridgeEvent>();
+        let initial_identity = TransportIdentityEnvelope::new(
+            SessionInstanceId::next(),
+            TransportInstanceId::next(),
+            1,
+            String::new(),
+        );
+        let active_identity = Arc::new(Mutex::new(initial_identity));
+        let identity_for_worker = Arc::clone(&active_identity);
         let worker_handle = thread::spawn(move || {
-            run_worker_loop(cmd_rx, event_tx, ctx);
+            run_worker_loop(cmd_rx, event_tx, ctx, identity_for_worker);
         });
         Self {
             cmd_tx,
             event_rx,
+            active_identity,
             worker_handle: Some(worker_handle),
         }
+    }
+
+    /// Returns the active [`TransportIdentityEnvelope`] tracked by this bridge.
+    #[must_use]
+    pub fn identity_envelope(&self) -> TransportIdentityEnvelope {
+        self.active_identity
+            .lock()
+            .expect("product bridge identity mutex poisoned")
+            .clone()
+    }
+
+    /// Verifies an incoming [`TransportIdentityEnvelope`] against the active bridge identity.
+    pub fn verify_event_identity(
+        &self,
+        incoming: &TransportIdentityEnvelope,
+    ) -> Result<(), TransportIdentityMismatch> {
+        self.identity_envelope().verify_match(incoming)
     }
 
     pub fn send(&self, cmd: BridgeCommand) {
@@ -431,10 +540,27 @@ impl Drop for ProductBridge {
     }
 }
 
+fn rotate_bridge_identity(
+    active_identity: &Arc<Mutex<TransportIdentityEnvelope>>,
+    canonical_origin: String,
+) {
+    let mut guard = active_identity
+        .lock()
+        .expect("product bridge identity mutex poisoned");
+    let next_gen = guard.session_generation.saturating_add(1);
+    *guard = TransportIdentityEnvelope::new(
+        guard.session_instance_id,
+        TransportInstanceId::next(),
+        next_gen,
+        canonical_origin,
+    );
+}
+
 fn run_worker_loop(
     cmd_rx: Receiver<BridgeCommand>,
     event_tx: Sender<BridgeEvent>,
     ctx: egui::Context,
+    active_identity: Arc<Mutex<TransportIdentityEnvelope>>,
 ) {
     let mut client: Option<Arc<ProductClient>> = None;
     let mut active_sse_cancel: Option<Arc<AtomicBool>> = None;
@@ -461,6 +587,10 @@ fn run_worker_loop(
             } => {
                 match build_runtime_client(&server_url, bearer_token, cookie, csrf_token) {
                     Ok(c) => {
+                        if let Some(cancel) = active_sse_cancel.take() {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        rotate_bridge_identity(&active_identity, c.origin().origin().to_owned());
                         let c = Arc::new(c);
                         let res = perform_full_sync(&c);
                         match res {
@@ -505,9 +635,13 @@ fn run_worker_loop(
             } => {
                 match build_runtime_client(&server_url, None, None, None) {
                     Ok(c) => {
+                        if let Some(cancel) = active_sse_cancel.take() {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        rotate_bridge_identity(&active_identity, c.origin().origin().to_owned());
                         let c = Arc::new(c);
                         let req = LoginRequestDto { token, ttl_seconds };
-                        match c.login(&req) {
+                        match c.create_session(&req) {
                             Ok(_) => match perform_full_sync(&c) {
                                 Ok(payload) => {
                                     client = Some(c);
@@ -935,10 +1069,8 @@ fn run_worker_loop(
                 }
                 if let Some(c) = &client {
                     let c_clone = Arc::clone(c);
-                    let mut durable = DurableSseState::new(
-                        revocation_epoch,
-                        SseReconnectPolicy::default(),
-                    );
+                    let mut durable =
+                        DurableSseState::new(revocation_epoch, SseReconnectPolicy::default());
                     if let Some(id) = last_event_id {
                         durable = durable.with_cursor(id);
                     }
@@ -1156,7 +1288,9 @@ fn run_worker_loop(
                                 });
                             }
                         }
-                        Err(TransportError::OutcomeUnknown { message: detail, .. }) => {
+                        Err(TransportError::OutcomeUnknown {
+                            message: detail, ..
+                        }) => {
                             let _ = event_tx.send(BridgeEvent::ApprovalOutcomeUnknown {
                                 session_epoch,
                                 approval_id,
@@ -1256,18 +1390,219 @@ fn run_worker_loop(
                     ctx.request_repaint();
                 }
             }
+            BridgeCommand::FetchModels { session_epoch } => {
+                if let Some(c) = &client {
+                    match fetch_model_catalog(c.as_ref()) {
+                        Ok(catalog) => {
+                            let _ = event_tx.send(BridgeEvent::ModelsLoaded {
+                                session_epoch,
+                                catalog,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "fetch_models", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::UpdateNote {
+                session_epoch,
+                note_id,
+                title,
+                body,
+            } => {
+                if let Some(c) = &client {
+                    let req = UpdateNoteRequest {
+                        title,
+                        body,
+                        expected_revision: None,
+                    };
+                    match c.update_note(&note_id, &req) {
+                        Ok(note) => {
+                            let _ = event_tx.send(BridgeEvent::NoteUpdated {
+                                session_epoch,
+                                note,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "update_note", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::DeleteNote {
+                session_epoch,
+                note_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.delete_note(&note_id) {
+                        Ok(()) => {
+                            let _ = event_tx.send(BridgeEvent::NoteDeleted {
+                                session_epoch,
+                                note_id,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "delete_note", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::ListWatches { session_epoch } => {
+                if let Some(c) = &client {
+                    match list_watches_compat(c.as_ref()) {
+                        Ok(watches) => {
+                            let _ = event_tx.send(BridgeEvent::WatchesLoaded {
+                                session_epoch,
+                                watches,
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "list_watches", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::CreateWatch {
+                session_epoch,
+                title,
+                prompt,
+                interval_seconds,
+                channel_id,
+            } => {
+                if let Some(c) = &client {
+                    let req = CreateWatchRequest {
+                        title: title.clone(),
+                        prompt,
+                        interval_seconds,
+                        channel_id,
+                    };
+                    match c.create_watch(&req) {
+                        Ok(watch) => {
+                            let _ = event_tx.send(BridgeEvent::WatchCreated {
+                                session_epoch,
+                                watch,
+                            });
+                        }
+                        Err(TransportError::Parse(_)) => {
+                            // Backend POST /v1/watches returns `watchId` (HTTP 201); reconcile via GET /v1/watches.
+                            match list_watches_compat(c.as_ref()) {
+                                Ok(mut watches) if !watches.is_empty() => {
+                                    let mut watch = watches.remove(0);
+                                    if watch.title.is_empty() {
+                                        watch.title = title;
+                                    }
+                                    let _ = event_tx.send(BridgeEvent::WatchCreated {
+                                        session_epoch,
+                                        watch,
+                                    });
+                                }
+                                Ok(_) => send_err(
+                                    &event_tx,
+                                    session_epoch,
+                                    "create_watch",
+                                    TransportError::Parse(
+                                        "watch created but not returned in list".to_owned(),
+                                    ),
+                                ),
+                                Err(e) => send_err(&event_tx, session_epoch, "create_watch", e),
+                            }
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "create_watch", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::DownloadArtifact {
+                session_epoch,
+                artifact_id,
+            } => {
+                if let Some(c) = &client {
+                    match c.download_artifact(&artifact_id) {
+                        Ok(art) => {
+                            let _ = event_tx.send(BridgeEvent::ArtifactDownloaded {
+                                session_epoch,
+                                artifact_id,
+                                content_type: art.content_type,
+                                byte_length: art.bytes.len(),
+                            });
+                        }
+                        Err(e) => send_err(&event_tx, session_epoch, "download_artifact", e),
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            BridgeCommand::Logout { session_epoch } => {
+                if let Some(cancel) = active_sse_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                if let Some(c) = &client {
+                    let _ = c.logout();
+                    let _ = c.set_credentials(AuthCredentials::None);
+                    rotate_bridge_identity(&active_identity, c.origin().origin().to_owned());
+                } else {
+                    rotate_bridge_identity(&active_identity, String::new());
+                }
+                let _ = event_tx.send(BridgeEvent::LoggedOut { session_epoch });
+                ctx.request_repaint();
+            }
         }
     }
 }
 
-fn send_err(
-    tx: &Sender<BridgeEvent>,
-    session_epoch: u64,
-    context: &str,
-    err: TransportError,
-) {
+fn list_watches_compat(c: &ProductClient) -> Result<Vec<WatchDto>, TransportError> {
+    let raw = c.get_json::<serde_json::Value>(client_transport::routes::ROUTE_WATCHES)?;
+    let arr = raw
+        .get("items")
+        .or_else(|| raw.get("watches"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("watchId"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let status = item
+            .get("lifecycleState")
+            .or_else(|| item.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("active")
+            .to_owned();
+        out.push(WatchDto {
+            id,
+            title,
+            status,
+            interval_seconds: item
+                .get("intervalSeconds")
+                .and_then(serde_json::Value::as_u64),
+            created_at: item
+                .get("createdAt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            updated_at: item
+                .get("updatedAt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        });
+    }
+    Ok(out)
+}
+
+fn send_err(tx: &Sender<BridgeEvent>, session_epoch: u64, context: &str, err: TransportError) {
     match err {
-        TransportError::HttpStatus { status: 401 | 403, message, .. } => {
+        TransportError::HttpStatus {
+            status: 401 | 403,
+            message,
+            ..
+        } => {
             let _ = tx.send(BridgeEvent::Unauthenticated {
                 session_epoch,
                 reason: message,
@@ -1378,8 +1713,9 @@ mod tests {
     #[test]
     #[cfg(feature = "allow-loopback-http")]
     fn non_blocking_worker_executes_product_requests_and_discards_stale_epoch() {
-        let (origin, shutdown) = spawn_mock_product_server(|method, path| match (method, path) {
-            ("GET", "/v1/auth/session") => (
+        let (origin, shutdown) = spawn_mock_product_server(|method, path| {
+            match (method, path) {
+            ("GET", client_transport::routes::ROUTE_AUTH_SESSION) => (
                 200,
                 serde_json::to_vec(&json!({
                     "schemaVersion": "1.0",
@@ -1389,11 +1725,11 @@ mod tests {
                 }))
                 .unwrap(),
             ),
-            ("GET", "/v1/ui/chats") | ("GET", "/v1/ui/spaces") => (
+            ("GET", client_transport::routes::ROUTE_UI_CHATS) | ("GET", client_transport::routes::ROUTE_UI_SPACES) => (
                 200,
                 serde_json::to_vec(&json!({ "schemaVersion": "1.0", "items": [] })).unwrap(),
             ),
-            ("GET", "/v1/ui/activity?filter=all&limit=50") => (
+            ("GET", p) if p == client_transport::routes::route_ui_activity("all", 50) => (
                 200,
                 serde_json::to_vec(&json!({
                     "schemaVersion": "1.0",
@@ -1403,7 +1739,7 @@ mod tests {
                 }))
                 .unwrap(),
             ),
-            ("GET", "/v1/ui/studio/state") => (
+            ("GET", client_transport::routes::ROUTE_UI_STUDIO_STATE) => (
                 200,
                 serde_json::to_vec(&json!({
                     "schemaVersion": "1.0",
@@ -1416,7 +1752,7 @@ mod tests {
                 }))
                 .unwrap(),
             ),
-            ("POST", "/v1/ui/spaces") => (
+            ("POST", client_transport::routes::ROUTE_UI_SPACES) => (
                 200,
                 serde_json::to_vec(&json!({
                     "space": { "id": "sp-1", "name": "Engineering" },
@@ -1424,7 +1760,7 @@ mod tests {
                 }))
                 .unwrap(),
             ),
-            ("POST", "/v1/ui/channels/ch-1/messages") => (
+            ("POST", p) if p == client_transport::routes::route_ui_channel_messages("ch-1", None) => (
                 200,
                 serde_json::to_vec(&json!({
                     "schemaVersion": "1.0",
@@ -1439,6 +1775,7 @@ mod tests {
                 .unwrap(),
             ),
             _ => (404, b"{}".to_vec()),
+        }
         });
 
         let ctx = egui::Context::default();
@@ -1517,5 +1854,36 @@ mod tests {
 
         let bench_cli = CliConfig::parse_from(["--bench".to_string()]);
         assert!(bench_cli.should_load_sample_data());
+    }
+
+    #[test]
+    fn r8_b04_b07_product_bridge_identity_envelope_and_no_query_token() {
+        // Query token in server URL must be rejected.
+        let err = build_runtime_client("https://example.invalid/?token=secret", None, None, None)
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        let ctx = egui::Context::default();
+        let bridge = ProductBridge::spawn(ctx);
+        let id1 = bridge.identity_envelope();
+        assert!(bridge.verify_event_identity(&id1).is_ok());
+
+        // Logout rotates transport_instance_id and session_generation so stale replies are rejected.
+        bridge.send(BridgeCommand::Logout { session_epoch: 1 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_logout = false;
+        while std::time::Instant::now() < deadline {
+            for ev in bridge.try_recv_events() {
+                if matches!(ev, BridgeEvent::LoggedOut { session_epoch: 1 }) {
+                    saw_logout = true;
+                }
+            }
+            if saw_logout {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_logout);
+        assert!(bridge.verify_event_identity(&id1).is_err());
     }
 }

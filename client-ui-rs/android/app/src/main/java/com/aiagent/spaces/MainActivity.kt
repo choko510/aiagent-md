@@ -780,7 +780,8 @@ class MainActivity : AppCompatActivity() {
                                 return@execute
                             }
                             val read = input.read(buffer)
-                            if (read <= 0) break
+                            if (read < 0) break
+                            if (read == 0) continue
                             totalBytes += read.toLong()
                             if (totalBytes > MAX_ATTACHMENT_BYTES) {
                                 pushErrorBannerToWebView(

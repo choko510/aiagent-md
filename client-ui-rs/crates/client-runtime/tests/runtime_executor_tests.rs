@@ -94,14 +94,8 @@ fn scope_envelope_fencing_detects_stale_epoch_revocation_principal_and_tenant() 
         });
 
     assert!(!is_stale_envelope(&active, &active));
-    assert!(is_stale_envelope(
-        &active,
-        &RuntimeScopeEnvelope::new(2, 5)
-    ));
-    assert!(is_stale_envelope(
-        &active,
-        &RuntimeScopeEnvelope::new(3, 4)
-    ));
+    assert!(is_stale_envelope(&active, &RuntimeScopeEnvelope::new(2, 5)));
+    assert!(is_stale_envelope(&active, &RuntimeScopeEnvelope::new(3, 4)));
 
     let wrong_principal = active.clone().with_principal("bob (bearer)");
     assert!(is_stale_envelope(&active, &wrong_principal));
@@ -214,7 +208,13 @@ fn all_effect_variants_are_explicitly_handled_and_host_effects_never_silently_dr
     for eff in stale_effects {
         let report = exec.execute_effect(eff.clone());
         assert!(
-            matches!(report, EffectExecutionReport::StaleDiscarded { effect_session_epoch: 1, .. }),
+            matches!(
+                report,
+                EffectExecutionReport::StaleDiscarded {
+                    effect_session_epoch: 1,
+                    ..
+                }
+            ),
             "expected StaleDiscarded for {eff:?}, got {report:?}"
         );
     }
@@ -295,9 +295,7 @@ mod loopback_integration {
         DropConnection,
     }
 
-    fn spawn_http_server<F>(
-        handler: F,
-    ) -> (String, Arc<Mutex<Vec<RecordedRequest>>>, impl FnOnce())
+    fn spawn_http_server<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>, impl FnOnce())
     where
         F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
     {
@@ -838,11 +836,31 @@ mod loopback_integration {
             },
             &mut |e| events.push(e),
         );
-        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::PersonalChatCreated { .. })));
-        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::SpaceCreated { .. })));
-        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::ChannelCreated { .. })));
-        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::ThreadCreated { .. })));
-        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::NoteDeleted { note_id, .. } if note_id == "n-2")));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::PersonalChatCreated { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::SpaceCreated { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::ChannelCreated { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::ThreadCreated { .. }))
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, RuntimeEvent::NoteDeleted { note_id, .. } if note_id == "n-2")
+            )
+        );
 
         // Cursor paging via Effect::FetchChannelMessages
         let page_report = exec.execute_effect(Effect::FetchChannelMessages {
@@ -876,7 +894,10 @@ mod loopback_integration {
             idempotency_key: "idem-msg-42".to_string(),
             logical_op_id: "op-msg-42".to_string(),
         });
-        assert!(matches!(send_report, EffectExecutionReport::Executed { .. }));
+        assert!(matches!(
+            send_report,
+            EffectExecutionReport::Executed { .. }
+        ));
 
         // 3-step Attachment upload
         events.clear();
@@ -919,7 +940,11 @@ mod loopback_integration {
             },
             &mut |e| events.push(e),
         );
-        assert!(events.iter().any(|e| matches!(e, RuntimeEvent::WatchCreated { .. })));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::WatchCreated { .. }))
+        );
 
         // Artifact preview: safe text, raw HTML blocked, oversized blocked
         events.clear();
@@ -1060,7 +1085,10 @@ mod loopback_integration {
             },
             &mut |e| events.push(e),
         );
-        assert!(matches!(events.last(), Some(RuntimeEvent::LoggedOut { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(RuntimeEvent::LoggedOut { .. })
+        ));
 
         // Verify Idempotency-Key header was sent on message POST
         let recorded = log.lock().unwrap();
@@ -1104,8 +1132,9 @@ mod loopback_integration {
             _ => MockResponse::Json(404, b"{}".to_vec()),
         });
 
-        let client =
-            Arc::new(build_runtime_client(&origin, Some("tok-sse".to_string()), None, None).unwrap());
+        let client = Arc::new(
+            build_runtime_client(&origin, Some("tok-sse".to_string()), None, None).unwrap(),
+        );
         let mut exec = RuntimeExecutor::new().with_client(client);
         exec.set_active_envelope(RuntimeScopeEnvelope::new(1, 0));
 
@@ -1195,8 +1224,9 @@ mod loopback_integration {
             MockResponse::Json(404, b"{}".to_vec())
         });
 
-        let client =
-            Arc::new(build_runtime_client(&origin, Some("tok-ap".to_string()), None, None).unwrap());
+        let client = Arc::new(
+            build_runtime_client(&origin, Some("tok-ap".to_string()), None, None).unwrap(),
+        );
         let mut exec = RuntimeExecutor::new().with_client(client);
         exec.set_active_envelope(RuntimeScopeEnvelope::new(1, 0));
 
@@ -1217,7 +1247,9 @@ mod loopback_integration {
             "approval submission MUST NEVER blindly retry on OutcomeUnknown"
         );
         match report {
-            EffectExecutionReport::Executed { actions, events, .. } => {
+            EffectExecutionReport::Executed {
+                actions, events, ..
+            } => {
                 assert!(actions.iter().any(|a| matches!(
                     a,
                     Action::ApprovalDecisionSettled {
@@ -1251,7 +1283,10 @@ mod loopback_integration {
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
                     break;
                 }
-                if line.to_ascii_lowercase().starts_with("sec-websocket-protocol:") {
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("sec-websocket-protocol:")
+                {
                     *sub_clone.lock().unwrap() = line
                         .split_once(':')
                         .map(|(_, v)| v.trim().to_string())
@@ -1330,7 +1365,10 @@ mod loopback_integration {
 
         // Subprotocol header MUST carry aiagent-observe-v1 and observe-ticket.<opaque>
         let sub = observed_subprotocol.lock().unwrap().clone();
-        assert_eq!(sub, "aiagent-observe-v1, observe-ticket.opaque_ticket_abc123");
+        assert_eq!(
+            sub,
+            "aiagent-observe-v1, observe-ticket.opaque_ticket_abc123"
+        );
 
         // Feed resulting Observe actions into client-core AppState and verify frame then wipe!
         let mut core = AppState::default();
@@ -1370,7 +1408,8 @@ mod loopback_integration {
 
     #[test]
     fn runtime_worker_is_non_blocking_and_discards_stale_epoch_commands() {
-        let (origin, _log, shutdown) = spawn_http_server(|req| match (req.method.as_str(), req.path.as_str()) {
+        let (origin, _log, shutdown) = spawn_http_server(|req| {
+            match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/auth/session") => MockResponse::Json(
                 200,
                 serde_json::to_vec(&json!({
@@ -1406,6 +1445,7 @@ mod loopback_integration {
                 .unwrap(),
             ),
             _ => MockResponse::Json(404, b"{}".to_vec()),
+        }
         });
 
         let wakeups = Arc::new(AtomicUsize::new(0));
@@ -1463,4 +1503,55 @@ mod loopback_integration {
         assert!(saw_stale);
         shutdown();
     }
+}
+
+#[test]
+fn transport_identity_envelope_rejects_a_to_b_to_a_and_missing_identity() {
+    use client_runtime::{SessionInstanceId, TransportIdentityEnvelope, TransportInstanceId};
+
+    let s1 = SessionInstanceId::next();
+    let s2 = SessionInstanceId::next();
+    let t1 = TransportInstanceId::next();
+    let t2 = TransportInstanceId::next();
+    let t3 = TransportInstanceId::next();
+
+    let origin_a = "https://alpha.example.invalid";
+    let origin_b = "https://beta.example.invalid";
+
+    let env_a1 = RuntimeScopeEnvelope::new(1, 0)
+        .with_transport_identity(TransportIdentityEnvelope::new(s1, t1, 1, origin_a));
+    let env_b = RuntimeScopeEnvelope::new(1, 0)
+        .with_transport_identity(TransportIdentityEnvelope::new(s1, t2, 2, origin_b));
+    let env_a2 = RuntimeScopeEnvelope::new(1, 0)
+        .with_transport_identity(TransportIdentityEnvelope::new(s1, t3, 3, origin_a));
+    let env_new_session = RuntimeScopeEnvelope::new(1, 0)
+        .with_transport_identity(TransportIdentityEnvelope::new(s2, t3, 3, origin_a));
+
+    assert!(!is_stale_envelope(&env_a1, &env_a1));
+    assert!(is_stale_envelope(&env_b, &env_a1));
+    // Returning to origin A still rejects stale responses from earlier A session!
+    assert!(is_stale_envelope(&env_a2, &env_a1));
+    assert!(is_stale_envelope(&env_a2, &env_b));
+    assert!(is_stale_envelope(&env_new_session, &env_a2));
+
+    // Missing transport_identity on incoming response fails closed when active has one.
+    let no_identity = RuntimeScopeEnvelope::new(1, 0);
+    assert!(is_stale_envelope(&env_a2, &no_identity));
+}
+
+#[test]
+fn security_no_query_token_in_origin_or_observe_ws_url() {
+    let origin_with_token =
+        build_runtime_client("https://example.invalid/?token=secret123", None, None, None);
+    assert!(
+        origin_with_token.is_err(),
+        "origin URL with query token must be rejected"
+    );
+
+    let ws_with_token =
+        validate_observe_ws_url("wss://example.invalid/v1/observe/ws?access_token=secret123");
+    assert!(
+        ws_with_token.is_err(),
+        "Observe WS URL with query token must be rejected"
+    );
 }

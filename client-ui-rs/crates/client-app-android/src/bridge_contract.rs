@@ -219,6 +219,202 @@ pub const BRIDGE_ACTION_CONTRACTS: &[WebBridgeActionContract] = &[
         requires_scope: false,
     },
     WebBridgeActionContract {
+        action_type: "fetch_models",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "create_personal_chat",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{title: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "update_personal_chat",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{chat_id: string, title?: string, pinned?: bool, archived?: bool}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "delete_personal_chat",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{chat_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "create_space",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{name: string, description?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "update_space",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{space_id: string, name?: string, pinned?: bool, archived?: bool}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "delete_space",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{space_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "create_space_channel",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{space_id: string, name: string, description?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "update_channel",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{space_id: string, channel_id: string, name?: string, pinned?: bool, archived?: bool}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "delete_channel",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{space_id: string, channel_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "list_threads",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{channel_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "create_thread",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{channel_id: string, title: string, root_message_id?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "fetch_thread_messages",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{thread_id: string, before?: string, after?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "send_thread_message",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{thread_id: string, content: string, now_ms: u64}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "list_notes",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{scope_kind: string, scope_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "create_note",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{scope_kind: string, scope_id: string, title: string, body: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "update_note",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{note_id: string, title?: string, body?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "delete_note",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{note_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "list_watches",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "create_watch",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{title: string, prompt: string, interval_seconds?: u64, channel_id?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "control_watch",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{watch_id: string, action: string, idempotency_key?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "delete_watch",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{watch_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "refresh_activity",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{filter?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "control_task",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{task_id: string, action: string, idempotency_key: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "download_artifact",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{artifact_id: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "get_studio_state",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "studio_generate",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{package_kind: string, prompt: string, model?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "studio_rollback",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{confirm_reauth: bool, target_release_id?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
         action_type: "logout",
         privilege: BridgeActionPrivilege::NativeOnly,
         input_schema: "{}",
@@ -301,12 +497,10 @@ pub fn validate_webview_bridge_json(raw: &str) -> Result<&'static WebBridgeActio
     };
     match contract.privilege {
         BridgeActionPrivilege::WebViewAllowed => Ok(contract),
-        BridgeActionPrivilege::NativeOnly => {
-            Err(format!("privileged_action_denied_from_webview: {action_type}"))
-        }
-        BridgeActionPrivilege::Forbidden => {
-            Err(format!("forbidden_action_denied: {action_type}"))
-        }
+        BridgeActionPrivilege::NativeOnly => Err(format!(
+            "privileged_action_denied_from_webview: {action_type}"
+        )),
+        BridgeActionPrivilege::Forbidden => Err(format!("forbidden_action_denied: {action_type}")),
     }
 }
 
