@@ -2632,7 +2632,16 @@ mod wasm_entry {
     /// Mounts the Spaces V8 Rust/WASM Web App ONCE with incremental DOM patching,
     /// single-bind delegated listeners (zero `Closure::forget()`), and live session probe.
     #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console, js_name = error)]
+        fn console_error(msg: &str);
+    }
+
+    #[wasm_bindgen]
     pub fn mount_spaces_v8_web() -> Result<(), JsValue> {
+        std::panic::set_hook(Box::new(|info| {
+            console_error(&format!("[client-app-web panic] {info}"));
+        }));
         let already_mounted = MOUNTED_HANDLES.with(|m| m.borrow().is_some());
         if already_mounted {
             patch_dom();

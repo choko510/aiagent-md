@@ -351,6 +351,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
 
     async def _drive() -> tuple[dict[str, Any], dict[str, Any]]:
         page_errors: list[str] = []
+        console_errors: list[str] = []
         launch_kw: dict[str, Any] = {
             "headless": True,
             "args": ["--no-sandbox", "--disable-dev-shm-usage", "--enable-precise-memory-info"],
@@ -388,6 +389,10 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 page = await context.new_page()
                 api_trace: list[str] = []
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.on(
+                    "console",
+                    lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+                )
                 page.on(
                     "response",
                     lambda r: (
@@ -1351,6 +1356,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 print("FLOWS_SO_FAR:", flows, flush=True)
                 print("API_TRACE:", api_trace[-30:], flush=True)
                 print("PAGE_ERRORS:", page_errors, flush=True)
+                print("CONSOLE_ERRORS:", console_errors, flush=True)
                 with dbs["owner"].conn() as oc:
                     print("DB_TASKS:", oc.execute("SELECT id, status_code FROM agent.tasks").fetchall(), flush=True)
                     print(
