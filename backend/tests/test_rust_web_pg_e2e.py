@@ -1142,10 +1142,13 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                         return
                     await route.continue_()
 
-                await page.route("**/v1/ui/channels/*/stream*", _sse_fault_injector)
-                # Trigger fresh SSE stream by selecting the R8 E2E Space channel via UI
+                # Open the R8 E2E Space first so its default channel does not consume fault-injector steps
                 await page.locator("#v8-space-list .v8-space-btn").first.click()
-                await page.locator("#v8-channel-list .v8-channel-btn", has_text="r8-live").click()
+                r8_live_btn = page.locator("#v8-channel-list .v8-channel-btn", has_text="r8-live")
+                await r8_live_btn.wait_for(timeout=15000)
+                await page.route("**/v1/ui/channels/*/stream*", _sse_fault_injector)
+                # Trigger fresh SSE stream deterministically on r8-live
+                await r8_live_btn.click()
 
                 await page.wait_for_function(
                     """() => {
