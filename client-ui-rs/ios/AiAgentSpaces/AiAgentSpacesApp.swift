@@ -2,10 +2,10 @@ import SwiftUI
 
 /// Entry point for the Rust-first Spaces V8 iOS application.
 ///
-/// Thin OS lifecycle bridge only: delegates all state, layout, and security policy to
+/// Thin OS lifecycle bridge only: delegates all state, layout, transport, and security policy to
 /// `client-app-ios` via C-FFI (`RustSessionBridge`) and observes `scenePhase` to enforce
-/// immediate SSE/Observe disconnect + Observe frame wipe on `.background` and
-/// re-authorization on `.active`.
+/// immediate SSE cancellation + Observe frame wipe on `.background` and real server
+/// `GET /v1/auth/session` verification on `.active` using Keychain credentials.
 @main
 struct AiAgentSpacesApp: App {
     @Environment(\.scenePhase) private var scenePhase
@@ -25,24 +25,28 @@ struct AiAgentSpacesApp: App {
                     SpacesWebView(
                         bridge: bridge,
                         safeAreaInsets: proxy.safeAreaInsets,
-                        onRequestReauth: handleReauthorization
+                        onRequestReauth: verifySessionFromKeychain
                     )
                     .ignoresSafeArea(.container, edges: .all)
 
                     if bridge.reauthRequired {
                         VStack(spacing: 16) {
-                            Text("Session Locked")
+                            Text("Session Verification Required")
                                 .font(.headline)
-                            Text("Re-authorization is required after returning from background before reconnecting streams.")
+                            Text("Verifying your session with the server before reconnecting live streams.")
                                 .font(.subheadline)
                                 .multilineTextAlignment(.center)
                                 .foregroundColor(.secondary)
-                            Button("Re-authorize") {
-                                handleReauthorization()
+                            if bridge.isVerifyingSession {
+                                ProgressView()
+                            } else {
+                                Button("Verify & Reconnect") {
+                                    verifySessionFromKeychain()
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityLabel("Verify session with server")
                             }
-                            .frame(minWidth: 44, minHeight: 44)
-                            .buttonStyle(.borderedProminent)
-                            .accessibilityLabel("Re-authorize session")
                         }
                         .padding(24)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -50,12 +54,17 @@ struct AiAgentSpacesApp: App {
                     }
                 }
             }
+            .task {
+                bridge.startEventPolling()
+                verifySessionFromKeychain()
+            }
             .onChange(of: scenePhase) { newPhase in
                 switch newPhase {
                 case .background:
                     bridge.handleBackgroundTransition()
                 case .active:
                     bridge.handleResumeTransition()
+                    verifySessionFromKeychain()
                 case .inactive:
                     break
                 @unknown default:
@@ -65,11 +74,10 @@ struct AiAgentSpacesApp: App {
         }
     }
 
-    private func handleReauthorization() {
-        // Verify credential presence in iOS Keychain (never UserDefaults).
-        let hasCredential = (try? keychainStore.readSecret(key: KeychainSecretStore.sessionTokenKey)) != nil
-        if hasCredential || bridge.allowForegroundReauthAck {
-            bridge.acknowledgeReauthorization()
-        }
+    private func verifySessionFromKeychain() {
+        // Read credentials exclusively from iOS Keychain (never UserDefaults) and verify with server.
+        let bearerToken = try? keychainStore.readSecret(key: KeychainSecretStore.sessionTokenKey)
+        let csrfToken = try? keychainStore.readSecret(key: KeychainSecretStore.csrfTokenKey)
+        bridge.verifySessionWithServer(bearerToken: bearerToken, csrfToken: csrfToken)
     }
 }

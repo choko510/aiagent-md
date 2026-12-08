@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build ClientAppIos.xcframework (aarch64-apple-ios + aarch64-apple-ios-sim)
+# Build ClientAppIosFFI.xcframework (aarch64-apple-ios + aarch64-apple-ios-sim)
 # and run an unsigned iOS Simulator build of AiAgentSpaces.xcodeproj on macOS runners.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,11 +10,11 @@ CRATE_DIR="${WORKSPACE_DIR}/crates/client-app-ios"
 HEADERS_DIR="${CRATE_DIR}/include"
 IOS_DIR="${WORKSPACE_DIR}/ios"
 OUT_DIR="${IOS_DIR}/Frameworks"
-XCFRAMEWORK_PATH="${OUT_DIR}/ClientAppIos.xcframework"
+XCFRAMEWORK_PATH="${OUT_DIR}/ClientAppIosFFI.xcframework"
 TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_DIR}/target}"
 
 if [[ "$(uname -s)" != "Darwin" ]] || ! command -v xcodebuild >/dev/null 2>&1; then
-  echo "[PARKED_EXTERNAL] macOS + Xcode (xcodebuild) is required to package ClientAppIos.xcframework and run unsigned iOS Simulator builds." >&2
+  echo "[PARKED_EXTERNAL] macOS + Xcode (xcodebuild) is required to package ClientAppIosFFI.xcframework and run unsigned iOS Simulator builds." >&2
   echo "Hint: On Linux hosts, verify the Rust staticlib cross-compile with:" >&2
   echo "  cargo check --target aarch64-apple-ios -p client-app-ios" >&2
   exit 2

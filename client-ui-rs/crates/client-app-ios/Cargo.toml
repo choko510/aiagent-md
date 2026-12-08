@@ -8,6 +8,10 @@ description = "Rust-first shared core and C-FFI staticlib for the Spaces V8 iOS 
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+allow-loopback-http = ["client-transport/allow-loopback-http"]
+
 [dependencies]
 client-core = { path = "../client-core" }
 client-theme = { path = "../client-theme" }
@@ -18,8 +22,8 @@ serde_json.workspace = true
 
 # `client-transport` brings in `reqwest` + `ring` (native C/asm build script requiring xcrun/clang on
 # `aarch64-apple-ios`). On non-iOS hosts we link `client-transport` directly for shared transport
-# validation and tests; on `target_os = "ios"` we mirror its strict HTTPS-only `ProductOrigin` and
-# `IosKeychainPolicy` contracts in pure Rust so Linux cross-checks and macOS XCFramework builds both
-# succeed without requiring external C toolchains during check.
+# validation and live HTTP/SSE worker execution; on `target_os = "ios"` we mirror its strict
+# HTTPS-only `ProductOrigin` and `IosKeychainPolicy` contracts in pure Rust so Linux cross-checks
+# and macOS XCFramework builds both succeed without requiring external C toolchains during check.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 client-transport = { path = "../client-transport" }

@@ -645,6 +645,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "client-runtime"
+version = "0.1.0"
+dependencies = [
+ "client-core",
+ "client-transport",
+ "client-ui-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "client-theme"
 version = "0.1.0"
 dependencies = [

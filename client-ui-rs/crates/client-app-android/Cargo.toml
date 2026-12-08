@@ -8,6 +8,10 @@ description = "Android Rust-first shared core and JNI bridge for Spaces V8 (zero
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+allow-loopback-http = ["client-transport/allow-loopback-http"]
+
 [dependencies]
 client-core = { path = "../client-core" }
 client-theme = { path = "../client-theme" }
