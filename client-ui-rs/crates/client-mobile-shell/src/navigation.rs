@@ -144,7 +144,10 @@ impl fmt::Display for LayoutInvariantViolation {
                 )
             }
             Self::InvalidDrawerWidth { width_px } => {
-                write!(f, "channel drawer width {width_px}px must be finite and > 0")
+                write!(
+                    f,
+                    "channel drawer width {width_px}px must be finite and > 0"
+                )
             }
             Self::TapTargetTooSmall {
                 control_id,

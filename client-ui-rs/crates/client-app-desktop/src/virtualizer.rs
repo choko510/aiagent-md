@@ -132,7 +132,12 @@ impl MessageVirtualizer {
         self.entries.get(index).map_or(0.0, |e| e.height)
     }
 
-    pub fn visible_range(&mut self, scroll_y: f32, viewport_h: f32, overscan: usize) -> Range<usize> {
+    pub fn visible_range(
+        &mut self,
+        scroll_y: f32,
+        viewport_h: f32,
+        overscan: usize,
+    ) -> Range<usize> {
         self.ensure_offsets();
         let n = self.entries.len();
         if n == 0 {

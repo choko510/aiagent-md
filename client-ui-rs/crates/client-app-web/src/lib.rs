@@ -30,6 +30,7 @@ use client_core::{
     RightPanel, StudioPackageKind, TakeoverTrustedState, VirtualWindow, reduce,
 };
 use client_theme::{ThemeSnapshot, builtin_dark, builtin_light, parse_and_validate_theme};
+use client_transport::WatchDto;
 use client_view_model::{
     BrowserTakeoverBanner, BrowserTakeoverState, ChannelDrawerEdge, DesignTokensProjection,
     EmergencyStopControl, LayoutFormFactor, MarkdownBlock, MarkdownInline, MobileNavigationLayout,
@@ -38,7 +39,7 @@ use client_view_model::{
     sanitize_markdown_url,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Validated Warm Light theme manifest (WCAG >= 4.5 contrast, protected shell invariants preserved).
 pub const BUILTIN_WARM_LIGHT_JSON: &str = r##"{
@@ -313,6 +314,24 @@ pub struct WebAppController {
     pub sse_reconnect_count: u64,
     pub sse_resync_count: u64,
     pub sse_last_status: Option<u16>,
+    // F2-02: Thread Management state
+    pub active_thread_id: Option<String>,
+    pub thread_messages: Vec<ChatMessage>,
+    pub thread_unread_counts: BTreeMap<String, u32>,
+    pub thread_error: Option<String>,
+    pub thread_loading: bool,
+    // F2-03: Note Management state (Python Backend = sole Source of Truth)
+    pub note_scope_kind: String,
+    pub note_scope_id: String,
+    pub selected_note_id: Option<String>,
+    pub note_revisions: BTreeMap<String, i64>,
+    pub confirm_delete_note_id: Option<String>,
+    pub note_conflict_message: Option<String>,
+    pub note_error: Option<String>,
+    // F2-04: Watch Management state (distinct from Task / Run)
+    pub watches: Vec<WatchDto>,
+    pub watch_error: Option<String>,
+    pub watch_busy_ids: BTreeSet<String>,
 }
 
 impl Default for WebAppController {
@@ -360,6 +379,21 @@ impl WebAppController {
             sse_reconnect_count: 0,
             sse_resync_count: 0,
             sse_last_status: None,
+            active_thread_id: None,
+            thread_messages: Vec::new(),
+            thread_unread_counts: BTreeMap::new(),
+            thread_error: None,
+            thread_loading: false,
+            note_scope_kind: "channel".to_owned(),
+            note_scope_id: String::new(),
+            selected_note_id: None,
+            note_revisions: BTreeMap::new(),
+            confirm_delete_note_id: None,
+            note_conflict_message: None,
+            note_error: None,
+            watches: Vec::new(),
+            watch_error: None,
+            watch_busy_ids: BTreeSet::new(),
         }
     }
 
@@ -367,6 +401,35 @@ impl WebAppController {
     #[must_use]
     pub fn csrf_token_str(&self) -> Option<&str> {
         self.state.session.csrf_token.as_ref().map(|s| s.expose())
+    }
+
+    /// Resolves the active `(scope_kind, scope_id)` for Note operations based on requested scope.
+    #[must_use]
+    pub fn resolve_note_scope(&self, requested_kind: &str) -> Option<(String, String)> {
+        match requested_kind {
+            "space" => match &self.state.navigation.section {
+                PrimarySection::Space { space_id, .. } => {
+                    Some(("space".to_owned(), space_id.clone()))
+                }
+                _ => self
+                    .state
+                    .navigation
+                    .spaces
+                    .first()
+                    .map(|s| ("space".to_owned(), s.space_id.clone())),
+            },
+            "thread" => self
+                .active_thread_id
+                .clone()
+                .or_else(|| self.state.chat.thread_id.clone())
+                .map(|tid| ("thread".to_owned(), tid)),
+            _ => self
+                .state
+                .chat
+                .channel_id
+                .clone()
+                .map(|cid| ("channel".to_owned(), cid)),
+        }
     }
 
     /// Purges all principal-scoped controller caches and returns Object URLs that must be revoked.
@@ -384,6 +447,21 @@ impl WebAppController {
         self.last_notice = None;
         self.login_busy = false;
         self.login_error = None;
+        self.active_thread_id = None;
+        self.thread_messages.clear();
+        self.thread_unread_counts.clear();
+        self.thread_error = None;
+        self.thread_loading = false;
+        self.note_scope_kind = "channel".to_owned();
+        self.note_scope_id.clear();
+        self.selected_note_id = None;
+        self.note_revisions.clear();
+        self.confirm_delete_note_id = None;
+        self.note_conflict_message = None;
+        self.note_error = None;
+        self.watches.clear();
+        self.watch_error = None;
+        self.watch_busy_ids.clear();
         urls
     }
 
@@ -1250,25 +1328,260 @@ impl WebAppController {
                         escape_html(&ap.approval_id),
                     ));
                 }
+                let mut watches_html = String::new();
+                for w in &self.watches {
+                    let busy = self.watch_busy_ids.contains(&w.id);
+                    let busy_attr = if busy { " disabled" } else { "" };
+                    let is_paused = w.status.eq_ignore_ascii_case("paused");
+                    let toggle_btn = if is_paused {
+                        format!(
+                            "<button type=\"button\" class=\"v8-btn-primary\" data-watch-action=\"resume\" data-watch-id=\"{}\"{busy_attr}>Resume</button>",
+                            escape_html(&w.id)
+                        )
+                    } else {
+                        format!(
+                            "<button type=\"button\" class=\"v8-btn\" data-watch-action=\"pause\" data-watch-id=\"{}\"{busy_attr}>Pause</button>",
+                            escape_html(&w.id)
+                        )
+                    };
+                    watches_html.push_str(&format!(
+                        "<li class=\"v8-watch-item\" data-watch-id=\"{}\" data-watch-status=\"{}\">\
+                          <div class=\"v8-watch-meta\"><strong>{}</strong> <span class=\"v8-badge\">{}</span></div>\
+                          <div class=\"v8-watch-actions\">{toggle_btn}\
+                            <button type=\"button\" class=\"v8-btn\" data-delete-watch=\"{}\"{busy_attr}>Delete</button>\
+                          </div>\
+                         </li>",
+                        escape_html(&w.id),
+                        escape_html(&w.status),
+                        escape_html(&w.title),
+                        escape_html(&w.status),
+                        escape_html(&w.id),
+                    ));
+                }
+                let watch_err_html = self
+                    .watch_error
+                    .as_deref()
+                    .map(|e| {
+                        format!(
+                            "<p class=\"v8-error-banner\" role=\"alert\" data-watch-error=\"1\">{}</p>",
+                            escape_html(e)
+                        )
+                    })
+                    .unwrap_or_default();
                 format!(
                     "<section aria-label=\"Runs and Approvals\">\
                      <p>Running: {} / Pending Approvals: {} / Watches: {}</p>\
                      <button id=\"btn-reconcile-approvals\" type=\"button\" class=\"v8-btn\" data-reconcile-approvals=\"1\">再同期</button>\
                      <ul class=\"v8-approval-list\" role=\"list\">{approvals_html}</ul>\
+                     </section>\
+                     <section aria-label=\"Watches\" class=\"v8-watches-section\" data-watches-section=\"1\">\
+                     <h3>Watches (Activity linked: {})</h3>\
+                     {watch_err_html}\
+                     <form id=\"v8-create-watch-form\" class=\"v8-inline-form\">\
+                       <input id=\"v8-watch-title\" type=\"text\" placeholder=\"Watch title\" aria-label=\"Watch title\" />\
+                       <input id=\"v8-watch-prompt\" type=\"text\" placeholder=\"Watch prompt\" aria-label=\"Watch prompt\" />\
+                       <button id=\"btn-create-watch\" type=\"submit\" class=\"v8-btn-primary\">Create Watch</button>\
+                     </form>\
+                     <ul class=\"v8-watch-list\" role=\"list\">{watches_html}</ul>\
                      </section>",
                     self.state.activity.badge_counts.running_runs,
                     self.state.activity.badge_counts.pending_approvals,
                     self.state.activity.badge_counts.active_watches,
+                    self.state.activity.feed.len(),
                 )
             }
-            RightPanel::Notes { scope_id, .. } => format!(
-                "<section aria-label=\"Notes\"><p>Notes scope: {}</p></section>",
-                escape_html(scope_id)
-            ),
-            RightPanel::Thread { thread_id } => format!(
-                "<section aria-label=\"Thread\"><p>Thread: {}</p></section>",
-                escape_html(thread_id)
-            ),
+            RightPanel::Notes {
+                scope_kind,
+                scope_id,
+            } => {
+                let effective_kind = if self.note_scope_kind.is_empty() {
+                    scope_kind.as_str()
+                } else {
+                    self.note_scope_kind.as_str()
+                };
+                let effective_id = if self.note_scope_id.is_empty() {
+                    scope_id.as_str()
+                } else {
+                    self.note_scope_id.as_str()
+                };
+                let err_html = self
+                    .note_error
+                    .as_deref()
+                    .map(|e| {
+                        format!(
+                            "<p class=\"v8-error-banner\" role=\"alert\" data-note-error=\"1\">{}</p>",
+                            escape_html(e)
+                        )
+                    })
+                    .unwrap_or_default();
+                let conflict_html = self
+                    .note_conflict_message
+                    .as_deref()
+                    .map(|e| {
+                        format!(
+                            "<div class=\"v8-conflict-banner\" role=\"alert\" data-note-conflict=\"1\"><p>{}</p><button type=\"button\" class=\"v8-btn\" data-reload-notes=\"1\">Reload Notes</button></div>",
+                            escape_html(e)
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut list_html = String::new();
+                for note in &self.state.navigation.notes {
+                    let rev = self.note_revisions.get(&note.note_id).copied().unwrap_or(1);
+                    let selected = self.selected_note_id.as_deref() == Some(note.note_id.as_str());
+                    let active_cls = if selected { " active" } else { "" };
+                    let delete_ctrl = if self.confirm_delete_note_id.as_deref()
+                        == Some(note.note_id.as_str())
+                    {
+                        format!(
+                            "<button type=\"button\" class=\"v8-btn-danger\" data-confirm-delete-note=\"{}\">Confirm Delete</button>\
+                             <button type=\"button\" class=\"v8-btn\" data-cancel-delete-note=\"1\">Cancel</button>",
+                            escape_html(&note.note_id)
+                        )
+                    } else {
+                        format!(
+                            "<button type=\"button\" class=\"v8-btn\" data-request-delete-note=\"{}\">Delete</button>",
+                            escape_html(&note.note_id)
+                        )
+                    };
+                    list_html.push_str(&format!(
+                        "<li class=\"v8-note-item{active_cls}\" data-note-id=\"{}\" data-note-rev=\"{rev}\">\
+                          <button type=\"button\" class=\"v8-btn\" data-select-note=\"{}\">{}</button>\
+                          <span class=\"v8-badge\">rev {rev}</span>\
+                          {delete_ctrl}\
+                         </li>",
+                        escape_html(&note.note_id),
+                        escape_html(&note.note_id),
+                        escape_html(&note.title),
+                    ));
+                }
+                let editor_html = self
+                    .selected_note_id
+                    .as_deref()
+                    .and_then(|nid| {
+                        self.state
+                            .navigation
+                            .notes
+                            .iter()
+                            .find(|n| n.note_id == nid)
+                    })
+                    .map(|note| {
+                        let rev = self.note_revisions.get(&note.note_id).copied().unwrap_or(1);
+                        format!(
+                            "<form id=\"v8-update-note-form\" data-edit-note-id=\"{}\" data-expected-revision=\"{rev}\">\
+                              <input id=\"v8-edit-note-title\" type=\"text\" value=\"{}\" aria-label=\"Edit note title\" />\
+                              <textarea id=\"v8-edit-note-body\" aria-label=\"Edit note body\">{}</textarea>\
+                              <button id=\"btn-save-note\" type=\"submit\" class=\"v8-btn-primary\">Save Note</button>\
+                             </form>",
+                            escape_html(&note.note_id),
+                            escape_html(&note.title),
+                            escape_html(&note.content),
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "<section aria-label=\"Notes\" data-note-scope-kind=\"{}\" data-note-scope-id=\"{}\">\
+                     <div class=\"v8-scope-bar\" role=\"group\" aria-label=\"Note Scope\">\
+                       <button type=\"button\" class=\"v8-btn\" data-note-scope=\"space\">Space</button>\
+                       <button type=\"button\" class=\"v8-btn\" data-note-scope=\"channel\">Channel</button>\
+                       <button type=\"button\" class=\"v8-btn\" data-note-scope=\"thread\">Thread</button>\
+                       <button type=\"button\" class=\"v8-btn\" data-reload-notes=\"1\">Reload</button>\
+                     </div>\
+                     {err_html}{conflict_html}\
+                     <form id=\"v8-create-note-form\" class=\"v8-inline-form\">\
+                       <input id=\"v8-note-title\" type=\"text\" placeholder=\"Note title\" aria-label=\"Note title\" />\
+                       <textarea id=\"v8-note-body\" placeholder=\"Note body\" aria-label=\"Note body\"></textarea>\
+                       <button id=\"btn-create-note\" type=\"submit\" class=\"v8-btn-primary\">Create Note</button>\
+                     </form>\
+                     <ul class=\"v8-note-list\" role=\"list\">{list_html}</ul>\
+                     {editor_html}\
+                     </section>",
+                    escape_html(effective_kind),
+                    escape_html(effective_id),
+                )
+            }
+            RightPanel::Thread { thread_id } => {
+                let active_tid = self
+                    .active_thread_id
+                    .as_deref()
+                    .or_else(|| (thread_id != "current").then_some(thread_id.as_str()));
+                let err_html = self
+                    .thread_error
+                    .as_deref()
+                    .map(|e| {
+                        format!(
+                            "<p class=\"v8-error-banner\" role=\"alert\" data-thread-error=\"1\">{}</p>",
+                            escape_html(e)
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut threads_html = String::new();
+                let empty_threads = Vec::new();
+                let ch_threads = self
+                    .state
+                    .chat
+                    .channel_id
+                    .as_deref()
+                    .and_then(|cid| self.state.navigation.threads_by_channel.get(cid))
+                    .unwrap_or(&empty_threads);
+                for th in ch_threads {
+                    let is_active = active_tid == Some(th.thread_id.as_str());
+                    let active_cls = if is_active { " active" } else { "" };
+                    let unread = self
+                        .thread_unread_counts
+                        .get(&th.thread_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let status = if th.archived { "archived" } else { "open" };
+                    threads_html.push_str(&format!(
+                        "<li class=\"v8-thread-item{active_cls}\" data-thread-id=\"{}\" data-thread-status=\"{status}\">\
+                          <button type=\"button\" class=\"v8-btn\" data-select-thread=\"{}\">{} ({} replies, unread: {unread})</button>\
+                         </li>",
+                        escape_html(&th.thread_id),
+                        escape_html(&th.thread_id),
+                        escape_html(&th.title),
+                        th.reply_count,
+                    ));
+                }
+                let mut msgs_html = String::new();
+                for msg in &self.thread_messages {
+                    msgs_html.push_str(&format!(
+                        "<li class=\"v8-thread-msg\" data-message-id=\"{}\"><strong>{:?}</strong>: {}</li>",
+                        escape_html(&msg.id),
+                        msg.role,
+                        escape_html(&msg.content),
+                    ));
+                }
+                let active_section = if let Some(tid) = active_tid {
+                    format!(
+                        "<div class=\"v8-thread-active\" data-active-thread-id=\"{}\">\
+                           <button type=\"button\" class=\"v8-btn\" data-return-parent-channel=\"1\">Return to Channel</button>\
+                           <button type=\"button\" class=\"v8-btn\" data-reload-thread-history=\"{}\">Reload History</button>\
+                           <ul class=\"v8-thread-messages\" role=\"list\">{msgs_html}</ul>\
+                           <form id=\"v8-thread-reply-form\" data-reply-thread-id=\"{}\">\
+                             <input id=\"v8-thread-reply-input\" type=\"text\" placeholder=\"Reply in thread...\" aria-label=\"Thread reply\" />\
+                             <button id=\"btn-send-thread-reply\" type=\"submit\" class=\"v8-btn-primary\">Reply</button>\
+                           </form>\
+                         </div>",
+                        escape_html(tid),
+                        escape_html(tid),
+                        escape_html(tid),
+                    )
+                } else {
+                    "<p class=\"v8-muted\">Select or create a thread.</p>".to_owned()
+                };
+                format!(
+                    "<section aria-label=\"Thread\" data-thread-loading=\"{}\">\
+                     {err_html}\
+                     <form id=\"v8-create-thread-form\" class=\"v8-inline-form\">\
+                       <input id=\"v8-thread-title\" type=\"text\" placeholder=\"New thread title\" aria-label=\"Thread title\" />\
+                       <button id=\"btn-create-thread\" type=\"submit\" class=\"v8-btn-primary\">Create Thread</button>\
+                     </form>\
+                     <ul class=\"v8-thread-list\" role=\"list\">{threads_html}</ul>\
+                     {active_section}\
+                     </section>",
+                    self.thread_loading,
+                )
+            }
             RightPanel::Closed => String::new(),
         }
     }
@@ -2375,8 +2688,29 @@ mod wasm_entry {
             };
             let is_artifacts = matches!(panel, RightPanel::Artifacts { .. });
             let is_runs = matches!(panel, RightPanel::RunsApprovals);
+            let is_notes = matches!(panel, RightPanel::Notes { .. });
+            let is_thread = matches!(panel, RightPanel::Thread { .. });
+            let mut active_channel: Option<String> = None;
+            let mut resolved_note_scope: Option<(String, String)> = None;
             CONTROLLER.with(|c| {
-                let _ = c.borrow_mut().dispatch(Action::OpenRightPanel { panel });
+                let mut ctrl = c.borrow_mut();
+                active_channel = ctrl.state.chat.channel_id.clone();
+                if is_notes {
+                    let kind = ctrl.note_scope_kind.clone();
+                    resolved_note_scope = ctrl.resolve_note_scope(&kind);
+                    if let Some((ref sk, ref sid)) = resolved_note_scope {
+                        ctrl.note_scope_kind = sk.clone();
+                        ctrl.note_scope_id = sid.clone();
+                        let _ = ctrl.dispatch(Action::OpenRightPanel {
+                            panel: RightPanel::Notes {
+                                scope_kind: sk.clone(),
+                                scope_id: sid.clone(),
+                            },
+                        });
+                        return;
+                    }
+                }
+                let _ = ctrl.dispatch(Action::OpenRightPanel { panel });
             });
             patch_dom();
             if is_artifacts {
@@ -2384,6 +2718,13 @@ mod wasm_entry {
             }
             if is_runs {
                 wasm_net::spawn_refresh_activity(with_controller, patch_dom);
+                wasm_net::spawn_list_watches(with_controller, patch_dom);
+            }
+            if is_thread && let Some(cid) = active_channel {
+                wasm_net::spawn_list_threads(cid, with_controller, patch_dom);
+            }
+            if is_notes && let Some((sk, sid)) = resolved_note_scope {
+                wasm_net::spawn_list_notes(sk, sid, with_controller, patch_dom);
             }
             return;
         }
@@ -2452,6 +2793,103 @@ mod wasm_entry {
             wasm_net::spawn_cancel_task(task_id, format!("cancel-{t}"), with_controller, patch_dom);
             return;
         }
+        if let Some(tid) = btn.get_attribute("data-select-thread") {
+            CONTROLLER.with(|c| {
+                browser_executor::select_thread(&mut c.borrow_mut(), &tid);
+            });
+            patch_dom();
+            wasm_net::spawn_list_thread_messages(tid, with_controller, patch_dom);
+            return;
+        }
+        if btn.get_attribute("data-return-parent-channel").is_some() {
+            CONTROLLER.with(|c| {
+                browser_executor::return_to_parent_channel(&mut c.borrow_mut());
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(tid) = btn.get_attribute("data-reload-thread-history") {
+            wasm_net::spawn_list_thread_messages(tid, with_controller, patch_dom);
+            return;
+        }
+        if let Some(scope_kind) = btn.get_attribute("data-note-scope") {
+            let mut target_scope: Option<(String, String)> = None;
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                if let Some((sk, sid)) = ctrl.resolve_note_scope(&scope_kind) {
+                    ctrl.note_scope_kind = sk.clone();
+                    ctrl.note_scope_id = sid.clone();
+                    ctrl.selected_note_id = None;
+                    ctrl.confirm_delete_note_id = None;
+                    target_scope = Some((sk, sid));
+                } else {
+                    ctrl.note_error = Some(format!("No active {scope_kind} scope selected."));
+                }
+            });
+            patch_dom();
+            if let Some((sk, sid)) = target_scope {
+                wasm_net::spawn_list_notes(sk, sid, with_controller, patch_dom);
+            }
+            return;
+        }
+        if btn.get_attribute("data-reload-notes").is_some() {
+            let mut target_scope: Option<(String, String)> = None;
+            CONTROLLER.with(|c| {
+                let ctrl = c.borrow();
+                if !ctrl.note_scope_id.is_empty() {
+                    target_scope = Some((ctrl.note_scope_kind.clone(), ctrl.note_scope_id.clone()));
+                }
+            });
+            if let Some((sk, sid)) = target_scope {
+                wasm_net::spawn_list_notes(sk, sid, with_controller, patch_dom);
+            }
+            return;
+        }
+        if let Some(note_id) = btn.get_attribute("data-select-note") {
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                ctrl.selected_note_id = Some(note_id);
+                ctrl.confirm_delete_note_id = None;
+                ctrl.note_conflict_message = None;
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(note_id) = btn.get_attribute("data-request-delete-note") {
+            CONTROLLER.with(|c| {
+                c.borrow_mut().confirm_delete_note_id = Some(note_id);
+            });
+            patch_dom();
+            return;
+        }
+        if btn.get_attribute("data-cancel-delete-note").is_some() {
+            CONTROLLER.with(|c| {
+                c.borrow_mut().confirm_delete_note_id = None;
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(note_id) = btn.get_attribute("data-confirm-delete-note") {
+            wasm_net::spawn_delete_note(note_id, with_controller, patch_dom);
+            return;
+        }
+        if let Some(action) = btn.get_attribute("data-watch-action")
+            && let Some(watch_id) = btn.get_attribute("data-watch-id")
+        {
+            let t = now_ms();
+            wasm_net::spawn_control_watch(
+                watch_id.clone(),
+                action.clone(),
+                format!("watch-{action}-{watch_id}-{t}"),
+                with_controller,
+                patch_dom,
+            );
+            return;
+        }
+        if let Some(watch_id) = btn.get_attribute("data-delete-watch") {
+            wasm_net::spawn_delete_watch(watch_id, with_controller, patch_dom);
+            return;
+        }
         if btn.get_attribute("data-studio-rollback").is_some() {
             let effects = CONTROLLER.with(|c| {
                 c.borrow_mut().dispatch(Action::StudioRollbackToLkg {
@@ -2477,6 +2915,128 @@ mod wasm_entry {
                 let token = input.value();
                 input.set_value("");
                 wasm_net::spawn_login_with_token(token, with_controller, patch_dom);
+            }
+            return;
+        }
+        if id == "v8-create-thread-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-thread-title")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let title = input.value().trim().to_owned();
+                input.set_value("");
+                let channel_id = CONTROLLER.with(|c| c.borrow().state.chat.channel_id.clone());
+                if !title.is_empty()
+                    && let Some(cid) = channel_id
+                {
+                    wasm_net::spawn_create_thread(cid, title, None, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
+        if id == "v8-thread-reply-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-thread-reply-input")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let content = input.value().trim().to_owned();
+                input.set_value("");
+                let thread_id = target
+                    .get_attribute("data-reply-thread-id")
+                    .or_else(|| CONTROLLER.with(|c| c.borrow().active_thread_id.clone()));
+                if !content.is_empty()
+                    && let Some(tid) = thread_id
+                {
+                    let t = now_ms();
+                    wasm_net::spawn_post_thread_reply(
+                        tid.clone(),
+                        content,
+                        format!("thread-reply-{tid}-{t}"),
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-create-note-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(title_el) = doc.get_element_by_id("v8-note-title")
+                && let Ok(title_in) = title_el.dyn_into::<HtmlInputElement>()
+                && let Some(body_el) = doc.get_element_by_id("v8-note-body")
+                && let Ok(body_in) = body_el.dyn_into::<HtmlTextAreaElement>()
+            {
+                let title = title_in.value().trim().to_owned();
+                let body = body_in.value();
+                title_in.set_value("");
+                body_in.set_value("");
+                let scope = CONTROLLER.with(|c| {
+                    let ctrl = c.borrow();
+                    if !ctrl.note_scope_id.is_empty() {
+                        Some((ctrl.note_scope_kind.clone(), ctrl.note_scope_id.clone()))
+                    } else {
+                        ctrl.resolve_note_scope(&ctrl.note_scope_kind)
+                    }
+                });
+                if !title.is_empty()
+                    && let Some((sk, sid)) = scope
+                {
+                    wasm_net::spawn_create_note(sk, sid, title, body, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
+        if id == "v8-update-note-form" {
+            ev.prevent_default();
+            if let Some(note_id) = target.get_attribute("data-edit-note-id")
+                && let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(title_el) = doc.get_element_by_id("v8-edit-note-title")
+                && let Ok(title_in) = title_el.dyn_into::<HtmlInputElement>()
+                && let Some(body_el) = doc.get_element_by_id("v8-edit-note-body")
+                && let Ok(body_in) = body_el.dyn_into::<HtmlTextAreaElement>()
+            {
+                let title = title_in.value().trim().to_owned();
+                let body = body_in.value();
+                let expected_rev = target
+                    .get_attribute("data-expected-revision")
+                    .and_then(|r| r.parse::<i64>().ok());
+                wasm_net::spawn_update_note(
+                    note_id,
+                    (!title.is_empty()).then_some(title),
+                    Some(body),
+                    expected_rev,
+                    with_controller,
+                    patch_dom,
+                );
+            }
+            return;
+        }
+        if id == "v8-create-watch-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(title_el) = doc.get_element_by_id("v8-watch-title")
+                && let Ok(title_in) = title_el.dyn_into::<HtmlInputElement>()
+                && let Some(prompt_el) = doc.get_element_by_id("v8-watch-prompt")
+                && let Ok(prompt_in) = prompt_el.dyn_into::<HtmlInputElement>()
+            {
+                let title = title_in.value().trim().to_owned();
+                let prompt = prompt_in.value().trim().to_owned();
+                title_in.set_value("");
+                prompt_in.set_value("");
+                let channel_id = CONTROLLER.with(|c| c.borrow().state.chat.channel_id.clone());
+                if !title.is_empty() && !prompt.is_empty() {
+                    wasm_net::spawn_create_watch(
+                        title,
+                        prompt,
+                        Some(3600),
+                        channel_id,
+                        with_controller,
+                        patch_dom,
+                    );
+                }
             }
             return;
         }

@@ -40,14 +40,22 @@ impl std::fmt::Debug for ChatUiIntent {
             Self::SubmitDraft => f.write_str("SubmitDraft"),
             Self::LoadOlderMessages => f.write_str("LoadOlderMessages"),
             Self::CoreAction(a) => f.debug_tuple("CoreAction").field(a).finish(),
-            Self::UploadDroppedFiles(v) => f.debug_tuple("UploadDroppedFiles").field(&v.len()).finish(),
-            Self::BranchThread { channel_id, root_message_id, title } => f
+            Self::UploadDroppedFiles(v) => {
+                f.debug_tuple("UploadDroppedFiles").field(&v.len()).finish()
+            }
+            Self::BranchThread {
+                channel_id,
+                root_message_id,
+                title,
+            } => f
                 .debug_struct("BranchThread")
                 .field("channel_id", channel_id)
                 .field("root_message_id", root_message_id)
                 .field("title", title)
                 .finish(),
-            Self::SurfaceIntentsCaptured(v) => f.debug_tuple("SurfaceIntentsCaptured").field(v).finish(),
+            Self::SurfaceIntentsCaptured(v) => {
+                f.debug_tuple("SurfaceIntentsCaptured").field(v).finish()
+            }
         }
     }
 }
@@ -65,7 +73,14 @@ impl std::fmt::Debug for ChatViewUiState {
         f.debug_struct("ChatViewUiState")
             .field("attachment_path_input", &self.attachment_path_input)
             .field("login_server_url", &self.login_server_url)
-            .field("login_token", &if self.login_token.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "login_token",
+                &if self.login_token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("composer_has_focus", &self.composer_has_focus)
             .finish()
     }
@@ -462,12 +477,9 @@ fn render_composer_box(
                     let mut remove_id = None;
                     for att in &core.chat.attachments {
                         ui.label(
-                            RichText::new(format!(
-                                "📎 {} ({:?})",
-                                att.file_name, att.status
-                            ))
-                            .size(11.5)
-                            .color(to_color32(pal.info)),
+                            RichText::new(format!("📎 {} ({:?})", att.file_name, att.status))
+                                .size(11.5)
+                                .color(to_color32(pal.info)),
                         );
                         if ui.small_button("×").clicked() {
                             remove_id = Some(att.local_id.clone());
@@ -549,18 +561,15 @@ fn render_composer_box(
                     .desired_width((ui.available_width() - 96.0).max(160.0));
                 let edit_resp = ui.add(edit);
                 ui_state.composer_has_focus = edit_resp.has_focus();
-                attach_accesskit_label(
-                    &edit_resp,
-                    egui::Role::TextInput,
-                    true,
-                    "Message Composer",
-                );
+                attach_accesskit_label(&edit_resp, egui::Role::TextInput, true, "Message Composer");
                 if edit_resp.changed() {
-                    intents.push(ChatUiIntent::CoreAction(Action::UpdateDraft { text: draft }));
+                    intents.push(ChatUiIntent::CoreAction(Action::UpdateDraft {
+                        text: draft,
+                    }));
                 }
 
-                let enter_pressed = edit_resp.has_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter_pressed =
+                    edit_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let modifiers = ui.input(|i| i.modifiers);
                 if ime.should_submit_on_enter(enter_pressed, &modifiers, now_ms)
                     && core.chat.can_submit_draft(now_ms)

@@ -12,37 +12,56 @@ pub enum NavUiIntent {
     SwitchCenterToSurfacePreview,
     ToggleRightPanelVisibility(bool),
     RequestThemeSwitch(String),
-    CreateSpace { name: String },
-    CreateChannel { space_id: String, name: String },
+    CreateSpace {
+        name: String,
+    },
+    CreateChannel {
+        space_id: String,
+        name: String,
+    },
     UpdateChat {
         chat_id: String,
         title: Option<String>,
         pinned: Option<bool>,
         archived: Option<bool>,
     },
-    DeleteChat { chat_id: String },
+    DeleteChat {
+        chat_id: String,
+    },
     UpdateSpace {
         space_id: String,
         name: Option<String>,
         pinned: Option<bool>,
         archived: Option<bool>,
     },
-    DeleteSpace { space_id: String },
+    DeleteSpace {
+        space_id: String,
+    },
     UpdateChannel {
         space_id: String,
         channel_id: String,
         pinned: Option<bool>,
         archived: Option<bool>,
     },
-    DeleteChannel { space_id: String, channel_id: String },
-    LoadThreads { channel_id: String },
+    DeleteChannel {
+        space_id: String,
+        channel_id: String,
+    },
+    LoadThreads {
+        channel_id: String,
+    },
     CreateThread {
         channel_id: String,
         title: String,
         root_message_id: Option<String>,
     },
-    SelectThread { thread_id: Option<String> },
-    LoadNotes { scope_kind: String, scope_id: String },
+    SelectThread {
+        thread_id: Option<String>,
+    },
+    LoadNotes {
+        scope_kind: String,
+        scope_id: String,
+    },
     CreateNote {
         scope_kind: String,
         scope_id: String,
@@ -111,7 +130,9 @@ pub fn render_left_navigation_sidebar(
             if core.navigation.history_overlay.hover_started_ms.is_none()
                 && !core.navigation.history_overlay.is_open
             {
-                intents.push(NavUiIntent::CoreAction(Action::HistoryHoverStart { now_ms }));
+                intents.push(NavUiIntent::CoreAction(Action::HistoryHoverStart {
+                    now_ms,
+                }));
             } else {
                 intents.push(NavUiIntent::CoreAction(Action::HistoryHoverTick { now_ms }));
             }
@@ -136,10 +157,7 @@ pub fn render_left_navigation_sidebar(
             intents.push(NavUiIntent::SwitchCenterToSurfacePreview);
         }
     });
-    if ui
-        .checkbox(show_right_panel, "Activity & Studio")
-        .changed()
-    {
+    if ui.checkbox(show_right_panel, "Activity & Studio").changed() {
         intents.push(NavUiIntent::ToggleRightPanelVisibility(*show_right_panel));
     }
     ui.separator();
@@ -246,14 +264,16 @@ pub fn render_left_navigation_sidebar(
                         if ch.archived && !drafts.show_archived {
                             continue;
                         }
-                        let selected = core.chat.channel_id.as_deref() == Some(ch.channel_id.as_str());
+                        let selected =
+                            core.chat.channel_id.as_deref() == Some(ch.channel_id.as_str());
                         let badge = if ch.unread_count > 0 {
                             format!(" ({})", ch.unread_count)
                         } else {
                             String::new()
                         };
                         let pin = if ch.pinned { "📌 " } else { "" };
-                        let resp = ui.selectable_label(selected, format!("{pin}# {}{badge}", ch.name));
+                        let resp =
+                            ui.selectable_label(selected, format!("{pin}# {}{badge}", ch.name));
                         attach_accesskit_label(
                             &resp,
                             egui::Role::ListItem,
@@ -508,7 +528,10 @@ pub fn render_right_contextual_panel(
     ui.horizontal(|ui| {
         if ui
             .selectable_label(
-                matches!(core.navigation.right_panel, RightPanel::RunsApprovals | RightPanel::Closed),
+                matches!(
+                    core.navigation.right_panel,
+                    RightPanel::RunsApprovals | RightPanel::Closed
+                ),
                 "Activity",
             )
             .clicked()
@@ -567,7 +590,8 @@ pub fn render_right_contextual_panel(
                     .size(14.0)
                     .color(to_color32(pal.text)),
             );
-            if core.chat.thread_id.is_some() && ui.small_button("← Back to main channel").clicked() {
+            if core.chat.thread_id.is_some() && ui.small_button("← Back to main channel").clicked()
+            {
                 intents.push(NavUiIntent::SelectThread { thread_id: None });
             }
             if let Some(ch_id) = core.chat.channel_id.clone() {
@@ -575,7 +599,10 @@ pub fn render_right_contextual_panel(
                     for th in threads {
                         let active = core.chat.thread_id.as_deref() == Some(th.thread_id.as_str());
                         if ui
-                            .selectable_label(active, format!("🧵 {} ({})", th.title, th.reply_count))
+                            .selectable_label(
+                                active,
+                                format!("🧵 {} ({})", th.title, th.reply_count),
+                            )
                             .clicked()
                         {
                             intents.push(NavUiIntent::SelectThread {
@@ -612,7 +639,10 @@ pub fn render_right_contextual_panel(
                 );
             }
         }
-        RightPanel::Notes { scope_kind, scope_id } => {
+        RightPanel::Notes {
+            scope_kind,
+            scope_id,
+        } => {
             ui.label(
                 RichText::new("Channel Notes")
                     .strong()
@@ -627,8 +657,16 @@ pub fn render_right_contextual_panel(
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(&note.title).strong().color(to_color32(pal.text)));
-                            ui.label(RichText::new(&note.content).size(12.0).color(to_color32(pal.muted)));
+                            ui.label(
+                                RichText::new(&note.title)
+                                    .strong()
+                                    .color(to_color32(pal.text)),
+                            );
+                            ui.label(
+                                RichText::new(&note.content)
+                                    .size(12.0)
+                                    .color(to_color32(pal.muted)),
+                            );
                         });
                     ui.add_space(4.0);
                 }
@@ -646,9 +684,7 @@ pub fn render_right_contextual_panel(
                         .desired_rows(3)
                         .desired_width(240.0),
                 );
-                if ui.button("Save Note").clicked()
-                    && !drafts.new_note_title.trim().is_empty()
-                {
+                if ui.button("Save Note").clicked() && !drafts.new_note_title.trim().is_empty() {
                     intents.push(NavUiIntent::CreateNote {
                         scope_kind: scope_kind.clone(),
                         scope_id: scope_id.clone(),

@@ -125,7 +125,10 @@ fn auth_login_csrf_secret_store_and_401_purge_work() {
                 200,
                 vec![
                     ("Content-Type".into(), "application/json".into()),
-                    ("Set-Cookie".into(), "aiagent_session=sess_xyz; HttpOnly".into()),
+                    (
+                        "Set-Cookie".into(),
+                        "aiagent_session=sess_xyz; HttpOnly".into(),
+                    ),
                 ],
                 br#"{"authenticated":true,"userId":"u1","csrfToken":"csrf_abc"}"#.to_vec(),
             );
@@ -164,7 +167,14 @@ fn auth_login_csrf_secret_store_and_401_purge_work() {
         })
         .expect("login");
     assert!(session.authenticated);
-    assert_eq!(store.get(SECRET_KEY_CSRF_TOKEN).expect("get").unwrap().expose(), "csrf_abc");
+    assert_eq!(
+        store
+            .get(SECRET_KEY_CSRF_TOKEN)
+            .expect("get")
+            .unwrap()
+            .expose(),
+        "csrf_abc"
+    );
     assert!(
         store
             .get(SECRET_KEY_SESSION_COOKIE)
@@ -179,7 +189,10 @@ fn auth_login_csrf_secret_store_and_401_purge_work() {
 
     // 401 must purge credentials from SecretStore
     let err = client.list_spaces().unwrap_err();
-    assert!(matches!(err, TransportError::HttpStatus { status: 401, .. }));
+    assert!(matches!(
+        err,
+        TransportError::HttpStatus { status: 401, .. }
+    ));
     assert!(store.get(SECRET_KEY_CSRF_TOKEN).expect("get").is_none());
     assert!(store.get(SECRET_KEY_SESSION_COOKIE).expect("get").is_none());
 
@@ -196,7 +209,11 @@ fn spaces_channels_cursor_idempotency_and_3step_upload_work() {
             .find(|(k, _)| k.eq_ignore_ascii_case("x-csrf-token"))
             .map(|(_, v)| v.as_str());
         if matches!(method, "POST" | "PUT") {
-            assert_eq!(csrf, Some("csrf_tok_1"), "CSRF token required on mutating requests");
+            assert_eq!(
+                csrf,
+                Some("csrf_tok_1"),
+                "CSRF token required on mutating requests"
+            );
         }
         if let Some((_, idem)) = headers
             .iter()
@@ -246,8 +263,13 @@ fn spaces_channels_cursor_idempotency_and_3step_upload_work() {
         }
     });
 
-    let creds = AuthCredentials::session_cookie("aiagent_session=s1", Some("csrf_tok_1".to_string())).unwrap();
-    let cfg = ProductClientConfig::new(ProductOrigin::parse_allowing_loopback_http(&base).expect("loopback"), creds);
+    let creds =
+        AuthCredentials::session_cookie("aiagent_session=s1", Some("csrf_tok_1".to_string()))
+            .unwrap();
+    let cfg = ProductClientConfig::new(
+        ProductOrigin::parse_allowing_loopback_http(&base).expect("loopback"),
+        creds,
+    );
     let client = ProductClient::new(cfg).expect("client");
 
     let sp = client

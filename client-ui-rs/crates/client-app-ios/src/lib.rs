@@ -5,6 +5,7 @@
 
 pub mod dom_patch;
 pub mod ffi;
+pub mod parity;
 pub mod routes;
 pub mod session;
 pub mod shell_html;
@@ -23,6 +24,11 @@ pub use ffi::{
     aiagent_ios_render_shell_html, aiagent_ios_reset_dom_patch_tracker,
     aiagent_ios_submit_sse_event_json, aiagent_ios_submit_transport_response_json,
     aiagent_ios_verify_session,
+};
+pub use parity::{
+    IOS_WEBVIEW_PARITY_ALLOWED_ACTIONS, IosParityAction, IosParityController,
+    IosParityDispatchResult, IosParityTransportRequest, IosStudioParityState, IosStudioReleaseItem,
+    IosStudioTier, IosWatchItem,
 };
 pub use routes::{
     SessionInstanceId, TransportIdentityEnvelope, TransportIdentityMismatch, TransportInstanceId,

@@ -49,7 +49,10 @@ impl fmt::Debug for CliConfig {
             .field("bench_out", &self.bench_out)
             .field("idle_hold_secs", &self.idle_hold_secs)
             .field("offline_sample", &self.offline_sample)
-            .field("allow_legacy_default_sample", &self.allow_legacy_default_sample)
+            .field(
+                "allow_legacy_default_sample",
+                &self.allow_legacy_default_sample,
+            )
             .finish()
     }
 }

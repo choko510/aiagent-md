@@ -18,7 +18,10 @@ fn discord_left_vertical_space_rail_and_channel_drawer_contract() {
     config.space_rail_width_px = 64.0; // exact minimum boundary
     let mut nav = MobileNavigationState::new_validated(config).expect("64px left rail must pass");
 
-    assert_eq!(nav.space_rail_orientation, SpaceRailOrientation::LeftVertical);
+    assert_eq!(
+        nav.space_rail_orientation,
+        SpaceRailOrientation::LeftVertical
+    );
     assert!(nav.space_rail_width_px >= 64.0);
     assert!(nav.space_rail_visible);
     assert_eq!(nav.channel_drawer_edge, ChannelDrawerEdge::Left);
@@ -34,7 +37,10 @@ fn discord_left_vertical_space_rail_and_channel_drawer_contract() {
     assert!(nav.channel_drawer_open);
 
     let vm = nav.to_view_model();
-    assert_eq!(vm.space_rail_orientation, SpaceRailOrientation::LeftVertical);
+    assert_eq!(
+        vm.space_rail_orientation,
+        SpaceRailOrientation::LeftVertical
+    );
     assert_eq!(vm.channel_drawer_edge, ChannelDrawerEdge::Left);
     assert!(vm.channel_drawer_open);
 
@@ -48,7 +54,10 @@ fn discord_left_vertical_space_rail_and_channel_drawer_contract() {
 fn top_horizontal_server_rail_is_explicitly_forbidden() {
     let err = validate_space_rail(SpaceRailPlacement::TopHorizontal, 72.0)
         .expect_err("top-horizontal server rail must be rejected");
-    assert_eq!(err, LayoutInvariantViolation::TopHorizontalServerRailForbidden);
+    assert_eq!(
+        err,
+        LayoutInvariantViolation::TopHorizontalServerRailForbidden
+    );
 
     let mut config = MobileNavConfig::discord_default(MobilePlatform::Android);
     config.space_rail_placement = SpaceRailPlacement::TopHorizontal;
@@ -79,10 +88,14 @@ fn top_horizontal_server_rail_is_explicitly_forbidden() {
 #[test]
 fn tap_target_boundary_enforcement_ios_44pt_and_android_48dp() {
     // iOS: 44.0pt PASS, < 44.0pt FAIL
-    assert!(validate_tap_target(MobilePlatform::Ios, &TapTargetSpec::new("send", 44.0, 44.0)).is_ok());
-    let ios_small_w =
-        validate_tap_target(MobilePlatform::Ios, &TapTargetSpec::new("send", 43.99, 44.0))
-            .expect_err("43.99pt width must fail on iOS");
+    assert!(
+        validate_tap_target(MobilePlatform::Ios, &TapTargetSpec::new("send", 44.0, 44.0)).is_ok()
+    );
+    let ios_small_w = validate_tap_target(
+        MobilePlatform::Ios,
+        &TapTargetSpec::new("send", 43.99, 44.0),
+    )
+    .expect_err("43.99pt width must fail on iOS");
     assert!(matches!(
         ios_small_w,
         LayoutInvariantViolation::TapTargetTooSmall {
@@ -92,17 +105,26 @@ fn tap_target_boundary_enforcement_ios_44pt_and_android_48dp() {
         } if (min_required - 44.0).abs() < f32::EPSILON
     ));
     assert!(
-        validate_tap_target(MobilePlatform::Ios, &TapTargetSpec::new("send", 44.0, 43.99)).is_err()
+        validate_tap_target(
+            MobilePlatform::Ios,
+            &TapTargetSpec::new("send", 44.0, 43.99)
+        )
+        .is_err()
     );
 
     // Android: 48.0dp PASS, < 48.0dp FAIL (including 44.0dp which passes iOS but fails Android!)
     assert!(
-        validate_tap_target(MobilePlatform::Android, &TapTargetSpec::new("approve", 48.0, 48.0))
-            .is_ok()
+        validate_tap_target(
+            MobilePlatform::Android,
+            &TapTargetSpec::new("approve", 48.0, 48.0)
+        )
+        .is_ok()
     );
-    let android_44 =
-        validate_tap_target(MobilePlatform::Android, &TapTargetSpec::new("approve", 44.0, 44.0))
-            .expect_err("44dp must fail on Android");
+    let android_44 = validate_tap_target(
+        MobilePlatform::Android,
+        &TapTargetSpec::new("approve", 44.0, 44.0),
+    )
+    .expect_err("44dp must fail on Android");
     assert!(matches!(
         android_44,
         LayoutInvariantViolation::TapTargetTooSmall {
@@ -112,14 +134,20 @@ fn tap_target_boundary_enforcement_ios_44pt_and_android_48dp() {
         } if (min_required - 48.0).abs() < f32::EPSILON
     ));
     assert!(
-        validate_tap_target(MobilePlatform::Android, &TapTargetSpec::new("approve", 47.99, 48.0))
-            .is_err()
+        validate_tap_target(
+            MobilePlatform::Android,
+            &TapTargetSpec::new("approve", 47.99, 48.0)
+        )
+        .is_err()
     );
 
     // NaN / Infinity fail closed.
     assert!(
-        validate_tap_target(MobilePlatform::Ios, &TapTargetSpec::new("bad", f32::NAN, 44.0))
-            .is_err()
+        validate_tap_target(
+            MobilePlatform::Ios,
+            &TapTargetSpec::new("bad", f32::NAN, 44.0)
+        )
+        .is_err()
     );
     assert!(
         validate_tap_target(
@@ -304,8 +332,14 @@ fn resume_requires_reauthorization_and_snapshot_reload_and_locks_protected_ops()
     });
     assert!(reauth_cmds.contains(&LifecycleCommand::UnlockProtectedActions));
     assert!(!ctrl.is_protected_actions_locked());
-    assert!(ctrl.check_protected_operation(ProtectedOperation::SendMessage).is_ok());
-    assert!(ctrl.check_protected_operation(ProtectedOperation::SubmitApprovalDecision).is_ok());
+    assert!(
+        ctrl.check_protected_operation(ProtectedOperation::SendMessage)
+            .is_ok()
+    );
+    assert!(
+        ctrl.check_protected_operation(ProtectedOperation::SubmitApprovalDecision)
+            .is_ok()
+    );
     assert!(ctrl.is_snapshot_sync_pending());
 
     let _ = ctrl.handle_event(MobileLifecycleEvent::SnapshotReloaded { session_epoch: 4 });
@@ -369,13 +403,16 @@ fn html_shell_escapes_xss_and_has_zero_inline_scripts_and_zero_react() {
         tenant_id: "tenant-1".to_owned(),
         workspace_id: "ws-1".to_owned(),
     };
-    input.trusted_shell.pending_approvals.push(TrustedApprovalBanner {
-        approval_id: "apr-<1>".to_owned(),
-        tool_key: "shell.exec".to_owned(),
-        summary: "Run <img src=x onerror=alert(2)>".to_owned(),
-        request_sha256: "abc123".to_owned(),
-        requires_explicit_confirm: true,
-    });
+    input
+        .trusted_shell
+        .pending_approvals
+        .push(TrustedApprovalBanner {
+            approval_id: "apr-<1>".to_owned(),
+            tool_key: "shell.exec".to_owned(),
+            summary: "Run <img src=x onerror=alert(2)>".to_owned(),
+            request_sha256: "abc123".to_owned(),
+            requires_explicit_confirm: true,
+        });
     input.spaces.push(SpaceRailItemViewModel {
         space_id: "sp\"1".to_owned(),
         name: "<script>evil()</script>".to_owned(),
@@ -410,7 +447,10 @@ fn html_shell_escapes_xss_and_has_zero_inline_scripts_and_zero_react() {
     let lower = html.to_ascii_lowercase();
 
     // Zero inline <script> tags and zero React runtime references.
-    assert!(!lower.contains("<script"), "HTML must not contain raw <script> tags");
+    assert!(
+        !lower.contains("<script"),
+        "HTML must not contain raw <script> tags"
+    );
     assert!(!lower.contains("react-dom"));
     assert!(!lower.contains("__react"));
     assert!(html.contains(MOBILE_SHELL_CSP));
@@ -426,16 +466,18 @@ fn html_shell_escapes_xss_and_has_zero_inline_scripts_and_zero_react() {
 
 #[test]
 fn html_shell_projects_dark_light_and_warm_light_themes() {
-    let nav = MobileNavigationState::new_validated(MobileNavConfig::discord_default(
-        MobilePlatform::Ios,
-    ))
-    .expect("valid ios nav");
+    let nav =
+        MobileNavigationState::new_validated(MobileNavConfig::discord_default(MobilePlatform::Ios))
+            .expect("valid ios nav");
     let ctrl = MobileLifecycleController::new(1, 0);
 
     // Dark theme
-    let dark_html =
-        render_mobile_shell_html(&MobileShellRenderInput::new(MobileThemePreset::Dark, nav.clone(), &ctrl))
-            .expect("dark renders");
+    let dark_html = render_mobile_shell_html(&MobileShellRenderInput::new(
+        MobileThemePreset::Dark,
+        nav.clone(),
+        &ctrl,
+    ))
+    .expect("dark renders");
     assert!(dark_html.contains("data-theme=\"builtin.dark\""));
     assert!(dark_html.contains("data-color-scheme=\"dark\""));
     assert!(dark_html.contains("color-scheme: dark;"));

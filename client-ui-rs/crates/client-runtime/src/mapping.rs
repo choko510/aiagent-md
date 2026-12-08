@@ -6,8 +6,8 @@ use client_core::{
     StudioPackageKind, StudioReleaseRecord, StudioReleaseStatus, ThreadSummary,
 };
 use client_transport::{
-    ActivityItemDto, ActivityResponseDto, ChannelDto, ChatSseEvent, MessageDto,
-    MessagePageInfoDto, NoteDto, PersonalChatDto, SpaceDto, StudioReleaseDto, ThreadDto,
+    ActivityItemDto, ActivityResponseDto, ChannelDto, ChatSseEvent, MessageDto, MessagePageInfoDto,
+    NoteDto, PersonalChatDto, SpaceDto, StudioReleaseDto, ThreadDto,
 };
 use client_ui_model::validate_surface_value;
 

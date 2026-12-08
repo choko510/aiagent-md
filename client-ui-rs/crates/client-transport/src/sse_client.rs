@@ -78,7 +78,9 @@ impl SseReconnectPolicy {
         if max_jitter == 0 {
             return Some(exp);
         }
-        let mixed = splitmix64(jitter_seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e3779b97f4a7c15)));
+        let mixed = splitmix64(
+            jitter_seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e3779b97f4a7c15)),
+        );
         let jitter = mixed % (max_jitter + 1);
         Some(exp.saturating_add(jitter).min(self.max_delay_ms))
     }
@@ -122,8 +124,9 @@ impl ChatSseEvent {
     pub fn from_frame(frame: &SseFrame) -> Result<Self, TransportError> {
         match frame.event.as_deref() {
             Some("message.delta") => {
-                let val: Value = serde_json::from_str(&frame.data)
-                    .map_err(|e| TransportError::SseFrameError(redact_secret_text(&e.to_string())))?;
+                let val: Value = serde_json::from_str(&frame.data).map_err(|e| {
+                    TransportError::SseFrameError(redact_secret_text(&e.to_string()))
+                })?;
                 let run_id = val
                     .get("runId")
                     .and_then(Value::as_str)
@@ -138,12 +141,18 @@ impl ChatSseEvent {
                     .to_string();
                 Ok(Self::MessageDelta {
                     run_id,
-                    task_id: val.get("taskId").and_then(Value::as_str).map(ToString::to_string),
+                    task_id: val
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     reply_to_message_id: val
                         .get("replyToMessageId")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
-                    chunk_id: val.get("chunkId").and_then(Value::as_str).map(ToString::to_string),
+                    chunk_id: val
+                        .get("chunkId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     cursor: val
                         .get("cursor")
                         .and_then(Value::as_str)
@@ -154,8 +163,9 @@ impl ChatSseEvent {
                 })
             }
             Some("run.state") => {
-                let val: Value = serde_json::from_str(&frame.data)
-                    .map_err(|e| TransportError::SseFrameError(redact_secret_text(&e.to_string())))?;
+                let val: Value = serde_json::from_str(&frame.data).map_err(|e| {
+                    TransportError::SseFrameError(redact_secret_text(&e.to_string()))
+                })?;
                 let run_id = val
                     .get("runId")
                     .and_then(Value::as_str)
@@ -172,16 +182,21 @@ impl ChatSseEvent {
                     .to_string();
                 Ok(Self::RunState {
                     run_id,
-                    task_id: val.get("taskId").and_then(Value::as_str).map(ToString::to_string),
+                    task_id: val
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     state,
                 })
             }
             Some("message.final") => {
-                let val: Value = serde_json::from_str(&frame.data)
-                    .map_err(|e| TransportError::SseFrameError(redact_secret_text(&e.to_string())))?;
+                let val: Value = serde_json::from_str(&frame.data).map_err(|e| {
+                    TransportError::SseFrameError(redact_secret_text(&e.to_string()))
+                })?;
                 let msg_val = val.get("message").cloned().unwrap_or(val);
-                let message: MessageDto = serde_json::from_value(msg_val)
-                    .map_err(|e| TransportError::SseFrameError(redact_secret_text(&e.to_string())))?;
+                let message: MessageDto = serde_json::from_value(msg_val).map_err(|e| {
+                    TransportError::SseFrameError(redact_secret_text(&e.to_string()))
+                })?;
                 Ok(Self::MessageFinal { message })
             }
             _ => Ok(Self::Unknown {
@@ -245,6 +260,10 @@ impl DurableSseState {
 
     pub fn attempt(&self) -> u32 {
         self.attempt
+    }
+
+    pub fn reset_attempts(&mut self) {
+        self.attempt = 0;
     }
 
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
@@ -415,6 +434,10 @@ impl ProductSseStream {
 
     pub fn state(&self) -> &DurableSseState {
         &self.state
+    }
+
+    pub fn into_state(self) -> DurableSseState {
+        self.state
     }
 
     pub fn cancel(&self) {

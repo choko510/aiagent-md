@@ -4,8 +4,7 @@ use client_transport::{OriginConfig, ProductOrigin};
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 
-pub const CLASSIC_WEB_PARITY_NOTE: &str =
-    "Classic Web fallback is an explicit exception for unimplemented settings only and does NOT count as Rust UI parity PASS.";
+pub const CLASSIC_WEB_PARITY_NOTE: &str = "Classic Web fallback is an explicit exception for unimplemented settings only and does NOT count as Rust UI parity PASS.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,38 +126,43 @@ impl Default for WorkspaceLinksState {
                 WorkspaceDestinationEntry {
                     destination: WorkspaceDestination::Console,
                     status_summary: "Native Rust Console status view ready.".to_string(),
-                    parity_status: DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
-                        relative_path: "/console/settings",
-                        reason: "Advanced tenant console settings not yet ported to Rust UI",
-                        counts_as_parity_pass: false,
-                    },
+                    parity_status:
+                        DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
+                            relative_path: "/console/settings",
+                            reason: "Advanced tenant console settings not yet ported to Rust UI",
+                            counts_as_parity_pass: false,
+                        },
                 },
                 WorkspaceDestinationEntry {
                     destination: WorkspaceDestination::Ntlint,
                     status_summary: "Native Rust ntlint diagnostics status view ready.".to_string(),
-                    parity_status: DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
-                        relative_path: "/ntlint/rules",
-                        reason: "Custom lint rule editor remains on classic Web",
-                        counts_as_parity_pass: false,
-                    },
+                    parity_status:
+                        DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
+                            relative_path: "/ntlint/rules",
+                            reason: "Custom lint rule editor remains on classic Web",
+                            counts_as_parity_pass: false,
+                        },
                 },
                 WorkspaceDestinationEntry {
                     destination: WorkspaceDestination::Marketplace,
-                    status_summary: "Native Rust Marketplace catalog status view ready.".to_string(),
-                    parity_status: DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
-                        relative_path: "/marketplace/publish",
-                        reason: "Publisher submission settings remain on classic Web",
-                        counts_as_parity_pass: false,
-                    },
+                    status_summary: "Native Rust Marketplace catalog status view ready."
+                        .to_string(),
+                    parity_status:
+                        DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
+                            relative_path: "/marketplace/publish",
+                            reason: "Publisher submission settings remain on classic Web",
+                            counts_as_parity_pass: false,
+                        },
                 },
                 WorkspaceDestinationEntry {
                     destination: WorkspaceDestination::Device,
                     status_summary: "Native Rust Device status view ready.".to_string(),
-                    parity_status: DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
-                        relative_path: "/devices/pairing",
-                        reason: "Legacy device provisioning settings remain on classic Web",
-                        counts_as_parity_pass: false,
-                    },
+                    parity_status:
+                        DestinationParityStatus::ClassicWebExceptionForUnimplementedSettings {
+                            relative_path: "/devices/pairing",
+                            reason: "Legacy device provisioning settings remain on classic Web",
+                            counts_as_parity_pass: false,
+                        },
                 },
             ],
         }

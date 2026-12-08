@@ -125,10 +125,7 @@ impl fmt::Debug for AuthCredentials {
             Self::SessionCookie { csrf_token, .. } => f
                 .debug_struct("AuthCredentials::SessionCookie")
                 .field("cookie", &"<REDACTED>")
-                .field(
-                    "csrf_token",
-                    &csrf_token.as_ref().map(|_| "<REDACTED>"),
-                )
+                .field("csrf_token", &csrf_token.as_ref().map(|_| "<REDACTED>"))
                 .finish(),
         }
     }
@@ -196,10 +193,7 @@ impl ProductOrigin {
                 "base URL must be 1..=512 characters".to_string(),
             ));
         }
-        if trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-        {
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(TransportError::InvalidOrigin(
                 "base URL must not contain whitespace or control characters".to_string(),
             ));
@@ -399,10 +393,7 @@ impl OriginConfig {
                 "base URL must be 1..=512 characters".to_string(),
             ));
         }
-        if trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-        {
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(TransportError::InvalidOrigin(
                 "base URL must not contain whitespace or control characters".to_string(),
             ));

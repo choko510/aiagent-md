@@ -74,7 +74,10 @@ impl ReadOnlyUiClient {
     ) -> Result<Vec<MessageDto>, TransportError> {
         validate_path_id(channel_id, "channel_id")?;
         let path = match limit {
-            Some(lim) => format!("/v1/ui/channels/{channel_id}/messages?limit={}", lim.clamp(1, 500)),
+            Some(lim) => format!(
+                "/v1/ui/channels/{channel_id}/messages?limit={}",
+                lim.clamp(1, 500)
+            ),
             None => format!("/v1/ui/channels/{channel_id}/messages"),
         };
         let env: ItemsEnvelope<MessageDto> = self.get_json(&path)?;
@@ -125,7 +128,9 @@ impl ReadOnlyUiClient {
 
         let mut stream = self.connect_tcp(Some(Duration::from_secs(30)))?;
         let req = self.build_get_request(endpoint_and_query, "text/event-stream", &extra_headers);
-        stream.write_all(req.as_bytes()).map_err(TransportError::io)?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(TransportError::io)?;
         stream.flush().map_err(TransportError::io)?;
 
         let mut buf = Vec::new();
@@ -144,7 +149,10 @@ impl ReadOnlyUiClient {
         Ok(SseStreamReader::new(stream, leftover, is_chunked))
     }
 
-    pub fn get_json<T: DeserializeOwned>(&self, endpoint_and_query: &str) -> Result<T, TransportError> {
+    pub fn get_json<T: DeserializeOwned>(
+        &self,
+        endpoint_and_query: &str,
+    ) -> Result<T, TransportError> {
         let resp = self.get_raw(endpoint_and_query, "application/json")?;
         serde_json::from_slice::<T>(&resp.body)
             .map_err(|e| TransportError::Parse(redact_secret_text(&e.to_string())))
@@ -163,7 +171,9 @@ impl ReadOnlyUiClient {
         }
         let mut stream = self.connect_tcp(Some(self.config.read_timeout))?;
         let req = self.build_get_request(endpoint_and_query, accept, &[]);
-        stream.write_all(req.as_bytes()).map_err(TransportError::io)?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(TransportError::io)?;
         stream.flush().map_err(TransportError::io)?;
 
         let mut buf = Vec::new();
@@ -208,7 +218,8 @@ impl ReadOnlyUiClient {
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, self.config.connect_timeout) {
                 Ok(s) => {
-                    s.set_read_timeout(read_timeout).map_err(TransportError::io)?;
+                    s.set_read_timeout(read_timeout)
+                        .map_err(TransportError::io)?;
                     s.set_write_timeout(Some(self.config.connect_timeout))
                         .map_err(TransportError::io)?;
                     return Ok(s);
@@ -510,8 +521,7 @@ fn header_value<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a st
 
 fn is_chunked_encoding(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding")
-            && v.to_ascii_lowercase().contains("chunked")
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     })
 }
 
@@ -524,7 +534,9 @@ fn read_exact_len(
         let mut tmp = [0u8; 8192];
         let remaining = expected_len - buf.len();
         let to_read = remaining.min(tmp.len());
-        let n = stream.read(&mut tmp[..to_read]).map_err(TransportError::io)?;
+        let n = stream
+            .read(&mut tmp[..to_read])
+            .map_err(TransportError::io)?;
         if n == 0 {
             return Err(TransportError::Protocol(
                 "unexpected EOF before Content-Length satisfied".to_string(),
@@ -609,9 +621,9 @@ fn read_chunked_body(
             });
         }
 
-        let needed = chunk_len.checked_add(2).ok_or_else(|| {
-            TransportError::Protocol("HTTP chunk length overflow".to_string())
-        })?;
+        let needed = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| TransportError::Protocol("HTTP chunk length overflow".to_string()))?;
         while raw.len() - pos < needed {
             let mut tmp = [0u8; 8192];
             let n = stream.read(&mut tmp).map_err(TransportError::io)?;

@@ -78,7 +78,10 @@ impl BoundedIrProgress {
         self.last_error = None;
     }
 
-    pub fn record_repair_attempt(&mut self, error: impl Into<String>) -> Result<u8, StudioPanelError> {
+    pub fn record_repair_attempt(
+        &mut self,
+        error: impl Into<String>,
+    ) -> Result<u8, StudioPanelError> {
         let err_msg = error.into();
         if self.repair_attempts >= self.max_repair_attempts {
             self.phase = IrGenerationPhase::BudgetExhausted;
@@ -149,10 +152,16 @@ impl fmt::Display for StudioPanelError {
             }
             Self::InvalidReleaseId => write!(f, "release_id must not be empty"),
             Self::DigestMismatch { expected, actual } => {
-                write!(f, "SHA-256 digest mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "SHA-256 digest mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::RepairBudgetExhausted { max_attempts } => {
-                write!(f, "Bounded IR repair budget exhausted ({max_attempts} attempts)")
+                write!(
+                    f,
+                    "Bounded IR repair budget exhausted ({max_attempts} attempts)"
+                )
             }
             Self::Transport(msg) => write!(f, "Studio Gateway RPC error: {msg}"),
         }
@@ -314,9 +323,9 @@ pub fn execute_studio_command<C: StudioGatewayClient + ?Sized>(
         StudioCommand::Generate(req) => Ok(StudioCommandOutcome::Generated(
             client.studio_generate(req)?,
         )),
-        StudioCommand::Preview(req) => Ok(StudioCommandOutcome::Previewed(
-            client.studio_preview(req)?,
-        )),
+        StudioCommand::Preview(req) => {
+            Ok(StudioCommandOutcome::Previewed(client.studio_preview(req)?))
+        }
         StudioCommand::Approve {
             release_id,
             expected_artifact_sha256,
@@ -704,7 +713,10 @@ impl StudioPanelState {
                             },
                         ));
                     }
-                    if ui.button("Space/Channel プレビュー (studio_preview)").clicked() {
+                    if ui
+                        .button("Space/Channel プレビュー (studio_preview)")
+                        .clicked()
+                    {
                         telemetry.emitted_commands.push(StudioCommand::Preview(
                             StudioPreviewRequest {
                                 prompt: self.prompt_input.clone(),
@@ -965,8 +977,16 @@ fn extract_proposal_names(proposal: &Value, key: &str) -> Vec<String> {
         .filter_map(|item| {
             item.as_str()
                 .map(ToString::to_string)
-                .or_else(|| item.get("name").and_then(Value::as_str).map(ToString::to_string))
-                .or_else(|| item.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .or_else(|| {
+                    item.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    item.get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
         })
         .collect()
 }

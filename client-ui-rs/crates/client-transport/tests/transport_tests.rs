@@ -135,7 +135,10 @@ fn origin_validation_rejects_unsafe_and_unsupported_urls() {
         "http://127.0.0.1:8080/api/%2e%2e/secret",
     ] {
         assert!(
-            matches!(OriginConfig::parse(bad), Err(TransportError::InvalidOrigin(_))),
+            matches!(
+                OriginConfig::parse(bad),
+                Err(TransportError::InvalidOrigin(_))
+            ),
             "expected InvalidOrigin for {bad:?}"
         );
     }
@@ -187,7 +190,11 @@ fn read_only_rest_endpoints_and_auth_headers_work_against_mock_server() {
                     .unwrap();
                     (200, vec![("Content-Type", "application/json".into())], body)
                 } else {
-                    (401, vec![("Content-Type", "application/json".into())], b"{}".to_vec())
+                    (
+                        401,
+                        vec![("Content-Type", "application/json".into())],
+                        b"{}".to_vec(),
+                    )
                 }
             }
             "/v1/ui/chats" => {
@@ -299,7 +306,11 @@ fn read_only_rest_endpoints_and_auth_headers_work_against_mock_server() {
                 .unwrap();
                 (200, vec![("Content-Type", "application/json".into())], body)
             }
-            _ => (404, vec![("Content-Type", "application/json".into())], b"{}".to_vec()),
+            _ => (
+                404,
+                vec![("Content-Type", "application/json".into())],
+                b"{}".to_vec(),
+            ),
         }
     });
 
@@ -511,7 +522,9 @@ fn secrets_never_appear_in_debug_or_error_output() {
     let err = TransportError::HttpStatus {
         status: 401,
         code: Some("UNAUTHENTICATED".into()),
-        message: format!("rejected Authorization: Bearer {bearer_secret} and Cookie: {cookie_secret}"),
+        message: format!(
+            "rejected Authorization: Bearer {bearer_secret} and Cookie: {cookie_secret}"
+        ),
     };
     let dbg = format!("{err:?}");
     let disp = format!("{err}");
@@ -584,10 +597,8 @@ fn chunked_body_rejects_huge_hex_chunk_lengths_without_overflow() {
 
         // Even with max_response_bytes = usize::MAX, ffffffffffffffff triggers checked_add(2) cleanly
         if hex_len == "ffffffffffffffff" {
-            let mut cfg = ClientConfig::new(
-                OriginConfig::parse(&origin).unwrap(),
-                AuthCredentials::None,
-            );
+            let mut cfg =
+                ClientConfig::new(OriginConfig::parse(&origin).unwrap(), AuthCredentials::None);
             cfg.max_response_bytes = usize::MAX;
             let max_client = ReadOnlyUiClient::new(cfg);
             let err2 = max_client.list_spaces().unwrap_err();

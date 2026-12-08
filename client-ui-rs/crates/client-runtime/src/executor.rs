@@ -23,9 +23,9 @@ use client_transport::{
     ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest, CreatePersonalChatRequest,
     CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest, DownloadedArtifact,
     DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
-    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseReconnectPolicy,
-    TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest, UpdateNoteRequest,
-    UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto, redact_secret_text,
+    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason,
+    SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest,
+    UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto, redact_secret_text,
 };
 use std::fmt;
 use std::sync::{
@@ -2889,42 +2889,136 @@ fn run_worker_loop(
                 let wk = wakeup.clone();
 
                 thread::spawn(move || {
-                    match client.open_channel_sse(&channel_id, thread_id.as_deref(), None, durable)
-                    {
-                        Ok(mut stream) => {
-                            while !cancel.load(Ordering::SeqCst) {
-                                match stream.next_frame() {
-                                    Ok(Some(frame)) => {
-                                        if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
-                                            && let Some(incoming) =
-                                                chat_sse_to_incoming_event(frame.id, parsed)
-                                        {
-                                            let _ = tx.send(RuntimeEvent::SseEvent {
-                                                envelope: envelope.clone(),
-                                                event: incoming,
-                                            });
-                                            notify(&wk);
+                    const IDLE_EOF_RECONNECT_MS: u64 = 150;
+                    let mut jitter_seed =
+                        envelope.session_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let sleep_cancellable = |total_ms: u64| -> bool {
+                        let mut rem = total_ms;
+                        while rem > 0 {
+                            if cancel.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            let step = rem.min(25);
+                            thread::sleep(std::time::Duration::from_millis(step));
+                            rem = rem.saturating_sub(step);
+                        }
+                        !cancel.load(Ordering::SeqCst)
+                    };
+                    while !cancel.load(Ordering::SeqCst) {
+                        let state_snap = durable.clone();
+                        match client.open_channel_sse(
+                            &channel_id,
+                            thread_id.as_deref(),
+                            None,
+                            state_snap,
+                        ) {
+                            Ok(mut stream) => {
+                                let mut disconnect_reason: Option<SseDisconnectReason> = None;
+                                while !cancel.load(Ordering::SeqCst) {
+                                    match stream.next_frame() {
+                                        Ok(Some(frame)) => {
+                                            if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
+                                                && let Some(incoming) =
+                                                    chat_sse_to_incoming_event(frame.id, parsed)
+                                            {
+                                                let _ = tx.send(RuntimeEvent::SseEvent {
+                                                    envelope: envelope.clone(),
+                                                    event: incoming,
+                                                });
+                                                notify(&wk);
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            disconnect_reason =
+                                                Some(SseDisconnectReason::EndOfStream);
+                                            break;
+                                        }
+                                        Err(reason) => {
+                                            disconnect_reason = Some(reason);
+                                            break;
                                         }
                                     }
-                                    Ok(None) | Err(_) => break,
+                                }
+                                durable = stream.into_state();
+                                if cancel.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                match disconnect_reason {
+                                    Some(SseDisconnectReason::EndOfStream) | None => {
+                                        durable.reset_attempts();
+                                        if !sleep_cancellable(IDLE_EOF_RECONNECT_MS) {
+                                            break;
+                                        }
+                                    }
+                                    Some(SseDisconnectReason::CursorExpired410) => {
+                                        let _ = tx.send(RuntimeEvent::SseStatus {
+                                            envelope: envelope.clone(),
+                                            status_code: 410,
+                                        });
+                                        notify(&wk);
+                                        break;
+                                    }
+                                    Some(SseDisconnectReason::Unauthorized)
+                                    | Some(SseDisconnectReason::RevocationEpochAdvanced {
+                                        ..
+                                    }) => {
+                                        let _ = tx.send(RuntimeEvent::SseStatus {
+                                            envelope: envelope.clone(),
+                                            status_code: 401,
+                                        });
+                                        notify(&wk);
+                                        break;
+                                    }
+                                    Some(SseDisconnectReason::Cancelled) => break,
+                                    Some(reason) if reason.should_auto_reconnect() => {
+                                        jitter_seed = jitter_seed.wrapping_add(1);
+                                        let Some(delay_ms) = durable.next_backoff_ms(jitter_seed)
+                                        else {
+                                            break;
+                                        };
+                                        if !sleep_cancellable(delay_ms) {
+                                            break;
+                                        }
+                                    }
+                                    Some(_) => break,
+                                }
+                            }
+                            Err(TransportError::CursorExpired410 { .. }) => {
+                                let _ = tx.send(RuntimeEvent::SseStatus {
+                                    envelope: envelope.clone(),
+                                    status_code: 410,
+                                });
+                                notify(&wk);
+                                break;
+                            }
+                            Err(TransportError::HttpStatus { status, .. }) => {
+                                let _ = tx.send(RuntimeEvent::SseStatus {
+                                    envelope: envelope.clone(),
+                                    status_code: status,
+                                });
+                                notify(&wk);
+                                if status == 401 || status == 403 || status == 404 || status == 410
+                                {
+                                    break;
+                                }
+                                jitter_seed = jitter_seed.wrapping_add(1);
+                                let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                                    break;
+                                };
+                                if !sleep_cancellable(delay_ms) {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                jitter_seed = jitter_seed.wrapping_add(1);
+                                let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                                    break;
+                                };
+                                if !sleep_cancellable(delay_ms) {
+                                    break;
                                 }
                             }
                         }
-                        Err(TransportError::CursorExpired410 { .. }) => {
-                            let _ = tx.send(RuntimeEvent::SseStatus {
-                                envelope,
-                                status_code: 410,
-                            });
-                            notify(&wk);
-                        }
-                        Err(TransportError::HttpStatus { status, .. }) => {
-                            let _ = tx.send(RuntimeEvent::SseStatus {
-                                envelope,
-                                status_code: status,
-                            });
-                            notify(&wk);
-                        }
-                        Err(_) => {}
                     }
                 });
             }

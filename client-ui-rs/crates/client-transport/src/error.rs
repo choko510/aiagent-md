@@ -11,7 +11,9 @@ pub fn redact_secret_text(input: &str) -> String {
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
         let next_hit = [
-            lower.find("bearer ").map(|i| (i, 7usize, "Bearer <REDACTED>")),
+            lower
+                .find("bearer ")
+                .map(|i| (i, 7usize, "Bearer <REDACTED>")),
             lower.find("aiag_").map(|i| (i, 5usize, "aiag_<REDACTED>")),
             lower
                 .find("set-cookie:")
@@ -250,11 +252,7 @@ impl fmt::Display for TransportError {
                 code,
                 message,
             } => match code {
-                Some(c) => write!(
-                    f,
-                    "HTTP {status} ({c}): {}",
-                    redact_secret_text(message)
-                ),
+                Some(c) => write!(f, "HTTP {status} ({c}): {}", redact_secret_text(message)),
                 None => write!(f, "HTTP {status}: {}", redact_secret_text(message)),
             },
             Self::OutcomeUnknown {

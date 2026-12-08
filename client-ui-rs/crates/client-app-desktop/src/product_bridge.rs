@@ -16,9 +16,9 @@ use client_transport::{
     AuthCredentials, ChannelDto, ChatSseEvent, CreateChannelRequest, CreateNoteRequest,
     CreatePersonalChatRequest, CreateSpaceRequest, CreateThreadRequest, CreateWatchRequest,
     DurableSseState, LoginRequestDto, MessagePageDto, MessagePageQuery, NoteDto, PersonalChatDto,
-    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseReconnectPolicy,
-    TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest, UpdateNoteRequest,
-    UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
+    ProductClient, SendMessageRequest, SendMessageResponse, SpaceDto, SseDisconnectReason,
+    SseReconnectPolicy, TaskControlRequest, ThreadDto, TransportError, UpdateChannelRequest,
+    UpdateNoteRequest, UpdatePersonalChatRequest, UpdateSpaceRequest, WatchDto,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1119,48 +1119,16 @@ fn run_worker_loop(
                     let ctx_clone = ctx.clone();
 
                     thread::spawn(move || {
-                        match c_clone.open_channel_sse(
-                            &channel_id,
-                            thread_id.as_deref(),
-                            None,
+                        run_durable_channel_sse_loop(
+                            c_clone,
+                            channel_id,
+                            thread_id,
                             durable,
-                        ) {
-                            Ok(mut stream) => {
-                                while !cancel.load(Ordering::SeqCst) {
-                                    match stream.next_frame() {
-                                        Ok(Some(frame)) => {
-                                            if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
-                                                && let Some(incoming) =
-                                                    chat_sse_to_incoming_event(frame.id, parsed)
-                                            {
-                                                let _ = tx.send(BridgeEvent::SseEvent {
-                                                    session_epoch,
-                                                    event: incoming,
-                                                });
-                                                ctx_clone.request_repaint();
-                                            }
-                                        }
-                                        Ok(None) => break,
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                            Err(TransportError::CursorExpired410 { .. }) => {
-                                let _ = tx.send(BridgeEvent::SseStatus {
-                                    session_epoch,
-                                    status_code: 410,
-                                });
-                                ctx_clone.request_repaint();
-                            }
-                            Err(TransportError::HttpStatus { status, .. }) => {
-                                let _ = tx.send(BridgeEvent::SseStatus {
-                                    session_epoch,
-                                    status_code: status,
-                                });
-                                ctx_clone.request_repaint();
-                            }
-                            Err(_) => {}
-                        }
+                            cancel,
+                            tx,
+                            ctx_clone,
+                            session_epoch,
+                        );
                     });
                 }
             }
@@ -1585,6 +1553,142 @@ fn run_worker_loop(
     }
 }
 
+fn sleep_cancellable(cancel: &AtomicBool, total_ms: u64) -> bool {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = remaining.min(25);
+        thread::sleep(std::time::Duration::from_millis(step));
+        remaining = remaining.saturating_sub(step);
+    }
+    !cancel.load(Ordering::SeqCst)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_durable_channel_sse_loop(
+    client: Arc<ProductClient>,
+    channel_id: String,
+    thread_id: Option<String>,
+    mut durable: DurableSseState,
+    cancel: Arc<AtomicBool>,
+    tx: IdentityEventSender,
+    ctx: egui::Context,
+    session_epoch: u64,
+) {
+    const IDLE_EOF_RECONNECT_MS: u64 = 150;
+    let mut jitter_seed = session_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+
+    while !cancel.load(Ordering::SeqCst) {
+        let state_snapshot = durable.clone();
+        match client.open_channel_sse(&channel_id, thread_id.as_deref(), None, state_snapshot) {
+            Ok(mut stream) => {
+                let mut disconnect_reason: Option<SseDisconnectReason> = None;
+                while !cancel.load(Ordering::SeqCst) {
+                    match stream.next_frame() {
+                        Ok(Some(frame)) => {
+                            if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
+                                && let Some(incoming) = chat_sse_to_incoming_event(frame.id, parsed)
+                            {
+                                let _ = tx.send(BridgeEvent::SseEvent {
+                                    session_epoch,
+                                    event: incoming,
+                                });
+                                ctx.request_repaint();
+                            }
+                        }
+                        Ok(None) => {
+                            disconnect_reason = Some(SseDisconnectReason::EndOfStream);
+                            break;
+                        }
+                        Err(reason) => {
+                            disconnect_reason = Some(reason);
+                            break;
+                        }
+                    }
+                }
+                durable = stream.into_state();
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                match disconnect_reason {
+                    Some(SseDisconnectReason::EndOfStream) | None => {
+                        // Backend closes SSE cleanly when no run is currently active or after maxPolls.
+                        // Preserve Last-Event-ID / afterCursor and reconnect after a short cancellable pause.
+                        durable.reset_attempts();
+                        if !sleep_cancellable(&cancel, IDLE_EOF_RECONNECT_MS) {
+                            break;
+                        }
+                    }
+                    Some(SseDisconnectReason::CursorExpired410) => {
+                        let _ = tx.send(BridgeEvent::SseStatus {
+                            session_epoch,
+                            status_code: 410,
+                        });
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Some(SseDisconnectReason::Unauthorized)
+                    | Some(SseDisconnectReason::RevocationEpochAdvanced { .. }) => {
+                        let _ = tx.send(BridgeEvent::SseStatus {
+                            session_epoch,
+                            status_code: 401,
+                        });
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Some(SseDisconnectReason::Cancelled) => break,
+                    Some(reason) if reason.should_auto_reconnect() => {
+                        jitter_seed = jitter_seed.wrapping_add(1);
+                        let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                            break;
+                        };
+                        if !sleep_cancellable(&cancel, delay_ms) {
+                            break;
+                        }
+                    }
+                    Some(_) => break,
+                }
+            }
+            Err(TransportError::CursorExpired410 { .. }) => {
+                let _ = tx.send(BridgeEvent::SseStatus {
+                    session_epoch,
+                    status_code: 410,
+                });
+                ctx.request_repaint();
+                break;
+            }
+            Err(TransportError::HttpStatus { status, .. }) => {
+                let _ = tx.send(BridgeEvent::SseStatus {
+                    session_epoch,
+                    status_code: status,
+                });
+                ctx.request_repaint();
+                if status == 401 || status == 403 || status == 404 || status == 410 {
+                    break;
+                }
+                jitter_seed = jitter_seed.wrapping_add(1);
+                let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                    break;
+                };
+                if !sleep_cancellable(&cancel, delay_ms) {
+                    break;
+                }
+            }
+            Err(_) => {
+                jitter_seed = jitter_seed.wrapping_add(1);
+                let Some(delay_ms) = durable.next_backoff_ms(jitter_seed) else {
+                    break;
+                };
+                if !sleep_cancellable(&cancel, delay_ms) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn list_watches_compat(c: &ProductClient) -> Result<Vec<WatchDto>, TransportError> {
     let raw = c.get_json::<serde_json::Value>(client_transport::routes::ROUTE_WATCHES)?;
     let arr = raw
@@ -1924,5 +2028,221 @@ mod tests {
         }
         assert!(saw_logout);
         assert!(bridge.verify_event_identity(&id1).is_err());
+    }
+
+    #[cfg(feature = "allow-loopback-http")]
+    #[test]
+    fn f2_06_product_bridge_sse_idle_eof_reconnect_last_event_id_410_and_logout() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let sse_hits = Arc::new(AtomicUsize::new(0));
+        let sse_hits_srv = Arc::clone(&sse_hits);
+        let saw_last_event_id = Arc::new(AtomicBool::new(false));
+        let saw_last_event_id_srv = Arc::clone(&saw_last_event_id);
+
+        let srv_handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let _method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut last_ev_hdr: Option<String> = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let lower = line.to_ascii_lowercase();
+                            if lower.starts_with("last-event-id:") {
+                                last_ev_hdr = line.split(':').nth(1).map(|v| v.trim().to_string());
+                            } else if lower.starts_with("content-length:") {
+                                content_len = line
+                                    .split(':')
+                                    .nth(1)
+                                    .and_then(|v| v.trim().parse().ok())
+                                    .unwrap_or(0);
+                            }
+                            if line.trim_end_matches(['\r', '\n']).is_empty() {
+                                break;
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut buf = vec![0u8; content_len];
+                            let _ = std::io::Read::read_exact(&mut reader, &mut buf);
+                        }
+
+                        let (status, ct, body) = if path == "/v1/auth/session" {
+                            (
+                                200,
+                                "application/json",
+                                r#"{"authenticated":true,"authMode":"bearer","principalLabel":"f2","accountId":"a1","workspaceId":"w1","revocationEpoch":1}"#.as_bytes().to_vec(),
+                            )
+                        } else if path == "/v1/ui/spaces"
+                            || path == "/v1/ui/chats"
+                            || path.starts_with("/v1/ui/activity")
+                        {
+                            (
+                                200,
+                                "application/json",
+                                r#"{"items":[]}"#.as_bytes().to_vec(),
+                            )
+                        } else if path == "/v1/ui/studio/state" {
+                            (
+                                200,
+                                "application/json",
+                                r#"{"revocationEpoch":1,"policy":{"wasmEnabled":false},"releases":[]}"#.as_bytes().to_vec(),
+                            )
+                        } else if path.starts_with("/v1/ui/channels/ch-sse/stream") {
+                            let n = sse_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                // First poll: idle EOF (no active run yet) -> must auto-reconnect!
+                                (200, "text/event-stream", Vec::new())
+                            } else if n == 1 {
+                                // Second poll: emit delta with id + final inheriting id.
+                                let sse_body = concat!(
+                                    "id: cur-42\n",
+                                    "event: message.delta\n",
+                                    "data: {\"runId\":\"r1\",\"chunkId\":\"c1\",\"cursor\":\"cur-42\",\"seq\":1,\"delta\":\"Hi\"}\n\n",
+                                    "event: message.final\n",
+                                    "data: {\"message\":{\"id\":\"m-final\",\"spaceId\":\"sp1\",\"channelId\":\"ch-sse\",\"role\":\"assistant\",\"content\":\"Hi there\",\"createdAt\":\"2026-12-09T00:00:00Z\"}}\n\n"
+                                );
+                                (200, "text/event-stream", sse_body.as_bytes().to_vec())
+                            } else {
+                                // Third poll: verify Last-Event-ID / afterCursor propagated, then return 410 Gone.
+                                if last_ev_hdr.as_deref() == Some("cur-42")
+                                    || path.contains("afterCursor=cur-42")
+                                {
+                                    saw_last_event_id_srv.store(true, Ordering::SeqCst);
+                                }
+                                (
+                                    410,
+                                    "application/json",
+                                    r#"{"error":"cursor_expired"}"#.as_bytes().to_vec(),
+                                )
+                            }
+                        } else {
+                            (404, "application/json", b"{}".to_vec())
+                        };
+
+                        let reason = match status {
+                            200 => "OK",
+                            410 => "Gone",
+                            _ => "Error",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let ctx = egui::Context::default();
+        let bridge = ProductBridge::spawn(ctx);
+        bridge.send(BridgeCommand::ConnectAndSync {
+            session_epoch: 1,
+            server_url: base_url,
+            bearer_token: Some("tok-sse".to_owned()),
+            cookie: None,
+            csrf_token: None,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut synced = false;
+        while Instant::now() < deadline && !synced {
+            for ev in bridge.try_recv_events() {
+                if matches!(
+                    ev,
+                    BridgeEvent::LiveSyncCompleted {
+                        session_epoch: 1,
+                        ..
+                    }
+                ) {
+                    synced = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(synced, "ConnectAndSync did not complete");
+
+        bridge.send(BridgeCommand::OpenChannelSse {
+            session_epoch: 1,
+            channel_id: "ch-sse".to_owned(),
+            thread_id: None,
+            last_event_id: None,
+            revocation_epoch: 1,
+        });
+
+        let mut sse_count = 0usize;
+        let mut saw_410 = false;
+        let sse_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sse_deadline && (!saw_410 || sse_count < 2) {
+            for ev in bridge.try_recv_events() {
+                match ev {
+                    BridgeEvent::SseEvent {
+                        session_epoch: 1, ..
+                    } => sse_count += 1,
+                    BridgeEvent::SseStatus {
+                        session_epoch: 1,
+                        status_code: 410,
+                    } => saw_410 = true,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            sse_count >= 2,
+            "expected >= 2 SSE events after idle EOF reconnect, got {sse_count}"
+        );
+        assert!(
+            saw_last_event_id.load(Ordering::SeqCst),
+            "expected Last-Event-ID=cur-42 on reconnect"
+        );
+        assert!(
+            saw_410,
+            "expected BridgeEvent::SseStatus(410) on cursor expiration"
+        );
+
+        // Logout must cleanly cancel SSE and rotate identity.
+        bridge.send(BridgeCommand::Logout { session_epoch: 1 });
+        let logout_deadline = Instant::now() + Duration::from_secs(3);
+        let mut logged_out = false;
+        while Instant::now() < logout_deadline && !logged_out {
+            for ev in bridge.try_recv_events() {
+                if matches!(ev, BridgeEvent::LoggedOut { session_epoch: 1 }) {
+                    logged_out = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(logged_out);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
     }
 }
