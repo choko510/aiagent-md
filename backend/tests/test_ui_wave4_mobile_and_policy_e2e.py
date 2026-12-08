@@ -450,7 +450,7 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
     """Regression unit tests for CUI-T18 structured Cargo.toml / Cargo.lock / cargo metadata audit."""
     # 1) Non-false-positive on wasm32 target expressions & wasm-bindgen in trusted static web crate
     valid_web_toml = tomllib.loads(
-        '''
+        """
         [package]
         name = "client-app-web"
         version = "0.1.0"
@@ -458,7 +458,7 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
         [target.'cfg(target_arch = "wasm32")'.dependencies]
         wasm-bindgen = "0.2"
         web-sys = "0.3"
-        '''
+        """
     )
     assert _audit_cargo_toml_data(valid_web_toml, "crates/client-app-web/Cargo.toml", allow_wasm_bindgen=True) == []
     assert not _is_forbidden_guest_crate("wasm32-unknown-unknown")
@@ -466,33 +466,33 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
 
     # 2) Direct forbidden guest runtime detection
     direct_toml = tomllib.loads(
-        '''
+        """
         [dependencies]
         wasmtime = "25.0"
-        '''
+        """
     )
     direct_hits = _audit_cargo_toml_data(direct_toml, "Cargo.toml", allow_wasm_bindgen=False)
     assert any("wasmtime" in hit for hit in direct_hits)
 
     # 3) Alias evasion detection (`package = "wasmer"`)
     alias_toml = tomllib.loads(
-        '''
+        """
         [dependencies]
         benign_alias = { package = "wasmer", version = "4.3" }
-        '''
+        """
     )
     alias_hits = _audit_cargo_toml_data(alias_toml, "Cargo.toml", allow_wasm_bindgen=False)
     assert any("wasmer" in hit for hit in alias_hits)
 
     # 4) Target-specific and build-dependency detection
     target_and_build_toml = tomllib.loads(
-        '''
+        """
         [build-dependencies]
         wasmi = "0.31"
 
         [target.'cfg(unix)'.dependencies]
         extism = "1.0"
-        '''
+        """
     )
     tb_hits = _audit_cargo_toml_data(target_and_build_toml, "Cargo.toml", allow_wasm_bindgen=False)
     assert any("wasmi" in hit and "build-dependencies" in hit for hit in tb_hits)
@@ -515,7 +515,7 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
 
     # 6) Cargo.lock structured detection of wasm3 (without false-positiving on wasm32)
     fake_lock = tomllib.loads(
-        '''
+        """
         [[package]]
         name = "wasm32-helper"
         version = "0.1.0"
@@ -523,7 +523,7 @@ def test_cui_t18_structured_dependency_audit_regressions() -> None:
         [[package]]
         name = "wasm3"
         version = "0.3.1"
-        '''
+        """
     )
     lock_hits = _audit_cargo_lock_data(fake_lock, "Cargo.lock")
     assert len(lock_hits) == 1

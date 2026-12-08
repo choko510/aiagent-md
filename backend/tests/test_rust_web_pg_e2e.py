@@ -209,9 +209,13 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
                 page.on(
                     "response",
-                    lambda r: api_trace.append(f"{r.request.method} {r.url.split('127.0.0.1')[1] if '127.0.0.1' in r.url else r.url} -> {r.status}")
-                    if "/v1/" in r.url
-                    else None,
+                    lambda r: (
+                        api_trace.append(
+                            f"{r.request.method} {r.url.split('127.0.0.1')[1] if '127.0.0.1' in r.url else r.url} -> {r.status}"
+                        )
+                        if "/v1/" in r.url
+                        else None
+                    ),
                 )
                 flows: dict[str, str] = {}
 

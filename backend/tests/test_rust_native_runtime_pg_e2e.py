@@ -139,8 +139,7 @@ def test_pg_rust_native_runtime_live_backend_harness(
             stop_worker.set()
             worker_th.join(timeout=10)
         assert proc.returncode == 0, (
-            f"native_backend_harness failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"native_backend_harness failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
         result = json.loads(proc.stdout)
         assert result["allFlowsPassed"] is True
