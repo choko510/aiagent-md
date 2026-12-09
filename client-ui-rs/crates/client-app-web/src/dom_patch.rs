@@ -273,7 +273,8 @@ pub fn render_skeleton_html(
     trusted_min_height: u32,
 ) -> String {
     format!(
-        "<div id=\"v8-root\" class=\"v8-root\" data-form-factor=\"{initial_form_factor}\" data-theme=\"{initial_theme_id}\" data-auth-state=\"unauthenticated\">\
+        "<div id=\"v8-root\" class=\"v8-root\" data-form-factor=\"{initial_form_factor}\" data-theme=\"{initial_theme_id}\" data-theme-id=\"builtin.{initial_theme_id}\" data-safe-mode=\"false\" data-auth-state=\"unauthenticated\">\
+          <div id=\"v8-safestart-banner\" data-testid=\"v8-safestart-banner\" class=\"v8-warning-banner\" role=\"status\" hidden>Safe-Start 有効 — 拡張テーマを分離し内蔵ダークテーマで起動中 (Ctrl+Alt+Shift+R でリセット)</div>\
           <section id=\"v8-login-view\" class=\"v8-login-view\" aria-label=\"ログイン\">\
             <div class=\"v8-login-card\">\
               <h1 class=\"v8-login-title\">Spaces V8</h1>\
@@ -329,6 +330,10 @@ pub fn render_skeleton_html(
                   <span class=\"v8-history-header\">チャット履歴</span>\
                   <button id=\"btn-new-chat\" type=\"button\" class=\"v8-btn\" aria-label=\"新しいチャット\">+新規</button>\
                 </div>\
+                <div class=\"v8-toolbar\">\
+                  <input id=\"v8-flyout-search\" data-testid=\"v8-flyout-search\" type=\"search\" class=\"v8-inline-input\" placeholder=\"チャット検索...\" aria-label=\"チャット検索\" />\
+                  <button id=\"btn-flyout-archived\" data-testid=\"v8-flyout-archived-toggle\" type=\"button\" class=\"v8-btn\">アーカイブ</button>\
+                </div>\
                 <ul id=\"v8-history-list\" class=\"v8-history-list\" role=\"list\"></ul>\
               </aside>\
               <main id=\"v8-main\" class=\"v8-main\" aria-label=\"メインコンテンツ\">\
@@ -348,6 +353,13 @@ pub fn render_skeleton_html(
                   </div>\
                 </section>\
                 <section id=\"v8-activity\" class=\"v8-section-panel\" aria-label=\"Activity\" hidden>\
+                  <div class=\"v8-toolbar\" role=\"tablist\" aria-label=\"Activity Filters\">\
+                    <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"all\" data-testid=\"activity-filter-all\">All</button>\
+                    <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"approval\" data-testid=\"activity-filter-approval\">Approvals</button>\
+                    <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"running\" data-testid=\"activity-filter-running\">Running</button>\
+                    <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"watch\" data-testid=\"activity-filter-watch\">Watches</button>\
+                    <button type=\"button\" class=\"v8-btn\" data-activity-filter=\"completed\" data-testid=\"activity-filter-completed\">Completed</button>\
+                  </div>\
                   <ul id=\"v8-activity-list\" class=\"v8-activity-list\" role=\"list\"></ul>\
                 </section>\
                 <section id=\"v8-studio\" class=\"v8-section-panel\" aria-label=\"AI Customization Studio\" data-wasm-enabled=\"false\" hidden>\

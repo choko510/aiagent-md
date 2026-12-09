@@ -499,6 +499,8 @@ body {
 button:focus-visible,
 textarea:focus-visible,
 input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--protected-focus-ring);
   outline-offset: 2px;
@@ -532,15 +534,25 @@ a:focus-visible {
   }
 }
 
-@media (max-width: 767px) {
+@media (max-width: 768px) {
   .v8-rail {
     width: 56px;
     padding: 8px 4px;
   }
   .v8-rail-btn {
     width: 44px;
-    min-height: 36px;
+    min-width: 44px;
+    min-height: 44px;
     font-size: 10px;
+  }
+  .v8-btn,
+  .v8-btn-primary,
+  .v8-emergency-stop,
+  .v8-channel-btn,
+  .v8-tab-btn,
+  .v8-subtab-btn {
+    min-height: 44px;
+    min-width: 44px;
   }
   .v8-channels[data-mode="drawer"],
   .v8-history-overlay {
@@ -552,6 +564,7 @@ a:focus-visible {
   }
   .v8-main-header {
     padding: 8px 10px;
+    flex-wrap: wrap;
   }
 }
 
@@ -594,6 +607,13 @@ a:focus-visible {
 .v8-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .v8-kv-list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; }
 .v8-json-preview { max-height: 360px; overflow: auto; padding: 10px; border-radius: 6px; background: var(--elevated, #141418); font-size: 12px; white-space: pre-wrap; }
-.v8-inline-form { display: flex; gap: 8px; margin: 8px 0; }
+.v8-inline-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; max-width: 100%; }
+.v8-inline-form input, .v8-inline-form select, .v8-inline-form textarea { min-width: 0; max-width: 100%; flex: 1 1 140px; }
+.v8-root, .v8-body, .v8-main, .v8-section-panel, .v8-workspace-hub, .v8-workspace-content, .v8-panel, .v8-detail-card { min-width: 0; max-width: 100%; }
+html, body { overflow-x: clip; }
+.v8-kv-list { overflow-wrap: anywhere; }
+.v8-detail-card pre { max-width: 100%; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.v8-activity-item[data-status-tone="warning"] { border-color: #d97706; background: #3b2a12; color: #fde68a; }
+.v8-confirm-dialog { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 20000; width: min(520px, calc(100vw - 24px)); padding: 18px; border-radius: 10px; background: var(--color-elevated); border: 2px solid var(--color-accent-solid); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55); }
 .v8-task-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .v8-task-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; background: var(--surface, #1e1e24); }

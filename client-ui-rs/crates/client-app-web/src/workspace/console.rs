@@ -51,7 +51,9 @@ pub fn render_console_tab_html(ws: &ProductWorkspaceState) -> String {
     for sub in ALL_CONSOLE_SUBTABS {
         let active = ws.active_console_sub_tab == sub;
         subtabs_html.push_str(&format!(
-            "<button type=\"button\" class=\"v8-subtab-btn\" data-console-subtab=\"{}\" aria-selected=\"{}\">{}</button>",
+            "<button type=\"button\" role=\"tab\" tabindex=\"{}\" class=\"v8-subtab-btn\" data-console-subtab=\"{}\" data-testid=\"tab-{}\" aria-selected=\"{}\">{}</button>",
+            if active { "0" } else { "-1" },
+            sub.as_str(),
             sub.as_str(),
             if active { "true" } else { "false" },
             escape_html(sub.label()),
@@ -123,15 +125,46 @@ fn render_tasks_subtab(ws: &ProductWorkspaceState) -> String {
                 gr = ap.goal_revision,
             ));
         }
+        let partial_banner = if det.state.eq_ignore_ascii_case("PARTIAL") {
+            "<div class=\"v8-warning-banner\" data-testid=\"task-partial-banner\">PARTIAL — 一部のみ完了しました</div>"
+        } else {
+            ""
+        };
+        let result_md_html = det
+            .output_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|md| {
+                format!(
+                    "<div id=\"v8-task-result-markdown\" data-testid=\"task-result-markdown\" class=\"v8-md\">{}</div>",
+                    crate::render_markdown_to_safe_html(md),
+                )
+            })
+            .unwrap_or_default();
+        let mut sse_items = String::new();
+        for ev in &ws.task_sse_events {
+            sse_items.push_str(&format!("<li>{}</li>", escape_html(ev)));
+        }
+        let trunc_note = if ws.task_sse_truncated_count > 0 {
+            format!(
+                "<p class=\"v8-muted\" data-testid=\"task-sse-truncated\">古いイベント {} 件は DOM 保護のため省略しています。</p>",
+                ws.task_sse_truncated_count
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "<div class=\"v8-detail-card\" id=\"v8-task-detail-card\" data-task-id=\"{tid}\">\
+            "<div class=\"v8-detail-card\" id=\"v8-task-detail-card\" data-testid=\"task-detail-panel\" data-task-id=\"{tid}\">\
                <h4>Task Detail: {tid} [{st}] (rev {rev})</h4>\
+               {partial_banner}\
                <p>{goal}</p>\
+               {result_md_html}\
                <form id=\"v8-console-steer-task-form\" class=\"v8-inline-form\" data-task-id=\"{tid}\">\
                  <input id=\"v8-console-steer-input\" type=\"text\" placeholder=\"実行中タスクへ指示・Steerを入力...\" required />\
                  <button type=\"submit\" class=\"v8-btn\">Steer 送信</button>\
                </form>\
                <ul>{ap_rows}</ul>\
+               <div id=\"v8-task-sse-log\" data-testid=\"task-sse-log\">{trunc_note}<ul class=\"v8-list\">{sse_items}</ul></div>\
              </div>",
             tid = escape_html(&det.id),
             st = escape_html(&det.state),
@@ -158,15 +191,27 @@ fn render_tasks_subtab(ws: &ProductWorkspaceState) -> String {
              <button type=\"submit\" class=\"v8-btn\">絞り込み</button>\
            </form>\
            <form id=\"v8-console-create-task-form\" class=\"v8-inline-form\">\
-             <input id=\"v8-console-task-goal\" type=\"text\" placeholder=\"新しいタスクの目標を入力...\" required />\
-             <input id=\"v8-console-task-profile\" type=\"text\" placeholder=\"profile (default)\" />\
-             <input id=\"v8-console-task-deadline\" type=\"text\" placeholder=\"deadline ISO8601 (任意)\" />\
+             <input id=\"v8-console-task-goal\" type=\"text\" value=\"{goal_draft}\" placeholder=\"新しいタスクの目標を入力...\" required />\
+             <input id=\"v8-console-task-profile\" type=\"text\" value=\"{prof_draft}\" placeholder=\"profile (default)\" />\
+             <input id=\"v8-console-task-deadline\" type=\"text\" value=\"{dl_draft}\" placeholder=\"deadline ISO8601 (任意)\" />\
              <button type=\"submit\" class=\"v8-btn\">タスク作成</button>\
            </form>\
+           {retry_banner}\
            <ul class=\"v8-task-list\">{rows}</ul>\
            {detail_html}\
          </div>",
         q = escape_html(&ws.console_tasks_query),
+        goal_draft = escape_html(&ws.console_task_goal_draft),
+        prof_draft = escape_html(&ws.console_task_profile_draft),
+        dl_draft = escape_html(&ws.console_task_deadline_draft),
+        retry_banner = if let Some(ref key) = ws.last_failed_task_idempotency_key {
+            format!(
+                "<div id=\"v8-task-submit-recovery\" data-testid=\"task-submit-recovery\" class=\"v8-warning-banner\">                   送信に失敗しました。入力を保持したまま同じ Idempotency-Key ({}) で再試行できます。                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"task_retry_same_key\" data-target-id=\"retry\" data-testid=\"retry-same-idempotency-btn\">同じキーで再試行</button>                 </div>",
+                escape_html(key),
+            )
+        } else {
+            String::new()
+        },
     )
 }
 
@@ -210,11 +255,23 @@ fn render_memory_subtab(ws: &ProductWorkspaceState) -> String {
         }
     }
 
-    let policy_note = ws
-        .context_policy_summary
+    let default_policy_tid = ws
+        .selected_task_id
         .as_deref()
-        .map(|s| format!("<p class=\"v8-muted\">Context Policy: {}</p>", escape_html(s)))
-        .unwrap_or_default();
+        .or_else(|| ws.console_tasks.first().map(|t| t.id.as_str()))
+        .unwrap_or("");
+    let policy_note = format!(
+        "<h3>Context Policy</h3>         <form id=\"v8-context-policy-form\" class=\"v8-inline-form\">           <input id=\"v8-context-policy-task-id\" type=\"text\" value=\"{tid}\" placeholder=\"Task ID\" required />           <input id=\"v8-context-policy-recipient\" type=\"text\" value=\"openai\" placeholder=\"Recipient\" required />           <select id=\"v8-context-policy-mode\" aria-label=\"Semantic Verifierモード\">             <option value=\"HEURISTIC\">HEURISTIC</option>             <option value=\"LLM_GATED\">LLM_GATED</option>             <option value=\"OFF\">OFF</option>             <option value=\"ALWAYS\">ALWAYS</option>           </select>           <button type=\"submit\" class=\"v8-btn\">Context Policy 保存</button>         </form>{summary}",
+        tid = escape_html(default_policy_tid),
+        summary = ws
+            .context_policy_summary
+            .as_deref()
+            .map(|s| format!(
+                "<p class=\"v8-muted\" id=\"v8-context-policy-summary\" data-testid=\"context-policy-summary\">Context Policy: {}</p>",
+                escape_html(s)
+            ))
+            .unwrap_or_default(),
+    );
 
     format!(
         "<div class=\"v8-panel\" id=\"v8-memory-panel\">\
@@ -247,8 +304,9 @@ fn render_browser_subtab(ws: &ProductWorkspaceState) -> String {
     } else {
         for s in &ws.browser_sessions {
             rows.push_str(&format!(
-                "<li data-browser-session-id=\"{sid}\">\
+                "<li data-browser-session-id=\"{sid}\" data-testid=\"browser-session-{sid}\">\
                    <strong>{sid}</strong> [{st}] — {url}\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_observe\" data-target-id=\"{sid}\">観測</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_start\" data-target-id=\"{sid}\">Takeover開始</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"browser_takeover_complete\" data-target-id=\"{sid}\">完了</button>\
                    <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"browser_takeover_abort\" data-target-id=\"{sid}\">中断</button>\
@@ -259,27 +317,51 @@ fn render_browser_subtab(ws: &ProductWorkspaceState) -> String {
             ));
         }
     }
+    let obs_html = if let Some(ref obs) = ws.selected_browser_observation {
+        format!(
+            "<div id=\"v8-browser-observation-box\" data-testid=\"browser-observation-box\" class=\"v8-detail-card\">               <h4>Browser Observation ({sid})</h4>               <p>mode={mode} / state={st} / url={url}</p>               <pre>{text}</pre>             </div>",
+            sid = escape_html(&obs.session_id),
+            mode = escape_html(&obs.mode),
+            st = escape_html(&obs.state),
+            url = escape_html(&obs.current_url),
+            text = escape_html(&obs.observation_text),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<div class=\"v8-panel\" id=\"v8-browser-panel\">\
            <h3>Browser Takeover Sessions</h3>\
            <p class=\"v8-muted\">Live Observe は既定で Fail-Closed (Hard-Off) です。Takeover 操作は明示的な認証・操作セッションでのみ開始します。</p>\
            <ul class=\"v8-list\">{rows}</ul>\
+           {obs_html}\
          </div>"
     )
 }
 
 fn render_automation_subtab(ws: &ProductWorkspaceState) -> String {
+    let mut watch_rows = String::new();
+    for w in &ws.watches {
+        watch_rows.push_str(&format!(
+            "<li data-console-watch-id=\"{id}\"><strong>{name}</strong> [{st}]</li>",
+            id = escape_html(&w.id),
+            name = escape_html(&w.name),
+            st = escape_html(&w.status),
+        ));
+    }
+
     let mut camp_rows = String::new();
     if ws.campaigns.is_empty() {
         camp_rows.push_str("<li class=\"v8-muted\">キャンペーンはありません。</li>");
     } else {
         for c in &ws.campaigns {
             camp_rows.push_str(&format!(
-                "<li data-campaign-id=\"{id}\">\
+                "<li data-campaign-id=\"{id}\" data-testid=\"campaign-item-{id}\">\
                    <strong>{name}</strong> [{st}] {prog}\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"campaign_select\" data-target-id=\"{id}\">イベント表示</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"campaign_pause\" data-target-id=\"{id}\">Pause</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"campaign_resume\" data-target-id=\"{id}\">Resume</button>\
-                   <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"campaign_cancel\" data-target-id=\"{id}\">Cancel</button>\
+                   <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"campaign_cancel\" data-target-id=\"{id}\">Stop</button>\
                  </li>",
                 id = escape_html(&c.id),
                 name = escape_html(&c.name),
@@ -288,12 +370,35 @@ fn render_automation_subtab(ws: &ProductWorkspaceState) -> String {
             ));
         }
     }
+    let camp_log_html = if ws.selected_campaign_id.is_some() || !ws.campaign_sse_events.is_empty() {
+        let mut evs = String::new();
+        for e in &ws.campaign_sse_events {
+            evs.push_str(&format!("<li>{}</li>", escape_html(e)));
+        }
+        format!(
+            "<div id=\"v8-campaign-events-log\" data-testid=\"campaign-events-log\" class=\"v8-detail-card\">               <h4>Campaign Events</h4><ul class=\"v8-list\">{evs}</ul>             </div>"
+        )
+    } else {
+        String::new()
+    };
 
     let mut bind_rows = String::new();
+    let mut bind_options = String::from("<option value=\"\">-- 送信先を選択 --</option>");
     if ws.notification_bindings.is_empty() {
         bind_rows.push_str("<li class=\"v8-muted\">通知バインディングはありません。</li>");
     } else {
         for b in &ws.notification_bindings {
+            let sel = if ws.notify_selected_binding_id == b.id {
+                " selected"
+            } else {
+                ""
+            };
+            bind_options.push_str(&format!(
+                "<option value=\"{id}\"{sel}>{tgt} ({ch})</option>",
+                id = escape_html(&b.id),
+                tgt = escape_html(&b.target),
+                ch = escape_html(&b.channel_type),
+            ));
             bind_rows.push_str(&format!(
                 "<li data-binding-id=\"{id}\">\
                    <strong>{ch}</strong>: {tgt} [{st}]\
@@ -309,18 +414,56 @@ fn render_automation_subtab(ws: &ProductWorkspaceState) -> String {
         }
     }
 
+    let send_disabled = if ws.notify_selected_binding_id.trim().is_empty() {
+        " disabled"
+    } else {
+        ""
+    };
+    let dryrun_html = ws
+        .notify_dry_run_preview
+        .as_deref()
+        .map(|txt| {
+            format!(
+                "<div id=\"v8-manual-dryrun-preview\" data-testid=\"manual-dryrun-preview\" class=\"v8-detail-card\"><pre>{}</pre></div>",
+                escape_html(txt),
+            )
+        })
+        .unwrap_or_default();
+
     let mut outbox_rows = String::new();
     for o in &ws.notification_outbox {
+        let status_label = match o.status.as_str() {
+            "QUEUED" => "送信待機中 (QUEUED)",
+            "DELIVERED" => "配信先サーバー受理済み（ユーザー未確認）",
+            "READ" => "ユーザー確認済み (READ)",
+            other => other,
+        };
+        let read_btn = if o.status.eq_ignore_ascii_case("READ") {
+            String::new()
+        } else {
+            format!(
+                " <button type=\"button\" class=\"v8-btn\" data-ws-action=\"notify_mark_read\" data-target-id=\"{}\">既読にする (READ)</button>",
+                escape_html(&o.id),
+            )
+        };
         outbox_rows.push_str(&format!(
-            "<li><strong>{}</strong> [{}] — {}</li>",
-            escape_html(&o.channel_type),
-            escape_html(&o.status),
-            escape_html(&o.summary),
+            "<li data-notification-id=\"{id}\" data-testid=\"notification-{id}\"><strong>{ch}</strong> [{st}] — {sum}{read_btn}</li>",
+            id = escape_html(&o.id),
+            ch = escape_html(&o.channel_type),
+            st = escape_html(status_label),
+            sum = escape_html(&o.summary),
         ));
     }
 
     format!(
         "<div class=\"v8-panel\" id=\"v8-automation-panel\">\
+           <h3>Watches</h3>\
+           <form id=\"v8-console-watch-form\" class=\"v8-inline-form\">\
+             <input id=\"v8-console-watch-title\" type=\"text\" placeholder=\"Watch名\" value=\"UI Watch\" required />\
+             <input id=\"v8-console-watch-url\" type=\"text\" placeholder=\"対象URL\" value=\"https://example.com/status\" required />\
+             <button type=\"submit\" class=\"v8-btn\">Watch 作成</button>\
+           </form>\
+           <ul class=\"v8-list\">{watch_rows}</ul>\
            <h3>Campaigns</h3>\
            <form id=\"v8-campaign-create-form\" class=\"v8-inline-form\">\
              <input id=\"v8-campaign-name\" type=\"text\" placeholder=\"キャンペーン名\" required />\
@@ -328,6 +471,7 @@ fn render_automation_subtab(ws: &ProductWorkspaceState) -> String {
              <button type=\"submit\" class=\"v8-btn\">キャンペーン作成</button>\
            </form>\
            <ul class=\"v8-list\">{camp_rows}</ul>\
+           {camp_log_html}\
            <h3>Notification Bindings &amp; Dispatch</h3>\
            <form id=\"v8-notify-binding-form\" class=\"v8-inline-form\">\
              <select id=\"v8-notify-channel\" aria-label=\"Channel\">\
@@ -335,17 +479,29 @@ fn render_automation_subtab(ws: &ProductWorkspaceState) -> String {
                <option value=\"email\">email</option>\
                <option value=\"slack\">slack</option>\
              </select>\
+             <input id=\"v8-notify-label\" type=\"text\" placeholder=\"通知ラベル\" />\
              <input id=\"v8-notify-target\" type=\"text\" placeholder=\"通知先 (URL / アドレス)\" required />\
              <button type=\"submit\" class=\"v8-btn\">バインディング作成</button>\
            </form>\
-           <div class=\"v8-toolbar\">\
-             <button type=\"button\" class=\"v8-btn\" data-ws-action=\"notify_dispatch\" data-target-id=\"pending\">未送信通知をDispatch</button>\
-           </div>\
            <ul class=\"v8-list\">{bind_rows}</ul>\
-           <h4>Outbox ({})</h4>\
+           <h4>Manual Notification Send</h4>\
+           <div id=\"v8-notify-manual-form\" class=\"v8-inline-form\">\
+             <select id=\"v8-notify-send-binding\" aria-label=\"送信先Binding\">{bind_options}</select>\
+             <input id=\"v8-notify-send-title\" type=\"text\" value=\"{ntitle}\" placeholder=\"通知タイトル\" />\
+             <input id=\"v8-notify-send-body\" type=\"text\" value=\"{nbody}\" placeholder=\"通知本文\" />\
+             <button id=\"btn-notify-dryrun\" type=\"button\" class=\"v8-btn\" data-ws-action=\"notify_manual_dryrun\" data-target-id=\"manual\"{send_disabled}>プレビュー (Dry-Run)</button>\
+             <button id=\"btn-notify-send-live\" type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"notify_manual_live\" data-target-id=\"manual\"{send_disabled}>実際に送信する</button>\
+           </div>\
+           {dryrun_html}\
+           <div class=\"v8-toolbar\">\
+             <button type=\"button\" class=\"v8-btn\" data-ws-action=\"notify_dispatch_preview\" data-target-id=\"pending\">保留 Outbox 配送</button>\
+           </div>\
+           <h4>Outbox ({outbox_len})</h4>\
            <ul class=\"v8-list\">{outbox_rows}</ul>\
          </div>",
-        ws.notification_outbox.len(),
+        ntitle = escape_html(&ws.notify_draft_title),
+        nbody = escape_html(&ws.notify_draft_body),
+        outbox_len = ws.notification_outbox.len(),
     )
 }
 
@@ -639,8 +795,9 @@ fn render_development_subtab(ws: &ProductWorkspaceState) -> String {
     } else {
         for p in &ws.dev_projects {
             proj_rows.push_str(&format!(
-                "<li data-dev-project-id=\"{id}\">\
+                "<li data-dev-project-id=\"{id}\" data-testid=\"dev-project-{id}\">\
                    <strong>{name}</strong> ({repo}) [{st}]\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"dev_select_project\" data-target-id=\"{id}\">選択</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"dev_start_cycle\" data-target-id=\"{id}\">サイクル開始</button>\
                  </li>",
                 id = escape_html(&p.id),
@@ -652,9 +809,16 @@ fn render_development_subtab(ws: &ProductWorkspaceState) -> String {
     }
     let mut cyc_rows = String::new();
     for c in &ws.dev_cycles {
+        if let Some(ref pid) = ws.selected_dev_project_id
+            && !c.project_id.is_empty()
+            && c.project_id != *pid
+        {
+            continue;
+        }
         cyc_rows.push_str(&format!(
-            "<li data-dev-cycle-id=\"{id}\">\
+            "<li data-dev-cycle-id=\"{id}\" data-testid=\"dev-cycle-{id}\">\
                <strong>{id}</strong> [{st}] — {sum}\
+               <button type=\"button\" class=\"v8-btn\" data-ws-action=\"dev_select_cycle\" data-target-id=\"{id}\">Design / Demo</button>\
                <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-action=\"dev_stop_cycle\" data-target-id=\"{id}\">停止</button>\
              </li>",
             id = escape_html(&c.id),
@@ -662,8 +826,30 @@ fn render_development_subtab(ws: &ProductWorkspaceState) -> String {
             sum = escape_html(&c.summary),
         ));
     }
+    let design_html = if let Some(ref cid) = ws.selected_dev_cycle_id {
+        let mut cand_cards = String::new();
+        let rev_attr = ws.dev_design_revision.unwrap_or(1);
+        for cand in &ws.dev_design_candidates {
+            let sel_badge = if cand.selected { " <span>[選択中]</span>" } else { "" };
+            let sel_attr = if cand.selected { "true" } else { "false" };
+            cand_cards.push_str(&format!(
+                "<li data-design-candidate-id=\"{cid_attr}\" data-candidate-id=\"{cid_attr}\" data-selected=\"{sel_attr}\" data-testid=\"design-candidate-{cid_attr}\">                   <strong>{lbl}</strong>{sel_badge} — {sum}                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"dev_select_design\" data-target-id=\"{cid_attr}\" data-extra=\"{rev_attr}\">この候補を選択</button>                 </li>",
+                cid_attr = escape_html(&cand.candidate_id),
+                lbl = escape_html(&cand.label),
+                sum = escape_html(&cand.summary),
+            ));
+        }
+        let demo_st = ws.dev_demo_decision.as_deref().unwrap_or("PENDING");
+        format!(
+            "<div id=\"v8-dev-design-picker\" class=\"v8-detail-card\">               <h4>Design Picker (Cycle: {cid})</h4>               <ul class=\"v8-list\">{cand_cards}</ul>               <div id=\"v8-dev-demo-status\" data-testid=\"dev-demo-status\">Demo Status: <strong>{demo_st}</strong></div>               <button type=\"button\" class=\"v8-btn\" data-ws-action=\"dev_demo_approve_open\" data-target-id=\"{cid}\">Demo を承認 (APPROVED)</button>             </div>",
+            cid = escape_html(cid),
+            demo_st = escape_html(demo_st),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<div class=\"v8-panel\" id=\"v8-development-panel\">\
+        "<div class=\"v8-panel\" id=\"v8-development-panel\" data-testid=\"development-panel\">\
            <h3>Development / ntlint Projects</h3>\
            <form id=\"v8-dev-project-form\" class=\"v8-inline-form\">\
              <input id=\"v8-dev-project-name\" type=\"text\" placeholder=\"プロジェクト名\" required />\
@@ -672,6 +858,7 @@ fn render_development_subtab(ws: &ProductWorkspaceState) -> String {
            </form>\
            <ul class=\"v8-list\">{proj_rows}</ul>\
            <h4>Cycles</h4><ul class=\"v8-list\">{cyc_rows}</ul>\
+           {design_html}\
          </div>"
     )
 }
@@ -981,7 +1168,8 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                 .collect();
         }
         ConsoleSubTab::Automation => {
-            ws.campaigns = arr_of(&["campaigns", "items"])
+            if val.get("campaigns").is_some() || val.get("items").is_some() {
+                ws.campaigns = arr_of(&["campaigns", "items"])
                 .into_iter()
                 .take(100)
                 .filter_map(|v| {
@@ -1012,6 +1200,7 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                     })
                 })
                 .collect();
+            }
             let bindings = arr_of(&["bindings"]);
             if !bindings.is_empty() {
                 ws.notification_bindings = bindings
@@ -1051,26 +1240,39 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                     .into_iter()
                     .take(100)
                     .filter_map(|v| {
+                        let id = v
+                            .get("id")
+                            .or_else(|| v.get("intentId"))
+                            .and_then(|x| x.as_str())?
+                            .to_owned();
+                        let status = if v.get("readAt").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
+                            "READ".to_owned()
+                        } else {
+                            v.get("status")
+                                .or_else(|| v.get("deliveryStatus"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("PENDING")
+                                .to_owned()
+                        };
                         Some(NotificationOutboxItem {
-                            id: v.get("id").and_then(|x| x.as_str())?.to_owned(),
+                            id,
                             channel_type: v
                                 .get("channel")
+                                .or_else(|| v.get("channelType"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("webhook")
                                 .to_owned(),
-                            status: v
-                                .get("status")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("PENDING")
-                                .to_owned(),
+                            status,
                             summary: v
                                 .get("title")
+                                .or_else(|| v.get("summaryText"))
                                 .or_else(|| v.get("body"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("")
                                 .to_owned(),
                             created_at: v
                                 .get("created_at")
+                                .or_else(|| v.get("createdAt"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("")
                                 .to_owned(),
