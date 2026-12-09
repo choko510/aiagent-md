@@ -46,5 +46,5 @@ Measured inside real `AIAGENT_PROFILE=production` Compose stacks with continuous
 
 ```bash
 cd backend
-uv run python tools/docker_compose_bench.py --profiles core-2g --workload-mode mixed --duration-s 3600 --out soak-60m.json
+uv run python tools/docker_compose_bench.py --profiles core-2g --workload-mode mixed --duration-s 3600 --output-json soak-60m.json
 ```
