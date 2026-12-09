@@ -295,6 +295,7 @@ class ProdComposeE2EHarness:
                 "TAG": self.tag,
                 "AIAGENT_BIND_HOST": "127.0.0.1",
                 "AIAGENT_PORT": str(self.port),
+                "AIAGENT_COMPOSE_PROJECT": self.project,
                 "AIAGENT_ATTESTATION_HOST_DIR": str(self.compose_dir / "attestation"),
                 "AIAGENT_ISOLATION_HOST_FILE": str(self.compose_dir / "isolation.json"),
                 "AIAGENT_MEMORY_TOMBSTONE_VOLUME": f"{self.project}-memory-tombstones",

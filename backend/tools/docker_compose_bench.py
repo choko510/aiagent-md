@@ -1787,6 +1787,10 @@ def benchmark_profile(
     """Run full lifecycle benchmark for one Docker Compose resource profile."""
     started_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     startup_s: float | None = None
+    prev_proj_env = os.environ.get("AIAGENT_COMPOSE_PROJECT")
+    prev_att_dir_env = os.environ.get("AIAGENT_ATTESTATION_HOST_DIR")
+    os.environ["AIAGENT_COMPOSE_PROJECT"] = project
+    os.environ["AIAGENT_ATTESTATION_HOST_DIR"] = str(compose_files[0].resolve().parent / "attestation")
     if not skip_up_down:
         _cold_bootstrap_isolation_attestation(compose_files, project)
         up_res = _run_cmd(_compose_cmd(compose_files, project, "up", "-d", "--wait"), timeout=300.0)
@@ -1981,6 +1985,14 @@ def benchmark_profile(
     finally:
         if not skip_up_down:
             _run_cmd(_compose_cmd(compose_files, project, "down", "-v", "--remove-orphans"), timeout=120.0)
+        if prev_proj_env is None:
+            os.environ.pop("AIAGENT_COMPOSE_PROJECT", None)
+        else:
+            os.environ["AIAGENT_COMPOSE_PROJECT"] = prev_proj_env
+        if prev_att_dir_env is None:
+            os.environ.pop("AIAGENT_ATTESTATION_HOST_DIR", None)
+        else:
+            os.environ["AIAGENT_ATTESTATION_HOST_DIR"] = prev_att_dir_env
 
 
 def main(argv: list[str] | None = None) -> int:
