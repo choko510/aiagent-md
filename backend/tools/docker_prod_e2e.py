@@ -295,6 +295,7 @@ class ProdComposeE2EHarness:
                 "TAG": self.tag,
                 "AIAGENT_BIND_HOST": "127.0.0.1",
                 "AIAGENT_PORT": str(self.port),
+                "AIAGENT_ATTESTATION_HOST_DIR": str(self.compose_dir / "attestation"),
                 "AIAGENT_ISOLATION_HOST_FILE": str(self.compose_dir / "isolation.json"),
                 "AIAGENT_MEMORY_TOMBSTONE_VOLUME": f"{self.project}-memory-tombstones",
                 "AIAGENT_E2E_CA_BUNDLE_FILE": str(self.compose_dir / "e2e-ca-bundle.pem"),
@@ -464,7 +465,8 @@ class ProdComposeE2EHarness:
         egress_path.write_text(json.dumps(egress_cfg, indent=2) + "\n", encoding="utf-8")
         os.chmod(egress_path, 0o644)
 
-        # Pre-create regular isolation.json file (empty `{}` initially for Step 5 fail-closed test).
+        # Pre-create attestation directory and regular isolation.json file (empty `{}` initially for Step 5 fail-closed test).
+        (compose_dir / "attestation").mkdir(parents=True, exist_ok=True)
         iso_path = compose_dir / "isolation.json"
         iso_path.write_text("{}\n", encoding="utf-8")
         os.chmod(iso_path, 0o644)
@@ -566,7 +568,10 @@ class ProdComposeE2EHarness:
         iso_path = self.compose_dir / "isolation.json"
 
         # 5a. Prove fail-closed on empty `{}` attestation in production profile.
+        att_dir = self.compose_dir / "attestation"
+        att_dir.mkdir(parents=True, exist_ok=True)
         iso_path.write_text("{}\n", encoding="utf-8")
+        (att_dir / "isolation.json").write_text("{}\n", encoding="utf-8")
         fail_closed_proc = self._dc(
             "run",
             "--rm",
@@ -665,6 +670,7 @@ class ProdComposeE2EHarness:
             internal_networks=internal_nets,
             compose_files=self.compose_files,
             docker_bin=self.docker_bin,
+            run_live_rpc_probe=False,
         )
         att = docker_attestation.evaluate_container_posture(
             containers,
@@ -674,26 +680,24 @@ class ProdComposeE2EHarness:
             landlock_enforced=probes["landlock_enforced"],
             cgroup_enforced=probes["cgroup_enforced"],
             workspace_isolated=probes["workspace_isolated"],
-            verifier="r1-04:cold-bootstrap",
+            verifier="r2:cold-bootstrap",
+            compose_project=self.project,
+            attestation_phase=docker_attestation.AttestationPhase.BOOTSTRAP_PROBE.value,
+            probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
         )
 
         # Read HMAC key and sign attestation.
         key_path = self.compose_dir / "secrets" / "attestation_hmac_key"
-        use_sudo = os.name == "posix" and os.geteuid() != 0 and shutil.which("sudo") is not None
-        if use_sudo:
+        try:
+            raw_hex = key_path.read_text(encoding="utf-8").strip()
+        except PermissionError:
             k_proc = self._run(["sudo", "cat", str(key_path)], timeout_s=15)
             raw_hex = k_proc.stdout.strip()
-        else:
-            raw_hex = key_path.read_text(encoding="utf-8").strip()
         hmac_key = bytes.fromhex(raw_hex)
         signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
-        ok, failures = docker_attestation.validate_docker_attestation(
-            signed_att, hmac_key=hmac_key, require_signature=True
-        )
+        ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
         if not ok:
             raise RuntimeError(f"signed cold-bootstrap attestation invalid: {', '.join(failures)}")
-
-        iso_path.write_text(json.dumps(signed_att, indent=2) + "\n", encoding="utf-8")
         os.chmod(iso_path, 0o644)
 
         # Verify `api` container now accepts the signed attestation in production profile!
@@ -819,7 +823,53 @@ class ProdComposeE2EHarness:
             if prof != "production":
                 raise RuntimeError(f"service {svc} running with AIAGENT_PROFILE={prof!r}, expected 'production'")
 
-        return {"servicesStarted": list(ALL_RUNTIME_SERVICES), "profiles": profiles}
+        # Upgrade attestation from BOOTSTRAP_PROBE to FULL_RUNTIME_VERIFIED with live RPC probe.
+        assert self.compose_dir is not None
+        iso_path = self.compose_dir / "isolation.json"
+        from aiagent_core import docker_attestation
+
+        full_containers, full_internal_nets = docker_attestation.inspect_running_compose_project(
+            self.project,
+            compose_files=self.compose_files,
+            docker_bin=self.docker_bin,
+        )
+        full_probes = docker_attestation.probe_live_compose_isolation(
+            self.project,
+            containers=full_containers,
+            internal_networks=full_internal_nets,
+            compose_files=self.compose_files,
+            docker_bin=self.docker_bin,
+            run_live_rpc_probe=True,
+        )
+        full_att = docker_attestation.evaluate_container_posture(
+            full_containers,
+            internal_networks=full_internal_nets,
+            direct_egress_blocked=full_probes["direct_egress_blocked"],
+            rpc_authenticated=full_probes["rpc_authenticated"],
+            landlock_enforced=full_probes["landlock_enforced"],
+            cgroup_enforced=full_probes["cgroup_enforced"],
+            workspace_isolated=full_probes["workspace_isolated"],
+            verifier="r2:full-runtime",
+            compose_project=self.project,
+            attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+            probe_details=full_probes.get("details") if isinstance(full_probes.get("details"), dict) else None,
+        )
+        key_path = self.compose_dir / "secrets" / "attestation_hmac_key"
+        try:
+            raw_hex = key_path.read_text(encoding="utf-8").strip()
+        except PermissionError:
+            raw_hex = self._run(["sudo", "cat", str(key_path)], timeout_s=15).stdout.strip()
+        hmac_key = bytes.fromhex(raw_hex)
+        signed_full = docker_attestation.sign_docker_attestation(full_att, hmac_key)
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(iso_path, signed_full, verify_key=hmac_key)
+        if not f_ok:
+            raise RuntimeError(f"full-runtime attestation upgrade invalid: {', '.join(f_failures)}")
+        return {
+            "servicesStarted": list(ALL_RUNTIME_SERVICES),
+            "profiles": profiles,
+            "fullRuntimeAttestationVerified": True,
+            "fullRuntimeProbes": full_probes,
+        }
 
     def step_09_verify_healthz_and_readyz(self) -> dict[str, Any]:
         h_code, _, h_body = _http_request(f"{self.base_url}/healthz")
