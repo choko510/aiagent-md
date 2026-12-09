@@ -1637,3 +1637,46 @@ async def test_r3_01_runtime_admission_enforcement_across_commands_control_relay
         assert b"403 Forbidden" in resp and b"ATTESTATION_REQUIRED" in resp
     finally:
         await proxy.close()
+
+
+def test_canonical_compose_digest_strips_top_level_x_extension_self_referential_env() -> None:
+    """Compose v2 config --format json preserves top-level x-env/x-hardening; self-referential env vars must not cause drift."""
+    base = {
+        "x-env": {
+            "AIAGENT_PROFILE": "production",
+            "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "",
+            "AIAGENT_ENGINE_IDENTITY": "",
+            "AIAGENT_DEPLOYMENT_IDENTITY": "",
+        },
+        "services": {
+            "api": {
+                "image": "aiagent/api:dev",
+                "environment": {
+                    "AIAGENT_PROFILE": "production",
+                    "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "",
+                    "AIAGENT_ENGINE_IDENTITY": "",
+                },
+            }
+        },
+    }
+    hydrated = {
+        "x-env": {
+            "AIAGENT_PROFILE": "production",
+            "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "a" * 64,
+            "AIAGENT_ENGINE_IDENTITY": "engine-1234",
+            "AIAGENT_DEPLOYMENT_IDENTITY": "dep-1234",
+        },
+        "services": {
+            "api": {
+                "image": "aiagent/api:dev",
+                "environment": {
+                    "AIAGENT_PROFILE": "production",
+                    "AIAGENT_EFFECTIVE_COMPOSE_SHA256": "a" * 64,
+                    "AIAGENT_ENGINE_IDENTITY": "engine-1234",
+                },
+            }
+        },
+    }
+    d1 = docker_attestation.compute_canonical_compose_digest(json.dumps(base))
+    d2 = docker_attestation.compute_canonical_compose_digest(json.dumps(hydrated))
+    assert d1 == d2

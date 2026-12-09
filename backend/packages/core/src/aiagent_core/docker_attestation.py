@@ -380,6 +380,20 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt
 
 
+def _strip_excluded_env_mapping(container: Any) -> Any:
+    if isinstance(container, dict):
+        for excluded_key in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS:
+            container.pop(excluded_key, None)
+        return container
+    if isinstance(container, list):
+        return [
+            item
+            for item in container
+            if not (isinstance(item, str) and item.split("=", 1)[0].strip() in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS)
+        ]
+    return container
+
+
 def _strip_self_referential_compose_fields(parsed: Any) -> Any:
     """Return a deep copy of parsed Compose config excluding self-referential attestation env vars."""
     cleaned = copy.deepcopy(parsed)
@@ -390,16 +404,15 @@ def _strip_self_referential_compose_fields(parsed: Any) -> Any:
         for scfg in services.values():
             if not isinstance(scfg, dict):
                 continue
-            env_val = scfg.get("environment")
-            if isinstance(env_val, dict):
-                for excluded_key in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS:
-                    env_val.pop(excluded_key, None)
-            elif isinstance(env_val, list):
-                scfg["environment"] = [
-                    item
-                    for item in env_val
-                    if not (isinstance(item, str) and item.split("=", 1)[0].strip() in COMPOSE_DIGEST_EXCLUDED_ENV_KEYS)
-                ]
+            if "environment" in scfg:
+                scfg["environment"] = _strip_excluded_env_mapping(scfg["environment"])
+    # Compose v2 `config --format json` also preserves top-level `x-*` extension blocks (e.g. `x-env`, `x-hardening`)
+    # with interpolated env vars; strip self-referential attestation keys there as well to avoid hash circularity.
+    for key, val in list(cleaned.items()):
+        if isinstance(key, str) and key.startswith("x-") and isinstance(val, dict):
+            _strip_excluded_env_mapping(val)
+            if "environment" in val:
+                val["environment"] = _strip_excluded_env_mapping(val["environment"])
     return cleaned
 
 
