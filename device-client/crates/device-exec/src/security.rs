@@ -1221,7 +1221,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
         let pin = PinnedExecutable::pin_for_test(exe.clone()).unwrap();
         let handle = pin.verify_and_pin().unwrap();
-        assert_eq!(handle.path(), exe.as_path());
+        assert_eq!(handle.path().canonicalize().unwrap(), exe);
         assert_eq!(handle.sha256(), pin.expected_sha256);
         assert!(handle.identity().size > 0);
     }
