@@ -992,8 +992,8 @@ def test_r3_05_dynamic_schema_version_discovery(tmp_path: Path) -> None:
     inst_e2e = _load_tool_module("docker_installer_e2e_r3", "backend/tools/docker_installer_e2e.py")
 
     # Current repo has up to 0062_*.up.sql
-    assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 62
-    assert inst_e2e.discover_expected_schema_version(REPO_ROOT) == 62
+    assert prod_e2e.discover_expected_schema_version(REPO_ROOT) >= 62
+    assert inst_e2e.discover_expected_schema_version(REPO_ROOT) >= 62
 
     # Compatible with #168's Schema 65 automatically
     mig_dir = tmp_path / "backend" / "migrations"

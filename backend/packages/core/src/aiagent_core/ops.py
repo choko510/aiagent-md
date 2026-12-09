@@ -3695,8 +3695,11 @@ def check_docker_attestation_drift(
         docker_bin=docker_bin or "docker",
     )
     builder.check_context_conflict(env)
-    cmd_runner = runner or docker_attestation._default_runner
-    _, verify_key = _resolve_signing_and_verify_keys(paths, env)
+    eff_env = _compose_env_for(paths, prof, state=eff_state)
+    if env:
+        eff_env.update(env)
+    cmd_runner = runner or (lambda c, t: _run_cmd(c, env=eff_env, timeout=t))
+    _, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
 
     att = _read_isolation_attestation(eff_target)
     if not att:
@@ -3983,6 +3986,10 @@ def renew_docker_attestation(
                 save_deployment_state(paths.effective_deploy_state_file, eff_state)
 
     # Stage B: full-runtime re-attestation (drift detected OR low TTL OR invalid attestation)
+    eff_env = _compose_env_for(paths, prof, state=eff_state)
+    if env:
+        eff_env.update(env)
+    eff_runner = runner or (lambda c, t: _run_cmd(c, env=eff_env, timeout=t))
     att = run_docker_attest(
         paths,
         project=eff_project,
@@ -3992,9 +3999,9 @@ def renew_docker_attestation(
         state=eff_state,
         ttl_seconds=ttl_seconds,
         docker_bin=docker_bin,
-        runner=runner,
+        runner=eff_runner,
         probe_fn=probe_fn,
-        env=env,
+        env=eff_env,
     )
     out: dict[str, Any] = {
         "kind": "ops_attest_renew",
@@ -4155,6 +4162,10 @@ def run_drift_check(
         assert_secret_free_payload(out_rev)
         return out_rev
 
+    eff_env = _compose_env_for(paths, prof, state=eff_state)
+    if env:
+        eff_env.update(env)
+    eff_runner = runner or (lambda c, t: _run_cmd(c, env=eff_env, timeout=t))
     att = run_docker_attest(
         paths,
         project=eff_project,
@@ -4164,9 +4175,9 @@ def run_drift_check(
         state=eff_state,
         ttl_seconds=ttl_seconds,
         docker_bin=docker_bin,
-        runner=runner,
+        runner=eff_runner,
         probe_fn=probe_fn,
-        env=env,
+        env=eff_env,
     )
     out_reattest = {
         "kind": "ops_attest_drift_check",
