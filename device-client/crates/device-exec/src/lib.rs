@@ -5,6 +5,7 @@
 //! All authorization (`CloudGrant`, `StartPermit`, `AuthorityGate`, `LocalJournal`) remains
 //! enforced by `aiagent-device-core` and `aiagent-device-drivers`.
 
+pub mod batch;
 pub mod builtins;
 pub mod cache;
 pub mod config;
@@ -13,6 +14,10 @@ pub mod native;
 pub mod security;
 pub mod windows;
 
+pub use batch::{
+    execute_batch, execute_batch_blocking, validate_batch_dag, BatchItem, BatchItemOutcome,
+    BatchItemResult, BatchRequest, BatchResponse, BatchStatus, MAX_BATCH_ITEMS,
+};
 pub use builtins::{execute_native_direct, execute_native_operation};
 pub use cache::{CacheScopeKey, CacheStats, ScopedCacheProvider, ScopedWorkspaceCache};
 pub use config::{CancelToken, NativeExecConfig};
