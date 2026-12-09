@@ -9,6 +9,7 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+from . import config
 from .db import Database
 from .queue import enqueue
 
@@ -83,6 +84,8 @@ class OutboxRelay:
             return cur.rowcount == 1
 
     def run_once(self) -> int:
+        if not config.check_untrusted_admission_allowed("relay").allowed:
+            return 0
         inc_row = self.db.one("SELECT restore_incarnation FROM agent.schema_control")
         assert inc_row is not None
         n = 0

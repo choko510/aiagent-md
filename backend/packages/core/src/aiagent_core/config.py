@@ -20,6 +20,8 @@ Attestation key separation & runtime admission (R1-05, R2-01, R2-03, R2-08):
 from __future__ import annotations
 
 import os
+import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -188,6 +190,75 @@ def _is_valid_legacy_kvm_attestation(att: dict[str, object]) -> bool:
     return True
 
 
+_ATTESTATION_CACHE_LOCK = threading.Lock()
+_ATTESTATION_CACHE_TTL_S = 0.5
+# Cache maps stat-keyed tuple -> (monotonic_expires_at, wall_expires_ts_or_none, ok, failures)
+_ATTESTATION_CACHE: dict[tuple[object, ...], tuple[float, float | None, bool, tuple[str, ...]]] = {}
+# Process-local monotonic high-water mark keyed by resolved attestation path to block replay/rollback.
+_MAX_SEEN_GENERATION: dict[str, int] = {}
+
+
+def clear_attestation_cache() -> None:
+    """Clear the stat-keyed attestation verification cache and generation high-water marks (for tests)."""
+    with _ATTESTATION_CACHE_LOCK:
+        _ATTESTATION_CACHE.clear()
+        _MAX_SEEN_GENERATION.clear()
+
+
+def _resolve_verify_key_path(e: Mapping[str, str]) -> str:
+    return (
+        e.get("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", "").strip()
+        or e.get("AIAGENT_ATTESTATION_HMAC_KEY_FILE", "").strip()
+    )
+
+
+def _stat_cache_key(
+    e: Mapping[str, str],
+    *,
+    path: str,
+    require_signature: bool,
+    expected_phase: str | None,
+    require_full_runtime: bool,
+    is_prod: bool,
+    mode: str,
+    expected_identity: str | None,
+    expected_project: str | None,
+    expected_compose_sha: str | None,
+    expected_engine_identity: str | None,
+    env_min_gen: int | None,
+) -> tuple[object, ...] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key_path = _resolve_verify_key_path(e)
+    key_mtime_ns = 0
+    if key_path:
+        try:
+            key_mtime_ns = os.stat(key_path).st_mtime_ns
+        except OSError:
+            key_mtime_ns = -1
+    return (
+        path,
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_size,
+        key_path,
+        key_mtime_ns,
+        require_full_runtime,
+        require_signature,
+        expected_phase,
+        is_prod,
+        mode,
+        expected_identity,
+        expected_project,
+        expected_compose_sha,
+        expected_engine_identity,
+        env_min_gen,
+    )
+
+
 def verify_isolation_attestation(
     env: Mapping[str, str] | None = None,
     *,
@@ -198,11 +269,49 @@ def verify_isolation_attestation(
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify the isolation attestation file against mode, signature, expiry, phase, revocation, and bindings."""
     e = env if env is not None else os.environ
+    path = resolve_attestation_file_path(e)
+    eff_profile = profile(e)
+    is_prod = eff_profile == "production"
+    explicit_mode = e.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
+    mode = deployment_mode(e)
+
+    expected_identity = e.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None
+    expected_project = e.get("AIAGENT_COMPOSE_PROJECT", "").strip() or None
+    expected_compose_sha = e.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip() or None
+    expected_engine_identity = e.get("AIAGENT_ENGINE_IDENTITY", "").strip() or None
+    raw_min_gen = e.get("AIAGENT_MIN_ATTESTATION_GENERATION", "").strip()
+    env_min_gen = int(raw_min_gen) if raw_min_gen.isdigit() and int(raw_min_gen) > 0 else None
+
+    cache_key: tuple[object, ...] | None = None
+    if now is None:
+        cache_key = _stat_cache_key(
+            e,
+            path=path,
+            require_signature=require_signature,
+            expected_phase=expected_phase,
+            require_full_runtime=require_full_runtime,
+            is_prod=is_prod,
+            mode=mode,
+            expected_identity=expected_identity,
+            expected_project=expected_project,
+            expected_compose_sha=expected_compose_sha,
+            expected_engine_identity=expected_engine_identity,
+            env_min_gen=env_min_gen,
+        )
+        if cache_key is not None:
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            with _ATTESTATION_CACHE_LOCK:
+                cached = _ATTESTATION_CACHE.get(cache_key)
+                if cached is not None:
+                    mono_exp, wall_exp, c_ok, c_fail = cached
+                    if now_mono < mono_exp and (wall_exp is None or now_wall < wall_exp):
+                        return c_ok, c_fail
+                    _ATTESTATION_CACHE.pop(cache_key, None)
+
     att = isolation_attestation(e)
     if not att:
         return False, ("attestation_missing",)
-    explicit_mode = e.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
-    mode = deployment_mode(e)
     att_mode = str(att.get("mode") or "").strip().lower()
     if mode == "kvm" or (
         not explicit_mode and (att_mode == "kvm" or (not att_mode and any(k in att for k in REQUIRED_ATTESTATION)))
@@ -215,9 +324,17 @@ def verify_isolation_attestation(
         return True, ()
 
     verify_key = docker_attestation.load_attestation_verify_key(e)
-    expected_identity = e.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None
-    expected_project = e.get("AIAGENT_COMPOSE_PROJECT", "").strip() or None
-    expected_compose_sha = e.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip() or None
+    with _ATTESTATION_CACHE_LOCK:
+        seen_hwm = _MAX_SEEN_GENERATION.get(path, 0)
+    eff_min_gen: int | None = None
+    if env_min_gen is not None and seen_hwm > 0:
+        eff_min_gen = max(env_min_gen, seen_hwm)
+    elif env_min_gen is not None:
+        eff_min_gen = env_min_gen
+    elif seen_hwm > 0:
+        eff_min_gen = seen_hwm
+
+    require_bindings = is_prod and mode == "docker"
     ok, failures = docker_attestation.validate_docker_attestation(
         att,
         now=now,
@@ -227,16 +344,44 @@ def verify_isolation_attestation(
         expected_compose_project=expected_project,
         expected_effective_compose_sha256=expected_compose_sha,
         expected_phase=expected_phase,
+        require_bindings=require_bindings,
+        expected_engine_identity=expected_engine_identity,
+        min_generation=eff_min_gen,
     )
     if ok and require_full_runtime:
         raw_phase = att.get("attestationPhase")
         canonical = (
-            docker_attestation.normalize_attestation_phase(str(raw_phase))
-            if raw_phase is not None
-            else docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED
+            docker_attestation.normalize_attestation_phase(raw_phase)
+            if isinstance(raw_phase, str) and raw_phase.strip()
+            else None
         )
         if canonical != docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED:
-            return False, ("attestation_phase_insufficient_for_untrusted",)
+            ok = False
+            failures = ("attestation_phase_insufficient_for_untrusted",)
+
+    att_gen = att.get("attestationGeneration")
+    if isinstance(att_gen, int) and not isinstance(att_gen, bool) and att_gen >= 1:
+        if ok:
+            with _ATTESTATION_CACHE_LOCK:
+                if att_gen > _MAX_SEEN_GENERATION.get(path, 0):
+                    _MAX_SEEN_GENERATION[path] = att_gen
+        elif (
+            "attestation_revoked" in failures
+            and verify_key is not None
+            and docker_attestation.verify_docker_attestation_signature(att, verify_key)
+        ):
+            # Advance high-water mark on validly signed revocations to prevent replay of older valid generations.
+            with _ATTESTATION_CACHE_LOCK:
+                if att_gen > _MAX_SEEN_GENERATION.get(path, 0):
+                    _MAX_SEEN_GENERATION[path] = att_gen
+
+    if cache_key is not None:
+        exp_dt = docker_attestation._parse_iso_utc(att.get("expiresAt") or att.get("expires_at"))
+        wall_exp = exp_dt.timestamp() if exp_dt is not None else None
+        with _ATTESTATION_CACHE_LOCK:
+            if len(_ATTESTATION_CACHE) > 256:
+                _ATTESTATION_CACHE.clear()
+            _ATTESTATION_CACHE[cache_key] = (time.monotonic() + _ATTESTATION_CACHE_TTL_S, wall_exp, ok, failures)
     return ok, failures
 
 
@@ -357,6 +502,35 @@ def check_untrusted_admission_allowed(
         deployment_identity=deploy_id,
         checked_at=checked_at,
     )
+
+
+class UntrustedAdmissionError(RuntimeError):
+    """Fail-closed error raised when live isolation attestation denies untrusted runtime admission."""
+
+    def __init__(self, decision: UntrustedAdmissionDecision, *, code: str = "ATTESTATION_REQUIRED") -> None:
+        self.decision = decision
+        self.code = code
+        reason = decision.revoked_reason or decision.failure_reason or "attestation_denied"
+        super().__init__(f"{code}: {decision.service_name} denied ({reason})")
+
+
+def require_untrusted_admission(
+    service_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    require_full_runtime: bool = True,
+    now: datetime | None = None,
+) -> UntrustedAdmissionDecision:
+    """Enforce live isolation attestation for untrusted execution admission; raises UntrustedAdmissionError on denial."""
+    decision = check_untrusted_admission_allowed(
+        service_name,
+        env=env,
+        require_full_runtime=require_full_runtime,
+        now=now,
+    )
+    if not decision.allowed:
+        raise UntrustedAdmissionError(decision)
+    return decision
 
 
 def require_isolation(component: str, *, require_full_runtime: bool = False) -> None:

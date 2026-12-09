@@ -1757,6 +1757,10 @@ class ModelGateway:
         est_tokens: int,
         text_sha256: str,
     ) -> str:
+        try:
+            config.require_untrusted_admission("model_gateway")
+        except config.UntrustedAdmissionError as err:
+            raise RpcError("ATTESTATION_REQUIRED", str(err)) from err
         attempt_id = uuid7()
         req_identity = sha256_hex(
             {
