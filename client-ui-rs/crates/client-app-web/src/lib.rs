@@ -5047,7 +5047,6 @@ mod wasm_entry {
                 ctrl.state.chat.channel_id.clone(),
             )
         });
-        let t = now_ms();
         for i in 0..files.length() {
             if let Some(file) = files.get(i) {
                 let fname = file.name();
@@ -5056,7 +5055,7 @@ mod wasm_entry {
                 } else {
                     file.type_()
                 };
-                let idem = format!("upload-{}-{t}-{i}", wasm_net::boot_nonce());
+                let idem = String::new();
                 let expected_channel_id = captured_channel_id.clone();
                 spawn_local(async move {
                     if let Ok(buf_val) = JsFuture::from(file.array_buffer()).await {
@@ -5323,6 +5322,15 @@ mod wasm_entry {
             })),
         )?;
 
+        bind_event(
+            &mut bindings,
+            &win_target,
+            "storage",
+            OwnedClosure::Event(Closure::new(move |_ev: Event| {
+                let _ = wasm_net::restore_unresolved_idempotency_from_storage(with_controller);
+            })),
+        )?;
+
         MOUNTED_HANDLES.with(|m| {
             *m.borrow_mut() = Some(MountedDomHandles {
                 _bindings: bindings,
@@ -5369,6 +5377,9 @@ mod wasm_entry {
 
         // 3. Initial incremental patch (shows #v8-login-view while probing session).
         patch_dom();
+
+        // 3.5. Restore secret-free unresolved idempotency snapshots across reload/multi-tab.
+        let _ = wasm_net::restore_unresolved_idempotency_from_storage(with_controller);
 
         // 4. Probe GET /v1/auth/session via real same-origin fetch.
         wasm_net::spawn_bootstrap_session(with_controller, patch_dom);

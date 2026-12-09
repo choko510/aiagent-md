@@ -2081,6 +2081,391 @@ pub fn redacted_request_headers(plan: &FetchRequestPlan) -> BTreeMap<String, Str
 }
 
 // ============================================================================
+// R11-Final: Logical Idempotency & Secret-Free Unresolved Snapshot Persistence
+// (Shared host + wasm32 so unit/integration tests exercise the exact product path)
+// ============================================================================
+
+/// Browser `localStorage` / `sessionStorage` key for secret-free unresolved idempotency snapshots.
+pub const UNRESOLVED_IDEMPOTENCY_STORAGE_KEY: &str = "aiagent.v8.idempotency.unresolved.v1";
+
+/// Maximum number of unresolved snapshots persisted in browser storage.
+pub const MAX_PERSISTED_UNRESOLVED_SNAPSHOTS: usize = 256;
+
+/// Handle returned by [`begin_workspace_idempotent_op`] for settling a tracked mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceIdempotencyHandle {
+    pub base_id: String,
+    pub scoped_op: String,
+    pub key: String,
+}
+
+/// Settlement outcome for a tracked workspace mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceIdempotencySettlement {
+    Succeeded,
+    ProtocolErrorAfterPossibleCommit {
+        http_status: u16,
+        reason: String,
+    },
+    FailedDefinitive {
+        http_status: Option<u16>,
+        reason: String,
+    },
+    FailedRetryable {
+        http_status: Option<u16>,
+        reason: String,
+    },
+    Unknown {
+        reason: String,
+    },
+    Cancelled {
+        reason: String,
+    },
+}
+
+/// Builds the persistent multi-tenant isolation scope for logical workspace mutations.
+///
+/// Intentionally separates UI/reconnect `session_epoch` fencing (`session_epoch: 0`) from
+/// logical operation identity so screen navigation, page reload, reconnect, and multi-tab
+/// match the exact same unresolved operation while strictly isolating `tenant_id`,
+/// `account_id`, `workspace_id`, and `revocation_epoch`.
+#[must_use]
+pub fn workspace_logical_scope(ctrl: &WebAppController) -> client_core::SessionScopeKey {
+    let sc = &ctrl.state.session.scope;
+    client_core::SessionScopeKey {
+        tenant_id: sc.tenant_id.clone().unwrap_or_default(),
+        account_id: sc.account_id.clone().unwrap_or_default(),
+        workspace_id: sc.workspace_id.clone().unwrap_or_default(),
+        session_epoch: 0,
+        revocation_epoch: sc.revocation_epoch,
+    }
+}
+
+/// Maps a workspace action or form label to its canonical [`client_core::OperationKind`].
+#[must_use]
+pub fn workspace_operation_kind(action_or_label: &str) -> client_core::OperationKind {
+    use client_core::OperationKind;
+    match action_or_label {
+        "create_task" | "mm_handoff_task" => OperationKind::TaskCreate,
+        "task_approval_decide" => OperationKind::ApprovalDecision,
+        "console_task" | "task_steer" => OperationKind::TaskControl,
+        "mcp_credentials" => OperationKind::Custom("mcp_credential_set".to_owned()),
+        "mm_upload" | "mm-upload" | "chat_upload" | "chat-upload" => OperationKind::UploadInit,
+        s if s.starts_with("task_") => OperationKind::TaskControl,
+        s if s.starts_with("skill_") || s.starts_with("mkt_") => OperationKind::SkillLifecycle,
+        s if s.starts_with("mcp_") => OperationKind::McpLifecycle,
+        s if s.starts_with("device_") => OperationKind::DeviceControl,
+        s if s.starts_with("memory_") => OperationKind::MemoryControl,
+        s if s.starts_with("campaign_") => OperationKind::CampaignControl,
+        s if s.starts_with("notify_") => OperationKind::NotificationControl,
+        s if s.starts_with("event_") => OperationKind::EventControl,
+        s if s.starts_with("artifact_") => OperationKind::ArtifactControl,
+        s if s.starts_with("connector_") => OperationKind::ConnectorControl,
+        s if s.starts_with("intelligence_") => OperationKind::IntelligenceControl,
+        s if s.starts_with("dev_") => OperationKind::DevelopmentControl,
+        s if s.starts_with("browser_") => OperationKind::BrowserTakeover,
+        s if s.starts_with("mm_") => OperationKind::MultimodalControl,
+        other => OperationKind::Custom(other.to_owned()),
+    }
+}
+
+/// Builds a deterministic logical operation ID for a workspace action.
+/// Never includes `boot_nonce`, `request_generation`, or `session_epoch`.
+#[must_use]
+pub fn build_workspace_action_logical_id(
+    action: &str,
+    target_id: &str,
+    extra: Option<&str>,
+    payload_json: Option<&str>,
+) -> (String, String) {
+    let payload_fingerprint_src = format!(
+        "{action}:{target_id}:{}:{}",
+        extra.unwrap_or(""),
+        payload_json.unwrap_or("")
+    );
+    let payload_sha = sha256_hex(payload_fingerprint_src.as_bytes());
+    let base_logical_id = format!("ws:action:{action}:{target_id}:{payload_sha}");
+    (base_logical_id, payload_fingerprint_src)
+}
+
+/// Builds a deterministic logical operation ID for a SHA-256-verified confirmed intent.
+/// Never includes `boot_nonce`, `request_generation`, or `session_epoch`.
+#[must_use]
+pub fn build_confirmed_intent_logical_id(intent_id: &str, computed_sha: &str) -> String {
+    format!("ws:confirmed:{intent_id}:{computed_sha}")
+}
+
+/// Builds a deterministic logical operation ID for a workspace form submission.
+/// Never includes `boot_nonce`, `request_generation`, or `session_epoch`.
+#[must_use]
+pub fn build_form_submit_logical_id(label: &str, route: &str, body_sha: &str) -> String {
+    format!("ws:form:{label}:{route}:{body_sha}")
+}
+
+/// Builds a deterministic logical operation ID for a multimodal workspace upload.
+#[must_use]
+pub fn build_multimodal_upload_logical_id(file_name: &str, file_sha: &str) -> String {
+    format!("ws:mm-upload:{file_name}:{file_sha}")
+}
+
+/// Builds a deterministic logical operation ID for a chat attachment upload.
+#[must_use]
+pub fn build_chat_upload_logical_id(file_name: &str, file_sha: &str) -> String {
+    format!("ws:chat-upload:{file_name}:{file_sha}")
+}
+
+/// Builds a deterministic logical operation ID for a Skill ZIP upload.
+#[must_use]
+pub fn build_skill_zip_upload_logical_id(file_name: &str, zip_sha: &str) -> String {
+    format!("ws:skill-zip:{file_name}:{zip_sha}")
+}
+
+/// Builds a deterministic logical operation ID for console task creation.
+#[must_use]
+pub fn build_create_task_logical_id(body_sha: &str) -> String {
+    format!("ws:create_task:{body_sha}")
+}
+
+/// Builds a deterministic logical operation ID for console task control (pause/resume/cancel).
+#[must_use]
+pub fn build_console_task_logical_id(task_id: &str, suffix: &str) -> String {
+    format!("ws:console_task:{task_id}:{suffix}")
+}
+
+/// Builds a deterministic logical operation ID for device emergency stop.
+#[must_use]
+pub fn build_device_estop_logical_id(device_id: &str) -> String {
+    format!("ws:device_estop:{device_id}")
+}
+
+/// Begins a logical workspace mutation via `AppState::idempotency`, independent of UI
+/// `request_generation`, `boot_nonce`, and reconnect `session_epoch`.
+pub fn begin_workspace_idempotent_op(
+    ctrl: &mut WebAppController,
+    base_logical_id: &str,
+    kind: client_core::OperationKind,
+    payload_bytes: &[u8],
+    now_ms: u64,
+) -> Result<WorkspaceIdempotencyHandle, client_core::IdempotencyError> {
+    let scope = workspace_logical_scope(ctrl);
+    let attempt_gen = ctrl.state.idempotency.current_generation(base_logical_id);
+    let scoped_op = format!("{base_logical_id}:attempt={attempt_gen}");
+    let key = ctrl
+        .state
+        .idempotency
+        .begin_scoped(&scoped_op, kind, payload_bytes, &scope, now_ms)?;
+    Ok(WorkspaceIdempotencyHandle {
+        base_id: base_logical_id.to_owned(),
+        scoped_op,
+        key,
+    })
+}
+
+/// Settles a tracked logical workspace mutation in `AppState::idempotency`.
+///
+/// Advances `completed_gen` ONLY on confirmed `Succeeded` so a subsequent legitimate new
+/// execution of the same logical action is permitted while `InFlight`, `Unknown`,
+/// `ProtocolErrorAfterPossibleCommit`, `FailedDefinitive`, and `Cancelled` remain locked.
+pub fn settle_workspace_idempotent_op(
+    ctrl: &mut WebAppController,
+    handle: &WorkspaceIdempotencyHandle,
+    settlement: &WorkspaceIdempotencySettlement,
+    now_ms: u64,
+) {
+    match settlement {
+        WorkspaceIdempotencySettlement::Succeeded => {
+            let _ = ctrl
+                .state
+                .idempotency
+                .mark_succeeded(&handle.scoped_op, now_ms);
+            let _ = ctrl
+                .state
+                .idempotency
+                .allocate_generation(&handle.base_id, now_ms);
+        }
+        WorkspaceIdempotencySettlement::ProtocolErrorAfterPossibleCommit {
+            http_status,
+            reason,
+        } => {
+            let _ = ctrl
+                .state
+                .idempotency
+                .mark_protocol_error_after_possible_commit(
+                    &handle.scoped_op,
+                    *http_status,
+                    reason.clone(),
+                    now_ms,
+                );
+        }
+        WorkspaceIdempotencySettlement::FailedDefinitive {
+            http_status,
+            reason,
+        } => {
+            let _ = ctrl.state.idempotency.mark_failed_definitive(
+                &handle.scoped_op,
+                *http_status,
+                None,
+                reason.clone(),
+                now_ms,
+            );
+        }
+        WorkspaceIdempotencySettlement::FailedRetryable {
+            http_status,
+            reason,
+        } => {
+            let _ = ctrl
+                .state
+                .idempotency
+                .mark_failed_retryable_with_status(
+                    &handle.scoped_op,
+                    *http_status,
+                    reason.clone(),
+                    now_ms,
+                );
+        }
+        WorkspaceIdempotencySettlement::Unknown { reason } => {
+            let _ = ctrl
+                .state
+                .idempotency
+                .mark_unknown(&handle.scoped_op, reason.clone(), now_ms);
+        }
+        WorkspaceIdempotencySettlement::Cancelled { reason } => {
+            let _ = ctrl
+                .state
+                .idempotency
+                .mark_cancelled(&handle.scoped_op, reason.clone(), now_ms);
+        }
+    }
+}
+
+/// Classifies an HTTP error status into a definitive vs retryable settlement and applies it.
+pub fn settle_workspace_idempotent_http_error(
+    ctrl: &mut WebAppController,
+    handle: &WorkspaceIdempotencyHandle,
+    status: u16,
+    detail: &str,
+    now_ms: u64,
+) {
+    let settlement = match status {
+        400 | 401 | 403 | 404 | 409 | 422 => WorkspaceIdempotencySettlement::FailedDefinitive {
+            http_status: Some(status),
+            reason: detail.to_owned(),
+        },
+        408 | 429 | 500 | 502 | 503 | 504 => WorkspaceIdempotencySettlement::FailedRetryable {
+            http_status: Some(status),
+            reason: detail.to_owned(),
+        },
+        s if (400..500).contains(&s) => WorkspaceIdempotencySettlement::FailedDefinitive {
+            http_status: Some(s),
+            reason: detail.to_owned(),
+        },
+        _ => WorkspaceIdempotencySettlement::FailedRetryable {
+            http_status: Some(status),
+            reason: detail.to_owned(),
+        },
+    };
+    settle_workspace_idempotent_op(ctrl, handle, &settlement, now_ms);
+}
+
+/// Decodes secret-free unresolved operation snapshots from persisted storage JSON.
+/// Malformed JSON fails safely to an empty list; settled snapshots are dropped.
+#[must_use]
+pub fn decode_unresolved_snapshots_json(
+    raw: &str,
+) -> Vec<client_core::UnresolvedOperationSnapshot> {
+    let Ok(mut parsed) =
+        serde_json::from_str::<Vec<client_core::UnresolvedOperationSnapshot>>(raw)
+    else {
+        return Vec::new();
+    };
+    parsed.retain(|snap| {
+        snap.outcome.is_unresolved()
+            && !snap.logical_op_id.trim().is_empty()
+            && !snap.idempotency_key.trim().is_empty()
+            && !snap.payload_sha256.trim().is_empty()
+            && !snap.scope_fingerprint.trim().is_empty()
+    });
+    if parsed.len() > MAX_PERSISTED_UNRESOLVED_SNAPSHOTS {
+        parsed.sort_by_key(|s| s.updated_at_ms);
+        let drop_n = parsed.len() - MAX_PERSISTED_UNRESOLVED_SNAPSHOTS;
+        parsed.drain(0..drop_n);
+    }
+    parsed
+}
+
+/// Encodes secret-free unresolved operation snapshots for browser storage persistence.
+/// Returns `None` when there are no unresolved snapshots to persist (caller removes the key).
+#[must_use]
+pub fn encode_unresolved_snapshots_json(
+    snapshots: &[client_core::UnresolvedOperationSnapshot],
+) -> Option<String> {
+    let mut unresolved: Vec<client_core::UnresolvedOperationSnapshot> = snapshots
+        .iter()
+        .filter(|s| s.outcome.is_unresolved())
+        .cloned()
+        .collect();
+    if unresolved.is_empty() {
+        return None;
+    }
+    if unresolved.len() > MAX_PERSISTED_UNRESOLVED_SNAPSHOTS {
+        unresolved.sort_by_key(|s| s.updated_at_ms);
+        let drop_n = unresolved.len() - MAX_PERSISTED_UNRESOLVED_SNAPSHOTS;
+        unresolved.drain(0..drop_n);
+    }
+    serde_json::to_string(&unresolved).ok()
+}
+
+/// Restores secret-free unresolved operation snapshots from persisted JSON into
+/// `ctrl.state.idempotency` using `IdempotencyTracker::restore_unresolved_snapshots`.
+pub fn restore_unresolved_snapshots_from_json(
+    ctrl: &mut WebAppController,
+    raw_json: &str,
+    now_ms: u64,
+) -> usize {
+    let snaps = decode_unresolved_snapshots_json(raw_json);
+    if snaps.is_empty() {
+        return 0;
+    }
+    ctrl.state
+        .idempotency
+        .restore_unresolved_snapshots(snaps, now_ms)
+}
+
+/// Merges existing persisted snapshots (e.g. from concurrent tabs) with the current
+/// controller's unresolved snapshots, removing any operation that is now settled in
+/// `ctrl.state.idempotency` (or explicitly named by `settled_logical_op_id`), and encodes
+/// the secret-free JSON payload ready for `localStorage`.
+#[must_use]
+pub fn merge_and_encode_unresolved_snapshots(
+    existing_raw: Option<&str>,
+    ctrl: &WebAppController,
+    settled_logical_op_id: Option<&str>,
+) -> Option<String> {
+    let mut by_id: BTreeMap<String, client_core::UnresolvedOperationSnapshot> = BTreeMap::new();
+    if let Some(raw) = existing_raw {
+        for snap in decode_unresolved_snapshots_json(raw) {
+            if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
+                continue;
+            }
+            if let Some(local) = ctrl.state.idempotency.get(&snap.logical_op_id)
+                && !local.outcome.is_unresolved()
+            {
+                continue;
+            }
+            by_id.insert(snap.logical_op_id.clone(), snap);
+        }
+    }
+    for snap in ctrl.state.idempotency.unresolved_snapshots() {
+        if settled_logical_op_id == Some(snap.logical_op_id.as_str()) {
+            continue;
+        }
+        by_id.insert(snap.logical_op_id.clone(), snap);
+    }
+    let merged: Vec<client_core::UnresolvedOperationSnapshot> = by_id.into_values().collect();
+    encode_unresolved_snapshots_json(&merged)
+}
+
+// ============================================================================
 // Live WASM Browser Execution Layer (`#[cfg(target_arch = "wasm32")]`)
 // ============================================================================
 
@@ -2285,6 +2670,7 @@ pub mod wasm_net {
                     });
                     patch_ui();
                     if authed {
+                        restore_unresolved_idempotency_from_storage(with_ctrl);
                         fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
                     }
                 }
@@ -2347,6 +2733,7 @@ pub mod wasm_net {
                         let _ = apply_auth_session_response(c, &dto);
                         epoch = c.state.session.scope.session_epoch;
                     });
+                    restore_unresolved_idempotency_from_storage(with_ctrl);
                     patch_ui();
                     fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
                 }
@@ -2395,6 +2782,7 @@ pub mod wasm_net {
                 c.login_status_message =
                     "ログアウトしました。再度ログインしてください。".to_owned();
             });
+            clear_unresolved_storage();
             if let Some(win) = web_sys::window() {
                 set_programmatic_hash(&win, "");
             }
@@ -2965,6 +3353,7 @@ pub mod wasm_net {
                                 });
                             }
                         }
+                        persist_unresolved_idempotency_to_storage(with_ctrl, None);
                         patch_ui();
                     }
                     Effect::RollbackStudioToLkg {
@@ -3452,24 +3841,73 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
+            let idem_handle = if idempotency_key.trim().is_empty() {
+                let file_sha = sha256_hex(&bytes);
+                let logical_id = build_chat_upload_logical_id(&file_name, &file_sha);
+                let Ok(handle) = ws_idem_begin(
+                    with_ctrl,
+                    &logical_id,
+                    client_core::OperationKind::UploadInit,
+                    &bytes,
+                ) else {
+                    return;
+                };
+                Some(handle)
+            } else {
+                None
+            };
+            let eff_idem = idem_handle
+                .as_ref()
+                .map(|h| h.key.as_str())
+                .unwrap_or(idempotency_key.as_str());
             let Ok(init_req) = build_attachment_upload_init_request(
                 &origin,
                 csrf.as_deref(),
                 &file_name,
                 &media_type,
                 &bytes,
-                &idempotency_key,
+                eff_idem,
             ) else {
+                if let Some(ref handle) = idem_handle {
+                    ws_idem_settle(
+                        with_ctrl,
+                        handle,
+                        WsIdemSettlement::FailedRetryable {
+                            http_status: None,
+                            reason: "attachment upload init request build failed".to_owned(),
+                        },
+                    );
+                }
                 return;
             };
-            let Ok((status, Some(init_resp))) =
-                execute_api_json::<AttachmentUploadInitResponse>(&init_req).await
-            else {
-                return;
+            let init_resp = match execute_api_json::<AttachmentUploadInitResponse>(&init_req).await {
+                Ok((status, Some(resp))) if (200..300).contains(&status) => resp,
+                Ok((status, None)) if (200..300).contains(&status) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                http_status: status,
+                                reason: "attachment upload init missing body".to_owned(),
+                            },
+                        );
+                    }
+                    return;
+                }
+                Ok((status, _)) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle_http_error(with_ctrl, handle, status, "attachment upload init rejected");
+                    }
+                    return;
+                }
+                Err(err) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Unknown { reason: err });
+                    }
+                    return;
+                }
             };
-            if !(200..300).contains(&status) {
-                return;
-            }
             let chunks = split_attachment_chunks(&bytes, init_resp.max_chunk_bytes);
             for (idx, chunk) in chunks.iter().enumerate() {
                 let Ok(chunk_plan) = build_attachment_upload_chunk_plan(
@@ -3479,12 +3917,34 @@ pub mod wasm_net {
                     idx as u32,
                     chunk,
                 ) else {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::FailedRetryable {
+                                http_status: None,
+                                reason: "attachment chunk request build failed".to_owned(),
+                            },
+                        );
+                    }
                     return;
                 };
                 let Ok(resp) = execute_fetch_raw(&chunk_plan, None, Some(chunk)).await else {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::Unknown {
+                                reason: "attachment chunk network error".to_owned(),
+                            },
+                        );
+                    }
                     return;
                 };
                 if !(200..300).contains(&resp.status()) {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle_http_error(with_ctrl, handle, resp.status(), "attachment chunk rejected");
+                    }
                     return;
                 }
             }
@@ -3493,10 +3953,49 @@ pub mod wasm_net {
                 csrf.as_deref(),
                 &init_resp.upload_id,
             ) else {
+                if let Some(ref handle) = idem_handle {
+                    ws_idem_settle(
+                        with_ctrl,
+                        handle,
+                        WsIdemSettlement::FailedRetryable {
+                            http_status: None,
+                            reason: "attachment complete request build failed".to_owned(),
+                        },
+                    );
+                }
                 return;
             };
-            if let Ok((cstatus, Some(done))) =
-                execute_api_json::<AttachmentUploadCompleteResponse>(&complete_req).await
+            let complete_res = execute_api_json::<AttachmentUploadCompleteResponse>(&complete_req).await;
+            match &complete_res {
+                Ok((cstatus, Some(_))) if (200..300).contains(cstatus) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Succeeded);
+                    }
+                }
+                Ok((cstatus, None)) if (200..300).contains(cstatus) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                http_status: *cstatus,
+                                reason: "attachment upload complete missing body".to_owned(),
+                            },
+                        );
+                    }
+                }
+                Ok((cstatus, _)) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle_http_error(with_ctrl, handle, *cstatus, "attachment upload complete rejected");
+                    }
+                }
+                Err(err) => {
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Unknown { reason: err.clone() });
+                    }
+                }
+            }
+            if let Ok((cstatus, Some(done))) = complete_res
                 && (200..300).contains(&cstatus)
             {
                 let mut same_epoch = false;
@@ -4624,7 +5123,7 @@ pub mod wasm_net {
             let body_sha = sha256_hex(body.as_bytes());
             let Ok(idem) = ws_idem_begin(
                 with_ctrl,
-                &format!("create_task:{epoch}:{body_sha}"),
+                &build_create_task_logical_id(&body_sha),
                 client_core::OperationKind::TaskCreate,
                 body.as_bytes(),
             ) else {
@@ -4707,7 +5206,7 @@ pub mod wasm_net {
             let idem_handle = if idempotency_key.trim().is_empty() {
                 let Ok(handle) = ws_idem_begin(
                     with_ctrl,
-                    &format!("console_task:{task_id}:{suffix}:{epoch}"),
+                    &build_console_task_logical_id(&task_id, suffix),
                     client_core::OperationKind::TaskControl,
                     b"{}",
                 ) else {
@@ -4831,7 +5330,7 @@ pub mod wasm_net {
                         );
                         let Ok(idem) = ws_idem_begin(
                             with_ctrl,
-                            &format!("device_estop:{dev_id}:{epoch}"),
+                            &build_device_estop_logical_id(dev_id),
                             client_core::OperationKind::DeviceControl,
                             b"{}",
                         ) else {
@@ -5013,53 +5512,72 @@ pub mod wasm_net {
         });
     }
 
-    pub fn boot_nonce() -> String {
-        workspace_boot_nonce()
-    }
-
-    fn workspace_boot_nonce() -> String {
-        thread_local! {
-            static BOOT_NONCE: String = {
-                let ts = js_sys::Date::now() as u64;
-                let r1 = (js_sys::Math::random() * 1_000_000_000.0) as u64;
-                let r2 = (js_sys::Math::random() * 1_000_000_000.0) as u64;
-                format!("{ts:x}-{r1:x}-{r2:x}")
-            };
-        }
-        BOOT_NONCE.with(Clone::clone)
-    }
+    type WsIdemHandle = WorkspaceIdempotencyHandle;
+    type WsIdemSettlement = WorkspaceIdempotencySettlement;
 
     fn ws_now_ms() -> u64 {
         js_sys::Date::now() as u64
     }
 
-    #[derive(Debug, Clone)]
-    struct WsIdemHandle {
-        base_id: String,
-        scoped_op: String,
-        key: String,
+    fn browser_idempotency_storage() -> Option<web_sys::Storage> {
+        let win = web_sys::window()?;
+        if let Ok(Some(ls)) = win.local_storage() {
+            return Some(ls);
+        }
+        win.session_storage().ok().flatten()
     }
 
-    enum WsIdemSettlement {
-        Succeeded,
-        ProtocolErrorAfterPossibleCommit {
-            http_status: u16,
-            reason: String,
-        },
-        FailedDefinitive {
-            http_status: Option<u16>,
-            reason: String,
-        },
-        FailedRetryable {
-            http_status: Option<u16>,
-            reason: String,
-        },
-        Unknown {
-            reason: String,
-        },
-        Cancelled {
-            reason: String,
-        },
+    fn read_unresolved_storage_json() -> Option<String> {
+        let storage = browser_idempotency_storage()?;
+        storage.get_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY).ok().flatten()
+    }
+
+    fn write_unresolved_storage_json(json: Option<&str>) {
+        let Some(storage) = browser_idempotency_storage() else {
+            return;
+        };
+        match json {
+            Some(payload) if !payload.is_empty() => {
+                let _ = storage.set_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY, payload);
+            }
+            _ => {
+                let _ = storage.remove_item(UNRESOLVED_IDEMPOTENCY_STORAGE_KEY);
+            }
+        }
+    }
+
+    fn clear_unresolved_storage() {
+        write_unresolved_storage_json(None);
+    }
+
+    /// Restores secret-free unresolved operation snapshots from browser storage into
+    /// `AppState::idempotency` on startup, reconnect, or cross-tab `storage` events.
+    pub fn restore_unresolved_idempotency_from_storage(with_ctrl: ControllerAccessor) -> usize {
+        let Some(raw) = read_unresolved_storage_json() else {
+            return 0;
+        };
+        let now = ws_now_ms();
+        let mut restored = 0usize;
+        with_ctrl(&mut |c| {
+            restored = restore_unresolved_snapshots_from_json(c, &raw, now);
+        });
+        restored
+    }
+
+    fn persist_unresolved_idempotency_to_storage(
+        with_ctrl: ControllerAccessor,
+        settled_logical_op_id: Option<&str>,
+    ) {
+        let existing_raw = read_unresolved_storage_json();
+        let mut encoded: Option<String> = None;
+        with_ctrl(&mut |c| {
+            encoded = merge_and_encode_unresolved_snapshots(
+                existing_raw.as_deref(),
+                c,
+                settled_logical_op_id,
+            );
+        });
+        write_unresolved_storage_json(encoded.as_deref());
     }
 
     fn fence_alive(with_ctrl: ControllerAccessor, epoch: u64, req_gen: u64) -> bool {
@@ -5071,41 +5589,8 @@ pub mod wasm_net {
         alive
     }
 
-    fn ws_session_scope(c: &WebAppController) -> client_core::SessionScopeKey {
-        let sc = &c.state.session.scope;
-        client_core::SessionScopeKey {
-            tenant_id: sc.tenant_id.clone().unwrap_or_default(),
-            account_id: sc.account_id.clone().unwrap_or_default(),
-            workspace_id: sc.workspace_id.clone().unwrap_or_default(),
-            session_epoch: sc.session_epoch,
-            revocation_epoch: sc.revocation_epoch,
-        }
-    }
-
     fn ws_operation_kind(action_or_label: &str) -> client_core::OperationKind {
-        use client_core::OperationKind;
-        match action_or_label {
-            "create_task" | "mm_handoff_task" => OperationKind::TaskCreate,
-            "task_approval_decide" => OperationKind::ApprovalDecision,
-            "console_task" | "task_steer" => OperationKind::TaskControl,
-            "mcp_credentials" => OperationKind::Custom("mcp_credential_set".to_owned()),
-            "mm_upload" | "mm-upload" => OperationKind::UploadInit,
-            s if s.starts_with("task_") => OperationKind::TaskControl,
-            s if s.starts_with("skill_") || s.starts_with("mkt_") => OperationKind::SkillLifecycle,
-            s if s.starts_with("mcp_") => OperationKind::McpLifecycle,
-            s if s.starts_with("device_") => OperationKind::DeviceControl,
-            s if s.starts_with("memory_") => OperationKind::MemoryControl,
-            s if s.starts_with("campaign_") => OperationKind::CampaignControl,
-            s if s.starts_with("notify_") => OperationKind::NotificationControl,
-            s if s.starts_with("event_") => OperationKind::EventControl,
-            s if s.starts_with("artifact_") => OperationKind::ArtifactControl,
-            s if s.starts_with("connector_") => OperationKind::ConnectorControl,
-            s if s.starts_with("intelligence_") => OperationKind::IntelligenceControl,
-            s if s.starts_with("dev_") => OperationKind::DevelopmentControl,
-            s if s.starts_with("browser_") => OperationKind::BrowserTakeover,
-            s if s.starts_with("mm_") => OperationKind::MultimodalControl,
-            other => OperationKind::Custom(other.to_owned()),
-        }
+        workspace_operation_kind(action_or_label)
     }
 
     fn ws_idem_begin(
@@ -5115,32 +5600,32 @@ pub mod wasm_net {
         payload_bytes: &[u8],
     ) -> Result<WsIdemHandle, String> {
         let now = ws_now_ms();
-        let nonce = workspace_boot_nonce();
-        let base_id = format!("ws:{nonce}:{base_logical_id}");
+        // Sync any unresolved operations written by other tabs before attempting begin_scoped.
+        let existing_raw = read_unresolved_storage_json();
         let mut result: Result<WsIdemHandle, String> = Err("controller unavailable".to_owned());
+        let mut updated_storage: Option<Option<String>> = None;
         with_ctrl(&mut |c| {
-            let scope = ws_session_scope(c);
-            let attempt_gen = c.state.idempotency.current_generation(&base_id);
-            let scoped_op = format!("{base_id}:attempt={attempt_gen}");
-            match c.state.idempotency.begin_scoped(
-                &scoped_op,
-                kind.clone(),
-                payload_bytes,
-                &scope,
-                now,
-            ) {
-                Ok(key) => {
-                    result = Ok(WsIdemHandle {
-                        base_id: base_id.clone(),
-                        scoped_op,
-                        key,
-                    });
+            if let Some(ref raw) = existing_raw {
+                let _ = restore_unresolved_snapshots_from_json(c, raw, now);
+            }
+            match begin_workspace_idempotent_op(c, base_logical_id, kind.clone(), payload_bytes, now)
+            {
+                Ok(handle) => {
+                    updated_storage = Some(merge_and_encode_unresolved_snapshots(
+                        existing_raw.as_deref(),
+                        c,
+                        None,
+                    ));
+                    result = Ok(handle);
                 }
                 Err(err) => {
                     result = Err(err.to_string());
                 }
             }
         });
+        if let Some(encoded) = updated_storage {
+            write_unresolved_storage_json(encoded.as_deref());
+        }
         result
     }
 
@@ -5150,61 +5635,15 @@ pub mod wasm_net {
         settlement: WsIdemSettlement,
     ) {
         let now = ws_now_ms();
-        with_ctrl(&mut |c| match &settlement {
-            WsIdemSettlement::Succeeded => {
-                let _ = c.state.idempotency.mark_succeeded(&handle.scoped_op, now);
-                let _ = c.state.idempotency.allocate_generation(&handle.base_id, now);
-            }
-            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
-                http_status,
-                reason,
-            } => {
-                let _ = c
-                    .state
-                    .idempotency
-                    .mark_protocol_error_after_possible_commit(
-                        &handle.scoped_op,
-                        *http_status,
-                        reason.clone(),
-                        now,
-                    );
-            }
-            WsIdemSettlement::FailedDefinitive {
-                http_status,
-                reason,
-            } => {
-                let _ = c.state.idempotency.mark_failed_definitive(
-                    &handle.scoped_op,
-                    *http_status,
-                    None,
-                    reason.clone(),
-                    now,
-                );
-            }
-            WsIdemSettlement::FailedRetryable {
-                http_status,
-                reason,
-            } => {
-                let _ = c.state.idempotency.mark_failed_retryable_with_status(
-                    &handle.scoped_op,
-                    *http_status,
-                    reason.clone(),
-                    now,
-                );
-            }
-            WsIdemSettlement::Unknown { reason } => {
-                let _ = c
-                    .state
-                    .idempotency
-                    .mark_unknown(&handle.scoped_op, reason.clone(), now);
-            }
-            WsIdemSettlement::Cancelled { reason } => {
-                let _ = c
-                    .state
-                    .idempotency
-                    .mark_cancelled(&handle.scoped_op, reason.clone(), now);
-            }
+        let settled_id = match settlement {
+            WsIdemSettlement::Unknown { .. }
+            | WsIdemSettlement::ProtocolErrorAfterPossibleCommit { .. } => None,
+            _ => Some(handle.scoped_op.as_str()),
+        };
+        with_ctrl(&mut |c| {
+            settle_workspace_idempotent_op(c, handle, &settlement, now);
         });
+        persist_unresolved_idempotency_to_storage(with_ctrl, settled_id);
     }
 
     fn ws_idem_settle_http_error(
@@ -5213,25 +5652,11 @@ pub mod wasm_net {
         status: u16,
         detail: &str,
     ) {
-        let settlement = match status {
-            400 | 401 | 403 | 404 | 409 | 422 => WsIdemSettlement::FailedDefinitive {
-                http_status: Some(status),
-                reason: detail.to_owned(),
-            },
-            408 | 429 | 500 | 502 | 503 | 504 => WsIdemSettlement::FailedRetryable {
-                http_status: Some(status),
-                reason: detail.to_owned(),
-            },
-            s if (400..500).contains(&s) => WsIdemSettlement::FailedDefinitive {
-                http_status: Some(s),
-                reason: detail.to_owned(),
-            },
-            _ => WsIdemSettlement::FailedRetryable {
-                http_status: Some(status),
-                reason: detail.to_owned(),
-            },
-        };
-        ws_idem_settle(with_ctrl, handle, settlement);
+        let now = ws_now_ms();
+        with_ctrl(&mut |c| {
+            settle_workspace_idempotent_http_error(c, handle, status, detail, now);
+        });
+        persist_unresolved_idempotency_to_storage(with_ctrl, Some(handle.scoped_op.as_str()));
     }
 
     fn set_workspace_error(
@@ -5482,13 +5907,12 @@ pub mod wasm_net {
                     | "skill_history" | "task_inspect" | "memory_revisions"
                     | "artifact_preview" | "artifact_versions" | "mm_load_context"
             );
-            let payload_fingerprint_src = format!(
-                "{action}:{target_id}:{}:{}",
-                extra.as_deref().unwrap_or(""),
-                payload_json.as_deref().unwrap_or("")
+            let (logical_id, payload_fingerprint_src) = build_workspace_action_logical_id(
+                &action,
+                &target_id,
+                extra.as_deref(),
+                payload_json.as_deref(),
             );
-            let payload_sha = sha256_hex(payload_fingerprint_src.as_bytes());
-            let logical_id = format!("{action}:{target_id}:{epoch}:{req_gen}:{payload_sha}");
             let idem_handle = if is_mutation {
                 match ws_idem_begin(
                     with_ctrl,
@@ -6853,7 +7277,7 @@ pub mod wasm_net {
                 client_transport::routes::validate_segment(s).map(|_| ())
             };
 
-            let logical_id = format!("confirmed:{intent_id}:{epoch}:{req_gen}:{computed_sha}");
+            let logical_id = build_confirmed_intent_logical_id(&intent_id, &computed_sha);
             let idem = match ws_idem_begin(
                 with_ctrl,
                 &logical_id,
@@ -7731,7 +8155,7 @@ pub mod wasm_net {
                 c.state.workspace.error_banner = None;
             });
             let body_sha = sha256_hex(body_json.as_bytes());
-            let logical_id = format!("form:{label}:{route}:{epoch}:{req_gen}:{body_sha}");
+            let logical_id = build_form_submit_logical_id(&label, &route, &body_sha);
             let idem = match ws_idem_begin(
                 with_ctrl,
                 &logical_id,
@@ -7939,7 +8363,7 @@ pub mod wasm_net {
                 c.state.workspace.error_banner = None;
             });
             let file_sha = sha256_hex(&bytes);
-            let logical_id = format!("mm-upload:{file_name}:{epoch}:{req_gen}:{file_sha}");
+            let logical_id = build_multimodal_upload_logical_id(&file_name, &file_sha);
             let idem = match ws_idem_begin(
                 with_ctrl,
                 &logical_id,
@@ -8195,7 +8619,7 @@ pub mod wasm_net {
                 c.state.workspace.error_banner = None;
             });
             let zip_sha = sha256_hex(&bytes);
-            let logical_id = format!("skill-zip:{file_name}:{epoch}:{req_gen}:{zip_sha}");
+            let logical_id = build_skill_zip_upload_logical_id(&file_name, &zip_sha);
             let idem = match ws_idem_begin(
                 with_ctrl,
                 &logical_id,
