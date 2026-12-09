@@ -1132,7 +1132,7 @@ class ProdComposeE2EHarness:
                     "  workspace_id=uuid7(), task_id=uuid7(), run_id=uuid7(), lease_id=uuid7(),\n"
                     "  preview_instance_id=uuid7(), instance_generation=1, target_port=4173,\n"
                     "  target_url='http://127.0.0.1:4173/', endpoint_ref=endpoint_ref, commit_sha='a'*40,\n"
-                    "  wall_ms=30000, memory_bytes=1536*1024*1024, pids_max=256, cpu_quota_us=100000,\n"
+                    "  wall_ms=30000, memory_bytes=384*1024*1024, pids_max=256, cpu_quota_us=100000,\n"
                     "  expires=int(time.time())+45, attempt_id='r1-dbg-1',\n"
                     ")\n"
                     "signed = sign_preview_capability(pk, cap)\n"
@@ -1144,7 +1144,10 @@ class ProdComposeE2EHarness:
                 timeout_s=90,
             )
             if dbg_proc.returncode != 0:
-                raise RuntimeError(f"preview.debug RPC failed: {dbg_proc.stderr.strip()}")
+                cell_logs = self._dc("logs", "--tail=40", "cell", timeout_s=15)
+                raise RuntimeError(
+                    f"preview.debug RPC failed: {dbg_proc.stderr.strip()}\n--- cell logs ---\n{cell_logs.stdout.strip()}"
+                )
             dbg = json.loads(dbg_proc.stdout.strip().splitlines()[-1])
             if dbg.get("status") != "EXITED" or dbg.get("exitCode") != 0:
                 raise RuntimeError(f"preview.debug exited abnormally: {dbg}")

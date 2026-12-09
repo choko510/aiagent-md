@@ -336,6 +336,9 @@ services:
     cap_add: [SETUID, SETGID, SYS_ADMIN, CHOWN, KILL]
     security_opt:
       - "seccomp=../docker/seccomp-cell.json"
+      # Ubuntu docker-default AppArmor blankets `deny mount,`, blocking MS_REMOUNT on private /sys/fs/cgroup;
+      # seccomp-cell.json restricts mount(2) strictly to MS_REMOUNT flags (46 / 2097198).
+      - "apparmor=unconfined"
     secrets: [sandbox_rpc_key, sandbox_grant_key, preview_capability_key]
     environment:
       AIAGENT_PROFILE: ${AIAGENT_PROFILE:-production}

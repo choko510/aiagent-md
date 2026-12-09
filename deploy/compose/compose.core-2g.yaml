@@ -98,4 +98,4 @@ services:
       - "/tmp:mode=1777,size=32m"
     deploy:
       resources:
-        limits: {cpus: "0.5", memory: 384m, pids: 128}
+        limits: {cpus: "0.5", memory: 512m, pids: 128}
