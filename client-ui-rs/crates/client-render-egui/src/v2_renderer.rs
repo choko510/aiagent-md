@@ -3,12 +3,15 @@ use client_theme::{
     DensityV2, EffectiveColorScheme, ProtectedShellTokens, ResolvedThemeV2, parse_hex_rgb,
 };
 use client_ui_model::{
-    ComponentKindV2, EvalBudget, MAX_DEPTH, SlotId, SurfaceV2, UiNodeV2, eval_expr,
-    parse_expr_value,
+    ComponentKindV2, EvalBudget, MAX_COLLECTION_ITEMS, MAX_DEPTH, SlotId, SurfaceV2, UiNodeV2,
+    eval_expr, parse_expr_value,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Visuals};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+
+/// Maximum total expanded nodes rendered per surface (bounds nested `node.repeat` expansion).
+pub const MAX_EXPANDED_NODES_PER_SURFACE: usize = 512;
 
 pub fn hex_to_color32(hex: &str) -> Color32 {
     if let Some((r, g, b)) = parse_hex_rgb(hex) {
@@ -220,6 +223,9 @@ fn render_children_v2(
 ) {
     if let Some(children) = &node.children {
         for cid in children {
+            if out.rendered_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
+                break;
+            }
             if let Some(child) = node_map.get(cid.as_str()) {
                 render_node_v2(
                     ui,
@@ -249,7 +255,63 @@ fn render_node_v2(
     depth: usize,
     out: &mut SurfaceV2RenderOutput,
 ) {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || out.rendered_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
+        return;
+    }
+
+    if let Some(repeat) = &node.repeat {
+        let Some(items) = resolve_binding(data_model.as_object(), &repeat.binding)
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let cap = repeat
+            .max_items
+            .unwrap_or(MAX_COLLECTION_ITEMS)
+            .min(MAX_COLLECTION_ITEMS);
+        for (idx, item) in items.iter().take(cap).enumerate() {
+            if out.rendered_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
+                break;
+            }
+            let mut scoped_map = data_model.as_object().cloned().unwrap_or_default();
+            scoped_map.insert(repeat.item_var.clone(), item.clone());
+            scoped_map.insert("$index".to_string(), Value::from(idx as u64));
+            let scoped_data = Value::Object(scoped_map);
+            ui.push_id((&node.id, idx), |ui| {
+                render_node_single_v2(
+                    ui,
+                    node,
+                    node_map,
+                    &scoped_data,
+                    theme,
+                    state,
+                    budget,
+                    depth,
+                    out,
+                );
+            });
+        }
+        return;
+    }
+
+    render_node_single_v2(
+        ui, node, node_map, data_model, theme, state, budget, depth, out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_node_single_v2(
+    ui: &mut egui::Ui,
+    node: &UiNodeV2,
+    node_map: &HashMap<&str, &UiNodeV2>,
+    data_model: &Value,
+    theme: &ResolvedThemeV2,
+    state: &mut SurfaceV2RenderState,
+    budget: &mut EvalBudget,
+    depth: usize,
+    out: &mut SurfaceV2RenderOutput,
+) {
+    if depth > MAX_DEPTH || out.rendered_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
         return;
     }
 
@@ -785,13 +847,39 @@ pub fn render_protected_shell_v2_chrome(
                             };
                             ui.label(RichText::new(label).strong().color(rec_fg));
                         });
-                    if ui.button("Exit Safe Mode").clicked() {
+                    let btn_font_sz = protected.min_button_font_size_px.max(13.0);
+                    let btn_stroke = Stroke::new(protected.min_focus_outline_px.max(1.5), border);
+                    let exit_btn = egui::Button::new(
+                        RichText::new("Exit Safe Mode")
+                            .strong()
+                            .size(btn_font_sz)
+                            .color(rec_fg),
+                    )
+                    .fill(rec_bg)
+                    .stroke(btn_stroke);
+                    if ui.add(exit_btn).clicked() {
                         events.exit_safe_mode_clicked = true;
                     }
-                    if ui.button("Run Bisect").clicked() {
+                    let bisect_btn = egui::Button::new(
+                        RichText::new("Run Bisect")
+                            .strong()
+                            .size(btn_font_sz)
+                            .color(rec_fg),
+                    )
+                    .fill(rec_bg)
+                    .stroke(btn_stroke);
+                    if ui.add(bisect_btn).clicked() {
                         events.run_bisect_clicked = true;
                     }
-                    if ui.button("Rollback LKG").clicked() {
+                    let rollback_btn = egui::Button::new(
+                        RichText::new("Rollback LKG")
+                            .strong()
+                            .size(btn_font_sz)
+                            .color(stop_fg),
+                    )
+                    .fill(stop_bg)
+                    .stroke(btn_stroke);
+                    if ui.add(rollback_btn).clicked() {
                         events.rollback_lkg_clicked = true;
                     }
                 }
@@ -799,4 +887,145 @@ pub fn render_protected_shell_v2_chrome(
         });
 
     events
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+    use client_theme::{SemanticTokensV2, resolve_theme_v2};
+    use client_ui_model::{RepeatSpecV2, SCHEMA_VERSION_V2};
+    use serde_json::json;
+
+    #[test]
+    fn egui_v2_renderer_expands_repeat_with_max_items_cap() {
+        let mut item_props = Map::new();
+        item_props.insert("binding".to_string(), json!("row.label"));
+
+        let mut data = Map::new();
+        data.insert(
+            "rows".to_string(),
+            json!([
+                {"label": "One"},
+                {"label": "Two"},
+                {"label": "Three"},
+                {"label": "Four"}
+            ]),
+        );
+
+        let surface = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "egui_repeat".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["item".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "item".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(item_props),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "rows".to_string(),
+                        item_var: "row".to_string(),
+                        max_items: Some(3),
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+
+        let (theme, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let ctx = egui::Context::default();
+        let mut state = SurfaceV2RenderState::default();
+        let mut output = SurfaceV2RenderOutput::default();
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = render_surface_v2(ui, &surface, &theme, &mut state);
+            });
+        });
+        full_out.textures_delta.clear();
+        // 1 root Column + 3 repeated Text nodes = 4
+        assert_eq!(output.rendered_nodes, 4);
+    }
+
+    #[test]
+    fn egui_v2_renderer_enforces_max_expanded_nodes_per_surface_cap() {
+        let big: Vec<Value> = (0..100).map(|i| json!({"v": format!("n-{i}")})).collect();
+        let mut data = Map::new();
+        data.insert("outer".to_string(), Value::Array(big.clone()));
+        data.insert("inner".to_string(), Value::Array(big));
+
+        let mut item_props = Map::new();
+        item_props.insert("binding".to_string(), json!("y.v"));
+
+        let surface = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "egui_repeat_cap".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["outer_col".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "outer_col".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["inner_txt".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "outer".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: Some(100),
+                    }),
+                },
+                UiNodeV2 {
+                    id: "inner_txt".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(item_props),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "inner".to_string(),
+                        item_var: "y".to_string(),
+                        max_items: Some(100),
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+
+        let (theme, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let ctx = egui::Context::default();
+        let mut state = SurfaceV2RenderState::default();
+        let mut output = SurfaceV2RenderOutput::default();
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = render_surface_v2(ui, &surface, &theme, &mut state);
+            });
+        });
+        full_out.textures_delta.clear();
+        assert_eq!(output.rendered_nodes, MAX_EXPANDED_NODES_PER_SURFACE);
+    }
 }

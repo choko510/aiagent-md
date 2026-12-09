@@ -15,8 +15,6 @@
 
 use crate::session::{IosSecurityEffectsAck, IosSession};
 use crate::shell_html::{render_ios_extensions_html, render_ios_theme_v2_cssom_json};
-use client_mobile_shell::MobilePlatform;
-use client_mobile_shell::customization_v2::MobileCustomizationV2State;
 use crate::worker::{IosSseChunk, IosTransportResponse};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char};
@@ -32,7 +30,6 @@ static NEXT_SESSION_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct SessionSlot {
     session: Mutex<Option<IosSession>>,
-    customization_v2: Mutex<MobileCustomizationV2State>,
     generation: AtomicU64,
     destroyed: AtomicBool,
 }
@@ -163,9 +160,6 @@ pub unsafe extern "C" fn aiagent_ios_create_session(
         let session = IosSession::new(&url_str).ok()?;
         let slot = Arc::new(SessionSlot {
             session: Mutex::new(Some(session)),
-            customization_v2: Mutex::new(MobileCustomizationV2State::default_for_platform(
-                MobilePlatform::Ios,
-            )),
             generation: AtomicU64::new(1),
             destroyed: AtomicBool::new(false),
         });
@@ -672,26 +666,6 @@ pub unsafe extern "C" fn aiagent_ios_free_string(ptr: *mut c_char) {
     }));
 }
 
-fn with_live_customization_v2<F, R>(session: *mut AiAgentIosSession, f: F) -> Result<R, &'static str>
-where
-    F: FnOnce(&mut MobileCustomizationV2State) -> R,
-{
-    if session.is_null() {
-        return Err("session pointer is null");
-    }
-    let Some(slot) = lookup_session_slot(session) else {
-        return Err("session handle is destroyed or invalid");
-    };
-    if slot.destroyed.load(Ordering::SeqCst) {
-        return Err("session handle is destroyed");
-    }
-    let mut guard = slot.customization_v2.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.destroyed.load(Ordering::SeqCst) {
-        return Err("session handle is destroyed");
-    }
-    Ok(f(&mut guard))
-}
-
 /// Applies a Customization Platform 2.0 JSON payload (Theme v2 patch, active Tier 1 extensions,
 /// Studio 2.0 sheet state, or Safe Mode flags) to the live iOS session.
 ///
@@ -715,7 +689,8 @@ pub unsafe extern "C" fn aiagent_ios_apply_customization_v2_json(
             Ok(s) => s,
             Err(err) => return json_error_ptr(err),
         };
-        let outcome = match with_live_customization_v2(session, |v2| {
+        let outcome = match with_live_session(session, |inner, _| {
+            let v2 = &mut inner.customization_v2;
             let summary = v2.apply_json_payload(&raw)?;
             let cssom_json = render_ios_theme_v2_cssom_json(v2);
             let cssom_val: serde_json::Value =
@@ -758,7 +733,7 @@ pub unsafe extern "C" fn aiagent_ios_render_extensions_html(
         return json_error_ptr("session pointer is null");
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        match with_live_customization_v2(session, |v2| render_ios_extensions_html(v2)) {
+        match with_live_session(session, |inner, _| render_ios_extensions_html(&inner.customization_v2)) {
             Ok(html) => to_c_string_ptr(html),
             Err(err) => json_error_ptr(err),
         }
@@ -793,7 +768,8 @@ pub unsafe extern "C" fn aiagent_ios_enter_safe_mode(
                 Err(err) => return json_error_ptr(err),
             }
         };
-        match with_live_customization_v2(session, |v2| {
+        match with_live_session(session, |inner, _| {
+            let v2 = &mut inner.customization_v2;
             v2.enter_safe_mode(reason_str);
             let html = render_ios_extensions_html(v2);
             let active_reason = v2.safe_mode.reason.clone().unwrap_or_default();

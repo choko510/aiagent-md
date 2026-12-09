@@ -4,7 +4,7 @@
 use client_app_ios::ffi::{
     aiagent_ios_apply_customization_v2_json, aiagent_ios_create_session,
     aiagent_ios_destroy_session, aiagent_ios_enter_safe_mode, aiagent_ios_free_string,
-    aiagent_ios_render_extensions_html,
+    aiagent_ios_render_extensions_html, aiagent_ios_render_shell_html,
 };
 use client_app_ios::session::IosSession;
 use client_app_ios::shell_html::{
@@ -154,8 +154,45 @@ fn ios_shell_html_wires_protected_header_tokens_and_theme_v2_cssom_applicator() 
     assert!(doc.contains("window.aiagentApplyThemeV2Cssom"));
     assert!(doc.contains("--aiagent-protected-"));
     // Mounted extensions & theme v2 tokens present
-    assert!(doc.contains("id=\"rust-theme-v2-tokens\""));
+    assert!(!doc.contains("id=\"rust-theme-v2-tokens\""), "initial mount must not inject inline <style id=rust-theme-v2-tokens>");
+    assert!(doc.contains("data-theme-v2-cssom="), "initial Theme v2 tokens must be delivered via CSSOM data attribute");
     assert!(doc.contains("id=\"v8-customization-v2-host\""));
     assert!(doc.contains("ext.context-meter"));
     assert!(doc.contains("ext.custom-home"));
+}
+
+#[test]
+fn ios_live_render_shell_html_mounts_customization_v2_and_header_declares_ffi() {
+    let base_url = CString::new("https://spaces.example.com").unwrap();
+    let session = unsafe { aiagent_ios_create_session(base_url.as_ptr()) };
+    assert!(!session.is_null());
+
+    let payload = CString::new(
+        serde_json::json!({
+            "loadReferenceExtensions": true,
+            "configRevision": 7
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = unsafe { take_c_string(aiagent_ios_apply_customization_v2_json(session, payload.as_ptr())) };
+
+    let shell_html = unsafe { take_c_string(aiagent_ios_render_shell_html(session)) };
+    assert!(!shell_html.contains("id=\"rust-theme-v2-tokens\""));
+    assert!(shell_html.contains("data-theme-v2-cssom="));
+    assert!(shell_html.contains("ext.context-meter"));
+    assert!(shell_html.contains("ext.custom-home"));
+
+    let reason = CString::new("Header parity check").unwrap();
+    let _ = unsafe { take_c_string(aiagent_ios_enter_safe_mode(session, reason.as_ptr())) };
+    let safe_shell_html = unsafe { take_c_string(aiagent_ios_render_shell_html(session)) };
+    assert!(safe_shell_html.contains("data-safe-mode=\"true\""));
+    assert!(safe_shell_html.contains("id=\"v8-slots-suppressed\""));
+
+    unsafe { aiagent_ios_destroy_session(session) };
+
+    let header = include_str!("../include/client_app_ios.h");
+    assert!(header.contains("aiagent_ios_apply_customization_v2_json"));
+    assert!(header.contains("aiagent_ios_render_extensions_html"));
+    assert!(header.contains("aiagent_ios_enter_safe_mode"));
 }

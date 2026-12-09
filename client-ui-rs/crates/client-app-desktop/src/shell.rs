@@ -196,6 +196,9 @@ impl DesktopPlatformV2ShellState {
     pub fn enter_safe_mode(&mut self, reason: impl Into<String>) {
         self.safe_start.in_safe_mode = true;
         self.safe_mode_reason = Some(reason.into());
+        let (builtin, _) =
+            resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        self.theme_v2 = builtin;
     }
 
     pub fn exit_safe_mode(&mut self) {

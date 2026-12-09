@@ -20,10 +20,10 @@ use client_theme::{
 use client_transport::{
     ExtensionInstallationDto, MarketplacePackageV2Dto, WorkspaceConfigHeadDto,
 };
-use client_transport::client_ui_model::{ComponentKindV2, SlotId, SurfaceV2, UiNodeV2};
+use client_transport::client_ui_model::{SlotId, SurfaceV2};
 use client_view_model::escape_html;
+use client_view_model::html_surface::{HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 // =============================================================================
@@ -144,255 +144,38 @@ pub fn apply_theme_v2_cssom(
 }
 
 // =============================================================================
-// 2. Declarative CUI-T18-Safe Web DOM Renderer (29 Components & 16 Slots)
+// 2. Declarative CUI-T18-Safe Web DOM Renderer (Delegated to Shared `client_view_model::html_surface`)
 // =============================================================================
 
-fn prop_str<'a>(node: &'a UiNodeV2, key: &str) -> &'a str {
-    node.props
-        .as_ref()
-        .and_then(|m| m.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-}
-
-fn prop_f64(node: &UiNodeV2, key: &str) -> Option<f64> {
-    node.props
-        .as_ref()
-        .and_then(|m| m.get(key))
-        .and_then(Value::as_f64)
-}
-
-fn render_node_html(
-    node_id: &str,
-    by_id: &HashMap<&str, &UiNodeV2>,
-    ext_id: &str,
-    depth: usize,
-    out: &mut String,
-) {
-    if depth > 24 {
-        return;
-    }
-    let Some(node) = by_id.get(node_id).copied() else {
-        return;
-    };
-
-    let safe_ext = escape_html(ext_id);
-    let safe_id = escape_html(&node.id);
-
-    match node.kind {
-        ComponentKindV2::Row => {
-            out.push_str(&format!(
-                r#"<div class="v2-row" data-node-id="{safe_id}" role="group">"#
-            ));
-            if let Some(children) = &node.children {
-                for ch in children {
-                    render_node_html(ch, by_id, ext_id, depth + 1, out);
-                }
-            }
-            out.push_str("</div>");
-        }
-        ComponentKindV2::Column => {
-            out.push_str(&format!(
-                r#"<div class="v2-col" data-node-id="{safe_id}" role="group">"#
-            ));
-            if let Some(children) = &node.children {
-                for ch in children {
-                    render_node_html(ch, by_id, ext_id, depth + 1, out);
-                }
-            }
-            out.push_str("</div>");
-        }
-        ComponentKindV2::Grid => {
-            out.push_str(&format!(
-                r#"<div class="v2-grid" data-node-id="{safe_id}" role="group">"#
-            ));
-            if let Some(children) = &node.children {
-                for ch in children {
-                    render_node_html(ch, by_id, ext_id, depth + 1, out);
-                }
-            }
-            out.push_str("</div>");
-        }
-        ComponentKindV2::Card => {
-            let title = escape_html(prop_str(node, "title"));
-            out.push_str(&format!(
-                r#"<article class="v2-card" data-node-id="{safe_id}">"#
-            ));
-            if !title.is_empty() {
-                out.push_str(&format!(r#"<h4 class="v2-card-title">{title}</h4>"#));
-            }
-            if let Some(children) = &node.children {
-                for ch in children {
-                    render_node_html(ch, by_id, ext_id, depth + 1, out);
-                }
-            }
-            out.push_str("</article>");
-        }
-        ComponentKindV2::Text | ComponentKindV2::RichText => {
-            let txt = if node.kind == ComponentKindV2::RichText {
-                prop_str(node, "markdown")
-            } else {
-                prop_str(node, "text")
-            };
-            let safe_txt = escape_html(txt);
-            out.push_str(&format!(
-                r#"<p class="v2-text" data-node-id="{safe_id}">{safe_txt}</p>"#
-            ));
-        }
-        ComponentKindV2::Metric => {
-            let label = escape_html(prop_str(node, "label"));
-            let val = escape_html(prop_str(node, "value"));
-            let unit = escape_html(prop_str(node, "unit"));
-            out.push_str(&format!(
-                r#"<div class="v2-metric" data-node-id="{safe_id}"><span class="v2-metric-label">{label}</span><strong class="v2-metric-value">{val}</strong>"#
-            ));
-            if !unit.is_empty() {
-                out.push_str(&format!(r#"<span class="v2-metric-unit">{unit}</span>"#));
-            }
-            out.push_str("</div>");
-        }
-        ComponentKindV2::Badge => {
-            let label = escape_html(prop_str(node, "label"));
-            let tone = escape_html(prop_str(node, "tone"));
-            out.push_str(&format!(
-                r#"<span class="v2-badge v2-tone-{tone}" data-node-id="{safe_id}">{label}</span>"#
-            ));
-        }
-        ComponentKindV2::Progress => {
-            let val = prop_f64(node, "value").unwrap_or(0.0);
-            let max = prop_f64(node, "max").unwrap_or(100.0).max(1.0);
-            let label = escape_html(prop_str(node, "label"));
-            out.push_str(&format!(
-                r#"<progress class="v2-progress" data-node-id="{safe_id}" value="{val}" max="{max}" aria-label="{label}"></progress>"#
-            ));
-        }
-        ComponentKindV2::Button => {
-            let label = escape_html(prop_str(node, "label"));
-            let action_id = escape_html(prop_str(node, "actionId"));
-            out.push_str(&format!(
-                r#"<button type="button" class="v2-btn v2-touch-44" data-node-id="{safe_id}" data-v2-ext="{safe_ext}" data-v2-action="{action_id}" aria-label="{label}">{label}</button>"#
-            ));
-        }
-        ComponentKindV2::Callout => {
-            let title = escape_html(prop_str(node, "title"));
-            let msg = escape_html(prop_str(node, "message"));
-            let tone = escape_html(prop_str(node, "tone"));
-            out.push_str(&format!(
-                r#"<aside class="v2-callout v2-tone-{tone}" role="note" data-node-id="{safe_id}"><strong>{title}</strong><p>{msg}</p></aside>"#
-            ));
-        }
-        ComponentKindV2::KeyValue => {
-            out.push_str(&format!(r#"<dl class="v2-kv" data-node-id="{safe_id}">"#));
-            if let Some(items) = node
-                .props
-                .as_ref()
-                .and_then(|m| m.get("items"))
-                .and_then(Value::as_array)
-            {
-                for item in items {
-                    let k = escape_html(item.get("key").and_then(Value::as_str).unwrap_or(""));
-                    let v = escape_html(item.get("value").and_then(Value::as_str).unwrap_or(""));
-                    out.push_str(&format!(r#"<dt>{k}</dt><dd>{v}</dd>"#));
-                }
-            }
-            out.push_str("</dl>");
-        }
-        ComponentKindV2::List => {
-            out.push_str(&format!(r#"<ul class="v2-list" data-node-id="{safe_id}">"#));
-            if let Some(items) = node
-                .props
-                .as_ref()
-                .and_then(|m| m.get("items"))
-                .and_then(Value::as_array)
-            {
-                for item in items {
-                    let text = item
-                        .as_str()
-                        .map(escape_html)
-                        .unwrap_or_else(|| escape_html(&item.to_string()));
-                    out.push_str(&format!(r#"<li class="v2-list-item v2-touch-44">{text}</li>"#));
-                }
-            }
-            out.push_str("</ul>");
-        }
-        ComponentKindV2::Divider => {
-            out.push_str(&format!(
-                r#"<hr class="v2-divider" data-node-id="{safe_id}" />"#
-            ));
-        }
-        ComponentKindV2::CodeBlock => {
-            let code = escape_html(prop_str(node, "code"));
-            out.push_str(&format!(
-                r#"<pre class="v2-codeblock" data-node-id="{safe_id}"><code>{code}</code></pre>"#
-            ));
-        }
-        ComponentKindV2::Error => {
-            let title = escape_html(prop_str(node, "title"));
-            let msg = escape_html(prop_str(node, "message"));
-            out.push_str(&format!(
-                r#"<div class="v2-error" role="alert" data-node-id="{safe_id}"><strong>{title}</strong><span>{msg}</span></div>"#
-            ));
-        }
-        ComponentKindV2::Toggle
-        | ComponentKindV2::Select
-        | ComponentKindV2::TextInput
-        | ComponentKindV2::NumberInput
-        | ComponentKindV2::DateTimeInput
-        | ComponentKindV2::Slider
-        | ComponentKindV2::ChoiceGroup => {
-            let label = escape_html(prop_str(node, "label"));
-            let kind_str = escape_html(node.kind.as_str());
-            out.push_str(&format!(
-                r#"<div class="v2-input v2-touch-44" data-node-id="{safe_id}" data-kind="{kind_str}" role="group" aria-label="{label}"><span>{label}</span></div>"#
-            ));
-        }
-        ComponentKindV2::Form
-        | ComponentKindV2::Tabs
-        | ComponentKindV2::Accordion
-        | ComponentKindV2::Table
-        | ComponentKindV2::Chart
-        | ComponentKindV2::Image => {
-            let kind_str = escape_html(node.kind.as_str());
-            let title = escape_html(prop_str(node, "title"));
-            out.push_str(&format!(
-                r#"<div class="v2-widget" data-node-id="{safe_id}" data-kind="{kind_str}">"#
-            ));
-            if !title.is_empty() {
-                out.push_str(&format!(r#"<span class="v2-widget-title">{title}</span>"#));
-            }
-            if let Some(children) = &node.children {
-                for ch in children {
-                    render_node_html(ch, by_id, ext_id, depth + 1, out);
-                }
-            }
-            out.push_str("</div>");
-        }
-    }
-}
-
-/// Renders a validated UI IR v2 surface into CUI-T18-safe HTML with mandatory
-/// `[Extension: <displayName>]` provenance chrome.
+/// Renders a validated `SurfaceV2` into CUI-T18-safe Web DOM HTML by delegating directly
+/// to the shared `client_view_model::html_surface::render_surface_v2_html` renderer,
+/// wrapped with `[Extension: <displayName>]` provenance chrome.
 #[must_use]
 pub fn render_surface_v2_html(
     surface: &SurfaceV2,
     extension_id: &str,
     provenance_display_name: &str,
 ) -> String {
-    let mut by_id: HashMap<&str, &UiNodeV2> = HashMap::with_capacity(surface.nodes.len());
-    for n in &surface.nodes {
-        by_id.insert(n.id.as_str(), n);
-    }
+    render_surface_v2_html_for_slot(surface, extension_id, provenance_display_name, None)
+}
 
+/// Renders a validated `SurfaceV2` for a specific `SlotId` using the shared HTML surface renderer.
+#[must_use]
+pub fn render_surface_v2_html_for_slot(
+    surface: &SurfaceV2,
+    extension_id: &str,
+    provenance_display_name: &str,
+    slot: Option<SlotId>,
+) -> String {
     let safe_ext = escape_html(extension_id);
     let safe_surf = escape_html(&surface.surface_id);
     let safe_prov = escape_html(provenance_display_name);
+    let ctx = HtmlRenderContext::new(extension_id, provenance_display_name, slot);
+    let inner = render_shared_surface_v2_html(surface, &ctx);
 
-    let mut html = format!(
-        r#"<div class="v2-surface" data-v2-ext="{safe_ext}" data-v2-surface="{safe_surf}" role="region" aria-label="{safe_prov}"><span class="v2-provenance-badge">[Extension: {safe_prov}]</span>"#
-    );
-    render_node_html(&surface.root, &by_id, extension_id, 0, &mut html);
-    html.push_str("</div>");
-    html
+    format!(
+        r#"<div class="v2-surface" data-v2-ext="{safe_ext}" data-v2-surface="{safe_surf}" role="region" aria-label="{safe_prov}"><span class="v2-provenance-badge">[Extension: {safe_prov}]</span>{inner}</div>"#
+    )
 }
 
 /// Renders all 16 stable slots for a composed `CompositionPlan` and its active candidates.
@@ -442,10 +225,11 @@ fn render_single_slot_html(
             && let Some(surf) =
                 surfaces_by_key.get(&(contrib.extension_id.as_str(), surf_id.as_str()))
         {
-            out.push_str(&render_surface_v2_html(
+            out.push_str(&render_surface_v2_html_for_slot(
                 surf,
                 &contrib.extension_id,
                 &contrib.provenance_display_name,
+                Some(slot_plan.slot),
             ));
         } else {
             let ext = escape_html(&contrib.extension_id);
@@ -545,9 +329,20 @@ pub fn render_studio_v2_html(state: &StudioV2WebState) -> String {
     }
 
     if !state.preview_html.is_empty() {
-        html.push_str(r#"<div class="v2-studio-preview">"#);
-        html.push_str(&state.preview_html);
-        html.push_str("</div>");
+        let policy = CuiT18Policy::default();
+        match policy.audit_strict_csp_html(&state.preview_html) {
+            Ok(()) => {
+                html.push_str(r#"<div class="v2-studio-preview">"#);
+                html.push_str(&state.preview_html);
+                html.push_str("</div>");
+            }
+            Err(violation) => {
+                let safe_reason = escape_html(&format!("{violation}"));
+                html.push_str(&format!(
+                    r#"<div class="v2-studio-preview v2-preview-blocked" role="alert">Preview blocked by CUI-T18 strict CSP policy: {safe_reason}</div>"#
+                ));
+            }
+        }
     }
 
     let disabled_attr = if has_blocked { " disabled" } else { "" };
@@ -736,5 +531,194 @@ impl WebCustomizationV2Runtime {
     #[must_use]
     pub fn render_slots_html(&self) -> String {
         render_all_16_slots_html(&self.composition_plan, &self.candidates)
+    }
+
+    /// Renders the complete Platform 2.0 control panel (Studio 2.0, Extension Manager,
+    /// and Safe Mode / Extension Bisect UI) under strict CSP.
+    #[must_use]
+    pub fn render_full_panel_html(&self) -> String {
+        format!(
+            r#"<div id="v8-customization-v2-panel" class="v2-control-panel">{}{}{}</div>"#,
+            render_studio_v2_html(&self.studio),
+            render_extension_manager_html(&self.manager),
+            render_safe_mode_bisect_html(&self.safe_mode),
+        )
+    }
+
+    /// Dispatches `data-v2-studio-action` (`generate`, `patch`, `approve`).
+    pub fn handle_studio_action(
+        &mut self,
+        action: &str,
+        prompt: Option<&str>,
+        approve_sha: Option<&str>,
+    ) -> Result<String, String> {
+        match action {
+            "generate" => {
+                if let Some(p) = prompt {
+                    self.studio.prompt = p.to_string();
+                }
+                if self.studio.prompt.trim().is_empty() {
+                    return Err("prompt is required for Studio 2.0 generate".to_string());
+                }
+                let sha = client_transport::sha256_hex(self.studio.prompt.as_bytes());
+                self.studio.candidate_artifact_sha256 = Some(sha.clone());
+                self.studio.diff_lines = vec![format!("+ prompt: {}", self.studio.prompt)];
+                Ok(format!("generated:{sha}"))
+            }
+            "patch" => {
+                let base_id = self
+                    .studio
+                    .base_release_id
+                    .clone()
+                    .ok_or_else(|| "baseReleaseId is required for CAS patch".to_string())?;
+                let base_sha = self
+                    .studio
+                    .expected_base_artifact_sha256
+                    .clone()
+                    .ok_or_else(|| "expectedBaseArtifactSha256 is required for CAS patch".to_string())?;
+                if let Some(p) = prompt {
+                    self.studio.prompt = p.to_string();
+                }
+                let new_sha = client_transport::sha256_hex(
+                    format!("{base_id}:{base_sha}:{}", self.studio.prompt).as_bytes(),
+                );
+                self.studio.candidate_artifact_sha256 = Some(new_sha.clone());
+                self.studio.diff_lines.push(format!("~ patch({base_id}): {}", self.studio.prompt));
+                Ok(format!("patched:{new_sha}"))
+            }
+            "approve" => {
+                let has_blocked = self
+                    .studio
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == DiagnosticSeverity::Blocked);
+                if has_blocked {
+                    return Err("cannot approve draft with Blocked compatibility diagnostics".to_string());
+                }
+                let expected = approve_sha
+                    .map(str::to_string)
+                    .or_else(|| self.studio.candidate_artifact_sha256.clone())
+                    .ok_or_else(|| "candidate artifact digest missing".to_string())?;
+                if self.studio.candidate_artifact_sha256.as_deref() != Some(expected.as_str()) {
+                    return Err("artifact digest mismatch".to_string());
+                }
+                Ok(format!("approved:{expected}"))
+            }
+            other => Err(format!("unsupported studio v2 action: {other}")),
+        }
+    }
+
+    /// Dispatches `data-v2-mgr-action` (`enable`, `disable`, `rollback`, `sync`, `install_marketplace`).
+    pub fn handle_manager_action(
+        &mut self,
+        action: &str,
+        ext_id: Option<&str>,
+    ) -> Result<String, String> {
+        match action {
+            "enable" | "disable" => {
+                let id = ext_id.ok_or_else(|| "extension_id required".to_string())?;
+                let enable = action == "enable";
+                let mut found = false;
+                for c in &mut self.candidates {
+                    if c.manifest.extension_id == id {
+                        c.enabled = enable;
+                        found = true;
+                    }
+                }
+                for inst in &mut self.manager.installations {
+                    if inst.extension_id == id {
+                        inst.enabled = enable;
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(format!("extension not found: {id}"));
+                }
+                let ctx = CompositionContext {
+                    platform: "web".to_string(),
+                    ..Default::default()
+                };
+                self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
+                Ok(format!("{action}:{id}"))
+            }
+            "rollback" => {
+                self.safe_mode.safe_mode_active = false;
+                self.safe_mode.reason = None;
+                Ok("rolled_back_to_lkg".to_string())
+            }
+            "sync" => Ok(format!("synced:rev={}", self.manager.head.as_ref().map_or(0, |h| h.config_revision))),
+            "install_marketplace" => {
+                let id = ext_id.ok_or_else(|| "extension_id required".to_string())?;
+                Ok(format!("installed_marketplace:{id}"))
+            }
+            other => Err(format!("unsupported manager v2 action: {other}")),
+        }
+    }
+
+    /// Dispatches `data-v2-safe-action` (`enter`, `exit`, `rollback_lkg`).
+    pub fn handle_safe_mode_action(&mut self, action: &str) -> Result<String, String> {
+        match action {
+            "enter" => {
+                self.safe_mode.safe_mode_active = true;
+                self.safe_mode.reason = Some("Entered Safe Mode by operator".to_string());
+                let (default_theme, _) =
+                    resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+                self.resolved_theme_v2 = default_theme;
+                Ok("safe_mode_entered".to_string())
+            }
+            "exit" => {
+                self.safe_mode.safe_mode_active = false;
+                self.safe_mode.reason = None;
+                Ok("safe_mode_exited".to_string())
+            }
+            "rollback_lkg" => {
+                self.safe_mode.safe_mode_active = false;
+                self.safe_mode.reason = None;
+                Ok("safe_mode_rollback_lkg".to_string())
+            }
+            other => Err(format!("unsupported safe mode action: {other}")),
+        }
+    }
+
+    /// Dispatches `data-v2-bisect-action` (`start`, `good`, `bad`, `reset`).
+    pub fn handle_bisect_action(&mut self, action: &str) -> Result<String, String> {
+        match action {
+            "start" => {
+                self.safe_mode.bisect_active = true;
+                self.safe_mode.bisect_testing_extensions = self
+                    .candidates
+                    .iter()
+                    .filter(|c| c.enabled)
+                    .map(|c| c.manifest.extension_id.clone())
+                    .collect();
+                self.safe_mode.bisect_culprit = None;
+                Ok(format!("bisect_started:{}", self.safe_mode.bisect_testing_extensions.len()))
+            }
+            "good" | "bad" => {
+                if !self.safe_mode.bisect_active {
+                    return Err("bisect session is not active".to_string());
+                }
+                let mid = self.safe_mode.bisect_testing_extensions.len() / 2;
+                if self.safe_mode.bisect_testing_extensions.len() > 1 {
+                    if action == "bad" {
+                        self.safe_mode.bisect_testing_extensions.truncate(mid.max(1));
+                    } else {
+                        self.safe_mode.bisect_testing_extensions =
+                            self.safe_mode.bisect_testing_extensions.split_off(mid.max(1));
+                    }
+                }
+                if self.safe_mode.bisect_testing_extensions.len() == 1 {
+                    self.safe_mode.bisect_culprit = self.safe_mode.bisect_testing_extensions.first().cloned();
+                }
+                Ok(format!("bisect_{action}:remaining={}", self.safe_mode.bisect_testing_extensions.len()))
+            }
+            "reset" => {
+                self.safe_mode.bisect_active = false;
+                self.safe_mode.bisect_testing_extensions.clear();
+                self.safe_mode.bisect_culprit = None;
+                Ok("bisect_reset".to_string())
+            }
+            other => Err(format!("unsupported bisect action: {other}")),
+        }
     }
 }

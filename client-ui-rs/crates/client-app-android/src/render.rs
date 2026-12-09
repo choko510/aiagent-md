@@ -581,26 +581,21 @@ pub fn render_android_customization_v2_html(v2_state: &MobileCustomizationV2Stat
     render_mobile_customization_v2_html(v2_state)
 }
 
-/// Renders the full Android skeleton DOM with Platform 2.0 Theme v2 tokens and active extensions,
-/// Studio 2.0, and Safe Mode bar mounted inside `#v8-customization-v2-host`.
+/// Renders the full Android skeleton DOM with Platform 2.0 Theme v2 CSSOM properties
+/// (carried via `data-theme-v2-cssom` for strict-CSP `style.setProperty` — zero inline `<style>` tag)
+/// and active extensions, Studio 2.0, and Safe Mode bar mounted inside `#v8-customization-v2-host`.
 #[must_use]
 pub fn render_skeleton_with_customization_v2(
     session: &AndroidAppSession,
     v2_state: &MobileCustomizationV2State,
 ) -> String {
-    let mut html = render_skeleton_html(session);
-    let v2_theme_css = render_android_theme_v2_css(v2_state);
+    let html = render_skeleton_html(session);
+    let cssom_json_escaped = escape_html(&render_android_theme_v2_cssom_json(v2_state));
     let v2_html = render_android_customization_v2_html(v2_state);
-    html = html.replace(
-        "<style id=\"rust-theme-tokens\">",
-        &format!(
-            "<style id=\"rust-theme-v2-tokens\">{v2_theme_css}</style>\n<style id=\"rust-theme-tokens\">"
-        ),
-    );
     html.replace(
         "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
         &format!(
-            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\">{v2_html}</div>"
+            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\" data-theme-v2-cssom=\"{cssom_json_escaped}\">{v2_html}</div>"
         ),
     )
 }

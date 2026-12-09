@@ -20,7 +20,9 @@ pub mod jni_bridge;
 pub mod render;
 pub mod worker;
 
-use crate::bridge_contract::{validate_strict_bridge_json, validate_webview_bridge_json};
+use crate::bridge_contract::{validate_customization_v2_bridge_json, validate_strict_bridge_json, validate_webview_bridge_json};
+use client_mobile_shell::MobilePlatform;
+use client_mobile_shell::customization_v2::MobileCustomizationV2State;
 use crate::render::{MobileDomPatch, MobileDomPatchTracker};
 use crate::worker::{
     AndroidTransportWorker, MAX_ATTACHMENT_UPLOAD_BYTES, WorkerCommand, WorkerEvent,
@@ -352,6 +354,24 @@ pub enum AndroidCommand {
         #[serde(default)]
         target_release_id: Option<String>,
     },
+    ApplyCustomizationV2 {
+        #[serde(default)]
+        payload_json: String,
+    },
+    RenderExtensionsV2,
+    EnterSafeModeV2 {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ExitSafeModeV2,
+    StudioV2Generate {
+        prompt: String,
+    },
+    StudioV2Patch {
+        base_release_id: String,
+        prompt: String,
+    },
+    StudioV2Rollback,
     Logout,
 }
 
@@ -444,6 +464,7 @@ pub struct AndroidAppSession {
     pub keystore_policy: AndroidKeystorePolicy,
     pub patch_tracker: MobileDomPatchTracker,
     pub selectable_models: Vec<String>,
+    pub customization_v2: MobileCustomizationV2State,
     session_instance_id: SessionInstanceId,
     transport_instance_id: TransportInstanceId,
     session_generation: u64,
@@ -491,6 +512,7 @@ impl AndroidAppSession {
             keystore_policy: AndroidKeystorePolicy::default(),
             patch_tracker: MobileDomPatchTracker::default(),
             selectable_models: Vec::new(),
+            customization_v2: MobileCustomizationV2State::default_for_platform(MobilePlatform::Android),
             session_instance_id,
             transport_instance_id,
             session_generation: 1,
@@ -1802,6 +1824,64 @@ impl AndroidAppSession {
                 }
                 self.ok_response(true, 1)
             }
+            AndroidCommand::ApplyCustomizationV2 { payload_json } => {
+                let raw = if payload_json.trim().is_empty() {
+                    "{}"
+                } else {
+                    payload_json.as_str()
+                };
+                if let Err(err) = validate_customization_v2_bridge_json(raw) {
+                    return self.err_response(err);
+                }
+                match self.customization_v2.apply_json_payload(raw) {
+                    Ok(_) => self.ok_response(true, 1),
+                    Err(err) => self.err_response(err),
+                }
+            }
+            AndroidCommand::RenderExtensionsV2 => {
+                let _ = render::render_android_customization_v2_html(&self.customization_v2);
+                self.ok_response(true, 0)
+            }
+            AndroidCommand::EnterSafeModeV2 { reason } => {
+                self.customization_v2.enter_safe_mode(
+                    reason.unwrap_or_else(|| "Android Safe Mode entered by operator".to_owned()),
+                );
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::ExitSafeModeV2 => {
+                self.customization_v2.exit_safe_mode();
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioV2Generate { prompt } => {
+                if prompt.trim().is_empty() {
+                    return self.err_response("studio_v2_prompt_required".to_string());
+                }
+                self.customization_v2.studio.open = true;
+                self.customization_v2.studio.prompt_draft = prompt;
+                self.customization_v2.studio.status_message =
+                    "Draft queued for Studio 2.0 generation".to_owned();
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioV2Patch {
+                base_release_id,
+                prompt,
+            } => {
+                if base_release_id.trim().is_empty() || prompt.trim().is_empty() {
+                    return self.err_response("studio_v2_patch_args_required".to_string());
+                }
+                self.customization_v2.studio.open = true;
+                self.customization_v2.studio.base_release_id = Some(base_release_id);
+                self.customization_v2.studio.prompt_draft = prompt;
+                self.customization_v2.studio.status_message =
+                    "CAS patch queued for Studio 2.0".to_owned();
+                self.ok_response(true, 1)
+            }
+            AndroidCommand::StudioV2Rollback => {
+                self.customization_v2.exit_safe_mode();
+                self.customization_v2.studio.status_message =
+                    "Rolled back to Last Known Good configuration".to_owned();
+                self.ok_response(true, 1)
+            }
             AndroidCommand::Logout => {
                 let current_epoch = self.state.session.scope.session_epoch;
                 let logout_identity = self.identity.clone();
@@ -1816,6 +1896,8 @@ impl AndroidAppSession {
                 self.requires_reauth = false;
                 self.last_outcome_unknown = false;
                 self.selectable_models.clear();
+                self.customization_v2 =
+                    MobileCustomizationV2State::default_for_platform(MobilePlatform::Android);
                 self.state.browser_observe.purge();
                 let _ = self.worker.send(WorkerCommand::Logout {
                     session_epoch: current_epoch,
@@ -2723,7 +2805,16 @@ pub fn poll_events_json(handle: u64) -> String {
 pub fn render_skeleton_html(handle: u64) -> String {
     with_session(handle, |session| {
         session.patch_tracker.reset();
-        render::render_skeleton_html(session)
+        render::render_skeleton_with_customization_v2(session, &session.customization_v2)
+    })
+    .unwrap_or_else(|| "<div class=\"v8-error\">Session unavailable</div>".to_owned())
+}
+
+/// Renders the active Platform 2.0 extensions/Studio/Safe Mode HTML fragment for the session.
+#[must_use]
+pub fn render_extensions_v2_html(handle: u64) -> String {
+    with_session(handle, |session| {
+        render::render_android_customization_v2_html(&session.customization_v2)
     })
     .unwrap_or_else(|| "<div class=\"v8-error\">Session unavailable</div>".to_owned())
 }

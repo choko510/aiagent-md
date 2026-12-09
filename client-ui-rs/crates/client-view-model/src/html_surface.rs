@@ -1,12 +1,15 @@
 use crate::markdown::escape_html;
 use crate::surface::{resolve_binding, value_to_display_string};
 use client_ui_model::{
-    ComponentKindV2, EvalBudget, MAX_DEPTH, SlotId, SurfaceV2, UiNodeV2, eval_expr,
-    parse_expr_value,
+    ComponentKindV2, EvalBudget, MAX_COLLECTION_ITEMS, MAX_DEPTH, SlotId, SurfaceV2, UiNodeV2,
+    eval_expr, parse_expr_value,
 };
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt::Write;
+
+/// Maximum total expanded nodes rendered per surface (bounds nested `node.repeat` expansion).
+pub const MAX_EXPANDED_NODES_PER_SURFACE: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtmlRenderContext {
@@ -103,7 +106,7 @@ pub fn render_unsupported_component_badge(kind_name: &str, ext_id: &str) -> Stri
 /// Guarantees:
 /// - Strict HTML escaping on all text and attributes (`escape_html`).
 /// - Zero inline `style=` attributes, zero `on*=` event handlers, zero `<script>` tags.
-/// - ARIA roles and `cui-touch-target` (`>= 44px`) classes on interactive elements.
+/// - ARIA roles and `cui-touch-target v2-touch-44` (`>= 44px`) classes on interactive elements.
 /// - `data-action` & `data-ext-id` attributes for host-delegated action dispatch.
 /// - Mandatory host-rendered `[Extension: <displayName>]` provenance chrome on `notifications.items`.
 pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> String {
@@ -145,6 +148,7 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
         );
     }
 
+    let mut expanded_nodes: usize = 0;
     if let Some(root) = node_map.get(surface.root.as_str()) {
         render_node_html(
             root,
@@ -152,6 +156,7 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
             &data_model,
             &ext_attr,
             &mut budget,
+            &mut expanded_nodes,
             1,
             &mut out,
         );
@@ -166,17 +171,22 @@ pub fn render_surface_v2_html(surface: &SurfaceV2, ctx: &HtmlRenderContext) -> S
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_children_html(
     node: &UiNodeV2,
     node_map: &HashMap<&str, &UiNodeV2>,
     data_model: &Value,
     ext_attr: &str,
     budget: &mut EvalBudget,
+    expanded_nodes: &mut usize,
     depth: usize,
     out: &mut String,
 ) {
     if let Some(children) = &node.children {
         for cid in children {
+            if *expanded_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
+                break;
+            }
             if let Some(child) = node_map.get(cid.as_str()) {
                 render_node_html(
                     child,
@@ -184,6 +194,7 @@ fn render_children_html(
                     data_model,
                     ext_attr,
                     budget,
+                    expanded_nodes,
                     depth + 1,
                     out,
                 );
@@ -192,16 +203,77 @@ fn render_children_html(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node_html(
     node: &UiNodeV2,
     node_map: &HashMap<&str, &UiNodeV2>,
     data_model: &Value,
     ext_attr: &str,
     budget: &mut EvalBudget,
+    expanded_nodes: &mut usize,
     depth: usize,
     out: &mut String,
 ) {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || *expanded_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
+        return;
+    }
+
+    if let Some(repeat) = &node.repeat {
+        let Some(items) = resolve_binding(data_model.as_object(), &repeat.binding)
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let cap = repeat
+            .max_items
+            .unwrap_or(MAX_COLLECTION_ITEMS)
+            .min(MAX_COLLECTION_ITEMS);
+        for (idx, item) in items.iter().take(cap).enumerate() {
+            if *expanded_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
+                break;
+            }
+            let mut scoped_map = data_model.as_object().cloned().unwrap_or_default();
+            scoped_map.insert(repeat.item_var.clone(), item.clone());
+            scoped_map.insert("$index".to_string(), Value::from(idx as u64));
+            let scoped_data = Value::Object(scoped_map);
+            render_node_single_html(
+                node,
+                node_map,
+                &scoped_data,
+                ext_attr,
+                budget,
+                expanded_nodes,
+                depth,
+                out,
+            );
+        }
+        return;
+    }
+
+    render_node_single_html(
+        node,
+        node_map,
+        data_model,
+        ext_attr,
+        budget,
+        expanded_nodes,
+        depth,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_node_single_html(
+    node: &UiNodeV2,
+    node_map: &HashMap<&str, &UiNodeV2>,
+    data_model: &Value,
+    ext_attr: &str,
+    budget: &mut EvalBudget,
+    expanded_nodes: &mut usize,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth > MAX_DEPTH || *expanded_nodes >= MAX_EXPANDED_NODES_PER_SURFACE {
         return;
     }
 
@@ -219,6 +291,7 @@ fn render_node_html(
         }
     }
 
+    *expanded_nodes += 1;
     let props = node.props.as_ref();
     let id_attr = escape_html(&node.id);
     let action_id = prop_str(props, "actionId");
@@ -252,7 +325,7 @@ fn render_node_html(
                 out,
                 "<div class=\"cui-column cui-gap-{gap}\" data-node-id=\"{id_attr}\">"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</div>");
         }
         ComponentKindV2::Row => {
@@ -261,7 +334,7 @@ fn render_node_html(
                 out,
                 "<div class=\"cui-row cui-gap-{gap}\" data-node-id=\"{id_attr}\">"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</div>");
         }
         ComponentKindV2::Grid => {
@@ -274,7 +347,7 @@ fn render_node_html(
                 out,
                 "<div class=\"cui-grid cui-grid-cols-{cols}\" data-node-id=\"{id_attr}\">"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</div>");
         }
         ComponentKindV2::Divider => {
@@ -310,7 +383,7 @@ fn render_node_html(
                     escape_html(subtitle)
                 );
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</article>");
         }
         ComponentKindV2::Image => {
@@ -403,7 +476,7 @@ fn render_node_html(
             };
             let _ = write!(
                 out,
-                "<button type=\"button\" class=\"cui-button cui-button-{variant} cui-touch-target\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\"{action_attr}{disabled}>{}</button>",
+                "<button type=\"button\" class=\"cui-button cui-button-{variant} cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\"{action_attr}{disabled}>{}</button>",
                 escape_html(label)
             );
         }
@@ -416,7 +489,7 @@ fn render_node_html(
             };
             let _ = write!(
                 out,
-                "<label class=\"cui-toggle cui-touch-target\" data-node-id=\"{id_attr}\"><input type=\"checkbox\" role=\"switch\" data-ext-id=\"{ext_attr}\"{action_attr}{checked} /><span>{}</span></label>",
+                "<label class=\"cui-toggle cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><input type=\"checkbox\" role=\"switch\" data-ext-id=\"{ext_attr}\"{action_attr}{checked} /><span>{}</span></label>",
                 escape_html(label)
             );
         }
@@ -424,7 +497,7 @@ fn render_node_html(
             let label = prop_str(props, "label");
             let _ = write!(
                 out,
-                "<label class=\"cui-select cui-touch-target\" data-node-id=\"{id_attr}\"><span>{}</span><select data-ext-id=\"{ext_attr}\"{action_attr}>",
+                "<label class=\"cui-select cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><select data-ext-id=\"{ext_attr}\"{action_attr}>",
                 escape_html(label)
             );
             if let Some(opts) = props.and_then(|p| p.get("options")).and_then(Value::as_array) {
@@ -447,7 +520,7 @@ fn render_node_html(
             let val = resolve_text_prop(props, "value", data_model, budget);
             let _ = write!(
                 out,
-                "<label class=\"cui-text-input cui-touch-target\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"text\" value=\"{}\" placeholder=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-text-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"text\" value=\"{}\" placeholder=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label),
                 escape_html(&val),
                 escape_html(placeholder)
@@ -460,10 +533,10 @@ fn render_node_html(
                 out,
                 "<form class=\"cui-form\" data-node-id=\"{id_attr}\" data-ext-id=\"{ext_attr}\"{action_attr}>"
             );
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             let _ = write!(
                 out,
-                "<button type=\"submit\" class=\"cui-button cui-button-primary cui-touch-target\" data-ext-id=\"{ext_attr}\"{action_attr}>{}</button></form>",
+                "<button type=\"submit\" class=\"cui-button cui-button-primary cui-touch-target v2-touch-44\" data-ext-id=\"{ext_attr}\"{action_attr}>{}</button></form>",
                 escape_html(submit_text)
             );
         }
@@ -475,14 +548,14 @@ fn render_node_html(
                     let lbl = tab.get("label").and_then(Value::as_str).unwrap_or(tid);
                     let _ = write!(
                         out,
-                        "<button type=\"button\" role=\"tab\" class=\"cui-tab cui-touch-target\" data-tab-id=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr}>{}</button>",
+                        "<button type=\"button\" role=\"tab\" class=\"cui-tab cui-touch-target v2-touch-44\" data-tab-id=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr}>{}</button>",
                         escape_html(tid),
                         escape_html(lbl)
                     );
                 }
             }
             out.push_str("</div>");
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</div>");
         }
         ComponentKindV2::Error => {
@@ -533,7 +606,7 @@ fn render_node_html(
             if !msg.is_empty() {
                 let _ = write!(out, "<p class=\"cui-callout-message\">{}</p>", escape_html(&msg));
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</aside>");
         }
         ComponentKindV2::KeyValue => {
@@ -567,12 +640,12 @@ fn render_node_html(
                     let title = sec.get("title").and_then(Value::as_str).unwrap_or("");
                     let _ = write!(
                         out,
-                        "<details class=\"cui-accordion-section\"><summary class=\"cui-touch-target\">{}</summary></details>",
+                        "<details class=\"cui-accordion-section\"><summary class=\"cui-touch-target v2-touch-44\">{}</summary></details>",
                         escape_html(title)
                     );
                 }
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</div>");
         }
         ComponentKindV2::List => {
@@ -594,7 +667,7 @@ fn render_node_html(
                     );
                 }
             }
-            render_children_html(node, node_map, data_model, ext_attr, budget, depth, out);
+            render_children_html(node, node_map, data_model, ext_attr, budget, expanded_nodes, depth, out);
             out.push_str("</ul>");
         }
         ComponentKindV2::Slider => {
@@ -604,7 +677,7 @@ fn render_node_html(
             let val = prop_f64(props, "value", min);
             let _ = write!(
                 out,
-                "<label class=\"cui-slider cui-touch-target\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"range\" min=\"{min}\" max=\"{max}\" value=\"{val}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-slider cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"range\" min=\"{min}\" max=\"{max}\" value=\"{val}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label)
             );
         }
@@ -613,7 +686,7 @@ fn render_node_html(
             let val = prop_f64(props, "value", 0.0);
             let _ = write!(
                 out,
-                "<label class=\"cui-number-input cui-touch-target\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"number\" value=\"{val}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-number-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"number\" value=\"{val}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label)
             );
         }
@@ -627,7 +700,7 @@ fn render_node_html(
             let val = prop_str(props, "value");
             let _ = write!(
                 out,
-                "<label class=\"cui-datetime-input cui-touch-target\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"{input_type}\" value=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
+                "<label class=\"cui-datetime-input cui-touch-target v2-touch-44\" data-node-id=\"{id_attr}\"><span>{}</span><input type=\"{input_type}\" value=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /></label>",
                 escape_html(label),
                 escape_html(val)
             );
@@ -650,7 +723,7 @@ fn render_node_html(
                     let l = opt.get("label").and_then(Value::as_str).unwrap_or(v);
                     let _ = write!(
                         out,
-                        "<label class=\"cui-choice cui-touch-target\"><input type=\"{input_type}\" name=\"{id_attr}\" value=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /><span>{}</span></label>",
+                        "<label class=\"cui-choice cui-touch-target v2-touch-44\"><input type=\"{input_type}\" name=\"{id_attr}\" value=\"{}\" data-ext-id=\"{ext_attr}\"{action_attr} /><span>{}</span></label>",
                         escape_html(v),
                         escape_html(l)
                     );
@@ -676,5 +749,140 @@ fn render_node_html(
                 escape_html(&code)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+    use client_ui_model::{RepeatSpecV2, SCHEMA_VERSION_V2};
+    use serde_json::json;
+
+    #[test]
+    fn html_surface_expands_repeat_with_item_var_and_max_items_cap() {
+        let mut root_props = Map::new();
+        root_props.insert("gap".to_string(), json!("sm"));
+        let mut item_props = Map::new();
+        item_props.insert("binding".to_string(), json!("entry.name"));
+
+        let mut data = Map::new();
+        data.insert(
+            "items".to_string(),
+            json!([
+                {"name": "Alpha"},
+                {"name": "Beta"},
+                {"name": "Gamma"},
+                {"name": "Delta"}
+            ]),
+        );
+
+        let surface = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "repeat_test".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["item_row".to_string()]),
+                    props: Some(root_props),
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "item_row".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(item_props),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "items".to_string(),
+                        item_var: "entry".to_string(),
+                        max_items: Some(2),
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+
+        let ctx = HtmlRenderContext::new("ext.test", "Test Ext", None);
+        let html = render_surface_v2_html(&surface, &ctx);
+        assert!(html.contains("Alpha"));
+        assert!(html.contains("Beta"));
+        assert!(!html.contains("Gamma"));
+        assert!(!html.contains("Delta"));
+    }
+
+    #[test]
+    fn html_surface_enforces_max_expanded_nodes_per_surface_cap() {
+        let big: Vec<Value> = (0..100).map(|i| json!({"v": format!("item-{i}")})).collect();
+        let mut data = Map::new();
+        data.insert("outer".to_string(), Value::Array(big.clone()));
+        data.insert("inner".to_string(), Value::Array(big));
+
+        let mut item_props = Map::new();
+        item_props.insert("binding".to_string(), json!("y.v"));
+
+        let surface = SurfaceV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            surface_id: "cap_test".to_string(),
+            catalog: "standard-v2".to_string(),
+            revision: 1,
+            title: None,
+            root: "root".to_string(),
+            fallback_text: "fallback".to_string(),
+            nodes: vec![
+                UiNodeV2 {
+                    id: "root".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["outer_col".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: None,
+                },
+                UiNodeV2 {
+                    id: "outer_col".to_string(),
+                    kind: ComponentKindV2::Column,
+                    children: Some(vec!["inner_txt".to_string()]),
+                    props: None,
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "outer".to_string(),
+                        item_var: "x".to_string(),
+                        max_items: Some(100),
+                    }),
+                },
+                UiNodeV2 {
+                    id: "inner_txt".to_string(),
+                    kind: ComponentKindV2::Text,
+                    children: None,
+                    props: Some(item_props),
+                    when: None,
+                    repeat: Some(RepeatSpecV2 {
+                        binding: "inner".to_string(),
+                        item_var: "y".to_string(),
+                        max_items: Some(100),
+                    }),
+                },
+            ],
+            actions: Vec::new(),
+            data_model: Some(data),
+        };
+
+        let ctx = HtmlRenderContext::new("ext.cap", "Cap Ext", None);
+        let html = render_surface_v2_html(&surface, &ctx);
+        let rendered_nodes = html.matches("data-node-id=").count();
+        assert!(
+            rendered_nodes <= MAX_EXPANDED_NODES_PER_SURFACE,
+            "expected <= {}, got {}",
+            MAX_EXPANDED_NODES_PER_SURFACE,
+            rendered_nodes
+        );
+        assert_eq!(rendered_nodes, MAX_EXPANDED_NODES_PER_SURFACE);
     }
 }

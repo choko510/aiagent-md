@@ -25,6 +25,7 @@ use client_theme::{
     to_cssom_properties,
 };
 use client_view_model::escape_html;
+use client_view_model::html_surface::{HtmlRenderContext, render_surface_v2_html as render_shared_surface_v2_html};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -236,6 +237,8 @@ pub struct MobileCustomizationV2State {
     pub safe_mode: MobileSafeModeState,
     pub config_revision: u64,
     pub snapshot_sha256: String,
+    #[serde(skip)]
+    pub rendered_surfaces: BTreeMap<String, String>,
 }
 
 /// JSON payload accepted by Android bridge and iOS C-FFI to apply Customization v2 updates.
@@ -309,6 +312,7 @@ impl MobileCustomizationV2State {
             safe_mode: MobileSafeModeState::default(),
             config_revision: 1,
             snapshot_sha256: String::new(),
+            rendered_surfaces: BTreeMap::new(),
         }
     }
 
@@ -328,6 +332,7 @@ impl MobileCustomizationV2State {
         let mut host = ExtensionHost::new();
         let mut contributions = Vec::new();
         let mut extensions = Vec::new();
+        let mut rendered_surfaces = BTreeMap::new();
 
         for manifest in &manifests {
             if host.register_manifest(manifest).is_err() {
@@ -357,6 +362,15 @@ impl MobileCustomizationV2State {
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| format!("Extension surface for {display_name}"));
                 let first_action = surface.and_then(|s| s.actions.first());
+                if let Some(surf) = surface {
+                    let render_ctx = HtmlRenderContext::new(
+                        &manifest.extension_id,
+                        &display_name,
+                        Some(contrib.slot),
+                    );
+                    let key = format!("{}::{}", manifest.extension_id, contrib.id);
+                    rendered_surfaces.insert(key, render_shared_surface_v2_html(surf, &render_ctx));
+                }
 
                 contributions.push(MobileExtensionContribution {
                     extension_id: manifest.extension_id.clone(),
@@ -398,6 +412,7 @@ impl MobileCustomizationV2State {
 
         self.contributions = contributions;
         self.extensions = extensions;
+        self.rendered_surfaces = rendered_surfaces;
     }
 
     /// Immediately enters Safe Mode (independent of Extension Host).
@@ -692,7 +707,7 @@ pub fn render_mobile_customization_v2_html(state: &MobileCustomizationV2State) -
             "  <section id=\"v8-slots-suppressed\" class=\"safe-mode-suppressed\" role=\"status\" aria-live=\"polite\">Extensions are paused in Safe Mode. Standard UI is active.</section>"
         );
     } else {
-        render_16_mobile_slots(&mut html, &state.contributions);
+        render_16_mobile_slots(&mut html, &state.contributions, &state.rendered_surfaces);
     }
 
     // 3. Mobile Studio 2.0 Bottom Sheet (IME/CJK-safe)
@@ -746,7 +761,11 @@ fn render_safe_mode_bar(html: &mut String, safe_mode: &MobileSafeModeState) {
     let _ = writeln!(html, "  </section>");
 }
 
-fn render_16_mobile_slots(html: &mut String, contributions: &[MobileExtensionContribution]) {
+fn render_16_mobile_slots(
+    html: &mut String,
+    contributions: &[MobileExtensionContribution],
+    rendered_surfaces: &BTreeMap<String, String>,
+) {
     let mut visible_used = 0usize;
     let mut overflow_items: Vec<&MobileExtensionContribution> = Vec::new();
 
@@ -774,7 +793,7 @@ fn render_16_mobile_slots(html: &mut String, contributions: &[MobileExtensionCon
         for contrib in slot_contribs {
             if visible_used < MOBILE_MAX_VISIBLE_CONTRIBUTIONS {
                 visible_used += 1;
-                render_extension_card(html, contrib, mode, false);
+                render_extension_card(html, contrib, mode, false, rendered_surfaces);
             } else {
                 overflow_items.push(contrib);
             }
@@ -796,7 +815,7 @@ fn render_16_mobile_slots(html: &mut String, contributions: &[MobileExtensionCon
         );
         for contrib in overflow_items {
             let mode = adaptive_mode_for_slot(&contrib.slot);
-            render_extension_card(html, contrib, mode, true);
+            render_extension_card(html, contrib, mode, true, rendered_surfaces);
         }
         let _ = writeln!(html, "    </details>");
     }
@@ -809,6 +828,7 @@ fn render_extension_card(
     contrib: &MobileExtensionContribution,
     mode: MobileAdaptiveMode,
     in_overflow: bool,
+    rendered_surfaces: &BTreeMap<String, String>,
 ) {
     let overflow_attr = if in_overflow { "true" } else { "false" };
     let _ = writeln!(
@@ -827,11 +847,16 @@ fn render_extension_card(
         escape_html(&contrib.display_name),
         escape_html(&contrib.title)
     );
-    let _ = writeln!(
-        html,
-        "        <p class=\"ext-card-summary\">{}</p>",
-        escape_html(&contrib.summary)
-    );
+    let surface_key = format!("{}::{}", contrib.extension_id, contrib.contribution_id);
+    if let Some(surface_html) = rendered_surfaces.get(&surface_key) {
+        let _ = writeln!(html, "        <div class=\"ext-card-surface\">{surface_html}</div>");
+    } else {
+        let _ = writeln!(
+            html,
+            "        <p class=\"ext-card-summary\">{}</p>",
+            escape_html(&contrib.summary)
+        );
+    }
     if let Some(action_label) = &contrib.action_label {
         let confirm_attr = if contrib.requires_confirmation {
             "true"

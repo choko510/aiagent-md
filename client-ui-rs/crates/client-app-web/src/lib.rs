@@ -657,6 +657,36 @@ impl WebAppController {
         let _ = self.dispatch(Action::AppVisibilityChanged { visible });
     }
 
+    /// Dispatches a Platform 2.0 Studio action (`data-v2-studio-action`: `generate`, `patch`, `approve`).
+    pub fn handle_v2_studio_action(
+        &mut self,
+        action: &str,
+        prompt: Option<&str>,
+        approve_sha: Option<&str>,
+    ) -> Result<String, String> {
+        self.customization_v2
+            .handle_studio_action(action, prompt, approve_sha)
+    }
+
+    /// Dispatches a Platform 2.0 Extension Manager action (`data-v2-mgr-action`).
+    pub fn handle_v2_manager_action(
+        &mut self,
+        action: &str,
+        ext_id: Option<&str>,
+    ) -> Result<String, String> {
+        self.customization_v2.handle_manager_action(action, ext_id)
+    }
+
+    /// Dispatches a Platform 2.0 Safe Mode action (`data-v2-safe-action`).
+    pub fn handle_v2_safe_mode_action(&mut self, action: &str) -> Result<String, String> {
+        self.customization_v2.handle_safe_mode_action(action)
+    }
+
+    /// Dispatches a Platform 2.0 Extension Bisect action (`data-v2-bisect-action`).
+    pub fn handle_v2_bisect_action(&mut self, action: &str) -> Result<String, String> {
+        self.customization_v2.handle_bisect_action(action)
+    }
+
     /// Applies an Observe freshness status string (`STALE`, `PRIVACY_BLOCKED`, `REVOKED`, etc.)
     /// and immediately zeroizes/wipes frame bytes when required.
     pub fn handle_observe_status(&mut self, state_str: &str) -> ObserveFreshness {
@@ -1297,11 +1327,13 @@ impl WebAppController {
                <button type=\"button\" class=\"v8-btn\" data-studio-rollback=\"lkg\">LKG ロールバック</button>\
              </div>\
              {proposal_html}\
-             <ul id=\"v8-studio-releases\" class=\"v8-studio-releases\" role=\"list\">{releases_html}</ul>",
+             <ul id=\"v8-studio-releases\" class=\"v8-studio-releases\" role=\"list\">{releases_html}</ul>\
+             {}",
             self.state.studio.revocation_epoch,
             StudioPackageKind::ClientTheme,
             StudioPackageKind::ClientUi,
             StudioPackageKind::EphemeralReply,
+            self.customization_v2.render_full_panel_html(),
         )
     }
 
@@ -2314,6 +2346,7 @@ impl WebAppController {
                        <button id=\"btn-open-observe\" type=\"button\" class=\"v8-btn\">Observe</button>\
                      </div>\
                    </div>\
+                   <div id=\"v8-customization-v2-slots\" class=\"v8-customization-v2-slots\">{}</div>\
                    {main_body}\
                    <div id=\"v8-attachment-drafts\" class=\"v8-attachment-drafts\" aria-label=\"添付ファイル一覧\">{}</div>\
                    <form id=\"v8-composer\" class=\"v8-composer\" data-placement=\"{composer_mode}\">\
@@ -2336,6 +2369,7 @@ impl WebAppController {
             self.render_history_overlay_html(),
             self.channel_drawer_open,
             escape_html(&header_title),
+            self.customization_v2.render_slots_html(),
             self.render_attachment_drafts_html(),
             self.render_right_panel_html(),
         )
@@ -6395,5 +6429,26 @@ mod wasm_entry {
             crate::customization_v2_ui::apply_theme_v2_cssom(&doc, &resolved)
                 .map_err(|e| JsValue::from_str(&e))
         })
+    }
+
+    /// Dispatches Platform 2.0 DOM actions (`studio`, `manager`, `safe`, `bisect`) from WASM event handlers.
+    #[wasm_bindgen]
+    pub fn web_app_dispatch_v2_action(
+        category: &str,
+        action: &str,
+        arg1: Option<String>,
+        arg2: Option<String>,
+    ) -> Result<String, JsValue> {
+        CONTROLLER.with(|c| {
+            let mut ctrl = c.borrow_mut();
+            match category {
+                "studio" => ctrl.handle_v2_studio_action(action, arg1.as_deref(), arg2.as_deref()),
+                "manager" => ctrl.handle_v2_manager_action(action, arg1.as_deref()),
+                "safe" => ctrl.handle_v2_safe_mode_action(action),
+                "bisect" => ctrl.handle_v2_bisect_action(action),
+                other => Err(format!("unknown v2 action category: {other}")),
+            }
+        })
+        .map_err(|e| JsValue::from_str(&e))
     }
 }
