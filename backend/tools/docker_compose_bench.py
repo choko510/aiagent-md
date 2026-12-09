@@ -2364,6 +2364,8 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         compose_files=tuple(compose_files),
     )
     engine_id = _query_bench_engine_identity()
+    os.environ["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = effective_sha
+    os.environ["AIAGENT_ENGINE_IDENTITY"] = engine_id
     att = docker_attestation.evaluate_container_posture(
         containers,
         internal_networks=internal_nets,
@@ -2420,6 +2422,8 @@ def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -
         compose_files=tuple(compose_files),
     )
     engine_id = _query_bench_engine_identity()
+    os.environ["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = effective_sha
+    os.environ["AIAGENT_ENGINE_IDENTITY"] = engine_id
     att = docker_attestation.evaluate_container_posture(
         containers,
         internal_networks=internal_nets,
@@ -2579,7 +2583,15 @@ def benchmark_profile(
         "AIAGENT_COMPOSE_PROJECT": os.environ.get("AIAGENT_COMPOSE_PROJECT"),
         "AIAGENT_ATTESTATION_HOST_DIR": os.environ.get("AIAGENT_ATTESTATION_HOST_DIR"),
     }
+    for extra_k in (
+        "AIAGENT_DEPLOYMENT_IDENTITY",
+        "AIAGENT_ENGINE_IDENTITY",
+        "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
+    ):
+        prev_env[extra_k] = os.environ.get(extra_k)
+    os.environ["AIAGENT_DEPLOYMENT_IDENTITY"] = f"bench-{project}"
     os.environ["AIAGENT_COMPOSE_PROJECT"] = project
+    os.environ["AIAGENT_ENGINE_IDENTITY"] = _query_bench_engine_identity()
     os.environ["AIAGENT_ATTESTATION_HOST_DIR"] = str(compose_dir / "attestation")
 
     fixture_tmp: Path | None = None

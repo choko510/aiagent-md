@@ -303,6 +303,8 @@ class ProdComposeE2EHarness:
         self.memory_id: str | None = None
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._torn_down = False
+        self._engine_identity: str | None = None
+        self._effective_compose_sha: str | None = None
 
     def _compose_env(self) -> dict[str, str]:
         assert self.compose_dir is not None
@@ -316,7 +318,10 @@ class ProdComposeE2EHarness:
                 "TAG": self.tag,
                 "AIAGENT_BIND_HOST": "127.0.0.1",
                 "AIAGENT_PORT": str(self.port),
+                "AIAGENT_DEPLOYMENT_IDENTITY": f"e2e-{self.project}",
                 "AIAGENT_COMPOSE_PROJECT": self.project,
+                "AIAGENT_ENGINE_IDENTITY": self._engine_identity or "",
+                "AIAGENT_EFFECTIVE_COMPOSE_SHA256": self._effective_compose_sha or "",
                 "AIAGENT_ATTESTATION_HOST_DIR": str(self.compose_dir / "attestation"),
                 "AIAGENT_ISOLATION_HOST_FILE": str(self.compose_dir / "isolation.json"),
                 "AIAGENT_MEMORY_TOMBSTONE_VOLUME": f"{self.project}-memory-tombstones",
@@ -603,10 +608,14 @@ class ProdComposeE2EHarness:
         return key, key, "hmac-sha256"
 
     def _query_engine_identity(self) -> str:
+        if self._engine_identity:
+            return self._engine_identity
         proc = self._run([self.docker_bin, "info", "--format", "{{.ID}}"], timeout_s=15)
         if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip().splitlines()[0].strip()
-        return "e2e-local-engine"
+            self._engine_identity = proc.stdout.strip().splitlines()[0].strip()
+        else:
+            self._engine_identity = "e2e-local-engine"
+        return self._engine_identity
 
     def _effective_compose_sha256(self) -> str:
         from aiagent_core import docker_attestation
@@ -616,6 +625,7 @@ class ProdComposeE2EHarness:
             compose_files=self.compose_files,
             docker_bin=self.docker_bin,
         )
+        self._effective_compose_sha = sha
         return sha
 
     def step_05_cold_bootstrap_isolation_attestation(self) -> dict[str, Any]:
