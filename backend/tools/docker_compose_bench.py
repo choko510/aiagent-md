@@ -10,7 +10,7 @@ and locally by operators):
 - Per-container `/proc/1/smaps_rollup` / `/proc/1/status` RSS/PSS and cgroup v2 `memory.current`/`memory.peak`/`memory.max`
 - PostgreSQL container memory, active connections, and `pg_stat_database` query/transaction counters
 - Docker daemon (`dockerd`) host RSS if measurable, else explicitly `"unavailable_in_environment"` (never `0`)
-- Actual executed LLM calls & token counts from `agent.model_usage_attempts` (or `/v1/tasks/{id}` when token is provided)
+- Actual executed LLM calls & token counts from `agent.model_attempts` (or `/v1/tasks/{id}` when token is provided)
 - Actual Chromium process count (`tool-gateway` & `cell`) and Sandbox process count
 - Disk usage (`docker system df`) and exact image sizes (`docker image inspect`)
 - Container `OOMKilled` flags and `RestartCount` (`docker inspect`)
@@ -222,7 +222,7 @@ def parse_pg_stat_database_row(raw_line: str | None) -> dict[str, int | None]:
 
 
 def parse_llm_usage_row(raw_line: str | None, *, source: str) -> dict[str, Any]:
-    """Parse `calls|input_tokens|output_tokens` from Postgres `agent.model_usage_attempts`."""
+    """Parse `calls|input_tokens|output_tokens` from Postgres `agent.model_attempts`."""
     if not raw_line or not raw_line.strip():
         return {
             "source": source,
@@ -553,7 +553,7 @@ def _collect_llm_usage_from_pg(
         "SELECT count(*)::bigint, "
         "COALESCE(sum(input_tokens), 0)::bigint, "
         "COALESCE(sum(output_tokens), 0)::bigint "
-        f"FROM agent.model_usage_attempts WHERE created_at >= '{since_iso}'::timestamptz;"
+        f"FROM agent.model_attempts WHERE created_at >= '{since_iso}'::timestamptz;"
     )
     res = _run_cmd(
         _compose_cmd(
@@ -576,7 +576,7 @@ def _collect_llm_usage_from_pg(
         ),
         timeout=15.0,
     )
-    source = "postgres.agent.model_usage_attempts"
+    source = "postgres.agent.model_attempts"
     if res.returncode != 0:
         return parse_llm_usage_row(None, source=source)
     return parse_llm_usage_row(res.stdout, source=source)

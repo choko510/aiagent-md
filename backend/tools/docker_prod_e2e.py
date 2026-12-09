@@ -761,7 +761,7 @@ class ProdComposeE2EHarness:
             "-d",
             "aiagent",
             "-tAc",
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
+            "SELECT COALESCE(MAX(version), 0) FROM aiagent_meta.schema_migrations;",
             timeout_s=30,
         )
         if ver.returncode != 0:
@@ -1301,7 +1301,7 @@ class ProdComposeE2EHarness:
             "-d",
             "aiagent",
             "-tAc",
-            "SELECT count(*) FROM tasks;",
+            "SELECT count(*) FROM agent.tasks;",
             timeout_s=30,
         )
         if pg_cnt.returncode != 0 or int(pg_cnt.stdout.strip()) < 1:
