@@ -55,6 +55,7 @@ use windows_sys::Win32::System::IO::{
 };
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
+const STATUS_PENDING_WIN32: usize = 0x0000_0103;
 const ERROR_PIPE_CONNECTED_WIN32: u32 = 535;
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
@@ -482,6 +483,40 @@ impl PipeReadSlot {
     }
 }
 
+impl PipeReadSlot {
+    fn cancel_and_drain(&mut self, iocp: &OwnedHandle) {
+        if !self.pending || !self.handle.is_valid() {
+            return;
+        }
+        unsafe {
+            CancelIoEx(
+                self.handle.raw(),
+                self.overlapped.as_mut() as *mut OVERLAPPED,
+            );
+        }
+        let ov_addr = self.overlapped.as_ref() as *const OVERLAPPED as usize;
+        let drain_dl = Instant::now() + Duration::from_millis(500);
+        while unsafe { std::ptr::read_volatile(&self.overlapped.Internal) } == STATUS_PENDING_WIN32
+            && Instant::now() < drain_dl
+        {
+            let mut bytes: u32 = 0;
+            let mut key: usize = 0;
+            let mut lp_ov: *mut OVERLAPPED = null_mut();
+            let ok = unsafe {
+                GetQueuedCompletionStatus(iocp.raw(), &mut bytes, &mut key, &mut lp_ov, 25)
+            };
+            if ok == 0 && lp_ov.is_null() {
+                continue;
+            }
+            if lp_ov as usize == ov_addr {
+                break;
+            }
+        }
+        self.pending = false;
+        self.eof = true;
+    }
+}
+
 impl Drop for PipeReadSlot {
     fn drop(&mut self) {
         if self.pending && self.handle.is_valid() {
@@ -490,13 +525,13 @@ impl Drop for PipeReadSlot {
                     self.handle.raw(),
                     self.overlapped.as_mut() as *mut OVERLAPPED,
                 );
-                let mut transferred: u32 = 0;
-                GetOverlappedResult(
-                    self.handle.raw(),
-                    self.overlapped.as_mut() as *const OVERLAPPED,
-                    &mut transferred,
-                    1,
-                );
+            }
+            let drain_dl = Instant::now() + Duration::from_millis(200);
+            while unsafe { std::ptr::read_volatile(&self.overlapped.Internal) }
+                == STATUS_PENDING_WIN32
+                && Instant::now() < drain_dl
+            {
+                std::thread::sleep(Duration::from_millis(1));
             }
             self.pending = false;
             self.eof = true;
@@ -884,6 +919,8 @@ pub(crate) fn run_pinned_win32(
             TerminateJobObject(job.raw(), 124);
             TerminateProcess(process.raw(), 124);
         }
+        stdout_slot.cancel_and_drain(&iocp);
+        stderr_slot.cancel_and_drain(&iocp);
         drop(stdout_slot);
         drop(stderr_slot);
         return Err(if cancelled {

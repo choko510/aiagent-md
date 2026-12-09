@@ -369,8 +369,11 @@ impl ScopedWorkspaceCache {
         for shard in &self.shards {
             shard.lru.write().retain_scopes(|s| s != scope);
         }
-        if let Some(w) = self.watchers.write().remove(scope) {
+        // Release write lock before dropping Arc<DirWatcher> so DirWatcher::drop never joins under lock.
+        let removed = self.watchers.write().remove(scope);
+        if let Some(w) = removed {
             w.force_invalidate();
+            drop(w);
         }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
     }
@@ -383,14 +386,19 @@ impl ScopedWorkspaceCache {
                 .write()
                 .retain_scopes(|s| !(s.tenant_id == tenant_id && s.owner_user_id == owner_user_id));
         }
-        let mut ws = self.watchers.write();
-        ws.retain(|k, w| {
-            let remove = k.tenant_id == tenant_id && k.owner_user_id == owner_user_id;
-            if remove {
-                w.force_invalidate();
-            }
-            !remove
-        });
+        let removed: Vec<Arc<DirWatcher>> = {
+            let mut ws = self.watchers.write();
+            let keys: Vec<CacheScopeKey> = ws
+                .keys()
+                .filter(|k| k.tenant_id == tenant_id && k.owner_user_id == owner_user_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| ws.remove(&k)).collect()
+        };
+        for w in removed {
+            w.force_invalidate();
+            drop(w);
+        }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -399,9 +407,13 @@ impl ScopedWorkspaceCache {
         for shard in &self.shards {
             shard.lru.write().clear();
         }
-        let mut ws = self.watchers.write();
-        for (_, w) in ws.drain() {
+        let removed: Vec<Arc<DirWatcher>> = {
+            let mut ws = self.watchers.write();
+            ws.drain().map(|(_, w)| w).collect()
+        };
+        for w in removed {
             w.force_invalidate();
+            drop(w);
         }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
     }
