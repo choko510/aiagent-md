@@ -1263,8 +1263,8 @@ class ProdComposeE2EHarness:
             "projectionArtifactRef": artifact_id,
             "recipient": "anthropic",
             "consentBasis": "user_explicit",
-            "observedAt": now.isoformat().replace("+00:00", "Z"),
-            "expiresAt": (now + timedelta(days=30)).isoformat().replace("+00:00", "Z"),
+            "observedAt": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "expiresAt": (now + timedelta(days=30)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         }
         m_code, _, m_body = _http_request(
             f"{self.base_url}/v1/tasks/{task_id}/memory",
@@ -1290,17 +1290,26 @@ class ProdComposeE2EHarness:
         if not any(str(it.get("id") or it.get("memoryId")) == memory_id for it in items):
             raise RuntimeError(f"created memoryId {memory_id} not found in GET memory response: {items}")
 
-        relay_proc = self._dc(
+        relay_ps = self._dc("ps", "--status", "running", "-q", "relay", timeout_s=30)
+        if relay_ps.returncode != 0 or not relay_ps.stdout.strip():
+            raise RuntimeError(f"relay container not running: {relay_ps.stderr.strip()}")
+        relay_db = self._dc(
             "exec",
             "-T",
-            "relay",
-            "python",
-            "-c",
-            "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9100/readyz', timeout=3).status)",
+            "postgres",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "aiagent",
+            "-tAc",
+            "SELECT count(*) FROM pg_stat_activity WHERE usename = 'aiagent_login_relay';",
             timeout_s=30,
         )
-        if relay_proc.returncode != 0 or relay_proc.stdout.strip() != "200":
-            raise RuntimeError(f"relay /readyz check failed: {relay_proc.stderr.strip() or relay_proc.stdout.strip()}")
+        if relay_db.returncode != 0 or int(relay_db.stdout.strip()) < 1:
+            raise RuntimeError(
+                f"relay PostgreSQL session not active: {relay_db.stdout.strip()} {relay_db.stderr.strip()}"
+            )
 
         pg_cnt = self._dc(
             "exec",
@@ -1324,7 +1333,8 @@ class ProdComposeE2EHarness:
             "taskId": task_id,
             "artifactId": artifact_id,
             "memoryId": memory_id,
-            "relayReadyz": 200,
+            "relayRunning": True,
+            "relayPgConnections": int(relay_db.stdout.strip()),
             "postgresTaskCount": int(pg_cnt.stdout.strip()),
         }
 
