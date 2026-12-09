@@ -1,0 +1,173 @@
+{
+  "campaign": "AI Customization Platform 2.0",
+  "pr": {
+    "number": 171,
+    "url": "https://github.com/choko510/aiagent-md/pull/171",
+    "branch": "integration/customization-platform-v2",
+    "baseBranch": "integration/rust-mobile-r5-final",
+    "isDraft": true
+  },
+  "heads": {
+    "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed",
+    "parent168Head": "0ce5aa03b26d19ae953c745922ba6288863174be",
+    "originMainHead": "9bf0036d8b773752c3c511004e8341acfdc53393",
+    "parallel169Head": "2cf93109a749af98617a3e654f336300b7f21670",
+    "parallel170Head": "0a98a6f8196733f2fd2583ba5cf85d3f2e094dcc"
+  },
+  "verdict": "CUSTOMIZATION_V2_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "auditDate": "2026-12-10",
+  "schemaVersion": {
+    "appSchemaVersion": 66,
+    "migrationAdded": "0066_ui_customization_platform_v2",
+    "priorMigrations0001To0065Untouched": true
+  },
+  "automatedGates": [
+    {
+      "id": "GATE-RUST-WORKSPACE-TEST",
+      "command": "cargo test --workspace --locked",
+      "status": "PASS",
+      "summary": "355 passed, 0 failed, 0 ignored (354 at 0a6c164e + 1 parity test added at 9c7c5c48)",
+      "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed"
+    },
+    {
+      "id": "GATE-RUST-CLIPPY",
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings across all 12 workspace crates and all targets",
+      "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed"
+    },
+    {
+      "id": "GATE-WASM32-CHECK",
+      "command": "cargo check --target wasm32-unknown-unknown -p client-app-web --locked",
+      "status": "PASS",
+      "summary": "Web WASM target compiles cleanly at final Code HEAD",
+      "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed"
+    },
+    {
+      "id": "GATE-IOS-AARCH64-CHECK",
+      "command": "cargo check --target aarch64-apple-ios -p client-app-ios --locked",
+      "status": "PASS",
+      "summary": "iOS aarch64 C-FFI crate compiles cleanly",
+      "codeHead": "0a6c164e4e9bc79fb72278814884318c33c21b00"
+    },
+    {
+      "id": "GATE-ANDROID-NDK-ARM64-CHECK",
+      "command": "cargo ndk -t arm64-v8a check -p client-app-android --locked",
+      "status": "PASS",
+      "summary": "Android NDK 30.0.16248370 arm64-v8a JNI crate compiles cleanly",
+      "codeHead": "0a6c164e4e9bc79fb72278814884318c33c21b00"
+    },
+    {
+      "id": "GATE-PYTHON-AND-LIVE-PG15",
+      "command": "AIAGENT_TEST_PG_URL=postgresql://postgres@127.0.0.1:55432/aiagent_test uv run pytest tests/test_ui_ir_v1.py tests/test_ui_ir_v2.py tests/test_ui_customization_api.py tests/test_ui_customization_v2_api.py tests/test_ui_customization_v2_migration_pg.py tests/test_ui_customization_pg.py -v",
+      "status": "PASS",
+      "summary": "55 passed, 0 failed, 0 skipped on live PostgreSQL 15.20 (including 0066 backfill/down roundtrip, FORCED RLS on all 7 tables, FK enforcement, and standalone PostgresUiCustomizationV2Store persistence)",
+      "codeHead": "0a6c164e4e9bc79fb72278814884318c33c21b00"
+    },
+    {
+      "id": "GATE-ZERO-REACT",
+      "command": "python3 audit/cross-contract/check_no_react_product.py",
+      "status": "PASS",
+      "summary": "Zero React product code, dependencies, fallbacks, or CI builds detected",
+      "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed"
+    },
+    {
+      "id": "GATE-CARGO-LOCK-INVARIANCE",
+      "command": "git diff origin/integration/rust-mobile-r5-final..HEAD -- client-ui-rs/Cargo.toml client-ui-rs/Cargo.lock",
+      "status": "PASS",
+      "summary": "0 changes to Cargo.toml / Cargo.lock",
+      "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed"
+    }
+  ],
+  "independentReviews": [
+    {
+      "reviewer": "Reviewer A (Backend / DB / Security / AuthZ)",
+      "round1": {
+        "head": "f426bcc2",
+        "verdict": "FAIL",
+        "p0": 4,
+        "p1": 6,
+        "p2": 4,
+        "report": "reviews/reviewer-a-backend-security.md"
+      },
+      "round2": {
+        "head": "0a6c164e",
+        "verdict": "PASS",
+        "p0": 0,
+        "p1": 0,
+        "p2": 4,
+        "report": "reviews/reviewer-a-round2.md"
+      }
+    },
+    {
+      "reviewer": "Reviewer B (Rust / UI IR v2 / Host / 4 Renderers / WCAG)",
+      "round1": {
+        "head": "f426bcc2",
+        "verdict": "FAIL",
+        "p0": 3,
+        "p1": 3,
+        "p2": 3,
+        "report": "reviews/reviewer-b-rust-renderers.md"
+      },
+      "round2": {
+        "head": "0a6c164e",
+        "verdict": "PASS",
+        "p0": 0,
+        "p1": 0,
+        "p2": 2,
+        "report": "reviews/reviewer-b-round2.md"
+      }
+    },
+    {
+      "reviewer": "Reviewer C (Studio 2.0 / Recovery / Watchdog / Golden Parity / Scale)",
+      "round1": {
+        "head": "f426bcc2",
+        "verdict": "FAIL",
+        "p0": 6,
+        "p1": 7,
+        "p2": 4,
+        "report": "reviews/reviewer-c-studio-ux-perf.md"
+      },
+      "round2": {
+        "head": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed",
+        "verdict": "PASS",
+        "p0": 0,
+        "p1": 0,
+        "p2": 3,
+        "report": "reviews/reviewer-c-round2.md"
+      }
+    }
+  ],
+  "externalGates": [
+    {
+      "id": "EXT-WINDOWS-PHYSICAL",
+      "status": "BLOCKED_EXTERNAL",
+      "reason": "Linux x86_64 sandbox has no physical Windows 11 host/GPU for interactive egui/DPI/IME/signing verification."
+    },
+    {
+      "id": "EXT-ANDROID-PHYSICAL",
+      "status": "BLOCKED_EXTERNAL",
+      "reason": "No physical Android device or Android Emulator available in sandbox (NDK arm64-v8a cross-check PASS)."
+    },
+    {
+      "id": "EXT-IOS-MACOS-XCODE",
+      "status": "BLOCKED_EXTERNAL",
+      "reason": "No macOS host / Xcode / iOS Simulator / physical iOS device or Apple signing certs in sandbox (aarch64-apple-ios Rust check PASS)."
+    },
+    {
+      "id": "EXT-APP-PLAY-STORE-REVIEW",
+      "status": "BLOCKED_EXTERNAL",
+      "reason": "App Store / Google Play review is an external store submission gate (never claimed passed)."
+    },
+    {
+      "id": "EXT-DOCKER-DAEMON-169",
+      "status": "BLOCKED_EXTERNAL",
+      "reason": "Docker daemon is not installed in this sandbox; #169 Docker Compose full-stack boot requires a Docker-enabled host."
+    },
+    {
+      "id": "EXT-60M-DEDICATED-SOAK",
+      "status": "BLOCKED_EXTERNAL",
+      "reason": "60-minute continuous dedicated-host memory/frame soak test requires a dedicated long-running host outside sandbox session limits."
+    }
+  ]
+}

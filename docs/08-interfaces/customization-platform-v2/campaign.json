@@ -19,17 +19,51 @@
   },
   "main_sha": "9bf0036d8b773752c3c511004e8341acfdc53393",
   "base_schema_version": 65,
-  "reserved_migrations": ["0066"],
+  "reserved_migrations": [
+    "0066"
+  ],
   "phases": {
-    "phase_0": { "status": "IN_PROGRESS", "waves": ["0-A", "0-B", "0-C"] },
-    "phase_1": { "status": "PENDING" },
-    "phase_2": { "status": "PENDING" },
-    "phase_3": { "status": "PENDING" },
-    "phase_4": { "status": "PENDING" },
-    "phase_5": { "status": "PENDING" },
-    "phase_6": { "status": "PENDING" },
-    "phase_7": { "status": "PENDING" },
-    "phase_8": { "status": "PENDING" },
-    "phase_9": { "status": "PENDING" }
-  }
+    "phase_0": {
+      "status": "COMPLETED",
+      "waves": [
+        "0-A",
+        "0-B",
+        "0-C"
+      ]
+    },
+    "phase_1": {
+      "status": "COMPLETED"
+    },
+    "phase_2": {
+      "status": "COMPLETED"
+    },
+    "phase_3": {
+      "status": "COMPLETED"
+    },
+    "phase_4": {
+      "status": "COMPLETED"
+    },
+    "phase_5": {
+      "status": "COMPLETED"
+    },
+    "phase_6": {
+      "status": "COMPLETED"
+    },
+    "phase_7": {
+      "status": "COMPLETED"
+    },
+    "phase_8": {
+      "status": "COMPLETED"
+    },
+    "phase_9": {
+      "status": "COMPLETED"
+    }
+  },
+  "status": "CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "verdict": "CUSTOMIZATION_V2_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
+  "codeHead": "9c7c5c48dad4eb9d12e240dfb2fa696073ee43ed",
+  "parent168Head": "0ce5aa03b26d19ae953c745922ba6288863174be",
+  "prNumber": 171,
+  "prUrl": "https://github.com/choko510/aiagent-md/pull/171",
+  "updatedAt": "2026-12-10"
 }
