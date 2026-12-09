@@ -35,6 +35,18 @@ pub enum DriverOperation {
     AndroidLaunch,
     AndroidLogcat,
     AndroidLogcatReadonly,
+    NativeReadFile,
+    NativeReadFileRange,
+    NativeSearchText,
+    NativeFindFiles,
+    NativeListDirectory,
+    NativeFileMetadata,
+    NativeCountLines,
+    NativeDiskUsage,
+    NativeSortLines,
+    NativeUniqueLines,
+    NativeCompareFiles,
+    NativeBatchReadonly,
 }
 
 impl DriverOperation {
@@ -57,6 +69,18 @@ impl DriverOperation {
             Self::AndroidLaunch => "android_launch",
             Self::AndroidLogcat => "android_logcat",
             Self::AndroidLogcatReadonly => "android_logcat_readonly",
+            Self::NativeReadFile => "native_read_file",
+            Self::NativeReadFileRange => "native_read_file_range",
+            Self::NativeSearchText => "native_search_text",
+            Self::NativeFindFiles => "native_find_files",
+            Self::NativeListDirectory => "native_list_directory",
+            Self::NativeFileMetadata => "native_file_metadata",
+            Self::NativeCountLines => "native_count_lines",
+            Self::NativeDiskUsage => "native_disk_usage",
+            Self::NativeSortLines => "native_sort_lines",
+            Self::NativeUniqueLines => "native_unique_lines",
+            Self::NativeCompareFiles => "native_compare_files",
+            Self::NativeBatchReadonly => "native_batch_readonly",
         }
     }
 
@@ -85,6 +109,36 @@ impl DriverOperation {
                 | Self::AndroidListDevices
                 | Self::AndroidLogcat
                 | Self::AndroidLogcatReadonly
+                | Self::NativeReadFile
+                | Self::NativeReadFileRange
+                | Self::NativeSearchText
+                | Self::NativeFindFiles
+                | Self::NativeListDirectory
+                | Self::NativeFileMetadata
+                | Self::NativeCountLines
+                | Self::NativeDiskUsage
+                | Self::NativeSortLines
+                | Self::NativeUniqueLines
+                | Self::NativeCompareFiles
+                | Self::NativeBatchReadonly
+        )
+    }
+
+    pub fn is_native_workspace_readonly(self) -> bool {
+        matches!(
+            self,
+            Self::NativeReadFile
+                | Self::NativeReadFileRange
+                | Self::NativeSearchText
+                | Self::NativeFindFiles
+                | Self::NativeListDirectory
+                | Self::NativeFileMetadata
+                | Self::NativeCountLines
+                | Self::NativeDiskUsage
+                | Self::NativeSortLines
+                | Self::NativeUniqueLines
+                | Self::NativeCompareFiles
+                | Self::NativeBatchReadonly
         )
     }
 }

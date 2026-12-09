@@ -604,6 +604,7 @@ async def device_inspect_readonly(
     origin: str | None = None,
     tabId: str | None = None,
     documentGeneration: str | None = None,
+    nativePayload: dict[str, Any] | None = None,
 ) -> str:
     """Read-only scoped inspection of a paired, owner-consented local device (permitted windows/ROI/tab/project metadata)."""
     args: dict[str, Any] = {"deviceId": deviceId, "operation": operation}
@@ -617,6 +618,7 @@ async def device_inspect_readonly(
         ("origin", origin),
         ("tabId", tabId),
         ("documentGeneration", documentGeneration),
+        ("nativePayload", dict(nativePayload) if isinstance(nativePayload, dict) else None),
     ):
         if v is not None:
             args[k] = v

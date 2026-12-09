@@ -46,7 +46,36 @@ _CAPABILITY_BY_OP: dict[str, str] = {
     "build_recipe": "build_recipe",
     "android_install": "android_adb",
     "android_launch": "android_adb",
+    "native_read_file": "workspace_read_native",
+    "native_read_file_range": "workspace_read_native",
+    "native_search_text": "workspace_read_native",
+    "native_find_files": "workspace_read_native",
+    "native_list_directory": "workspace_read_native",
+    "native_file_metadata": "workspace_read_native",
+    "native_count_lines": "workspace_read_native",
+    "native_disk_usage": "workspace_read_native",
+    "native_sort_lines": "workspace_read_native",
+    "native_unique_lines": "workspace_read_native",
+    "native_compare_files": "workspace_read_native",
+    "native_batch_readonly": "workspace_read_native",
 }
+
+_NATIVE_WORKSPACE_READONLY_OPS = frozenset(
+    {
+        "native_read_file",
+        "native_read_file_range",
+        "native_search_text",
+        "native_find_files",
+        "native_list_directory",
+        "native_file_metadata",
+        "native_count_lines",
+        "native_disk_usage",
+        "native_sort_lines",
+        "native_unique_lines",
+        "native_compare_files",
+        "native_batch_readonly",
+    }
+)
 
 _WINDOW_BOUND_OPS = frozenset(
     {
@@ -129,6 +158,10 @@ class DeviceExecutor:
             raise ExecutorFailed("ANDROID_INSTALL_SCOPE_REQUIRED")
         if operation == "build_recipe" and (not args.get("workspaceId") or not args.get("recipe")):
             raise ExecutorFailed("BUILD_RECIPE_SCOPE_REQUIRED")
+        if operation in _NATIVE_WORKSPACE_READONLY_OPS and (
+            not args.get("workspaceId") or not isinstance(args.get("nativePayload"), dict)
+        ):
+            raise ExecutorFailed("NATIVE_WORKSPACE_SCOPE_REQUIRED")
         if operation in ("chrome_tab_inspect", "chrome_action") and (
             not args.get("origin") or not args.get("tabId") or not args.get("documentGeneration")
         ):
@@ -156,6 +189,11 @@ class DeviceExecutor:
             "serial": str(args.get("serial") or ""),
             "packageId": str(args.get("packageId") or ""),
             "apkSha256": str(args.get("apkSha256") or ""),
+            **(
+                {"nativePayloadSha256": sha256_hex(args["nativePayload"])}
+                if operation in _NATIVE_WORKSPACE_READONLY_OPS and isinstance(args.get("nativePayload"), dict)
+                else {}
+            ),
         }
 
     def _validate_consent_scope(
@@ -176,7 +214,7 @@ class DeviceExecutor:
             if not isinstance(allowed_gens, list) and not isinstance(allowed_ids, list):
                 raise ExecutorFailed("WINDOW_CONSENT_SCOPE_MISSING")
 
-        if operation in ("project_discover", "build_recipe"):
+        if operation in ("project_discover", "build_recipe") or operation in _NATIVE_WORKSPACE_READONLY_OPS:
             ws_id = str(args.get("workspaceId") or "")
             allowed_ws = scope_json.get("allowedWorkspaceIds")
             if not ws_id or not isinstance(allowed_ws, list) or ws_id not in allowed_ws:
