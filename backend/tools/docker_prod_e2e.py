@@ -1747,24 +1747,43 @@ class ProdComposeE2EHarness:
             )
         cancel_task_id = str(json.loads(slow_body.decode("utf-8"))["taskId"])
 
-        # Poll PostgreSQL until runtime actively claims and marks the run RUNNING.
+        # Poll GET /v1/tasks/{id} over HTTP (~5ms) until runtime marks the run RUNNING.
         cancel_run_id = ""
-        run_active_deadline = time.monotonic() + 15.0
+        pre_revoke_status = ""
+        t_submit = time.monotonic()
+        run_active_deadline = t_submit + 15.0
         while time.monotonic() < run_active_deadline:
-            row = self._psql(
-                f"SELECT id || '|' || status_code || '|' || (started_at IS NOT NULL)::text "
-                f"FROM agent.runs WHERE task_id = '{cancel_task_id}' ORDER BY created_at DESC LIMIT 1;"
-            )
-            if row and "|" in row:
-                rid, rstatus, rstarted = row.split("|", 2)
-                cancel_run_id = rid.strip()
-                if rstatus.strip() == "RUNNING" or rstarted.strip() == "true":
+            t_code, _, t_body = _http_request(f"{self.base_url}/v1/tasks/{cancel_task_id}", headers=auth_headers)
+            if t_code == 200:
+                tdata = json.loads(t_body.decode("utf-8"))
+                run_obj = tdata.get("run") or {}
+                if run_obj.get("id"):
+                    cancel_run_id = str(run_obj["id"])
+                pre_revoke_status = str(run_obj.get("state") or "")
+                if pre_revoke_status == "RUNNING":
                     break
-            time.sleep(0.25)
-        if not cancel_run_id:
-            raise RuntimeError(f"pre-revocation task {cancel_task_id} did not produce a run in agent.runs")
+                if pre_revoke_status in ("SUCCEEDED", "FAILED", "CANCELLED"):
+                    break
+            time.sleep(0.1)
+        pre_revoke_wait_s = round(time.monotonic() - t_submit, 3)
+        if not cancel_run_id or pre_revoke_status != "RUNNING":
+            e2e_tail = self._dc(
+                "exec",
+                "-T",
+                "e2e-world",
+                "tail",
+                "-n",
+                "5",
+                "/tmp/e2e-world-requests.jsonl",  # noqa: S108
+                timeout_s=10,
+            ).stdout.strip()
+            raise RuntimeError(
+                f"pre-revocation task {cancel_task_id} (run {cancel_run_id}) was not RUNNING before revocation "
+                f"(status={pre_revoke_status!r}, wait={pre_revoke_wait_s}s, e2e_tail={e2e_tail!r})"
+            )
 
         # 2. Immediately atomically write a signed REVOKED attestation to attestation/isolation.json WITHOUT restarting services.
+        next_rev_gen = max(3, int(existing_att.get("attestationGeneration") or 0) + 1)
         revoked_rec = docker_attestation.build_revoked_attestation(
             "MANUAL_OPERATOR_REVOCATION",
             failures=("r3_live_revocation_e2e_test",),
@@ -1772,7 +1791,7 @@ class ProdComposeE2EHarness:
             signing_key=signing_key,
             verifier="r3:live-revocation-e2e",
             diagnostic_summary="R3 live revocation and fail-closed recovery E2E check",
-            attestation_generation=3,
+            attestation_generation=next_rev_gen,
             deployment_generation=1,
         )
         t_revoke = time.monotonic()
@@ -1882,9 +1901,22 @@ class ProdComposeE2EHarness:
                     break
             time.sleep(0.5)
         if cancel_elapsed_s is None or cancelled_run_status == "SUCCEEDED":
+            e2e_tail = self._dc(
+                "exec",
+                "-T",
+                "e2e-world",
+                "tail",
+                "-n",
+                "5",
+                "/tmp/e2e-world-requests.jsonl",  # noqa: S108
+                timeout_s=10,
+            ).stdout.strip()
+            rt_logs = self._dc("logs", "--tail", "15", "runtime", timeout_s=10).stdout.strip()
             raise RuntimeError(
                 f"running agent task {cancel_task_id} (run {cancel_run_id}) was NOT safely cancelled on revocation: "
-                f"status={cancelled_run_status!r}, audit={revocation_audit_code!r}"
+                f"status={cancelled_run_status!r}, audit={revocation_audit_code!r}, "
+                f"pre_revoke={pre_revoke_status!r}@{pre_revoke_wait_s}s, "
+                f"e2e_tail={e2e_tail!r}, runtime_tail={rt_logs[-600:]!r}"
             )
 
         # 8. Verify Sandbox / Browser stop & resource reclamation inside `cell`.

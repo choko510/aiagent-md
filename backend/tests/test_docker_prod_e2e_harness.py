@@ -750,6 +750,12 @@ def test_step_20_live_revocation_and_recovery_report_contract(tmp_path: Path, mo
                 assert root_iso.exists()
                 return 503, {}, json.dumps({"code": "ATTESTATION_REQUIRED"}).encode("utf-8")
             return 201, {}, json.dumps({"taskId": "01950000-0000-7000-8000-000000000030"}).encode("utf-8")
+        if method == "GET" and url.endswith("/v1/tasks/01950000-0000-7000-8000-000000000020"):
+            return (
+                200,
+                {},
+                json.dumps({"run": {"id": "01950000-0000-7000-8000-000000000021", "state": "RUNNING"}}).encode("utf-8"),
+            )
         return 200, {}, b"{}"
 
     monkeypatch.setattr(e2e_mod, "_http_request", _fake_http)
