@@ -15,9 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-_DOCKER_REQUIRED_CMDS = frozenset(
-    {"bootstrap", "start", "stop", "restart", "logs", "docker-attest", "attest-renew"}
-)
+_DOCKER_REQUIRED_CMDS = frozenset({"bootstrap", "start", "stop", "restart", "logs", "docker-attest", "attest-renew"})
 
 
 def _repo_root() -> Path:
@@ -62,10 +60,8 @@ def main(argv: list[str] | None = None) -> int:
                 if (p / "src").is_dir()
             ]
             existing_pp = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = os.pathsep.join(
-                pkg_paths + ([existing_pp] if existing_pp else [])
-            )
-            proc = subprocess.run(
+            env["PYTHONPATH"] = os.pathsep.join(pkg_paths + ([existing_pp] if existing_pp else []))
+            proc = subprocess.run(  # noqa: S603
                 [str(vpy), "-m", "aiagent_core.ops", "--repo-root", str(root), *args],
                 env=env,
                 check=False,

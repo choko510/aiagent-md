@@ -107,6 +107,9 @@ if [ -d "$COMPOSE_DIR/isolation.json" ]; then
   echo "[aiagent-install] ERROR: $COMPOSE_DIR/isolation.json is a directory. Remove it and re-run." >&2
   exit 1
 fi
+if [ "$DRY_RUN" != "1" ]; then
+  mkdir -p "$COMPOSE_DIR/attestation"
+fi
 
 # 2. SECRETS_READY (unified non-root-safe & upgrade-safe; avoids sudo/non-root mismatch with cold_bootstrap)
 if [ "$DRY_RUN" = "1" ]; then

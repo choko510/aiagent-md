@@ -36,7 +36,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -756,11 +755,15 @@ def aggregate_profile_report(
         "profile": profile,
         "project": project,
         "composeFiles": compose_files,
-        "startupReadyzSeconds": round(startup_readyz_seconds, 4) if startup_readyz_seconds is not None else NOT_VERIFIED,
+        "startupReadyzSeconds": round(startup_readyz_seconds, 4)
+        if startup_readyz_seconds is not None
+        else NOT_VERIFIED,
         "dockerDaemonMemoryBytes": docker_daemon_rss_bytes,
         "idleBaseline": idle_baseline,
         "activeWorkload": active_workload,
-        "continuousPeakSampling": continuous_peaks if continuous_peaks is not None else aggregate_continuous_samples([]),
+        "continuousPeakSampling": continuous_peaks
+        if continuous_peaks is not None
+        else aggregate_continuous_samples([]),
         "workloadPhases": workload_phases if workload_phases is not None else {"status": NOT_VERIFIED},
         "workloadMetrics": {
             "taskSuccessRate": task_success_rate,
@@ -1270,7 +1273,7 @@ def _run_sandbox_workload(compose_files: list[Path], project: str) -> tuple[dict
         "inner = (\n"
         "  'import json, os, pathlib, socket\\n'\n"
         "  'p = pathlib.Path(\"bench_probe.tmp\")\\n'\n"
-        "  'p.write_text(\"r2-06\", encoding=\"utf-8\")\\n'\n"
+        '  \'p.write_text("r2-06", encoding="utf-8")\\n\'\n'
         "  'val = p.read_text(encoding=\"utf-8\")\\n'\n"
         "  'p.unlink()\\n'\n"
         "  'net_blocked = False\\n'\n"
@@ -1603,6 +1606,7 @@ def _run_active_workload(
 def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: str) -> None:
     """Perform non-circular cold bootstrap isolation attestation before production `compose up`."""
     compose_dir = compose_files[0].resolve().parent
+    (compose_dir / "attestation").mkdir(parents=True, exist_ok=True)
     iso_path = compose_dir / "isolation.json"
     key_path = compose_dir / "secrets" / "attestation_hmac_key"
     if not key_path.exists():
@@ -1688,6 +1692,7 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         containers=containers,
         internal_networks=internal_nets,
         compose_files=tuple(compose_files),
+        run_live_rpc_probe=False,
     )
     att = docker_attestation.evaluate_container_posture(
         containers,
@@ -1698,15 +1703,69 @@ def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: st
         cgroup_enforced=probes["cgroup_enforced"],
         workspace_isolated=probes["workspace_isolated"],
         verifier="r2-06:bench-bootstrap",
+        compose_project=project,
+        attestation_phase=docker_attestation.AttestationPhase.BOOTSTRAP_PROBE.value,
+        probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
     )
-    use_sudo = os.name == "posix" and os.geteuid() != 0 and shutil.which("sudo") is not None
-    if use_sudo:
-        raw_hex = _run_cmd(["sudo", "cat", str(key_path)], timeout=15.0).stdout.strip()
-    else:
+    try:
         raw_hex = key_path.read_text(encoding="utf-8").strip()
-    signed_att = docker_attestation.sign_docker_attestation(att, bytes.fromhex(raw_hex))
-    iso_path.write_text(json.dumps(signed_att, indent=2) + "\n", encoding="utf-8")
+    except PermissionError:
+        raw_hex = _run_cmd(["sudo", "cat", str(key_path)], timeout=15.0).stdout.strip()
+    hmac_key = bytes.fromhex(raw_hex)
+    signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
+    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
+    if not ok:
+        raise RuntimeError(f"bench bootstrap attestation invalid: {', '.join(failures)}")
     os.chmod(iso_path, 0o644)
+
+
+def _upgrade_full_runtime_attestation(compose_files: list[Path], project: str) -> None:
+    """Upgrade bootstrap attestation to FULL_RUNTIME_VERIFIED once all containers are running."""
+    compose_dir = compose_files[0].resolve().parent
+    iso_path = compose_dir / "isolation.json"
+    key_path = compose_dir / "secrets" / "attestation_hmac_key"
+    if not key_path.exists():
+        return
+    pkg_dir = _REPO_ROOT / "backend" / "packages"
+    for p in sorted(pkg_dir.iterdir()):
+        src = p / "src"
+        if src.is_dir() and str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+    from aiagent_core import docker_attestation
+
+    containers, internal_nets = docker_attestation.inspect_running_compose_project(
+        project,
+        compose_files=tuple(compose_files),
+    )
+    probes = docker_attestation.probe_live_compose_isolation(
+        project,
+        containers=containers,
+        internal_networks=internal_nets,
+        compose_files=tuple(compose_files),
+        run_live_rpc_probe=True,
+    )
+    att = docker_attestation.evaluate_container_posture(
+        containers,
+        internal_networks=internal_nets,
+        direct_egress_blocked=probes["direct_egress_blocked"],
+        rpc_authenticated=probes["rpc_authenticated"],
+        landlock_enforced=probes["landlock_enforced"],
+        cgroup_enforced=probes["cgroup_enforced"],
+        workspace_isolated=probes["workspace_isolated"],
+        verifier="r2-06:bench-full-runtime",
+        compose_project=project,
+        attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+        probe_details=probes.get("details") if isinstance(probes.get("details"), dict) else None,
+    )
+    try:
+        raw_hex = key_path.read_text(encoding="utf-8").strip()
+    except PermissionError:
+        raw_hex = _run_cmd(["sudo", "cat", str(key_path)], timeout=15.0).stdout.strip()
+    hmac_key = bytes.fromhex(raw_hex)
+    signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
+    ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
+    if not ok:
+        raise RuntimeError(f"bench full-runtime attestation invalid: {', '.join(failures)}")
 
 
 def benchmark_profile(
@@ -1750,6 +1809,7 @@ def benchmark_profile(
             raise RuntimeError(
                 f"docker compose up failed for {profile}: {up_res.stderr.strip()}\n{logs.stdout[-3000:]}"
             )
+        _upgrade_full_runtime_attestation(compose_files, project)
     try:
         startup_s = _wait_for_readyz(api_base_url, timeout_s=180.0)
         idle_baseline = _collect_phase_snapshot(
@@ -1924,9 +1984,7 @@ def benchmark_profile(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Real Full-Stack Docker Compose Resource Benchmark Runner (R2-06)"
-    )
+    parser = argparse.ArgumentParser(description="Real Full-Stack Docker Compose Resource Benchmark Runner (R2-06)")
     parser.add_argument(
         "--profiles",
         default="core-2g",

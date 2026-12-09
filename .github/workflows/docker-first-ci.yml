@@ -106,6 +106,7 @@ jobs:
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
           cp deploy/compose/egress.json.example deploy/compose/egress.json
+          mkdir -p deploy/compose/attestation
           touch deploy/compose/isolation.json
       - name: Validate Compose profiles (Production, Core 2G, Standard 4G, Expanded 8G, Legacy KVM, Dev, Prod-E2E)
         working-directory: deploy/compose
@@ -165,6 +166,7 @@ jobs:
           sudo sh deploy/scripts/gen-secrets.sh
           sudo sh -c "printf '%s' 'sk-ant-bench-local-only-00000000000000000000000000000000' > deploy/compose/secrets/anthropic_api_key && chown 0:10001 deploy/compose/secrets/anthropic_api_key && chmod 0440 deploy/compose/secrets/anthropic_api_key"
           cp -n deploy/compose/egress.json.example deploy/compose/egress.json || true
+          mkdir -p deploy/compose/attestation
           printf '{}\n' > deploy/compose/isolation.json
           chmod 644 deploy/compose/isolation.json
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent backend/.venv/bin/python backend/tools/docker_compose_bench.py \

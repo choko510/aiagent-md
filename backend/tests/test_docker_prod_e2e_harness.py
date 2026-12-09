@@ -536,9 +536,7 @@ def test_r2_05_installer_manifest_and_invariants(tmp_path: Path) -> None:
         installer_mod.verify_secret_hashes_unchanged(h1, h3)
 
 
-def test_r2_05_installer_harness_run_all_success_and_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r2_05_installer_harness_run_all_success_and_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT, project="aiagent-r2inst-ok")
     harness_fail = installer_mod.UserFacingInstallerE2EHarness(repo_root=REPO_ROOT, project="aiagent-r2inst-fail")
     for _, _, fn in harness._step_dispatch():

@@ -2176,6 +2176,7 @@ def cold_bootstrap(
     # 4. ISOLATION_PROBE_RUNNING (probe-only: start ONLY cell + networks, NEVER control APIs)
     transition("ISOLATION_PROBE_RUNNING", {"mode": mode, "phase": "bootstrap-probe"})
     if mode == "docker":
+        (paths.compose_file.parent / "attestation").mkdir(parents=True, exist_ok=True)
         probe_up = builder.compose("up", "-d", "--no-deps", "cell")
         up_res = exec_cmd(probe_up, eff_env, 120)
         if up_res.returncode != 0:

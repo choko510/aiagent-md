@@ -1637,6 +1637,15 @@ def _atomic_write_json(target: Path, payload_obj: Mapping[str, Any]) -> None:
         raise
 
 
+def _mirror_attestation_target(target: Path) -> Path | None:
+    """Return the paired directory-mount or legacy attestation path so atomic os.replace() is visible in containers."""
+    if target.name != "isolation.json":
+        return None
+    if target.parent.name == "attestation":
+        return target.parent.parent / "isolation.json"
+    return target.parent / "attestation" / "isolation.json"
+
+
 def write_attestation_atomically(
     target: Path,
     att: dict[str, Any],
@@ -1651,6 +1660,12 @@ def write_attestation_atomically(
     if not ok:
         return False, failures
     _atomic_write_json(target, att)
+    mirror = _mirror_attestation_target(target)
+    if mirror is not None and not mirror.is_dir():
+        try:
+            _atomic_write_json(mirror, att)
+        except OSError:
+            pass
     return True, ()
 
 
@@ -1700,11 +1715,17 @@ def build_revoked_attestation(
 
 
 def write_revocation_atomically(target: Path, record: Mapping[str, Any]) -> bool:
-    """Atomically write a revocation record to `target`."""
+    """Atomically write a revocation record to `target` (and paired directory-mount mirror)."""
     if target.is_dir():
         return False
     try:
         _atomic_write_json(target, record)
+        mirror = _mirror_attestation_target(target)
+        if mirror is not None and not mirror.is_dir():
+            try:
+                _atomic_write_json(mirror, record)
+            except OSError:
+                pass
         return True
     except OSError:
         return False
