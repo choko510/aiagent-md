@@ -117,7 +117,11 @@ def test_bind_request_requires_workspace_and_payload_and_hashes_payload() -> Non
     with pytest.raises(ExecutorFailed, match="NATIVE_WORKSPACE_SCOPE_REQUIRED"):
         executor.bind_request(
             "device_inspect_readonly",
-            {"deviceId": dev_id, "operation": "native_read_file", "nativePayload": {"op": "read_file", "path": "a.txt"}},
+            {
+                "deviceId": dev_id,
+                "operation": "native_read_file",
+                "nativePayload": {"op": "read_file", "path": "a.txt"},
+            },
             claim=claim,
         )
 
