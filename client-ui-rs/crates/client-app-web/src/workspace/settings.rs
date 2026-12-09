@@ -1,0 +1,131 @@
+//! Settings & System Status view renderer + parsers (`GET /v1/system/status`,
+//! `GET /v1/step4/capabilities`).
+
+use client_core::{CapabilityBadge, ProductWorkspaceState};
+use client_view_model::escape_html;
+
+#[must_use]
+pub fn render_settings_tab_html(
+    ws_name: &str,
+    session_epoch: u64,
+    revocation_epoch: u64,
+    theme_label: &str,
+    ws: &ProductWorkspaceState,
+) -> String {
+    let schema = ws
+        .system_status
+        .schema_version
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let db_badge = if ws.system_status.db_connected {
+        "Connected"
+    } else {
+        "Unknown / Offline"
+    };
+    let gw_badge = if ws.system_status.gateway_connected {
+        "Connected"
+    } else {
+        "Standby"
+    };
+    let dispatch_badge = if ws.system_status.dispatch_paused {
+        "PAUSED"
+    } else {
+        "ACTIVE"
+    };
+    let pressure = if ws.system_status.memory_pressure.is_empty() {
+        "normal"
+    } else {
+        ws.system_status.memory_pressure.as_str()
+    };
+
+    let mut hints_html = String::new();
+    for hint in &ws.system_status.recovery_hints {
+        hints_html.push_str(&format!("<li>{}</li>", escape_html(hint)));
+    }
+    let hints_section = if hints_html.is_empty() {
+        String::new()
+    } else {
+        format!("<h3>Recovery Hints</h3><ul class=\"v8-hint-list\">{hints_html}</ul>")
+    };
+
+    let mut caps_html = String::new();
+    if ws.capabilities.is_empty() {
+        caps_html.push_str(
+            "<li class=\"v8-muted\">能力情報を未取得です。「システム状態を再読込」を押してください。</li>",
+        );
+    } else {
+        for cap in &ws.capabilities {
+            caps_html.push_str(&format!(
+                "<li data-capability=\"{}\"><strong>{}</strong>: <span>{}</span> ({})</li>",
+                escape_html(&cap.name),
+                escape_html(&cap.name),
+                escape_html(&cap.status),
+                escape_html(&cap.detail),
+            ));
+        }
+    }
+
+    format!(
+        "<section id=\"v8-settings-view\" aria-label=\"Settings and System Status\">\
+           <div class=\"v8-toolbar\">\
+             <button type=\"button\" class=\"v8-btn\" data-workspace-refresh=\"settings\">システム状態を再読込</button>\
+             <button type=\"button\" class=\"v8-btn\" data-workspace-emergency-reset=\"1\">Safe-Start リセット (Ctrl+Alt+Shift+R)</button>\
+           </div>\
+           <dl class=\"v8-kv-list\">\
+             <dt>Workspace</dt><dd>{}</dd>\
+             <dt>Schema Version</dt><dd>{}</dd>\
+             <dt>Database / Gateway</dt><dd>{db_badge} / {gw_badge}</dd>\
+             <dt>Dispatch / Memory Pressure</dt><dd>{dispatch_badge} / {}</dd>\
+             <dt>Session / Revocation Epoch</dt><dd>{session_epoch} / {revocation_epoch}</dd>\
+             <dt>Active Theme</dt><dd>{}</dd>\
+             <dt>Safe Mode</dt><dd>{}</dd>\
+             <dt>Quarantined Releases</dt><dd>{}</dd>\
+           </dl>\
+           {hints_section}\
+           <h3>Capabilities</h3>\
+           <ul class=\"v8-cap-list\">{caps_html}</ul>\
+           <p class=\"v8-muted\">秘密情報（APIキー・トークン・パスワード）はブラウザへ表示・永続化しません。</p>\
+         </section>",
+        escape_html(ws_name),
+        escape_html(&schema),
+        escape_html(pressure),
+        escape_html(theme_label),
+        if ws.safe_start.safe_mode { "ON" } else { "OFF" },
+        ws.safe_start.quarantined_ids.len(),
+    )
+}
+
+#[must_use]
+pub fn parse_capabilities_json(raw: &str) -> Vec<CapabilityBadge> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(obj) = val
+        .get("capabilities")
+        .and_then(|v| v.as_object())
+        .or_else(|| val.as_object())
+    else {
+        return Vec::new();
+    };
+    obj.iter()
+        .take(64)
+        .map(|(k, v)| {
+            let enabled = v
+                .as_bool()
+                .or_else(|| v.get("enabled").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            let status = if enabled { "ON" } else { "OFF" }.to_owned();
+            let detail = v
+                .get("detail")
+                .or_else(|| v.get("mode"))
+                .and_then(|s| s.as_str())
+                .unwrap_or(if enabled { "available" } else { "disabled" })
+                .to_owned();
+            CapabilityBadge {
+                name: k.clone(),
+                status,
+                detail,
+            }
+        })
+        .collect()
+}

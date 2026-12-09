@@ -14,6 +14,7 @@ pub mod browser_adapter;
 pub mod browser_executor;
 pub mod cui_t18_guard;
 pub mod dom_patch;
+pub mod workspace;
 pub mod workspace_hub;
 
 use crate::browser_adapter::{
@@ -2951,7 +2952,10 @@ mod wasm_entry {
         if let Some(tab_str) = btn.get_attribute("data-workspace-tab") {
             if let Some(tab) = client_core::WorkspaceTab::parse(&tab_str) {
                 CONTROLLER.with(|c| {
-                    c.borrow_mut().state.workspace.active_tab = tab;
+                    let mut ctrl = c.borrow_mut();
+                    ctrl.state.workspace.active_tab = tab;
+                    ctrl.state.workspace.bump_request_generation();
+                    ctrl.state.workspace.pending_confirmation = None;
                 });
                 patch_dom();
                 match tab {
@@ -2975,7 +2979,10 @@ mod wasm_entry {
         if let Some(sub_str) = btn.get_attribute("data-console-subtab") {
             if let Some(sub) = client_core::ConsoleSubTab::parse(&sub_str) {
                 CONTROLLER.with(|c| {
-                    c.borrow_mut().state.workspace.active_console_sub_tab = sub;
+                    let mut ctrl = c.borrow_mut();
+                    ctrl.state.workspace.active_console_sub_tab = sub;
+                    ctrl.state.workspace.bump_request_generation();
+                    ctrl.state.workspace.pending_confirmation = None;
                 });
                 patch_dom();
                 wasm_net::spawn_refresh_console_subtab(with_controller, patch_dom);
@@ -3025,6 +3032,107 @@ mod wasm_entry {
         }
         if btn.get_attribute("data-console-device-estop").is_some() {
             wasm_net::spawn_device_emergency_stop(with_controller, patch_dom);
+            return;
+        }
+        if btn.get_attribute("data-ws-confirm-cancel").is_some() {
+            CONTROLLER.with(|c| {
+                c.borrow_mut().state.workspace.pending_confirmation = None;
+            });
+            patch_dom();
+            return;
+        }
+        if btn.get_attribute("data-ws-confirm-execute").is_some() {
+            let pending = CONTROLLER.with(|c| c.borrow_mut().state.workspace.pending_confirmation.take());
+            patch_dom();
+            if let Some(conf) = pending {
+                wasm_net::spawn_workspace_action(
+                    conf.action_kind,
+                    conf.target_id,
+                    None,
+                    Some(conf.payload_json),
+                    with_controller,
+                    patch_dom,
+                );
+            }
+            return;
+        }
+        if let Some(kind) = btn.get_attribute("data-ws-confirm-kind")
+            && let Some(target_id) = btn.get_attribute("data-target-id")
+        {
+            let title = btn
+                .get_attribute("data-confirm-title")
+                .unwrap_or_else(|| "操作の確認".to_owned());
+            let detail = btn
+                .get_attribute("data-confirm-detail")
+                .unwrap_or_else(|| format!("{kind} ({target_id}) を実行しますか？"));
+            let extra = btn.get_attribute("data-extra");
+            let payload_json = extra
+                .map(|v| serde_json::json!({ "version": v }).to_string())
+                .unwrap_or_else(|| "{}".to_owned());
+            CONTROLLER.with(|c| {
+                c.borrow_mut().state.workspace.pending_confirmation =
+                    Some(client_core::product_workspace::PendingWorkspaceConfirmation {
+                        action_kind: kind,
+                        target_id,
+                        title,
+                        detail,
+                        payload_json,
+                    });
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(action) = btn.get_attribute("data-ws-action")
+            && let Some(target_id) = btn.get_attribute("data-target-id")
+        {
+            if action == "mkt_close_detail" {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().state.workspace.selected_marketplace_detail = None;
+                });
+                patch_dom();
+                return;
+            }
+            if action == "mcp_select_cred" {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().state.workspace.selected_mcp_id = Some(target_id);
+                });
+                patch_dom();
+                return;
+            }
+            let extra = btn
+                .get_attribute("data-extra")
+                .or_else(|| btn.get_attribute("data-approval-id"));
+            let payload_json = if action == "task_approval_decide" {
+                let decision = extra.as_deref().unwrap_or("deny");
+                let sha = btn.get_attribute("data-sha").unwrap_or_default();
+                let rec_ver = btn
+                    .get_attribute("data-rec-ver")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(1);
+                let goal_rev = btn
+                    .get_attribute("data-goal-rev")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(1);
+                Some(
+                    serde_json::json!({
+                        "decision": decision,
+                        "request_sha256": sha,
+                        "expected_record_version": rec_ver,
+                        "expected_goal_revision": goal_rev,
+                    })
+                    .to_string(),
+                )
+            } else {
+                None
+            };
+            wasm_net::spawn_workspace_action(
+                action,
+                target_id,
+                extra,
+                payload_json,
+                with_controller,
+                patch_dom,
+            );
             return;
         }
         if btn.get_attribute("data-studio-rollback").is_some() {
@@ -3237,16 +3345,572 @@ mod wasm_entry {
             }
             return;
         }
-        if id == "v8-console-create-task-form" {
+        let read_input = |doc: &web_sys::Document, el_id: &str| -> String {
+            doc.get_element_by_id(el_id)
+                .and_then(|el| js_sys::Reflect::get(&el, &JsValue::from_str("value")).ok())
+                .and_then(|v| v.as_string())
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let clear_input = |doc: &web_sys::Document, el_id: &str| {
+            if let Some(el) = doc.get_element_by_id(el_id)
+                && let Ok(inp) = el.dyn_into::<HtmlInputElement>()
+            {
+                inp.set_value("");
+            }
+        };
+        if id == "v8-mkt-search-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let q = read_input(&doc, "v8-mkt-query");
+                let source = read_input(&doc, "v8-mkt-source");
+                let kind = read_input(&doc, "v8-mkt-kind");
+                wasm_net::spawn_marketplace_search(q, source, kind, with_controller, patch_dom);
+            }
+            return;
+        }
+        if id == "v8-skill-stage-github-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let url = read_input(&doc, "v8-skill-github-url");
+                let git_ref = read_input(&doc, "v8-skill-github-ref");
+                clear_input(&doc, "v8-skill-github-url");
+                clear_input(&doc, "v8-skill-github-ref");
+                if !url.is_empty() {
+                    let body = serde_json::json!({
+                        "source_type": "github",
+                        "repository_url": url,
+                        "ref": if git_ref.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(git_ref) }
+                    }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "github".to_owned(),
+                        "/v1/extensions/skills/ingest-source".to_owned(),
+                        body,
+                        "skill_job",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-skill-stage-clawhub-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let slug = read_input(&doc, "v8-skill-clawhub-slug");
+                let ver = read_input(&doc, "v8-skill-clawhub-ver");
+                clear_input(&doc, "v8-skill-clawhub-slug");
+                clear_input(&doc, "v8-skill-clawhub-ver");
+                if !slug.is_empty() {
+                    let body = serde_json::json!({
+                        "source_type": "clawhub",
+                        "slug": slug,
+                        "version": if ver.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(ver) }
+                    }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "clawhub".to_owned(),
+                        "/v1/extensions/skills/ingest-source".to_owned(),
+                        body,
+                        "skill_job",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-skill-stage-zip-form" {
             ev.prevent_default();
             if let Some(doc) = web_sys::window().and_then(|w| w.document())
-                && let Some(input_el) = doc.get_element_by_id("v8-console-task-goal")
-                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+                && let Some(el) = doc.get_element_by_id("v8-skill-zip-file")
+                && let Ok(input) = el.dyn_into::<HtmlInputElement>()
+                && let Some(files) = input.files()
+                && let Some(file) = files.get(0)
             {
-                let goal = input.value().trim().to_owned();
-                input.set_value("");
+                let fname = file.name();
+                let size = file.size() as u64;
+                let body = serde_json::json!({
+                    "filename": fname,
+                    "size_bytes": size,
+                    "source_type": "zip"
+                }).to_string();
+                wasm_net::spawn_workspace_json_post(
+                    "zip".to_owned(),
+                    "/v1/extensions/skills/ingest".to_owned(),
+                    body,
+                    "skill_job",
+                    with_controller,
+                    patch_dom,
+                );
+            }
+            return;
+        }
+        if id == "v8-mcp-discover-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let url = read_input(&doc, "v8-mcp-discover-url");
+                if !url.is_empty() {
+                    let body = serde_json::json!({ "endpoint": url }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "mcp_discover".to_owned(),
+                        "/v1/mcp/providers/discover".to_owned(),
+                        body,
+                        "mcp_discover",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-mcp-register-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let name = read_input(&doc, "v8-mcp-reg-name");
+                let url = read_input(&doc, "v8-mcp-reg-url");
+                let transport = read_input(&doc, "v8-mcp-reg-transport");
+                clear_input(&doc, "v8-mcp-reg-name");
+                clear_input(&doc, "v8-mcp-reg-url");
+                if !name.is_empty() && !url.is_empty() {
+                    let body = serde_json::json!({
+                        "name": name,
+                        "endpoint": url,
+                        "transport": if transport.is_empty() { "streamable_http" } else { &transport }
+                    }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "mcp_register".to_owned(),
+                        client_transport::routes::ROUTE_MCP_PROVIDERS.to_owned(),
+                        body,
+                        "marketplace",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-mcp-cred-form" {
+            ev.prevent_default();
+            if let Some(pid) = target.get_attribute("data-mcp-id")
+                && client_transport::routes::validate_segment(&pid).is_ok()
+                && let Some(doc) = web_sys::window().and_then(|w| w.document())
+            {
+                let key = read_input(&doc, "v8-mcp-cred-key");
+                let secret = read_input(&doc, "v8-mcp-cred-secret");
+                // Immediately clear secret input from DOM
+                clear_input(&doc, "v8-mcp-cred-secret");
+                if !key.is_empty() && !secret.is_empty() {
+                    let body = serde_json::json!({ "key": key, "value": secret }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "mcp_credentials".to_owned(),
+                        client_transport::routes::route_mcp_provider_action(&pid, "credentials"),
+                        body,
+                        "marketplace",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-console-task-filter-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let q = read_input(&doc, "v8-console-task-search");
+                let st = read_input(&doc, "v8-console-task-status");
+                CONTROLLER.with(|c| {
+                    let mut ctrl = c.borrow_mut();
+                    ctrl.state.workspace.console_tasks_query = q;
+                    ctrl.state.workspace.console_tasks_status_filter = st;
+                    ctrl.state.workspace.bump_request_generation();
+                });
+                wasm_net::spawn_refresh_console_subtab(with_controller, patch_dom);
+            }
+            return;
+        }
+        if id == "v8-console-steer-task-form" {
+            ev.prevent_default();
+            if let Some(tid) = target.get_attribute("data-task-id")
+                && client_transport::routes::validate_segment(&tid).is_ok()
+                && let Some(doc) = web_sys::window().and_then(|w| w.document())
+            {
+                let msg = read_input(&doc, "v8-console-steer-input");
+                clear_input(&doc, "v8-console-steer-input");
+                if !msg.is_empty() {
+                    let body = serde_json::json!({ "instruction": msg, "goal": msg }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "task_steer".to_owned(),
+                        client_transport::routes::route_task_steer(&tid),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-memory-consent-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let recipient = read_input(&doc, "v8-memory-consent-recipient");
+                clear_input(&doc, "v8-memory-consent-recipient");
+                if client_transport::routes::validate_segment(&recipient).is_ok() {
+                    let body = serde_json::json!({ "granted": true, "scope": recipient }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "memory_consent".to_owned(),
+                        format!("{}/{recipient}", client_transport::routes::ROUTE_MEMORY_CONSENTS),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-memory-create-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let tid = read_input(&doc, "v8-memory-task-id");
+                let key = read_input(&doc, "v8-memory-key");
+                let val = read_input(&doc, "v8-memory-value");
+                clear_input(&doc, "v8-memory-key");
+                clear_input(&doc, "v8-memory-value");
+                if client_transport::routes::validate_segment(&tid).is_ok()
+                    && !key.is_empty()
+                    && !val.is_empty()
+                {
+                    let body = serde_json::json!({ "key": key, "value": val, "content": val }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "memory_create".to_owned(),
+                        client_transport::routes::route_task_memory(&tid),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-campaign-create-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let name = read_input(&doc, "v8-campaign-name");
+                let goal = read_input(&doc, "v8-campaign-goal");
+                clear_input(&doc, "v8-campaign-name");
+                clear_input(&doc, "v8-campaign-goal");
+                if !name.is_empty() && !goal.is_empty() {
+                    let body = serde_json::json!({ "name": name, "goal": goal }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "campaign_create".to_owned(),
+                        client_transport::routes::ROUTE_CAMPAIGNS.to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-notify-binding-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let channel = read_input(&doc, "v8-notify-channel");
+                let target_val = read_input(&doc, "v8-notify-target");
+                clear_input(&doc, "v8-notify-target");
+                if !target_val.is_empty() {
+                    let body = serde_json::json!({
+                        "channel_type": if channel.is_empty() { "webhook" } else { &channel },
+                        "target": target_val
+                    }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "notify_binding".to_owned(),
+                        client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS.to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-device-pair-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let name = read_input(&doc, "v8-device-name");
+                clear_input(&doc, "v8-device-name");
+                if !name.is_empty() {
+                    let body = serde_json::json!({ "name": name }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "device_pair".to_owned(),
+                        "/v1/devices/pair/start".to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-extraction-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let url = read_input(&doc, "v8-extraction-url");
+                clear_input(&doc, "v8-extraction-url");
+                if !url.is_empty() {
+                    let body = serde_json::json!({ "url": url }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "extraction_create".to_owned(),
+                        client_transport::routes::ROUTE_WEB_EXTRACTION_ARTIFACTS.to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-artifact-generate-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let title = read_input(&doc, "v8-artifact-title");
+                let kind = read_input(&doc, "v8-artifact-kind");
+                let prompt = read_input(&doc, "v8-artifact-prompt");
+                clear_input(&doc, "v8-artifact-title");
+                clear_input(&doc, "v8-artifact-prompt");
+                if !title.is_empty() && !prompt.is_empty() {
+                    let body = serde_json::json!({
+                        "title": title,
+                        "kind": if kind.is_empty() { "markdown" } else { &kind },
+                        "prompt": prompt
+                    }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "artifact_generate".to_owned(),
+                        client_transport::routes::ROUTE_ARTIFACTS_GENERATED.to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-artifact-revise-form" {
+            ev.prevent_default();
+            if let Some(aid) = target.get_attribute("data-artifact-id")
+                && client_transport::routes::validate_segment(&aid).is_ok()
+                && let Some(doc) = web_sys::window().and_then(|w| w.document())
+            {
+                let prompt = read_input(&doc, "v8-artifact-revise-prompt");
+                clear_input(&doc, "v8-artifact-revise-prompt");
+                if !prompt.is_empty() {
+                    let body = serde_json::json!({ "instructions": prompt, "prompt": prompt }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "artifact_revise".to_owned(),
+                        format!("{}/{aid}/revise", client_transport::routes::ROUTE_ARTIFACTS_GENERATED),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-connector-create-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let name = read_input(&doc, "v8-connector-name");
+                let url = read_input(&doc, "v8-connector-url");
+                let auth = read_input(&doc, "v8-connector-auth");
+                clear_input(&doc, "v8-connector-name");
+                clear_input(&doc, "v8-connector-url");
+                if !name.is_empty() && !url.is_empty() {
+                    let body = serde_json::json!({
+                        "name": name,
+                        "base_url": url,
+                        "auth_mode": if auth.is_empty() { "api_key" } else { &auth }
+                    }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "connector_stage".to_owned(),
+                        "/v1/connectors/manifests/stage".to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-connector-apikey-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let pid = read_input(&doc, "v8-connector-cred-id");
+                let secret = read_input(&doc, "v8-connector-cred-secret");
+                clear_input(&doc, "v8-connector-cred-secret");
+                if client_transport::routes::validate_segment(&pid).is_ok() && !secret.is_empty() {
+                    let body = serde_json::json!({ "apiKey": secret, "secret": secret }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "connector_credentials".to_owned(),
+                        format!("{}/{pid}/credentials", client_transport::routes::ROUTE_CONNECTORS),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-intelligence-analyze-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let query = read_input(&doc, "v8-intelligence-query");
+                clear_input(&doc, "v8-intelligence-query");
+                if !query.is_empty() {
+                    let body = serde_json::json!({ "query": query, "topic": query }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "intelligence_analyze".to_owned(),
+                        "/v1/intelligence/analyze".to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-intelligence-radar-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let topic = read_input(&doc, "v8-intelligence-radar-topic");
+                clear_input(&doc, "v8-intelligence-radar-topic");
+                if !topic.is_empty() {
+                    let body = serde_json::json!({ "topic": topic }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "intelligence_radar".to_owned(),
+                        "/v1/intelligence/radar/plan".to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-event-sub-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let url = read_input(&doc, "v8-event-target-url");
+                let types_raw = read_input(&doc, "v8-event-types");
+                clear_input(&doc, "v8-event-target-url");
+                clear_input(&doc, "v8-event-types");
+                let event_types: Vec<String> = types_raw
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !url.is_empty() && !event_types.is_empty() {
+                    let body = serde_json::json!({ "target_url": url, "event_types": event_types }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "event_sub_create".to_owned(),
+                        client_transport::routes::ROUTE_EVENTS_SUBSCRIPTIONS.to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-dev-project-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let name = read_input(&doc, "v8-dev-project-name");
+                let repo = read_input(&doc, "v8-dev-project-repo");
+                clear_input(&doc, "v8-dev-project-name");
+                clear_input(&doc, "v8-dev-project-repo");
+                if !name.is_empty() && !repo.is_empty() {
+                    let body = serde_json::json!({ "name": name, "repo_url": repo, "repository_url": repo }).to_string();
+                    wasm_net::spawn_workspace_json_post(
+                        "dev_project_create".to_owned(),
+                        client_transport::routes::ROUTE_DEVELOPMENT_PROJECTS.to_owned(),
+                        body,
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
+                }
+            }
+            return;
+        }
+        if id == "v8-multimodal-upload-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(el) = doc.get_element_by_id("v8-multimodal-file-input")
+                && let Ok(input) = el.dyn_into::<HtmlInputElement>()
+                && let Some(files) = input.files()
+                && let Some(file) = files.get(0)
+            {
+                let fname = file.name();
+                let mime = {
+                    let m = file.type_();
+                    if m.is_empty() { "application/octet-stream".to_owned() } else { m }
+                };
+                let size = file.size() as u64;
+                let body = serde_json::json!({
+                    "filename": fname,
+                    "mime_type": mime,
+                    "size_bytes": size,
+                }).to_string();
+                wasm_net::spawn_workspace_json_post(
+                    "multimodal_upload_init".to_owned(),
+                    client_transport::routes::ROUTE_MULTIMODAL_UPLOADS.to_owned(),
+                    body,
+                    "multimodal",
+                    with_controller,
+                    patch_dom,
+                );
+            }
+            return;
+        }
+        if id == "v8-console-create-task-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let goal = read_input(&doc, "v8-console-task-goal");
+                let profile = read_input(&doc, "v8-console-task-profile");
+                let deadline = read_input(&doc, "v8-console-task-deadline");
+                clear_input(&doc, "v8-console-task-goal");
+                clear_input(&doc, "v8-console-task-deadline");
                 if !goal.is_empty() {
-                    wasm_net::spawn_create_console_task(goal, with_controller, patch_dom);
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("goal".to_owned(), serde_json::Value::String(goal));
+                    if !profile.is_empty() {
+                        obj.insert("profile".to_owned(), serde_json::Value::String(profile));
+                    }
+                    if !deadline.is_empty() {
+                        obj.insert("deadline_at".to_owned(), serde_json::Value::String(deadline));
+                    }
+                    wasm_net::spawn_workspace_json_post(
+                        "task_create".to_owned(),
+                        client_transport::routes::ROUTE_TASKS.to_owned(),
+                        serde_json::Value::Object(obj).to_string(),
+                        "console",
+                        with_controller,
+                        patch_dom,
+                    );
                 }
             }
             return;

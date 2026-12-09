@@ -4417,26 +4417,72 @@ pub mod wasm_net {
                 sub = c.state.workspace.active_console_sub_tab;
                 epoch = c.state.session.scope.session_epoch;
             });
-            let route = crate::workspace_hub::console_subtab_route(sub);
+            let mut req_gen = 0u64;
+            let mut task_q = String::new();
+            let mut task_st = String::new();
+            with_ctrl(&mut |c| {
+                req_gen = c.state.workspace.active_request_generation;
+                task_q = c.state.workspace.console_tasks_query.clone();
+                task_st = c.state.workspace.console_tasks_status_filter.clone();
+            });
+            let base_route = crate::workspace_hub::console_subtab_route(sub);
+            let route = if sub == client_core::ConsoleSubTab::Tasks && (!task_q.is_empty() || !task_st.is_empty()) {
+                let mut qs = Vec::new();
+                if !task_q.is_empty() {
+                    qs.push(format!("q={}", js_sys::encode_uri_component(&task_q)));
+                }
+                if !task_st.is_empty() {
+                    qs.push(format!("state={}", js_sys::encode_uri_component(&task_st)));
+                }
+                format!("{base_route}?{}", qs.join("&"))
+            } else {
+                base_route.to_owned()
+            };
             if let Ok(req) =
-                build_workspace_api_request(&origin, HttpMethod::Get, route, None, None, None)
+                build_workspace_api_request(&origin, HttpMethod::Get, &route, None, None, None)
                 && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
                 && (200..300).contains(&status)
             {
                 let raw = val.to_string();
-                if sub == client_core::ConsoleSubTab::Tasks {
-                    let tasks = crate::workspace_hub::parse_console_tasks_json(&raw);
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.active_request_generation == req_gen
+                    {
+                        crate::workspace_hub::apply_console_subtab_payload(
+                            &mut c.state.workspace,
+                            sub,
+                            &raw,
+                        );
+                    }
+                });
+            }
+            // Secondary fetches for composite console subtabs
+            let extra_routes: &[&str] = match sub {
+                client_core::ConsoleSubTab::Automation => &[
+                    client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS,
+                    client_transport::routes::ROUTE_NOTIFICATIONS_OUTBOX,
+                ],
+                client_core::ConsoleSubTab::Development => &[
+                    client_transport::routes::ROUTE_DEVELOPMENT_CYCLES,
+                ],
+                _ => &[],
+            };
+            for extra in extra_routes {
+                if let Ok(req) =
+                    build_workspace_api_request(&origin, HttpMethod::Get, extra, None, None, None)
+                    && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                    && (200..300).contains(&status)
+                {
+                    let raw = val.to_string();
                     with_ctrl(&mut |c| {
-                        if c.state.session.scope.session_epoch == epoch {
-                            c.state.workspace.console_tasks = tasks.clone();
-                        }
-                    });
-                } else {
-                    let pretty = serde_json::to_string_pretty(&val).unwrap_or(raw);
-                    let bounded: String = pretty.chars().take(4096).collect();
-                    with_ctrl(&mut |c| {
-                        if c.state.session.scope.session_epoch == epoch {
-                            c.state.workspace.console_section_summary = Some(bounded.clone());
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.active_request_generation == req_gen
+                        {
+                            crate::workspace_hub::apply_console_subtab_payload(
+                                &mut c.state.workspace,
+                                sub,
+                                &raw,
+                            );
                         }
                     });
                 }
@@ -4732,4 +4778,808 @@ pub mod wasm_net {
             patch_ui();
         });
     }
+
+    /// Executes an epoch- and generation-fenced R11 workspace mutation/read action against
+    /// canonical Backend REST APIs, updating feedback/error banners and refreshing the active view.
+    pub fn spawn_workspace_action(
+        action: String,
+        target_id: String,
+        extra: Option<String>,
+        payload_json: Option<String>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            let mut req_gen = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                req_gen = c.state.workspace.active_request_generation;
+                c.state.workspace.error_banner = None;
+            });
+
+            // Helper to validate dynamic path segment fail-closed
+            let check_seg = |s: &str| -> Result<(), &'static str> {
+                client_transport::routes::validate_segment(s).map(|_| ())
+            };
+
+            let (method, path, body_opt, post_kind): (HttpMethod, String, Option<String>, &str) =
+                match action.as_str() {
+                    // Marketplace & Skill Ingestion
+                    "mkt_detail" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            format!("{}/{target_id}", client_transport::routes::ROUTE_MARKETPLACE_CATALOG),
+                            None,
+                            "mkt_detail",
+                        )
+                    }
+                    "mkt_next_page" => (
+                        HttpMethod::Get,
+                        format!(
+                            "{}?cursor={}",
+                            client_transport::routes::ROUTE_MARKETPLACE_CATALOG,
+                            js_sys::encode_uri_component(&target_id)
+                        ),
+                        None,
+                        "mkt_catalog",
+                    ),
+                    "mkt_stage_item" => (
+                        HttpMethod::Post,
+                        "/v1/marketplace/skills/stage".to_owned(),
+                        Some(serde_json::json!({ "item_id": target_id }).to_string()),
+                        "skill_job",
+                    ),
+                    "skill_poll_job" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (HttpMethod::Get, format!("/v1/marketplace/jobs/{target_id}"), None, "skill_job")
+                    }
+                    "skill_cancel_job" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Post,
+                            format!("/v1/marketplace/jobs/{target_id}/cancel"),
+                            Some("{}".to_owned()),
+                            "skill_job",
+                        )
+                    }
+                    "skill_list_files" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            format!("/v1/extensions/skills/releases/{target_id}/files"),
+                            None,
+                            "skill_files",
+                        )
+                    }
+                    "skill_preview_file" => {
+                        let fpath = extra.as_deref().unwrap_or("");
+                        if check_seg(&target_id).is_err() || fpath.is_empty() || fpath.contains("..") {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            format!("/v1/extensions/skills/releases/{target_id}/files/{fpath}"),
+                            None,
+                            "skill_file_preview",
+                        )
+                    }
+                    "skill_approve" => (
+                        HttpMethod::Post,
+                        "/v1/extensions/skills/approvals".to_owned(),
+                        Some(serde_json::json!({ "release_id": target_id, "approved": true }).to_string()),
+                        "skill_approved",
+                    ),
+                    "skill_install_release" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let aid = extra.as_deref().unwrap_or("");
+                        (
+                            HttpMethod::Post,
+                            format!("/v1/extensions/skills/releases/{target_id}/install"),
+                            Some(serde_json::json!({ "approval_id": aid }).to_string()),
+                            "refresh_mkt",
+                        )
+                    }
+                    "skill_enable" | "skill_disable" | "skill_update" | "skill_remove" | "skill_revoke" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let sub_act = action.trim_start_matches("skill_");
+                        (
+                            HttpMethod::Post,
+                            format!("/v1/extensions/skills/installations/{target_id}/{sub_act}"),
+                            Some("{}".to_owned()),
+                            "refresh_mkt",
+                        )
+                    }
+                    "skill_history" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            format!("/v1/extensions/skills/installations/{target_id}/history"),
+                            None,
+                            "skill_history",
+                        )
+                    }
+                    "skill_rollback" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Post,
+                            format!("/v1/extensions/skills/installations/{target_id}/rollback"),
+                            Some(serde_json::json!({ "version": extra.as_deref().unwrap_or("") }).to_string()),
+                            "refresh_mkt",
+                        )
+                    }
+                    // MCP Providers
+                    "mcp_approve" | "mcp_pin" | "mcp_enable" | "mcp_disable" | "mcp_upgrade" | "mcp_revoke" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let sub_act = action.trim_start_matches("mcp_");
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_mcp_provider_action(&target_id, sub_act),
+                            Some("{}".to_owned()),
+                            "refresh_mkt",
+                        )
+                    }
+                    // Console: Tasks & Approvals
+                    "task_inspect" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (HttpMethod::Get, client_transport::routes::route_task(&target_id), None, "task_detail")
+                    }
+                    "task_approval_decide" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_approval_decision(&target_id),
+                            payload_json.or_else(|| Some("{}".to_owned())),
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Memory & Policy
+                    "memory_reindex" => (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_MEMORY_SEMANTIC_REINDEX.to_owned(),
+                        Some("{}".to_owned()),
+                        "refresh_console",
+                    ),
+                    "memory_consent_revoke" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Delete,
+                            format!("{}/{target_id}", client_transport::routes::ROUTE_MEMORY_CONSENTS),
+                            None,
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Browser Takeover
+                    "browser_takeover_start" | "browser_takeover_complete" | "browser_takeover_abort" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let sub_act = action.trim_start_matches("browser_takeover_");
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_browser_takeover(&target_id, sub_act),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Automation & Notifications
+                    "campaign_pause" | "campaign_resume" | "campaign_cancel" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let sub_act = action.trim_start_matches("campaign_");
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_campaign_action(&target_id, sub_act),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    "notify_consent" | "notify_optout" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let suffix = if action == "notify_consent" { "consent" } else { "opt-out" };
+                        (
+                            HttpMethod::Post,
+                            format!("{}/{target_id}/{suffix}", client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    "notify_delete_binding" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Delete,
+                            format!("{}/{target_id}", client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS),
+                            None,
+                            "refresh_console",
+                        )
+                    }
+                    "notify_dispatch" => (
+                        HttpMethod::Post,
+                        "/v1/notifications/dispatch".to_owned(),
+                        Some("{}".to_owned()),
+                        "refresh_console",
+                    ),
+                    // Console: Device Control
+                    "device_consent" | "device_pause" | "device_resume" | "device_revoke" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let suffix = if action == "device_consent" {
+                            "consents"
+                        } else {
+                            action.trim_start_matches("device_")
+                        };
+                        let body = if action == "device_consent" {
+                            serde_json::json!({ "granted": true, "scope": "control" }).to_string()
+                        } else {
+                            "{}".to_owned()
+                        };
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_device_action(&target_id, suffix),
+                            Some(body),
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Extraction
+                    "extraction_run" | "extraction_revoke" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let suffix = if action == "extraction_run" { "extract" } else { "revoke" };
+                        (
+                            HttpMethod::Post,
+                            format!("{}/{target_id}/{suffix}", client_transport::routes::ROUTE_WEB_EXTRACTION_ARTIFACTS),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Artifacts
+                    "artifact_preview" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            client_transport::routes::route_artifact_preview(&target_id),
+                            None,
+                            "artifact_preview",
+                        )
+                    }
+                    "artifact_delete" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Delete,
+                            format!("{}/{target_id}", client_transport::routes::ROUTE_ARTIFACTS_GENERATED),
+                            None,
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Connectors
+                    "connector_review" | "connector_activate" | "connector_publish"
+                    | "connector_enable" | "connector_disable" | "connector_test"
+                    | "connector_oauth_start" | "connector_revoke" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let suffix = if action == "connector_oauth_start" {
+                            "oauth/start"
+                        } else {
+                            action.trim_start_matches("connector_")
+                        };
+                        (
+                            HttpMethod::Post,
+                            format!("{}/{target_id}/{suffix}", client_transport::routes::ROUTE_CONNECTORS),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Intelligence
+                    "intelligence_override" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Post,
+                            format!("/v1/intelligence/mappings/{target_id}/override"),
+                            Some(serde_json::json!({ "override": true }).to_string()),
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Events & Webhooks
+                    "event_dry_run" | "event_pause" | "event_resume" | "event_rotate_secret" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let suffix = match action.as_str() {
+                            "event_dry_run" => "dry-run",
+                            "event_rotate_secret" => "rotate-secret",
+                            "event_pause" => "pause",
+                            _ => "resume",
+                        };
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_event_subscription_action(&target_id, suffix),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    "event_delete" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Delete,
+                            format!("{}/{target_id}", client_transport::routes::ROUTE_EVENTS_SUBSCRIPTIONS),
+                            None,
+                            "refresh_console",
+                        )
+                    }
+                    // Console: Development
+                    "dev_start_cycle" => (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_DEVELOPMENT_CYCLES.to_owned(),
+                        Some(serde_json::json!({ "project_id": target_id }).to_string()),
+                        "refresh_console",
+                    ),
+                    "dev_stop_cycle" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Post,
+                            format!("{}/{target_id}/stop", client_transport::routes::ROUTE_DEVELOPMENT_CYCLES),
+                            Some("{}".to_owned()),
+                            "refresh_console",
+                        )
+                    }
+                    // Multimodal actions
+                    "mm_create_job" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Post,
+                            client_transport::routes::route_multimodal_artifact_jobs(&target_id),
+                            Some("{}".to_owned()),
+                            "mm_job",
+                        )
+                    }
+                    "mm_run_job" | "mm_cancel_job" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        let path = if action == "mm_run_job" {
+                            client_transport::routes::route_multimodal_job_run(&target_id)
+                        } else {
+                            format!("/v1/multimodal/jobs/{target_id}/cancel")
+                        };
+                        (HttpMethod::Post, path, Some("{}".to_owned()), "mm_job")
+                    }
+                    "mm_load_context" => {
+                        if check_seg(&target_id).is_err() {
+                            return;
+                        }
+                        (
+                            HttpMethod::Get,
+                            client_transport::routes::route_multimodal_artifact_context(&target_id),
+                            None,
+                            "mm_context",
+                        )
+                    }
+                    "mm_handoff_task" => (
+                        HttpMethod::Post,
+                        client_transport::routes::ROUTE_TASKS.to_owned(),
+                        Some(serde_json::json!({
+                            "goal": format!("Analyze multimodal artifact {target_id}"),
+                            "artifact_ids": [target_id]
+                        }).to_string()),
+                        "refresh_console",
+                    ),
+                    _ => return,
+                };
+
+            let idem_key = if method != HttpMethod::Get {
+                Some(format!("r11-ws-{action}-{epoch}-{req_gen}"))
+            } else {
+                None
+            };
+            let Ok(req) = build_workspace_api_request(
+                &origin,
+                method,
+                &path,
+                csrf.as_deref(),
+                idem_key.as_deref(),
+                body_opt,
+            ) else {
+                return;
+            };
+
+            match execute_api_json::<serde_json::Value>(&req).await {
+                Ok((status, val_opt)) if (200..300).contains(&status) => {
+                    let raw = val_opt
+                        .as_ref()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_owned());
+                    let mut should_refresh_mkt = false;
+                    let mut should_refresh_console = false;
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch != epoch
+                            || c.state.workspace.active_request_generation != req_gen
+                        {
+                            return;
+                        }
+                        c.state.workspace.feedback_banner = Some(format!("{action} completed ({status})"));
+                        c.state.workspace.error_banner = None;
+                        match post_kind {
+                            "mkt_detail" => {
+                                c.state.workspace.selected_marketplace_detail =
+                                    crate::workspace_hub::parse_marketplace_detail_json(&raw);
+                            }
+                            "mkt_catalog" => {
+                                c.state.workspace.marketplace_items =
+                                    crate::workspace_hub::parse_marketplace_catalog_json(&raw);
+                            }
+                            "skill_job" => {
+                                c.state.workspace.active_ingest_job =
+                                    crate::workspace_hub::parse_skill_ingest_job_json(&raw, "marketplace");
+                            }
+                            "skill_files" => {
+                                c.state.workspace.staged_files =
+                                    crate::workspace_hub::parse_staged_files_json(&raw);
+                            }
+                            "skill_file_preview" => {
+                                let content = val_opt
+                                    .as_ref()
+                                    .and_then(|v| v.get("content").and_then(|s| s.as_str()))
+                                    .unwrap_or(&raw)
+                                    .chars()
+                                    .take(8192)
+                                    .collect();
+                                c.state.workspace.selected_file_preview =
+                                    Some(client_core::product_workspace::StagedFilePreview {
+                                        path: extra.clone().unwrap_or_default(),
+                                        content,
+                                        truncated: false,
+                                    });
+                            }
+                            "skill_approved" => {
+                                if let Some(ref mut job) = c.state.workspace.active_ingest_job {
+                                    job.approval_id = val_opt
+                                        .as_ref()
+                                        .and_then(|v| {
+                                            v.get("approval_id")
+                                                .or_else(|| v.get("id"))
+                                                .and_then(|s| s.as_str())
+                                        })
+                                        .map(ToOwned::to_owned);
+                                    job.status = "APPROVED".to_owned();
+                                }
+                            }
+                            "skill_history" => {
+                                c.state.workspace.selected_skill_id = Some(target_id.clone());
+                                c.state.workspace.skill_versions =
+                                    crate::workspace_hub::parse_skill_versions_json(&raw);
+                            }
+                            "task_detail" => {
+                                c.state.workspace.selected_task_id = Some(target_id.clone());
+                                c.state.workspace.selected_task_detail =
+                                    crate::workspace_hub::parse_task_detail_json(&raw);
+                            }
+                            "artifact_preview" => {
+                                let content = val_opt
+                                    .as_ref()
+                                    .and_then(|v| {
+                                        v.get("content")
+                                            .or_else(|| v.get("preview"))
+                                            .and_then(|s| s.as_str())
+                                    })
+                                    .unwrap_or(&raw)
+                                    .chars()
+                                    .take(8192)
+                                    .collect();
+                                c.state.workspace.selected_artifact_preview =
+                                    Some(client_core::product_workspace::ArtifactPreviewSnapshot {
+                                        artifact_id: target_id.clone(),
+                                        title: val_opt
+                                            .as_ref()
+                                            .and_then(|v| v.get("title").and_then(|s| s.as_str()))
+                                            .unwrap_or(&target_id)
+                                            .to_owned(),
+                                        mime_type: val_opt
+                                            .as_ref()
+                                            .and_then(|v| v.get("mime_type").and_then(|s| s.as_str()))
+                                            .unwrap_or("text/plain")
+                                            .to_owned(),
+                                        content,
+                                        version: val_opt
+                                            .as_ref()
+                                            .and_then(|v| v.get("version").and_then(|n| n.as_i64()))
+                                            .unwrap_or(1),
+                                    });
+                            }
+                            "mm_job" => {
+                                if let Some(ref v) = val_opt {
+                                    let jid = v
+                                        .get("job_id")
+                                        .or_else(|| v.get("id"))
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or(&target_id)
+                                        .to_owned();
+                                    let st = v
+                                        .get("status")
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or("QUEUED")
+                                        .to_owned();
+                                    c.state.workspace.multimodal_jobs.retain(|j| j.job_id != jid);
+                                    c.state.workspace.multimodal_jobs.push(client_core::product_workspace::MultimodalJobItem {
+                                        job_id: jid,
+                                        artifact_id: target_id.clone(),
+                                        status: st,
+                                        summary: "Parse job updated".to_owned(),
+                                    });
+                                }
+                            }
+                            "mm_context" => {
+                                if let Some(ref mut art) = c.state.workspace.multimodal_artifact
+                                    && let Some(ref v) = val_opt
+                                    && let Some(chunks) = v.get("chunks").and_then(|a| a.as_array())
+                                {
+                                    art.preview_chunks = chunks
+                                        .iter()
+                                        .take(20)
+                                        .filter_map(|c| {
+                                            c.as_str()
+                                                .or_else(|| c.get("text").and_then(|t| t.as_str()))
+                                                .map(ToOwned::to_owned)
+                                        })
+                                        .collect();
+                                    art.anchored_count = art.preview_chunks.len();
+                                    art.parse_status = "PARSED".to_owned();
+                                }
+                            }
+                            "refresh_mkt" => should_refresh_mkt = true,
+                            "refresh_console" => should_refresh_console = true,
+                            _ => {}
+                        }
+                    });
+                    if should_refresh_mkt {
+                        spawn_refresh_marketplace(with_ctrl, patch_ui);
+                    } else if should_refresh_console {
+                        spawn_refresh_console_subtab(with_ctrl, patch_ui);
+                    } else {
+                        patch_ui();
+                    }
+                }
+                Ok((status, val_opt)) => {
+                    let detail = val_opt
+                        .as_ref()
+                        .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
+                        .unwrap_or("request rejected");
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == epoch {
+                            c.state.workspace.error_banner =
+                                Some(format!("{action} failed (HTTP {status}): {detail}"));
+                        }
+                    });
+                    patch_ui();
+                }
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == epoch {
+                            c.state.workspace.error_banner = Some(format!("{action} error: {err}"));
+                        }
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    /// Executes an epoch- and generation-fenced R11 form POST/GET submission against Backend APIs.
+    pub fn spawn_workspace_json_post(
+        label: String,
+        route: String,
+        body_json: String,
+        refresh_target: &'static str,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            let mut req_gen = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                req_gen = c.state.workspace.active_request_generation;
+                c.state.workspace.error_banner = None;
+            });
+            let idem_key = format!("r11-form-{label}-{epoch}-{req_gen}");
+            let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &route,
+                csrf.as_deref(),
+                Some(&idem_key),
+                Some(body_json),
+            ) else {
+                return;
+            };
+            match execute_api_json::<serde_json::Value>(&req).await {
+                Ok((status, val_opt)) if (200..300).contains(&status) => {
+                    let raw = val_opt
+                        .as_ref()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_owned());
+                    let mut same_epoch = false;
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.active_request_generation == req_gen
+                        {
+                            same_epoch = true;
+                            c.state.workspace.feedback_banner = Some(format!("{label} succeeded ({status})"));
+                            c.state.workspace.error_banner = None;
+                            if refresh_target == "skill_job" {
+                                c.state.workspace.active_ingest_job =
+                                    crate::workspace_hub::parse_skill_ingest_job_json(&raw, &label);
+                            } else if refresh_target == "mcp_discover"
+                                && let Some(ref v) = val_opt
+                                && let Some(tools) = v.get("tools").and_then(|t| t.as_array())
+                            {
+                                c.state.workspace.mcp_discovered_tools = tools
+                                    .iter()
+                                    .take(64)
+                                    .filter_map(|t| {
+                                        t.as_str()
+                                            .or_else(|| t.get("name").and_then(|n| n.as_str()))
+                                            .map(ToOwned::to_owned)
+                                    })
+                                    .collect();
+                            }
+                        }
+                    });
+                    if same_epoch {
+                        match refresh_target {
+                            "marketplace" => spawn_refresh_marketplace(with_ctrl, patch_ui),
+                            "console" => spawn_refresh_console_subtab(with_ctrl, patch_ui),
+                            _ => patch_ui(),
+                        }
+                    }
+                }
+                Ok((status, val_opt)) => {
+                    let detail = val_opt
+                        .as_ref()
+                        .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
+                        .unwrap_or("request rejected");
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == epoch {
+                            c.state.workspace.error_banner =
+                                Some(format!("{label} failed (HTTP {status}): {detail}"));
+                        }
+                    });
+                    patch_ui();
+                }
+                Err(err) => {
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == epoch {
+                            c.state.workspace.error_banner = Some(format!("{label} error: {err}"));
+                        }
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    pub fn spawn_marketplace_search(
+        query: String,
+        source: String,
+        kind: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0u64;
+            let mut req_gen = 0u64;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+                req_gen = c.state.workspace.bump_request_generation();
+                c.state.workspace.marketplace_query = query.clone();
+                c.state.workspace.marketplace_source_filter = source.clone();
+                c.state.workspace.marketplace_kind_filter = kind.clone();
+            });
+            let mut qs = Vec::new();
+            if !query.is_empty() {
+                qs.push(format!("q={}", js_sys::encode_uri_component(&query)));
+            }
+            if !source.is_empty() {
+                qs.push(format!("source={}", js_sys::encode_uri_component(&source)));
+            }
+            if !kind.is_empty() {
+                qs.push(format!("kind={}", js_sys::encode_uri_component(&kind)));
+            }
+            let route = if qs.is_empty() {
+                client_transport::routes::ROUTE_MARKETPLACE_CATALOG.to_owned()
+            } else {
+                format!(
+                    "{}?{}",
+                    client_transport::routes::ROUTE_MARKETPLACE_CATALOG,
+                    qs.join("&")
+                )
+            };
+            if let Ok(req) =
+                build_workspace_api_request(&origin, HttpMethod::Get, &route, None, None, None)
+                && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let raw = val.to_string();
+                let items = crate::workspace_hub::parse_marketplace_catalog_json(&raw);
+                let next_cursor = val
+                    .get("next_cursor")
+                    .or_else(|| val.get("nextCursor"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let total = val
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(items.len());
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.active_request_generation == req_gen
+                    {
+                        c.state.workspace.marketplace_items = items.clone();
+                        c.state.workspace.marketplace_next_cursor = next_cursor.clone();
+                        c.state.workspace.marketplace_total = total;
+                    }
+                });
+            }
+            patch_ui();
+        });
+    }
+
 }
