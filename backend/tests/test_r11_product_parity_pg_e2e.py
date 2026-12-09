@@ -249,7 +249,9 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='console']")
-            page.wait_for_selector(f"li.v8-task-row[data-task-id='{task_id}']:has-text('R11 steer verification')", timeout=15_000)
+            page.wait_for_selector(
+                f"li.v8-task-row[data-task-id='{task_id}']:has-text('R11 steer verification')", timeout=15_000
+            )
             passed_flows.add("R11-CONSOLE-TASKS-CREATE-INSPECT-CONTROL-RELOAD")
 
             # 6. Console -> Memory & Policy: Grant Consent + Confirmation Dialog on Revoke
@@ -400,7 +402,9 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                 "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']",
                 timeout=15_000,
             )
-            page.locator("li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_remove']").click()
+            page.locator(
+                "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_remove']"
+            ).click()
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill'):has-text('removed')", timeout=15_000)
@@ -460,13 +464,17 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             assert len(page.inner_text(".v8-mm-answer").strip()) > 0
 
             # Handoff to Task (must succeed with strict TaskSubmitCommandV1, HTTP 200/201, persisted in PG15!)
-            with page.expect_response(lambda r: r.url.endswith("/v1/tasks") and r.request.method == "POST", timeout=15_000) as handoff_resp:
+            with page.expect_response(
+                lambda r: r.url.endswith("/v1/tasks") and r.request.method == "POST", timeout=15_000
+            ) as handoff_resp:
                 page.click("button[data-ws-action='mm_handoff_task']")
             assert handoff_resp.value.status in (200, 201), f"Multimodal handoff failed: {handoff_resp.value.status}"
             handoff_task_id = handoff_resp.value.json().get("taskId") or handoff_resp.value.json().get("id")
             assert handoff_task_id, "Handoff response missing taskId"
             with db.conn() as conn:
-                hrow = conn.execute("SELECT id FROM agent.tasks WHERE tenant_id = %s AND id = %s", (tenant_id, handoff_task_id)).fetchone()
+                hrow = conn.execute(
+                    "SELECT id FROM agent.tasks WHERE tenant_id = %s AND id = %s", (tenant_id, handoff_task_id)
+                ).fetchone()
                 assert hrow is not None, "Multimodal handoff task not persisted in PostgreSQL 15"
             assert page.locator(".v8-error-banner").count() == 0
 
