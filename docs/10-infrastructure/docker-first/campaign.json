@@ -13,8 +13,13 @@
   "startedAt": "2026-12-09T00:29:13+09:00",
   "updatedAt": "2026-12-09T14:22:00+09:00",
   "adrNumber": "ADR-043",
-  "supersedesAdr": ["ADR-018"],
-  "openPrsCheckedAtFinish": [168, 169],
+  "supersedesAdr": [
+    "ADR-018"
+  ],
+  "openPrsCheckedAtFinish": [
+    168,
+    169
+  ],
   "openPrFileConflicts": 0,
   "gateCounts": {
     "total": 50,
@@ -22,8 +27,8 @@
     "blockedExternal": 4,
     "parkedIntegration": 1,
     "byEvidenceLevel": {
-      "PRODUCTION_E2E_VERIFIED": 27,
-      "INTEGRATION_VERIFIED": 15,
+      "PRODUCTION_E2E_VERIFIED": 30,
+      "INTEGRATION_VERIFIED": 12,
       "UNIT_VERIFIED": 3,
       "IMPLEMENTED": 4,
       "NOT_VERIFIED": 1,
@@ -85,7 +90,7 @@
       "expanded-8g": {
         "containers": 10,
         "memoryLimitSumMiB": 8256.0,
-        "idleDockerStatsMiB": 676.40,
+        "idleDockerStatsMiB": 676.4,
         "idleCgroupCurrentMiB": 756.88,
         "idleCgroupPeakMiB": 870.89,
         "idlePssMiB": 709.61,

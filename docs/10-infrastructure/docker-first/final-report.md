@@ -32,7 +32,7 @@
 
 - **R1-08 (Deployment Metadata Persistence)**: Persisted `.aiagent-deploy.json` across `install.sh`, `install.ps1`, and `ops.py` (`start`/`stop`/`restart`/`status`/`logs`/`update`/`repair`/`uninstall`), retaining Legacy KVM compatibility.
 - **R1-09 (Unified Image Naming, Digest Pinning & 7-Image Verification)**: Unified `${AIAGENT_IMAGE_PREFIX:-aiagent}/<svc>:${TAG:-dev}`, pinned `pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30`, and built/entrypoint-verified all 7 images (`sentinel`: 164.6 MiB, `migrate`: 165.0 MiB, `runtime`: 324.2 MiB, `api`: 539.3 MiB, `cell`: 1,316.2 MiB, `gateways`: 1,562.8 MiB, `all`: ~1.7 GB).
-- **R1-10 (Mechanical 50-Gate Audit & Honest Evidence Separation)**: Mechanically audited all 50 Gate IDs in `acceptance-matrix.md` (`45 PASS`, `4 BLOCKED_EXTERNAL`, `1 PARKED_INTEGRATION`) with explicit `Evidence Level` separation (`27 PRODUCTION_E2E_VERIFIED`, `15 INTEGRATION_VERIFIED`, `3 UNIT_VERIFIED`, `4 IMPLEMENTED`, `1 NOT_VERIFIED`, `0 PHYSICAL_DEVICE_VERIFIED`).
+- **R1-10 (Mechanical 50-Gate Audit & Honest Evidence Separation)**: Mechanically audited all 50 Gate IDs in `acceptance-matrix.md` (`45 PASS`, `4 BLOCKED_EXTERNAL`, `1 PARKED_INTEGRATION`) with explicit `Evidence Level` separation (`30 PRODUCTION_E2E_VERIFIED`, `12 INTEGRATION_VERIFIED`, `3 UNIT_VERIFIED`, `4 IMPLEMENTED`, `1 NOT_VERIFIED`, `0 PHYSICAL_DEVICE_VERIFIED`).
 
 ## 3. External Gates & PR Governance
 
