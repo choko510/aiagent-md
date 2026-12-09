@@ -1,7 +1,7 @@
 {
   "schemaVersion": "r8-final-web-large-history.v1",
   "testId": "R8-FINAL-F3-01-10K-HISTORY",
-  "executedAtUtc": "2026-12-08T15:40:15.063047+00:00",
+  "executedAtUtc": "2026-12-09T00:50:32.486982+00:00",
   "environment": {
     "os": "Linux-6.12.105+-x86_64-with-glibc2.36",
     "kernel": "6.12.105+",
@@ -15,9 +15,9 @@
     "wasmBindgen": "wasm-bindgen 0.2.130"
   },
   "seededMessagesInPg15": 10000,
-  "seedDurationMs": 355.98,
+  "seedDurationMs": 248.43,
   "initialLoad": {
-    "channelLoadMs": 112.75,
+    "channelLoadMs": 87.16,
     "initialStateMessageCount": 50,
     "initialDomMessageNodes": 11
   },
@@ -25,16 +25,16 @@
     "pagesLoaded": 8,
     "backendRequestsCount": 8,
     "paginationLatenciesMs": [
-      68.79,
-      86.99,
-      58.08,
-      60.47,
-      71.92,
-      64.85,
-      71.85
+      60.79,
+      52.37,
+      59.59,
+      61.48,
+      54.88,
+      62.42,
+      48.24
     ],
-    "paginationLatencyP50Ms": 68.79,
-    "paginationLatencyP95Ms": 86.99,
+    "paginationLatencyP50Ms": 59.59,
+    "paginationLatencyP95Ms": 62.42,
     "stateCountProgression": [
       50,
       100,
@@ -49,7 +49,7 @@
     "cursorsStrictlyAdvanced": true,
     "duplicateMessageCount": 0,
     "failure503AndRetryRecovered": true,
-    "retryLatencyMs": 71.85,
+    "retryLatencyMs": 48.24,
     "oldestBoundaryReached": true,
     "newestBoundaryVerified": true,
     "boundaryChannelTotalVerified": 85
@@ -57,9 +57,9 @@
   "virtualizedScroll": {
     "sampleFrames": 60,
     "frameP50Ms": 16.7,
-    "frameP95Ms": 18,
-    "frameP99Ms": 18.8,
-    "frameMaxMs": 18.8,
+    "frameP95Ms": 17.2,
+    "frameP99Ms": 17.3,
+    "frameMaxMs": 17.3,
     "maxDomMessageNodes": 12,
     "minDomMessageNodes": 7,
     "domBoundedVsState": true,
@@ -67,8 +67,8 @@
     "scrollAnchorMaxErrorPx": 0,
     "longTaskCount": 0,
     "maxLongTaskMs": 0.0,
-    "inputLatencyP50Ms": 14.5,
-    "inputLatencyP95Ms": 15.4
+    "inputLatencyP50Ms": 15.2,
+    "inputLatencyP95Ms": 15.9
   },
   "lifecycle": {
     "liveMessageArrivalDuringHistoryBrowsing": true,
@@ -76,8 +76,8 @@
     "reloadRecoveryVerified": true
   },
   "memory": {
-    "jsHeapBytes": 4206365,
-    "wasmLinearMemoryBytes": 1900544,
+    "jsHeapBytes": 4153790,
+    "wasmLinearMemoryBytes": 2031616,
     "domNodeCount": 183,
     "messageElementCount": 8,
     "listenerBindCount": 1,
@@ -89,7 +89,7 @@
     "virtualWindowStart": 0,
     "virtualWindowEnd": 8,
     "virtualWindowTotal": 400,
-    "browserRssBytes": 552914944
+    "browserRssBytes": 544555008
   },
   "pageErrorCount": 0,
   "targets": {
@@ -102,11 +102,11 @@
   },
   "verdictClassification": {
     "verdict": "PROVISIONAL_PASS",
-    "reason": "Met 60Hz jitter-aware <= 18.0ms frame p95 (18ms) and all integrity/CI checks, but missed strict 16.7ms or secondary formal target.",
+    "reason": "Met 60Hz jitter-aware <= 18.0ms frame p95 (17.2ms) and all integrity/CI checks, but missed strict 16.7ms or secondary formal target.",
     "formalFrameTargetMs": 16.7,
     "jitterAware60HzMaxMs": 18.0,
     "ciRegressionGuardMaxMs": 50.0,
-    "measuredFrameP95Ms": 18,
+    "measuredFrameP95Ms": 17.2,
     "formalTargetPassed": false,
     "jitterAware60HzPassed": true,
     "ciRegressionGuardPassed": true,

@@ -1,123 +1,24 @@
 {
-  "campaign": "R8-Final",
-  "track": "F1 (Mobile Safety & Scope Isolation)",
-  "date": "2026-12-09",
-  "branch": "fix/r8-final-mobile-safety",
+  "allFlowsPassed": true,
+  "availableModels": [
+    "fake-gateway"
+  ],
+  "executedRouteCount": 26,
+  "flows": {
+    "canonicalModelsRouteVerified": true,
+    "chunkedAttachment3StepUpload": true,
+    "createPersonalChatAndPostMessage": true,
+    "loginAndSessionVerified": true,
+    "logoutAndFailClosedVerified": true,
+    "parityThreadsNotesWatchesStudio": true,
+    "realSseAndAssistantReplyPersisted": true,
+    "taskControl403RejectionVerified": true,
+    "taskControlCancelAndDoubleTapIdempotent": true,
+    "taskControlForeignTenantRejected": true,
+    "taskControlOutcomeUnknownReconciled": true
+  },
   "harnessKind": "linux_hosted_apple_transport_queue_contract",
   "iosSimulatorUiE2eStatus": "PARKED_EXTERNAL",
-  "components": [
-    "client-app-ios",
-    "client-ui-rs/ios/AiAgentSpaces",
-    "client-app-android",
-    "client-ui-rs/android"
-  ],
-  "f1_01_ios_attachment_scope_isolation": {
-    "snapshot_fields": [
-      "sessionInstanceId",
-      "transportInstanceId",
-      "sessionEpoch",
-      "revocationEpoch",
-      "backendOrigin",
-      "principalIdentity",
-      "workspaceScope",
-      "draftIdentity",
-      "attachmentOperationId"
-    ],
-    "enforced_async_boundaries": [
-      "file_picker_callback",
-      "security_scoped_resource_access",
-      "64kib_streaming_staging_copy",
-      "incremental_sha256_hashing",
-      "json_encoding_and_ffi_dispatch",
-      "upload_init_request_generation",
-      "upload_chunk_request_generation",
-      "upload_complete_request_generation",
-      "delayed_429_5xx_retry",
-      "completion_callback",
-      "error_callback"
-    ],
-    "regression_tests_count": 11,
-    "passed": 11,
-    "failed": 0,
-    "scenarios": [
-      "f1_01_01_logout_during_file_pick_rejects_snapshot_and_cleans_file",
-      "f1_01_02_logout_during_hash_rejects_dispatch_and_cleans_staged_file",
-      "f1_01_03_origin_a_to_b_during_hash_rejects_upload_on_b_and_cleans_file",
-      "f1_01_04_origin_a_to_b_to_a_rejects_stale_a_attachment_snapshot",
-      "f1_01_05_principal_switch_rejects_attachment_snapshot_and_cleans_file",
-      "f1_01_06_chat_channel_switch_rejects_attachment_snapshot_and_in_flight_upload",
-      "f1_01_07_background_transition_fences_attachment_and_cleans_staged_file",
-      "f1_01_08_session_recreation_rejects_old_attachment_snapshot",
-      "f1_01_09_auth_revocation_before_upload_start_rejects_and_cleans_file",
-      "f1_01_10_auth_revocation_mid_upload_aborts_and_cleans_staged_file",
-      "f1_01_11_stale_attachment_callback_arriving_on_new_session_discarded"
-    ]
-  },
-  "f1_03_ios_session_management_reaudit": {
-    "test": "f1_03_swift_session_management_and_attachment_staging_invariants",
-    "status": "passed",
-    "hardened_invariants": {
-      "monotonic_bridge_session_epoch_fencing": true,
-      "rapid_origin_switch_destroys_superseded_handle": true,
-      "mainactor_callbacks_verify_session_and_transport_instance_id": true,
-      "pending_auth_completion_settled_false_on_switch_or_logout": true,
-      "keychain_purge_uses_verified_response_origin": true,
-      "transport_adapter_atomic_poll_cancel_schedule_on_state_queue": true,
-      "transport_adapter_enforces_url_origin_matches_identity_envelope": true
-    }
-  },
-  "f1_04_android_cross_audit": {
-    "test": "f1_04_android_saf_staging_orphan_sweep_jni_cleanup_and_toctou_guards",
-    "status": "passed",
-    "confirmed_gaps_fixed": [
-      "dedicated_saf_staging_subdirectory_and_random_op_id_filenames",
-      "orphan_temp_file_sweep_on_app_launch_onCreate_and_logout",
-      "jni_rejection_cleanup_bug_handedOffToRust_set_only_after_ok_true",
-      "saf_open_document_picker_fenced_with_authSessionGeneration_across_logout_and_origin_switch",
-      "rust_worker_symlink_rejection_and_pass2_toctou_sha256_and_length_verification"
-    ]
-  },
-  "f1_05_ios_task_control_real_backend_wiring": {
-    "canonical_cancel_route": "POST /v1/tasks/{task_id}/cancel",
-    "canonical_reconcile_route": "GET /v1/tasks/{task_id}",
-    "unit_tests": [
-      "f1_05_01_task_control_unauthorized_unverified_rejected_fail_closed",
-      "f1_05_02_task_control_double_tap_idempotent_and_no_local_success",
-      "f1_05_03_task_control_backend_403_404_rejection_never_shows_success",
-      "f1_05_04_task_control_outcome_unknown_and_reconnect_reconciliation"
-    ],
-    "live_pg15_contract_harness": {
-      "harnessKind": "linux_hosted_apple_transport_queue_contract",
-      "iosSimulatorUiE2eStatus": "PARKED_EXTERNAL",
-      "pytest_target": "backend/tests/test_rust_ios_transport_contract_pg_e2e.py::test_pg_rust_ios_transport_contract_harness",
-      "allFlowsPassed": true,
-      "executedRouteCount": 19,
-      "sseEventsReceived": 14,
-      "uploadedArtifactId": "01a2564a-c5b0-73ee-aa78-84156b77678c",
-      "availableModels": [
-        "fake-gateway"
-      ],
-      "flows": {
-        "loginAndSessionVerified": true,
-        "canonicalModelsRouteVerified": true,
-        "createPersonalChatAndPostMessage": true,
-        "chunkedAttachment3StepUpload": true,
-        "realSseAndAssistantReplyPersisted": true,
-        "taskControlCancelAndDoubleTapIdempotent": true,
-        "taskControl403RejectionVerified": true,
-        "taskControlForeignTenantRejected": true,
-        "taskControlOutcomeUnknownReconciled": true,
-        "logoutAndFailClosedVerified": true
-      }
-    }
-  },
-  "verification": {
-    "client_app_ios_tests_passed": 48,
-    "client_app_ios_tests_failed": 0,
-    "client_app_android_tests_passed": 18,
-    "client_app_android_tests_failed": 0,
-    "c99_header_syntax_verified": true,
-    "clippy_d_warnings_clean": true,
-    "rustfmt_check_clean": true
-  }
+  "sseEventsReceived": 15,
+  "uploadedArtifactId": "01a25841-6931-7289-beaa-4afed769b5c1"
 }

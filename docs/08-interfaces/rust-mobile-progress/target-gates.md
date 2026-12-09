@@ -1,8 +1,8 @@
 # Target Acceptance Gates — R8-Final Independent 4-Target Matrix
 
-- **Updated At (UTC)**: `2026-12-08T16:07:27Z`
-- **Code & Test HEAD**: `64b90d6a8374652eccc0fb5a0df24979fbb618f1`
-- **Honesty Policy**: No `PARTIAL`, `NOT_RUN`, or `PARKED_EXTERNAL` gate is promoted to `PASS`. Linux contract/bridge harnesses are strictly separated from target-OS GUI/Simulator/Emulator/Real-Device E2E. Chromium `CompositionEvent` is strictly separated from physical OS Japanese IME. `120.81s` local soak is strictly `PARTIAL` (`formal60mStatus: NOT_RUN`).
+- **Updated At (UTC)**: `2026-12-09T01:01:13Z`
+- **Code & Test HEAD**: `ee4e534e28ebcce643509c43de35d66aec78c517`
+- **Honesty Policy**: No `PARTIAL`, `NOT_RUN`, or `PARKED_EXTERNAL` gate is promoted to `PASS`. Linux contract/bridge harnesses are strictly separated from target-OS GUI/Simulator/Emulator/Real-Device E2E. Chromium `CompositionEvent` is strictly separated from physical OS Japanese IME. `121.28s` local soak is strictly `PARTIAL` (`formal60mStatus: NOT_RUN`).
 
 ## 1. 4-Target × 22 Independent Gates
 
@@ -13,10 +13,10 @@
 | `FRESH_INSTALL_AUTH_FLOW_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
 | `UI_FEATURE_REACHABILITY_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
 | `EFFECT_EXHAUSTIVENESS_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
-| `BUILD_PASS` | `PASS` (Linux + CI Windows smoke) | `PASS` (WASM Release `401.6 KiB` gz) | `PASS` (JNI `.so` + Debug APK) | `PASS` (`aarch64-apple-ios` check + C99) |
+| `BUILD_PASS` | `PASS` (Linux + CI Windows smoke) | `PASS` (WASM Release `434.3 KiB` gz) | `PASS` (JNI `.so` + Debug APK) | `PASS` (`aarch64-apple-ios` check + C99) |
 | `APP_LAUNCH_PASS` | `PARKED_EXTERNAL` | `PASS` (Chromium WASM) | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
-| `CONTRACT_HARNESS_PASS` | `PASS` (`10/10` runtime) | `PASS` (`16/16` manifest) | `PASS` (`14/14` PG15) | `PASS` (`10/10` Apple queue PG15) |
-| `PRODUCT_BRIDGE_E2E_PASS` | `PASS` (`13/13`, `realSseReceived=true`, `11` SSE events) | `PASS` (`16/16`) | `PASS` (`14/14`) | `PASS` (`10/10`, Task Control verified) |
+| `CONTRACT_HARNESS_PASS` | `PASS` (`10/10` runtime) | `PASS` (`16/16` manifest) | `PASS` (`14/14` PG15) | `PASS` (`11/11` Apple queue PG15) |
+| `PRODUCT_BRIDGE_E2E_PASS` | `PASS` (`13/13`, `realSseReceived=true`, `11` SSE events) | `PASS` (`16/16`) | `PASS` (`14/14`) | `PASS` (`11/11`, Task Control & Parity E2E verified) |
 | `BACKEND_CORE_E2E_PASS` | `PASS` | `PASS` | `PASS` | `PASS` |
 | `BACKEND_FULL_E2E_PASS` | `PASS` (headless bridge) | `PASS` (`16/16` full UI) | `PASS` (Linux contract) | `PASS` (Linux queue contract) |
 | `SECURITY_REGRESSION_PASS` | `PASS` | `PASS` | `PASS` | `PASS` (`37/37` isolation + F1-01..05) |
@@ -24,7 +24,7 @@
 | `PERFORMANCE_PASS` | `PARTIAL` (10k unit virtualizer; Win GPU FPS external) | `PASS` (`FORMAL_PASS` E2E; `PROVISIONAL_PASS` stress) | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
 | `LARGE_HISTORY_PASS` | `PARTIAL` (10k unit virtualizer) | `PASS` (`10,000` PG15 rows, `pagesLoaded=8`, `50->400`, `12` DOM nodes) | `NOT_RUN` | `NOT_RUN` |
 | `STREAMING_STRESS_PASS` | `PARTIAL` (unit + 11 live SSE events) | `PASS` (Client SSE + Production Runtime Worker 50/100Hz/burst/long-text, 5-stage SHA-256 100%) | `PARTIAL` (unit 50Hz DOM patch) | `PARTIAL` (unit incremental DOM patch) |
-| `SOAK_PASS` | `NOT_RUN` | `PARTIAL` (`120.81s`, `175` backend-verified ops, `0` errors; formal `3600s` `NOT_RUN`) | `NOT_RUN` | `NOT_RUN` |
+| `SOAK_PASS` | `NOT_RUN` | `PARTIAL` (`121.28s`, `208` backend-verified ops, `0` errors; formal `3600s` `NOT_RUN`) | `NOT_RUN` | `NOT_RUN` |
 | `SIMULATOR_OR_EMULATOR_PASS` | `N/A` | `N/A` | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
 | `REAL_DEVICE_PASS` | `PARKED_EXTERNAL` | `PARTIAL` (headless Chromium PASS; real mobile browser external) | `PARKED_EXTERNAL` | `PARKED_EXTERNAL` |
 | `SIGNED_RELEASE_READY` | `PARKED_EXTERNAL` | `N/A` (same-origin served by FastAPI) | `PARKED_EXTERNAL` (Debug APK only) | `PARKED_EXTERNAL` |

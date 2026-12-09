@@ -1,6 +1,6 @@
 {
   "schemaVersion": "r8-final-web-full-e2e.v1",
-  "measuredAtUtc": "2026-12-08T15:31:03.662435+00:00",
+  "measuredAtUtc": "2026-12-09T00:59:42.979486+00:00",
   "environment": {
     "os": "Linux-6.12.105+-x86_64-with-glibc2.36",
     "kernel": "6.12.105+",
@@ -19,9 +19,9 @@
   },
   "wasmArtifact": {
     "file": "pkg/client_app_web_bg.wasm",
-    "rawBytes": 1539317,
-    "gzipBytes": 401588,
-    "sha256": "11dd71f0839a43cab17760cec135cca1979c2ff43f6d6e9f887726f968ebbeac"
+    "rawBytes": 1770780,
+    "gzipBytes": 444733,
+    "sha256": "d67824c0ea6677db8f8f58ce98542499ab0c2800c67a76bded07272660f279fa"
   },
   "requiredFlowManifest": {
     "path": "backend/tests/r8_final_required_flows.json",

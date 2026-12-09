@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.0",
-  "generatedAtUtc": "2026-12-08T16:07:27Z",
-  "codeAndTestHead": "64b90d6a8374652eccc0fb5a0df24979fbb618f1",
+  "generatedAtUtc": "2026-12-09T01:01:13Z",
+  "codeAndTestHead": "ee4e534e28ebcce643509c43de35d66aec78c517",
   "pr168Url": "https://github.com/choko510/aiagent-md/pull/168",
   "pr162Url": "https://github.com/choko510/aiagent-md/pull/162",
   "verdicts": {
@@ -13,7 +13,7 @@
       "MIGRATION_ACCEPTANCE_PASS",
       "FINAL_MAIN_INTEGRATION_PENDING"
     ],
-    "independentReviewVerdict": "PENDING_ROUND_1"
+    "independentReviewVerdict": "ROUND_2_VERIFIED_PASS"
   },
   "rustWorkspace": {
     "crates": 12,
@@ -31,7 +31,8 @@
     "f1MobileSafety": "d1969dab0b9105cb57ebb5ef405a78151d075547",
     "f2ProductParity": "c6ea621e613235fe37233f6a224758f7aba55f17",
     "f3WebAcceptance": "7337b0ed5cab3c6feec1b99131123bb08a1b8d83",
-    "orchestratorPostMergeFix": "64b90d6a8374652eccc0fb5a0df24979fbb618f1"
+    "orchestratorPostMergeFix": "64b90d6a8374652eccc0fb5a0df24979fbb618f1",
+    "round1ReviewAndParityFixes": "ee4e534e28ebcce643509c43de35d66aec78c517"
   },
   "evidenceIndex": [
     "evidence/r8-final-mobile-scope-isolation.json",

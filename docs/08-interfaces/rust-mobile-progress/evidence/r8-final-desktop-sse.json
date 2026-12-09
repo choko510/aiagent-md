@@ -7,9 +7,9 @@
     "sseEventsReceived": 11,
     "sseFinalEvents": 1,
     "sseRunStateEvents": 3,
-    "uploadedArtifactId": "01a25646-eb20-72bf-9769-97e8fab864aa"
+    "uploadedArtifactId": "01a25841-65a4-7194-a66d-973560aac5a6"
   },
-  "elapsedMs": 2846,
+  "elapsedMs": 3145,
   "flows": {
     "assistantReplyPersisted": true,
     "attachment3StepUpload": true,
