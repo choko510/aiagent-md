@@ -2384,6 +2384,10 @@ def cold_bootstrap(
             and att_res["engineIdentity"] != state.dockerContext
         ):
             state = replace(state, dockerEngineId=att_res["engineIdentity"])
+        if isinstance(att_res.get("effectiveComposeSha256"), str) and att_res["effectiveComposeSha256"]:
+            eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = att_res["effectiveComposeSha256"]
+        if isinstance(att_res.get("engineIdentity"), str) and att_res["engineIdentity"]:
+            eff_env["AIAGENT_ENGINE_IDENTITY"] = att_res["engineIdentity"]
 
     # 5. ISOLATION_VERIFIED (strict fail-closed verification via config.verify_isolation_attestation)
     verify_env = {
