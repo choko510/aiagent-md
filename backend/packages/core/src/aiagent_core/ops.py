@@ -4537,6 +4537,33 @@ def restart_services(
             reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
             diagnostic_summary="containers recreated during restart",
         )
+        # Re-establish bootstrap-probe (still denies all untrusted admission) so control services can boot cleanly
+        # before upgrading to full-runtime attestation.
+        if attest_fn is None:
+            probe_up = exec_cmd(builder.compose("up", "-d", "--no-deps", "cell"), eff_env, 120)
+            if probe_up.returncode != 0:
+                raise OpsError(
+                    f"restart probe cell start failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-400:]}"
+                )
+            probe_att = run_docker_attest(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="bootstrap-probe",
+                state=eff_state,
+                docker_bin="docker" if runner is not None else None,
+                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                env=eff_env,
+            )
+            if not probe_att.get("ok"):
+                raise OpsError(
+                    f"restart bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
+                )
+            if eff_state is not None and isinstance(probe_att.get("attestationGeneration"), int):
+                eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
+            if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
+                eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
 
     start_res = exec_cmd(builder.compose("up", "-d", "--wait"), eff_env, 240)
     if start_res.returncode != 0:
@@ -4729,6 +4756,31 @@ def update_deployment(
             reason=docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
             diagnostic_summary="containers recreated during update",
         )
+        if attest_fn is None:
+            probe_up = exec_cmd(builder.compose("up", "-d", "--no-deps", "cell"), eff_env, 120)
+            if probe_up.returncode != 0:
+                raise OpsError(
+                    f"update probe cell start failed (rc={probe_up.returncode}): {probe_up.stderr.strip()[-400:]}"
+                )
+            probe_att = run_docker_attest(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="bootstrap-probe",
+                state=eff_state,
+                docker_bin="docker" if runner is not None else None,
+                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                env=eff_env,
+            )
+            if not probe_att.get("ok"):
+                raise OpsError(
+                    f"update bootstrap-probe attestation failed: {', '.join(probe_att.get('failures') or [])}"
+                )
+            if eff_state is not None and isinstance(probe_att.get("attestationGeneration"), int):
+                eff_state = replace(eff_state, attestationGeneration=int(probe_att["attestationGeneration"]))
+            if isinstance(probe_att.get("effectiveComposeSha256"), str) and probe_att["effectiveComposeSha256"]:
+                eff_env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] = probe_att["effectiveComposeSha256"]
 
     up_res = exec_cmd(builder.compose("up", "-d"), eff_env, 240)
     if up_res.returncode != 0:
