@@ -1,0 +1,73 @@
+# TEST-ONLY Production Compose E2E Overlay (Campaign R1-04).
+#
+# Invariants strictly preserved from production `compose.yaml`:
+# - `AIAGENT_PROFILE` remains `production` (NEVER `development` or `test`).
+# - `FakeModelProvider` is NEVER enabled (`AIAGENT_MODEL` stays `claude-sonnet-5-5`).
+# - Real production secrets, real HMAC-SHA256 Docker isolation attestation (`isolation.json`),
+#   real PostgreSQL 16 (`pgvector/pgvector:pg16`), real internal networks (`db`, `rpc`,
+#   `sandbox-rpc`, `web`), and real hardened `cell` (seccomp + Landlock + cgroup v2) remain 100% intact.
+#
+# This overlay ONLY adds:
+# 1. Internal `e2e-egress` network (`internal: true`) attached ONLY to `sentinel` and `e2e-world`.
+# 2. Local test-only `e2e-world` server emulating Anthropic Messages API over HTTPS (`:8443`)
+#    plus an HTTP allowed-probe endpoint (`:8099`), reachable ONLY through `sentinel`.
+# 3. `model-gateway` configured with `AIAGENT_ANTHROPIC_URL=https://e2e-world:8443/v1/messages`
+#    and the ephemeral E2E CA bundle mounted read-only so real TLS verification succeeds via Sentinel.
+
+networks:
+  e2e-egress:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.251.251.0/24
+
+services:
+  sentinel:
+    networks: [db, rpc, egress, e2e-egress]
+
+  model-gateway:
+    environment:
+      AIAGENT_ANTHROPIC_URL: https://e2e-world:8443/v1/messages
+    volumes:
+      - ${AIAGENT_ISOLATION_HOST_FILE:-./isolation.json}:/run/aiagent/isolation.json:ro
+      - memory_tombstones:/var/lib/aiagent/memory-tombstones:ro
+      - ${AIAGENT_E2E_CA_BUNDLE_FILE:-./e2e-ca-bundle.pem}:${AIAGENT_E2E_CERTIFI_PATH:-/opt/venv/lib/python3.13/site-packages/certifi/cacert.pem}:ro
+
+  e2e-world:
+    image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/gateways:${TAG:-dev}
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    networks:
+      e2e-egress:
+        ipv4_address: 10.251.251.10
+    volumes:
+      - ${AIAGENT_E2E_MOCK_PROVIDER_FILE:-../../backend/tools/mock_llm_provider.py}:/opt/e2e/mock_llm_provider.py:ro
+      - ${AIAGENT_E2E_TLS_CERT_FILE:-./e2e-tls/server.crt}:/run/e2e-tls/server.crt:ro
+      - ${AIAGENT_E2E_TLS_KEY_FILE:-./e2e-tls/server.key}:/run/e2e-tls/server.key:ro
+    command:
+      - python
+      - /opt/e2e/mock_llm_provider.py
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8443"
+      - --http-probe-port
+      - "8099"
+      - --tls-cert
+      - /run/e2e-tls/server.crt
+      - --tls-key
+      - /run/e2e-tls/server.key
+      - --request-log
+      - /tmp/e2e-world-requests.jsonl
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8099/healthz', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 96m, pids: 64}

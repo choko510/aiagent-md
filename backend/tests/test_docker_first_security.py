@@ -373,3 +373,252 @@ def test_p1_strict_container_posture_checks() -> None:
         docker_attestation.sign_docker_attestation(att4, key), hmac_key=key
     )
     assert ok4 is False and "docker_no_docker_socket" in failures4
+
+
+def test_r1_05_attestation_binding_fields_and_mismatch_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    containers = _make_healthy_containers()
+    key = secrets.token_bytes(32)
+    compose_sha = docker_attestation.compute_effective_compose_sha256('{"services":{"api":{}}}')
+    att = docker_attestation.evaluate_container_posture(
+        containers,
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+        deployment_identity="deploy-id-001",
+        docker_context="desktop-linux",
+        compose_project="aiagent-prod",
+        effective_compose_sha256=compose_sha,
+        attestation_phase="bootstrap-probe",
+    )
+    signed = docker_attestation.sign_docker_attestation(att, key)
+    assert signed["deploymentIdentity"] == "deploy-id-001"
+    assert signed["dockerContext"] == "desktop-linux"
+    assert signed["composeProject"] == "aiagent-prod"
+    assert signed["effectiveComposeSha256"] == compose_sha
+    assert signed["attestationPhase"] == "bootstrap-probe"
+    assert len(signed["networkSecurityConfigSha256"]) == 64
+    assert "api" in signed["containerIdentities"] and "cell" in signed["containerIdentities"]
+
+    ok, failures = docker_attestation.validate_docker_attestation(
+        signed,
+        hmac_key=key,
+        expected_deployment_identity="deploy-id-001",
+        expected_compose_project="aiagent-prod",
+        expected_effective_compose_sha256=compose_sha,
+        expected_phase="bootstrap-probe",
+    )
+    assert ok is True and failures == ()
+
+    ok_bad, fail_bad = docker_attestation.validate_docker_attestation(
+        signed,
+        hmac_key=key,
+        expected_deployment_identity="other-id",
+        expected_compose_project="other-proj",
+        expected_effective_compose_sha256="deadbeef",
+        expected_phase="full-runtime",
+    )
+    assert ok_bad is False
+    assert "deployment_identity_mismatch" in fail_bad
+    assert "compose_project_mismatch" in fail_bad
+    assert "effective_compose_sha256_mismatch" in fail_bad
+    assert "attestation_phase_mismatch" in fail_bad
+
+    # Verify config.verify_isolation_attestation enforces bindings
+    att_file = tmp_path / "isolation.json"
+    att_file.write_text(json.dumps(signed), encoding="utf-8")
+    key_file = tmp_path / "verify.key"
+    key_file.write_text(key.hex(), encoding="utf-8")
+    env_ok = {
+        "AIAGENT_PROFILE": "production",
+        "AIAGENT_DEPLOYMENT_MODE": "docker",
+        "AIAGENT_ISOLATION_ATTESTATION_FILE": str(att_file),
+        "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(key_file),
+        "AIAGENT_DEPLOYMENT_IDENTITY": "deploy-id-001",
+        "AIAGENT_COMPOSE_PROJECT": "aiagent-prod",
+    }
+    v_ok, v_fail = config.verify_isolation_attestation(env_ok)
+    assert v_ok is True and v_fail == ()
+
+    env_wrong = {**env_ok, "AIAGENT_DEPLOYMENT_IDENTITY": "wrong-id"}
+    v_bad, v_bad_fail = config.verify_isolation_attestation(env_wrong)
+    assert v_bad is False and "deployment_identity_mismatch" in v_bad_fail
+
+
+def test_r1_05_key_separation_ed25519_and_verify_key_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    sign_file = tmp_path / "sign.pem"
+    verify_file = tmp_path / "verify.pem"
+    sign_file.write_bytes(priv_pem)
+    verify_file.write_bytes(pub_pem)
+
+    att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    signed = docker_attestation.sign_docker_attestation(att, priv_pem)
+    assert signed["signature"].startswith("ed25519:")
+
+    att_file = tmp_path / "isolation.json"
+    att_file.write_text(json.dumps(signed), encoding="utf-8")
+
+    # Runtime service only has read-only AIAGENT_ATTESTATION_VERIFY_KEY_FILE (public key)
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_MODE", "docker")
+    monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
+    monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(verify_file))
+    monkeypatch.delenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", raising=False)
+    config.require_isolation("api")
+
+    # Tampered payload fails closed with Ed25519 public key
+    tampered = dict(signed)
+    tampered["composeProject"] = "tampered"
+    att_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(config.ConfigError, match="signature_invalid"):
+        config.require_isolation("api")
+
+
+def test_r1_05_active_enforcement_probes_with_injectable_runner() -> None:
+    import subprocess
+
+    containers = _make_healthy_containers()
+    # Add required RPC secrets to model-gateway and tool-gateway for probe_rpc_authentication
+    updated: list[docker_attestation.ContainerInspection] = []
+    for c in containers:
+        if c.service == "model-gateway":
+            updated.append(replace(c, secrets=("model_gateway_dsn", "model_gateway_rpc_keys")))
+        elif c.service == "tool-gateway":
+            updated.append(replace(c, secrets=("tool_gateway_dsn", "tool_gateway_rpc_keys")))
+        else:
+            updated.append(c)
+
+    def passing_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        script = cmd[-1]
+        if "rofs_denied" in script:
+            out = json.dumps({"rofs_denied": True, "landlock": True, "lsm": "lockdown,yama,landlock"})
+        elif "memory_max" in script:
+            out = json.dumps(
+                {
+                    "cgroup_v2": True,
+                    "memory_max": "805306368",
+                    "pids_max": "256",
+                    "cpu_max": "100000 100000",
+                    "limits_ok": True,
+                }
+            )
+        elif "ipv6_blocked" in script:
+            out = json.dumps(
+                {
+                    "ipv4_blocked": True,
+                    "ipv6_blocked": True,
+                    "dns_blocked": True,
+                    "metadata_blocked": True,
+                    "host_gateway_blocked": True,
+                    "all_blocked": True,
+                }
+            )
+        elif "cross_task_ok" in script:
+            out = json.dumps({"ws_dir": True, "no_sock": True, "cross_task_ok": True, "leaked_secrets": [], "ok": True})
+        elif "unauth_rejected" in script:
+            out = json.dumps({"unauth_rejected": True})
+        else:
+            out = "{}"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    res = docker_attestation.probe_live_compose_isolation(
+        "aiagent",
+        containers=updated,
+        internal_networks={"aiagent_sandbox_rpc"},
+        docker_bin="docker",
+        runner=passing_runner,
+        run_live_rpc_probe=True,
+    )
+    assert res["direct_egress_blocked"] is True
+    assert res["rpc_authenticated"] is True
+    assert res["landlock_enforced"] is True
+    assert res["cgroup_enforced"] is True
+    assert res["workspace_isolated"] is True
+    assert res["details"]["rpc"]["live_rejection_verified"] is True
+
+    # Edge service carrying any secret must be caught by probe_secret_non_exposure
+    edge_bad = replace(updated[0], service="edge", secrets=("api_dsn",))
+    sec_check = docker_attestation.probe_secret_non_exposure([*updated, edge_bad])
+    assert sec_check["ok"] is False and any("edge:" in v for v in sec_check["violations"])
+
+
+def test_r1_05_atomic_write_and_fail_closed_failure_handler(tmp_path: Path) -> None:
+    key = secrets.token_bytes(32)
+    target = tmp_path / "isolation.json"
+    att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+
+    # Unsigned payload refused; file not created
+    ok_u, fail_u = docker_attestation.write_attestation_atomically(target, att, verify_key=key)
+    assert ok_u is False and "signature_invalid" in fail_u
+    assert not target.exists()
+
+    # Signed payload written atomically
+    signed = docker_attestation.sign_docker_attestation(att, key)
+    ok_s, fail_s = docker_attestation.write_attestation_atomically(target, signed, verify_key=key)
+    assert ok_s is True and fail_s == ()
+    assert target.is_file()
+
+    # On failure, valid unexpired attestation is preserved untouched
+    preserved = docker_attestation.handle_attestation_failure(target, verify_key=key)
+    assert preserved["existingValidPreserved"] is True and preserved["staleAttestationInvalidated"] is False
+    assert target.is_file()
+
+    # Expired attestation is invalidated/removed on failure (never silently kept)
+    expired = dict(signed)
+    expired["expiresAt"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    expired = docker_attestation.sign_docker_attestation(expired, key)
+    target.write_text(json.dumps(expired), encoding="utf-8")
+    cleared = docker_attestation.handle_attestation_failure(target, verify_key=key)
+    assert cleared["existingValidPreserved"] is False and cleared["staleAttestationInvalidated"] is True
+    assert not target.exists()
+
+
+def test_r1_05_recovery_observability_preflight_expiration_and_phase() -> None:
+    rep = recovery_observability.evaluate_production_preflight(
+        profile="production",
+        deployment_mode="docker",
+        docker_attested=True,
+        attestation_expired=True,
+        attestation_phase="bootstrap-probe",
+        deployment_identity="dep-123",
+        sentinel_reachable=True,
+        rls_enabled=True,
+        production_hard_off_intact=True,
+    )
+    assert rep.passed is False
+    assert "docker_isolation_attestation_expired" in rep.missing_requirements
+    assert rep.attestation_phase == "bootstrap-probe"
+    assert rep.deployment_identity == "dep-123"

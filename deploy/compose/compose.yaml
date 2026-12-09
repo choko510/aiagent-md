@@ -95,7 +95,7 @@ secrets:
 
 services:
   postgres:
-    image: ${AIAGENT_POSTGRES_IMAGE:-pgvector/pgvector:pg16}
+    image: ${AIAGENT_POSTGRES_IMAGE:-pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30}
     restart: unless-stopped
     networks: [db]
     environment:
@@ -325,6 +325,7 @@ services:
     image: ${AIAGENT_IMAGE_PREFIX:-aiagent}/cell:${TAG:-dev}
     restart: unless-stopped
     stop_grace_period: 15s
+    cgroup: private
     networks: [sandbox-rpc]
     read_only: true
     tmpfs:
@@ -343,6 +344,7 @@ services:
       AIAGENT_PREVIEW_CAPABILITY_KEY_FILE: /run/secrets/preview_capability_key
       AIAGENT_SANDBOX_LISTEN: tcp:0.0.0.0:7000
       AIAGENT_SANDBOX_MAX_CONCURRENCY: ${AIAGENT_SANDBOX_MAX_CONCURRENCY:-2}
+      AIAGENT_SANDBOX_REQUIRE_BROWSER_CGROUP: ${AIAGENT_SANDBOX_REQUIRE_BROWSER_CGROUP:-1}
     deploy: {resources: {limits: {cpus: "1.0", memory: 768m, pids: 256}}}
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 7000), timeout=3).close()"]

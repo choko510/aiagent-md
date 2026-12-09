@@ -1,34 +1,65 @@
 <#
 .SYNOPSIS
-  Docker-first Setup & Lifecycle Helper for Windows 11 + WSL2 / Docker Desktop (D4-C, D5-A).
+  Docker-first Cold Bootstrap & Lifecycle Helper for Windows 11 + WSL2 / Docker Desktop (D4-C, D5-A, R1-03, R1-08).
 .DESCRIPTION
   Verifies WSL2, detects Docker Desktop vs WSL2 Docker Engine, displays the active Docker Context
-  to prevent accidental multi-daemon deployments, verifies Linux Container Mode, and wraps
-  install/start/stop/restart/status/logs/update/backup/restore safely without weakening security.
+  to prevent accidental multi-daemon deployments, verifies Linux Container Mode, persists
+  deployment configuration in `deploy/compose/.aiagent-deploy.json`, and runs the non-circular
+  Cold Bootstrap & operator lifecycle (`doctor`, `bootstrap`, `install`, `start`, `stop`,
+  `restart`, `status`, `logs`, `update`, `backup`, `restore`) without weakening security.
 .EXAMPLE
   .\deploy\scripts\install.ps1 -Action doctor
-  .\deploy\scripts\install.ps1 -Action install -Profile standard-4g
-  .\deploy\scripts\install.ps1 -Action start -Profile core-2g
+  .\deploy\scripts\install.ps1 -Action install -Profile standard-4g -Port 8080
+  .\deploy\scripts\install.ps1 -Action start
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("doctor", "install", "start", "stop", "restart", "status", "logs", "update", "backup", "restore")]
+    [ValidateSet("doctor", "bootstrap", "install", "start", "stop", "restart", "status", "logs", "update", "backup", "restore")]
     [string]$Action = "doctor",
 
     [ValidateSet("core-2g", "standard-4g", "expanded-8g")]
-    [string]$Profile = "standard-4g",
+    [string]$Profile = "",
 
+    [ValidateSet("docker", "kvm")]
+    [string]$Mode = "",
+
+    [string]$Project = "",
     [string]$DockerContext = "",
-    [int]$Port = 8080,
+    [string]$ImagePrefix = "",
+    [string]$Tag = "",
+    [int]$Port = 0,
+    [switch]$BuildLocal,
     [switch]$DryRun,
+    [switch]$NoStart,
     [string]$BackupFile = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ComposeDir = Join-Path $RepoRoot "deploy\compose"
+$StateFile = Join-Path $ComposeDir ".aiagent-deploy.json"
+
+# Load persisted deployment state so lifecycle commands never drift from production/profile
+$SavedState = $null
+if (Test-Path $StateFile) {
+    try {
+        $SavedState = Get-Content -Path $StateFile -Raw -Encoding utf8 | ConvertFrom-Json
+    } catch {
+        Write-Warning "[aiagent-win] Could not parse $StateFile; using explicit/default parameters."
+    }
+}
+
+$EffProfile = if ($Profile) { $Profile } elseif ($SavedState -and $SavedState.resourceProfile) { $SavedState.resourceProfile } else { "standard-4g" }
+$EffMode = if ($Mode) { $Mode } elseif ($SavedState -and $SavedState.deploymentMode) { $SavedState.deploymentMode } else { "docker" }
+$EffProject = if ($Project) { $Project } elseif ($SavedState -and $SavedState.composeProject) { $SavedState.composeProject } else { "aiagent" }
+$EffContext = if ($DockerContext) { $DockerContext } elseif ($SavedState -and $SavedState.dockerContext) { $SavedState.dockerContext } else { "" }
+$EffImagePrefix = if ($ImagePrefix) { $ImagePrefix } elseif ($SavedState -and $SavedState.imagePrefix) { $SavedState.imagePrefix } else { "aiagent" }
+$EffTag = if ($Tag) { $Tag } elseif ($SavedState -and $SavedState.imageTag) { $SavedState.imageTag } else { "dev" }
+$EffPort = if ($Port -gt 0) { $Port } elseif ($SavedState -and $SavedState.port) { [int]$SavedState.port } else { 8080 }
+
 $ComposeBase = Join-Path $ComposeDir "compose.yaml"
-$ComposeOverlay = Join-Path $ComposeDir "compose.$Profile.yaml"
+$OverlayName = if ($EffMode -eq "kvm") { "compose.kvm-legacy.yaml" } else { "compose.$EffProfile.yaml" }
+$ComposeOverlay = Join-Path $ComposeDir $OverlayName
 
 function Assert-DockerLinuxMode {
     $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
@@ -37,8 +68,8 @@ function Assert-DockerLinuxMode {
     }
 
     $ctxArgs = @()
-    if ($DockerContext) {
-        $ctxArgs = @("--context", $DockerContext)
+    if ($EffContext -and $EffContext -ne "default") {
+        $ctxArgs = @("--context", $EffContext)
     }
 
     $activeCtx = (& docker @ctxArgs context show).Trim()
@@ -52,53 +83,73 @@ function Assert-DockerLinuxMode {
     $composeVer = (& docker @ctxArgs compose version --short).Trim()
     Write-Host "[aiagent-win] Docker Compose: $composeVer (OSType=$osType)"
 
-    # Detect WSL2 presence
     $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
     if ($wslCmd) {
         Write-Host "[aiagent-win] WSL2 CLI detected."
     } else {
         Write-Warning "[aiagent-win] WSL2 CLI not found; ensure Docker Desktop Linux VM is healthy."
     }
-    return $ctxArgs
+    return @{ CtxArgs = $ctxArgs; ActiveContext = $activeCtx }
 }
 
-$ctxArgs = Assert-DockerLinuxMode
+function Invoke-AiagentOps {
+    param([string[]]$OpsArgs)
+    $opsScript = Join-Path $PSScriptRoot "aiagent-ops.py"
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+    if (-not $pyCmd) {
+        throw "Python 3 is required to run aiagent-ops Cold Bootstrap and attestation verification."
+    }
+    & $pyCmd.Source $opsScript @OpsArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "aiagent-ops failed with exit code $LASTEXITCODE"
+    }
+}
+
+$dockerInfo = Assert-DockerLinuxMode
+$ctxArgs = $dockerInfo.CtxArgs
+$activeCtx = $dockerInfo.ActiveContext
 
 if ($Action -eq "doctor") {
-    Write-Host "[aiagent-win] Checking localhost:$Port availability..."
-    $conn = Test-NetConnection -ComputerName 127.0.0.1 -Port $Port -WarningAction SilentlyContinue
+    Write-Host "[aiagent-win] Checking localhost:$EffPort availability..."
+    $conn = Test-NetConnection -ComputerName 127.0.0.1 -Port $EffPort -WarningAction SilentlyContinue
     if ($conn.TcpTestSucceeded) {
-        Write-Warning "[aiagent-win] Port $Port is currently in use."
+        Write-Warning "[aiagent-win] Port $EffPort is currently in use."
     } else {
-        Write-Host "[aiagent-win] Port $Port is available."
+        Write-Host "[aiagent-win] Port $EffPort is available."
     }
-    Write-Host "[aiagent-win] Validating compose files..."
-    & docker @ctxArgs compose -f $ComposeBase -f $ComposeOverlay config --quiet
+    Write-Host "[aiagent-win] Validating compose files ($OverlayName)..."
+    & docker @ctxArgs compose -p $EffProject -f $ComposeBase -f $ComposeOverlay config --quiet
     Write-Host "[aiagent-win] Platform check passed (SUPPORTED_WITH_LIMITATIONS: WSL2/Docker Desktop lacks native Linux host nftables; relies on Docker internal networks + Sentinel)."
     exit 0
 }
 
-$env:AIAGENT_PORT = "$Port"
-$composeArgs = @("compose", "-f", $ComposeBase, "-f", $ComposeOverlay)
+$env:AIAGENT_PORT = "$EffPort"
+$env:AIAGENT_IMAGE_PREFIX = "$EffImagePrefix"
+$env:TAG = "$EffTag"
+$env:AIAGENT_DEPLOYMENT_MODE = "$EffMode"
+$env:AIAGENT_RESOURCE_PROFILE = "$EffProfile"
+$composeArgs = @("compose", "-p", $EffProject, "-f", $ComposeBase, "-f", $ComposeOverlay)
 
 switch ($Action) {
-    "install" {
+    { $_ -in @("install", "bootstrap") } {
         $secretsDir = Join-Path $ComposeDir "secrets"
-        if (-not (Test-Path (Join-Path $secretsDir "migrate_dsn"))) {
-            if ($DryRun) {
-                Write-Host "[aiagent-win] [dry-run] Would initialize secrets in $secretsDir"
+        $isoPath = Join-Path $ComposeDir "isolation.json"
+        if (Test-Path $isoPath -PathType Container) {
+            throw "$isoPath is a directory. Remove it before running install."
+        }
+
+        if (-not $DryRun) {
+            Write-Host "[aiagent-win] Ensuring secrets via upgrade-safe gen-secrets.sh (existing secrets preserved)..."
+            if (Get-Command bash -ErrorAction SilentlyContinue) {
+                & bash (Join-Path $PSScriptRoot "gen-secrets.sh")
+            } elseif (Get-Command wsl -ErrorAction SilentlyContinue) {
+                & wsl sh "deploy/scripts/gen-secrets.sh"
             } else {
-                Write-Host "[aiagent-win] Initializing secrets via WSL/sh gen-secrets.sh..."
-                if (Get-Command bash -ErrorAction SilentlyContinue) {
-                    & bash (Join-Path $PSScriptRoot "gen-secrets.sh")
-                } elseif (Get-Command wsl -ErrorAction SilentlyContinue) {
-                    & wsl sh "deploy/scripts/gen-secrets.sh"
-                } else {
-                    throw "Neither bash nor wsl found to run gen-secrets.sh."
-                }
+                throw "Neither bash nor wsl found to run gen-secrets.sh."
             }
         } else {
-            Write-Host "[aiagent-win] Existing secrets preserved at $secretsDir"
+            Write-Host "[aiagent-win] [dry-run] Would run upgrade-safe gen-secrets.sh for $secretsDir"
         }
 
         $egressPath = Join-Path $ComposeDir "egress.json"
@@ -109,19 +160,21 @@ switch ($Action) {
             Write-Host "[aiagent-win] Created $egressPath"
         }
 
-        $isoPath = Join-Path $ComposeDir "isolation.json"
-        if (Test-Path $isoPath -PathType Container) {
-            throw "$isoPath is a directory. Remove it before running install."
-        }
-        if (-not (Test-Path $isoPath) -and -not $DryRun) {
-            Set-Content -Path $isoPath -Value "{}" -Encoding utf8
-        }
-
-        & docker @ctxArgs @composeArgs config --quiet
-        if (-not $DryRun) {
-            & docker @ctxArgs @composeArgs up -d
-            Write-Host "[aiagent-win] Installed and started. Check http://127.0.0.1:$Port/readyz"
-        }
+        # Execute non-circular Cold Bootstrap state machine (cell probe -> signed isolation.json -> DB -> control services)
+        $bootArgs = @(
+            "bootstrap",
+            "--mode", $EffMode,
+            "--resource-profile", $EffProfile,
+            "--project", $EffProject,
+            "--docker-context", $activeCtx,
+            "--image-prefix", $EffImagePrefix,
+            "--tag", $EffTag,
+            "--port", "$EffPort"
+        )
+        if ($BuildLocal) { $bootArgs += "--build-local" }
+        if ($DryRun) { $bootArgs += "--dry-run" }
+        if ($NoStart) { $bootArgs += "--no-start" }
+        Invoke-AiagentOps -OpsArgs $bootArgs
     }
     "start"   { & docker @ctxArgs @composeArgs up -d }
     "stop"    { & docker @ctxArgs @composeArgs stop }

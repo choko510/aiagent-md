@@ -1,4 +1,4 @@
-"""Recovery incarnation fencing, production preflight check, and unified cost/latency observability (BE-55, BE-57, BE-58, BE-59, D1)."""
+"""Recovery incarnation fencing, production preflight check, and unified cost/latency observability (BE-55, BE-57, BE-58, BE-59, D1, R1-05)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ class ProductionPreflightReport:
     environment: str
     missing_requirements: tuple[str, ...] = field(default_factory=tuple)
     deployment_mode: str = "docker"
+    attestation_phase: str | None = None
+    deployment_identity: str | None = None
 
 
 def evaluate_production_preflight(
@@ -22,6 +24,9 @@ def evaluate_production_preflight(
     production_hard_off_intact: bool,
     docker_attested: bool | None = None,
     deployment_mode: str | None = None,
+    attestation_expired: bool = False,
+    attestation_phase: str | None = None,
+    deployment_identity: str | None = None,
 ) -> ProductionPreflightReport:
     """Fail-closed production preflight: supports Docker-first and Legacy KVM without downgrading invariants."""
     eff_mode = deployment_mode or ("docker" if docker_attested is not None else "kvm")
@@ -30,6 +35,8 @@ def evaluate_production_preflight(
         if eff_mode == "docker":
             if not bool(docker_attested):
                 missing.append("docker_isolation_attestation")
+            if attestation_expired:
+                missing.append("docker_isolation_attestation_expired")
         elif not kvm_attested:
             missing.append("kvm_isolation_attestation")
         if not sentinel_reachable:
@@ -43,6 +50,8 @@ def evaluate_production_preflight(
         environment=profile,
         missing_requirements=tuple(missing),
         deployment_mode=eff_mode,
+        attestation_phase=attestation_phase,
+        deployment_identity=deployment_identity,
     )
 
 

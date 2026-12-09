@@ -1,7 +1,12 @@
-# aiagent-md Docker-first backend images (D3-F, D4-D).
+# aiagent-md Docker-first backend images (D3-F, D4-D, R1-01, R1-09).
 # Multi-stage, reproducible, multi-arch (linux/amd64, linux/arm64) build.
-# Each service image carries ONLY its required package set; Chromium is installed ONLY when INSTALL_BROWSER=1
-# (default 0 for control services, saving ~450 MiB per image).
+# Each service image carries ONLY its required package set:
+#   - api, runtime, sentinel, migrate do NOT depend on playwright (/opt/venv/bin/playwright absent)
+#     and therefore install neither libatomic1 nor Chromium (~450 MiB saved per control image).
+#   - gateways and all depend on aiagent-browser -> playwright:
+#       * libatomic1 (~9 KB) is ALWAYS installed when Playwright's Node driver is present.
+#       * Chromium is installed when INSTALL_BROWSER=auto (default) or INSTALL_BROWSER=1.
+#       * Passing INSTALL_BROWSER=0 skips the Chromium binary while preserving Playwright driver deps.
 ARG PYTHON_IMAGE=python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
 
 FROM ${PYTHON_IMAGE} AS build
@@ -23,10 +28,12 @@ RUN uv export --locked --no-dev --no-hashes --no-editable $(for p in ${PACKAGES}
     find /opt/venv -type d -name "tests" -prune -exec rm -rf {} +
 
 FROM ${PYTHON_IMAGE} AS runtime-base
-ARG INSTALL_BROWSER=0
+ARG INSTALL_BROWSER=auto
 ARG OCI_REVISION=dev
+ARG OCI_CREATED=unknown
 LABEL org.opencontainers.image.source="https://github.com/choko510/aiagent-md" \
       org.opencontainers.image.revision="${OCI_REVISION}" \
+      org.opencontainers.image.created="${OCI_CREATED}" \
       org.opencontainers.image.title="aiagent-md-backend"
 RUN groupadd -g 10001 aiagent && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin aiagent
 COPY --from=build /opt/venv /opt/venv
@@ -39,10 +46,12 @@ ENV PATH=/opt/venv/bin:$PATH \
     AIAGENT_MIGRATIONS_DIR=/opt/aiagent/migrations \
     PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
     HOME=/tmp
-RUN if [ "${INSTALL_BROWSER}" = "1" ] && [ -x /opt/venv/bin/playwright ]; then \
+RUN if [ -x /opt/venv/bin/playwright ]; then \
       apt-get update && apt-get install -y --no-install-recommends libatomic1 && \
-      /opt/venv/bin/playwright install --with-deps chromium && \
-      chmod -R a+rX /opt/pw-browsers && \
+      if [ "${INSTALL_BROWSER}" = "auto" ] || [ "${INSTALL_BROWSER}" = "1" ]; then \
+        /opt/venv/bin/playwright install --with-deps chromium && \
+        chmod -R a+rX /opt/pw-browsers; \
+      fi && \
       rm -rf /var/lib/apt/lists/* /tmp/*; \
     fi
 USER 10001:10001

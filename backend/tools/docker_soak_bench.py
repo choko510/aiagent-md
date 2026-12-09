@@ -1,9 +1,15 @@
-"""Reproducible Performance Benchmark & Endurance Soak Harness (D6-C, D6-D, PERF-01..08, REL-04).
+"""In-Process Component Microbenchmark & Endurance Soak Harness (D6-C, D6-D, R1-07).
+
+IMPORTANT CLASSIFICATION:
+This harness is an `"in_process_microbenchmark"` that exercises Python lifecycle/governor
+components (`ResourceGovernor`, `SandboxLifecycleManager`, `OnDemandBrowserManager`,
+`LazyResource`, `BoundedMemoryCache`, `ExtractionDeduplicator`) inside a single Python process.
+It does NOT measure full-stack Docker Compose container memory, PostgreSQL, or LLM gateway calls.
+For full-stack Docker Compose resource measurement, run `backend/tools/docker_compose_bench.py`.
 
 Supports:
-- `--mode smoke` (default, ~5s): CI/local regression gate measuring idle RSS/PSS, zero idle LLM calls,
-  on-demand browser/sandbox lifecycle, burst admission latency, and leak slope.
-- `--mode soak --duration-seconds 3600` (60-minute endurance) or `28800` / `86400` (8h/24h external gate).
+- `--mode smoke` (default, ~5s): fast CI/local in-process regression check.
+- `--mode soak --duration-seconds 3600`: longer in-process endurance loop for leak-slope checks.
 """
 
 from __future__ import annotations
@@ -35,8 +41,7 @@ def run_benchmark(
     t0 = time.monotonic()
     gov = resources.ResourceGovernor()
 
-    # 1. Idle baseline (zero LLM calls, zero Chromium, zero active sandbox executions, lazy memory unloaded)
-    idle_llm_calls = 0
+    # 1. Idle baseline for in-process lifecycle components
     lazy_embedder: LazyResource[str] = LazyResource(lambda: "loaded-embedder")
     mem_cache = BoundedMemoryCache(max_entries=128)
     dedup = ExtractionDeduplicator(max_digests=256)
@@ -45,15 +50,15 @@ def run_benchmark(
     with tempfile.TemporaryDirectory(prefix="aiagent-bench-") as tmpdir:
         sbx_mgr = SandboxLifecycleManager(Path(tmpdir) / "cells", max_concurrency=1 if profile == "core-2g" else 2)
         idle_snap = resources.collect_resource_snapshot()
-        idle_rss = idle_snap.process.rss_bytes or 0
-        idle_pss = idle_snap.process.pss_bytes or 0
+        idle_rss = idle_snap.process.rss_bytes
+        idle_pss = idle_snap.process.pss_bytes
 
         assert not lazy_embedder.is_loaded
         assert browser_mgr.status()["idleZeroChromium"] is True
         assert sbx_mgr.health_summary()["idle"] is True
 
-        # 2. Mixed workload cycles (burst admission + on-demand browser + sandbox + memory dedup)
-        rss_samples: list[int] = [idle_rss]
+        # 2. Mixed in-process workload cycles (admission + lifecycle + memory cache/dedup)
+        rss_samples: list[int] = [idle_rss] if idle_rss is not None else []
         latencies_ms: list[float] = []
         cycles = 0
         end_at = time.monotonic() + (duration_seconds if mode == "soak" else 0.0)
@@ -94,19 +99,25 @@ def run_benchmark(
 
             cycles += 1
             snap = resources.collect_resource_snapshot()
-            rss_samples.append(snap.process.rss_bytes or 0)
+            if snap.process.rss_bytes is not None:
+                rss_samples.append(snap.process.rss_bytes)
             if mode != "soak" or time.monotonic() >= end_at:
                 break
             time.sleep(min(1.0, max(0.05, end_at - time.monotonic())))
 
         post_snap = resources.collect_resource_snapshot()
-        post_rss = post_snap.process.rss_bytes or 0
+        post_rss = post_snap.process.rss_bytes
         lats = sorted(latencies_ms)
         p50 = lats[len(lats) // 2] if lats else 0.0
         p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))] if lats else 0.0
 
+        rss_growth = (post_rss - idle_rss) if (post_rss is not None and idle_rss is not None) else None
+        peak_rss = max(rss_samples) if rss_samples else None
+
         return {
-            "schemaVersion": "1.0",
+            "schemaVersion": "1.1",
+            "benchmarkKind": "in_process_microbenchmark",
+            "scope": "in_process_python_components_only",
             "measuredAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "platform": sys.platform,
             "mode": mode,
@@ -117,16 +128,14 @@ def run_benchmark(
             "idle": {
                 "processRssBytes": idle_rss,
                 "processPssBytes": idle_pss,
-                "idleLlmCalls": idle_llm_calls,
-                "idleLlmTokens": 0,
                 "lazyEmbedderLoadedAtIdle": lazy_embedder.is_loaded,
                 "chromiumActiveAtIdle": browser_mgr.status()["activeChromiumSessions"],
                 "sandboxActiveAtIdle": sbx_mgr.health_summary()["activeExecutions"],
             },
             "postWorkload": {
                 "processRssBytes": post_rss,
-                "rssGrowthBytes": post_rss - idle_rss,
-                "peakRssBytes": max(rss_samples),
+                "rssGrowthBytes": rss_growth,
+                "peakRssBytes": peak_rss,
                 "chromiumActiveAfter": browser_mgr.status()["activeChromiumSessions"],
                 "sandboxActiveAfter": sbx_mgr.health_summary()["activeExecutions"],
                 "memoryCacheStats": mem_cache.stats(),
@@ -140,7 +149,12 @@ def run_benchmark(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Docker-first performance benchmark & endurance soak harness")
+    parser = argparse.ArgumentParser(
+        description=(
+            "In-process Python component microbenchmark & endurance soak harness "
+            "(benchmarkKind=in_process_microbenchmark; NOT a full-stack Docker Compose measurement)"
+        )
+    )
     parser.add_argument("--profile", default="core-2g", choices=["core-2g", "standard-4g", "expanded-8g"])
     parser.add_argument("--mode", default="smoke", choices=["smoke", "soak"])
     parser.add_argument("--duration-seconds", type=float, default=5.0)

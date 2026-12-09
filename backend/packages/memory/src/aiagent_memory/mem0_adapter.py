@@ -27,6 +27,7 @@ from typing import Any, Literal, Protocol
 
 from aiagent_context.models import SafeStop, Scope, forbid_secrets, utc_instant
 
+from .lazy_runtime import BoundedMemoryCache, LazyResource
 from .managed_mem0 import ProductionMem0ActivationContext, evaluate_conditional_production_activation
 from .retrieval import MemoryRecord, SemanticCandidate
 
@@ -88,8 +89,58 @@ class _Mem0Components:
     score_and_rank: Any
 
 
+def _import_mem0_components() -> _Mem0Components:
+    os.environ["MEM0_TELEMETRY"] = "false"
+    os.environ["MEM0_DIR"] = _isolated_mem0_dir()
+
+    import mem0
+    import mem0.memory.main as mem0_main
+    import mem0.memory.telemetry as mem0_telemetry
+    from mem0.configs.embeddings.base import BaseEmbedderConfig
+    from mem0.embeddings.base import EmbeddingBase
+    from mem0.utils.scoring import score_and_rank
+    from mem0.vector_stores.base import VectorStoreBase
+
+    try:
+        from mem0.vector_stores.pgvector import OutputData
+    except ImportError:  # isolated environments without psycopg/psycopg2
+        from pydantic import BaseModel
+
+        class _Mem0OutputData(BaseModel):
+            id: str | None = None
+            score: float | None = None
+            payload: dict[str, Any] | None = None
+
+        OutputData = _Mem0OutputData  # type: ignore[misc]
+
+    # Neutralize every telemetry hook verified in mem0ai==2.2.1.
+    mem0_telemetry.MEM0_TELEMETRY = False
+    mem0_telemetry.capture_event = _noop_telemetry
+    mem0_telemetry.capture_client_event = _noop_telemetry
+    mem0_telemetry._get_oss_telemetry = _return_none
+    if getattr(mem0_telemetry, "client_telemetry", None) is not None:
+        try:
+            mem0_telemetry.client_telemetry.close()
+        except Exception:
+            mem0_telemetry.client_telemetry.posthog = None
+    mem0_main.MEM0_TELEMETRY = False
+    mem0_main.capture_event = _noop_telemetry
+
+    return _Mem0Components(
+        version=str(getattr(mem0, "__version__", "unknown")),
+        EmbeddingBase=EmbeddingBase,
+        BaseEmbedderConfig=BaseEmbedderConfig,
+        VectorStoreBase=VectorStoreBase,
+        OutputData=OutputData,
+        score_and_rank=score_and_rank,
+    )
+
+
+_MEM0_COMPONENTS_LAZY: LazyResource[_Mem0Components] = LazyResource(_import_mem0_components)
+
+
 def _load_mem0_components() -> _Mem0Components:
-    """Lazy-load Mem0 OSS classes only when enabled, with telemetry & HOME isolated."""
+    """Lazy-load Mem0 OSS classes via LazyResource only when enabled, with telemetry & HOME isolated."""
     allowed, reason = semantic_memory_availability_decision()
     if not allowed:
         raise SafeStop(reason)
@@ -97,50 +148,7 @@ def _load_mem0_components() -> _Mem0Components:
     with _MEM0_LOCK:
         if _MEM0_COMPONENTS is not None:
             return _MEM0_COMPONENTS
-        os.environ["MEM0_TELEMETRY"] = "false"
-        os.environ["MEM0_DIR"] = _isolated_mem0_dir()
-
-        import mem0
-        import mem0.memory.main as mem0_main
-        import mem0.memory.telemetry as mem0_telemetry
-        from mem0.configs.embeddings.base import BaseEmbedderConfig
-        from mem0.embeddings.base import EmbeddingBase
-        from mem0.utils.scoring import score_and_rank
-        from mem0.vector_stores.base import VectorStoreBase
-
-        try:
-            from mem0.vector_stores.pgvector import OutputData
-        except ImportError:  # isolated environments without psycopg/psycopg2
-            from pydantic import BaseModel
-
-            class _Mem0OutputData(BaseModel):
-                id: str | None = None
-                score: float | None = None
-                payload: dict[str, Any] | None = None
-
-            OutputData = _Mem0OutputData  # type: ignore[misc]
-
-        # Neutralize every telemetry hook verified in mem0ai==2.2.1.
-        mem0_telemetry.MEM0_TELEMETRY = False
-        mem0_telemetry.capture_event = _noop_telemetry
-        mem0_telemetry.capture_client_event = _noop_telemetry
-        mem0_telemetry._get_oss_telemetry = _return_none
-        if getattr(mem0_telemetry, "client_telemetry", None) is not None:
-            try:
-                mem0_telemetry.client_telemetry.close()
-            except Exception:
-                mem0_telemetry.client_telemetry.posthog = None
-        mem0_main.MEM0_TELEMETRY = False
-        mem0_main.capture_event = _noop_telemetry
-
-        _MEM0_COMPONENTS = _Mem0Components(
-            version=str(getattr(mem0, "__version__", "unknown")),
-            EmbeddingBase=EmbeddingBase,
-            BaseEmbedderConfig=BaseEmbedderConfig,
-            VectorStoreBase=VectorStoreBase,
-            OutputData=OutputData,
-            score_and_rank=score_and_rank,
-        )
+        _MEM0_COMPONENTS = _MEM0_COMPONENTS_LAZY.get()
         return _MEM0_COMPONENTS
 
 
@@ -469,11 +477,34 @@ class Mem0SemanticAdapter:
         *,
         restore_incarnation: int = 1,
         min_score: float = 0.25,
+        retrieval_cache: BoundedMemoryCache | None = None,
+        cache_max_entries: int = 256,
+        cache_ttl_seconds: float | None = 60.0,
     ) -> None:
         self._embedding_port = embedding_port
         self._vector_store = vector_store
         self._restore_incarnation = restore_incarnation
         self._min_score = min_score
+        # Defer Mem0 vector-store bridge initialization until first real memory read/write.
+        self._vector_store_bridge: LazyResource[Any] = LazyResource(
+            lambda: create_mem0_vector_store(self._vector_store)
+        )
+        self._retrieval_cache = (
+            retrieval_cache
+            if retrieval_cache is not None
+            else BoundedMemoryCache(max_entries=cache_max_entries, ttl_seconds=cache_ttl_seconds)
+        )
+
+    def invalidate_tenant_cache(self, tenant_id: str) -> int:
+        """Invalidate all cached semantic retrieval entries for a tenant (write/delete/tombstone)."""
+        return self._retrieval_cache.invalidate_tenant(tenant_id)
+
+    def runtime_stats(self) -> dict[str, Any]:
+        return {
+            "mem0ComponentsLoaded": _MEM0_COMPONENTS_LAZY.is_loaded,
+            "vectorStoreBridgeLoaded": self._vector_store_bridge.is_loaded,
+            "retrievalCache": self._retrieval_cache.stats(),
+        }
 
     @property
     def model_version(self) -> str:
@@ -515,7 +546,7 @@ class Mem0SemanticAdapter:
             task_id=task_id,
             deadline_ms=deadline_ms,
         )
-        store_bridge = create_mem0_vector_store(self._vector_store)
+        store_bridge = self._vector_store_bridge.get()
         vec = embedder.embed(record.text, memory_action="add")
         digest = sha256(record.text.encode("utf-8")).hexdigest()
         inc = self._restore_incarnation if restore_incarnation is None else restore_incarnation
@@ -531,6 +562,7 @@ class Mem0SemanticAdapter:
             "content_digest": digest,
         }
         store_bridge.insert([vec], [payload], [record.ref])
+        self._retrieval_cache.invalidate_tenant(record.tenant_id)
         return digest
 
     def delete_record(
@@ -543,12 +575,13 @@ class Mem0SemanticAdapter:
         allowed, reason = semantic_memory_availability_decision()
         if not allowed:
             raise SafeStop(reason)
-        store_bridge = create_mem0_vector_store(self._vector_store)
+        store_bridge = self._vector_store_bridge.get()
         store_bridge.delete(
             memory_id,
             tenant_id=tenant_id,
             embedding_model_version=embedding_model_version,
         )
+        self._retrieval_cache.invalidate_tenant(tenant_id)
 
     def search_candidates(
         self,
@@ -563,9 +596,18 @@ class Mem0SemanticAdapter:
         if not allowed:
             raise SafeStop(reason)
         forbid_secrets(query)
+        bounded_limit = max(1, min(limit, 40))
+        q_hash = sha256(query.encode("utf-8")).hexdigest()
+        cache_key = (
+            f"{scope.owner_id}|{scope.task_id}|{self._restore_incarnation}|"
+            f"{self._embedding_port.model_version}|{bounded_limit}|{self._min_score:.4f}|{q_hash}"
+        )
+        cached = self._retrieval_cache.get(scope.tenant_id, cache_key)
+        if cached is not None:
+            return tuple(cached)
+
         comp = _load_mem0_components()
         started = time.monotonic()
-        bounded_limit = max(1, min(limit, 40))
 
         embedder = create_mem0_embedder(
             self._embedding_port,
@@ -579,7 +621,7 @@ class Mem0SemanticAdapter:
         if elapsed_ms > deadline_ms:
             raise SafeStop("VECTOR_DEADLINE_EXCEEDED")
 
-        store_bridge = create_mem0_vector_store(self._vector_store)
+        store_bridge = self._vector_store_bridge.get()
         raw_hits = store_bridge.search(
             query="",
             vectors=query_vec,
@@ -624,4 +666,6 @@ class Mem0SemanticAdapter:
                     content_digest=str(payload.get("content_digest") or ""),
                 )
             )
-        return tuple(candidates)
+        result = tuple(candidates)
+        self._retrieval_cache.put(scope.tenant_id, cache_key, result)
+        return result

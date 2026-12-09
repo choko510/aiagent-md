@@ -1,45 +1,59 @@
 #!/usr/bin/env sh
-# Build aiagent-md Docker images (D3-F, D4-D, D5-B).
+# Build aiagent-md Docker images (D3-F, D4-D, D5-B, R1-01, R1-09).
 #
 # Usage:
-#   sh deploy/docker/build.sh [--dev] [--all] [--platform linux/amd64,linux/arm64] [--registry ghcr.io/choko510]
+#   sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent|ghcr.io/choko510/aiagent]
+#                             [--tag dev] [--platform linux/amd64,linux/arm64]
+#                             [--verify-entrypoints] [--push]
+#
+# Image naming contract (unified across local builds, GHCR, and deploy/compose/compose.yaml):
+#   ${AIAGENT_IMAGE_PREFIX:-aiagent}/<service>:${TAG:-dev}
+#   Services (7 total): api, runtime, gateways, sentinel, migrate, cell, all
 #
 # Never pushes to any remote registry unless --push is explicitly passed by an operator.
 set -eu
 cd "$(dirname "$0")/../.."
 TAG=${TAG:-dev}
-REGISTRY=${REGISTRY:-}
+IMAGE_PREFIX=${AIAGENT_IMAGE_PREFIX:-aiagent}
 PLATFORM=${PLATFORM:-}
 BUILD_DEV=0
 BUILD_ALL=${BUILD_ALL:-0}
+VERIFY_ENTRYPOINTS=0
 PUSH=0
 REV=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
+CREATED=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --dev) BUILD_DEV=1 ;;
     --all) BUILD_ALL=1 ;;
+    --prefix) shift; IMAGE_PREFIX="$1" ;;
+    --registry) shift; IMAGE_PREFIX="${1%/}/aiagent" ;;
+    --tag) shift; TAG="$1" ;;
     --platform) shift; PLATFORM="$1" ;;
-    --registry) shift; REGISTRY="$1" ;;
+    --verify-entrypoints) VERIFY_ENTRYPOINTS=1 ;;
     --push) PUSH=1 ;;
+    -h|--help)
+      echo "Usage: sh deploy/docker/build.sh [--dev] [--all] [--prefix aiagent] [--tag dev] [--platform linux/amd64,linux/arm64] [--verify-entrypoints] [--push]"
+      exit 0
+      ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
 
 img_name() {
-  if [ -n "$REGISTRY" ]; then
-    printf '%s/aiagent-%s:%s' "$REGISTRY" "$1" "$TAG"
-  else
-    printf 'aiagent/%s:%s' "$1" "$TAG"
-  fi
+  printf '%s/%s:%s' "${IMAGE_PREFIX%/}" "$1" "$TAG"
 }
 
 run_build() {
   dockerfile="$1"; target="$2"; name="$3"; packages="$4"; install_browser="$5"
   tag_ref=$(img_name "$name")
   if [ -n "$PLATFORM" ]; then
-    set -- docker buildx build --platform "$PLATFORM" -f "$dockerfile" --build-arg OCI_REVISION="$REV" -t "$tag_ref"
+    set -- docker buildx build --platform "$PLATFORM" -f "$dockerfile" \
+      --build-arg OCI_REVISION="$REV" \
+      --build-arg OCI_CREATED="$CREATED" \
+      -t "$tag_ref"
     if [ -n "$target" ]; then set -- "$@" --target "$target"; fi
     if [ -n "$packages" ]; then set -- "$@" --build-arg PACKAGES="$packages" --build-arg INSTALL_BROWSER="$install_browser"; fi
     if [ "$PUSH" = "1" ]; then
@@ -51,23 +65,47 @@ run_build() {
     fi
     "$@" .
   else
-    set -- docker build -f "$dockerfile" --build-arg OCI_REVISION="$REV" -t "$tag_ref"
+    set -- docker build -f "$dockerfile" \
+      --build-arg OCI_REVISION="$REV" \
+      --build-arg OCI_CREATED="$CREATED" \
+      -t "$tag_ref"
     if [ -n "$target" ]; then set -- "$@" --target "$target"; fi
     if [ -n "$packages" ]; then set -- "$@" --build-arg PACKAGES="$packages" --build-arg INSTALL_BROWSER="$install_browser"; fi
     "$@" .
   fi
 }
 
+verify_entrypoint() {
+  svc="$1"; check_cmd="$2"
+  tag_ref=$(img_name "$svc")
+  echo "[verify-entrypoint] $tag_ref"
+  docker run --rm --network none --entrypoint python "$tag_ref" -c "$check_cmd"
+}
+
 if [ "$BUILD_DEV" = "1" ]; then
-  run_build deploy/docker/Dockerfile runtime-base all "aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime aiagent-core" 1
+  run_build deploy/docker/Dockerfile runtime-base all "aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime aiagent-core" auto
 else
-  run_build deploy/docker/Dockerfile runtime-base api      "aiagent-api" 0
-  run_build deploy/docker/Dockerfile runtime-base runtime  "aiagent-runtime" 0
-  run_build deploy/docker/Dockerfile runtime-base gateways "aiagent-gateways" 1
+  run_build deploy/docker/Dockerfile runtime-base api      "aiagent-api"      0
+  run_build deploy/docker/Dockerfile runtime-base runtime  "aiagent-runtime"  0
+  run_build deploy/docker/Dockerfile runtime-base gateways "aiagent-gateways" auto
   run_build deploy/docker/Dockerfile runtime-base sentinel "aiagent-sentinel" 0
-  run_build deploy/docker/Dockerfile runtime-base migrate  "aiagent-core" 0
+  run_build deploy/docker/Dockerfile runtime-base migrate  "aiagent-core"     0
   if [ "$BUILD_ALL" = "1" ]; then
-    run_build deploy/docker/Dockerfile runtime-base all "aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime aiagent-core" 1
+    run_build deploy/docker/Dockerfile runtime-base all "aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime aiagent-core" auto
   fi
 fi
 run_build deploy/docker/Dockerfile.cell cell-runtime cell "" 1
+
+if [ "$VERIFY_ENTRYPOINTS" = "1" ]; then
+  if [ "$BUILD_DEV" != "1" ]; then
+    verify_entrypoint api      "import aiagent_api.app, importlib.util; assert importlib.util.find_spec('playwright') is None"
+    verify_entrypoint runtime  "import aiagent_runtime.worker, importlib.util; assert importlib.util.find_spec('playwright') is None"
+    verify_entrypoint gateways "import aiagent_gateways.servers, playwright.async_api"
+    verify_entrypoint sentinel "import aiagent_sentinel.main, importlib.util; assert importlib.util.find_spec('playwright') is None"
+    verify_entrypoint migrate  "import aiagent_core.migrate, aiagent_core.relay_main, aiagent_core.tcpforward, importlib.util; assert importlib.util.find_spec('playwright') is None"
+  fi
+  if [ "$BUILD_DEV" = "1" ] || [ "$BUILD_ALL" = "1" ]; then
+    verify_entrypoint all      "import aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main, playwright.async_api"
+  fi
+  verify_entrypoint cell       "import aiagent_sandbox.supervisor, aiagent_sandbox.browser_debug_worker, playwright.async_api, importlib.util; assert importlib.util.find_spec('psycopg') is None"
+fi

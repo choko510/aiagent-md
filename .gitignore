@@ -5,3 +5,5 @@ web/dist/
 web/node_modules/
 
 devtools/free_ai/.runs/
+deploy/compose/.aiagent-deploy.json
+deploy/compose/.aiagent-bootstrap.json

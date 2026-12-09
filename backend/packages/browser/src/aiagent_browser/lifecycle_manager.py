@@ -1,4 +1,4 @@
-"""On-demand Browser Worker Lifecycle Manager (D3-B, PERF-04).
+"""On-demand Browser Worker Lifecycle Manager (D3-B, PERF-04, R1-06).
 
 Guarantees:
 - Zero Chromium processes when idle (`active_count == 0`).
@@ -11,6 +11,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -36,6 +37,26 @@ class BrowserInstanceHandle:
     closed: bool = False
 
 
+def _env_float(name: str, default: float, *, minimum: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, float(raw))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, *, minimum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
 @dataclass
 class OnDemandBrowserManager:
     """Tracks on-demand Chromium browser handles with tenant-isolated reuse and safe idle reaping."""
@@ -49,6 +70,35 @@ class OnDemandBrowserManager:
     _launches: int = 0
     _reuses: int = 0
     _reaped: int = 0
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        idle_timeout_s: float | None = None,
+        max_sessions: int | None = None,
+        default_max_sessions: int = 2,
+        default_idle_timeout_s: float = 180.0,
+        launcher: Callable[[str, str, str, str], int | None] | None = None,
+        terminator: Callable[[BrowserInstanceHandle], None] | None = None,
+    ) -> OnDemandBrowserManager:
+        """Build manager from AIAGENT_BROWSER_IDLE_TIMEOUT_S and AIAGENT_BROWSER_MAX_SESSIONS."""
+        resolved_idle = (
+            max(10.0, float(idle_timeout_s))
+            if idle_timeout_s is not None
+            else _env_float("AIAGENT_BROWSER_IDLE_TIMEOUT_S", default_idle_timeout_s, minimum=10.0)
+        )
+        resolved_max = (
+            max(1, int(max_sessions))
+            if max_sessions is not None
+            else _env_int("AIAGENT_BROWSER_MAX_SESSIONS", default_max_sessions, minimum=1)
+        )
+        return cls(
+            max_sessions=resolved_max,
+            idle_timeout_s=resolved_idle,
+            launcher=launcher,
+            terminator=terminator,
+        )
 
     def acquire(
         self,
@@ -88,6 +138,14 @@ class OnDemandBrowserManager:
             self._sessions[session_id] = handle
             self._launches += 1
             return handle
+
+    def touch(self, session_id: str, *, now: float | None = None) -> None:
+        """Refresh last_used_at for an active session so active work is never reaped."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            h = self._sessions.get(session_id)
+            if h is not None and not h.closed:
+                h.last_used_at = ts
 
     def set_human_takeover(self, session_id: str, active: bool, *, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now

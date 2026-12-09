@@ -81,6 +81,28 @@
         "waitpid", "write", "writev", "arch_prctl"
       ],
       "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "names": ["mount"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 3,
+          "value": 46,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": ["mount"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 3,
+          "value": 2097198,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
     }
   ]
 }

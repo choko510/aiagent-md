@@ -6,6 +6,11 @@ only in the development profile. Secret values are wrapped in `Secret` so they n
 Deployment modes (ADR-043):
 - `docker` (default): Docker-first standard production deployment with real-environment Docker isolation attestation.
 - `kvm` (legacy): Legacy two-VM KVM/QEMU isolation profile (ADR-018), retained for migration compatibility.
+
+Attestation key separation (R1-05):
+- Runtime services verify attestations using `AIAGENT_ATTESTATION_VERIFY_KEY_FILE` (read-only Ed25519 public key or
+  HMAC verification key), falling back to `AIAGENT_ATTESTATION_HMAC_KEY_FILE`.
+- Operator tooling signs attestations using `AIAGENT_ATTESTATION_SIGNING_KEY_FILE` (or `AIAGENT_ATTESTATION_HMAC_KEY_FILE`).
 """
 
 from __future__ import annotations
@@ -158,6 +163,43 @@ def _is_valid_legacy_kvm_attestation(att: dict[str, object]) -> bool:
     return True
 
 
+def verify_isolation_attestation(
+    env: Mapping[str, str] | None = None,
+    *,
+    require_signature: bool = True,
+) -> tuple[bool, tuple[str, ...]]:
+    """Verify the isolation attestation file against mode, signature, expiry, and optional deployment bindings."""
+    e = env if env is not None else os.environ
+    att = isolation_attestation(e)
+    if not att:
+        return False, ("attestation_missing",)
+    explicit_mode = e.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
+    mode = deployment_mode(e)
+    att_mode = str(att.get("mode") or "").strip().lower()
+    if mode == "kvm" or (
+        not explicit_mode and (att_mode == "kvm" or (not att_mode and any(k in att for k in REQUIRED_ATTESTATION)))
+    ):
+        missing = [k for k in REQUIRED_ATTESTATION if att.get(k) is not True]
+        if missing:
+            return False, tuple(missing)
+        if not _is_valid_legacy_kvm_attestation(att):
+            return False, ("attestation_expired",)
+        return True, ()
+
+    verify_key = docker_attestation.load_attestation_verify_key(e)
+    expected_identity = e.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None
+    expected_project = e.get("AIAGENT_COMPOSE_PROJECT", "").strip() or None
+    expected_compose_sha = e.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip() or None
+    return docker_attestation.validate_docker_attestation(
+        att,
+        hmac_key=verify_key,
+        require_signature=require_signature,
+        expected_deployment_identity=expected_identity,
+        expected_compose_project=expected_project,
+        expected_effective_compose_sha256=expected_compose_sha,
+    )
+
+
 def require_isolation(component: str) -> None:
     att = isolation_attestation()
     explicit_mode = os.environ.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
@@ -175,9 +217,17 @@ def require_isolation(component: str) -> None:
             raise ConfigError(f"{component}: production safety requirements not met: isolation attestation expired")
         return
 
-    hmac_key = docker_attestation.load_attestation_hmac_key()
+    verify_key = docker_attestation.load_attestation_verify_key()
+    expected_identity = os.environ.get("AIAGENT_DEPLOYMENT_IDENTITY", "").strip() or None
+    expected_project = os.environ.get("AIAGENT_COMPOSE_PROJECT", "").strip() or None
+    expected_compose_sha = os.environ.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256", "").strip() or None
     ok, failures = docker_attestation.validate_docker_attestation(
-        att, hmac_key=hmac_key, require_signature=(profile() == "production")
+        att,
+        hmac_key=verify_key,
+        require_signature=(profile() == "production"),
+        expected_deployment_identity=expected_identity,
+        expected_compose_project=expected_project,
+        expected_effective_compose_sha256=expected_compose_sha,
     )
     checks = {f"docker isolation attestation: {k}": (k not in failures) for k in REQUIRED_DOCKER_ATTESTATION}
     for f in failures:
@@ -255,29 +305,12 @@ def _has_valid_32byte_encryption_key(env: dict[str, str] | None = None) -> bool:
 
 
 def _is_valid_isolation_attestation(env: dict[str, str] | None = None) -> bool:
-    import json
-
     e = env if env is not None else os.environ
     att_path = e.get("AIAGENT_ISOLATION_ATTESTATION_FILE", "").strip()
     if not att_path or not os.path.isfile(att_path):
         return False
-    try:
-        with open(att_path, encoding="utf-8") as f:
-            att = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(att, dict) or not att:
-        return False
-    explicit_mode = e.get("AIAGENT_DEPLOYMENT_MODE", "").strip().lower()
-    mode = deployment_mode(e)
-    att_mode = str(att.get("mode") or "").strip().lower()
-    if explicit_mode == "docker" or att_mode == "docker":
-        if mode == "kvm":
-            return False
-        hmac_key = docker_attestation.load_attestation_hmac_key(e)
-        ok, _failures = docker_attestation.validate_docker_attestation(att, hmac_key=hmac_key, require_signature=True)
-        return ok
-    return _is_valid_legacy_kvm_attestation(att)
+    ok, _failures = verify_isolation_attestation(e, require_signature=True)
+    return ok
 
 
 def verify_mem0_production_preconditions(env: dict[str, str] | None = None) -> tuple[bool, tuple[str, ...]]:
