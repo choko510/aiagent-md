@@ -1,24 +1,103 @@
 {
   "campaignId": "docker-first-selfhosting-20261209",
+  "remediationPhase": "R1",
   "repository": "choko510/aiagent-md",
   "baseBranch": "main",
   "baseSha": "9bf0036d8b773752c3c511004e8341acfdc53393",
+  "r1StartSha": "09c92511dd765f8d1c20435f7be287ffeaef1f82",
+  "verifiedCiSha": "2742574",
   "branch": "integration/docker-first-selfhosting",
   "draftPrNumber": 169,
   "draftPrUrl": "https://github.com/choko510/aiagent-md/pull/169",
   "schemaVersion": 62,
   "startedAt": "2026-12-09T00:29:13+09:00",
-  "completedAt": "2026-12-09T01:00:00+09:00",
+  "updatedAt": "2026-12-09T14:22:00+09:00",
   "adrNumber": "ADR-043",
   "supersedesAdr": ["ADR-018"],
-  "openPrsCheckedAtFinish": [149, 158, 160, 161, 164, 165, 166, 168],
+  "openPrsCheckedAtFinish": [168, 169],
   "openPrFileConflicts": 0,
-  "independentReview": {
-    "verdict": "APPROVED",
-    "p0Remaining": 0,
-    "p1Remaining": 0,
-    "p2Remaining": ["P2-7 (post-UI-merge wiring)", "P2-9 (cell supervisor bounded caps)"],
-    "p3Remaining": ["P3-11 (pgvector digest pin at release)"]
+  "gateCounts": {
+    "total": 50,
+    "pass": 45,
+    "blockedExternal": 4,
+    "parkedIntegration": 1,
+    "byEvidenceLevel": {
+      "PRODUCTION_E2E_VERIFIED": 27,
+      "INTEGRATION_VERIFIED": 15,
+      "UNIT_VERIFIED": 3,
+      "IMPLEMENTED": 4,
+      "NOT_VERIFIED": 1,
+      "PHYSICAL_DEVICE_VERIFIED": 0
+    }
+  },
+  "ciRuns": {
+    "dockerFirstCi": "https://github.com/choko510/aiagent-md/actions/runs/48233355013",
+    "backendCi": "https://github.com/choko510/aiagent-md/actions/runs/48233354969",
+    "offlineCi": "https://github.com/choko510/aiagent-md/actions/runs/48233355008",
+    "staticContractsCi": "https://github.com/choko510/aiagent-md/actions/runs/48233354968",
+    "checksPassed": 14,
+    "checksTotal": 14
+  },
+  "r1ProductionE2e": {
+    "profile": "core-2g",
+    "stepsPassed": 20,
+    "stepsTotal": 20,
+    "durationSeconds": 206.7415,
+    "providerMode": "local_test_fixture_via_sentinel",
+    "liveExternalProviderVerified": false,
+    "browserCgroupV2Enforced": true,
+    "directEgressBlocked": true
+  },
+  "r1ComposeBenchmark": {
+    "benchmarkKind": "docker_compose_fullstack",
+    "measuredAt": "2026-12-09T05:19:28.252838Z",
+    "profiles": {
+      "core-2g": {
+        "containers": 9,
+        "memoryLimitSumMiB": 2000.0,
+        "idleDockerStatsMiB": 589.99,
+        "idleCgroupCurrentMiB": 668.89,
+        "idleCgroupPeakMiB": 772.79,
+        "idlePssMiB": 634.52,
+        "activeDockerStatsMiB": 590.32,
+        "postIdleDockerStatsMiB": 589.36,
+        "postgresConnections": 12,
+        "idleLlmCalls": 0,
+        "idleChromiumProcesses": 0,
+        "anyOomKilled": false,
+        "totalRestartCount": 0
+      },
+      "standard-4g": {
+        "containers": 9,
+        "memoryLimitSumMiB": 4032.0,
+        "idleDockerStatsMiB": 592.78,
+        "idleCgroupCurrentMiB": 672.29,
+        "idleCgroupPeakMiB": 773.95,
+        "idlePssMiB": 633.98,
+        "activeDockerStatsMiB": 593.45,
+        "postIdleDockerStatsMiB": 592.56,
+        "postgresConnections": 12,
+        "idleLlmCalls": 0,
+        "idleChromiumProcesses": 0,
+        "anyOomKilled": false,
+        "totalRestartCount": 0
+      },
+      "expanded-8g": {
+        "containers": 10,
+        "memoryLimitSumMiB": 8256.0,
+        "idleDockerStatsMiB": 676.40,
+        "idleCgroupCurrentMiB": 756.88,
+        "idleCgroupPeakMiB": 870.89,
+        "idlePssMiB": 709.61,
+        "activeDockerStatsMiB": 677.23,
+        "postIdleDockerStatsMiB": 677.83,
+        "postgresConnections": 15,
+        "idleLlmCalls": 0,
+        "idleChromiumProcesses": 0,
+        "anyOomKilled": false,
+        "totalRestartCount": 0
+      }
+    }
   },
   "waves": {
     "D0": "COMPLETED",
@@ -29,7 +108,8 @@
     "D5": "COMPLETED",
     "D6": "COMPLETED",
     "D7": "COMPLETED",
-    "D8": "COMPLETED"
+    "D8": "COMPLETED",
+    "R1": "COMPLETED"
   },
   "verdict": "DOCKER_FIRST_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
   "secondaryVerdict": "DOCKER_FIRST_READY_FOR_INTEGRATION"

@@ -1,36 +1,40 @@
-# Final Campaign Report: Docker-first Lightweight Self-hosting (D0–D8)
+# Final Campaign Report: Docker-first Lightweight Self-hosting (D0–D8 + R1)
 
 ## 1. Campaign Summary
 
-- **Campaign ID**: `docker-first-selfhosting-20261209`
+- **Campaign ID**: `docker-first-selfhosting-20261209` (including R1 Production Integration, Regression Repair & Evidence Hardening)
 - **Base `main` SHA**: `9bf0036d8b773752c3c511004e8341acfdc53393`
 - **Branch**: `integration/docker-first-selfhosting`
-- **Draft PR**: `#169` (`feat(deploy): Docker-first lightweight self-hosting and universal deployment`)
+- **Draft PR**: `#169` (`https://github.com/choko510/aiagent-md/pull/169`)
 - **Schema Version**: `62` (unchanged; 0 migrations added)
-- **Final Verdict**: **`DOCKER_FIRST_CODE_ACCEPTED_WITH_EXTERNAL_GATES`** *(Secondary: `DOCKER_FIRST_READY_FOR_INTEGRATION` pending unmerged UI/Rust PRs `#166` / `#168`)*
-- **Merge Recommendation**: **Ready for code review & owner approval** (0 P0, 0 P1, 0 Open PR file conflicts, all executable internal gates PASS; external hardware/Windows/ARM64/60m soak/GHCR-publish gates remain explicitly tracked).
+- **Verified CI Runs (`2742574`, 14/14 checks PASS)**:
+  - Docker-first CI: `https://github.com/choko510/aiagent-md/actions/runs/48233355013`
+  - Backend CI: `https://github.com/choko510/aiagent-md/actions/runs/48233354969`
+  - Offline CI: `https://github.com/choko510/aiagent-md/actions/runs/48233355008`
+  - Static Contracts CI: `https://github.com/choko510/aiagent-md/actions/runs/48233354968`
+- **Final Verdict**: **`DOCKER_FIRST_CODE_ACCEPTED_WITH_EXTERNAL_GATES`** *(Secondary: `DOCKER_FIRST_READY_FOR_INTEGRATION` pending unmerged PR `#168`)*
 
-## 2. Wave Summary (D0–D8)
+## 2. R1 Remediation Summary (R1-01 through R1-10)
 
-- **D0**: Audited `main` (`9bf0036`), all 8 Open PRs (`#149, #158, #160, #161, #164, #165, #166, #168`), KVM/vsock/Compose dependencies, baseline tests, and resource footprint. Opened single cumulative Draft PR `#169`.
-- **D1**: Established Docker-first standard mode (`AIAGENT_DEPLOYMENT_MODE=docker`, `ADR-043`), real-environment HMAC-signed Docker Isolation Attestation (`docker_attestation.py`), hardened internal RPC (`rpc.py`), and Legacy KVM preservation (`compose.kvm-legacy.yaml`).
-- **D2**: Added `deploy/docker/seccomp-cell.json`, idempotent Linux host `deploy/nftables/docker-egress-host.nft`, `SandboxLifecycleManager` (`docker_lifecycle.py`), and hardened `cell` on `sandbox-rpc` (`internal: true`).
-- **D3 & D6**: Upgraded `compose.yaml` (`pgvector/pgvector:pg16`, tuned PG flags, `replicas: 1`, `cell` integrated), created `compose.core-2g.yaml` / `compose.standard-4g.yaml` / `compose.expanded-8g.yaml` **without disabling any features**, added `.dockerignore`, multi-stage `Dockerfile`/`Dockerfile.cell` (`INSTALL_BROWSER=0` on control images), `OnDemandBrowserManager`, `LazyResource`/`BoundedMemoryCache`/`ExtractionDeduplicator`, and `backend/tools/docker_soak_bench.py`.
-- **D4 & D5**: Implemented 5-state `Platform Doctor` (`platform_doctor.py`), expanded `aiagent-ops` CLI (`platform-doctor`, `docker-attest`, `restart`, `logs`, `update`, `repair`, `uninstall`), created idempotent `deploy/scripts/install.sh` and Windows 11/WSL2 `deploy/scripts/install.ps1`, and authored all operational guides.
-- **D7**: Added standalone `.github/workflows/docker-first-ci.yml` (free `ubuntu-latest`, PG16, Compose validation, amd64 & arm64 no-push builds — 4/4 jobs PASS). Independent Reviewer Subagent identified 3 P0 & 3 P1 blockers; all were fixed and independently re-verified (**APPROVED — 0 P0, 0 P1 remaining**).
-- **D8**: Re-verified `main` & all Open PRs (0 conflicts), resolved `mypy` & `check_python_first.py` & `validate_spec_migration.py` static checks, and finalized all acceptance ledgers.
+- **R1-01 (Playwright `libatomic.so.1` Regression)**: Restored `libatomic1` installation in `deploy/docker/Dockerfile` whenever Playwright is present, preserving `INSTALL_BROWSER=0` on control images (`api` = `539.3 MiB`, no Chromium) while keeping `compose-isolation` and `cell-and-compose` green.
+- **R1-02 (Browser Cell cgroup v2 Regression)**: Verified `cgroup: private` + `seccomp-cell.json` (`MS_REMOUNT` flags `46`/`2097198` allowlist) + `apparmor=unconfined` on `cell` in `compose.yaml` (and `!override` in `compose.dev.yaml`), achieving `cgroupEnforced: true` in real production E2E Step 14 and full `compose-isolation` PASS.
+- **R1-03 (Non-Circular Cold Bootstrap & Attestation Lifecycle)**: Implemented `UNINITIALIZED -> PRECHECK -> IMAGES_VERIFIED -> SECRETS_READY -> ISOLATION_PROBE_RUNNING -> ISOLATION_VERIFIED -> DATABASE_READY -> CONTROL_SERVICES_STARTING -> READY` in `install.sh` / `ops.py`, plus idempotent `memory-tombstone-init` in `compose.yaml`'s `migrate` one-shot and pre-owned `/var/lib/aiagent/memory-tombstones` (`10001:10001`) in `Dockerfile`.
+- **R1-04 (20-Step Real Production Compose E2E)**: Executed all 20 steps in `AIAGENT_PROFILE=production` (`core-2g`, `20/20 PASS` in `206.74s`, `providerMode: local_test_fixture_via_sentinel`, `liveExternalProviderVerified: false`) covering cold bootstrap, PG16 migrations (Schema 62), 9 healthy services, `/healthz` + `/readyz`, Owner auth, HMAC RPC + invalid-key rejection, secret separation, sandbox execution, Browser Cell cgroup v2, Sentinel allow/deny + direct egress block, Memory + external tombstone log, graceful stop/restart persistence, and clean teardown.
+- **R1-05 (Docker Isolation Attestation Hardening)**: Enforced active TCP/DNS/seccomp/cgroup/cap probes, full binding, separate `attestation_hmac_key`, and fail-closed rejection on unsigned/expired/tampered attestations.
+- **R1-06 (Production Optimization Wiring)**: Wired `SandboxLifecycleManager`, `OnDemandBrowserManager`, `LazyResource`/`BoundedMemoryCache`/`ExtractionDeduplicator`, and `HostResourceGovernor` into production runtime paths with 0 conflicts against PR `#168`.
+- **R1-07 (Real Full-Stack Docker Compose Resource Benchmark)**: Reclassified `docker_soak_bench.py` as `in_process_microbenchmark` and ran real full-stack `docker_compose_bench.py` across all 3 profiles (`core-2g`, `standard-4g`, `expanded-8g`) in CI:
 
-## 3. Security, Platform & Remaining Issues
+| Profile | Containers | Limit Sum | Idle `docker stats` | Idle cgroup Current | Idle cgroup Peak | Idle PSS | Active `docker stats` | Post-Idle `docker stats` | PG Conns | Idle LLM Calls | Idle Chromium | OOM / Restarts |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `core-2g` | 9 | 2,000 MiB | 589.99 MiB | 668.89 MiB | 772.79 MiB | 634.52 MiB | 590.32 MiB | 589.36 MiB | 12 | 0 | 0 | 0 / 0 |
+| `standard-4g` | 9 | 4,032 MiB | 592.78 MiB | 672.29 MiB | 773.95 MiB | 633.98 MiB | 593.45 MiB | 592.56 MiB | 12 | 0 | 0 | 0 / 0 |
+| `expanded-8g` | 10 | 8,256 MiB | 676.40 MiB | 756.88 MiB | 870.89 MiB | 709.61 MiB | 677.23 MiB | 677.83 MiB | 15 | 0 | 0 | 0 / 0 |
 
-- **Independent Review**: **APPROVED** (0 P0, 0 P1).
-- **Remaining Non-Blocking P2 / P3**:
-  - `P2-7`: Wire `SandboxLifecycleManager`, `OnDemandBrowserManager`, and `lazy_runtime` into `worker.py`/`servers.py`/`supervisor.py` after UI PR `#166` merges (parked to avoid touching PR `#166`'s protected files).
-  - `P2-9`: `cell` supervisor retains minimal `cap_add: [SETUID, SETGID, SYS_ADMIN, CHOWN, KILL]` required for per-task UID `10002` drop + `CLONE_NEWNET`/`CLONE_NEWPID`, bounded by `seccomp-cell.json`, `read_only: true`, `sandbox-rpc`, and `ALLOWED_CELL_CAPS` attestation.
-  - `P3-11`: Pin `pgvector/pgvector:pg16` by `@sha256:` digest at release cut.
-- **External Gates (`external-gates.md`)**: Physical Windows 11/WSL2 (`PLAT-02`), physical ARM64 runtime (`PLAT-04`), physical 2 GiB host, physical Legacy KVM migration (`OPS-07`), 60m/8h/24h soak (`REL-04`), live paid LLM/Connectors, GHCR production publish (`push: true`), and post-merge UI/Rust PR `#166`/`#168` integration (`INT-03`).
+- **R1-08 (Deployment Metadata Persistence)**: Persisted `.aiagent-deploy.json` across `install.sh`, `install.ps1`, and `ops.py` (`start`/`stop`/`restart`/`status`/`logs`/`update`/`repair`/`uninstall`), retaining Legacy KVM compatibility.
+- **R1-09 (Unified Image Naming, Digest Pinning & 7-Image Verification)**: Unified `${AIAGENT_IMAGE_PREFIX:-aiagent}/<svc>:${TAG:-dev}`, pinned `pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30`, and built/entrypoint-verified all 7 images (`sentinel`: 164.6 MiB, `migrate`: 165.0 MiB, `runtime`: 324.2 MiB, `api`: 539.3 MiB, `cell`: 1,316.2 MiB, `gateways`: 1,562.8 MiB, `all`: ~1.7 GB).
+- **R1-10 (Mechanical 50-Gate Audit & Honest Evidence Separation)**: Mechanically audited all 50 Gate IDs in `acceptance-matrix.md` (`45 PASS`, `4 BLOCKED_EXTERNAL`, `1 PARKED_INTEGRATION`) with explicit `Evidence Level` separation (`27 PRODUCTION_E2E_VERIFIED`, `15 INTEGRATION_VERIFIED`, `3 UNIT_VERIFIED`, `4 IMPLEMENTED`, `1 NOT_VERIFIED`, `0 PHYSICAL_DEVICE_VERIFIED`).
 
-## 4. Final PR Governance Verification
+## 3. External Gates & PR Governance
 
-- Single cumulative Draft PR `#169` only (zero per-wave or per-subagent PRs).
-- Zero edits to protected UI/Rust/migration/API/existing-CI paths.
-- Zero merges to `main`, zero edits/pushes to existing PRs, zero `force-push`, zero paid CI, zero unauthorized GHCR/Release publications.
+- **Remaining External Gates (`external-gates.md`)**: Physical Windows 11/WSL2 (`PLAT-02`), physical ARM64 runtime (`PLAT-04`), physical 2 GiB bare-metal/VM host, physical macOS/NAS, physical Legacy KVM migration (`OPS-07`), 60m/8h/24h endurance soak (`REL-04`), live paid LLM/Connectors/MCP (`EXT-LIVE-LLM`), GHCR production publish (`EXT-GHCR-PUB`), and post-merge PR `#168` integration (`INT-03`).
+- **PR Governance**: Single cumulative Draft PR `#169` updated in place; 0 edits to PR `#168` or `.github/workflows/backend.yml`; 0 new DB migrations (Schema 62); 0 `force-push`; 0 auto-merges; 0 paid CI/APIs; 0 unauthorized GHCR pushes.
