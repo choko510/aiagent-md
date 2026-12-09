@@ -1,0 +1,66 @@
+{
+  "campaign": "R11-Final",
+  "repository": "https://github.com/choko510/aiagent-md",
+  "prNumber": 168,
+  "branch": "integration/rust-mobile-r5-final",
+  "prState": "OPEN",
+  "prDraft": true,
+  "schemaVersions": {
+    "originMain": 62,
+    "pr168": 65,
+    "pr169": 62,
+    "appliedMigrationsModified": 0
+  },
+  "revisions": {
+    "originMain": "9bf0036d8b773752c3c511004e8341acfdc53393",
+    "reactPreRemovalFixed": "fc233984087634fbbaafdb8491576db7b00517ec",
+    "r10Head": "08c8169ec002080392e91491052452cca2cb8005",
+    "r11Head": "61b53ecfdc52387872747facd51b7b557815a959",
+    "r11FinalRound1": "05ed030d88c8caba075e88961976844197fa23a7",
+    "r11FinalRound2": "4f7b3d2785bdd9daa23d35d726bf80aa1914b69f",
+    "pr169Head": "da6b595b24c7d0415231ab4b07ed17243fe74621"
+  },
+  "verification": {
+    "cargoClippyWasm": "PASS",
+    "cargoClippyWorkspace": "PASS",
+    "cargoTestWorkspaceLocked": "PASS",
+    "ruffCheck": "PASS",
+    "r11ContractAndPg15E2E": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0,
+      "durationSec": 42.8
+    },
+    "soak60m": {
+      "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-final-soak-60m.json",
+      "durationSec": 3601.8,
+      "totalCycles": 1458,
+      "latencyP50Ms": 463.67,
+      "latencyP95Ms": 532.19,
+      "domNodesStart": 170,
+      "domNodesEnd": 159,
+      "jsHeapUsedStartBytes": 3458040,
+      "jsHeapUsedEndBytes": 3335630,
+      "chromiumRssStartKb": 442684,
+      "chromiumRssEndKb": 405680,
+      "pageErrorsCount": 0,
+      "consoleErrorsCount": 1,
+      "summaryPassedFlag": false,
+      "note": "1 console error occurred at t=1.8s startup; 0 new console or page errors across remaining 1457 cycles / 3600s"
+    }
+  },
+  "independentReview": {
+    "reviewerA": {
+      "round2": "FAIL (2 P0, 3 P1, 1 P2)",
+      "round3": "PASS (0 P0, 0 P1, 0 P2)"
+    },
+    "reviewerB": {
+      "round2": "FAIL (2 P1, 2 P2)",
+      "round3": "PASS (0 P0, 0 P1, 0 P2)"
+    },
+    "reviewerC": {
+      "round2": "PASS (0 P0, 0 P1, 0 P2)",
+      "round3": "PASS (unchanged)"
+    }
+  }
+}
