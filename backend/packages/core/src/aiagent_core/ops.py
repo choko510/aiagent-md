@@ -1593,6 +1593,10 @@ def _compose_env_for(
         iso_path = Path(state.isolationAttestationPath)
         eff_iso = iso_path if iso_path.is_absolute() else (paths.compose_file.parent / iso_path).resolve()
         eff_env["AIAGENT_ISOLATION_HOST_FILE"] = str(eff_iso)
+        if eff_iso.name == "isolation.json" and eff_iso.parent.name != "attestation":
+            att_host_dir = eff_iso.parent / "attestation"
+            att_host_dir.mkdir(parents=True, exist_ok=True)
+            eff_env.setdefault("AIAGENT_ATTESTATION_HOST_DIR", str(att_host_dir))
         if not eff_env.get("AIAGENT_EFFECTIVE_COMPOSE_SHA256") and eff_iso.is_file():
             att_sha = str(_read_isolation_attestation(eff_iso).get("effectiveComposeSha256") or "").strip()
             if att_sha:
@@ -2389,12 +2393,17 @@ def cold_bootstrap(
         "AIAGENT_DEPLOYMENT_IDENTITY": state.deploymentIdentity,
         "AIAGENT_COMPOSE_PROJECT": state.composeProject,
     }
+    if state.dockerEngineId:
+        verify_env["AIAGENT_ENGINE_IDENTITY"] = state.dockerEngineId
     if not verify_env.get("AIAGENT_ATTESTATION_VERIFY_KEY_FILE") and not verify_env.get(
         "AIAGENT_ATTESTATION_HMAC_KEY_FILE"
     ):
-        key_cand = paths.secrets_dir / "attestation_hmac_key"
-        if key_cand.is_file():
-            verify_env["AIAGENT_ATTESTATION_HMAC_KEY_FILE"] = str(key_cand)
+        verify_cand = paths.secrets_dir / "attestation_verify_key"
+        hmac_cand = paths.secrets_dir / "attestation_hmac_key"
+        if verify_cand.is_file():
+            verify_env["AIAGENT_ATTESTATION_VERIFY_KEY_FILE"] = str(verify_cand)
+        elif hmac_cand.is_file():
+            verify_env["AIAGENT_ATTESTATION_HMAC_KEY_FILE"] = str(hmac_cand)
     iso_ok, iso_failures = config.verify_isolation_attestation(verify_env, require_signature=True)
     if not iso_ok:
         msg = f"ISOLATION_VERIFIED failed (fail-closed): {', '.join(iso_failures)}"
