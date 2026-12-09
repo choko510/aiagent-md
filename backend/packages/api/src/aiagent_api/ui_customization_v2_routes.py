@@ -7,23 +7,26 @@ authentication, CSRF, `UntrustedAdmissionError`, and Gateway admission middlewar
 import asyncio
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any
 
 from aiagent_core.commands import Scope
 from aiagent_core.db import Database
 from aiagent_core.ui_customization_v2 import (
     CapabilityDispatcherV2,
+    CapabilityRuntimeTracker,
     InMemoryUiCustomizationV2Store,
     PostgresUiCustomizationV2Store,
     StudioV2Service,
     UiCustomizationV2Error,
     UiCustomizationV2Store,
     compose_configuration,
+    require_kv_capability,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 _MAX_BODY_BYTES = 256 * 1024
+_MAX_COMPOSE_PREVIEW_RELEASES = 64
 
 __all__ = [
     "InMemoryUiCustomizationV2Store",
@@ -85,11 +88,11 @@ def build_ui_customization_v2_router(
     scope_dep: Callable[..., Any],
     *,
     store: UiCustomizationV2Store | None = None,
+    capability_services: Mapping[str, Any] | None = None,
+    studio_invoker: Any | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/ui/v2", tags=["ui-customization-v2"])
     S = Annotated[Scope, Depends(scope_dep)]  # type: ignore[valid-type]
-    studio = StudioV2Service()
-    dispatchers: dict[int, CapabilityDispatcherV2] = {}
 
     def _resolve_store(request: Request) -> UiCustomizationV2Store:
         if store is not None:
@@ -97,15 +100,36 @@ def build_ui_customization_v2_router(
         app_store = getattr(request.app.state, "ui_customization_v2_store", None)
         if app_store is not None:
             return app_store
-        return PostgresUiCustomizationV2Store(get_db())
+        pg_store = PostgresUiCustomizationV2Store(get_db())
+        request.app.state.ui_customization_v2_store = pg_store
+        return pg_store
 
-    def _resolve_dispatcher(st: UiCustomizationV2Store) -> CapabilityDispatcherV2:
-        sid = id(st)
-        disp = dispatchers.get(sid)
-        if disp is None:
-            disp = CapabilityDispatcherV2(st)
-            dispatchers[sid] = disp
-        return disp
+    def _resolve_tracker(request: Request) -> CapabilityRuntimeTracker:
+        tracker = getattr(request.app.state, "ui_v2_capability_tracker", None)
+        if tracker is None:
+            tracker = CapabilityRuntimeTracker()
+            request.app.state.ui_v2_capability_tracker = tracker
+        return tracker
+
+    def _resolve_dispatcher(request: Request, st: UiCustomizationV2Store) -> CapabilityDispatcherV2:
+        tracker = _resolve_tracker(request)
+        app_svcs = getattr(request.app.state, "ui_v2_capability_services", None)
+        svcs: Mapping[str, Any] = app_svcs if isinstance(app_svcs, Mapping) else (capability_services or {})
+        return CapabilityDispatcherV2(
+            st,
+            tracker=tracker,
+            context_service=svcs.get("context_service"),
+            usage_service=svcs.get("usage_service"),
+            translate_service=svcs.get("translate_service"),
+            chat_service=svcs.get("chat_service"),
+            agent_service=svcs.get("agent_service"),
+        )
+
+    def _resolve_studio(request: Request) -> StudioV2Service:
+        invoker = getattr(request.app.state, "ui_v2_studio_invoker", None)
+        if invoker is None:
+            invoker = studio_invoker
+        return StudioV2Service(invoker=invoker)
 
     def _run(fn: Callable[[], Any]) -> Any:
         try:
@@ -119,8 +143,9 @@ def build_ui_customization_v2_router(
         return await asyncio.to_thread(_run, lambda: st.get_state(s))
 
     @router.get("/reference-extensions")
-    async def list_reference_extensions(s: S) -> dict[str, Any]:
+    async def list_reference_extensions(request: Request, s: S) -> dict[str, Any]:
         del s
+        studio = _resolve_studio(request)
         return {"schemaVersion": 2, "items": studio.list_reference_extensions()}
 
     @router.get("/releases")
@@ -157,6 +182,7 @@ def build_ui_customization_v2_router(
     async def studio_generate_v2(request: Request, s: S) -> dict[str, Any]:
         body = await _parse_json_dict(request)
         st = _resolve_store(request)
+        studio = _resolve_studio(request)
         prompt = body.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise HTTPException(422, detail={"error": "PROMPT_REQUIRED"})
@@ -179,6 +205,7 @@ def build_ui_customization_v2_router(
     async def studio_patch_v2(request: Request, s: S) -> dict[str, Any]:
         body = await _parse_json_dict(request)
         st = _resolve_store(request)
+        studio = _resolve_studio(request)
         base_id = _parse_uuid(str(body.get("baseReleaseId", "")))
         expected_sha = body.get("expectedBaseArtifactSha256")
         prompt = body.get("prompt")
@@ -205,6 +232,14 @@ def build_ui_customization_v2_router(
         body = await _parse_json_dict(request, allow_empty=True)
         st = _resolve_store(request)
         release_ids = body.get("releaseIds")
+        if release_ids is not None:
+            if not isinstance(release_ids, list):
+                raise HTTPException(422, detail={"error": "INVALID_RELEASE_IDS"})
+            if len(release_ids) > _MAX_COMPOSE_PREVIEW_RELEASES:
+                raise HTTPException(
+                    422,
+                    detail={"error": "TOO_MANY_RELEASE_IDS", "maxReleaseIds": _MAX_COMPOSE_PREVIEW_RELEASES},
+                )
         platform = str(body.get("platform", "desktop_egui"))
         exclusive_owners = body.get("exclusiveOwners") if isinstance(body.get("exclusiveOwners"), dict) else None
 
@@ -229,9 +264,18 @@ def build_ui_customization_v2_router(
         expected_sha = body.get("expectedArtifactSha256")
         if not isinstance(expected_sha, str) or not expected_sha:
             raise HTTPException(422, detail={"error": "EXPECTED_ARTIFACT_SHA256_REQUIRED"})
+        approved_caps = body.get("approvedCapabilities")
+        if not isinstance(approved_caps, list) or not all(isinstance(c, str) for c in approved_caps):
+            raise HTTPException(422, detail={"error": "APPROVED_CAPABILITIES_REQUIRED"})
         st = _resolve_store(request)
         rel = await asyncio.to_thread(
-            _run, lambda: st.approve_release(s, release_id=rid, expected_artifact_sha256=expected_sha)
+            _run,
+            lambda: st.approve_release(
+                s,
+                release_id=rid,
+                expected_artifact_sha256=expected_sha,
+                approved_capabilities=approved_caps,
+            ),
         )
         return {"release": rel}
 
@@ -243,6 +287,12 @@ def build_ui_customization_v2_router(
         if not isinstance(expected_sha, str) or not expected_sha:
             raise HTTPException(422, detail={"error": "EXPECTED_ARTIFACT_SHA256_REQUIRED"})
         expected_rev = _opt_int(body, "expectedConfigRevision")
+        if expected_rev is None:
+            raise HTTPException(422, detail={"error": "EXPECTED_CONFIG_REVISION_REQUIRED"})
+        expected_epoch = _opt_int(body, "expectedRevocationEpoch")
+        expected_snap_sha = body.get("expectedSnapshotSha256")
+        if expected_snap_sha is not None and not isinstance(expected_snap_sha, str):
+            raise HTTPException(422, detail={"error": "INVALID_EXPECTED_SNAPSHOT_SHA256"})
         exclusive_owners = body.get("exclusiveOwners") if isinstance(body.get("exclusiveOwners"), dict) else None
         platform = str(body.get("platform", "desktop_egui"))
         st = _resolve_store(request)
@@ -253,6 +303,8 @@ def build_ui_customization_v2_router(
                 release_id=rid,
                 expected_artifact_sha256=expected_sha,
                 expected_config_revision=expected_rev,
+                expected_revocation_epoch=expected_epoch,
+                expected_snapshot_sha256=expected_snap_sha,
                 exclusive_owners=exclusive_owners,
                 platform=platform,
             ),
@@ -355,13 +407,23 @@ def build_ui_customization_v2_router(
     @router.get("/kv/{extension_id}")
     async def list_v2_kv(extension_id: str, request: Request, s: S) -> dict[str, Any]:
         st = _resolve_store(request)
-        items = await asyncio.to_thread(_run, lambda: st.kv_list(s, extension_id=extension_id))
+
+        def _do() -> list[dict[str, Any]]:
+            require_kv_capability(st, s, extension_id, "storage.kv.get")
+            return st.kv_list(s, extension_id=extension_id)
+
+        items = await asyncio.to_thread(_run, _do)
         return {"items": items}
 
     @router.get("/kv/{extension_id}/{key}")
     async def get_v2_kv(extension_id: str, key: str, request: Request, s: S) -> dict[str, Any]:
         st = _resolve_store(request)
-        entry = await asyncio.to_thread(_run, lambda: st.kv_get(s, extension_id=extension_id, key=key))
+
+        def _do() -> dict[str, Any] | None:
+            require_kv_capability(st, s, extension_id, "storage.kv.get")
+            return st.kv_get(s, extension_id=extension_id, key=key)
+
+        entry = await asyncio.to_thread(_run, _do)
         if entry is None:
             raise HTTPException(404, detail={"error": "NOT_FOUND"})
         return {"entry": entry}
@@ -371,22 +433,29 @@ def build_ui_customization_v2_router(
         body = await _parse_json_dict(request)
         expected_rev = _opt_int(body, "expectedRevision")
         st = _resolve_store(request)
-        entry = await asyncio.to_thread(
-            _run,
-            lambda: st.kv_set(
+
+        def _do() -> dict[str, Any]:
+            require_kv_capability(st, s, extension_id, "storage.kv.set")
+            return st.kv_set(
                 s,
                 extension_id=extension_id,
                 key=key,
                 value=body.get("value"),
                 expected_revision=expected_rev,
-            ),
-        )
+            )
+
+        entry = await asyncio.to_thread(_run, _do)
         return {"entry": entry}
 
     @router.delete("/kv/{extension_id}/{key}")
     async def delete_v2_kv(extension_id: str, key: str, request: Request, s: S) -> dict[str, Any]:
         st = _resolve_store(request)
-        deleted = await asyncio.to_thread(_run, lambda: st.kv_delete(s, extension_id=extension_id, key=key))
+
+        def _do() -> bool:
+            require_kv_capability(st, s, extension_id, "storage.kv.set")
+            return st.kv_delete(s, extension_id=extension_id, key=key)
+
+        deleted = await asyncio.to_thread(_run, _do)
         return {"deleted": deleted}
 
     @router.post("/marketplace/publish", status_code=201)
@@ -432,7 +501,7 @@ def build_ui_customization_v2_router(
             raise HTTPException(422, detail={"error": "INVALID_CAPABILITY_REQUEST"})
         idem = idempotency_key or (body.get("idempotencyKey") if isinstance(body.get("idempotencyKey"), str) else None)
         st = _resolve_store(request)
-        disp = _resolve_dispatcher(st)
+        disp = _resolve_dispatcher(request, st)
         return await asyncio.to_thread(
             _run,
             lambda: disp.execute(

@@ -176,8 +176,8 @@ def test_migration_0064_down_up_roundtrip(pg: PgEnv) -> None:
     env = make_database("aiagent_ui54")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 63) == [65, 64]
-        assert migrate.up(env.owner) == [64, 65]
+        assert migrate.down(env.owner, 63) == [66, 65, 64]
+        assert migrate.up(env.owner) == [64, 65, 66]
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             for tbl in (

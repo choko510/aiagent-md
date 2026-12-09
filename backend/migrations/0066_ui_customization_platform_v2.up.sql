@@ -73,6 +73,12 @@ CREATE TABLE agent.ui_config_snapshots (
 CREATE INDEX ui_config_snapshots_scope_idx
   ON agent.ui_config_snapshots (tenant_id, owner_user_id, workspace_id, config_revision DESC);
 
+ALTER TABLE agent.ui_workspace_config_head
+  ADD CONSTRAINT ui_workspace_config_head_active_snapshot_fk
+    FOREIGN KEY (active_snapshot_id) REFERENCES agent.ui_config_snapshots(id) ON DELETE SET NULL,
+  ADD CONSTRAINT ui_workspace_config_head_lkg_snapshot_fk
+    FOREIGN KEY (lkg_snapshot_id) REFERENCES agent.ui_config_snapshots(id) ON DELETE SET NULL;
+
 CREATE TABLE agent.ui_release_dependencies (
   tenant_id uuid NOT NULL,
   owner_user_id uuid NOT NULL,

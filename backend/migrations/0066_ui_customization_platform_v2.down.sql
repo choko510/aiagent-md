@@ -17,6 +17,6 @@ DROP TABLE IF EXISTS agent.ui_extension_marketplace_packages;
 DROP TABLE IF EXISTS agent.ui_extension_storage;
 DROP TABLE IF EXISTS agent.ui_device_sync_state;
 DROP TABLE IF EXISTS agent.ui_release_dependencies;
+DROP TABLE IF EXISTS agent.ui_workspace_config_head;
 DROP TABLE IF EXISTS agent.ui_config_snapshots;
 DROP TABLE IF EXISTS agent.ui_extension_installations;
-DROP TABLE IF EXISTS agent.ui_workspace_config_head;
