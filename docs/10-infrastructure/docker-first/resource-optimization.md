@@ -57,3 +57,12 @@ uv run python tools/docker_compose_bench.py --profiles core-2g --workload-mode m
   - `tool-gateway`: `160m -> 224m` (`+64m`)
   - `runtime`: `320m -> 224m` (`-96m`)
 - Verified on `71171b7` (`Run 48276602743`): all 3 profiles (`core-2g`, `standard-4g`, `expanded-8g`) passed `MIXED_WORKLOAD_SOAK` (`taskSuccessRate=1.0`, `anyOomKilled=false`, `totalRestartCount=0`, `postIdleChromiumReclaimed=true`), with `core-2g` production-only Idle RAM at **`593.37 MiB`** (`612.59 MiB` including the `19.22 MiB` test-only `e2e-world` container).
+
+## 6. Final Hotfix Benchmark Verification (`731b594`, Run `48313238386`)
+
+- **Production Compose E2E**: `21/21` PASS (including Step 20 live revocation, cancellation, process reclamation, no duplicate side effects, and recovery).
+- **Non-Root Installer E2E**: `7/7` PASS (`install.sh`, idempotent re-run `40/40` secrets preserved, `aiagent-ops stop`/`start`/`restart`).
+- **3-Profile Mixed-Workload Benchmark (`PASS` across all 3 profiles, `0` OOM, `0` restarts, `taskSuccessRate=1.0`)**:
+  - `core-2g`: Idle `627.05 MiB` (incl. `e2e-world`; ~595 MiB prod-only), Active Peak `675.80 MiB` (`docker stats`).
+  - `standard-4g`: Idle `618.94 MiB` (incl. `e2e-world`), Active Peak `862.23 MiB`.
+  - `expanded-8g`: Idle `701.96 MiB` (incl. `e2e-world`), Active Peak `921.72 MiB`.

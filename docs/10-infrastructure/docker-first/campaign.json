@@ -1,14 +1,14 @@
 {
   "campaignId": "docker-first-selfhosting-20261209",
-  "remediationPhase": "R3",
+  "remediationPhase": "R3-Final-Hotfix",
   "repository": "choko510/aiagent-md",
   "baseBranch": "main",
   "baseSha": "9bf0036d8b773752c3c511004e8341acfdc53393",
   "r1StartSha": "09c92511dd765f8d1c20435f7be287ffeaef1f82",
   "r1VerifiedCodeSha": "2742574",
   "r2StartSha": "3fa66c6aee615646eefe2dd7c9da9e35a6797965",
-  "codeHeadSha": "71171b7c1bbd231a99a5ad2b747f66eefbc02731",
-  "evidenceHeadSha": "71171b7c1bbd231a99a5ad2b747f66eefbc02731",
+  "codeHeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
+  "evidenceHeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
   "branch": "integration/docker-first-selfhosting",
   "draftPrNumber": 169,
   "draftPrUrl": "https://github.com/choko510/aiagent-md/pull/169",
@@ -23,27 +23,34 @@
     168,
     169
   ],
-  "pr168HeadChecked": "61b53ecfdc52387872747facd51b7b557815a959",
+  "pr168HeadChecked": "34eb18269e0cfc0c537a659349155d30eb917462",
   "openPrOverlappingFiles": [
     ".gitignore",
+    "backend/packages/api/src/aiagent_api/app.py",
+    "backend/packages/core/src/aiagent_core/commands.py",
+    "backend/packages/core/src/aiagent_core/control.py",
     "backend/packages/core/src/aiagent_core/ops.py",
+    "backend/packages/gateways/src/aiagent_gateways/model_gateway.py",
+    "backend/packages/runtime/src/aiagent_runtime/worker.py",
     "deploy/compose/compose.dev.yaml"
   ],
   "openPrGitMergeConflicts": [
     ".gitignore",
-    "backend/packages/core/src/aiagent_core/ops.py"
+    "backend/packages/api/src/aiagent_api/app.py",
+    "backend/packages/core/src/aiagent_core/ops.py",
+    "backend/packages/runtime/src/aiagent_runtime/worker.py"
   ],
   "gateCounts": {
     "overall": {
       "total": 150,
-      "pass": 142,
-      "partial": 0,
-      "blockedExternal": 5,
+      "pass": 139,
+      "partial": 1,
+      "blockedExternal": 7,
       "parkedIntegration": 3,
       "byEvidenceLevel": {
-        "PRODUCTION_E2E_VERIFIED": 87,
-        "INTEGRATION_VERIFIED": 24,
-        "UNIT_VERIFIED": 32,
+        "PRODUCTION_E2E_VERIFIED": 85,
+        "INTEGRATION_VERIFIED": 25,
+        "UNIT_VERIFIED": 33,
         "IMPLEMENTED": 6,
         "NOT_VERIFIED": 1,
         "PHYSICAL_DEVICE_VERIFIED": 0
@@ -66,9 +73,9 @@
     },
     "r2": {
       "total": 50,
-      "pass": 48,
-      "partial": 0,
-      "blockedExternal": 1,
+      "pass": 46,
+      "partial": 1,
+      "blockedExternal": 2,
       "parkedIntegration": 1,
       "byEvidenceLevel": {
         "PRODUCTION_E2E_VERIFIED": 26,
@@ -81,14 +88,14 @@
     },
     "r3": {
       "total": 50,
-      "pass": 49,
+      "pass": 48,
       "partial": 0,
-      "blockedExternal": 0,
+      "blockedExternal": 1,
       "parkedIntegration": 1,
       "byEvidenceLevel": {
-        "PRODUCTION_E2E_VERIFIED": 29,
-        "INTEGRATION_VERIFIED": 6,
-        "UNIT_VERIFIED": 14,
+        "PRODUCTION_E2E_VERIFIED": 27,
+        "INTEGRATION_VERIFIED": 7,
+        "UNIT_VERIFIED": 15,
         "IMPLEMENTED": 1,
         "NOT_VERIFIED": 0,
         "PHYSICAL_DEVICE_VERIFIED": 0
@@ -96,19 +103,19 @@
     }
   },
   "ciRuns": {
-    "codeHeadSha": "71171b7c1bbd231a99a5ad2b747f66eefbc02731",
-    "dockerFirstCi": "https://github.com/choko510/aiagent-md/actions/runs/48276602743",
-    "backendCi": "https://github.com/choko510/aiagent-md/actions/runs/48276602874",
-    "agentRuntimeConformanceCi": "https://github.com/choko510/aiagent-md/actions/runs/48276602789",
-    "offlineCi": "https://github.com/choko510/aiagent-md/actions/runs/48276602816",
-    "staticContractsCi": "https://github.com/choko510/aiagent-md/actions/runs/48276602687",
+    "codeHeadSha": "731b594cc84a167b69b36a5682377fff854aa37a",
+    "dockerFirstCi": "https://github.com/choko510/aiagent-md/actions/runs/48313238386",
+    "backendCi": "https://github.com/choko510/aiagent-md/actions/runs/48313238347",
+    "agentRuntimeConformanceCi": "https://github.com/choko510/aiagent-md/actions/runs/48313238356",
+    "offlineCi": "https://github.com/choko510/aiagent-md/actions/runs/48313238507",
+    "staticContractsCi": "https://github.com/choko510/aiagent-md/actions/runs/48313238368",
     "workflowsPassed": 5,
     "workflowsTotal": 5
   },
   "r2ProductionE2e": {
     "profile": "core-2g",
-    "stepsPassed": 20,
-    "stepsTotal": 20,
+    "stepsPassed": 21,
+    "stepsTotal": 21,
     "durationSeconds": 218.7835,
     "providerMode": "local_test_fixture_via_sentinel",
     "liveExternalProviderVerified": false,

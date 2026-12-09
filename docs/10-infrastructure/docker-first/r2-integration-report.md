@@ -165,3 +165,11 @@ pytest -q \
   - `AIAGENT_RUST_WEB_DIST_DIR` (`client-ui-rs/dist/rust-web`) vs `AIAGENT_WEB_DIST_DIR` coexistence preserved.
   - Dynamic schema discovery in E2E harnesses supports both Schema `62` (`main`/`#169`) and Schema `65` (`#168`'s `0063`–`0065`).
   - Resolved temporary merge worktree passed `65 passed, 1 skipped, 0 merge regressions` in pytest.
+
+---
+
+## Final Hotfix Re-Verification (`731b594` + PR `#168` `34eb182`)
+
+- Re-fetched `origin/main` (`9bf0036`) and PR `#168` (`34eb18269e0cfc0c537a659349155d30eb917462`).
+- Overlapping files expanded from 3 to **8** due to R3 admission/cancellation additions (`commands.py`, `control.py`, `app.py`, `model_gateway.py`, `worker.py`).
+- Temporary worktree merge (`731b594` + `34eb182`) produced **4 auto-merges** and **4 deterministic conflicts** (`.gitignore`, `app.py`, `ops.py`, `worker.py`); after resolution, `88/88` docker-first pytest tests passed with 0 regressions.

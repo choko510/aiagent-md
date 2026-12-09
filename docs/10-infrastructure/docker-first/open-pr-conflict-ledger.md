@@ -42,3 +42,14 @@ Full temporary worktree merge verification (`main + #169`, `main + #168`, `main 
   - `AIAGENT_RUST_WEB_DIST_DIR` (`client-ui-rs/dist/rust-web`) vs `AIAGENT_WEB_DIST_DIR` coexistence preserved.
   - Dynamic schema discovery in E2E harnesses supports both Schema `62` (`main`/`#169`) and Schema `65` (`#168`'s `0063`–`0065`).
   - Resolved temporary merge worktree passed `65 passed, 1 skipped, 0 merge regressions` in pytest.
+
+## Final Hotfix PR #168 Integration Audit (`34eb18269e0cfc0c537a659349155d30eb917462`)
+
+- **Checked At**: `2026-12-09` (Final Hotfix `731b594` vs PR `#168` `34eb182`)
+- **PR `#168` State**: Open Draft PR (`MERGEABLE`), HEAD `34eb18269e0cfc0c537a659349155d30eb917462`.
+- **Overlapping Files (8)**:
+  - **Auto-merged (4)**: `deploy/compose/compose.dev.yaml`, `backend/packages/core/src/aiagent_core/commands.py`, `backend/packages/core/src/aiagent_core/control.py`, `backend/packages/gateways/src/aiagent_gateways/model_gateway.py`.
+  - **Git Merge Conflicts (4)**: `.gitignore`, `backend/packages/api/src/aiagent_api/app.py`, `backend/packages/core/src/aiagent_core/ops.py`, `backend/packages/runtime/src/aiagent_runtime/worker.py`.
+- **Temporary Worktree Verification (`/tmp/wt-hotfix-pr168-731b594`, cleaned up)**:
+  - Merged `731b594` + `34eb182`, resolved all 4 conflicts preserving Rust Web (`client-ui-rs/dist/rust-web` + `_resolve_rust_web_dist_dir`), Schema 65, `on_delta` streaming inside `_exec_segment()`, and Docker-first attestation/admission enforcement.
+  - Verified `88/88` docker-first pytest tests PASS + `py_compile` clean across all 6 overlapping Python modules.

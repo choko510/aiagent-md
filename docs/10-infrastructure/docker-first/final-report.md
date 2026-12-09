@@ -13,7 +13,7 @@
   - Backend CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765669`
   - Offline CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765572`
   - Static Contracts CI: `https://github.com/choko510/aiagent-md/actions/runs/48248765598`
-- **Gate Audit Summary (`acceptance-matrix.md`)**: **100 Total Gates** (50 D8+R1 + 50 R2): `93 PASS`, `5 BLOCKED_EXTERNAL`, `2 PARKED_INTEGRATION` (`58 PRODUCTION_E2E_VERIFIED`, `18 INTEGRATION_VERIFIED`, `18 UNIT_VERIFIED`, `5 IMPLEMENTED`, `1 NOT_VERIFIED`, `0 PHYSICAL_DEVICE_VERIFIED`).
+- **Gate Audit Summary (`acceptance-matrix.md`)**: **150 Total Gates** (50 D8+R1 + 50 R2 + 50 R3): `139 PASS`, `1 PARTIAL`, `7 BLOCKED_EXTERNAL`, `3 PARKED_INTEGRATION` (`85 PRODUCTION_E2E_VERIFIED`, `25 INTEGRATION_VERIFIED`, `33 UNIT_VERIFIED`, `6 IMPLEMENTED`, `1 NOT_VERIFIED`, `0 PHYSICAL_DEVICE_VERIFIED`).
 - **Final Verdict**: **`DOCKER_FIRST_CODE_ACCEPTED_WITH_EXTERNAL_GATES`** *(Secondary: `DOCKER_FIRST_READY_FOR_INTEGRATION` pending PR `#168` merge)*
 
 ## 2. R2 Remediation Summary (R2-01 through R2-11)
@@ -88,3 +88,19 @@
 | `expanded-8g` | Idle RAM (`docker stats`, prod-only) | `685.64 MiB` | `694.20 MiB` (total `713.42 MiB` incl. `19.22 MiB` `e2e-world`) | `+8.56 MiB` (well within `8256 MiB` cap) |
 | `expanded-8g` | Active Simultaneous Peak (`docker stats` / cgroup) | `740.20 / 832.73 MiB` | `922.12 / 840.02 MiB` (lifetime cgroup sum `1151.14 MiB`) | `NOT_COMPARABLE` (real Agent+Tool + 3 waves in R3) |
 | `expanded-8g` | Real Agent+Tool & Concurrent Success | `NOT_VERIFIED` | `SUCCEEDED` (`models=2`, `sandbox_exec=1`, `10/10` concurrent, `maxSimul=2`, `taskSuccessRate=1.0`) | Verified in PostgreSQL (`tombstone 2->3`) |
+
+## Final Hotfix Summary (`731b594cc84a167b69b36a5682377fff854aa37a`)
+
+- **CI Verification (5/5 Workflows PASS on `731b594`)**:
+  - `Docker-first Self-hosting CI`: https://github.com/choko510/aiagent-md/actions/runs/48313238386 (Prod E2E **21/21**, Installer E2E **7/7**, 3-Profile Benchmark **PASS**)
+  - `backend`: https://github.com/choko510/aiagent-md/actions/runs/48313238347
+  - `agent-runtime-conformance`: https://github.com/choko510/aiagent-md/actions/runs/48313238356
+  - `dev-free-ai-offline`: https://github.com/choko510/aiagent-md/actions/runs/48313238507
+  - `Specification and contract audits (static only)`: https://github.com/choko510/aiagent-md/actions/runs/48313238368
+- **Hotfix Scope Resolved**:
+  1. **Attestation Fallback Fix**: `AIAGENT_ATTESTATION_DIR` sole source of truth in Docker Production; legacy bind-mount fallback prohibited; fail-closed on missing/corrupt/revoked.
+  2. **Runtime Binding Hardening**: Mandatory expected `deploymentIdentity`, `composeProject`, `engineIdentity`, `effectiveComposeSha256`; persistent generation floor; container/digest/network verification without exposing Docker socket or signing keys.
+  3. **Drift Detection & Immediate Revocation**: Lightweight ~1m drift check separated from ~6h full renewal; immediate revocation on drift; lifecycle lock (`_attestation_lifecycle_lock`) + `start_services()` two-phase `bootstrap-probe` -> `full-runtime` recovery.
+  4. **Live Revocation E2E (`Step 20`)**: Verified 503 dispatch/scheduler/gateway rejection, `5.99s` running-task safe cancellation, 0 orphan cell processes, 0 duplicate side effects, 200 admin/health/status, legacy fallback blocked, and recovery to 201 `SUCCEEDED`.
+  5. **150-Gate Semantic Audit**: Re-audited all 150 gates (`139 PASS`, `1 PARTIAL`, `7 BLOCKED_EXTERNAL`, `3 PARKED_INTEGRATION`) with zero inflated claims.
+  6. **PR `#168` (`34eb182`) Readiness**: Verified 8 overlapping files / 4 conflicts in temporary worktree merge (`88/88` docker-first pytest PASS).
