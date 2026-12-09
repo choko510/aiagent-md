@@ -182,7 +182,7 @@ struct SpacesWebView: UIViewRepresentable {
             revokeObserver = NotificationCenter.default.addObserver(
                 forName: Notification.Name("AiAgentRevokeObjectUrls"),
                 object: nil,
-                queue: .main
+                queue: nil
             ) { [weak self] note in
                 let urls = (note.userInfo?["urls"] as? [String]) ?? []
                 let overflowed = (note.userInfo?["overflowed"] as? Bool) ?? false

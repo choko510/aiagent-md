@@ -2333,8 +2333,10 @@ pub mod wasm_net {
     pub fn spawn_logout_and_purge(with_ctrl: ControllerAccessor, patch_ui: fn()) {
         spawn_local(async move {
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
             });
             if let Ok(origin) = app_origin()
                 && let Ok(req) = build_auth_session_logout(&origin, csrf.as_deref())
@@ -3041,7 +3043,9 @@ pub mod wasm_net {
                 }
 
                 let mut stream_plan = None;
+                let mut expected_stream_epoch = 0u64;
                 with_ctrl(&mut |c| {
+                    expected_stream_epoch = c.state.chat.stream_epoch;
                     stream_plan = c.sse.build_stream_request(&origin, &channel_id).ok();
                 });
                 let Some(plan) = stream_plan else {
@@ -3209,12 +3213,11 @@ pub mod wasm_net {
                             .unwrap_or(0);
                         for frame in frames {
                             with_ctrl(&mut |c| {
-                                let cur_stream_epoch = c.state.chat.stream_epoch;
                                 if let Ok(evt) = c.sse.on_frame(&frame, now_ms)
                                     && apply_chat_sse_event_with_stream_epoch(
                                         c,
                                         session_epoch,
-                                        cur_stream_epoch,
+                                        expected_stream_epoch,
                                         &channel_id,
                                         evt,
                                     )
@@ -3378,8 +3381,10 @@ pub mod wasm_net {
                 return;
             };
             let mut csrf = None;
+            let mut epoch = 0u64;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
             });
             let Ok(init_req) = build_attachment_upload_init_request(
                 &origin,
@@ -3428,7 +3433,12 @@ pub mod wasm_net {
                 execute_api_json::<AttachmentUploadCompleteResponse>(&complete_req).await
                 && (200..300).contains(&cstatus)
             {
+                let mut same_epoch = false;
                 with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch != epoch {
+                        return;
+                    }
+                    same_epoch = true;
                     let _ = c.dispatch(Action::AddAttachmentDraft {
                         draft: client_core::AttachmentDraft {
                             local_id: init_resp.upload_id.clone(),
@@ -3455,7 +3465,9 @@ pub mod wasm_net {
                         },
                     );
                 });
-                patch_ui();
+                if same_epoch {
+                    patch_ui();
+                }
             }
         });
     }
@@ -4543,23 +4555,26 @@ pub mod wasm_net {
                 epoch = c.state.session.scope.session_epoch;
             });
             let body = serde_json::json!({ "schemaVersion": "1.0", "goal": goal }).to_string();
-            let idem_pair = ws_idem_begin(&format!("create_task:{epoch}:{}", fnv1a_hex(body.as_bytes()))).ok();
-            let idem_key = idem_pair.as_ref().map(|(_, k)| k.as_str());
+            let Ok((scoped, idem_key)) =
+                ws_idem_begin(&format!("create_task:{epoch}:{}", fnv1a_hex(body.as_bytes())))
+            else {
+                return;
+            };
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
                 client_transport::routes::ROUTE_TASKS,
                 csrf.as_deref(),
-                idem_key,
+                Some(idem_key.as_str()),
                 Some(body),
             ) {
                 let ok = matches!(
                     execute_api_json::<serde_json::Value>(&req).await,
                     Ok((st, _)) if (200..300).contains(&st)
                 );
-                if let Some((ref scoped, _)) = idem_pair {
-                    ws_idem_finish(scoped, ok);
-                }
+                ws_idem_finish(&scoped, ok);
+            } else {
+                ws_idem_finish(&scoped, false);
             }
             let mut still_same_epoch = false;
             with_ctrl(&mut |c| {
@@ -4601,7 +4616,11 @@ pub mod wasm_net {
                 client_transport::routes::route_task(&task_id)
             );
             let idem_pair = if idempotency_key.trim().is_empty() {
-                ws_idem_begin(&format!("console_task:{task_id}:{suffix}:{epoch}")).ok()
+                let Ok(pair) = ws_idem_begin(&format!("console_task:{task_id}:{suffix}:{epoch}"))
+                else {
+                    return;
+                };
+                Some(pair)
             } else {
                 None
             };
@@ -4687,23 +4706,26 @@ pub mod wasm_net {
                             "{}/{dev_id}/emergency-stop",
                             client_transport::routes::ROUTE_DEVICES
                         );
-                        let idem_pair = ws_idem_begin(&format!("device_estop:{dev_id}:{epoch}")).ok();
-                        let idem_key = idem_pair.as_ref().map(|(_, k)| k.as_str());
+                        let Ok((scoped, idem_key)) =
+                            ws_idem_begin(&format!("device_estop:{dev_id}:{epoch}"))
+                        else {
+                            continue;
+                        };
                         if let Ok(req) = build_workspace_api_request(
                             &origin,
                             HttpMethod::Post,
                             &stop_path,
                             csrf.as_deref(),
-                            idem_key,
+                            Some(idem_key.as_str()),
                             Some("{}".to_owned()),
                         ) {
                             let ok = matches!(
                                 execute_api_json::<serde_json::Value>(&req).await,
                                 Ok((st, _)) if (200..300).contains(&st)
                             );
-                            if let Some((ref scoped, _)) = idem_pair {
-                                ws_idem_finish(scoped, ok);
-                            }
+                            ws_idem_finish(&scoped, ok);
+                        } else {
+                            ws_idem_finish(&scoped, false);
                         }
                     }
                 }
@@ -4814,7 +4836,20 @@ pub mod wasm_net {
                     .map(|a| a.len())
                     .unwrap_or(0);
                 let ext_vision = val.get("externalVision").and_then(|v| v.as_bool()).unwrap_or(false);
-                let local_ocr = val.get("localOcr").and_then(|v| v.as_bool()).unwrap_or(false);
+                let local_ocr = val
+                    .get("localOcr")
+                    .and_then(|v| {
+                        v.as_str().map(ToOwned::to_owned).or_else(|| {
+                            v.as_bool().map(|b| {
+                                if b {
+                                    "available".to_owned()
+                                } else {
+                                    "unavailable".to_owned()
+                                }
+                            })
+                        })
+                    })
+                    .unwrap_or_else(|| "unavailable".to_owned());
                 let bounded = format!(
                     "Multimodal Ingestion: {isolation} (formats: {formats_cnt}, ocr: {local_ocr}, externalVision: {ext_vision})"
                 );
@@ -4826,6 +4861,10 @@ pub mod wasm_net {
             }
             patch_ui();
         });
+    }
+
+    pub fn boot_nonce() -> String {
+        workspace_boot_nonce()
     }
 
     fn workspace_boot_nonce() -> String {
@@ -5987,34 +6026,65 @@ pub mod wasm_net {
                                     crate::workspace_hub::parse_task_detail_json(&raw);
                             }
                             "artifact_preview" => {
-                                let content = val_opt
+                                let art_obj = val_opt
                                     .as_ref()
-                                    .and_then(|v| {
-                                        v.get("content")
-                                            .or_else(|| v.get("preview"))
+                                    .and_then(|v| v.get("artifact"))
+                                    .or(val_opt.as_ref());
+                                let prev_obj = val_opt.as_ref().and_then(|v| v.get("preview"));
+                                let content = prev_obj
+                                    .and_then(|p| {
+                                        p.get("html")
                                             .and_then(|s| s.as_str())
+                                            .map(ToOwned::to_owned)
+                                            .or_else(|| {
+                                                p.get("structured")
+                                                    .and_then(|st| serde_json::to_string_pretty(st).ok())
+                                            })
+                                            .or_else(|| {
+                                                p.get("downloadUrl")
+                                                    .and_then(|s| s.as_str())
+                                                    .map(ToOwned::to_owned)
+                                            })
+                                            .or_else(|| {
+                                                p.get("reason")
+                                                    .and_then(|s| s.as_str())
+                                                    .map(ToOwned::to_owned)
+                                            })
                                     })
-                                    .unwrap_or(&raw)
+                                    .or_else(|| {
+                                        val_opt.as_ref().and_then(|v| {
+                                            v.get("content")
+                                                .or_else(|| v.get("preview"))
+                                                .and_then(|s| s.as_str())
+                                                .map(ToOwned::to_owned)
+                                        })
+                                    })
+                                    .unwrap_or_else(|| raw.clone())
                                     .chars()
                                     .take(8192)
                                     .collect();
                                 c.state.workspace.selected_artifact_preview =
                                     Some(client_core::product_workspace::ArtifactPreviewSnapshot {
                                         artifact_id: target_id.clone(),
-                                        title: val_opt
-                                            .as_ref()
-                                            .and_then(|v| v.get("title").and_then(|s| s.as_str()))
+                                        title: art_obj
+                                            .and_then(|a| {
+                                                a.get("fileName")
+                                                    .or_else(|| a.get("title"))
+                                                    .and_then(|s| s.as_str())
+                                            })
                                             .unwrap_or(&target_id)
                                             .to_owned(),
-                                        mime_type: val_opt
-                                            .as_ref()
-                                            .and_then(|v| v.get("mime_type").and_then(|s| s.as_str()))
+                                        mime_type: art_obj
+                                            .and_then(|a| {
+                                                a.get("mimeType")
+                                                    .or_else(|| a.get("mime_type"))
+                                                    .and_then(|s| s.as_str())
+                                            })
                                             .unwrap_or("text/plain")
                                             .to_owned(),
                                         content,
-                                        version: val_opt
-                                            .as_ref()
-                                            .and_then(|v| v.get("version").and_then(|n| n.as_i64()))
+                                        version: art_obj
+                                            .and_then(|a| a.get("version").and_then(|n| n.as_i64()))
                                             .unwrap_or(1),
                                     });
                             }

@@ -746,6 +746,12 @@ pub fn parse_console_tasks_json(raw: &str) -> Vec<ConsoleTaskSummary> {
         .collect()
 }
 
+fn parse_i64_or_str(obj: &serde_json::Value, camel: &str, snake: &str) -> Option<i64> {
+    obj.get(camel)
+        .or_else(|| obj.get(snake))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+}
+
 #[must_use]
 pub fn parse_task_detail_json(raw: &str) -> Option<TaskDetailSnapshot> {
     let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
@@ -772,26 +778,25 @@ pub fn parse_task_detail_json(raw: &str) -> Option<TaskDetailSnapshot> {
                         action_type: a
                             .get("action_type")
                             .or_else(|| a.get("summary"))
+                            .or_else(|| a.get("tool"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("approval")
                             .to_owned(),
                         status: a
                             .get("status")
+                            .or_else(|| a.get("decision"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("PENDING")
                             .to_owned(),
                         request_sha256: a
-                            .get("request_sha256")
+                            .get("requestSha256")
+                            .or_else(|| a.get("request_sha256"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_owned(),
-                        record_version: a
-                            .get("record_version")
-                            .and_then(|v| v.as_i64())
+                        record_version: parse_i64_or_str(a, "recordVersion", "record_version")
                             .unwrap_or(1),
-                        goal_revision: a
-                            .get("goal_revision")
-                            .and_then(|v| v.as_i64())
+                        goal_revision: parse_i64_or_str(a, "goalRevision", "goal_revision")
                             .unwrap_or(1),
                     })
                 })
@@ -801,7 +806,8 @@ pub fn parse_task_detail_json(raw: &str) -> Option<TaskDetailSnapshot> {
     Some(TaskDetailSnapshot {
         id,
         goal: t
-            .get("goal")
+            .get("goalText")
+            .or_else(|| t.get("goal"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_owned(),
@@ -817,16 +823,22 @@ pub fn parse_task_detail_json(raw: &str) -> Option<TaskDetailSnapshot> {
             .unwrap_or("default")
             .to_owned(),
         model: t.get("model").and_then(|v| v.as_str()).map(ToOwned::to_owned),
-        goal_revision: t.get("goal_revision").and_then(|v| v.as_i64()).unwrap_or(1),
+        goal_revision: parse_i64_or_str(t, "goalRevision", "goal_revision").unwrap_or(1),
         deadline_at: t
-            .get("deadline_at")
+            .get("deadlineAt")
+            .or_else(|| t.get("deadline_at"))
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned),
         output_summary: t
             .get("output_summary")
+            .or_else(|| val.pointer("/run/result"))
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned),
-        error: t.get("error").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+        error: t
+            .get("error")
+            .or_else(|| val.pointer("/run/errorCode"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
         pending_approvals: approvals,
     })
 }
@@ -1173,7 +1185,8 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                             .to_owned(),
                         version: v.get("version").and_then(|x| x.as_i64()).unwrap_or(1),
                         created_at: v
-                            .get("created_at")
+                            .get("createdAt")
+                            .or_else(|| v.get("created_at"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
                             .to_owned(),

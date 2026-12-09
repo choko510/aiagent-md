@@ -31,7 +31,7 @@ from aiagent_api.skills import (
     RollbackRequest,
     UpdateRequest,
 )
-from aiagent_artifact_generation.contracts import GenerationRequestV1
+from aiagent_artifact_generation.contracts import GenerationRequestV1, RevisionRequestV1
 from aiagent_domain.generated import ApprovalDecisionCommandV1, TaskSteerCommandV1, TaskSubmitCommandV1
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
 from pydantic import ValidationError
@@ -279,3 +279,4 @@ def test_rust_emitted_contract_samples_validate_against_pydantic() -> None:
     ApprovalDecisionCommandV1.model_validate(samples["approval_decision"])
     TaskSteerCommandV1.model_validate(samples["task_steer"])
     GenerationRequestV1.model_validate(samples["artifact_html"])
+    RevisionRequestV1.model_validate(samples["artifact_revise"])

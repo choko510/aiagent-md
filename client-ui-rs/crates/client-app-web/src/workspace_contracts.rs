@@ -404,9 +404,14 @@ pub fn parse_skill_installations_response(
         })?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "installations[].id",
+            })?;
         let desired = item.get("desired").and_then(Value::as_str).unwrap_or("");
         let effective = item.get("effective").and_then(Value::as_str).unwrap_or("");
         let enabled = item
@@ -423,9 +428,40 @@ pub fn parse_skill_installations_response(
         } else {
             item.get("status")
                 .and_then(Value::as_str)
-                .unwrap_or("installed")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(ContractError::MissingRequiredField {
+                    operation: op,
+                    field: "installations[].status",
+                })?
                 .to_owned()
         };
+        let release_id = item
+            .get("releaseId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "installations[].releaseId",
+            })?
+            .to_owned();
+        let record_version = item
+            .get("recordVersion")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+            .filter(|&n| n >= 1)
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "installations[].recordVersion",
+            })?;
+        let content_digest = item
+            .get("approvedReleaseDigest")
+            .or_else(|| item.get("contentDigest"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "installations[].contentDigest",
+            })?
+            .to_owned();
         out.push(InstalledSkillItem {
             id: id.to_owned(),
             name: item
@@ -442,21 +478,9 @@ pub fn parse_skill_installations_response(
                 .to_owned(),
             enabled,
             status,
-            release_id: item
-                .get("releaseId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            record_version: item
-                .get("recordVersion")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            content_digest: item
-                .get("approvedReleaseDigest")
-                .or_else(|| item.get("contentDigest"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+            release_id,
+            record_version,
+            content_digest,
             policy_revision: item
                 .get("policyRevision")
                 .and_then(Value::as_str)
@@ -490,12 +514,20 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             .get("id")
             .or_else(|| item.get("releaseId"))
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "releases[].id",
+            })?
             .to_owned();
         let content_digest = item
             .get("contentDigest")
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "releases[].contentDigest",
+            })?
             .to_owned();
         let version = item
             .pointer("/manifest/version")
@@ -507,7 +539,11 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             .get("state")
             .or_else(|| item.get("status"))
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ContractError::MissingRequiredField {
+                operation: op,
+                field: "releases[].state",
+            })?
             .to_owned();
         let installed_at = item
             .get("createdAt")
@@ -1312,6 +1348,11 @@ pub fn build_approval_decision_request(
 ) -> Result<Value, ContractError> {
     let op = "task_approval_decide";
     let rev = require_positive_revision(op, "expectedRecordVersion", expected_record_version)?;
+    let sha = require_sha256(
+        op,
+        "requestSha256",
+        request_sha256.unwrap_or(""),
+    )?;
     let norm = match decision.trim().to_ascii_uppercase().as_str() {
         "APPROVE" | "APPROVED" => "APPROVED",
         "DENY" | "REJECT" | "REJECTED" => "REJECTED",
@@ -1323,17 +1364,32 @@ pub fn build_approval_decision_request(
             });
         }
     };
-    let mut obj = json!({
+    Ok(json!({
         "schemaVersion": "1.0",
         "decision": norm,
         "expectedRecordVersion": rev.to_string(),
-    });
-    if let Some(sha) = request_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        obj.as_object_mut()
-            .expect("json object")
-            .insert("requestSha256".to_owned(), Value::String(sha.to_owned()));
-    }
-    Ok(obj)
+        "requestSha256": sha,
+    }))
+}
+
+/// Builds `POST /v1/artifacts/generated/{id}/revise` (`RevisionRequestV1`, `extra="forbid"`).
+pub fn build_artifact_revise_request(
+    title: Option<&str>,
+    instruction: &str,
+) -> Result<Value, ContractError> {
+    let op = "artifact_revise";
+    let instr = require_non_empty(op, "instruction", instruction)?;
+    let raw_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(instr);
+    let rev_title: String = raw_title.chars().take(300).collect();
+    Ok(json!({
+        "schemaVersion": "1.0",
+        "title": rev_title,
+        "instruction": instr,
+        "editMode": "plan_regeneration",
+    }))
 }
 
 /// Builds `POST /v1/devices/{id}/consents` (`ConsentUpdateRequest`, `extra="forbid"`).
@@ -1586,6 +1642,10 @@ mod tests {
             (
                 "artifact_html",
                 build_artifact_generate_request("html", "R11 Artifact Report", "Generate summary").unwrap(),
+            ),
+            (
+                "artifact_revise",
+                build_artifact_revise_request(Some("R11 Artifact Report v2"), "Refine executive summary").unwrap(),
             ),
         ];
         for (name, val) in samples {

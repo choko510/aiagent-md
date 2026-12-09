@@ -3785,15 +3785,36 @@ mod wasm_entry {
                 let prompt = read_input(&doc, "v8-artifact-revise-prompt");
                 clear_input(&doc, "v8-artifact-revise-prompt");
                 if !prompt.is_empty() {
-                    let body = serde_json::json!({ "instruction": prompt }).to_string();
-                    wasm_net::spawn_workspace_json_post(
-                        "artifact_revise".to_owned(),
-                        format!("{}/{aid}/revise", client_transport::routes::ROUTE_ARTIFACTS_GENERATED),
-                        body,
-                        "console",
-                        with_controller,
-                        patch_dom,
-                    );
+                    let cur_title = CONTROLLER.with(|c| {
+                        c.borrow()
+                            .state
+                            .workspace
+                            .generated_artifacts
+                            .iter()
+                            .find(|a| a.id == aid)
+                            .map(|a| a.title.clone())
+                    });
+                    match crate::workspace_contracts::build_artifact_revise_request(
+                        cur_title.as_deref(),
+                        &prompt,
+                    ) {
+                        Ok(val) => {
+                            wasm_net::spawn_workspace_json_post(
+                                "artifact_revise".to_owned(),
+                                format!("{}/{aid}/revise", client_transport::routes::ROUTE_ARTIFACTS_GENERATED),
+                                val.to_string(),
+                                "console",
+                                with_controller,
+                                patch_dom,
+                            );
+                        }
+                        Err(err) => {
+                            CONTROLLER.with(|c| {
+                                c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                            });
+                            patch_dom();
+                        }
+                    }
                 }
             }
             return;
@@ -4103,7 +4124,7 @@ mod wasm_entry {
                 } else {
                     file.type_()
                 };
-                let idem = format!("upload-{t}-{i}");
+                let idem = format!("upload-{}-{t}-{i}", wasm_net::boot_nonce());
                 spawn_local(async move {
                     if let Ok(buf_val) = JsFuture::from(file.array_buffer()).await {
                         let bytes = Uint8Array::new(&buf_val).to_vec();
