@@ -241,14 +241,48 @@ impl CuiT18Policy {
         Ok(())
     }
 
-    /// Verifies that a Studio package kind is strictly within Tier 1 declarative kinds.
+    /// Verifies that a Studio package kind is strictly within Tier 0 / Tier 1 declarative kinds
+    /// (supporting Platform 2.0 `client-theme`, `client-ui`, `ephemeral-reply`, and `manifest-v2`).
     pub fn verify_studio_package_kind(&self, kind: &str) -> Result<(), CuiT18Violation> {
         match kind.trim().to_ascii_lowercase().as_str() {
-            "client-theme" | "client-ui" | "ephemeral-reply" => Ok(()),
+            "client-theme" | "client-ui" | "ephemeral-reply" | "manifest-v2" => Ok(()),
             other => Err(CuiT18Violation::UntrustedPackageKind {
                 kind: other.to_owned(),
             }),
         }
+    }
+
+    /// Verifies a Platform 2.0 declarative manifest (`schemaVersion: 2`, `tier: 0 | 1`) under
+    /// CUI-T18: strictly rejects Tier 2+ (Guest WASM), unknown schema versions, and any
+    /// embedded script/eval/WASM payload while allowing validated declarative v2 manifests.
+    pub fn verify_declarative_manifest_v2(
+        &self,
+        manifest: &client_transport::client_ui_model::ManifestV2,
+    ) -> Result<(), CuiT18Violation> {
+        if manifest.schema_version != client_transport::client_ui_model::SCHEMA_VERSION_V1
+            && manifest.schema_version != client_transport::client_ui_model::SCHEMA_VERSION_V2
+        {
+            return Err(CuiT18Violation::UntrustedPackageKind {
+                kind: format!("schemaVersion:{}", manifest.schema_version),
+            });
+        }
+        if manifest.tier > 1 {
+            return Err(CuiT18Violation::DynamicGuestWasmForbidden {
+                reason: format!(
+                    "tier {} extensions (Guest WASM / arbitrary code) are strictly forbidden",
+                    manifest.tier
+                ),
+            });
+        }
+        for cap in &manifest.capabilities {
+            let lower = cap.to_ascii_lowercase();
+            if lower.contains("wasm") || lower.contains("invoke_tool") || lower.contains("eval") {
+                return Err(CuiT18Violation::CapabilityEscalationAttempt {
+                    capability: cap.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Audits JavaScript glue source to guarantee zero `eval`, `new Function`, dynamic WASM
