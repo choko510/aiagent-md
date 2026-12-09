@@ -1821,6 +1821,7 @@ fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack
         revoked_object_urls: (0..50)
             .map(|i| format!("blob:https://spaces.example.com/{i:03}"))
             .collect(),
+        ..Default::default()
     });
     assert!(!remaining.purge_secret_store);
     assert_eq!(remaining.purge_kv_prefixes.len(), 60);
@@ -1840,6 +1841,7 @@ fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack
         purged_all_kv: true,
         purged_kv_prefixes: Vec::new(),
         revoked_object_urls: escalated.revoke_object_urls,
+        ..Default::default()
     });
     assert!(!cleared.purge_all_kv);
     assert!(cleared.purge_kv_prefixes.is_empty());

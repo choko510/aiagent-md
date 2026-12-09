@@ -242,10 +242,7 @@ impl SseIngestionQueue {
             ref state,
             ..
         } = event.kind
-            && matches!(
-                state.as_str(),
-                "failed" | "canceled" | "cancelled" | "completed"
-            )
+            && crate::RunStatus::parse(state).is_terminal()
         {
             let key = run_id.clone();
             self.flush_run_reorder_buffer(&key, true);

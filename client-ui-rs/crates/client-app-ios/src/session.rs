@@ -480,19 +480,28 @@ pub struct IosPolledEventSummary {
 /// by the Swift/iOS host. Unlike UI `notices`, these effects are never silently dropped on
 /// queue length; if unacknowledged KV purge prefixes grow past the coalescing threshold,
 /// `purge_all_kv` escalates fail-closed to a full KV wipe.
+/// Upper bound for queued object URL revocations before fail-closed overflow escalation.
+pub const MAX_REVOKED_OBJECT_URLS: usize = 256;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct IosSecurityEffectsBatch {
+    #[serde(default)]
+    pub generation: u64,
     pub purge_secret_store: bool,
     pub purge_all_kv: bool,
     pub purge_kv_prefixes: Vec<String>,
     pub revoke_object_urls: Vec<String>,
+    #[serde(default)]
+    pub revoked_object_urls_overflowed: bool,
 }
 
 /// Host acknowledgment payload confirming which security/resource effects completed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct IosSecurityEffectsAck {
+    #[serde(default)]
+    pub generation: Option<u64>,
     #[serde(default)]
     pub purged_secret_store: bool,
     #[serde(default)]
@@ -501,6 +510,8 @@ pub struct IosSecurityEffectsAck {
     pub purged_kv_prefixes: Vec<String>,
     #[serde(default)]
     pub revoked_object_urls: Vec<String>,
+    #[serde(default)]
+    pub acknowledged_url_overflow: bool,
 }
 
 /// Response returned from `aiagent_ios_poll_events_json`.
@@ -545,10 +556,12 @@ pub struct IosSession {
     pub observe_wipe_count: u64,
     pub keychain_contract: IosKeychainContract,
     pub available_models: Vec<String>,
+    pub security_effects_generation: u64,
     pub pending_secret_store_purge: bool,
     pub pending_full_kv_purge: bool,
     pub pending_kv_purge_prefixes: Vec<String>,
     pub revoked_object_urls: Vec<String>,
+    pub revoked_object_urls_overflowed: bool,
     pub notices: Vec<String>,
     pub task_controls: BTreeMap<String, IosTaskControlRecord>,
     pub parity: crate::parity::IosParityController,
@@ -615,10 +628,12 @@ impl IosSession {
             observe_wipe_count: 0,
             keychain_contract: IosKeychainContract::default(),
             available_models: Vec::new(),
+            security_effects_generation: 0,
             pending_secret_store_purge: false,
             pending_full_kv_purge: false,
             pending_kv_purge_prefixes: Vec::new(),
             revoked_object_urls: Vec::new(),
+            revoked_object_urls_overflowed: false,
             notices: Vec::new(),
             task_controls: BTreeMap::new(),
             parity: parity_ctrl,
@@ -963,6 +978,8 @@ impl IosSession {
                 }
                 Effect::PurgeSecretStore => {
                     self.pending_secret_store_purge = true;
+                    self.security_effects_generation =
+                        self.security_effects_generation.saturating_add(1);
                 }
                 Effect::PurgeKvPrefix { prefix } => {
                     self.enqueue_kv_purge_prefix(prefix);
@@ -2965,6 +2982,7 @@ impl IosSession {
     /// Deduplicates identical prefixes and escalates fail-closed to `pending_full_kv_purge`
     /// if a wildcard/empty prefix arrives or unacknowledged entries exceed 256.
     pub fn enqueue_kv_purge_prefix(&mut self, prefix: &str) {
+        self.security_effects_generation = self.security_effects_generation.saturating_add(1);
         if self.pending_full_kv_purge {
             return;
         }
@@ -2985,12 +3003,30 @@ impl IosSession {
         }
     }
 
-    /// Enqueues object URLs for revocation without dropping unacknowledged URLs; deduplicates.
+    /// Enqueues object URLs for revocation with bounded capacity; escalates fail-closed
+    /// via `revoked_object_urls_overflowed` if unacknowledged URLs exceed `MAX_REVOKED_OBJECT_URLS`.
     pub fn enqueue_revoked_object_urls(&mut self, urls: &[String]) {
+        let mut changed = false;
         for url in urls {
-            if !url.is_empty() && !self.revoked_object_urls.iter().any(|u| u == url) {
-                self.revoked_object_urls.push(url.clone());
+            if url.is_empty() {
+                continue;
             }
+            if self.revoked_object_urls_overflowed {
+                changed = true;
+                continue;
+            }
+            if !self.revoked_object_urls.iter().any(|u| u == url) {
+                if self.revoked_object_urls.len() >= MAX_REVOKED_OBJECT_URLS {
+                    self.revoked_object_urls_overflowed = true;
+                    self.revoked_object_urls.clear();
+                } else {
+                    self.revoked_object_urls.push(url.clone());
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.security_effects_generation = self.security_effects_generation.saturating_add(1);
         }
     }
 
@@ -2998,16 +3034,24 @@ impl IosSession {
     #[must_use]
     pub fn pending_security_effects(&self) -> IosSecurityEffectsBatch {
         IosSecurityEffectsBatch {
+            generation: self.security_effects_generation,
             purge_secret_store: self.pending_secret_store_purge,
             purge_all_kv: self.pending_full_kv_purge,
             purge_kv_prefixes: self.pending_kv_purge_prefixes.clone(),
             revoke_object_urls: self.revoked_object_urls.clone(),
+            revoked_object_urls_overflowed: self.revoked_object_urls_overflowed,
         }
     }
 
     /// Clears only the security/resource-cleanup effects explicitly acknowledged as completed
-    /// by the host. Unacknowledged effects remain queued for retry on the next poll.
+    /// by the host. Rejects stale ACKs whose `generation` is older than the current
+    /// `security_effects_generation` so a delayed ACK cannot erase a newer purge request.
     pub fn ack_security_effects(&mut self, ack: &IosSecurityEffectsAck) -> IosSecurityEffectsBatch {
+        if let Some(ack_gen) = ack.generation
+            && ack_gen < self.security_effects_generation
+        {
+            return self.pending_security_effects();
+        }
         if ack.purged_secret_store {
             self.pending_secret_store_purge = false;
         }
@@ -3018,7 +3062,10 @@ impl IosSession {
             self.pending_kv_purge_prefixes
                 .retain(|p| !ack.purged_kv_prefixes.iter().any(|done| done == p));
         }
-        if !ack.revoked_object_urls.is_empty() {
+        if ack.acknowledged_url_overflow {
+            self.revoked_object_urls_overflowed = false;
+            self.revoked_object_urls.clear();
+        } else if !ack.revoked_object_urls.is_empty() {
             self.revoked_object_urls
                 .retain(|u| !ack.revoked_object_urls.iter().any(|done| done == u));
         }
@@ -3046,5 +3093,67 @@ impl IosSession {
                     });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod r11_security_effect_fencing_tests {
+    use super::*;
+
+    #[test]
+    fn stale_security_effect_ack_generation_does_not_clear_newer_purge() {
+        let mut session = IosSession::new("https://example.test").expect("valid https session");
+        session.enqueue_kv_purge_prefix("tenant_a:");
+        let gen1 = session.pending_security_effects().generation;
+        assert!(gen1 >= 1);
+
+        // New purge arrives before host acknowledges gen1.
+        session.pending_secret_store_purge = true;
+        session.security_effects_generation = session.security_effects_generation.saturating_add(1);
+        let gen2 = session.pending_security_effects().generation;
+        assert!(gen2 > gen1);
+
+        // Stale ACK for gen1 must be rejected.
+        let after_stale = session.ack_security_effects(&IosSecurityEffectsAck {
+            generation: Some(gen1),
+            purged_secret_store: true,
+            purged_all_kv: true,
+            purged_kv_prefixes: vec!["tenant_a:".to_owned()],
+            revoked_object_urls: Vec::new(),
+            acknowledged_url_overflow: false,
+        });
+        assert!(after_stale.purge_secret_store);
+        assert_eq!(after_stale.purge_kv_prefixes, vec!["tenant_a:".to_owned()]);
+
+        // Matching gen2 ACK clears effects.
+        let after_current = session.ack_security_effects(&IosSecurityEffectsAck {
+            generation: Some(gen2),
+            purged_secret_store: true,
+            purged_all_kv: false,
+            purged_kv_prefixes: vec!["tenant_a:".to_owned()],
+            revoked_object_urls: Vec::new(),
+            acknowledged_url_overflow: false,
+        });
+        assert!(!after_current.purge_secret_store);
+        assert!(after_current.purge_kv_prefixes.is_empty());
+    }
+
+    #[test]
+    fn revoked_object_urls_caps_at_256_and_escalates_overflow() {
+        let mut session = IosSession::new("https://example.test").expect("valid https session");
+        let urls: Vec<String> = (0..=MAX_REVOKED_OBJECT_URLS)
+            .map(|i| format!("blob:https://example.test/{i}"))
+            .collect();
+        session.enqueue_revoked_object_urls(&urls);
+        let batch = session.pending_security_effects();
+        assert!(batch.revoked_object_urls_overflowed);
+        assert!(batch.revoke_object_urls.is_empty());
+
+        let cleared = session.ack_security_effects(&IosSecurityEffectsAck {
+            generation: Some(batch.generation),
+            acknowledged_url_overflow: true,
+            ..Default::default()
+        });
+        assert!(!cleared.revoked_object_urls_overflowed);
     }
 }

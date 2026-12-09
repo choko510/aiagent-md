@@ -561,40 +561,470 @@ fn decode_query_component(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+
+/// Pending explicit user confirmation for a destructive or security-sensitive workspace action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingWorkspaceConfirmation {
+    pub action_kind: String,
+    pub target_id: String,
+    pub title: String,
+    pub detail: String,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceDetailSnapshot {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub version: String,
+    pub summary: String,
+    pub repository_url: String,
+    pub capabilities: Vec<String>,
+    pub raw_metadata: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillIngestJobSnapshot {
+    pub job_id: String,
+    pub source_type: String,
+    pub status: String,
+    pub stage_id: Option<String>,
+    pub approval_id: Option<String>,
+    pub risk_level: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedSkillFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedFilePreview {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillVersionEntry {
+    pub version: String,
+    pub status: String,
+    pub installed_at: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetailSnapshot {
+    pub id: String,
+    pub goal: String,
+    pub state: String,
+    pub profile: String,
+    pub model: Option<String>,
+    pub goal_revision: i64,
+    pub deadline_at: Option<String>,
+    pub output_summary: Option<String>,
+    pub error: Option<String>,
+    pub pending_approvals: Vec<TaskApprovalSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskApprovalSummary {
+    pub approval_id: String,
+    pub task_id: String,
+    pub action_type: String,
+    pub status: String,
+    pub request_sha256: String,
+    pub record_version: i64,
+    pub goal_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSessionItem {
+    pub session_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub current_url: String,
+    pub takeover_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSessionItem {
+    pub session_id: String,
+    pub status: String,
+    pub target_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionRecordItem {
+    pub extraction_id: String,
+    pub url: String,
+    pub status: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSessionItem {
+    pub session_id: String,
+    pub device_name: String,
+    pub status: String,
+    pub consent_granted: bool,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorItem {
+    pub id: String,
+    pub name: String,
+    pub connector_type: String,
+    pub status: String,
+    pub enabled: bool,
+    pub auth_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntelligenceReportItem {
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadarItem {
+    pub id: String,
+    pub topic: String,
+    pub score: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchItem {
+    pub id: String,
+    pub name: String,
+    pub schedule: String,
+    pub status: String,
+    pub enabled: bool,
+    pub last_run_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignItem {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub progress: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationBindingItem {
+    pub id: String,
+    pub channel_type: String,
+    pub target: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationOutboxItem {
+    pub id: String,
+    pub channel_type: String,
+    pub status: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSnapshotItem {
+    pub id: String,
+    pub watch_id: String,
+    pub summary: String,
+    pub severity: String,
+    pub detected_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevProjectItem {
+    pub id: String,
+    pub name: String,
+    pub repo_url: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCycleItem {
+    pub id: String,
+    pub project_id: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSubscriptionItem {
+    pub id: String,
+    pub target_url: String,
+    pub event_types: Vec<String>,
+    pub enabled: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDeliveryItem {
+    pub id: String,
+    pub subscription_id: String,
+    pub event_type: String,
+    pub status: String,
+    pub http_status: Option<u16>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryItem {
+    pub id: String,
+    pub namespace: String,
+    pub key: String,
+    pub value_preview: String,
+    pub classification: String,
+    pub status: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsentItem {
+    pub id: String,
+    pub scope: String,
+    pub granted: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRevisionItem {
+    pub version: i64,
+    pub action: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedArtifactItem {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    pub version: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactPreviewSnapshot {
+    pub artifact_id: String,
+    pub title: String,
+    pub mime_type: String,
+    pub content: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactVersionItem {
+    pub version: i64,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultimodalJobItem {
+    pub job_id: String,
+    pub artifact_id: String,
+    pub status: String,
+    pub summary: String,
+}
+
 /// Unified Rust-only state for Settings, Console (11 sub-tabs), Marketplace,
-/// Installed Extensions, Multimodal Ingestion, and Safe-Start Recovery.
+/// Installed Extensions, Multimodal Ingestion, Artifacts, and Safe-Start Recovery.
 #[derive(Debug, Clone, Default)]
 pub struct ProductWorkspaceState {
     pub active_tab: WorkspaceTab,
     pub active_console_sub_tab: ConsoleSubTab,
+    /// Monotonic generation bumped on tab switch, purge, or logout to fence stale async responses.
+    pub active_request_generation: u64,
+    pub feedback_banner: Option<String>,
+    pub error_banner: Option<String>,
+    pub loading_section: Option<String>,
+    pub pending_confirmation: Option<PendingWorkspaceConfirmation>,
     pub system_status: SystemStatusSnapshot,
     pub capabilities: Vec<CapabilityBadge>,
+    // Console: Tasks & Approvals
     pub console_tasks: Vec<ConsoleTaskSummary>,
+    pub console_tasks_query: String,
+    pub console_tasks_status_filter: String,
+    pub console_tasks_next_cursor: Option<String>,
     pub selected_task_id: Option<String>,
+    pub selected_task_detail: Option<TaskDetailSnapshot>,
     pub console_section_summary: Option<String>,
+    // Marketplace & Skill Ingestion
     pub marketplace_query: String,
+    pub marketplace_source_filter: String,
+    pub marketplace_kind_filter: String,
+    pub marketplace_cursor: Option<String>,
+    pub marketplace_next_cursor: Option<String>,
+    pub marketplace_total: usize,
     pub marketplace_items: Vec<MarketplaceCatalogItem>,
+    pub selected_marketplace_detail: Option<MarketplaceDetailSnapshot>,
+    pub active_ingest_job: Option<SkillIngestJobSnapshot>,
+    pub staged_files: Vec<StagedSkillFileEntry>,
+    pub selected_file_preview: Option<StagedFilePreview>,
+    // Installed Skills & MCP Providers
     pub installed_skills: Vec<InstalledSkillItem>,
+    pub selected_skill_id: Option<String>,
+    pub skill_versions: Vec<SkillVersionEntry>,
     pub mcp_providers: Vec<McpProviderItem>,
+    pub selected_mcp_id: Option<String>,
+    pub mcp_discovered_tools: Vec<String>,
+    // Console: Browser & Live
+    pub browser_sessions: Vec<BrowserSessionItem>,
+    pub live_sessions: Vec<LiveSessionItem>,
+    // Console: Extraction
+    pub extraction_records: Vec<ExtractionRecordItem>,
+    // Console: Device Control
+    pub device_sessions: Vec<DeviceSessionItem>,
+    // Console: Connectors
+    pub connectors: Vec<ConnectorItem>,
+    // Console: Intelligence & Radar
+    pub intelligence_reports: Vec<IntelligenceReportItem>,
+    pub radar_items: Vec<RadarItem>,
+    // Console: Automation, Notifications & Changes
+    pub watches: Vec<WatchItem>,
+    pub campaigns: Vec<CampaignItem>,
+    pub notification_bindings: Vec<NotificationBindingItem>,
+    pub notification_outbox: Vec<NotificationOutboxItem>,
+    pub change_snapshots: Vec<ChangeSnapshotItem>,
+    // Console: Development / ntlint
+    pub dev_projects: Vec<DevProjectItem>,
+    pub dev_cycles: Vec<DevCycleItem>,
+    // Console: Events & Webhooks
+    pub event_subscriptions: Vec<EventSubscriptionItem>,
+    pub event_deliveries: Vec<EventDeliveryItem>,
+    // Console: Memory & Policy
+    pub memory_items: Vec<MemoryItem>,
+    pub memory_consents: Vec<MemoryConsentItem>,
+    pub selected_memory_id: Option<String>,
+    pub memory_revisions: Vec<MemoryRevisionItem>,
+    pub context_policy_summary: Option<String>,
+    // Console: Artifacts
+    pub generated_artifacts: Vec<GeneratedArtifactItem>,
+    pub selected_artifact_preview: Option<ArtifactPreviewSnapshot>,
+    pub artifact_versions: Vec<ArtifactVersionItem>,
+    // Multimodal Ingestion
     pub multimodal_artifact: Option<MultimodalArtifactSummary>,
+    pub multimodal_jobs: Vec<MultimodalJobItem>,
     pub multimodal_status_summary: Option<String>,
+    // Safe-Start
     pub safe_start: SafeStartState,
 }
 
 impl ProductWorkspaceState {
+    /// Increments and returns the workspace request generation fence.
+    pub fn bump_request_generation(&mut self) -> u64 {
+        self.active_request_generation = self.active_request_generation.saturating_add(1);
+        self.active_request_generation
+    }
+
     /// Purges all tenant-scoped workspace data on logout or account/workspace switch,
-    /// preserving only local Safe-Start recovery markers.
+    /// preserving only local Safe-Start recovery markers and bumping the generation fence.
     pub fn purge(&mut self) {
+        self.bump_request_generation();
+        self.feedback_banner = None;
+        self.error_banner = None;
+        self.loading_section = None;
+        self.pending_confirmation = None;
         self.system_status = SystemStatusSnapshot::default();
         self.capabilities.clear();
         self.console_tasks.clear();
+        self.console_tasks_query.clear();
+        self.console_tasks_status_filter.clear();
+        self.console_tasks_next_cursor = None;
         self.selected_task_id = None;
+        self.selected_task_detail = None;
         self.console_section_summary = None;
         self.marketplace_query.clear();
+        self.marketplace_source_filter.clear();
+        self.marketplace_kind_filter.clear();
+        self.marketplace_cursor = None;
+        self.marketplace_next_cursor = None;
+        self.marketplace_total = 0;
         self.marketplace_items.clear();
+        self.selected_marketplace_detail = None;
+        self.active_ingest_job = None;
+        self.staged_files.clear();
+        self.selected_file_preview = None;
         self.installed_skills.clear();
+        self.selected_skill_id = None;
+        self.skill_versions.clear();
         self.mcp_providers.clear();
+        self.selected_mcp_id = None;
+        self.mcp_discovered_tools.clear();
+        self.browser_sessions.clear();
+        self.live_sessions.clear();
+        self.extraction_records.clear();
+        self.device_sessions.clear();
+        self.connectors.clear();
+        self.intelligence_reports.clear();
+        self.radar_items.clear();
+        self.watches.clear();
+        self.campaigns.clear();
+        self.notification_bindings.clear();
+        self.notification_outbox.clear();
+        self.change_snapshots.clear();
+        self.dev_projects.clear();
+        self.dev_cycles.clear();
+        self.event_subscriptions.clear();
+        self.event_deliveries.clear();
+        self.memory_items.clear();
+        self.memory_consents.clear();
+        self.selected_memory_id = None;
+        self.memory_revisions.clear();
+        self.context_policy_summary = None;
+        self.generated_artifacts.clear();
+        self.selected_artifact_preview = None;
+        self.artifact_versions.clear();
         self.multimodal_artifact = None;
+        self.multimodal_jobs.clear();
         self.multimodal_status_summary = None;
         self.safe_start.emergency_stopped = false;
     }

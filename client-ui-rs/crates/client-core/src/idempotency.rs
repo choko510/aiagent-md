@@ -100,6 +100,8 @@ impl std::error::Error for IdempotencyError {}
 /// TTL-based cleanup may evict them. `Pending`, `FailedRetryable`, and
 /// `UnknownNeedsReconciliation` entries are never auto-evicted.
 pub const DEFAULT_SUCCEEDED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+/// Backend `ui_spaces_routes.py` retains `ui_channel_message` idempotency keys for 30 days.
+pub const CHAT_MESSAGE_SUCCEEDED_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Minimum interval between opportunistic TTL sweeps (5 minutes) to avoid per-op scans.
 const TTL_SWEEP_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -267,12 +269,37 @@ impl IdempotencyTracker {
         self.operations.is_empty()
     }
 
+    /// Returns the backend-aligned retention window for a succeeded operation kind.
+    ///
+    /// - `OperationKind::SendMessage`: 30 days (matches `ui_spaces_routes.py` `ui_channel_message`).
+    /// - All other operations: 24 hours (matches `commands.py` `_idem_begin`).
+    #[must_use]
+    pub const fn succeeded_retention_ms(kind: &OperationKind) -> u64 {
+        match kind {
+            OperationKind::SendMessage => CHAT_MESSAGE_SUCCEEDED_RETENTION_MS,
+            _ => DEFAULT_SUCCEEDED_RETENTION_MS,
+        }
+    }
+
     fn maybe_sweep_expired_succeeded(&mut self, now_ms: u64) {
         if now_ms < self.last_ttl_sweep_ms.saturating_add(TTL_SWEEP_INTERVAL_MS) {
             return;
         }
         self.last_ttl_sweep_ms = now_ms;
-        self.prune_expired_succeeded(now_ms, DEFAULT_SUCCEEDED_RETENTION_MS);
+        self.prune_expired_succeeded_by_policy(now_ms);
+    }
+
+    /// Removes only `Succeeded` entries strictly older than their kind-specific backend TTL.
+    pub fn prune_expired_succeeded_by_policy(&mut self, now_ms: u64) -> usize {
+        let before = self.operations.len();
+        self.operations.retain(|_, op| {
+            if !matches!(op.outcome, OperationOutcome::Succeeded) {
+                return true;
+            }
+            let max_age_ms = Self::succeeded_retention_ms(&op.kind);
+            now_ms < op.updated_at_ms.saturating_add(max_age_ms)
+        });
+        before - self.operations.len()
     }
 
     /// Removes only `Succeeded` entries strictly older than `max_age_ms` relative to `now_ms`.
@@ -293,5 +320,38 @@ impl IdempotencyTracker {
     pub fn purge(&mut self) {
         self.operations.clear();
         self.last_ttl_sweep_ms = 0;
+    }
+}
+
+#[cfg(test)]
+mod r11_ttl_tests {
+    use super::*;
+
+    #[test]
+    fn send_message_retains_for_30_days_while_task_control_evicts_after_24h() {
+        let mut tracker = IdempotencyTracker::default();
+        let t0: u64 = 1_000_000;
+        let _ = tracker
+            .begin_or_reuse("msg-1", OperationKind::SendMessage, b"hi", 1, t0)
+            .unwrap();
+        tracker.mark_succeeded("msg-1", t0).unwrap();
+
+        let _ = tracker
+            .begin_or_reuse("tsk-1", OperationKind::TaskControl, b"cancel", 1, t0)
+            .unwrap();
+        tracker.mark_succeeded("tsk-1", t0).unwrap();
+
+        // At 25 hours: TaskControl evicted, SendMessage retained.
+        let t_25h = t0 + 25 * 60 * 60 * 1000;
+        let evicted = tracker.prune_expired_succeeded_by_policy(t_25h);
+        assert_eq!(evicted, 1);
+        assert!(tracker.get("tsk-1").is_none());
+        assert!(tracker.get("msg-1").is_some());
+
+        // At 30 days + 1ms: SendMessage evicted.
+        let t_30d = t0 + CHAT_MESSAGE_SUCCEEDED_RETENTION_MS + 1;
+        let evicted2 = tracker.prune_expired_succeeded_by_policy(t_30d);
+        assert_eq!(evicted2, 1);
+        assert!(tracker.get("msg-1").is_none());
     }
 }

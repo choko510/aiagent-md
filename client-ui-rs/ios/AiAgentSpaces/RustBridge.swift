@@ -780,23 +780,33 @@ final class RustSessionBridge: ObservableObject {
               let effects = dict["pending_security_effects"] as? [String: Any] else {
             return
         }
+        let generation = (effects["generation"] as? NSNumber)?.uint64Value
         let purgeSecret = (effects["purge_secret_store"] as? Bool) ?? false
         let purgeAllKv = (effects["purge_all_kv"] as? Bool) ?? false
         let prefixes = (effects["purge_kv_prefixes"] as? [String]) ?? []
         let urls = (effects["revoke_object_urls"] as? [String]) ?? []
-        if !purgeSecret && !purgeAllKv && prefixes.isEmpty && urls.isEmpty {
+        let urlsOverflowed = (effects["revoked_object_urls_overflowed"] as? Bool) ?? false
+        if !purgeSecret && !purgeAllKv && prefixes.isEmpty && urls.isEmpty && !urlsOverflowed {
             return
         }
 
         var ackDict: [String: Any] = [:]
+        if let generation {
+            ackDict["generation"] = generation
+        }
         if purgeSecret {
             if KeychainSecretStore.purgeAll() {
                 ackDict["purged_secret_store"] = true
             }
         }
         if purgeAllKv {
-            if let bundleId = Bundle.main.bundleIdentifier {
+            if let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty {
                 UserDefaults.standard.removePersistentDomain(forName: bundleId)
+            } else {
+                let defaults = UserDefaults.standard
+                for key in defaults.dictionaryRepresentation().keys {
+                    defaults.removeObject(forKey: key)
+                }
             }
             ackDict["purged_all_kv"] = true
         } else if !prefixes.isEmpty {
@@ -809,11 +819,13 @@ final class RustSessionBridge: ObservableObject {
             }
             ackDict["purged_kv_prefixes"] = prefixes
         }
-        if !urls.isEmpty {
+        if urlsOverflowed {
+            ackDict["acknowledged_url_overflow"] = true
+        } else if !urls.isEmpty {
             // Blob/object URLs in WKWebView are revoked by session tear-down / URL cleanup.
             ackDict["revoked_object_urls"] = urls
         }
-        guard !ackDict.isEmpty,
+        guard ackDict.count > (generation == nil ? 0 : 1),
               let ackData = try? JSONSerialization.data(withJSONObject: ackDict),
               let ackJSON = String(data: ackData, encoding: .utf8) else {
             return

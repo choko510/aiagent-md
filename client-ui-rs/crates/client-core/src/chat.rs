@@ -1,6 +1,6 @@
 use client_ui_model::CanonicalUiSurfaceV1;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Post-IME-composition grace window (ms) to suppress stray Enter key events.
 pub const DEFAULT_IME_GRACE_MS: u64 = 50;
@@ -446,9 +446,11 @@ pub struct ChatTimelineState {
     index_by_id: BTreeMap<String, usize>,
     pub cursor: KeysetCursorState,
     pub active_streams: BTreeMap<String, StreamingRunBuffer>,
-    /// Bounded set of recently finalized run IDs so delayed out-of-order `stream_delta`
-    /// or `run_state` events never resurrect a completed stream buffer.
+    /// Bounded FIFO set of recently finalized run IDs so delayed out-of-order `stream_delta`
+    /// or `run_state` events never resurrect a completed stream buffer (chronological eviction,
+    /// never lexicographic).
     finalized_run_ids: BTreeSet<String>,
+    finalized_run_order: VecDeque<String>,
     pub draft_text: String,
     pub ime_guard: ImeCompositionGuard,
     pub selected_model: Option<String>,
@@ -622,12 +624,16 @@ impl ChatTimelineState {
     }
 
     fn record_finalized_run(&mut self, run_id: &str) {
-        if self.finalized_run_ids.len() >= 256
-            && let Some(oldest) = self.finalized_run_ids.iter().next().cloned()
-        {
-            self.finalized_run_ids.remove(&oldest);
+        if self.finalized_run_ids.contains(run_id) {
+            return;
+        }
+        while self.finalized_run_order.len() >= 256 {
+            if let Some(oldest) = self.finalized_run_order.pop_front() {
+                self.finalized_run_ids.remove(&oldest);
+            }
         }
         self.finalized_run_ids.insert(run_id.to_owned());
+        self.finalized_run_order.push_back(run_id.to_owned());
     }
 
     pub fn apply_stream_delta(&mut self, input: StreamDeltaInput) {
@@ -648,6 +654,9 @@ impl ChatTimelineState {
                 last_cursor: None,
             });
 
+        if input.seq > 0 && entry.last_seq > 0 && input.seq <= entry.last_seq {
+            return;
+        }
         if !entry.seen_chunk_ids.insert(input.chunk_id) {
             return;
         }
@@ -693,7 +702,7 @@ impl ChatTimelineState {
             .active_streams
             .entry(run_id.clone())
             .or_insert_with(|| StreamingRunBuffer {
-                run_id,
+                run_id: run_id.clone(),
                 task_id: task_id.clone(),
                 reply_to_message_id: None,
                 state: normalized_state.clone(),
@@ -706,6 +715,9 @@ impl ChatTimelineState {
             entry.task_id = task_id;
         }
         entry.state = normalized_state;
+        if parsed.is_terminal() {
+            self.record_finalized_run(&run_id);
+        }
     }
 
     pub fn apply_message_final(&mut self, message: ChatMessage) {
@@ -782,6 +794,7 @@ impl ChatTimelineState {
         self.cursor = KeysetCursorState::default();
         self.active_streams.clear();
         self.finalized_run_ids.clear();
+        self.finalized_run_order.clear();
         self.draft_text.clear();
         self.ime_guard = ImeCompositionGuard::default();
         self.selected_model = None;
@@ -789,5 +802,37 @@ impl ChatTimelineState {
         self.attachments.clear();
         self.management = ChatManagementState::default();
         self.virtualizer.purge();
+    }
+
+}
+
+#[cfg(test)]
+mod r11_chat_tests {
+    use super::*;
+
+    #[test]
+    fn finalized_run_ids_evicts_chronologically_fifo_not_lexicographically() {
+        let mut timeline = ChatTimelineState::default();
+        // Finalize 255 runs with lexicographically larger IDs ("run_z_000".."run_z_254")
+        for i in 0..255u32 {
+            let rid = format!("run_z_{i:03}");
+            timeline.apply_run_state(rid, None, "SUCCEEDED".to_owned());
+        }
+        // Now finalize "run_a_newest" (lexicographically SMALLEST, but chronologically NEWEST)
+        timeline.apply_run_state("run_a_newest".to_owned(), None, "SUCCEEDED".to_owned());
+        // Finalize one more run to trigger eviction of the oldest ("run_z_000"), NOT "run_a_newest"!
+        timeline.apply_run_state("run_z_255".to_owned(), None, "SUCCEEDED".to_owned());
+
+        // Delayed delta for "run_a_newest" MUST be rejected (not resurrected)
+        timeline.apply_stream_delta(StreamDeltaInput {
+            run_id: "run_a_newest".to_owned(),
+            task_id: None,
+            reply_to_message_id: None,
+            chunk_id: "late-chunk".to_owned(),
+            delta: "zombie".to_owned(),
+            seq: 99,
+            cursor: None,
+        });
+        assert!(!timeline.active_streams.contains_key("run_a_newest"));
     }
 }

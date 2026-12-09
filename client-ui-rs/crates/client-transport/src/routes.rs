@@ -386,6 +386,86 @@ pub fn route_studio_release_export(release_id: &str) -> String {
     format!("/v1/ui/studio/releases/{release_id}/export")
 }
 
+
+// --- R11 Strict Path-Segment Validator & Additional Parity Routes ---
+
+/// Validates a dynamic URL path segment to prevent path traversal, query injection,
+/// or control-character smuggling across all workspace REST calls.
+pub fn validate_segment(seg: &str) -> Result<&str, &'static str> {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return Err("path segment must not be empty");
+    }
+    if trimmed.len() > 128 {
+        return Err("path segment exceeds maximum length (128)");
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err("path segment must not contain path traversal");
+    }
+    if !trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+')
+    }) {
+        return Err("path segment contains forbidden characters");
+    }
+    Ok(trimmed)
+}
+
+pub const ROUTE_MARKETPLACE_INSTALL_SKILL: &str = "/v1/marketplace/skills/install";
+pub const ROUTE_SKILLS_STAGE_GITHUB: &str = "/v1/extensions/skills/stage/github";
+pub const ROUTE_SKILLS_STAGE_CLAWHUB: &str = "/v1/extensions/skills/stage/clawhub";
+pub const ROUTE_SKILLS_STAGE_ZIP: &str = "/v1/extensions/skills/stage/zip";
+pub const ROUTE_SKILLS_INGEST_JOBS: &str = "/v1/extensions/skills/ingest/jobs";
+pub const ROUTE_MCP_DISCOVER: &str = "/v1/mcp/discover";
+pub const ROUTE_APPROVALS: &str = "/v1/approvals";
+pub const ROUTE_LIVE_SESSIONS: &str = "/v1/live/sessions";
+pub const ROUTE_WEB_EXTRACTION_EXTRACT: &str = "/v1/web-extraction/extract";
+pub const ROUTE_INTELLIGENCE_ANALYZE: &str = "/v1/intelligence/analyze";
+pub const ROUTE_INTELLIGENCE_RADAR: &str = "/v1/intelligence/radar";
+pub const ROUTE_NOTIFICATIONS_SEND: &str = "/v1/notifications/send";
+pub const ROUTE_CHANGE_SNAPSHOTS: &str = "/v1/changes/snapshots";
+pub const ROUTE_EVENT_DELIVERIES: &str = "/v1/events/deliveries";
+pub const ROUTE_MEMORY_ITEMS: &str = "/v1/memory/items";
+
+pub fn route_marketplace_item_detail(item_id: &str) -> Result<String, &'static str> {
+    Ok(format!("{ROUTE_MARKETPLACE_CATALOG}/{}", validate_segment(item_id)?))
+}
+
+pub fn route_skill_ingest_job(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!("{ROUTE_SKILLS_INGEST_JOBS}/{}", validate_segment(job_id)?))
+}
+
+pub fn route_skill_ingest_job_action(job_id: &str, action: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_SKILLS_INGEST_JOBS}/{}/{}",
+        validate_segment(job_id)?,
+        validate_segment(action)?
+    ))
+}
+
+pub fn route_memory_item(item_id: &str) -> Result<String, &'static str> {
+    Ok(format!("{ROUTE_MEMORY_ITEMS}/{}", validate_segment(item_id)?))
+}
+
+pub fn route_memory_item_action(item_id: &str, action: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_MEMORY_ITEMS}/{}/{}",
+        validate_segment(item_id)?,
+        validate_segment(action)?
+    ))
+}
+
+pub fn route_artifact_item(artifact_id: &str) -> Result<String, &'static str> {
+    Ok(format!("{ROUTE_ARTIFACTS_GENERATED}/{}", validate_segment(artifact_id)?))
+}
+
+pub fn route_artifact_action(artifact_id: &str, action: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_ARTIFACTS_GENERATED}/{}/{}",
+        validate_segment(artifact_id)?,
+        validate_segment(action)?
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +530,18 @@ mod tests {
                 actual: 1
             })
         ));
+    }
+
+    #[test]
+    fn validate_segment_accepts_safe_ids_and_rejects_traversal() {
+        assert_eq!(validate_segment("skill_123-v1.0").unwrap(), "skill_123-v1.0");
+        assert!(validate_segment("").is_err());
+        assert!(validate_segment("..").is_err());
+        assert!(validate_segment("a/../b").is_err());
+        assert!(validate_segment("a/b").is_err());
+        assert!(validate_segment("id?admin=1").is_err());
+        assert!(validate_segment("id#frag").is_err());
+        assert!(validate_segment("id%2fbad").is_err());
+        assert!(validate_segment(&"x".repeat(129)).is_err());
     }
 }
