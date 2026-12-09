@@ -14,6 +14,7 @@ pub mod browser_adapter;
 pub mod browser_executor;
 pub mod cui_t18_guard;
 pub mod dom_patch;
+pub mod workspace_hub;
 
 use crate::browser_adapter::{
     AttachmentPickPolicy, BrowserAdapterError, BrowserImeAdapter, BrowserObserveAdapter,
@@ -1104,18 +1105,52 @@ impl WebAppController {
 
     #[must_use]
     pub fn render_workspace_body_html(&self) -> String {
-        let ws = if self.active_workspace_label.is_empty() {
-            "(未選択)"
-        } else {
-            &self.active_workspace_label
-        };
-        format!(
-            "<h2>Workspace: {}</h2>\
-             <p>Session epoch: {} / Revocation epoch: {}</p>",
-            escape_html(ws),
+        workspace_hub::render_workspace_hub_html(
+            &self.active_workspace_label,
             self.state.session.scope.session_epoch,
             self.state.session.scope.revocation_epoch,
+            self.theme_preset.label(),
+            &self.state.workspace,
         )
+    }
+
+    /// Applies legacy React URL query parameters (`?ui=classic|v8|v8-sandbox`, `?tab=...`,
+    /// `?sub=...`, `?space=...`, `?channel=...`, `?chat=...`, `?task=...`, `?safe_mode=1`)
+    /// directly onto the Rust-only controller state.
+    pub fn apply_legacy_url_query(&mut self, query: &str) -> Vec<Effect> {
+        let route = client_core::parse_legacy_url_query(query);
+        if route.safe_mode {
+            self.state.workspace.safe_start.begin_startup(true);
+            self.theme_preset = WebThemePreset::Dark;
+            self.state.active_theme = builtin_dark();
+        }
+        if let Some(tab) = route.workspace_tab {
+            self.state.workspace.active_tab = tab;
+        }
+        if let Some(sub) = route.console_sub_tab {
+            self.state.workspace.active_console_sub_tab = sub;
+        }
+        if let Some(tid) = route.task_id {
+            self.state.workspace.selected_task_id = Some(tid);
+        }
+        let mut effects = Vec::new();
+        if let (Some(sp), Some(ch)) = (route.space_id.clone(), route.channel_id.clone()) {
+            effects.extend(self.dispatch(Action::SelectChannel {
+                space_id: sp,
+                channel_id: ch,
+            }));
+        } else if let Some(sp) = route.space_id {
+            effects.extend(self.dispatch(Action::SelectSpace { space_id: sp }));
+        } else if let Some(chat_id) = route.chat_id {
+            let ch_id = format!("ch-{chat_id}");
+            effects.extend(self.dispatch(Action::SelectPersonalChat {
+                chat_id,
+                channel_id: ch_id,
+            }));
+        } else if let Some(section) = route.section {
+            effects.extend(self.dispatch(Action::OpenSection { section }));
+        }
+        effects
     }
 
     #[must_use]
@@ -2427,7 +2462,7 @@ mod wasm_entry {
             return;
         };
         let Some(btn) = target
-            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action]")
+            .closest("button, [data-space-id], [data-channel-id], [data-chat-id], [data-panel-tab], [data-approval-decision], [data-reconcile-approvals], [data-select-artifact], [data-download-artifact], [data-cancel-task], [data-studio-rollback], [data-studio-action], [data-workspace-tab], [data-console-subtab], [data-workspace-refresh], [data-workspace-emergency-reset], [data-console-task-action], [data-console-device-estop]")
             .ok()
             .flatten()
         else {
@@ -2472,12 +2507,20 @@ mod wasm_entry {
         if id == "btn-emergency-stop" {
             let mut active_task_ids = Vec::new();
             CONTROLLER.with(|c| {
-                let ctrl = c.borrow();
+                let mut ctrl = c.borrow_mut();
+                ctrl.state.workspace.safe_start.emergency_stopped = true;
                 for item in &ctrl.state.activity.feed {
                     if item.status.eq_ignore_ascii_case("running")
                         && let Some(ref tid) = item.task_id
                     {
                         active_task_ids.push(tid.clone());
+                    }
+                }
+                for task in &ctrl.state.workspace.console_tasks {
+                    if task.state.eq_ignore_ascii_case("running")
+                        && !active_task_ids.iter().any(|x| x == &task.id)
+                    {
+                        active_task_ids.push(task.id.clone());
                     }
                 }
             });
@@ -2905,6 +2948,85 @@ mod wasm_entry {
             wasm_net::spawn_delete_watch(watch_id, with_controller, patch_dom);
             return;
         }
+        if let Some(tab_str) = btn.get_attribute("data-workspace-tab") {
+            if let Some(tab) = client_core::WorkspaceTab::parse(&tab_str) {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().state.workspace.active_tab = tab;
+                });
+                patch_dom();
+                match tab {
+                    client_core::WorkspaceTab::Settings => {
+                        wasm_net::spawn_refresh_workspace_settings(with_controller, patch_dom);
+                    }
+                    client_core::WorkspaceTab::Console => {
+                        wasm_net::spawn_refresh_console_subtab(with_controller, patch_dom);
+                    }
+                    client_core::WorkspaceTab::Marketplace
+                    | client_core::WorkspaceTab::Installed => {
+                        wasm_net::spawn_refresh_marketplace(with_controller, patch_dom);
+                    }
+                    client_core::WorkspaceTab::Multimodal => {
+                        wasm_net::spawn_refresh_multimodal(with_controller, patch_dom);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(sub_str) = btn.get_attribute("data-console-subtab") {
+            if let Some(sub) = client_core::ConsoleSubTab::parse(&sub_str) {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().state.workspace.active_console_sub_tab = sub;
+                });
+                patch_dom();
+                wasm_net::spawn_refresh_console_subtab(with_controller, patch_dom);
+            }
+            return;
+        }
+        if let Some(refresh_kind) = btn.get_attribute("data-workspace-refresh") {
+            match refresh_kind.as_str() {
+                "settings" => {
+                    wasm_net::spawn_refresh_workspace_settings(with_controller, patch_dom)
+                }
+                "console" => wasm_net::spawn_refresh_console_subtab(with_controller, patch_dom),
+                "marketplace" => wasm_net::spawn_refresh_marketplace(with_controller, patch_dom),
+                "multimodal" => wasm_net::spawn_refresh_multimodal(with_controller, patch_dom),
+                _ => {}
+            }
+            return;
+        }
+        if btn
+            .get_attribute("data-workspace-emergency-reset")
+            .is_some()
+        {
+            CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                ctrl.state
+                    .workspace
+                    .safe_start
+                    .trigger_emergency_reset("user_reset_button");
+                ctrl.theme_preset = WebThemePreset::Dark;
+                ctrl.state.active_theme = builtin_dark();
+            });
+            patch_dom();
+            return;
+        }
+        if let Some(action) = btn.get_attribute("data-console-task-action")
+            && let Some(task_id) = btn.get_attribute("data-task-id")
+        {
+            let t = now_ms();
+            wasm_net::spawn_console_task_action(
+                task_id,
+                action,
+                format!("console-task-{t}"),
+                with_controller,
+                patch_dom,
+            );
+            return;
+        }
+        if btn.get_attribute("data-console-device-estop").is_some() {
+            wasm_net::spawn_device_emergency_stop(with_controller, patch_dom);
+            return;
+        }
         if btn.get_attribute("data-studio-rollback").is_some() {
             let effects = CONTROLLER.with(|c| {
                 c.borrow_mut().dispatch(Action::StudioRollbackToLkg {
@@ -3111,6 +3233,35 @@ mod wasm_entry {
                 prompt_input.set_value("");
                 if !prompt.is_empty() {
                     wasm_net::spawn_studio_generate(kind, prompt, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
+        if id == "v8-console-create-task-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-console-task-goal")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let goal = input.value().trim().to_owned();
+                input.set_value("");
+                if !goal.is_empty() {
+                    wasm_net::spawn_create_console_task(goal, with_controller, patch_dom);
+                }
+            }
+            return;
+        }
+        if id == "v8-multimodal-ask-form" {
+            ev.prevent_default();
+            if let Some(art_id) = target.get_attribute("data-artifact-id")
+                && let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(input_el) = doc.get_element_by_id("v8-multimodal-question")
+                && let Ok(input) = input_el.dyn_into::<HtmlInputElement>()
+            {
+                let question = input.value().trim().to_owned();
+                input.set_value("");
+                if !question.is_empty() {
+                    wasm_net::spawn_multimodal_ask(art_id, question, with_controller, patch_dom);
                 }
             }
             return;
@@ -3326,6 +3477,24 @@ mod wasm_entry {
             &root_target,
             "keydown",
             OwnedClosure::Keyboard(Closure::new(|ev: KeyboardEvent| {
+                if ev.ctrl_key()
+                    && ev.alt_key()
+                    && ev.shift_key()
+                    && ev.key().eq_ignore_ascii_case("r")
+                {
+                    ev.prevent_default();
+                    CONTROLLER.with(|c| {
+                        let mut ctrl = c.borrow_mut();
+                        ctrl.state
+                            .workspace
+                            .safe_start
+                            .trigger_emergency_reset("hotkey_ctrl_alt_shift_r");
+                        ctrl.theme_preset = WebThemePreset::Dark;
+                        ctrl.state.active_theme = builtin_dark();
+                    });
+                    patch_dom();
+                    return;
+                }
                 if ev.key() != "Enter" {
                     return;
                 }
@@ -3430,6 +3599,44 @@ mod wasm_entry {
                 _bindings: bindings,
             });
         });
+
+        // 2.5. Apply legacy URL query parameters (?ui=classic|v8, ?tab=..., ?sub=..., ?safe_mode=1)
+        // and one-time non-secret Safe-Start localStorage migration.
+        if let Ok(search) = window.location().search()
+            && !search.is_empty()
+        {
+            let _ = CONTROLLER.with(|c| c.borrow_mut().apply_legacy_url_query(&search));
+        }
+        if let Ok(Some(storage)) = window.local_storage() {
+            for legacy_key in [
+                "aiagent.v8.safestart.state.v1",
+                "aiagent.v8.studio.lkg.v1.record",
+            ] {
+                if let Ok(Some(raw)) = storage.get_item(legacy_key) {
+                    if let Some(migrated) = client_core::migrate_legacy_safestart_json(&raw) {
+                        CONTROLLER.with(|c| {
+                            let mut ctrl = c.borrow_mut();
+                            if ctrl.state.workspace.safe_start.lkg_theme_id.is_none() {
+                                ctrl.state.workspace.safe_start.lkg_theme_id =
+                                    migrated.lkg_theme_id;
+                            }
+                            for qid in migrated.quarantined_ids {
+                                if !ctrl
+                                    .state
+                                    .workspace
+                                    .safe_start
+                                    .quarantined_ids
+                                    .contains(&qid)
+                                {
+                                    ctrl.state.workspace.safe_start.quarantined_ids.push(qid);
+                                }
+                            }
+                        });
+                    }
+                    let _ = storage.remove_item(legacy_key);
+                }
+            }
+        }
 
         // 3. Initial incremental patch (shows #v8-login-view while probing session).
         patch_dom();

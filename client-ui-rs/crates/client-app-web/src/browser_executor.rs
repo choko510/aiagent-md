@@ -4327,4 +4327,303 @@ pub mod wasm_net {
             }
         });
     }
+
+    fn build_workspace_api_request(
+        origin: &str,
+        method: HttpMethod,
+        path: &str,
+        csrf: Option<&str>,
+        idempotency_key: Option<&str>,
+        body_json: Option<String>,
+    ) -> Result<WebApiRequest, String> {
+        let mut plan = build_same_origin_fetch_plan(origin, path, method, csrf)
+            .map_err(|e| format!("fetch plan error: {e:?}"))?;
+        if let Some(key) = idempotency_key {
+            plan.headers
+                .insert("idempotency-key".to_owned(), key.to_owned());
+        }
+        if body_json.is_some() {
+            plan.headers
+                .insert("content-type".to_owned(), "application/json".to_owned());
+        }
+        Ok(WebApiRequest::from_plan(plan, body_json))
+    }
+
+    pub fn spawn_refresh_workspace_settings(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Get,
+                client_transport::routes::ROUTE_SYSTEM_STATUS,
+                None,
+                None,
+                None,
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let schema_version = val.get("schema_version").and_then(|v| v.as_i64());
+                let db_connected = val
+                    .get("db_connected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                with_ctrl(&mut |c| {
+                    c.state.workspace.system_status.schema_version = schema_version;
+                    c.state.workspace.system_status.db_connected = db_connected;
+                });
+            }
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Get,
+                client_transport::routes::ROUTE_STEP4_CAPABILITIES,
+                None,
+                None,
+                None,
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let caps = crate::workspace_hub::parse_capabilities_json(&val.to_string());
+                with_ctrl(&mut |c| {
+                    c.state.workspace.capabilities = caps.clone();
+                });
+            }
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_refresh_console_subtab(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut sub = client_core::ConsoleSubTab::Tasks;
+            with_ctrl(&mut |c| {
+                sub = c.state.workspace.active_console_sub_tab;
+            });
+            let route = crate::workspace_hub::console_subtab_route(sub);
+            if let Ok(req) =
+                build_workspace_api_request(&origin, HttpMethod::Get, route, None, None, None)
+                && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let raw = val.to_string();
+                if sub == client_core::ConsoleSubTab::Tasks {
+                    let tasks = crate::workspace_hub::parse_console_tasks_json(&raw);
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.console_tasks = tasks.clone();
+                    });
+                } else {
+                    let pretty = serde_json::to_string_pretty(&val).unwrap_or(raw);
+                    let bounded: String = pretty.chars().take(4096).collect();
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.console_section_summary = Some(bounded.clone());
+                    });
+                }
+            }
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_create_console_task(goal: String, with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let body = serde_json::json!({ "goal": goal }).to_string();
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                client_transport::routes::ROUTE_TASKS,
+                csrf.as_deref(),
+                None,
+                Some(body),
+            ) {
+                let _ = execute_api_json::<serde_json::Value>(&req).await;
+            }
+            spawn_refresh_console_subtab(with_ctrl, patch_ui);
+        });
+    }
+
+    pub fn spawn_console_task_action(
+        task_id: String,
+        action: String,
+        idempotency_key: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let suffix = match action.as_str() {
+                "pause" => "pause",
+                "resume" => "resume",
+                _ => "cancel",
+            };
+            let path = format!(
+                "{}/{suffix}",
+                client_transport::routes::route_task(&task_id)
+            );
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &path,
+                csrf.as_deref(),
+                Some(&idempotency_key),
+                Some("{}".to_owned()),
+            ) {
+                let _ = execute_api_json::<serde_json::Value>(&req).await;
+            }
+            spawn_refresh_console_subtab(with_ctrl, patch_ui);
+        });
+    }
+
+    pub fn spawn_device_emergency_stop(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                c.state.workspace.safe_start.emergency_stopped = true;
+            });
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                "/v1/devices/emergency-stop",
+                csrf.as_deref(),
+                None,
+                Some("{}".to_owned()),
+            ) {
+                let _ = execute_api_json::<serde_json::Value>(&req).await;
+            }
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_refresh_marketplace(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            for (route, kind) in [
+                (
+                    client_transport::routes::ROUTE_MARKETPLACE_CATALOG,
+                    "catalog",
+                ),
+                (client_transport::routes::ROUTE_EXTENSIONS_SKILLS, "skills"),
+                (client_transport::routes::ROUTE_MCP_PROVIDERS, "mcp"),
+            ] {
+                if let Ok(req) =
+                    build_workspace_api_request(&origin, HttpMethod::Get, route, None, None, None)
+                    && let Ok((status, Some(val))) =
+                        execute_api_json::<serde_json::Value>(&req).await
+                    && (200..300).contains(&status)
+                {
+                    let raw = val.to_string();
+                    match kind {
+                        "catalog" => {
+                            let items = crate::workspace_hub::parse_marketplace_catalog_json(&raw);
+                            with_ctrl(&mut |c| {
+                                c.state.workspace.marketplace_items = items.clone();
+                            });
+                        }
+                        "skills" => {
+                            let skills = crate::workspace_hub::parse_installed_skills_json(&raw);
+                            with_ctrl(&mut |c| {
+                                c.state.workspace.installed_skills = skills.clone();
+                            });
+                        }
+                        "mcp" => {
+                            let providers = crate::workspace_hub::parse_mcp_providers_json(&raw);
+                            with_ctrl(&mut |c| {
+                                c.state.workspace.mcp_providers = providers.clone();
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_refresh_multimodal(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Get,
+                client_transport::routes::ROUTE_MULTIMODAL_CAPABILITIES,
+                None,
+                None,
+                None,
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                let bounded: String = pretty.chars().take(2048).collect();
+                with_ctrl(&mut |c| {
+                    c.state.workspace.console_section_summary = Some(bounded.clone());
+                });
+            }
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_multimodal_ask(
+        artifact_id: String,
+        question: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let body = serde_json::json!({ "question": question }).to_string();
+            let path = format!("/v1/multimodal/artifacts/{artifact_id}/ask");
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some(body),
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let answer = val
+                    .get("answer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                if !answer.is_empty() {
+                    with_ctrl(&mut |c| {
+                        if let Some(ref mut art) = c.state.workspace.multimodal_artifact {
+                            art.last_answer = Some(answer.clone());
+                        }
+                    });
+                }
+            }
+            patch_ui();
+        });
+    }
 }

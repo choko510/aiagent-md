@@ -582,3 +582,18 @@ a:focus-visible {
   font-size: 12px;
   color: var(--v8-muted, #9aa4b2);
 }
+
+/* R10 Rust-only Workspace Hub & Recovery Panel */
+.v8-recovery-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.v8-workspace-hub { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+.v8-workspace-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.v8-workspace-tabs, .v8-console-subtabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.v8-tab-btn, .v8-subtab-btn { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border, #333); background: var(--surface, #1e1e24); color: var(--text, #eee); cursor: pointer; }
+.v8-tab-btn[aria-selected="true"], .v8-subtab-btn[aria-selected="true"] { background: var(--accent-solid, #3b82f6); color: var(--on-accent, #fff); border-color: transparent; }
+.v8-warning-banner { padding: 8px 12px; border-radius: 6px; background: var(--warning, #9c5c12); color: #fff; font-weight: 600; }
+.v8-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.v8-kv-list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; }
+.v8-json-preview { max-height: 360px; overflow: auto; padding: 10px; border-radius: 6px; background: var(--elevated, #141418); font-size: 12px; white-space: pre-wrap; }
+.v8-inline-form { display: flex; gap: 8px; margin: 8px 0; }
+.v8-task-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.v8-task-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; background: var(--surface, #1e1e24); }
