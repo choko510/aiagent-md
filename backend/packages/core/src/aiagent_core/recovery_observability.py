@@ -9,6 +9,7 @@ from datetime import datetime
 from . import config, docker_attestation
 
 UntrustedAdmissionDecision = config.UntrustedAdmissionDecision
+UntrustedAdmissionError = config.UntrustedAdmissionError
 
 
 def check_untrusted_admission_allowed(
@@ -20,6 +21,22 @@ def check_untrusted_admission_allowed(
 ) -> UntrustedAdmissionDecision:
     """Check live attestation validity, phase (`FULL_RUNTIME_VERIFIED` for untrusted admission), and revocation state."""
     return config.check_untrusted_admission_allowed(
+        service_name,
+        env=env,
+        require_full_runtime=require_full_runtime,
+        now=now,
+    )
+
+
+def require_untrusted_admission(
+    service_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    require_full_runtime: bool = True,
+    now: datetime | None = None,
+) -> UntrustedAdmissionDecision:
+    """Require live attestation for untrusted execution admission; raises UntrustedAdmissionError on denial."""
+    return config.require_untrusted_admission(
         service_name,
         env=env,
         require_full_runtime=require_full_runtime,

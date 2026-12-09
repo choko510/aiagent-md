@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from aiagent_domain import uuid7
 from apscheduler.triggers.cron import CronTrigger
 
+from . import config
 from .commands import create_task_tx
 from .control import scope_active
 from .db import Database
@@ -133,6 +134,8 @@ class Scheduler:
         self.db, self.batch = db, batch
 
     def tick(self) -> list[Fired]:
+        if not config.check_untrusted_admission_allowed("relay").allowed:
+            return []
         fired: list[Fired] = []
         with self.db.tx() as c:
             now = c.execute("SELECT now() AS n").fetchone()["n"]  # type: ignore[index]

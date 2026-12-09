@@ -691,6 +691,10 @@ def create_app(
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:
         return JSONResponse({"error": e.code}, status_code=e.http)
 
+    @app.exception_handler(config.UntrustedAdmissionError)
+    async def _attestation_denied(_: Request, e: config.UntrustedAdmissionError) -> JSONResponse:
+        return JSONResponse({"error": e.code, **e.decision.to_audit_record()}, status_code=503)
+
     @app.exception_handler(ResourceExhaustedError)
     async def _resource_exhausted(_: Request, e: ResourceExhaustedError) -> JSONResponse:
         return JSONResponse(
@@ -927,12 +931,15 @@ def create_app(
         dist_path = web_dist_dir or (
             Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
         )
-        return await build_system_status(
+        status = await build_system_status(
             get_db(),
             governor,
             model_catalog_provider=model_catalog_provider,
             web_dist_dir=dist_path,
         )
+        admit = config.check_untrusted_admission_allowed("api")
+        status["attestation"] = admit.to_audit_record()
+        return status
 
     @app.post("/v1/tasks", status_code=201)
     async def submit(request: Request, s: S, idempotency_key: Annotated[str | None, Header()] = None) -> dict[str, str]:
@@ -1555,6 +1562,7 @@ def create_app(
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/start")
     async def browser_takeover_start(session_id: str, request: Request, s: S) -> dict[str, Any]:
+        config.require_untrusted_admission("api")
         if not is_uuid7(session_id):
             raise HTTPException(404)
         reason = "USER_REQUESTED"
@@ -1608,6 +1616,7 @@ def create_app(
     @app.post("/v1/browser/sessions/{session_id}/takeover/authenticate")
     async def browser_takeover_authenticate(session_id: str, request: Request, s: S) -> dict[str, Any]:
         """Interactive Human Takeover login action executed strictly in HUMAN/PAUSED mode without LLM visibility."""
+        config.require_untrusted_admission("api")
         if not is_uuid7(session_id):
             raise HTTPException(404)
         raw_body = await request.body()
@@ -1932,6 +1941,7 @@ def create_app(
 
     @app.post("/v1/browser/sessions/{session_id}/takeover/complete")
     async def browser_takeover_complete(session_id: str, request: Request, s: S) -> dict[str, Any]:
+        config.require_untrusted_admission("api")
         if not is_uuid7(session_id):
             raise HTTPException(404)
         supplied_storage: dict[str, Any] | None = None
@@ -2931,6 +2941,7 @@ def create_app(
 
     @app.post("/v1/notifications/dispatch")
     async def dispatch_user_notifications(request: Request, s: S, limit: int = 20) -> dict[str, Any]:
+        config.require_untrusted_admission("api")
         raw = await request.body()
         if len(raw) > 8 * 1024:
             raise HTTPException(413, "too large")

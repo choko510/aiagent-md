@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from aiagent_core import control
+from aiagent_core import config, control
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_domain import canonical_json, uuid7
@@ -230,6 +230,14 @@ def _mac(key: bytes, *parts: Any) -> str:
     return hmac.new(key, "|".join(str(p) for p in parts).encode(), hashlib.sha256).hexdigest()
 
 
+
+def _require_sentinel_admission() -> None:
+    try:
+        config.require_untrusted_admission("sentinel")
+    except config.UntrustedAdmissionError as exc:
+        raise RpcError("ATTESTATION_REQUIRED", str(exc)) from exc
+
+
 class Sentinel:
     def __init__(self, db: Database, config: EgressConfig, key: bytes) -> None:
         if len(key) < 32:
@@ -248,6 +256,7 @@ class Sentinel:
         target_path: str | None = None,
         body_sha256: str | None = None,
     ) -> str:
+        _require_sentinel_admission()
         try:
             host = normalize_host(host)
         except EgressDenied as e:
@@ -548,6 +557,7 @@ class Sentinel:
         body_sha256: str = _EMPTY_BODY_SHA256,
     ) -> str:
         """Issue single-use Human Takeover permit bound to a PAUSED/HUMAN browser session, destination, path, and body."""
+        _require_sentinel_admission()
         try:
             host = normalize_host(host)
         except EgressDenied as e:
@@ -700,6 +710,7 @@ class Sentinel:
         send_token: str = "",
     ) -> str:
         """Issue ONE single-use permit bound to a claimed SENDING attempt, active lease, path/body digest, and consent."""
+        _require_sentinel_admission()
         try:
             host = normalize_host(host)
         except EgressDenied as e:
@@ -996,6 +1007,7 @@ class Sentinel:
         purpose: str,
     ) -> str:
         """Issue a single-use short-lived permit exclusively for non-effect MCP session control."""
+        _require_sentinel_admission()
         if purpose == "mcp_notification":
             expected_method = "POST"
         else:
@@ -1264,6 +1276,7 @@ class Sentinel:
         body_sha256: str = _EMPTY_BODY_SHA256,
     ) -> str:
         """Issue a single-use short-lived permit exclusively for Connector control/OAuth/test traffic."""
+        _require_sentinel_admission()
         allowed_methods = _CONNECTOR_CONTROL_OPS.get(operation)
         if allowed_methods is None or not _CONNECTOR_PROVIDER_RE.fullmatch(provider_id):
             raise RpcError("DESTINATION_NOT_BOUND_TO_TOOL")
@@ -1409,6 +1422,7 @@ class Sentinel:
         target_path: str = "/",
     ) -> str:
         """Issue ONE single-use GET-only permit for Marketplace catalog or Skill artifact fetch."""
+        _require_sentinel_admission()
         try:
             host = normalize_host(host)
         except EgressDenied as e:

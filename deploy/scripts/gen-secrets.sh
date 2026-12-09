@@ -246,10 +246,117 @@ w_if_missing openai_api_key ""
 w_if_missing gemini_api_key ""
 w_if_missing openai_compat_api_key ""
 
+# 4b. Ed25519 attestation signing/verification keypair (R3-02 key separation)
+# - attestation_signing_key: private PEM, 0600 operator-only (NEVER mounted into any container)
+# - attestation_verify_key:  public PEM, readable by service GID 10001 (0440 or POSIX ACL)
+gen_ed25519_pair() {
+  priv_out="$1"
+  pub_out="$2"
+  if command -v openssl >/dev/null 2>&1; then
+    if openssl genpkey -algorithm ED25519 -out "$priv_out" >/dev/null 2>&1        && openssl pkey -in "$priv_out" -pubout -out "$pub_out" >/dev/null 2>&1; then
+      return 0
+    fi
+    rm -f "$priv_out" "$pub_out"
+  fi
+  py_bin=""
+  if command -v python3 >/dev/null 2>&1; then
+    py_bin="python3"
+  elif command -v python >/dev/null 2>&1; then
+    py_bin="python"
+  fi
+  if [ -n "$py_bin" ]; then
+    "$py_bin" - "$priv_out" "$pub_out" <<'PYEOF'
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+priv = Ed25519PrivateKey.generate()
+priv_pem = priv.private_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PrivateFormat.PKCS8,
+    encryption_algorithm=serialization.NoEncryption(),
+)
+pub_pem = priv.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+Path(sys.argv[1]).write_bytes(priv_pem)
+Path(sys.argv[2]).write_bytes(pub_pem)
+PYEOF
+    return 0
+  fi
+  echo "gen-secrets: unable to generate Ed25519 keypair (install openssl or python3 with cryptography)" >&2
+  exit 1
+}
+
+derive_ed25519_pub() {
+  priv_in="$1"
+  pub_out="$2"
+  if command -v openssl >/dev/null 2>&1; then
+    if openssl pkey -in "$priv_in" -pubout -out "$pub_out" >/dev/null 2>&1; then
+      return 0
+    fi
+    rm -f "$pub_out"
+  fi
+  py_bin=""
+  if command -v python3 >/dev/null 2>&1; then
+    py_bin="python3"
+  elif command -v python >/dev/null 2>&1; then
+    py_bin="python"
+  fi
+  if [ -n "$py_bin" ]; then
+    "$py_bin" - "$priv_in" "$pub_out" <<'PYEOF'
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+priv = load_pem_private_key(Path(sys.argv[1]).read_bytes(), password=None)
+pub_pem = priv.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+Path(sys.argv[2]).write_bytes(pub_pem)
+PYEOF
+    return 0
+  fi
+  echo "gen-secrets: unable to derive Ed25519 public key (install openssl or python3 with cryptography)" >&2
+  exit 1
+}
+
+if [ -f "$D/attestation_signing_key" ] && [ -f "$D/attestation_verify_key" ]; then
+  PRESERVED=$((PRESERVED + 2))
+elif [ -f "$D/attestation_signing_key" ] && [ ! -f "$D/attestation_verify_key" ]; then
+  PRESERVED=$((PRESERVED + 1))
+  if [ ! -r "$D/attestation_signing_key" ]; then
+    echo "gen-secrets: existing secret '$D/attestation_signing_key' is not readable (needed to derive attestation_verify_key)" >&2
+    exit 1
+  fi
+  derive_ed25519_pub "$D/attestation_signing_key" "$D/attestation_verify_key"
+  CREATED=$((CREATED + 1))
+  record_new "$D/attestation_verify_key"
+elif [ ! -f "$D/attestation_signing_key" ] && [ -f "$D/attestation_verify_key" ]; then
+  PRESERVED=$((PRESERVED + 1))
+else
+  if [ ! -w "$D" ]; then
+    echo "gen-secrets: cannot create missing Ed25519 attestation keys in non-writable directory '$D'" >&2
+    exit 1
+  fi
+  gen_ed25519_pair "$D/attestation_signing_key" "$D/attestation_verify_key"
+  CREATED=$((CREATED + 2))
+  record_new "$D/attestation_signing_key"
+  record_new "$D/attestation_verify_key"
+fi
+
 # 5. Enforce least-privilege permissions (never world-readable 0644)
 if [ "$(id -u)" = "0" ]; then
   chown 0:"$SERVICE_GID" "$D"/*
   chmod 0440 "$D"/*
+  if [ -f "$D/attestation_signing_key" ]; then
+    chown 0:0 "$D/attestation_signing_key"
+    chmod 0600 "$D/attestation_signing_key"
+  fi
   chown 0:"$SERVICE_GID" "$D"
   chmod 0755 "$D"  # traversable for the compose client; the files themselves are 0440
 else
@@ -259,7 +366,11 @@ else
   fi
   for f in "$D"/*; do
     if [ -f "$f" ] && [ -O "$f" ]; then
-      chmod "$NON_ROOT_MODE" "$f" 2>/dev/null || true
+      if [ "$(basename "$f")" = "attestation_signing_key" ]; then
+        chmod 0600 "$f" 2>/dev/null || true
+      else
+        chmod "$NON_ROOT_MODE" "$f" 2>/dev/null || true
+      fi
     fi
   done
   if [ -O "$D" ]; then
@@ -268,13 +379,19 @@ else
   # On native Linux rootful Docker, containers run as UID 10001 (control plane) or UID 0 without CAP_DAC_OVERRIDE (cell).
   # Grant read-only POSIX ACLs strictly to UID 0 and UID/GID $SERVICE_GID while keeping other=--- (0) so non-root
   # installs work without sudo AND untrusted sandbox UID 10002 / other host users remain denied.
+  # Operator-only attestation_signing_key stays strictly 0600 (no service GID 10001 read ACL).
   if [ "$(uname -s)" = "Linux" ] && command -v setfacl >/dev/null 2>&1; then
     if [ -O "$D" ]; then
       setfacl -m "u:0:rx,u:${SERVICE_GID}:rx,g:${SERVICE_GID}:rx,o::---" "$D" 2>/dev/null || true
     fi
     for f in "$D"/*; do
       if [ -f "$f" ] && [ -O "$f" ]; then
-        setfacl -m "u:0:r,u:${SERVICE_GID}:r,g:${SERVICE_GID}:r,o::---" "$f" 2>/dev/null || true
+        if [ "$(basename "$f")" = "attestation_signing_key" ]; then
+          setfacl -b "$f" 2>/dev/null || true
+          chmod 0600 "$f" 2>/dev/null || true
+        else
+          setfacl -m "u:0:r,u:${SERVICE_GID}:r,g:${SERVICE_GID}:r,o::---" "$f" 2>/dev/null || true
+        fi
       fi
     done
   fi

@@ -132,6 +132,8 @@ COMPOSE_DIGEST_EXCLUDED_ENV_KEYS: frozenset[str] = frozenset(
         "AIAGENT_EFFECTIVE_COMPOSE_SHA256",
         "AIAGENT_DEPLOYMENT_IDENTITY",
         "AIAGENT_ATTESTATION_PHASE",
+        "AIAGENT_ENGINE_IDENTITY",
+        "AIAGENT_MIN_ATTESTATION_GENERATION",
     }
 )
 
@@ -253,10 +255,30 @@ def classify_attestation_failures(
         return AttestationFailureReason.CONTAINER_RECREATED
     if any(
         t in tokens or t.startswith("image_digest_mismatch")
-        for t in ("effective_compose_sha256_mismatch", "compose_project_mismatch", "configuration_drift")
+        for t in (
+            "effective_compose_sha256_mismatch",
+            "effective_compose_sha256_missing",
+            "compose_project_mismatch",
+            "compose_project_missing",
+            "expected_compose_project_unset",
+            "network_security_config_sha256_mismatch",
+            "deployment_generation_mismatch",
+            "attestation_generation_rollback",
+            "attestation_generation_missing",
+            "configuration_drift",
+        )
     ):
         return AttestationFailureReason.CONFIGURATION_DRIFT
-    if "deployment_identity_mismatch" in tokens:
+    if any(
+        t in tokens
+        for t in (
+            "deployment_identity_mismatch",
+            "deployment_identity_missing",
+            "expected_deployment_identity_unset",
+            "engine_identity_mismatch",
+            "engine_identity_missing",
+        )
+    ):
         return AttestationFailureReason.DEPLOYMENT_IDENTITY_MISMATCH
     if any(t in tokens for t in ("signature_invalid", "attestation_hmac_key_missing")):
         return AttestationFailureReason.INVALID_SIGNATURE
@@ -446,6 +468,13 @@ def validate_docker_attestation(
     expected_phase: str | None = None,
     expected_container_ids: Mapping[str, str] | None = None,
     expected_image_digests: Mapping[str, str] | None = None,
+    require_bindings: bool = False,
+    expected_engine_identity: str | None = None,
+    expected_network_security_config_sha256: str | None = None,
+    expected_deployment_generation: int | None = None,
+    expected_service_name: str | None = None,
+    expected_self_container_id: str | None = None,
+    min_generation: int | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Validate a Docker isolation attestation dict. Fails closed on revocation, expiry, drift, or bad signature."""
     if not isinstance(att, dict) or not att:
@@ -511,6 +540,30 @@ def validate_docker_attestation(
     ):
         failures.append("container_digests_missing")
 
+    if require_bindings:
+        if not isinstance(att.get("deploymentIdentity"), str) or not str(att.get("deploymentIdentity")).strip():
+            failures.append("deployment_identity_missing")
+        if not isinstance(att.get("composeProject"), str) or not str(att.get("composeProject")).strip():
+            failures.append("compose_project_missing")
+        if not isinstance(att.get("effectiveComposeSha256"), str) or not str(att.get("effectiveComposeSha256")).strip():
+            failures.append("effective_compose_sha256_missing")
+        if not isinstance(att.get("engineIdentity"), str) or not str(att.get("engineIdentity")).strip():
+            failures.append("engine_identity_missing")
+        if not isinstance(container_ids, dict) or not container_ids:
+            failures.append("container_ids_missing")
+        raw_imgs_req = att.get("imageDigests")
+        if not isinstance(raw_imgs_req, dict) or not raw_imgs_req:
+            failures.append("image_digests_missing")
+        if not isinstance(raw_phase, str) or not raw_phase.strip():
+            failures.append("attestation_phase_missing")
+        att_gen_req = att.get("attestationGeneration")
+        if isinstance(att_gen_req, bool) or not isinstance(att_gen_req, int) or att_gen_req < 1:
+            failures.append("attestation_generation_missing")
+        if not expected_deployment_identity or not str(expected_deployment_identity).strip():
+            failures.append("expected_deployment_identity_unset")
+        if not expected_compose_project or not str(expected_compose_project).strip():
+            failures.append("expected_compose_project_unset")
+
     if expected_deployment_identity and att.get("deploymentIdentity") != expected_deployment_identity:
         failures.append("deployment_identity_mismatch")
 
@@ -519,6 +572,38 @@ def validate_docker_attestation(
 
     if expected_effective_compose_sha256 and att.get("effectiveComposeSha256") != expected_effective_compose_sha256:
         failures.append("effective_compose_sha256_mismatch")
+
+    if expected_engine_identity and att.get("engineIdentity") != expected_engine_identity:
+        failures.append("engine_identity_mismatch")
+
+    if (
+        expected_network_security_config_sha256
+        and att.get("networkSecurityConfigSha256") != expected_network_security_config_sha256
+    ):
+        failures.append("network_security_config_sha256_mismatch")
+
+    if expected_deployment_generation is not None:
+        dep_gen = att.get("deploymentGeneration")
+        if isinstance(dep_gen, bool) or not isinstance(dep_gen, int) or dep_gen != expected_deployment_generation:
+            failures.append("deployment_generation_mismatch")
+
+    if min_generation is not None:
+        att_gen = att.get("attestationGeneration")
+        if isinstance(att_gen, bool) or not isinstance(att_gen, int) or att_gen < min_generation:
+            failures.append("attestation_generation_rollback")
+
+    if expected_service_name and expected_self_container_id:
+        actual_cids_self = container_ids if isinstance(container_ids, dict) else {}
+        act_self_cid = str(actual_cids_self.get(expected_service_name) or "")
+        if not act_self_cid and isinstance(identities, dict) and isinstance(identities.get(expected_service_name), dict):
+            act_self_cid = str(identities[expected_service_name].get("containerId") or "")
+        exp_self_cid = str(expected_self_container_id).strip()
+        if not act_self_cid or not exp_self_cid or not (
+            act_self_cid == exp_self_cid
+            or act_self_cid.startswith(exp_self_cid[:12])
+            or exp_self_cid.startswith(act_self_cid[:12])
+        ):
+            failures.append(f"container_id_mismatch:{expected_service_name}")
 
     if expected_container_ids:
         actual_cids = container_ids if isinstance(container_ids, dict) else {}
@@ -612,6 +697,11 @@ def probe_secret_non_exposure(containers: list[ContainerInspection]) -> dict[str
         if api_forbidden:
             violations.append(f"api:forbidden_secrets={','.join(api_forbidden)}")
 
+    # R3-02: NO container (control, untrusted, or edge) may ever mount the operator signing key.
+    for c in containers:
+        if c.service not in UNTRUSTED_SERVICES and "attestation_signing_key" in c.secrets:
+            violations.append(f"{c.service}:forbidden_secrets=attestation_signing_key")
+
     return {"ok": len(violations) == 0, "violations": violations}
 
 
@@ -652,6 +742,8 @@ def evaluate_container_posture(
     compose_project: str = "aiagent",
     effective_compose_sha256: str = "",
     attestation_phase: str = "full-runtime",
+    attestation_generation: int = 1,
+    deployment_generation: int = 1,
     probe_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive a real-environment Docker isolation attestation from inspected container metadata."""
@@ -763,6 +855,8 @@ def evaluate_container_posture(
         "mode": "docker",
         "attestationPhase": attestation_phase,
         "canonicalPhase": canonical_phase.value,
+        "attestationGeneration": max(1, int(attestation_generation)),
+        "deploymentGeneration": max(1, int(deployment_generation)),
         "rpcVerificationStatus": rpc_verification_status,
         "verifier": verifier,
         "verifiedAt": now_dt.isoformat().replace("+00:00", "Z"),
@@ -1689,6 +1783,8 @@ def build_revoked_attestation(
     now: datetime | None = None,
     verifier: str = "aiagent-ops:docker-attest",
     diagnostic_summary: str = "",
+    attestation_generation: int = 1,
+    deployment_generation: int = 1,
 ) -> dict[str, Any]:
     """Build a fail-closed REVOKED attestation record preserving non-secret diagnostic metadata."""
     eff_reason = _coerce_failure_reason(reason)
@@ -1701,6 +1797,8 @@ def build_revoked_attestation(
         "mode": "docker",
         "attestationPhase": AttestationPhase.REVOKED.value,
         "canonicalPhase": AttestationPhase.REVOKED.value,
+        "attestationGeneration": max(1, int(attestation_generation)),
+        "deploymentGeneration": max(1, int(deployment_generation)),
         "revoked": True,
         "revokedReason": eff_reason.value,
         "revokedAt": now_iso,
@@ -1811,6 +1909,10 @@ def handle_attestation_failure(
     if eff_sign_key is None and verify_key is not None and not _is_pem_key(verify_key):
         eff_sign_key = verify_key
 
+    prev_att_gen = existing.get("attestationGeneration")
+    next_att_gen = (prev_att_gen + 1) if (isinstance(prev_att_gen, int) and not isinstance(prev_att_gen, bool) and prev_att_gen >= 1) else 1
+    prev_dep_gen = existing.get("deploymentGeneration")
+    eff_dep_gen = prev_dep_gen if (isinstance(prev_dep_gen, int) and not isinstance(prev_dep_gen, bool) and prev_dep_gen >= 1) else 1
     revoked_record = build_revoked_attestation(
         eff_reason,
         failures=failures,
@@ -1818,6 +1920,8 @@ def handle_attestation_failure(
         signing_key=eff_sign_key,
         now=now,
         diagnostic_summary=diagnostic_summary,
+        attestation_generation=next_att_gen,
+        deployment_generation=eff_dep_gen,
     )
     written = write_revocation_atomically(target, revoked_record)
     if not written and target.exists():

@@ -8,6 +8,7 @@ import secrets
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiagent_core import config, docker_attestation, recovery_observability, rpc
@@ -72,6 +73,9 @@ def test_docker_attestation_valid_and_signed(tmp_path: Path, monkeypatch: pytest
         landlock_enforced=True,
         cgroup_enforced=True,
         workspace_isolated=True,
+        deployment_identity="dep-valid-001",
+        compose_project="aiagent",
+        effective_compose_sha256="a" * 64,
     )
     key = secrets.token_bytes(32)
     signed = docker_attestation.sign_docker_attestation(att, key)
@@ -100,6 +104,9 @@ def test_docker_attestation_valid_and_signed(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("AIAGENT_DEPLOYMENT_MODE", "docker")
     monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
     monkeypatch.setenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", str(key_file))
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "dep-valid-001")
+    monkeypatch.setenv("AIAGENT_COMPOSE_PROJECT", "aiagent")
+    config.clear_attestation_cache()
     config.require_isolation("api")  # must not raise
 
 
@@ -208,7 +215,7 @@ async def test_rpc_hardening_auth_limits_and_public_bind_rejection() -> None:
         max_connections=4,
     )
 
-    async def echo(caller: str, body: dict) -> dict:
+    async def echo(caller: str, body: dict[str, Any]) -> dict[str, Any]:
         return {"caller": caller, "ok": True, "size": len(body.get("payload", ""))}
 
     srv.register("ping", echo, {"runtime"})
@@ -476,6 +483,9 @@ def test_r1_05_key_separation_ed25519_and_verify_key_file(tmp_path: Path, monkey
         landlock_enforced=True,
         cgroup_enforced=True,
         workspace_isolated=True,
+        deployment_identity="dep-ed25519-001",
+        compose_project="aiagent",
+        effective_compose_sha256="b" * 64,
     )
     signed = docker_attestation.sign_docker_attestation(att, priv_pem)
     assert signed["signature"].startswith("ed25519:")
@@ -488,7 +498,10 @@ def test_r1_05_key_separation_ed25519_and_verify_key_file(tmp_path: Path, monkey
     monkeypatch.setenv("AIAGENT_DEPLOYMENT_MODE", "docker")
     monkeypatch.setenv("AIAGENT_ISOLATION_ATTESTATION_FILE", str(att_file))
     monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(verify_file))
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", "dep-ed25519-001")
+    monkeypatch.setenv("AIAGENT_COMPOSE_PROJECT", "aiagent")
     monkeypatch.delenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", raising=False)
+    config.clear_attestation_cache()
     config.require_isolation("api")
 
     # Tampered payload fails closed with Ed25519 public key
@@ -719,13 +732,14 @@ def test_r2_01_revocation_prevents_stale_reuse_across_all_security_violations(tm
         workspace_isolated=True,
         deployment_identity="dep-r2-01",
         compose_project="aiagent-r2",
+        effective_compose_sha256="c" * 64,
         attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
     )
-    signed = docker_attestation.sign_docker_attestation(att, key)
-
     # Every security violation class MUST revoke the previously valid attestation (never preserve it)
+    gen = 1
     for reason in docker_attestation.SECURITY_VIOLATION_FAILURE_REASONS:
-        ok_w, _ = docker_attestation.write_attestation_atomically(target, signed, verify_key=key)
+        gen_att = docker_attestation.sign_docker_attestation({**att, "attestationGeneration": gen}, key)
+        ok_w, _ = docker_attestation.write_attestation_atomically(target, gen_att, verify_key=key)
         assert ok_w is True
         admit_before = recovery_observability.check_untrusted_admission_allowed("tool-gateway", env=env)
         assert admit_before.allowed is True
@@ -749,10 +763,13 @@ def test_r2_01_revocation_prevents_stale_reuse_across_all_security_violations(tm
         assert admit_after.failure_reason == reason.value
         audit = admit_after.to_audit_record()
         assert key.hex() not in json.dumps(audit)
+        gen += 2
 
     # Even infrastructure failures fail closed by default (never silently allow untrusted execution)
     for infra_reason in docker_attestation.INFRASTRUCTURE_FAILURE_REASONS:
-        ok_w, _ = docker_attestation.write_attestation_atomically(target, signed, verify_key=key)
+        gen_att = docker_attestation.sign_docker_attestation({**att, "attestationGeneration": gen}, key)
+        ok_w, _ = docker_attestation.write_attestation_atomically(target, gen_att, verify_key=key)
+        gen += 2
         assert ok_w is True
         info = docker_attestation.handle_attestation_failure(target, verify_key=key, reason=infra_reason)
         assert info["existingValidPreserved"] is False and info["revoked"] is True
@@ -1062,6 +1079,8 @@ def test_r2_03_phase_separation_canonical_digest_and_container_drift(tmp_path: P
         "AIAGENT_DEPLOYMENT_MODE": "docker",
         "AIAGENT_ATTESTATION_DIR": str(att_dir),
         "AIAGENT_ATTESTATION_HMAC_KEY_FILE": str(key_file),
+        "AIAGENT_DEPLOYMENT_IDENTITY": "dep-r2-03",
+        "AIAGENT_COMPOSE_PROJECT": "aiagent",
         "AIAGENT_EFFECTIVE_COMPOSE_SHA256": d_a,
     }
 
@@ -1077,6 +1096,8 @@ def test_r2_03_phase_separation_canonical_digest_and_container_drift(tmp_path: P
             landlock_enforced=True,
             cgroup_enforced=True,
             workspace_isolated=True,
+            deployment_identity="dep-r2-03",
+            compose_project="aiagent",
             effective_compose_sha256=d_a,
             attestation_phase=init_phase,
         )
@@ -1107,6 +1128,8 @@ def test_r2_03_phase_separation_canonical_digest_and_container_drift(tmp_path: P
         landlock_enforced=True,
         cgroup_enforced=True,
         workspace_isolated=True,
+        deployment_identity="dep-r2-03",
+        compose_project="aiagent",
         effective_compose_sha256=d_a,
         attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
     )
@@ -1144,3 +1167,467 @@ def test_r2_03_phase_separation_canonical_digest_and_container_drift(tmp_path: P
     )
     assert pf_rev.passed is False and pf_rev.attestation_revoked is True
     assert "docker_isolation_attestation_revoked" in pf_rev.missing_requirements
+
+
+# ==============================================================================
+# R3-01 (Production Runtime Admission Enforcement) & R3-02 (Mandatory Bindings & Ed25519 Separation)
+# ==============================================================================
+
+
+def _setup_ed25519_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    phase: str = "FULL_RUNTIME_VERIFIED",
+    revoked: bool = False,
+    generation: int = 1,
+    deployment_generation: int = 1,
+    deployment_identity: str = "dep-r3-01",
+    compose_project: str = "aiagent-r3",
+    engine_identity: str = "engine-r3-host",
+    effective_compose_sha256: str = "e" * 64,
+) -> tuple[Path, bytes, bytes, dict[str, Any]]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    att_dir = tmp_path / "attestation"
+    att_dir.mkdir(exist_ok=True)
+    verify_file = tmp_path / "attestation_verify_key"
+    verify_file.write_bytes(pub_pem)
+    target = att_dir / "isolation.json"
+
+    base_att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+        deployment_identity=deployment_identity,
+        engine_identity=engine_identity,
+        compose_project=compose_project,
+        effective_compose_sha256=effective_compose_sha256,
+        attestation_phase=phase,
+        attestation_generation=generation,
+        deployment_generation=deployment_generation,
+    )
+    if revoked:
+        rec = docker_attestation.build_revoked_attestation(
+            docker_attestation.AttestationFailureReason.CONFIGURATION_DRIFT,
+            existing=base_att,
+            signing_key=priv_pem,
+            attestation_generation=generation,
+            deployment_generation=deployment_generation,
+        )
+        assert docker_attestation.write_revocation_atomically(target, rec) is True
+    else:
+        signed = docker_attestation.sign_docker_attestation(base_att, priv_pem)
+        ok_w, fail_w = docker_attestation.write_attestation_atomically(target, signed, verify_key=pub_pem)
+        assert ok_w is True and fail_w == ()
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_MODE", "docker")
+    monkeypatch.setenv("AIAGENT_ATTESTATION_DIR", str(att_dir))
+    monkeypatch.setenv("AIAGENT_ATTESTATION_VERIFY_KEY_FILE", str(verify_file))
+    monkeypatch.delenv("AIAGENT_ATTESTATION_HMAC_KEY_FILE", raising=False)
+    monkeypatch.setenv("AIAGENT_DEPLOYMENT_IDENTITY", deployment_identity)
+    monkeypatch.setenv("AIAGENT_COMPOSE_PROJECT", compose_project)
+    monkeypatch.setenv("AIAGENT_EFFECTIVE_COMPOSE_SHA256", effective_compose_sha256)
+    monkeypatch.setenv("AIAGENT_ENGINE_IDENTITY", engine_identity)
+    monkeypatch.delenv("AIAGENT_MIN_ATTESTATION_GENERATION", raising=False)
+    config.clear_attestation_cache()
+    return target, priv_pem, pub_pem, base_att
+
+
+def test_r3_02_missing_phase_rejected_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target, priv_pem, _pub_pem, base_att = _setup_ed25519_env(tmp_path, monkeypatch)
+    # Remove attestationPhase completely and re-sign
+    no_phase = dict(base_att)
+    no_phase.pop("attestationPhase", None)
+    no_phase.pop("canonicalPhase", None)
+    signed_no_phase = docker_attestation.sign_docker_attestation(no_phase, priv_pem)
+    target.write_text(json.dumps(signed_no_phase), encoding="utf-8")
+    config.clear_attestation_cache()
+
+    ok, failures = config.verify_isolation_attestation(require_full_runtime=True)
+    assert ok is False
+    assert "attestation_phase_missing" in failures or "attestation_phase_insufficient_for_untrusted" in failures
+
+    # Also test validate_docker_attestation with require_bindings=False + verify_isolation_attestation require_full_runtime=True
+    monkeypatch.setenv("AIAGENT_PROFILE", "development")
+    config.clear_attestation_cache()
+    ok_dev, fail_dev = config.verify_isolation_attestation(require_full_runtime=True)
+    assert ok_dev is False
+    assert "attestation_phase_insufficient_for_untrusted" in fail_dev
+
+
+def test_r3_02_mandatory_bindings_engine_generation_rollback_and_self_cid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, priv_pem, pub_pem, base_att = _setup_ed25519_env(tmp_path, monkeypatch, generation=3, deployment_generation=2)
+    assert "AIAGENT_ENGINE_IDENTITY" in docker_attestation.COMPOSE_DIGEST_EXCLUDED_ENV_KEYS
+    assert "AIAGENT_MIN_ATTESTATION_GENERATION" in docker_attestation.COMPOSE_DIGEST_EXCLUDED_ENV_KEYS
+
+    # Valid with all bindings + self container ID prefix match
+    signed = docker_attestation.sign_docker_attestation(base_att, priv_pem)
+    ok, fail = docker_attestation.validate_docker_attestation(
+        signed,
+        hmac_key=pub_pem,
+        require_bindings=True,
+        expected_deployment_identity="dep-r3-01",
+        expected_compose_project="aiagent-r3",
+        expected_effective_compose_sha256="e" * 64,
+        expected_engine_identity="engine-r3-host",
+        expected_network_security_config_sha256=base_att["networkSecurityConfigSha256"],
+        expected_deployment_generation=2,
+        expected_service_name="api",
+        expected_self_container_id="api-12345678",
+        min_generation=3,
+    )
+    assert ok is True and fail == ()
+
+    # Fail closed when expected_deployment_identity or expected_compose_project unset under require_bindings=True
+    ok_unset, fail_unset = docker_attestation.validate_docker_attestation(
+        signed,
+        hmac_key=pub_pem,
+        require_bindings=True,
+        expected_deployment_identity=None,
+        expected_compose_project=None,
+    )
+    assert ok_unset is False
+    assert "expected_deployment_identity_unset" in fail_unset
+    assert "expected_compose_project_unset" in fail_unset
+
+    # Mismatches on engine, networkSecurityConfigSha256, deploymentGeneration, self container ID, and min_generation
+    ok_bad, fail_bad = docker_attestation.validate_docker_attestation(
+        signed,
+        hmac_key=pub_pem,
+        require_bindings=True,
+        expected_deployment_identity="dep-r3-01",
+        expected_compose_project="aiagent-r3",
+        expected_engine_identity="other-engine",
+        expected_network_security_config_sha256="0" * 64,
+        expected_deployment_generation=99,
+        expected_service_name="api",
+        expected_self_container_id="wrong-container-id",
+        min_generation=4,
+    )
+    assert ok_bad is False
+    assert "engine_identity_mismatch" in fail_bad
+    assert "network_security_config_sha256_mismatch" in fail_bad
+    assert "deployment_generation_mismatch" in fail_bad
+    assert "container_id_mismatch:api" in fail_bad
+    assert "attestation_generation_rollback" in fail_bad
+
+    # Process-local HWM blocks replay of generation 2 after generation 3 was accepted
+    dec_g3 = config.require_untrusted_admission("api")
+    assert dec_g3.allowed is True
+    older = docker_attestation.sign_docker_attestation({**base_att, "attestationGeneration": 2}, priv_pem)
+    ok_w, _ = docker_attestation.write_attestation_atomically(target, older, verify_key=pub_pem)
+    assert ok_w is True
+    dec_rollback = config.check_untrusted_admission_allowed("api")
+    assert dec_rollback.allowed is False
+    assert "attestation_generation_rollback" in dec_rollback.failures
+
+
+def test_r3_02_stat_keyed_cache_invalidates_immediately_on_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, priv_pem, pub_pem, base_att = _setup_ed25519_env(tmp_path, monkeypatch, generation=1)
+    # First check populates stat-keyed cache
+    assert config.check_untrusted_admission_allowed("runtime").allowed is True
+    assert config.check_untrusted_admission_allowed("runtime").allowed is True
+
+    # Atomic os.replace() revocation MUST be detected immediately on the very next call (no TTL wait)
+    revoked_rec = docker_attestation.build_revoked_attestation(
+        docker_attestation.AttestationFailureReason.CONTAINER_RECREATED,
+        existing=base_att,
+        signing_key=priv_pem,
+        attestation_generation=2,
+    )
+    assert docker_attestation.write_revocation_atomically(target, revoked_rec) is True
+    dec_rev = config.check_untrusted_admission_allowed("runtime")
+    assert dec_rev.allowed is False
+    assert dec_rev.revoked_reason == "CONTAINER_RECREATED"
+
+    # Atomic os.replace() renewal with generation 3 immediately restores admission
+    renewed = docker_attestation.sign_docker_attestation({**base_att, "attestationGeneration": 3}, priv_pem)
+    ok_w, _ = docker_attestation.write_attestation_atomically(target, renewed, verify_key=pub_pem)
+    assert ok_w is True
+    assert config.check_untrusted_admission_allowed("runtime").allowed is True
+
+
+def test_r3_02_ed25519_key_separation_gen_secrets_probe_and_compose(tmp_path: Path) -> None:
+    import stat
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "deploy" / "scripts" / "gen-secrets.sh"
+    sec_dir = tmp_path / "secrets"
+    env = {**os.environ, "AIAGENT_SECRETS_DIR": str(sec_dir)}
+    res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+    priv_path = sec_dir / "attestation_signing_key"
+    pub_path = sec_dir / "attestation_verify_key"
+    assert priv_path.is_file() and pub_path.is_file()
+    priv_bytes = priv_path.read_bytes()
+    pub_bytes = pub_path.read_bytes()
+    assert b"BEGIN PRIVATE KEY" in priv_bytes
+    assert b"BEGIN PUBLIC KEY" in pub_bytes
+    # Operator signing key must stay strictly 0600 (no group/other read bits)
+    assert stat.S_IMODE(priv_path.stat().st_mode) == 0o600
+
+    # Sign with private key, verify with public key; public key MUST NOT be able to sign
+    att = docker_attestation.evaluate_container_posture(
+        _make_healthy_containers(),
+        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
+        direct_egress_blocked=True,
+        rpc_authenticated=True,
+        landlock_enforced=True,
+        cgroup_enforced=True,
+        workspace_isolated=True,
+    )
+    signed = docker_attestation.sign_docker_attestation(att, priv_bytes)
+    assert signed["signature"].startswith("ed25519:")
+    assert docker_attestation.verify_docker_attestation_signature(signed, pub_bytes) is True
+    with pytest.raises(ValueError):
+        docker_attestation.sign_docker_attestation(att, pub_bytes)
+
+    # Re-run gen-secrets.sh: preserves both keys byte-for-byte
+    res2 = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert res2.returncode == 0, res2.stderr
+    assert priv_path.read_bytes() == priv_bytes
+    assert pub_path.read_bytes() == pub_bytes
+
+    # Deleting verify key derives identical public key from preserved signing key
+    pub_path.unlink()
+    res3 = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert res3.returncode == 0, res3.stderr
+    assert priv_path.read_bytes() == priv_bytes
+    assert pub_path.read_bytes() == pub_bytes
+
+    # probe_secret_non_exposure rejects attestation_signing_key on ANY container (control or untrusted)
+    base = _make_healthy_containers()
+    bad_ctrl = [replace(c, secrets=(*c.secrets, "attestation_signing_key")) if c.service == "runtime" else c for c in base]
+    sec_ctrl = docker_attestation.probe_secret_non_exposure(bad_ctrl)
+    assert sec_ctrl["ok"] is False
+    assert any("runtime:forbidden_secrets=attestation_signing_key" in v for v in sec_ctrl["violations"])
+
+    bad_cell = [replace(c, secrets=(*c.secrets, "attestation_signing_key")) if c.service == "cell" else c for c in base]
+    sec_cell = docker_attestation.probe_secret_non_exposure(bad_cell)
+    assert sec_cell["ok"] is False
+    assert any("cell:forbidden_secrets=" in v and "attestation_signing_key" in v for v in sec_cell["violations"])
+
+    # Verify compose.yaml mounts ONLY attestation_verify_key (never attestation_signing_key or attestation_hmac_key)
+    compose_text = (repo_root / "deploy" / "compose" / "compose.yaml").read_text(encoding="utf-8")
+    assert "AIAGENT_ATTESTATION_VERIFY_KEY_FILE: /run/secrets/attestation_verify_key" in compose_text
+    assert "AIAGENT_ENGINE_IDENTITY: ${AIAGENT_ENGINE_IDENTITY:-}" in compose_text
+    assert "attestation_signing_key" not in compose_text
+    assert "attestation_hmac_key" not in compose_text
+
+
+@pytest.mark.asyncio
+async def test_r3_01_runtime_admission_enforcement_across_commands_control_relay_worker_gateways_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from aiagent_browser import BrowserError
+    from aiagent_core import commands, control
+    from aiagent_core.relay import OutboxRelay
+    from aiagent_core.scheduler import Scheduler
+    from aiagent_gateways.browser_executor import BrowserSessionExecutor, _DbAuthorityPort
+    from aiagent_gateways.executors import ExecutorFailed, SandboxCellExecutor
+    from aiagent_gateways.model_gateway import ModelGateway
+    from aiagent_gateways.tool_gateway import ToolGateway
+    from aiagent_runtime.worker import RuntimeWorker
+    from aiagent_sentinel.authority import EgressConfig, Sentinel
+    from aiagent_sentinel.egress import EgressProxy
+
+    _setup_ed25519_env(tmp_path, monkeypatch, revoked=True)
+
+    # 1. commands.py: create_task_tx, steer, resume, decide_approval(APPROVED) fail with 503 ATTESTATION_REQUIRED
+    fake_db = MagicMock()
+    scope = commands.Scope(tenant_id="t1", user_id="u1", workspace_id="w1")
+    with pytest.raises(commands.CommandError) as exc_ct:
+        commands.create_task_tx(
+            MagicMock(),
+            tenant_id="t1",
+            owner_user_id="u1",
+            workspace_id="w1",
+            goal="do work",
+            actor={"type": "user", "id": "u1"},
+        )
+    assert exc_ct.value.code == "ATTESTATION_REQUIRED" and exc_ct.value.http == 503
+
+    with pytest.raises(commands.CommandError) as exc_st:
+        commands.steer(fake_db, scope, "task-1", "new goal", 1)
+    assert exc_st.value.code == "ATTESTATION_REQUIRED" and exc_st.value.http == 503
+
+    with pytest.raises(commands.CommandError) as exc_res:
+        commands.resume(fake_db, scope, "task-1")
+    assert exc_res.value.code == "ATTESTATION_REQUIRED" and exc_res.value.http == 503
+
+    with pytest.raises(commands.CommandError) as exc_apr:
+        commands.decide_approval(fake_db, scope, "apr-1", "APPROVED", "sha", 1)
+    assert exc_apr.value.code == "ATTESTATION_REQUIRED" and exc_apr.value.http == 503
+
+    # decide_approval(REJECTED), cancel, pause are NOT blocked by attestation (proceed to DB tx)
+    fake_db.tx.side_effect = RuntimeError("REACHED_DB")
+    with pytest.raises(RuntimeError, match="REACHED_DB"):
+        commands.decide_approval(fake_db, scope, "apr-1", "REJECTED", "sha", 1)
+    with pytest.raises(RuntimeError, match="REACHED_DB"):
+        commands.cancel(fake_db, scope, "task-1")
+    with pytest.raises(RuntimeError, match="REACHED_DB"):
+        commands.pause(fake_db, scope, "task-1")
+
+    # 2. control.py: claim_run, mark_running, check_current raise AttestationRevoked; heartbeat returns False
+    claim = control.Claim("t1", "u1", "task-1", "run-1", 1, 1, "w-1", 1)
+    with pytest.raises(control.AttestationRevoked):
+        control.claim_run(fake_db, "t1", "run-1", "w-1")
+    with pytest.raises(control.AttestationRevoked):
+        control.mark_running(fake_db, claim)
+    with pytest.raises(control.AttestationRevoked):
+        control.check_current(MagicMock(), claim)
+    assert control.heartbeat(fake_db, claim) is False
+
+    # 3. relay.py & scheduler.py: skip cleanly without touching DB
+    assert Scheduler(fake_db).tick() == []
+    assert OutboxRelay(fake_db, "relay-1").run_once() == 0
+
+    # 4. runtime/worker.py: run() pauses dequeueing; _heartbeat() cancels active segment_task & releases claim
+    worker_db = MagicMock()
+    worker = RuntimeWorker(worker_db, MagicMock(), worker_id="w-1", lease_s=0.06, poll_s=0.02)
+    stop_ev = asyncio.Event()
+    done_count = await worker.run(stop_ev, idle_exit=True)
+    assert done_count == 0
+
+    seg_cancelled = False
+
+    async def _long_seg() -> None:
+        nonlocal seg_cancelled
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            seg_cancelled = True
+            raise
+
+    seg_task = asyncio.create_task(_long_seg())
+    await worker._heartbeat(claim, MagicMock(), segment_task=seg_task)
+    with pytest.raises(asyncio.CancelledError):
+        await seg_task
+    assert seg_cancelled is True
+
+    # 5. gateways: ModelGateway._admit_embed, ToolGateway entrypoints, SandboxCellExecutor, BrowserSessionExecutor
+    mg = ModelGateway.__new__(ModelGateway)
+    with pytest.raises(RpcError) as exc_mg:
+        mg._admit_embed(
+            claim,
+            purpose="search",
+            model_version="v1",
+            provider_name="fake",
+            external_recipient=False,
+            est_tokens=10,
+            text_sha256="abc",
+        )
+    assert exc_mg.value.code == "ATTESTATION_REQUIRED"
+
+    tg = ToolGateway.__new__(ToolGateway)
+    with pytest.raises(RpcError) as exc_tg1:
+        await tg.submit(claim, "tc-1", "echo", {})
+    assert exc_tg1.value.code == "ATTESTATION_REQUIRED"
+    with pytest.raises(RpcError) as exc_tg2:
+        await tg.submit_development_git(claim, "tc-1", {})
+    assert exc_tg2.value.code == "ATTESTATION_REQUIRED"
+    with pytest.raises(RpcError) as exc_tg3:
+        tg._final_admission(claim, {}, "tc-1", "echo", {}, "sha", "main")
+    assert exc_tg3.value.code == "ATTESTATION_REQUIRED"
+    with pytest.raises(RpcError) as exc_tg4:
+        await tg.dispatch_approved_dev_pr(
+            tenant_id="t1", owner_user_id="u1", workspace_id="w1", intent_id="i1", expected_args={}
+        )
+    assert exc_tg4.value.code == "ATTESTATION_REQUIRED"
+    with pytest.raises(RpcError) as exc_tg5:
+        await tg.dispatch_preview_debug(
+            tenant_id="t1",
+            owner_user_id="u1",
+            cycle_id="c1",
+            lease_id="l1",
+            preview_token="tok",
+            target_port=3000,
+            task_id="t1",
+            run_id="r1",
+        )
+    assert exc_tg5.value.code == "ATTESTATION_REQUIRED"
+
+    sbx = SandboxCellExecutor("tcp:127.0.0.1:7000", b"k" * 32, b"g" * 32)
+    with pytest.raises(ExecutorFailed, match="ATTESTATION_REQUIRED"):
+        await sbx.execute("eff-1", {"argv": ["echo", "hi"], "cwdRelative": "."}, None)
+
+    auth_port = _DbAuthorityPort(fake_db)
+    with pytest.raises(BrowserError) as exc_br:
+        await auth_port.authorize(MagicMock(), "navigate", "sid-1")
+    assert exc_br.value.code == "ATTESTATION_REQUIRED"
+
+    # BrowserSessionExecutor closes active sessions on revocation
+    bex = BrowserSessionExecutor.__new__(BrowserSessionExecutor)
+    bex._service = MagicMock()
+    bex._service._entries = {"sess-1": object()}
+    bex._worker = MagicMock()
+    closed_sids: list[str] = []
+
+    async def _fake_close_session(sid: str) -> None:
+        closed_sids.append(sid)
+
+    bex._worker.close_session = _fake_close_session
+    bex._live_observer = MagicMock()
+    bex._live_observer._sessions = {"sess-1": object()}
+    bex._task_sessions = {("t1", "u1", "task-1"): ("sess-1", MagicMock())}
+    with pytest.raises(ExecutorFailed, match="ATTESTATION_REQUIRED"):
+        await bex._execute_on_loop("eff-1", {}, None)
+    assert closed_sids == ["sess-1"]
+    assert bex._task_sessions == {}
+    bex._live_observer.revoke_session.assert_called_once_with("sess-1", reason="ATTESTATION_REVOKED")
+
+    # 6. sentinel: all 6 authorize* methods + EgressProxy._handle
+    sent = Sentinel(fake_db, EgressConfig({}, {}), b"p" * 32)
+    from collections.abc import Callable
+
+    calls: tuple[Callable[[], str], ...] = (
+        lambda: sent.authorize(claim, "i1", "https", "example.com", 443, "GET"),
+        lambda: sent.authorize_human_takeover("t1", "u1", "w1", "s1", "https", "example.com", 443, "POST"),
+        lambda: sent.authorize_notification("t1", "u1", "w1", "i1", "b1", "https", "example.com", 443),
+        lambda: sent.authorize_mcp_control("t1", "u1", "p1", "https", "example.com", 443, "POST", "initialize"),
+        lambda: sent.authorize_connector_control("t1", "u1", "w1", "p1", "oauth_token", "https", "example.com", 443, "POST"),
+        lambda: sent.authorize_marketplace_read("t1", "u1", "w1", "https", "example.com", 443),
+    )
+    for fn in calls:
+        with pytest.raises(RpcError) as exc_s:
+            fn()
+        assert exc_s.value.code == "ATTESTATION_REQUIRED"
+
+    # EgressProxy._handle denies with HTTP 403 ATTESTATION_REQUIRED
+    proxy = EgressProxy(MagicMock(), EgressConfig({}, {}))
+    port = await proxy.start("127.0.0.1", 0)
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        await writer.drain()
+        resp = await asyncio.wait_for(reader.read(4096), timeout=5)
+        writer.close()
+        assert b"403 Forbidden" in resp and b"ATTESTATION_REQUIRED" in resp
+    finally:
+        await proxy.close()
