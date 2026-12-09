@@ -1,0 +1,643 @@
+//! Trust-boundary-scoped in-memory workspace cache (Phase 3).
+//!
+//! Selectively adapted from `fastsh/src/workspace_cache.rs` (commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`):
+//! - 16-way sharded saturating CLOCK LRU (`ContentLru`) with 64 MiB default memory ceiling.
+//! - Binary negative-cache (`is_binary_sample`) to avoid re-reading binary blobs.
+//! - Zero global singleton: strictly partitioned by [`CacheScopeKey`] (`device_id`,
+//!   `owner_user_id`, `tenant_id`, `workspace_id`, `workspace_root_identity`, `policy_generation`).
+//! - Purely in-memory (no disk persistence of file contents or secrets).
+//! - Live metadata validation (`size`, `mtime_ns`, and Unix `dev`/`ino`) on every lookup so
+//!   external edits, renames, deletions, or replacements never return stale data.
+
+pub mod watcher;
+
+use crate::config::DEFAULT_MAX_CACHE_BYTES;
+use crate::encoding::is_binary_sample;
+use crate::native::{FileContentProvider, NativeError};
+use crate::security::WorkspacePathFence;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
+use watcher::{DirWatcher, WatchEvent};
+
+const CACHE_SHARD_COUNT: usize = 16;
+const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
+const MAX_CLOCK_REF: u8 = 3;
+const BINARY_SENTINEL_COST_BYTES: usize = 256;
+
+static EMPTY_BYTES: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+
+fn empty_bytes() -> Arc<Vec<u8>> {
+    EMPTY_BYTES.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+
+/// Trust-boundary partition key isolating cached data across devices, tenants, owners,
+/// workspaces, canonical root identities, and policy/revocation generations.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheScopeKey {
+    pub device_id: String,
+    pub owner_user_id: String,
+    pub tenant_id: String,
+    pub workspace_id: String,
+    pub workspace_root_identity: String,
+    pub policy_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    mtime_ns: u128,
+    inode_id: u64,
+}
+
+fn read_file_stamp(meta: &fs::Metadata) -> FileStamp {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let inode_id = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino() ^ meta.dev().rotate_left(17)
+    };
+    #[cfg(not(unix))]
+    let inode_id = 0u64;
+    FileStamp {
+        size: meta.len(),
+        mtime_ns,
+        inode_id,
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct EntryKey {
+    scope: CacheScopeKey,
+    path_key: String,
+}
+
+struct FileContentEntry {
+    stamp: FileStamp,
+    watcher_epoch: u64,
+    gen_num: u64,
+    is_binary: bool,
+    ref_count: AtomicU8,
+    bytes: Arc<Vec<u8>>,
+}
+
+fn entry_cost(e: &FileContentEntry) -> usize {
+    if e.is_binary {
+        BINARY_SENTINEL_COST_BYTES
+    } else {
+        e.bytes.len()
+    }
+}
+
+struct ContentLru {
+    map: HashMap<EntryKey, FileContentEntry>,
+    order: VecDeque<(EntryKey, u64)>,
+    next_gen: u64,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl ContentLru {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next_gen: 0,
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn touch(entry: &FileContentEntry) {
+        let cur = entry.ref_count.load(Ordering::Relaxed);
+        if cur < MAX_CLOCK_REF {
+            let _ = entry.ref_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(128) {
+            let map = &self.map;
+            self.order
+                .retain(|(k, g)| map.get(k).is_some_and(|e| e.gen_num == *g));
+        }
+    }
+
+    fn remove(&mut self, key: &EntryKey) {
+        if let Some(old) = self.map.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry_cost(&old));
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: EntryKey,
+        stamp: FileStamp,
+        watcher_epoch: u64,
+        is_binary: bool,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        let cost = if is_binary {
+            BINARY_SENTINEL_COST_BYTES
+        } else {
+            bytes.len()
+        };
+        if (!is_binary && cost > MAX_SINGLE_CACHED_FILE_BYTES) || cost > self.max_bytes {
+            self.remove(&key);
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry_cost(&old));
+        }
+
+        // Saturating CLOCK eviction (ported from fastsh/src/workspace_cache.rs).
+        let mut spins = 0usize;
+        let max_spins = self
+            .order
+            .len()
+            .saturating_mul(MAX_CLOCK_REF as usize + 1)
+            .saturating_add(4);
+        while self.total_bytes.saturating_add(cost) > self.max_bytes {
+            if spins >= max_spins {
+                break;
+            }
+            spins += 1;
+            let Some((evict_key, evict_gen)) = self.order.pop_front() else {
+                break;
+            };
+            let decision = match self.map.get_mut(&evict_key) {
+                Some(e) if e.gen_num == evict_gen => {
+                    let rc = e.ref_count.get_mut();
+                    if *rc > 0 {
+                        *rc -= 1;
+                        1u8 // decay
+                    } else {
+                        2u8 // evict
+                    }
+                }
+                _ => 0u8, // stale
+            };
+            match decision {
+                1 => self.order.push_back((evict_key, evict_gen)),
+                2 => {
+                    if let Some(removed) = self.map.remove(&evict_key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(entry_cost(&removed));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.total_bytes.saturating_add(cost) > self.max_bytes {
+            return;
+        }
+
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let gen_num = self.next_gen;
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+        self.order.push_back((key.clone(), gen_num));
+        self.map.insert(
+            key,
+            FileContentEntry {
+                stamp,
+                watcher_epoch,
+                gen_num,
+                is_binary,
+                ref_count: AtomicU8::new(0),
+                bytes,
+            },
+        );
+        self.compact_if_needed();
+    }
+
+    fn retain_scopes<F: Fn(&CacheScopeKey) -> bool>(&mut self, keep: F) {
+        self.map.retain(|k, _| keep(&k.scope));
+        self.total_bytes = self.map.values().map(entry_cost).sum();
+        self.compact_if_needed();
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[repr(align(64))]
+struct CacheShard {
+    lru: RwLock<ContentLru>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// Snapshot of cache runtime statistics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub enabled: bool,
+    pub entries: usize,
+    pub total_bytes: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub invalidations: u64,
+}
+
+/// Trust-boundary-scoped, 16-way sharded in-memory workspace cache.
+pub struct ScopedWorkspaceCache {
+    enabled: AtomicBool,
+    max_bytes: usize,
+    shards: Vec<CacheShard>,
+    watchers: RwLock<HashMap<CacheScopeKey, Arc<DirWatcher>>>,
+    invalidations: AtomicU64,
+}
+
+impl ScopedWorkspaceCache {
+    pub fn new(enabled: bool, max_bytes: usize) -> Arc<Self> {
+        let cap = if enabled {
+            max_bytes.min(crate::config::HARD_MAX_CACHE_BYTES)
+        } else {
+            0
+        };
+        let per_shard = (cap / CACHE_SHARD_COUNT).max(if cap > 0 { 4096 } else { 0 });
+        let mut shards = Vec::with_capacity(CACHE_SHARD_COUNT);
+        for _ in 0..CACHE_SHARD_COUNT {
+            shards.push(CacheShard {
+                lru: RwLock::new(ContentLru::new(per_shard)),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            });
+        }
+        Arc::new(Self {
+            enabled: AtomicBool::new(enabled && cap > 0),
+            max_bytes: cap,
+            shards,
+            watchers: RwLock::new(HashMap::new()),
+            invalidations: AtomicU64::new(0),
+        })
+    }
+
+    pub fn default_64mib() -> Arc<Self> {
+        Self::new(true, DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, val: bool) {
+        let next = val && self.max_bytes > 0;
+        self.enabled.store(next, Ordering::Release);
+        if !next {
+            self.invalidate_all();
+        }
+    }
+
+    fn shard_index(key: &EntryKey) -> usize {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        (h.finish() as usize) % CACHE_SHARD_COUNT
+    }
+
+    fn normalize_path_key(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s.into_owned()
+        }
+    }
+
+    /// Registers a directory watcher for `scope` at `root` (idempotent).
+    pub fn ensure_watcher(self: &Arc<Self>, scope: &CacheScopeKey, root: &Path) -> Arc<DirWatcher> {
+        if let Some(existing) = self.watchers.read().get(scope) {
+            return Arc::clone(existing);
+        }
+        let weak_cache = Arc::downgrade(self);
+        let scope_clone = scope.clone();
+        let watcher = Arc::new(DirWatcher::start(
+            root.to_path_buf(),
+            Arc::new(move |event| {
+                if let Some(cache) = weak_cache.upgrade() {
+                    match event {
+                        WatchEvent::Changed | WatchEvent::OverflowOrError => {
+                            cache.invalidate_scope(&scope_clone);
+                        }
+                    }
+                }
+            }),
+        ));
+        self.watchers
+            .write()
+            .insert(scope.clone(), Arc::clone(&watcher));
+        watcher
+    }
+
+    /// Invalidates all entries for a single workspace scope (workspace switch, watcher overflow, mutation).
+    pub fn invalidate_scope(&self, scope: &CacheScopeKey) {
+        for shard in &self.shards {
+            shard.lru.write().retain_scopes(|s| s != scope);
+        }
+        if let Some(w) = self.watchers.write().remove(scope) {
+            w.force_invalidate();
+        }
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Invalidates all entries belonging to a `(tenant_id, owner_user_id)` (logout / owner change).
+    pub fn invalidate_owner(&self, tenant_id: &str, owner_user_id: &str) {
+        for shard in &self.shards {
+            shard
+                .lru
+                .write()
+                .retain_scopes(|s| !(s.tenant_id == tenant_id && s.owner_user_id == owner_user_id));
+        }
+        let mut ws = self.watchers.write();
+        ws.retain(|k, w| {
+            let remove = k.tenant_id == tenant_id && k.owner_user_id == owner_user_id;
+            if remove {
+                w.force_invalidate();
+            }
+            !remove
+        });
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Invalidates the entire cache (Local Stop, device revoke, or cache disable).
+    pub fn invalidate_all(&self) {
+        for shard in &self.shards {
+            shard.lru.write().clear();
+        }
+        let mut ws = self.watchers.write();
+        for (_, w) in ws.drain() {
+            w.force_invalidate();
+        }
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let mut entries = 0usize;
+        let mut total_bytes = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for shard in &self.shards {
+            let guard = shard.lru.read();
+            entries += guard.map.len();
+            total_bytes += guard.total_bytes;
+            hits += shard.hits.load(Ordering::Relaxed);
+            misses += shard.misses.load(Ordering::Relaxed);
+        }
+        CacheStats {
+            enabled: self.is_enabled(),
+            entries,
+            total_bytes,
+            max_bytes: self.max_bytes,
+            hits,
+            misses,
+            invalidations: self.invalidations.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Creates a [`ScopedCacheProvider`] bound to `scope` and `fence` for use with Phase 2 builtins.
+    pub fn provider_for(
+        self: &Arc<Self>,
+        scope: CacheScopeKey,
+        fence: WorkspacePathFence,
+    ) -> ScopedCacheProvider {
+        if self.is_enabled() {
+            let _ = self.ensure_watcher(&scope, fence.root());
+        }
+        ScopedCacheProvider {
+            cache: Arc::clone(self),
+            scope,
+            fence,
+        }
+    }
+}
+
+/// [`FileContentProvider`] backed by [`ScopedWorkspaceCache`] with per-read path fence & stamp checks.
+pub struct ScopedCacheProvider {
+    cache: Arc<ScopedWorkspaceCache>,
+    scope: CacheScopeKey,
+    fence: WorkspacePathFence,
+}
+
+impl FileContentProvider for ScopedCacheProvider {
+    fn read_file_bounded(
+        &self,
+        verified_path: &Path,
+        max_bytes: usize,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        // Always re-verify path containment and no-reparse/sensitive boundary even on cache hit!
+        let checked_path: PathBuf = self.fence.resolve_existing(verified_path)?;
+        let meta = fs::symlink_metadata(&checked_path)
+            .map_err(|e| NativeError::Io(format!("metadata {}: {e}", checked_path.display())))?;
+        if !meta.is_file() {
+            return Err(NativeError::InvalidInput("TARGET_NOT_REGULAR_FILE".into()));
+        }
+        let stamp = read_file_stamp(&meta);
+
+        if !self.cache.is_enabled() {
+            return read_from_disk_bounded(&checked_path, max_bytes);
+        }
+
+        let watcher_epoch = self
+            .cache
+            .watchers
+            .read()
+            .get(&self.scope)
+            .map(|w| w.epoch())
+            .unwrap_or(0);
+
+        let entry_key = EntryKey {
+            scope: self.scope.clone(),
+            path_key: ScopedWorkspaceCache::normalize_path_key(&checked_path),
+        };
+        let shard = &self.cache.shards[ScopedWorkspaceCache::shard_index(&entry_key)];
+
+        // Fast read-lock probe verified against live file stamp + watcher epoch.
+        {
+            let guard = shard.lru.read();
+            if let Some(entry) = guard.map.get(&entry_key) {
+                if entry.stamp == stamp && entry.watcher_epoch == watcher_epoch {
+                    ContentLru::touch(entry);
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    if entry.is_binary {
+                        return Ok((Arc::new(vec![0u8]), false));
+                    }
+                    if entry.bytes.len() <= max_bytes {
+                        return Ok((Arc::clone(&entry.bytes), false));
+                    }
+                    let slice = entry.bytes[..max_bytes].to_vec();
+                    return Ok((Arc::new(slice), true));
+                }
+            }
+        }
+
+        shard.misses.fetch_add(1, Ordering::Relaxed);
+        let (bytes, truncated) = read_from_disk_bounded(&checked_path, max_bytes)?;
+
+        // Cache complete files up to MAX_SINGLE_CACHED_FILE_BYTES (never cache truncated partials).
+        if !truncated && bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
+            let is_bin = is_binary_sample(&bytes);
+            let stored = if is_bin {
+                empty_bytes()
+            } else {
+                Arc::clone(&bytes)
+            };
+            shard
+                .lru
+                .write()
+                .insert(entry_key, stamp, watcher_epoch, is_bin, stored);
+        }
+
+        Ok((bytes, truncated))
+    }
+}
+
+fn read_from_disk_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+    let file = fs::File::open(path)
+        .map_err(|e| NativeError::Io(format!("open {}: {e}", path.display())))?;
+    let mut buf = Vec::new();
+    let mut handle = file.take((max_bytes as u64).saturating_add(1));
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|e| NativeError::Io(format!("read {}: {e}", path.display())))?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((Arc::new(buf), truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::execute_native_operation;
+    use crate::config::NativeExecConfig;
+    use crate::native::{NativeOperation, NativeResult, ReadFileRequest};
+    use tempfile::tempdir;
+
+    fn scope(tenant: &str, owner: &str, ws: &str, policy_gen: u64, root: &Path) -> CacheScopeKey {
+        CacheScopeKey {
+            device_id: "dev-1".into(),
+            owner_user_id: owner.into(),
+            tenant_id: tenant.into(),
+            workspace_id: ws.into(),
+            workspace_root_identity: root.display().to_string(),
+            policy_generation: policy_gen,
+        }
+    }
+
+    #[test]
+    fn cache_hits_invalidate_on_edit_and_isolate_tenants_and_policy_generations() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("hello.txt");
+        fs::write(&file, "version-1").unwrap();
+
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        let cfg = NativeExecConfig::enabled_default();
+        let cache = ScopedWorkspaceCache::default_64mib();
+
+        let s1 = scope("tenant-a", "user-1", "ws-1", 1, &root);
+        let p1 = cache.provider_for(s1.clone(), fence.clone());
+
+        // Cold miss
+        let op = NativeOperation::ReadFile(ReadFileRequest {
+            path: "hello.txt".into(),
+            max_bytes: None,
+            encoding: None,
+        });
+        let NativeResult::ReadFile(r1) =
+            execute_native_operation(&cfg, &fence, &p1, &op, None).unwrap()
+        else {
+            panic!("expected ReadFile");
+        };
+        assert_eq!(r1.content, "version-1");
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().hits, 0);
+
+        // Warm hit
+        let NativeResult::ReadFile(r2) =
+            execute_native_operation(&cfg, &fence, &p1, &op, None).unwrap()
+        else {
+            panic!("expected ReadFile");
+        };
+        assert_eq!(r2.content, "version-1");
+        assert_eq!(cache.stats().hits, 1);
+
+        // Different tenant or policy_generation MUST miss (zero cross-tenant/policy bleed)
+        let s_other_tenant = scope("tenant-b", "user-1", "ws-1", 1, &root);
+        let p_other = cache.provider_for(s_other_tenant, fence.clone());
+        let _ = execute_native_operation(&cfg, &fence, &p_other, &op, None).unwrap();
+        assert_eq!(cache.stats().misses, 2);
+
+        let s_new_policy = scope("tenant-a", "user-1", "ws-1", 2, &root);
+        let p_new_policy = cache.provider_for(s_new_policy, fence.clone());
+        let _ = execute_native_operation(&cfg, &fence, &p_new_policy, &op, None).unwrap();
+        assert_eq!(cache.stats().misses, 3);
+
+        // External edit invalidates stale bytes immediately
+        fs::write(&file, "version-2-updated").unwrap();
+        let NativeResult::ReadFile(r3) =
+            execute_native_operation(&cfg, &fence, &p1, &op, None).unwrap()
+        else {
+            panic!("expected ReadFile");
+        };
+        assert_eq!(r3.content, "version-2-updated");
+
+        // Local Stop / revoke clears all entries
+        cache.invalidate_all();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().total_bytes, 0);
+    }
+
+    #[test]
+    fn cache_respects_memory_cap_eviction_and_disable_flag() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        // Tiny 16 KiB total cache (~4 KiB per shard min)
+        let cache = ScopedWorkspaceCache::new(true, 16 * 1024);
+        let s = scope("t", "u", "w", 1, &root);
+        let prov = cache.provider_for(s, fence);
+
+        for i in 0..32 {
+            let p = root.join(format!("f_{i}.txt"));
+            fs::write(&p, vec![b'x'; 2048]).unwrap();
+            let _ = prov.read_file_bounded(&p, 8192).unwrap();
+        }
+        let st = cache.stats();
+        assert!(st.total_bytes <= 16 * 4096, "total_bytes bounded");
+
+        // Disabling clears cache immediately and bypasses caching
+        cache.set_enabled(false);
+        assert!(!cache.is_enabled());
+        assert_eq!(cache.stats().entries, 0);
+        let p0 = root.join("f_0.txt");
+        let _ = prov.read_file_bounded(&p0, 8192).unwrap();
+        assert_eq!(cache.stats().entries, 0);
+    }
+}

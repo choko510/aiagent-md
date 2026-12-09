@@ -6,6 +6,7 @@
 //! enforced by `aiagent-device-core` and `aiagent-device-drivers`.
 
 pub mod builtins;
+pub mod cache;
 pub mod config;
 pub mod encoding;
 pub mod native;
@@ -13,6 +14,7 @@ pub mod security;
 pub mod windows;
 
 pub use builtins::{execute_native_direct, execute_native_operation};
+pub use cache::{CacheScopeKey, CacheStats, ScopedCacheProvider, ScopedWorkspaceCache};
 pub use config::{CancelToken, NativeExecConfig};
 pub use encoding::{decode_bytes, resolve_encoding_mode, DecodedText, EncodingMode};
 pub use native::{
