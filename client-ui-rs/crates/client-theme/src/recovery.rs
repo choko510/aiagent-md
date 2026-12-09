@@ -266,6 +266,8 @@ impl WholeConfigSafeStart {
 
     /// Purges ephemeral boot/pending state on logout while preserving `tombstones` externally.
     pub fn purge_ephemeral_on_logout(&mut self) {
+        self.lkg_ring.clear();
+        self.quarantined_releases.clear();
         self.pending_candidate = None;
         self.consecutive_failures = 0;
         self.in_safe_mode = false;
@@ -292,9 +294,15 @@ impl WholeConfigSafeStart {
                 ));
                 continue;
             }
-            if self.quarantined_releases.contains(&candidate.snapshot_sha256) {
+            if self.quarantined_releases.contains(&candidate.snapshot_sha256)
+                || self.quarantined_releases.contains(&candidate.theme_sha256)
+                || candidate
+                    .active_extensions
+                    .values()
+                    .any(|rel_sha| self.quarantined_releases.contains(rel_sha))
+            {
                 warnings.push(format!(
-                    "LKG[{offset}] ({}) is quarantined; skipped",
+                    "LKG[{offset}] ({}) references a quarantined release; skipped",
                     candidate.snapshot_sha256
                 ));
                 continue;
@@ -485,6 +493,7 @@ pub struct ExtensionHealthRecord {
     pub crash_count: u32,
     pub last_nodes: usize,
     pub last_render_ms: f64,
+    pub last_events_per_sec: u32,
     pub background_suspended: bool,
 }
 
@@ -496,6 +505,7 @@ impl Default for ExtensionHealthRecord {
             crash_count: 0,
             last_nodes: 0,
             last_render_ms: 0.0,
+            last_events_per_sec: 0,
             background_suspended: false,
         }
     }
@@ -538,6 +548,7 @@ impl ExtensionWatchdog {
         } else {
             f64::MAX
         };
+        rec.last_events_per_sec = sample.events_per_sec;
         rec.background_suspended = !self.app_visible || !sample.is_foreground;
 
         let quota_breached = sample.nodes > self.quota.max_nodes
@@ -575,12 +586,14 @@ impl ExtensionWatchdog {
                     WatchdogState::Throttled
                 }
             }
-            WatchdogState::Quarantined => WatchdogState::FallbackToLkg,
-            WatchdogState::FallbackToLkg => WatchdogState::SafeMode,
-            WatchdogState::SafeMode => WatchdogState::SafeMode,
+            // Single-extension isolation: cap individual extension escalation at Quarantined
+            // so one misbehaving extension can never force the entire host into LKG or SafeMode.
+            WatchdogState::Quarantined => WatchdogState::Quarantined,
+            WatchdogState::FallbackToLkg => WatchdogState::Quarantined,
+            WatchdogState::SafeMode => WatchdogState::Quarantined,
         };
 
-        if rec.state > self.global_state {
+        if rec.state > self.global_state && rec.state <= WatchdogState::Quarantined {
             self.global_state = rec.state;
         }
         rec.state
@@ -601,29 +614,51 @@ impl ExtensionWatchdog {
             .filter(|r| !r.background_suspended && r.state < WatchdogState::Quarantined)
             .map(|r| r.last_render_ms)
             .sum();
+        let mut total_updates_per_sec: u32 = self
+            .records
+            .values()
+            .filter(|r| !r.background_suspended && r.state < WatchdogState::Quarantined)
+            .map(|r| r.last_events_per_sec)
+            .fold(0u32, u32::saturating_add);
 
         if total_nodes <= self.global_budget.max_global_nodes
             && total_ms <= self.global_budget.max_global_render_ms
+            && total_updates_per_sec <= self.global_budget.max_global_updates_per_sec
         {
             return Vec::new();
         }
 
-        let mut ranked: Vec<(String, usize, f64)> = self
+        let rate_only_exceeded = total_nodes <= self.global_budget.max_global_nodes
+            && total_ms <= self.global_budget.max_global_render_ms
+            && total_updates_per_sec > self.global_budget.max_global_updates_per_sec;
+
+        let mut ranked: Vec<(String, usize, f64, u32)> = self
             .records
             .iter()
             .filter(|(_, r)| !r.background_suspended && r.state < WatchdogState::Quarantined)
-            .map(|(id, r)| (id.clone(), r.last_nodes, r.last_render_ms))
+            .map(|(id, r)| (id.clone(), r.last_nodes, r.last_render_ms, r.last_events_per_sec))
             .collect();
-        ranked.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        if rate_only_exceeded {
+            ranked.sort_by(|a, b| {
+                b.3.cmp(&a.3)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        } else {
+            ranked.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
 
         let mut throttled = Vec::new();
-        for (id, nodes, ms) in ranked {
+        for (id, nodes, ms, rate) in ranked {
             if total_nodes <= self.global_budget.max_global_nodes
                 && total_ms <= self.global_budget.max_global_render_ms
+                && total_updates_per_sec <= self.global_budget.max_global_updates_per_sec
             {
                 break;
             }
@@ -632,6 +667,7 @@ impl ExtensionWatchdog {
                 rec.background_suspended = true;
                 total_nodes = total_nodes.saturating_sub(nodes);
                 total_ms = (total_ms - ms).max(0.0);
+                total_updates_per_sec = total_updates_per_sec.saturating_sub(rate);
                 throttled.push(id);
             }
         }
@@ -863,11 +899,15 @@ pub enum DdminOutcome {
 #[derive(Debug, Clone)]
 pub struct DeltaDebugger {
     pub max_probes: usize,
+    pub side_effects_disabled: bool,
 }
 
 impl Default for DeltaDebugger {
     fn default() -> Self {
-        Self { max_probes: 128 }
+        Self {
+            max_probes: 128,
+            side_effects_disabled: true,
+        }
     }
 }
 
@@ -875,6 +915,7 @@ impl DeltaDebugger {
     pub fn new(max_probes: usize) -> Self {
         Self {
             max_probes: max_probes.max(1),
+            side_effects_disabled: true,
         }
     }
 
@@ -884,6 +925,12 @@ impl DeltaDebugger {
     where
         F: FnMut(&[ConfigElement]) -> ProbeResult,
     {
+        if !self.side_effects_disabled {
+            return DdminOutcome::Inconclusive {
+                probes_used: 0,
+                reason: "ddmin requires side_effects_disabled = true".to_string(),
+            };
+        }
         if elements.is_empty() {
             return DdminOutcome::NonReproducible { probes_used: 0 };
         }
@@ -903,6 +950,30 @@ impl DeltaDebugger {
                 };
             }
             ProbeResult::Fail => {}
+        }
+
+        // Baseline empty-set probe: if empty config also fails, fault is in host, not extensions.
+        if probes >= self.max_probes {
+            return DdminOutcome::BudgetExhausted {
+                best_subset: elements.to_vec(),
+                probes_used: probes,
+            };
+        }
+        probes += 1;
+        match oracle(&[]) {
+            ProbeResult::Fail => {
+                return DdminOutcome::Inconclusive {
+                    probes_used: probes,
+                    reason: "fault reproduces with empty configuration (host fault)".to_string(),
+                };
+            }
+            ProbeResult::Indeterminate => {
+                return DdminOutcome::Inconclusive {
+                    probes_used: probes,
+                    reason: "empty baseline probe returned indeterminate".to_string(),
+                };
+            }
+            ProbeResult::Pass => {}
         }
 
         let mut current = elements.to_vec();

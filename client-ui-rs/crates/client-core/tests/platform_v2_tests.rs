@@ -12,9 +12,13 @@ use client_core::{
     UserSlotPreferences, all_reference_extension_candidates, all_reference_extensions,
     context_meter_manifest, custom_home_manifest,
 };
+use client_theme::{
+    ExtensionQuota, ExtensionUsageSample, ExtensionWatchdog, GlobalWatchdogBudget, WatchdogState,
+};
 use client_ui_model::{
-    CANONICAL_CAPABILITIES_V2, MAX_CHAIN_EVENTS, MAX_EVENT_HOPS, MAX_KV_KEYS_PER_EXT,
-    MAX_KV_VALUE_BYTES, ManifestV2, SlotId, SlotKind, sha256_hex, validate_manifest_v2_str,
+    CANONICAL_CAPABILITIES_V2, EvalBudget, MAX_CHAIN_EVENTS, MAX_EVENT_HOPS, MAX_KV_KEYS_PER_EXT,
+    MAX_KV_VALUE_BYTES, ManifestV2, SlotId, SlotKind, eval_expr, sha256_hex,
+    validate_manifest_v2_str, validate_surface_v2_str,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -985,6 +989,149 @@ fn composition_scale_100_installed_20_enabled_50_enabled_51_blocked() {
         "50-enabled composition took {:?}",
         elapsed_50
     );
+
+    // Reviewer C P1-6: Exercise ExtensionHost overflow grouping, ExprAst evaluation,
+    // EventBusV2 dispatch, and ExtensionWatchdog global fairness at 20-enabled and 50-enabled scale.
+    let expr_surface_raw = r#"{
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "scale_expr_probe",
+        "revision": 1,
+        "root": "root_txt",
+        "fallbackText": "scale",
+        "dataModel": {
+            "ctx": { "usage": { "used": 85, "limit": 100 } }
+        },
+        "actions": [],
+        "nodes": [
+            {
+                "id": "root_txt",
+                "kind": "Text",
+                "props": { "text": "ok" },
+                "when": {
+                    "op": "gte",
+                    "left": { "op": "ref", "path": "usage.used" },
+                    "right": { "op": "lit", "value": 50 }
+                }
+            }
+        ]
+    }"#;
+    let expr_surface = validate_surface_v2_str(expr_surface_raw)
+        .value
+        .expect("valid scale expr probe surface");
+    let probe_expr = expr_surface.nodes[0]
+        .when
+        .as_ref()
+        .expect("probe node has when ExprAst");
+    let probe_ctx = expr_surface
+        .data_model
+        .as_ref()
+        .and_then(|m| m.get("ctx"))
+        .expect("probe surface has dataModel.ctx");
+
+    for (label, enabled_slice, compose_elapsed) in [
+        ("20-enabled (100 installed)", &candidates_100_20[..20], elapsed_20),
+        ("50-enabled", &candidates_50[..50], elapsed_50),
+    ] {
+        let count = enabled_slice.len();
+
+        // 1. ExtensionHost registration + overflow grouping
+        let th = Instant::now();
+        let mut host = ExtensionHost::new();
+        for c in enabled_slice {
+            host.register_manifest(&c.manifest).unwrap();
+        }
+        let mut policy = HostSlotPolicy::default();
+        policy.slot_visible_caps.insert(SlotId::HomeWidgets, 6);
+        let prefs = UserSlotPreferences::default();
+        let slot_plan = host.resolve_slot(SlotId::HomeWidgets, &policy, &prefs);
+        let host_elapsed = th.elapsed();
+        assert_eq!(slot_plan.visible.len(), 6);
+        assert_eq!(slot_plan.overflow.len(), count - 6);
+
+        // 2. ExprAst evaluation across all enabled extensions
+        let te = Instant::now();
+        let mut budget = EvalBudget::default();
+        for _ in 0..count {
+            let val = eval_expr(probe_expr, probe_ctx, &mut budget).unwrap();
+            assert_eq!(val.as_bool(), Some(true));
+        }
+        let expr_elapsed = te.elapsed();
+
+        // 3. EventBusV2 topic registration + publish/dispatch across all enabled extensions
+        let tb = Instant::now();
+        let mut bus = EventBusV2::new();
+        bus.register_extension_topics("ext.scale.sink", &[], &["scale.tick".to_string()])
+            .unwrap();
+        for (idx, c) in enabled_slice.iter().enumerate() {
+            bus.register_extension_topics(
+                &c.manifest.extension_id,
+                &["scale.tick".to_string()],
+                &[],
+            )
+            .unwrap();
+            let outcome = bus
+                .publish(BusEvent {
+                    topic: "scale.tick".to_string(),
+                    source_extension_id: c.manifest.extension_id.clone(),
+                    dedup_key: format!("scale-{count}-{idx}"),
+                    payload: "{}".to_string(),
+                    chain_id: format!("chain-{count}-{idx}"),
+                    hop_count: 1,
+                    timestamp_ms: 10_000 + idx as u64,
+                })
+                .unwrap();
+            assert!(matches!(outcome, PublishOutcome::Delivered { .. }));
+        }
+        let bus_elapsed = tb.elapsed();
+
+        // 4. ExtensionWatchdog global fairness enforcement (aggregate > 30 events/sec)
+        let tw = Instant::now();
+        let mut wd = ExtensionWatchdog::new(
+            ExtensionQuota::default(),
+            GlobalWatchdogBudget::default(),
+        );
+        for (idx, c) in enabled_slice.iter().enumerate() {
+            let rate = if idx < 5 { 8 } else { 1 };
+            let st = wd.record_sample(
+                &c.manifest.extension_id,
+                ExtensionUsageSample {
+                    nodes: 12,
+                    expr_ops: 24,
+                    render_ms: 0.4,
+                    events_per_sec: rate,
+                    crashed: false,
+                    is_foreground: true,
+                },
+            );
+            assert_eq!(st, WatchdogState::Healthy);
+        }
+        let throttled = wd.enforce_global_fairness();
+        let wd_elapsed = tw.elapsed();
+        assert!(
+            !throttled.is_empty(),
+            "watchdog global fairness must throttle offenders at {label} scale"
+        );
+        assert!(
+            host_elapsed.as_millis() < 250
+                && expr_elapsed.as_millis() < 250
+                && bus_elapsed.as_millis() < 250
+                && wd_elapsed.as_millis() < 250,
+            "scale runtime budget exceeded for {label}"
+        );
+
+        eprintln!(
+            "[scale-bench] {label}: compose={:.3}ms, host_overflow={:.3}ms (vis={}, ovf={}), expr_eval={:.3}ms, event_bus={:.3}ms, watchdog_fairness={:.3}ms (throttled={})",
+            compose_elapsed.as_secs_f64() * 1000.0,
+            host_elapsed.as_secs_f64() * 1000.0,
+            slot_plan.visible.len(),
+            slot_plan.overflow.len(),
+            expr_elapsed.as_secs_f64() * 1000.0,
+            bus_elapsed.as_secs_f64() * 1000.0,
+            wd_elapsed.as_secs_f64() * 1000.0,
+            throttled.len(),
+        );
+    }
 
     // 51 enabled -> BLOCKED (hard cap 50 exceeded)
     let mut candidates_51 = candidates_50;

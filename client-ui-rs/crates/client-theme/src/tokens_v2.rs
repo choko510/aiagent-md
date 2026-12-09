@@ -760,6 +760,27 @@ fn apply_layer(
                 });
                 continue;
             }
+            if matches!(prop.as_str(), "radius" | "padding") {
+                let max_px = if prop == "radius" { 24.0 } else { 32.0 };
+                let parsed_px = val
+                    .trim()
+                    .strip_suffix("px")
+                    .and_then(|num| num.trim().parse::<f32>().ok());
+                match parsed_px {
+                    Some(px) if px.is_finite() && (0.0..=max_px).contains(&px) => {}
+                    _ => {
+                        diagnostics.push(ThemeFallbackDiagnostic {
+                            layer,
+                            token: format!("componentOverrides.{comp}.{prop}"),
+                            reason: format!(
+                                "component '{prop}' must be a finite pixel value in 0..={max_px}px"
+                            ),
+                            fallback_value: "ignored".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
             entry.insert(prop.clone(), val.clone());
         }
     }
@@ -817,6 +838,36 @@ fn enforce_wcag_floor(
         tokens.surface_elevated = safe_defaults.surface_elevated.clone();
     }
 
+    // Re-verify all 3 text/surface pairs after any individual fallback; if any pair still fails
+    // WCAG AA >= 4.5:1, reset all 4 tokens cohesively to safe_defaults.
+    let final_bg = wcag_contrast_ratio(&tokens.foreground, &tokens.background).unwrap_or(0.0);
+    let final_surf = wcag_contrast_ratio(&tokens.foreground, &tokens.surface).unwrap_or(0.0);
+    let final_elev =
+        wcag_contrast_ratio(&tokens.foreground, &tokens.surface_elevated).unwrap_or(0.0);
+    if final_bg < WCAG_AA_TEXT_CONTRAST_MIN
+        || final_surf < WCAG_AA_TEXT_CONTRAST_MIN
+        || final_elev < WCAG_AA_TEXT_CONTRAST_MIN
+    {
+        diagnostics.push(ThemeFallbackDiagnostic {
+            layer: ThemeLayer::WcagFloor,
+            token: "foreground/surfaces".to_string(),
+            reason: format!(
+                "post-fallback contrast check failed (bg={final_bg:.2}:1, surface={final_surf:.2}:1, elevated={final_elev:.2}:1); resetting to cohesive safe defaults"
+            ),
+            fallback_value: format!(
+                "{}/{}/{}/{}",
+                safe_defaults.foreground,
+                safe_defaults.background,
+                safe_defaults.surface,
+                safe_defaults.surface_elevated
+            ),
+        });
+        tokens.foreground = safe_defaults.foreground.clone();
+        tokens.background = safe_defaults.background.clone();
+        tokens.surface = safe_defaults.surface.clone();
+        tokens.surface_elevated = safe_defaults.surface_elevated.clone();
+    }
+
     let acc_ratio =
         wcag_contrast_ratio(&tokens.accent_foreground, &tokens.accent).unwrap_or(0.0);
     if acc_ratio < WCAG_AA_TEXT_CONTRAST_MIN {
@@ -855,6 +906,38 @@ fn enforce_wcag_floor(
             *val = fallback.clone();
         }
     }
+
+    // 3. Enforce WCAG AA >= 4.5:1 contrast on component_overrides fg/bg pairs
+    let resolved_fg = tokens.foreground.clone();
+    let resolved_bg = tokens.surface.clone();
+    for (comp, props) in &mut tokens.component_overrides {
+        let has_fg = props.contains_key("foreground");
+        let has_bg = props.contains_key("background");
+        if has_fg || has_bg {
+            let eff_fg = props
+                .get("foreground")
+                .map(String::as_str)
+                .unwrap_or(resolved_fg.as_str());
+            let eff_bg = props
+                .get("background")
+                .map(String::as_str)
+                .unwrap_or(resolved_bg.as_str());
+            let ratio = wcag_contrast_ratio(eff_fg, eff_bg).unwrap_or(0.0);
+            if ratio < WCAG_AA_TEXT_CONTRAST_MIN {
+                diagnostics.push(ThemeFallbackDiagnostic {
+                    layer: ThemeLayer::WcagFloor,
+                    token: format!("componentOverrides.{comp}.contrast"),
+                    reason: format!(
+                        "component override contrast {ratio:.2}:1 ({eff_fg} on {eff_bg}) below WCAG AA floor {WCAG_AA_TEXT_CONTRAST_MIN:.1}:1"
+                    ),
+                    fallback_value: format!("{resolved_fg}/{resolved_bg}"),
+                });
+                props.remove("foreground");
+                props.remove("background");
+            }
+        }
+    }
+    tokens.component_overrides.retain(|_, props| !props.is_empty());
 }
 
 /// 4-layer deterministic Theme v2 resolution:
