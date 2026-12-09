@@ -776,3 +776,187 @@ fn manifest_v2_valid_passes_and_all_negative_threats_fail_closed() {
         Some(RejectCode::INVALID_SURFACE_META)
     );
 }
+
+// =========================================================================
+// 5. Cross-Language Rust <-> Python Golden Fixture Parity (Reviewer C P0-2)
+// =========================================================================
+
+#[test]
+fn golden_fixtures_v2_100_percent_parity() {
+    use client_ui_model::v2::{eval_expr_json_v2, validate_expr_json_v2};
+
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../contracts/ui_ir_v2_golden_fixtures.json"
+    ))
+    .expect("golden fixtures JSON must exist at contracts/ui_ir_v2_golden_fixtures.json");
+    let fixtures: Value = serde_json::from_str(&raw).expect("valid golden fixture JSON");
+
+    // 1. valid_surfaces_v2 (2 surfaces)
+    let valid_surfaces = fixtures["valid_surfaces_v2"]
+        .as_array()
+        .expect("valid_surfaces_v2 array");
+    assert_eq!(valid_surfaces.len(), 2);
+    for surf in valid_surfaces {
+        let sid = surf["surfaceId"].as_str().unwrap_or("<unknown>");
+        let res = validate_surface_v2(surf);
+        assert!(
+            res.valid,
+            "golden valid surface '{sid}' failed validation: {:?}",
+            res
+        );
+    }
+
+    // 2. valid_manifests_v2 (6 reference manifests)
+    let valid_manifests = fixtures["valid_manifests_v2"]
+        .as_array()
+        .expect("valid_manifests_v2 array");
+    assert_eq!(valid_manifests.len(), 6);
+    for manifest in valid_manifests {
+        let eid = manifest["extensionId"].as_str().unwrap_or("<unknown>");
+        let res = validate_manifest_v2(manifest);
+        assert!(
+            res.valid,
+            "golden valid manifest '{eid}' failed validation: {:?}",
+            res
+        );
+    }
+
+    // 3. semver_vectors
+    let sv = &fixtures["semver_vectors"];
+    let valid_parse = sv["valid_parse"].as_array().expect("valid_parse");
+    assert_eq!(valid_parse.len(), 5);
+    for item in valid_parse {
+        let input = item["input"].as_str().unwrap();
+        let parsed = parse_semver(input).unwrap_or_else(|e| panic!("semver '{input}' failed: {e}"));
+        assert_eq!(parsed.major, item["major"].as_u64().unwrap());
+        assert_eq!(parsed.minor, item["minor"].as_u64().unwrap());
+        assert_eq!(parsed.patch, item["patch"].as_u64().unwrap());
+        let exp_pre: Vec<String> = item["prerelease"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let exp_build: Vec<String> = item["build"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(parsed.pre, exp_pre, "prerelease mismatch for {input}");
+        assert_eq!(parsed.build, exp_build, "build mismatch for {input}");
+    }
+
+    let invalid_parse = sv["invalid_parse"].as_array().expect("invalid_parse");
+    assert_eq!(invalid_parse.len(), 10);
+    for bad in invalid_parse {
+        let s = bad.as_str().unwrap();
+        assert!(
+            parse_semver(s).is_err(),
+            "expected invalid semver '{s}' to fail"
+        );
+    }
+
+    let compare = sv["compare"].as_array().expect("compare");
+    assert_eq!(compare.len(), 9);
+    for item in compare {
+        let a = parse_semver(item["a"].as_str().unwrap()).unwrap();
+        let b = parse_semver(item["b"].as_str().unwrap()).unwrap();
+        let expected = match item["expected"].as_i64().unwrap() {
+            -1 => Ordering::Less,
+            0 => Ordering::Equal,
+            1 => Ordering::Greater,
+            other => panic!("unexpected compare expected: {other}"),
+        };
+        assert_eq!(
+            a.cmp_precedence(&b),
+            expected,
+            "semver compare failed for {} vs {}",
+            item["a"],
+            item["b"]
+        );
+    }
+
+    let matches = sv["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 14);
+    for item in matches {
+        let ver = item["version"].as_str().unwrap();
+        let req = item["req"].as_str().unwrap();
+        let exp = item["expected"].as_bool().unwrap();
+        let actual = matches_req_str(ver, req)
+            .unwrap_or_else(|e| panic!("matches_req_str({ver}, {req}) failed: {e}"));
+        assert_eq!(actual, exp, "matches_req_str({ver}, {req}) mismatch");
+    }
+
+    let legacy_v1 = sv["legacy_v1"].as_array().expect("legacy_v1");
+    assert_eq!(legacy_v1.len(), 5);
+    for item in legacy_v1 {
+        let ver = item["version"].as_str().unwrap();
+        let exp = item["expected"].as_bool().unwrap();
+        assert_eq!(
+            is_legacy_v1_version(ver),
+            exp,
+            "is_legacy_v1_version({ver}) mismatch"
+        );
+    }
+
+    // 4. expr_vectors
+    let ev = &fixtures["expr_vectors"];
+    let valid_exprs = ev["valid"].as_array().expect("expr valid");
+    assert_eq!(valid_exprs.len(), 10);
+    for item in valid_exprs {
+        let id = item["id"].as_str().unwrap();
+        let expr = &item["expr"];
+        let ctx = &item["context"];
+        let expected = &item["expected"];
+        validate_expr_json_v2(expr)
+            .unwrap_or_else(|e| panic!("valid expr '{id}' failed validate: {e:?}"));
+        let mut budget = EvalBudget::default();
+        let actual = eval_expr_json_v2(expr, ctx, &mut budget)
+            .unwrap_or_else(|e| panic!("valid expr '{id}' failed eval: {e:?}"));
+        assert_eq!(
+            &actual, expected,
+            "expr '{id}' mismatch: actual={actual:?}, expected={expected:?}"
+        );
+    }
+
+    let invalid_exprs = ev["invalid"].as_array().expect("expr invalid");
+    assert_eq!(invalid_exprs.len(), 6);
+    for item in invalid_exprs {
+        let id = item["id"].as_str().unwrap();
+        let expr = &item["expr"];
+        assert!(
+            validate_expr_json_v2(expr).is_err(),
+            "expected invalid expr '{id}' to be rejected"
+        );
+    }
+
+    // 5. negative_threat_cases (all 22 T01-T22 fail closed)
+    let threats = fixtures["negative_threat_cases"]
+        .as_array()
+        .expect("negative_threat_cases");
+    assert_eq!(threats.len(), 22);
+    for case in threats {
+        let case_id = case["caseId"].as_str().unwrap();
+        let target = case["target"].as_str().unwrap();
+        let input = &case["input"];
+        match target {
+            "surface" => {
+                let res = validate_surface_v2(input);
+                assert!(
+                    !res.valid,
+                    "negative threat surface case '{case_id}' MUST be rejected"
+                );
+            }
+            "manifest" => {
+                let res = validate_manifest_v2(input);
+                assert!(
+                    !res.valid,
+                    "negative threat manifest case '{case_id}' MUST be rejected"
+                );
+            }
+            other => panic!("unexpected negative threat target '{other}' in {case_id}"),
+        }
+    }
+}

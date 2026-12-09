@@ -344,8 +344,9 @@ fn watchdog_escalation_ladder_and_global_fairness() {
 
     assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Throttled);
     assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Quarantined);
-    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::FallbackToLkg);
-    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::SafeMode);
+    // Single-extension isolation (P1-3): remains capped at Quarantined, never forces SafeMode
+    assert_eq!(wd.record_sample("ext.heavy", bad), WatchdogState::Quarantined);
+    assert_eq!(wd.global_state, WatchdogState::Quarantined);
 
     // Global fairness throttles highest-cost extensions when global nodes > 2048
     let mut fair_wd = ExtensionWatchdog::new(
@@ -470,4 +471,146 @@ fn extension_bisect_and_ddmin_isolate_single_and_pairwise_faults() {
         ddmin.minimize(&elems, |_| ProbeResult::Pass),
         DdminOutcome::NonReproducible { .. }
     ));
+}
+
+
+// =========================================================================
+// 4. Remediation Verification Tests (Reviewer B P1-2, Reviewer C P0-6, P1-1..P1-4)
+// =========================================================================
+
+#[test]
+fn wcag_rechecks_all_3_surface_pairs_and_enforces_component_override_contrast_and_px_caps() {
+    // 1. Dark scheme with light foreground & dark surface_elevated mismatch:
+    //    Set light color scheme with light bg/surface/elevated + dark fg, then break surface_elevated
+    //    and force cohesive fallback if any pair remains < 4.5:1.
+    let mut comp_overrides = BTreeMap::new();
+    let mut card_props = BTreeMap::new();
+    card_props.insert("foreground".to_string(), "#222222".to_string());
+    card_props.insert("background".to_string(), "#333333".to_string()); // ~1.26:1 -> rejected
+    card_props.insert("radius".to_string(), "999px".to_string()); // > 24px -> rejected
+    card_props.insert("padding".to_string(), "12px".to_string()); // <= 32px -> allowed
+    comp_overrides.insert("card".to_string(), card_props);
+
+    let mut bad_pad = BTreeMap::new();
+    bad_pad.insert("padding".to_string(), "64px".to_string()); // > 32px -> rejected
+    comp_overrides.insert("button".to_string(), bad_pad);
+
+    let patch = ThemeLayerPatchV2 {
+        color_scheme: Some(ColorSchemeV2::Dark),
+        // High-contrast light fg on dark bg, but low-contrast on surface_elevated
+        foreground: Some("#111111".to_string()),
+        background: Some("#F5F5F5".to_string()),
+        surface: Some("#EFEFEF".to_string()),
+        surface_elevated: Some("#222222".to_string()), // fails vs #111111 -> resets to dark default -> still fails vs #111111 -> cohesive reset!
+        component_overrides: comp_overrides,
+        ..Default::default()
+    };
+
+    let (resolved, diags) = resolve_theme_v2(
+        &SemanticTokensV2::builtin_dark(),
+        Some(&patch),
+        None,
+        None,
+        true,
+    );
+
+    assert!(
+        wcag_contrast_ratio(&resolved.tokens.foreground, &resolved.tokens.background).unwrap()
+            >= WCAG_AA_TEXT_CONTRAST_MIN
+    );
+    assert!(
+        wcag_contrast_ratio(&resolved.tokens.foreground, &resolved.tokens.surface).unwrap()
+            >= WCAG_AA_TEXT_CONTRAST_MIN
+    );
+    assert!(
+        wcag_contrast_ratio(&resolved.tokens.foreground, &resolved.tokens.surface_elevated)
+            .unwrap()
+            >= WCAG_AA_TEXT_CONTRAST_MIN
+    );
+
+    let card = resolved.tokens.component_overrides.get("card").unwrap();
+    assert!(!card.contains_key("foreground"));
+    assert!(!card.contains_key("background"));
+    assert!(!card.contains_key("radius"));
+    assert_eq!(card.get("padding").map(String::as_str), Some("12px"));
+    assert!(!resolved.tokens.component_overrides.contains_key("button"));
+    assert!(diags.iter().any(|d| d.token == "componentOverrides.card.contrast"));
+    assert!(diags.iter().any(|d| d.token == "componentOverrides.card.radius"));
+    assert!(diags.iter().any(|d| d.token == "componentOverrides.button.padding"));
+}
+
+#[test]
+fn lkg_selection_skips_quarantined_theme_or_extension_and_logout_purges_lkg() {
+    let tombstones = RevocationTombstoneStore::new("https://app.example", "sha256:user_hash");
+    let mut safe_start = WholeConfigSafeStart::new();
+
+    let ext_sha_1 = "a".repeat(64);
+    let ext_sha_2 = "b".repeat(64);
+    let snap1 = make_snapshot(1, 1, "ext.good", &ext_sha_1);
+    let snap2 = make_snapshot(2, 1, "ext.bad", &ext_sha_2);
+
+    safe_start.begin_boot(Some(&snap1), &tombstones);
+    assert!(safe_start.mark_healthy());
+    safe_start.begin_boot(Some(&snap2), &tombstones);
+    assert!(safe_start.mark_healthy());
+
+    // Quarantine ext_sha_2 (inside snap2.active_extensions) -> LKG selection MUST skip snap2 and pick snap1!
+    safe_start.quarantine_release(ext_sha_2);
+    safe_start.consecutive_failures = 1;
+    let dec = safe_start.begin_boot(None, &tombstones);
+    assert_eq!(dec.source, BootSource::LkgSecondary);
+    assert_eq!(dec.snapshot.as_ref().unwrap().config_revision, 1);
+
+    // Quarantine snap1.theme_sha256 -> LKG selection MUST skip snap1 and enter SafeMode!
+    safe_start.quarantine_release(snap1.theme_sha256.clone());
+    safe_start.consecutive_failures = 1;
+    let dec2 = safe_start.begin_boot(None, &tombstones);
+    assert_eq!(dec2.source, BootSource::SafeMode);
+
+    // P1-1: purge_ephemeral_on_logout clears lkg_ring and quarantined_releases while tombstones stay intact
+    safe_start.purge_ephemeral_on_logout();
+    assert!(safe_start.lkg_ring.is_empty());
+    assert!(safe_start.quarantined_releases.is_empty());
+    assert!(!safe_start.in_safe_mode);
+}
+
+#[test]
+fn watchdog_global_rate_cap_30_per_sec_and_ddmin_safety_guards() {
+    // P1-2: Global 30/s update rate cap throttles highest-rate extension first
+    let mut wd = ExtensionWatchdog::new(ExtensionQuota::default(), GlobalWatchdogBudget::default());
+    for (id, rate) in [
+        ("ext.r1", 9),
+        ("ext.r2", 8),
+        ("ext.r3", 10),
+        ("ext.r4", 7), // total = 34 > 30
+    ] {
+        wd.record_sample(
+            id,
+            ExtensionUsageSample {
+                nodes: 10,
+                expr_ops: 10,
+                render_ms: 1.0,
+                events_per_sec: rate,
+                crashed: false,
+                is_foreground: true,
+            },
+        );
+    }
+    let throttled = wd.enforce_global_fairness();
+    assert_eq!(throttled, vec!["ext.r3".to_string()]);
+
+    // P1-4: DeltaDebugger rejects side_effects_disabled = false
+    let mut unsafe_ddmin = DeltaDebugger::new(32);
+    unsafe_ddmin.side_effects_disabled = false;
+    let elems = vec![
+        ConfigElement::Extension("ext.a".into()),
+        ConfigElement::Extension("ext.b".into()),
+    ];
+    let out_unsafe = unsafe_ddmin.minimize(&elems, |_| ProbeResult::Fail);
+    assert!(matches!(out_unsafe, DdminOutcome::Inconclusive { probes_used: 0, .. }));
+
+    // P1-4: DeltaDebugger empty-set host-fault probe detects host fault
+    let safe_ddmin = DeltaDebugger::new(32);
+    let out_host_fault = safe_ddmin.minimize(&elems, |_| ProbeResult::Fail);
+    assert!(matches!(out_host_fault, DdminOutcome::Inconclusive { probes_used: 2, .. }));
 }

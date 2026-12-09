@@ -66,7 +66,15 @@ pub const CANONICAL_CAPABILITIES_V2: &[&str] = &[
 ];
 
 const ALLOWED_PLATFORMS: &[&str] = &[
-    "desktop", "web", "android", "ios", "macos", "windows", "linux",
+    "desktop",
+    "desktop_egui",
+    "web",
+    "web_wasm_dom",
+    "android",
+    "ios",
+    "macos",
+    "windows",
+    "linux",
 ];
 
 pub fn has_reserved_prefix(id: &str) -> bool {
@@ -286,6 +294,7 @@ impl ComponentKindV2 {
 pub enum ActionKindV2 {
     LocalSelect,
     LocalToggle,
+    LocalSetState,
     ReadProjection,
     SubmitForm,
     ProposeToolIntent,
@@ -311,6 +320,7 @@ impl ActionKindV2 {
         match s {
             "LocalSelect" => Some(Self::LocalSelect),
             "LocalToggle" => Some(Self::LocalToggle),
+            "LocalSetState" => Some(Self::LocalSetState),
             "ReadProjection" => Some(Self::ReadProjection),
             "SubmitForm" => Some(Self::SubmitForm),
             "ProposeToolIntent" => Some(Self::ProposeToolIntent),
@@ -325,6 +335,7 @@ impl ActionKindV2 {
         match self {
             Self::LocalSelect => "LocalSelect",
             Self::LocalToggle => "LocalToggle",
+            Self::LocalSetState => "LocalSetState",
             Self::ReadProjection => "ReadProjection",
             Self::SubmitForm => "SubmitForm",
             Self::ProposeToolIntent => "ProposeToolIntent",
@@ -778,15 +789,18 @@ const SURFACE_V2_TOP_KEYS: &[&str] = &[
     "nodes",
     "actions",
     "dataModel",
+    "localState",
+    "settingsSchema",
 ];
 
-const NODE_V2_KEYS: &[&str] = &["id", "kind", "children", "props", "when", "repeat"];
-const REPEAT_KEYS: &[&str] = &["binding", "itemVar", "maxItems"];
+const NODE_V2_KEYS: &[&str] = &["id", "kind", "children", "props", "when", "visible", "repeat"];
+const REPEAT_KEYS: &[&str] = &["binding", "itemVar", "maxItems", "source", "key"];
 const ACTION_V2_KEYS: &[&str] = &[
     "id",
     "kind",
     "label",
     "target",
+    "path",
     "capability",
     "toolKey",
     "requiresConfirmation",
@@ -798,13 +812,19 @@ const MANIFEST_V2_TOP_KEYS: &[&str] = &[
     "schemaVersion",
     "extensionId",
     "publisher",
+    "name",
+    "displayName",
     "version",
+    "minHostVersion",
+    "kind",
     "tier",
     "catalogId",
     "platforms",
     "contributions",
+    "contributes",
     "surfaces",
     "capabilities",
+    "permissions",
     "dependencies",
     "optionalDependencies",
     "conflicts",
@@ -812,6 +832,7 @@ const MANIFEST_V2_TOP_KEYS: &[&str] = &[
     "settingsSchema",
     "resourceBudget",
     "fallback",
+    "integrity",
     "artifactSha256",
     "license",
     "provenance",
@@ -845,11 +866,11 @@ const TEXT_ALIGN_VALUES: &[&str] = &["start", "center", "end"];
 const TEXT_VARIANTS: &[&str] = &["body", "heading", "subheading", "caption", "code", "muted"];
 const CARD_VARIANTS: &[&str] = &["default", "elevated", "outlined"];
 const IMAGE_FITS: &[&str] = &["contain", "cover", "scale-down"];
-const TONE_VALUES: &[&str] = &["neutral", "info", "success", "warning", "danger"];
+const TONE_VALUES: &[&str] = &["neutral", "info", "success", "warning", "danger", "positive", "negative"];
 const BUTTON_VARIANTS: &[&str] = &["primary", "secondary", "ghost"];
 const DIVIDER_ORIENTATIONS: &[&str] = &["horizontal", "vertical"];
 const CHART_TYPES: &[&str] = &["line", "bar"];
-const KEY_VALUE_LAYOUTS: &[&str] = &["stacked", "inline", "grid"];
+const KEY_VALUE_LAYOUTS: &[&str] = &["stacked", "inline", "grid", "horizontal", "vertical", "two-column"];
 const DATETIME_MODES: &[&str] = &["date", "time", "datetime"];
 const FALLBACK_MODES: &[&str] = &["hide", "message", "standard_ui"];
 
@@ -881,14 +902,15 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "binding",
         ],
         ComponentKindV2::Button => &["label", "actionId", "variant", "disabled"],
-        ComponentKindV2::Toggle => &["label", "checked", "binding", "actionId", "disabled"],
+        ComponentKindV2::Toggle => &["label", "checked", "binding", "bind", "actionId", "disabled"],
         ComponentKindV2::Select => &[
-            "label", "options", "value", "binding", "actionId", "disabled",
+            "label", "options", "value", "binding", "bind", "actionId", "disabled",
         ],
         ComponentKindV2::TextInput => &[
             "label",
             "value",
             "binding",
+            "bind",
             "placeholder",
             "multiline",
             "maxLength",
@@ -917,17 +939,20 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "binding",
             "expr",
         ],
-        ComponentKindV2::KeyValue => &["items", "binding", "layout", "caption"],
+        ComponentKindV2::KeyValue => &["items", "binding", "layout", "dividers", "caption"],
         ComponentKindV2::Accordion => &["sections", "allowMultiple", "defaultOpenIds", "actionId"],
         ComponentKindV2::List => &[
             "items",
             "binding",
             "emptyText",
             "dense",
+            "gap",
+            "dividers",
             "maxItems",
+            "maxVisibleItems",
         ],
         ComponentKindV2::Slider => &[
-            "label", "value", "min", "max", "step", "binding", "actionId", "disabled",
+            "label", "value", "min", "max", "step", "unit", "binding", "bind", "actionId", "disabled",
         ],
         ComponentKindV2::NumberInput => &[
             "label",
@@ -935,16 +960,18 @@ fn allowed_props_for_kind_v2(kind: ComponentKindV2) -> &'static [&'static str] {
             "min",
             "max",
             "step",
+            "unit",
             "placeholder",
             "binding",
+            "bind",
             "actionId",
             "disabled",
         ],
         ComponentKindV2::DateTimeInput => &[
-            "label", "value", "mode", "min", "max", "binding", "actionId", "disabled",
+            "label", "value", "mode", "min", "max", "binding", "bind", "actionId", "disabled",
         ],
         ComponentKindV2::ChoiceGroup => &[
-            "label", "options", "value", "multiple", "binding", "actionId", "disabled",
+            "label", "options", "value", "multiple", "mode", "orientation", "binding", "bind", "actionId", "disabled",
         ],
         ComponentKindV2::CodeBlock => &[
             "code", "language", "title", "copyable", "maxLines", "binding",
@@ -1116,6 +1143,11 @@ fn check_prop_expr_and_count(
     parse_expr_value(val).map_err(V2Reject::from_expr)
 }
 
+fn is_dynamic_expr_or_ref(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|m| m.contains_key("$expr") || m.contains_key("$ref"))
+}
+
 fn validate_node_props_v2(
     kind: ComponentKindV2,
     props_val: &Value,
@@ -1200,16 +1232,45 @@ fn validate_node_props_v2(
         check_prop_expr_and_count(expr_val, expr_count)?;
     }
 
-    // Reject dynamic $expr/$ref objects smuggled into non-expr props
-    for (k, v) in props {
-        if k != "expr"
-            && v.as_object()
-                .is_some_and(|m| m.contains_key("$expr") || m.contains_key("$ref"))
-        {
+    // Validate `bind` two-way state path (strictly /local/* or /settings/*; never /data/*)
+    if let Some(bind_val) = props.get("bind") {
+        let Some(bind_str) = bind_val.as_str() else {
             return Err(V2Reject::new(
-                RejectCode::UNSAFE_RESOURCE_REF,
-                format!("dynamic $expr/$ref object not allowed in prop '{k}'"),
+                RejectCode::UNSAFE_BINDING_PATH,
+                "prop 'bind' must be a string path",
             ));
+        };
+        if !is_safe_writable_state_path(bind_str, true) {
+            return Err(V2Reject::new(
+                RejectCode::UNSAFE_BINDING_PATH,
+                format!("unsafe or non-writable bind path '{bind_str}'"),
+            ));
+        }
+    }
+
+    // Allow validated $expr/$ref objects in safe display/value props; reject everywhere else
+    const EXPR_CAPABLE_PROPS: &[&str] = &[
+        "expr", "text", "label", "tone", "value", "caption", "delta", "deltaTone", "title",
+        "subtitle", "message", "markdown",
+    ];
+    for (k, v) in props {
+        if v.as_object()
+            .is_some_and(|m| m.contains_key("$expr") || m.contains_key("$ref"))
+        {
+            if !EXPR_CAPABLE_PROPS.contains(&k.as_str()) {
+                return Err(V2Reject::new(
+                    RejectCode::UNSAFE_RESOURCE_REF,
+                    format!("dynamic $expr/$ref object not allowed in prop '{k}'"),
+                ));
+            }
+            *expr_count += 1;
+            if *expr_count > MAX_EXPRS_PER_SURFACE {
+                return Err(V2Reject::new(
+                    RejectCode::INVALID_PROPS,
+                    format!("expression count exceeds max {MAX_EXPRS_PER_SURFACE} per surface"),
+                ));
+            }
+            validate_expr_json_v2(v).map_err(V2Reject::from_expr)?;
         }
     }
 
@@ -1276,6 +1337,7 @@ fn validate_node_props_v2(
             }
             if let Some(t) = props.get("text")
                 && !t.is_string()
+                && !is_dynamic_expr_or_ref(t)
             {
                 return Err(V2Reject::new(
                     RejectCode::INVALID_PROPS,
@@ -1517,6 +1579,7 @@ fn validate_node_props_v2(
                 ));
             }
             if let Some(t) = props.get("tone")
+                && !is_dynamic_expr_or_ref(t)
                 && !t.as_str().is_some_and(|s| TONE_VALUES.contains(&s))
             {
                 return Err(V2Reject::new(
@@ -1527,6 +1590,7 @@ fn validate_node_props_v2(
         }
         ComponentKindV2::Progress => {
             if let Some(v) = props.get("value")
+                && !is_dynamic_expr_or_ref(v)
                 && as_finite_f64(v).is_none()
             {
                 return Err(V2Reject::new(
@@ -1785,6 +1849,7 @@ fn validate_node_props_v2(
                 ));
             }
             if let Some(dt) = props.get("deltaTone")
+                && !is_dynamic_expr_or_ref(dt)
                 && !dt.as_str().is_some_and(|s| TONE_VALUES.contains(&s))
             {
                 return Err(V2Reject::new(
@@ -1805,6 +1870,7 @@ fn validate_node_props_v2(
                 ));
             }
             if let Some(t) = props.get("tone")
+                && !is_dynamic_expr_or_ref(t)
                 && !t.as_str().is_some_and(|s| TONE_VALUES.contains(&s))
             {
                 return Err(V2Reject::new(
@@ -1915,12 +1981,6 @@ fn validate_node_props_v2(
             }
         }
         ComponentKindV2::List => {
-            if !props.contains_key("items") && !props.contains_key("binding") {
-                return Err(V2Reject::new(
-                    RejectCode::INVALID_PROPS,
-                    "List requires 'items' or 'binding'",
-                ));
-            }
             if let Some(items_val) = props.get("items") {
                 let items = items_val.as_array().ok_or_else(|| {
                     V2Reject::new(RejectCode::INVALID_PROPS, "List.items must be array")
@@ -2375,6 +2435,21 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
             ));
         }
 
+        if let Some(path_val) = act.get("path") {
+            let Some(path_str) = path_val.as_str() else {
+                return Err(V2Reject::new(
+                    RejectCode::UNSAFE_BINDING_PATH,
+                    "action.path must be a string",
+                ));
+            };
+            if !is_safe_writable_state_path(path_str, false) {
+                return Err(V2Reject::new(
+                    RejectCode::UNSAFE_BINDING_PATH,
+                    format!("action.path '{path_str}' must target /local/*"),
+                ));
+            }
+        }
+
         let tool_key = if let Some(tk_val) = act.get("toolKey") {
             let tk = tk_val
                 .as_str()
@@ -2567,6 +2642,41 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
             _ => None,
         };
 
+        if let Some(vis_val) = node.get("visible")
+            && !vis_val.is_null()
+            && !vis_val.is_boolean()
+        {
+            if !vis_val.is_object() {
+                return Err(V2Reject::new(
+                    RejectCode::INVALID_PROPS,
+                    "node.visible must be boolean or structured JSON ExprAst object",
+                ));
+            }
+            expr_count += 1;
+            if expr_count > MAX_EXPRS_PER_SURFACE {
+                return Err(V2Reject::new(
+                    RejectCode::INVALID_PROPS,
+                    format!("expression count exceeds max {MAX_EXPRS_PER_SURFACE} per surface"),
+                ));
+            }
+            let vis_obj = vis_val.as_object().unwrap();
+            if vis_obj.len() == 1 && vis_obj.contains_key("$expr") {
+                validate_expr_json_v2(&vis_obj["$expr"]).map_err(V2Reject::from_expr)?;
+            } else if vis_obj.len() == 1 && vis_obj.contains_key("$ref") {
+                let ref_str = vis_obj["$ref"].as_str().ok_or_else(|| {
+                    V2Reject::new(RejectCode::UNSAFE_BINDING_PATH, "visible.$ref must be string")
+                })?;
+                if normalize_ref_path_v2(ref_str).is_err() {
+                    return Err(V2Reject::new(
+                        RejectCode::UNSAFE_BINDING_PATH,
+                        format!("unsafe ref path in visible: {ref_str}"),
+                    ));
+                }
+            } else {
+                validate_expr_json_v2(vis_val).map_err(V2Reject::from_expr)?;
+            }
+        }
+
         let repeat = match node.get("repeat") {
             Some(r_val) if !r_val.is_null() => {
                 let r_obj = r_val.as_object().ok_or_else(|| {
@@ -2580,28 +2690,52 @@ fn validate_surface_v2_map(obj: &Map<String, Value>) -> Result<SurfaceV2, V2Reje
                         ));
                     }
                 }
-                let binding = r_obj
-                    .get("binding")
-                    .and_then(Value::as_str)
-                    .filter(|s| is_safe_binding_path(s) && is_safe_expr_ref_path(s))
-                    .ok_or_else(|| {
-                        V2Reject::new(
-                            RejectCode::UNSAFE_BINDING_PATH,
-                            "repeat.binding must be a safe binding path",
-                        )
-                    })?
-                    .to_string();
-                let item_var = r_obj
-                    .get("itemVar")
-                    .and_then(Value::as_str)
-                    .filter(|s| is_safe_expr_ref_path(s) && !s.contains('.'))
-                    .ok_or_else(|| {
-                        V2Reject::new(
-                            RejectCode::INVALID_PROPS,
-                            "repeat.itemVar must be a safe single identifier",
-                        )
-                    })?
-                    .to_string();
+                let (binding, item_var) = if let Some(src_val) = r_obj.get("source") {
+                    let ref_path = src_val
+                        .as_object()
+                        .and_then(|m| m.get("$ref"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            V2Reject::new(
+                                RejectCode::UNSAFE_BINDING_PATH,
+                                "repeat.source must be a {$ref: path} object",
+                            )
+                        })?;
+                    let norm_path = normalize_ref_path_v2(ref_path)
+                        .map_err(V2Reject::from_expr)?;
+                    let key_var = r_obj
+                        .get("key")
+                        .or_else(|| r_obj.get("itemVar"))
+                        .and_then(Value::as_str)
+                        .filter(|s| is_safe_expr_ref_path(s) && !s.contains('.'))
+                        .unwrap_or("item")
+                        .to_string();
+                    (norm_path, key_var)
+                } else {
+                    let b = r_obj
+                        .get("binding")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_safe_binding_path(s) && is_safe_expr_ref_path(s))
+                        .ok_or_else(|| {
+                            V2Reject::new(
+                                RejectCode::UNSAFE_BINDING_PATH,
+                                "repeat.binding must be a safe binding path",
+                            )
+                        })?
+                        .to_string();
+                    let iv = r_obj
+                        .get("itemVar")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_safe_expr_ref_path(s) && !s.contains('.'))
+                        .ok_or_else(|| {
+                            V2Reject::new(
+                                RejectCode::INVALID_PROPS,
+                                "repeat.itemVar must be a safe single identifier",
+                            )
+                        })?
+                        .to_string();
+                    (b, iv)
+                };
                 let max_items = if let Some(mi) = r_obj.get("maxItems") {
                     let n = mi.as_u64().ok_or_else(|| {
                         V2Reject::new(
@@ -2964,7 +3098,90 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
     }
     let tier = tier_i64 as u8;
 
-    let catalog_id = match obj.get("catalogId").and_then(Value::as_str) {
+    // Optional integrity block (unified Manifest v2 schema; enforces wasmAllowed=false & scriptAllowed=false)
+    let mut integrity_catalog_id: Option<&str> = None;
+    if let Some(int_val) = obj.get("integrity") {
+        let int_obj = int_val.as_object().ok_or_else(|| {
+            V2Reject::new(RejectCode::INVALID_SURFACE_META, "integrity must be an object")
+        })?;
+        const INTEGRITY_KEYS: &[&str] = &[
+            "manifestSha256",
+            "bundleSha256",
+            "catalogId",
+            "wasmAllowed",
+            "scriptAllowed",
+        ];
+        for ik in int_obj.keys() {
+            if !INTEGRITY_KEYS.contains(&ik.as_str()) {
+                return Err(V2Reject::new(
+                    RejectCode::UNKNOWN_FIELD,
+                    format!("unknown integrity field: {ik}"),
+                ));
+            }
+        }
+        if int_obj.get("wasmAllowed").and_then(Value::as_bool) != Some(false) {
+            return Err(V2Reject::new(
+                RejectCode::FORBIDDEN_AUTHORITY_CLAIM,
+                "integrity.wasmAllowed must be false (CUI-T18)",
+            ));
+        }
+        if int_obj.get("scriptAllowed").and_then(Value::as_bool) != Some(false) {
+            return Err(V2Reject::new(
+                RejectCode::FORBIDDEN_AUTHORITY_CLAIM,
+                "integrity.scriptAllowed must be false (CUI-T18)",
+            ));
+        }
+        for sha_key in ["manifestSha256", "bundleSha256"] {
+            if let Some(sha_val) = int_obj.get(sha_key) {
+                let sha = sha_val.as_str().ok_or_else(|| {
+                    V2Reject::new(
+                        RejectCode::INVALID_SURFACE_META,
+                        format!("integrity.{sha_key} must be 64-hex sha256 string"),
+                    )
+                })?;
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(V2Reject::new(
+                        RejectCode::INVALID_SURFACE_META,
+                        format!("integrity.{sha_key} must be 64-hex sha256 string"),
+                    ));
+                }
+            }
+        }
+        integrity_catalog_id = int_obj.get("catalogId").and_then(Value::as_str);
+    }
+
+    if let Some(kind_val) = obj.get("kind") {
+        let ks = kind_val.as_str().ok_or_else(|| {
+            V2Reject::new(RejectCode::INVALID_SURFACE_META, "kind must be a string")
+        })?;
+        if !matches!(ks, "ui-extension" | "client-theme" | "theme" | "extension") {
+            return Err(V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                format!("unsupported manifest kind '{ks}'"),
+            ));
+        }
+    }
+
+    if let Some(mhv_val) = obj.get("minHostVersion") {
+        let mhv = mhv_val.as_str().ok_or_else(|| {
+            V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "minHostVersion must be a SemVer 2.0.0 string",
+            )
+        })?;
+        if parse_semver(mhv).is_err() && parse_version_req(mhv).is_err() {
+            return Err(V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                format!("invalid minHostVersion '{mhv}'"),
+            ));
+        }
+    }
+
+    let raw_catalog_id = obj
+        .get("catalogId")
+        .and_then(Value::as_str)
+        .or(integrity_catalog_id);
+    let catalog_id = match raw_catalog_id {
         Some(CATALOG_ID_V1) => CATALOG_ID_V1.to_string(),
         Some(CATALOG_ID_V2) => CATALOG_ID_V2.to_string(),
         _ => {
@@ -2999,14 +3216,15 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
         platforms.push(ps.to_string());
     }
 
-    // Capabilities (3-segment CapabilityContractV2; NO invoke_tool)
+    // Capabilities / Permissions (3-segment CapabilityContractV2; NO invoke_tool)
     let caps_arr = obj
         .get("capabilities")
+        .or_else(|| obj.get("permissions"))
         .and_then(Value::as_array)
         .ok_or_else(|| {
             V2Reject::new(
                 RejectCode::INVALID_SURFACE_META,
-                "capabilities must be a list",
+                "capabilities/permissions must be a list",
             )
         })?;
     if caps_arr.len() > 32 {
@@ -3032,13 +3250,20 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
         capabilities.push(cs.to_string());
     }
 
-    // Surfaces
-    let surfaces_arr = obj
-        .get("surfaces")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
+    // Surfaces (optional when unified `contributes` uses surfaceRef)
+    let empty_surfaces: Vec<Value> = Vec::new();
+    let surfaces_arr = match obj.get("surfaces") {
+        Some(v) => v.as_array().ok_or_else(|| {
             V2Reject::new(RejectCode::INVALID_SURFACE_META, "surfaces must be a list")
-        })?;
+        })?,
+        None if obj.contains_key("contributes") => &empty_surfaces,
+        None => {
+            return Err(V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "surfaces must be a list",
+            ));
+        }
+    };
     if surfaces_arr.len() > MAX_SURFACES_PER_MANIFEST {
         return Err(V2Reject::new(
             RejectCode::INVALID_SURFACE_META,
@@ -3075,23 +3300,35 @@ fn validate_manifest_v2_map(obj: &Map<String, Value>) -> Result<ManifestV2, V2Re
         surfaces.push(surface);
     }
 
-    // Contributions
-    let contribs_arr = obj
-        .get("contributions")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
+    // Contributions: support BOTH legacy `contributions: [...]` and unified `contributes: { slots, commands, routes, settings }`
+    let empty_contribs: Vec<Value> = Vec::new();
+    let mut contributions_from_unified: Vec<ContributionV2> = Vec::new();
+    if let Some(contributes_val) = obj.get("contributes") {
+        contributions_from_unified =
+            validate_unified_contributes_v2(contributes_val, &surface_ids)?;
+    }
+    let contribs_arr = match obj.get("contributions") {
+        Some(v) => v.as_array().ok_or_else(|| {
             V2Reject::new(
                 RejectCode::INVALID_SURFACE_META,
                 "contributions must be a list",
             )
-        })?;
+        })?,
+        None if obj.contains_key("contributes") => &empty_contribs,
+        None => {
+            return Err(V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "contributions or contributes must be provided",
+            ));
+        }
+    };
     if contribs_arr.len() > MAX_CONTRIBUTIONS_PER_MANIFEST {
         return Err(V2Reject::new(
             RejectCode::INVALID_SURFACE_META,
             format!("contributions count exceeds {MAX_CONTRIBUTIONS_PER_MANIFEST}"),
         ));
     }
-    let mut contributions = Vec::with_capacity(contribs_arr.len());
+    let mut contributions = contributions_from_unified;
     let mut contrib_ids = HashSet::new();
     for c_val in contribs_arr {
         let c_obj = c_val.as_object().ok_or_else(|| {
@@ -3686,4 +3923,773 @@ pub fn validate_manifest_v2_raw(raw_bytes: &[u8]) -> ValidationResult<ManifestV2
 
 pub fn validate_manifest_v2_str(raw: &str) -> ValidationResult<ManifestV2> {
     validate_manifest_v2_raw(raw.as_bytes())
+}
+
+
+// =========================================================================
+// Unified Golden-Parity Helpers (Iterative ExprAst JSON, State Paths, Contributes)
+// =========================================================================
+
+fn is_safe_writable_state_path(path: &str, allow_settings: bool) -> bool {
+    let prefix_ok = path.starts_with("/local/")
+        || (allow_settings && path.starts_with("/settings/"));
+    if !prefix_ok || path.contains("..") || has_unsafe_control_char(path) {
+        return false;
+    }
+    normalize_ref_path_v2(path).is_ok()
+}
+
+/// Normalizes either a dot path (`a.b.c`) or a JSON-pointer-like path (`/data/metrics/pct`)
+/// into a validated dot-separated path, strictly rejecting `__proto__`, `constructor`,
+/// `prototype`, `secret.*`, `auth.*`, `credential.*`, `token.*`, `..`, and control chars.
+pub fn normalize_ref_path_v2(raw: &str) -> Result<String, ExprError> {
+    if raw.is_empty() || raw.len() > 256 || raw.contains("..") || has_unsafe_control_char(raw) {
+        return Err(ExprError::UnsafeRefPath(raw.to_string()));
+    }
+    let normalized = if let Some(stripped) = raw.strip_prefix('/') {
+        if stripped.is_empty() || stripped.ends_with('/') || stripped.contains("//") {
+            return Err(ExprError::UnsafeRefPath(raw.to_string()));
+        }
+        stripped.replace('/', ".")
+    } else {
+        raw.to_string()
+    };
+    if !is_safe_expr_ref_path(&normalized) {
+        return Err(ExprError::UnsafeRefPath(raw.to_string()));
+    }
+    Ok(normalized)
+}
+
+fn validate_unified_contributes_v2(
+    val: &Value,
+    surface_ids: &HashSet<String>,
+) -> Result<Vec<ContributionV2>, V2Reject> {
+    let obj = val.as_object().ok_or_else(|| {
+        V2Reject::new(RejectCode::INVALID_SURFACE_META, "contributes must be an object")
+    })?;
+    const CONTRIBUTES_KEYS: &[&str] = &["slots", "commands", "routes", "settings"];
+    for k in obj.keys() {
+        if !CONTRIBUTES_KEYS.contains(&k.as_str()) {
+            return Err(V2Reject::new(
+                RejectCode::UNKNOWN_FIELD,
+                format!("unknown contributes field: {k}"),
+            ));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(slots_val) = obj.get("slots") {
+        let slots = slots_val.as_array().ok_or_else(|| {
+            V2Reject::new(RejectCode::INVALID_SURFACE_META, "contributes.slots must be a list")
+        })?;
+        if slots.len() > MAX_CONTRIBUTIONS_PER_MANIFEST {
+            return Err(V2Reject::new(
+                RejectCode::INVALID_SURFACE_META,
+                "contributes.slots count exceeds limit",
+            ));
+        }
+        const SLOT_KEYS: &[&str] = &[
+            "contributionId",
+            "slotId",
+            "mutation",
+            "title",
+            "priority",
+            "when",
+            "surfaceRef",
+            "surfaceId",
+            "commandId",
+            "route",
+            "shortcut",
+        ];
+        for s_val in slots {
+            let so = s_val.as_object().ok_or_else(|| {
+                V2Reject::new(RejectCode::INVALID_SURFACE_META, "slot entry must be object")
+            })?;
+            for sk in so.keys() {
+                if !SLOT_KEYS.contains(&sk.as_str()) {
+                    return Err(V2Reject::new(
+                        RejectCode::UNKNOWN_FIELD,
+                        format!("unknown contributes.slots field: {sk}"),
+                    ));
+                }
+            }
+            let cid = so
+                .get("contributionId")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_identifier(s))
+                .ok_or_else(|| {
+                    V2Reject::new(RejectCode::INVALID_SURFACE_META, "invalid contributionId")
+                })?
+                .to_string();
+            if has_reserved_prefix(&cid) {
+                return Err(V2Reject::new(
+                    RejectCode::SPOOFED_PROTECTED_CONTROL,
+                    format!("contributionId '{cid}' uses reserved prefix"),
+                ));
+            }
+            if !seen_ids.insert(cid.clone()) {
+                return Err(V2Reject::new(
+                    RejectCode::DUPLICATE_NODE_ID,
+                    format!("duplicate contributionId '{cid}'"),
+                ));
+            }
+            let slot_str = so.get("slotId").and_then(Value::as_str).ok_or_else(|| {
+                V2Reject::new(RejectCode::INVALID_SURFACE_META, "slotId must be string")
+            })?;
+            let (slot, slot_kind) = classify_slot_id(slot_str).map_err(|code| {
+                V2Reject::new(code, format!("invalid or protected slotId '{slot_str}'"))
+            })?;
+
+            if let Some(mut_val) = so.get("mutation") {
+                let m = mut_val.as_str().ok_or_else(|| {
+                    V2Reject::new(RejectCode::INVALID_PROPS, "mutation must be string")
+                })?;
+                let ok_mut = match slot_kind {
+                    SlotKind::Shared => matches!(m, "append" | "insert" | "move" | "hide"),
+                    SlotKind::Exclusive => m == "replace",
+                    SlotKind::Protected => false,
+                };
+                if !ok_mut {
+                    return Err(V2Reject::new(
+                        RejectCode::SPOOFED_PROTECTED_CONTROL,
+                        format!("mutation '{m}' not allowed on slot '{slot_str}'"),
+                    ));
+                }
+            }
+
+            if let Some(w_val) = so.get("when")
+                && !w_val.is_null()
+            {
+                if !w_val.is_object() {
+                    return Err(V2Reject::new(
+                        RejectCode::INVALID_PROPS,
+                        "contributes.slots.when must be structured JSON ExprAst object (string when forbidden)",
+                    ));
+                }
+                validate_expr_json_v2(w_val).map_err(V2Reject::from_expr)?;
+            }
+
+            let surface_id = if let Some(sid) = so.get("surfaceId").and_then(Value::as_str) {
+                if !surface_ids.is_empty() && !surface_ids.contains(sid) {
+                    return Err(V2Reject::new(
+                        RejectCode::DANGLING_NODE_REF,
+                        format!("unknown surfaceId '{sid}'"),
+                    ));
+                }
+                Some(sid.to_string())
+            } else {
+                so.get("surfaceRef").and_then(Value::as_str).map(ToString::to_string)
+            };
+
+            out.push(ContributionV2 {
+                id: cid,
+                slot,
+                surface_id,
+                priority: so.get("priority").and_then(Value::as_i64).map(|n| n as i32),
+                when: None,
+                shortcut: so.get("shortcut").and_then(Value::as_str).map(ToString::to_string),
+                route: so.get("route").and_then(Value::as_str).map(ToString::to_string),
+                command: so.get("commandId").and_then(Value::as_str).map(ToString::to_string),
+            });
+        }
+    }
+
+    if let Some(cmds_val) = obj.get("commands") {
+        let cmds = cmds_val.as_array().ok_or_else(|| {
+            V2Reject::new(RejectCode::INVALID_SURFACE_META, "contributes.commands must be a list")
+        })?;
+        const CMD_KEYS: &[&str] = &[
+            "commandId",
+            "title",
+            "actionKind",
+            "capabilityId",
+            "requiresConfirmation",
+            "shortcut",
+            "when",
+        ];
+        for c_val in cmds {
+            let co = c_val.as_object().ok_or_else(|| {
+                V2Reject::new(RejectCode::INVALID_SURFACE_META, "command entry must be object")
+            })?;
+            for ck in co.keys() {
+                if !CMD_KEYS.contains(&ck.as_str()) {
+                    return Err(V2Reject::new(
+                        RejectCode::UNKNOWN_FIELD,
+                        format!("unknown contributes.commands field: {ck}"),
+                    ));
+                }
+            }
+            if let Some(ak) = co.get("actionKind").and_then(Value::as_str) {
+                let lower = ak.to_ascii_lowercase();
+                if lower == "invoke_tool"
+                    || lower == "invoketool"
+                    || lower == "eval"
+                    || lower == "execscript"
+                    || lower == "runwasm"
+                    || SPOOFED_ACTION_KINDS_V2.contains(&ak)
+                {
+                    return Err(V2Reject::new(
+                        RejectCode::SPOOFED_PROTECTED_CONTROL,
+                        format!("forbidden command actionKind '{ak}'"),
+                    ));
+                }
+            }
+            if let Some(cap) = co.get("capabilityId").and_then(Value::as_str)
+                && !is_valid_capability_id_v2(cap)
+            {
+                return Err(V2Reject::new(
+                    RejectCode::FORBIDDEN_AUTHORITY_CLAIM,
+                    format!("invalid or forbidden capabilityId '{cap}'"),
+                ));
+            }
+            if let Some(w_val) = co.get("when")
+                && !w_val.is_null()
+            {
+                if !w_val.is_object() {
+                    return Err(V2Reject::new(
+                        RejectCode::INVALID_PROPS,
+                        "contributes.commands.when must be structured JSON ExprAst object",
+                    ));
+                }
+                validate_expr_json_v2(w_val).map_err(V2Reject::from_expr)?;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Iterative (zero-recursion) validator for BOTH canonical Golden Fixture `ExprAst` JSON
+/// (`$expr`, `$ref`, `args`, `mod`, `formatNumber`, `clamp`) AND Rust `ExprAst` JSON.
+pub fn validate_expr_json_v2(root: &Value) -> Result<(), ExprError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 1)];
+    let mut node_count = 0usize;
+
+    while let Some((val, depth)) = stack.pop() {
+        // Unwrap `{"$expr": inner}` envelope without adding depth or node count
+        if let Some(m) = val.as_object()
+            && m.len() == 1
+            && let Some(inner) = m.get("$expr")
+        {
+            stack.push((inner, depth));
+            continue;
+        }
+
+        if depth > crate::expr::MAX_EXPR_DEPTH {
+            return Err(ExprError::MaxDepthExceeded {
+                depth,
+                max: crate::expr::MAX_EXPR_DEPTH,
+            });
+        }
+        node_count += 1;
+        if node_count > crate::expr::MAX_EXPR_NODES {
+            return Err(ExprError::MaxNodesExceeded {
+                nodes: node_count,
+                max: crate::expr::MAX_EXPR_NODES,
+            });
+        }
+
+        match val {
+            Value::Null | Value::Bool(_) => {}
+            Value::Number(n) => {
+                if !n.as_f64().is_some_and(f64::is_finite) {
+                    return Err(ExprError::NonFiniteNumber);
+                }
+            }
+            Value::String(s) => {
+                if s.len() > MAX_STRING_BYTES_UTF8 {
+                    return Err(ExprError::StringTooLarge {
+                        bytes: s.len(),
+                        max: MAX_STRING_BYTES_UTF8,
+                    });
+                }
+                if has_unsafe_control_char(s) {
+                    return Err(ExprError::UnsafeControlChar);
+                }
+            }
+            Value::Array(arr) => {
+                if arr.len() > MAX_COLLECTION_ITEMS {
+                    return Err(ExprError::CollectionLimitExceeded {
+                        items: arr.len(),
+                        max: MAX_COLLECTION_ITEMS,
+                    });
+                }
+            }
+            Value::Object(m) => {
+                if let Some(ref_val) = m.get("$ref") {
+                    if m.len() != 1 {
+                        return Err(ExprError::InvalidAst("$ref object must have only $ref".into()));
+                    }
+                    let path = ref_val
+                        .as_str()
+                        .ok_or_else(|| ExprError::InvalidAst("$ref must be string".into()))?;
+                    normalize_ref_path_v2(path)?;
+                    continue;
+                }
+                if let Some(idx_val) = m.get("$index") {
+                    if m.len() != 1 || idx_val.as_bool() != Some(true) {
+                        return Err(ExprError::InvalidAst("$index object must be {$index: true}".into()));
+                    }
+                    continue;
+                }
+                if let Some(item_val) = m.get("$item") {
+                    if m.len() != 1 {
+                        return Err(ExprError::InvalidAst("$item object must have only $item".into()));
+                    }
+                    let field = item_val
+                        .as_str()
+                        .ok_or_else(|| ExprError::InvalidAst("$item must be string".into()))?;
+                    if !field.is_empty() {
+                        normalize_ref_path_v2(field)?;
+                    }
+                    continue;
+                }
+                let op = m
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ExprError::InvalidAst("expression object missing op".into()))?;
+                match op {
+                    "lit" => {
+                        let v = m
+                            .get("value")
+                            .ok_or_else(|| ExprError::InvalidAst("lit missing value".into()))?;
+                        if let Some(s) = v.as_str() {
+                            if s.len() > MAX_STRING_BYTES_UTF8 {
+                                return Err(ExprError::StringTooLarge {
+                                    bytes: s.len(),
+                                    max: MAX_STRING_BYTES_UTF8,
+                                });
+                            }
+                            if has_unsafe_control_char(s) {
+                                return Err(ExprError::UnsafeControlChar);
+                            }
+                        }
+                    }
+                    "ref" => {
+                        let path = m
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ExprError::InvalidAst("ref missing path".into()))?;
+                        normalize_ref_path_v2(path)?;
+                    }
+                    "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "add" | "sub" | "mul" | "div"
+                    | "mod" => {
+                        if let Some(args) = m.get("args").and_then(Value::as_array) {
+                            if args.len() != 2 {
+                                return Err(ExprError::InvalidAst(format!(
+                                    "binary op '{op}' requires 2 args"
+                                )));
+                            }
+                            stack.push((&args[1], depth + 1));
+                            stack.push((&args[0], depth + 1));
+                        } else if let (Some(l), Some(r)) = (m.get("left"), m.get("right")) {
+                            stack.push((r, depth + 1));
+                            stack.push((l, depth + 1));
+                        } else {
+                            return Err(ExprError::InvalidAst(format!(
+                                "binary op '{op}' requires args or left/right"
+                            )));
+                        }
+                    }
+                    "and" | "or" | "coalesce" | "concat" => {
+                        let args = m
+                            .get("args")
+                            .and_then(Value::as_array)
+                            .filter(|a| !a.is_empty() && a.len() <= MAX_COLLECTION_ITEMS)
+                            .ok_or_else(|| {
+                                ExprError::InvalidAst(format!("op '{op}' requires non-empty args"))
+                            })?;
+                        for a in args.iter().rev() {
+                            stack.push((a, depth + 1));
+                        }
+                    }
+                    "not" | "len" => {
+                        let arg = m.get("arg").ok_or_else(|| {
+                            ExprError::InvalidAst(format!("unary op '{op}' missing arg"))
+                        })?;
+                        stack.push((arg, depth + 1));
+                    }
+                    "if" => {
+                        let cond = m
+                            .get("cond")
+                            .ok_or_else(|| ExprError::InvalidAst("if missing cond".into()))?;
+                        let then_b = m
+                            .get("then")
+                            .ok_or_else(|| ExprError::InvalidAst("if missing then".into()))?;
+                        let else_b = m
+                            .get("else")
+                            .ok_or_else(|| ExprError::InvalidAst("if missing else".into()))?;
+                        stack.push((else_b, depth + 1));
+                        stack.push((then_b, depth + 1));
+                        stack.push((cond, depth + 1));
+                    }
+                    "format" => {
+                        let tmpl = m
+                            .get("template")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ExprError::InvalidAst("format missing template".into()))?;
+                        if tmpl.len() > MAX_STRING_BYTES_UTF8 {
+                            return Err(ExprError::StringTooLarge {
+                                bytes: tmpl.len(),
+                                max: MAX_STRING_BYTES_UTF8,
+                            });
+                        }
+                        if let Some(args) = m.get("args").and_then(Value::as_array) {
+                            for a in args.iter().rev() {
+                                stack.push((a, depth + 1));
+                            }
+                        }
+                    }
+                    "formatNumber" => {
+                        let val_expr = m.get("value").ok_or_else(|| {
+                            ExprError::InvalidAst("formatNumber missing value".into())
+                        })?;
+                        stack.push((val_expr, depth + 1));
+                    }
+                    "clamp" => {
+                        let val_expr = m
+                            .get("value")
+                            .ok_or_else(|| ExprError::InvalidAst("clamp missing value".into()))?;
+                        let min_expr = m
+                            .get("min")
+                            .ok_or_else(|| ExprError::InvalidAst("clamp missing min".into()))?;
+                        let max_expr = m
+                            .get("max")
+                            .ok_or_else(|| ExprError::InvalidAst("clamp missing max".into()))?;
+                        stack.push((max_expr, depth + 1));
+                        stack.push((min_expr, depth + 1));
+                        stack.push((val_expr, depth + 1));
+                    }
+                    "in" => {
+                        if let (Some(needle), Some(haystack)) = (m.get("needle"), m.get("haystack")) {
+                            stack.push((haystack, depth + 1));
+                            stack.push((needle, depth + 1));
+                        } else if let Some(args) = m.get("args").and_then(Value::as_array)
+                            && args.len() == 2
+                        {
+                            stack.push((&args[1], depth + 1));
+                            stack.push((&args[0], depth + 1));
+                        } else {
+                            return Err(ExprError::InvalidAst("in requires needle/haystack".into()));
+                        }
+                    }
+                    other => {
+                        return Err(ExprError::InvalidAst(format!("unsupported op '{other}'")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Iterative (zero-recursion) evaluator for canonical Golden Fixture `ExprAst` JSON.
+pub fn eval_expr_json_v2(
+    root: &Value,
+    context: &Value,
+    budget: &mut crate::expr::EvalBudget,
+) -> Result<Value, ExprError> {
+    validate_expr_json_v2(root)?;
+
+    enum Frame<'a> {
+        Eval(&'a Value),
+        Apply {
+            op: &'a str,
+            arity: usize,
+            decimals: Option<usize>,
+            template: Option<&'a str>,
+        },
+    }
+
+    let mut work: Vec<Frame<'_>> = vec![Frame::Eval(root)];
+    let mut vals: Vec<Value> = Vec::new();
+
+    while let Some(frame) = work.pop() {
+        match frame {
+            Frame::Eval(v) => {
+                if let Some(m) = v.as_object()
+                    && m.len() == 1
+                    && let Some(inner) = m.get("$expr")
+                {
+                    work.push(Frame::Eval(inner));
+                    continue;
+                }
+                budget.consume(1)?;
+                match v {
+                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+                        vals.push(v.clone());
+                    }
+                    Value::Object(m) => {
+                        if let Some(ref_str) = m.get("$ref").and_then(Value::as_str) {
+                            let norm = normalize_ref_path_v2(ref_str)?;
+                            vals.push(resolve_dot_path(context, &norm));
+                            continue;
+                        }
+                        if m.contains_key("$index") {
+                            vals.push(context.get("$index").cloned().unwrap_or(Value::Null));
+                            continue;
+                        }
+                        if let Some(item_field) = m.get("$item").and_then(Value::as_str) {
+                            let item_ctx = context.get("$item").unwrap_or(&Value::Null);
+                            if item_field.is_empty() {
+                                vals.push(item_ctx.clone());
+                            } else {
+                                let norm = normalize_ref_path_v2(item_field)?;
+                                vals.push(resolve_dot_path(item_ctx, &norm));
+                            }
+                            continue;
+                        }
+                        let op = m.get("op").and_then(Value::as_str).unwrap_or("");
+                        match op {
+                            "lit" => vals.push(m.get("value").cloned().unwrap_or(Value::Null)),
+                            "ref" => {
+                                let p = m.get("path").and_then(Value::as_str).unwrap_or("");
+                                let norm = normalize_ref_path_v2(p)?;
+                                vals.push(resolve_dot_path(context, &norm));
+                            }
+                            "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "add" | "sub" | "mul"
+                            | "div" | "mod" => {
+                                let (l, r) = if let Some(args) = m.get("args").and_then(Value::as_array) {
+                                    (&args[0], &args[1])
+                                } else {
+                                    (&m["left"], &m["right"])
+                                };
+                                work.push(Frame::Apply { op, arity: 2, decimals: None, template: None });
+                                work.push(Frame::Eval(r));
+                                work.push(Frame::Eval(l));
+                            }
+                            "and" | "or" | "coalesce" | "concat" => {
+                                let args = m["args"].as_array().unwrap();
+                                work.push(Frame::Apply { op, arity: args.len(), decimals: None, template: None });
+                                for a in args.iter().rev() {
+                                    work.push(Frame::Eval(a));
+                                }
+                            }
+                            "not" | "len" => {
+                                work.push(Frame::Apply { op, arity: 1, decimals: None, template: None });
+                                work.push(Frame::Eval(&m["arg"]));
+                            }
+                            "if" => {
+                                work.push(Frame::Apply { op: "if", arity: 3, decimals: None, template: None });
+                                work.push(Frame::Eval(&m["else"]));
+                                work.push(Frame::Eval(&m["then"]));
+                                work.push(Frame::Eval(&m["cond"]));
+                            }
+                            "formatNumber" => {
+                                let dec = m
+                                    .get("decimals")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    .min(10) as usize;
+                                work.push(Frame::Apply {
+                                    op: "formatNumber",
+                                    arity: 1,
+                                    decimals: Some(dec),
+                                    template: None,
+                                });
+                                work.push(Frame::Eval(&m["value"]));
+                            }
+                            "clamp" => {
+                                work.push(Frame::Apply { op: "clamp", arity: 3, decimals: None, template: None });
+                                work.push(Frame::Eval(&m["max"]));
+                                work.push(Frame::Eval(&m["min"]));
+                                work.push(Frame::Eval(&m["value"]));
+                            }
+                            "format" => {
+                                let tmpl = m.get("template").and_then(Value::as_str);
+                                let args = m.get("args").and_then(Value::as_array);
+                                let arity = args.map_or(0, Vec::len);
+                                work.push(Frame::Apply { op: "format", arity, decimals: None, template: tmpl });
+                                if let Some(arr) = args {
+                                    for a in arr.iter().rev() {
+                                        work.push(Frame::Eval(a));
+                                    }
+                                }
+                            }
+                            "in" => {
+                                let (needle, haystack) = if let (Some(n), Some(h)) = (m.get("needle"), m.get("haystack")) {
+                                    (n, h)
+                                } else {
+                                    let args = m["args"].as_array().unwrap();
+                                    (&args[0], &args[1])
+                                };
+                                work.push(Frame::Apply { op: "in", arity: 2, decimals: None, template: None });
+                                work.push(Frame::Eval(haystack));
+                                work.push(Frame::Eval(needle));
+                            }
+                            other => {
+                                return Err(ExprError::InvalidAst(format!("unsupported op '{other}'")));
+                            }
+                        }
+                    }
+                }
+            }
+            Frame::Apply { op, arity, decimals, template } => {
+                let start = vals.len().saturating_sub(arity);
+                let args: Vec<Value> = vals.drain(start..).collect();
+                let res = match op {
+                    "eq" => Value::Bool(strict_json_eq(&args[0], &args[1])),
+                    "ne" => Value::Bool(!strict_json_eq(&args[0], &args[1])),
+                    "lt" => compare_f64(&args[0], &args[1], |a, b| a < b),
+                    "lte" => compare_f64(&args[0], &args[1], |a, b| a <= b),
+                    "gt" => compare_f64(&args[0], &args[1], |a, b| a > b),
+                    "gte" => compare_f64(&args[0], &args[1], |a, b| a >= b),
+                    "add" => arith_f64(&args[0], &args[1], |a, b| a + b),
+                    "sub" => arith_f64(&args[0], &args[1], |a, b| a - b),
+                    "mul" => arith_f64(&args[0], &args[1], |a, b| a * b),
+                    "div" => arith_f64(&args[0], &args[1], |a, b| if b == 0.0 { f64::NAN } else { a / b }),
+                    "mod" => arith_f64(&args[0], &args[1], |a, b| if b == 0.0 { f64::NAN } else { a % b }),
+                    "and" => Value::Bool(args.iter().all(is_truthy_v2)),
+                    "or" => Value::Bool(args.iter().any(is_truthy_v2)),
+                    "not" => Value::Bool(!is_truthy_v2(&args[0])),
+                    "if" => {
+                        if is_truthy_v2(&args[0]) {
+                            args[1].clone()
+                        } else {
+                            args[2].clone()
+                        }
+                    }
+                    "coalesce" => args
+                        .into_iter()
+                        .find(|v| !v.is_null())
+                        .unwrap_or(Value::Null),
+                    "len" => match &args[0] {
+                        Value::String(s) => Value::from(s.chars().count() as u64),
+                        Value::Array(a) => Value::from(a.len() as u64),
+                        Value::Object(o) => Value::from(o.len() as u64),
+                        _ => Value::Null,
+                    },
+                    "concat" => {
+                        let mut out = String::new();
+                        for a in &args {
+                            let part = json_to_plain_text(a);
+                            if out.len() + part.len() > MAX_STRING_BYTES_UTF8 {
+                                return Err(ExprError::StringTooLarge {
+                                    bytes: out.len() + part.len(),
+                                    max: MAX_STRING_BYTES_UTF8,
+                                });
+                            }
+                            out.push_str(&part);
+                        }
+                        Value::String(out)
+                    }
+                    "formatNumber" => {
+                        let dec = decimals.unwrap_or(0);
+                        match args[0].as_f64() {
+                            Some(n) if n.is_finite() => Value::String(format!("{n:.dec$}")),
+                            _ => Value::Null,
+                        }
+                    }
+                    "clamp" => match (args[0].as_f64(), args[1].as_f64(), args[2].as_f64()) {
+                        (Some(v), Some(lo), Some(hi))
+                            if v.is_finite() && lo.is_finite() && hi.is_finite() && lo <= hi =>
+                        {
+                            let c = v.clamp(lo, hi);
+                            serde_json::Number::from_f64(c)
+                                .map(Value::Number)
+                                .unwrap_or(Value::Null)
+                        }
+                        _ => Value::Null,
+                    },
+                    "format" => {
+                        let mut out = template.unwrap_or("").to_string();
+                        for (idx, a) in args.iter().enumerate() {
+                            out = out.replace(&format!("{{{idx}}}"), &json_to_plain_text(a));
+                        }
+                        if out.len() > MAX_STRING_BYTES_UTF8 {
+                            return Err(ExprError::StringTooLarge {
+                                bytes: out.len(),
+                                max: MAX_STRING_BYTES_UTF8,
+                            });
+                        }
+                        Value::String(out)
+                    }
+                    "in" => match &args[1] {
+                        Value::Array(arr) => Value::Bool(arr.iter().any(|x| strict_json_eq(&args[0], x))),
+                        Value::String(hay) => match args[0].as_str() {
+                            Some(n) => Value::Bool(hay.contains(n)),
+                            None => Value::Bool(false),
+                        },
+                        _ => Value::Bool(false),
+                    },
+                    _ => Value::Null,
+                };
+                vals.push(res);
+            }
+        }
+    }
+    Ok(vals.pop().unwrap_or(Value::Null))
+}
+
+fn resolve_dot_path(context: &Value, dot_path: &str) -> Value {
+    let mut cur = context;
+    for seg in dot_path.split('.') {
+        match cur {
+            Value::Object(m) => match m.get(seg) {
+                Some(v) => cur = v,
+                None => return Value::Null,
+            },
+            _ => return Value::Null,
+        }
+    }
+    cur.clone()
+}
+
+fn strict_json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(xf), Some(yf)) => xf == yf,
+            _ => false,
+        },
+        (Value::String(x), Value::String(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn is_truthy_v2(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && f.is_finite()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn compare_f64(a: &Value, b: &Value, f: impl FnOnce(f64, f64) -> bool) -> Value {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Value::Bool(f(x, y)),
+        _ => Value::Bool(false),
+    }
+}
+
+fn arith_f64(a: &Value, b: &Value, f: impl FnOnce(f64, f64) -> f64) -> Value {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+            let r = f(x, y);
+            if r.is_finite() {
+                serde_json::Number::from_f64(r)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+fn json_to_plain_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
