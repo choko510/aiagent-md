@@ -6,6 +6,7 @@ use crate::chat::{
 use crate::idempotency::{IdempotencyError, IdempotencyTracker, OperationKind};
 use crate::navigation::{ComposerPlacement, NavigationState, PrimarySection, RightPanel};
 use crate::ports::SecretString;
+use crate::product_workspace::ProductWorkspaceState;
 use crate::session::{AuthMode, AuthStatus, AuthenticatedSessionInput, Capabilities, SessionState};
 use crate::sse::{
     SseEventKind, SseIncomingEvent, SseIngestOutcome, SseIngestionQueue, SseRecoveryAction,
@@ -37,6 +38,7 @@ pub struct AppState {
     pub idempotency: IdempotencyTracker,
     pub sse: SseIngestionQueue,
     pub active_theme: ThemeSnapshot,
+    pub workspace: ProductWorkspaceState,
 }
 
 impl Default for AppState {
@@ -51,6 +53,7 @@ impl Default for AppState {
             idempotency: IdempotencyTracker::default(),
             sse: SseIngestionQueue::default(),
             active_theme: builtin_dark(),
+            workspace: ProductWorkspaceState::default(),
         }
     }
 }
@@ -349,6 +352,7 @@ pub fn logout_and_purge(state: &mut AppState, reason: Option<String>) -> Vec<Eff
     state.activity.purge();
     state.browser_observe.purge();
     state.studio.purge();
+    state.workspace.purge();
     state.idempotency.purge();
     state.sse.purge();
     state.active_theme = builtin_dark();
@@ -390,6 +394,7 @@ pub fn switch_account_or_workspace(
     state.activity.purge();
     state.browser_observe.purge();
     state.studio.purge();
+    state.workspace.purge();
     state.idempotency.purge();
     state.sse.purge();
     state.active_theme = builtin_dark();

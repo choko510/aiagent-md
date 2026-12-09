@@ -269,6 +269,121 @@ impl TransportIdentityEnvelope {
     }
 }
 
+// --- R10 Unified Rust-only Routes (Settings, Console, Marketplace, Extensions, Multimodal, Studio) ---
+pub const ROUTE_SYSTEM_STATUS: &str = "/v1/system/status";
+pub const ROUTE_STEP4_CAPABILITIES: &str = "/v1/step4/capabilities";
+pub const ROUTE_RESOURCES: &str = "/v1/resources";
+pub const ROUTE_TASKS: &str = "/v1/tasks";
+pub const ROUTE_CAMPAIGNS: &str = "/v1/campaigns";
+pub const ROUTE_MEMORY_CONSENTS: &str = "/v1/memory/consents";
+pub const ROUTE_MEMORY_SEMANTIC_STATUS: &str = "/v1/memory/semantic/status";
+pub const ROUTE_MEMORY_SEMANTIC_REINDEX: &str = "/v1/memory/semantic/reindex";
+pub const ROUTE_BROWSER_SESSIONS: &str = "/v1/browser/sessions";
+pub const ROUTE_NOTIFICATIONS_BINDINGS: &str = "/v1/notifications/bindings";
+pub const ROUTE_NOTIFICATIONS_OUTBOX: &str = "/v1/notifications/outbox";
+pub const ROUTE_DEVICES: &str = "/v1/devices";
+pub const ROUTE_CONNECTORS: &str = "/v1/connectors";
+pub const ROUTE_EVENTS_SUBSCRIPTIONS: &str = "/v1/events/subscriptions";
+pub const ROUTE_DEVELOPMENT_PROJECTS: &str = "/v1/development/projects";
+pub const ROUTE_DEVELOPMENT_CYCLES: &str = "/v1/development/cycles";
+pub const ROUTE_DEVELOPMENT_NTLINT_CANDIDATES: &str = "/v1/development/ntlint/candidates";
+pub const ROUTE_MARKETPLACE_CATALOG: &str = "/v1/marketplace/catalog";
+pub const ROUTE_EXTENSIONS_SKILLS: &str = "/v1/extensions/skills";
+pub const ROUTE_MCP_PROVIDERS: &str = "/v1/mcp/providers";
+pub const ROUTE_MULTIMODAL_CAPABILITIES: &str = "/v1/multimodal/capabilities";
+pub const ROUTE_UI_ARTIFACTS: &str = "/v1/ui/artifacts";
+pub const ROUTE_UI_STUDIO_RELEASES: &str = "/v1/ui/studio/releases";
+
+#[must_use]
+pub fn route_task(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}")
+}
+
+#[must_use]
+pub fn route_task_steer(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}/steer")
+}
+
+#[must_use]
+pub fn route_task_memory(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}/memory")
+}
+
+#[must_use]
+pub fn route_task_context_policy(task_id: &str) -> String {
+    format!("/v1/tasks/{task_id}/context-policy")
+}
+
+#[must_use]
+pub fn route_campaign_action(campaign_id: &str, action: &str) -> String {
+    format!("/v1/campaigns/{campaign_id}/{action}")
+}
+
+#[must_use]
+pub fn route_browser_takeover(session_id: &str, action: &str) -> String {
+    format!("/v1/browser/sessions/{session_id}/takeover/{action}")
+}
+
+#[must_use]
+pub fn route_device_action(device_id: &str, action: &str) -> String {
+    format!("/v1/devices/{device_id}/{action}")
+}
+
+#[must_use]
+pub fn route_connector_action(connector_id: &str, action: &str) -> String {
+    format!("/v1/connectors/{connector_id}/{action}")
+}
+
+#[must_use]
+pub fn route_event_subscription_action(sub_id: &str, action: &str) -> String {
+    format!("/v1/events/subscriptions/{sub_id}/{action}")
+}
+
+#[must_use]
+pub fn route_extension_skill_action(skill_id: &str, action: &str) -> String {
+    format!("/v1/extensions/skills/{skill_id}/{action}")
+}
+
+#[must_use]
+pub fn route_mcp_provider_action(provider_id: &str, action: &str) -> String {
+    format!("/v1/mcp/providers/{provider_id}/{action}")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact_jobs(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}/jobs")
+}
+
+#[must_use]
+pub fn route_multimodal_job_run(job_id: &str) -> String {
+    format!("/v1/multimodal/jobs/{job_id}/run")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact_context(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}/context")
+}
+
+#[must_use]
+pub fn route_multimodal_artifact_ask(artifact_id: &str) -> String {
+    format!("/v1/multimodal/artifacts/{artifact_id}/ask")
+}
+
+#[must_use]
+pub fn route_artifact_preview(artifact_id: &str) -> String {
+    format!("/v1/artifacts/generated/{artifact_id}/preview")
+}
+
+#[must_use]
+pub fn route_studio_release_export(release_id: &str) -> String {
+    format!("/v1/ui/studio/releases/{release_id}/export")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

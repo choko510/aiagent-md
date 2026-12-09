@@ -4,6 +4,7 @@ pub mod chat;
 pub mod idempotency;
 pub mod navigation;
 pub mod ports;
+pub mod product_workspace;
 pub mod reducer;
 pub mod session;
 pub mod sse;
@@ -53,4 +54,11 @@ pub use sse::{
 pub use studio::{
     MAX_STUDIO_REPAIR_ATTEMPTS, StudioDraft, StudioError, StudioPackageKind, StudioReleaseRecord,
     StudioReleaseStatus, StudioState,
+};
+
+pub use product_workspace::{
+    CapabilityBadge, ConsoleSubTab, ConsoleTaskSummary, InstalledSkillItem, LegacyUrlRoute,
+    MarketplaceCatalogItem, McpProviderItem, MultimodalArtifactSummary, ProductWorkspaceState,
+    SafeStartState, SystemStatusSnapshot, WorkspaceTab, migrate_legacy_safestart_json,
+    parse_legacy_url_query,
 };
