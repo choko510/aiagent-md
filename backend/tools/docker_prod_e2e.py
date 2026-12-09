@@ -697,7 +697,9 @@ class ProdComposeE2EHarness:
         signed_att = docker_attestation.sign_docker_attestation(att, hmac_key)
         ok, failures = docker_attestation.write_attestation_atomically(iso_path, signed_att, verify_key=hmac_key)
         if not ok:
-            raise RuntimeError(f"signed cold-bootstrap attestation invalid: {', '.join(failures)}")
+            raise RuntimeError(
+                f"signed cold-bootstrap attestation invalid: {', '.join(failures)} | probes={json.dumps(probes)}"
+            )
         os.chmod(iso_path, 0o644)
 
         # Verify `api` container now accepts the signed attestation in production profile!

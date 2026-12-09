@@ -335,7 +335,8 @@ class DeploymentState:
             else resolve_compose_overlays(profile=prof, deployment_mode=mode, resource_profile=res_prof)
         )
         try:
-            port_val = int(data.get("port") if data.get("port") is not None else 8080)
+            raw_port = data.get("port")
+            port_val = int(raw_port) if raw_port is not None else 8080
         except (TypeError, ValueError) as exc:
             raise OpsError(f"invalid port in state file: {data.get('port')!r}") from exc
         state = cls(
@@ -1888,9 +1889,8 @@ def wait_for_readiness(
         code, body, err = probe(url)
         last_code, last_body, last_err = code, body, err
 
-        is_valid_dict = isinstance(body, dict)
-        is_ready = code == 200 and is_valid_dict and err is None and body.get("ready") is True
-        is_setup_req = code == 200 and is_valid_dict and err is None and body.get("setupRequired") is True
+        is_ready = code == 200 and isinstance(body, dict) and err is None and body.get("ready") is True
+        is_setup_req = code == 200 and isinstance(body, dict) and err is None and body.get("setupRequired") is True
         if is_ready or is_setup_req:
             break
 
@@ -1908,9 +1908,12 @@ def wait_for_readiness(
     containers = inspect_containers_fn() if inspect_containers_fn is not None else {"checked": False, "healthy": True}
     containers_healthy = bool(containers.get("healthy", True))
 
-    is_valid_dict = isinstance(last_body, dict)
-    http_ready = last_code == 200 and is_valid_dict and last_err is None and last_body.get("ready") is True
-    http_setup_req = last_code == 200 and is_valid_dict and last_err is None and last_body.get("setupRequired") is True
+    http_ready = (
+        last_code == 200 and isinstance(last_body, dict) and last_err is None and last_body.get("ready") is True
+    )
+    http_setup_req = (
+        last_code == 200 and isinstance(last_body, dict) and last_err is None and last_body.get("setupRequired") is True
+    )
 
     failure_reason: str | None = None
     if not containers_healthy:
@@ -1923,7 +1926,7 @@ def wait_for_readiness(
         failure_reason = "CONNECTION_FAILED"
     elif last_code != 200:
         failure_reason = f"HTTP_{last_code}"
-    elif not is_valid_dict:
+    elif not isinstance(last_body, dict):
         failure_reason = "INVALID_JSON"
     elif last_body.get("ready") is False:
         failure_reason = "READYZ_FALSE"
@@ -2329,8 +2332,10 @@ def cold_bootstrap(
         monotonic_fn=monotonic_fn,
     )
     prov = _configured_providers(paths, eff_env)
-    last_body = readiness.get("lastBody") if isinstance(readiness.get("lastBody"), dict) else {}
-    containers_diag = readiness.get("containers") if isinstance(readiness.get("containers"), dict) else {}
+    raw_last_body = readiness.get("lastBody")
+    last_body: dict[str, Any] = raw_last_body if isinstance(raw_last_body, dict) else {}
+    raw_containers_diag = readiness.get("containers")
+    containers_diag: dict[str, Any] = raw_containers_diag if isinstance(raw_containers_diag, dict) else {}
     containers_healthy = bool(containers_diag.get("healthy", True))
 
     next_steps: list[str] = []
