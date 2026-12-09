@@ -1,6 +1,6 @@
 -- 0065_ui_chat_runtime_and_cursor: Additive columns, cursor-pagination indexes,
 -- and least-privilege runtime/tool-gateway access on agent.ui_messages.
--- Migrations 0001-0054 remain unmodified.
+-- Migrations 0001-0064 remain unmodified.
 
 ALTER TABLE agent.ui_messages
   ADD COLUMN IF NOT EXISTS reply_to_message_id uuid REFERENCES agent.ui_messages(id) ON DELETE SET NULL,

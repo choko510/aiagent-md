@@ -171,7 +171,7 @@ def test_ui_customization_end_to_end_on_pg(pg: PgEnv, dbs: dict[str, Database]) 
             )
 
 
-def test_migration_0054_down_up_roundtrip(pg: PgEnv) -> None:
+def test_migration_0064_down_up_roundtrip(pg: PgEnv) -> None:
     del pg
     env = make_database("aiagent_ui54")
     try:

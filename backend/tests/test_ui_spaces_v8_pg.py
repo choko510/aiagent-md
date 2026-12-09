@@ -405,15 +405,15 @@ def test_ui_spaces_v8_end_to_end_on_pg(pg: PgEnv, dbs: dict[str, Database]) -> N
             )
 
 
-def test_migration_0053_down_up_roundtrip(pg: PgEnv) -> None:
+def test_migration_0063_down_up_roundtrip(pg: PgEnv) -> None:
     del pg
-    env = make_database("aiagent_ui53")
+    env = make_database("aiagent_ui63")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        expected_down = list(range(migrate.APP_SCHEMA_VERSION, 52, -1))
-        assert migrate.down(env.owner, 52) == expected_down
-        assert 53 in expected_down
-        assert migrate.up(env.owner) == list(range(53, migrate.APP_SCHEMA_VERSION + 1))
+        expected_down = list(range(migrate.APP_SCHEMA_VERSION, 62, -1))
+        assert migrate.down(env.owner, 62) == expected_down
+        assert 63 in expected_down
+        assert migrate.up(env.owner) == list(range(63, migrate.APP_SCHEMA_VERSION + 1))
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             for tbl in ("ui_spaces", "ui_channels", "ui_threads", "ui_messages", "ui_notes", "ui_space_proposals"):
