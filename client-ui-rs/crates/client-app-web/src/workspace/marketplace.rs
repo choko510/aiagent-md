@@ -414,6 +414,17 @@ pub fn parse_marketplace_catalog_json(raw: &str) -> Vec<MarketplaceCatalogItem> 
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_owned();
+            let owner_handle = item
+                .get("ownerHandle")
+                .or_else(|| item.get("owner_handle"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let slug = item
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
             Some(MarketplaceCatalogItem {
                 id,
                 name,
@@ -421,6 +432,8 @@ pub fn parse_marketplace_catalog_json(raw: &str) -> Vec<MarketplaceCatalogItem> 
                 source,
                 version,
                 summary,
+                owner_handle,
+                slug,
             })
         })
         .collect()

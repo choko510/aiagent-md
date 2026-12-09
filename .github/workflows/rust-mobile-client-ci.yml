@@ -7,8 +7,10 @@ on:
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
-      - "backend/tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/test_r11_final_api_contracts.py"
+      - "backend/tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
+      - "deploy/docker/Dockerfile.rust-web"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
       - ".github/workflows/rust-mobile-client-ci.yml"
@@ -20,8 +22,10 @@ on:
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
-      - "backend/tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/test_r11_final_api_contracts.py"
+      - "backend/tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
+      - "deploy/docker/Dockerfile.rust-web"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
       - ".github/workflows/rust-mobile-client-ci.yml"
@@ -127,22 +131,23 @@ jobs:
           uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
           uv run playwright install chromium --with-deps
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
-          uv run pytest tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py -v -rs
+          uv run pytest tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py -v -rs --junitxml=/tmp/r11-e2e.xml
           uv run python - << 'PYEOF'
           import json
           import pathlib
           import xml.etree.ElementTree as ET
           from tests.test_rust_web_pg_e2e import REQUIRED_R8_FLOW_IDS
 
-          root = ET.parse("/tmp/rust-web-pg-e2e.xml").getroot()
-          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
-          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
-          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
-          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
-          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
-          assert total >= 1, f"Fail-closed gate: expected >= 1 collected E2E test, got {total}"
-          assert skipped == 0, f"Fail-closed gate: skipped tests forbidden ({skipped})"
-          assert failures == 0 and errors == 0, f"Fail-closed gate: failures={failures}, errors={errors}"
+          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 5)):
+              root = ET.parse(xml_path).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+              total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              assert total >= min_tests, f"Fail-closed gate ({xml_path}): expected >= {min_tests} tests, got {total}"
+              assert skipped == 0, f"Fail-closed gate ({xml_path}): skipped tests forbidden ({skipped})"
+              assert failures == 0 and errors == 0, f"Fail-closed gate ({xml_path}): failures={failures}, errors={errors}"
 
           e2e_path = pathlib.Path("/tmp/r8-web-full-e2e.json")
           assert e2e_path.is_file(), f"Fail-closed gate: missing {e2e_path}"

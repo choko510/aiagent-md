@@ -146,6 +146,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
     monkeypatch.setenv("AIAGENT_EVENT_INGESTION_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_SKILLS_ENABLED", "1")
     monkeypatch.setenv("AIAGENT_MARKETPLACE_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_ARTIFACT_GEN_ENABLED", "1")
     app, db, tenant_id, token = _make_app(pg, dbs, tmp_path)
     port, server, th, sock = _start_uvicorn_thread(app)
     base_url = f"http://127.0.0.1:{port}"
@@ -232,16 +233,23 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                 assert row is not None, "Task created in UI was not persisted to PostgreSQL 15"
                 task_id = str(row["id"])
 
-            # Inspect task detail & Steer form
+            # Inspect task detail, submit Steer, and exercise Cancel control
             page.click(f"li.v8-task-row[data-task-id='{task_id}'] button[data-ws-action='task_inspect']")
             page.wait_for_selector("#v8-task-detail-card", timeout=10_000)
             assert page.locator("#v8-console-steer-task-form").count() == 1
+            with page.expect_response(lambda r: f"/v1/tasks/{task_id}/steer" in r.url, timeout=15_000) as steer_resp:
+                page.fill("#v8-console-steer-input", "R11 steer verification")
+                page.click("#v8-console-steer-task-form button[type='submit']")
+            assert steer_resp.value.status in (200, 201, 202), f"Steer failed: {steer_resp.value.status}"
+            with page.expect_response(lambda r: f"/v1/tasks/{task_id}/cancel" in r.url, timeout=15_000) as cancel_resp:
+                page.click(f"li.v8-task-row[data-task-id='{task_id}'] button[data-console-task-action='cancel']")
+            assert cancel_resp.value.status in (200, 202), f"Cancel failed: {cancel_resp.value.status}"
 
             # Reload page and confirm task persists from PG15
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='console']")
-            page.wait_for_selector(f"li.v8-task-row:has-text('{unique_goal}')", timeout=15_000)
+            page.wait_for_selector(f"li.v8-task-row[data-task-id='{task_id}']:has-text('R11 steer verification')", timeout=15_000)
             passed_flows.add("R11-CONSOLE-TASKS-CREATE-INSPECT-CONTROL-RELOAD")
 
             # 6. Console -> Memory & Policy: Grant Consent + Confirmation Dialog on Revoke
@@ -260,8 +268,14 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("#v8-workspace-confirm-dialog", state="detached", timeout=10_000)
             page.wait_for_timeout(600)
-            # Verify no unhandled error banner after confirmed revocation
+            # Verify no unhandled error banner and confirm revocation persists across reload
             assert page.locator("#v8-console-view .v8-error-banner").count() == 0
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
+            page.click("button[data-workspace-tab='console']")
+            page.click("button[data-console-subtab='memory']")
+            page.wait_for_selector("#v8-memory-consent-form", timeout=10_000)
+            assert page.locator("li:has-text('r11-audit-partner'):has-text('active')").count() == 0
             passed_flows.add("R11-CONSOLE-MEMORY-CONSENT-GRANT-CONFIRM-REVOKE")
 
             # 7. Console -> Events: Create webhook subscription & verify UI list
@@ -271,6 +285,13 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.fill("#v8-event-types", "task.completed")
             page.click("#v8-event-sub-form button[type='submit']")
             page.wait_for_selector("li:has-text('https://hooks.example.test/r11')", timeout=15_000)
+            with page.expect_response(lambda r: "/dry-run" in r.url, timeout=15_000) as dry_resp:
+                page.click("li:has-text('https://hooks.example.test/r11') button[data-ws-action='event_dry_run']")
+            assert dry_resp.value.status in (200, 201, 202), f"Event dry-run failed: {dry_resp.value.status}"
+            page.click("li:has-text('https://hooks.example.test/r11') button[data-ws-confirm-kind='event_delete']")
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("li:has-text('https://hooks.example.test/r11'):has-text('revoked')", timeout=15_000)
             passed_flows.add("R11-CONSOLE-EVENTS-SUBSCRIPTION-CREATE-CONFIRM")
 
             # 8. Console -> Development: Create project
@@ -282,18 +303,28 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.wait_for_selector("li:has-text('r11-rust-project')", timeout=15_000)
             passed_flows.add("R11-CONSOLE-DEVELOPMENT-PROJECT-CREATE")
 
-            # 9. Console -> Artifacts: Verify Artifact Generator UI
+            # 9. Console -> Artifacts: Real Artifact Generation -> HTTP 200/201 -> UI reflection
             page.click("button[data-console-subtab='artifacts']")
             page.wait_for_selector("#v8-artifact-generate-form", timeout=10_000)
+            page.fill("#v8-artifact-title", "R11 Artifact Report")
+            page.select_option("#v8-artifact-kind", "html")
+            page.fill("#v8-artifact-prompt", "Generate R11 execution verification report")
+            with page.expect_response(lambda r: "/v1/artifacts/generate" in r.url, timeout=15_000) as art_resp:
+                page.click("#v8-artifact-generate-form button[type='submit']")
+            assert art_resp.value.status in (200, 201), f"Artifact generation failed: {art_resp.value.status}"
+            page.wait_for_selector("#v8-artifacts-panel li:has-text('R11 Artifact Report')", timeout=15_000)
+            assert page.locator("#v8-artifacts-panel .v8-error-banner").count() == 0
             passed_flows.add("R11-CONSOLE-ARTIFACTS-GENERATOR-UI")
 
             # 10. Marketplace: Catalog search + REAL Skill Lifecycle E2E (ZIP -> Files -> Preview -> Approve -> Install -> Disable -> Enable -> Reload -> Remove)
             page.click("button[data-workspace-tab='marketplace']")
             page.wait_for_selector("#v8-marketplace-view", timeout=10_000)
             page.fill("#v8-mkt-query", "github")
-            page.click("#v8-mkt-search-form button[type='submit']")
-            page.wait_for_timeout(400)
+            with page.expect_response(lambda r: "/v1/marketplace/items" in r.url, timeout=15_000) as mkt_resp:
+                page.click("#v8-mkt-search-form button[type='submit']")
+            assert mkt_resp.value.status == 200, f"Marketplace search failed: {mkt_resp.value.status}"
             assert page.locator("#v8-marketplace-view").is_visible()
+            assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
             passed_flows.add("R11-MARKETPLACE-CATALOG-SEARCH")
 
             # Build a real minimal Skill ZIP archive with SKILL.md
@@ -361,11 +392,18 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                 "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']", timeout=15_000
             )
 
-            # Reload persistence check for installed skill
+            # Reload persistence check for installed & disabled skill, then remove
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='marketplace']")
-            page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill')", timeout=15_000)
+            page.wait_for_selector(
+                "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']",
+                timeout=15_000,
+            )
+            page.locator("li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_remove']").click()
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill'):has-text('removed')", timeout=15_000)
             passed_flows.add("R11-MARKETPLACE-SKILL-LIFECYCLE-E2E")
 
             # 10b. REAL MCP Lifecycle E2E: Register (pinnedVersion=1.0.0) -> Approve (CAS + digests) -> Reload -> Revoke
@@ -381,14 +419,18 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('approved')", timeout=15_000)
 
-            # Reload persistence check for MCP provider, then Revoke
+            # Reload persistence check for MCP provider (approved), then Revoke, then Reload (revoked)
             page.reload(wait_until="networkidle", timeout=30_000)
             page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
             page.click("button[data-workspace-tab='marketplace']")
-            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP')", timeout=15_000)
+            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('approved')", timeout=15_000)
             page.locator("li.v8-mcp-row:has-text('R11 Demo MCP') button[data-ws-confirm-kind='mcp_revoke']").click()
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
             page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('revoked')", timeout=15_000)
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
+            page.click("button[data-workspace-tab='marketplace']")
             page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('revoked')", timeout=15_000)
             passed_flows.add("R11-MARKETPLACE-MCP-LIFECYCLE-E2E")
 
@@ -415,17 +457,29 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.fill("#v8-multimodal-question", "What is the price of rust_parity?")
             page.click("#v8-multimodal-ask-form button[type='submit']")
             page.wait_for_selector(".v8-mm-answer", timeout=15_000)
+            assert len(page.inner_text(".v8-mm-answer").strip()) > 0
 
-            # Handoff to Task (must succeed with strict TaskSubmitCommandV1, no artifact_ids 422!)
-            page.click("button[data-ws-action='mm_handoff_task']")
-            page.wait_for_timeout(800)
+            # Handoff to Task (must succeed with strict TaskSubmitCommandV1, HTTP 200/201, persisted in PG15!)
+            with page.expect_response(lambda r: r.url.endswith("/v1/tasks") and r.request.method == "POST", timeout=15_000) as handoff_resp:
+                page.click("button[data-ws-action='mm_handoff_task']")
+            assert handoff_resp.value.status in (200, 201), f"Multimodal handoff failed: {handoff_resp.value.status}"
+            handoff_task_id = handoff_resp.value.json().get("taskId") or handoff_resp.value.json().get("id")
+            assert handoff_task_id, "Handoff response missing taskId"
+            with db.conn() as conn:
+                hrow = conn.execute("SELECT id FROM agent.tasks WHERE tenant_id = %s AND id = %s", (tenant_id, handoff_task_id)).fetchone()
+                assert hrow is not None, "Multimodal handoff task not persisted in PostgreSQL 15"
             assert page.locator(".v8-error-banner").count() == 0
 
-            # Revoke Multimodal Artifact via confirmation dialog
+            # Revoke Multimodal Artifact via confirmation dialog and verify reload persistence
             page.click("button[data-ws-confirm-kind='mm_revoke_artifact']")
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("#v8-multimodal-ask-form", state="detached", timeout=15_000)
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
+            page.click("button[data-workspace-tab='multimodal']")
+            page.wait_for_selector("#v8-multimodal-upload-form", timeout=10_000)
+            assert page.locator("#v8-multimodal-ask-form").count() == 0
             assert "v8-json-preview" not in page.inner_html("#v8-multimodal-view")
             passed_flows.add("R11-MULTIMODAL-E2E-JOB-CONTEXT-QA-HANDOFF-REVOKE")
 

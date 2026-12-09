@@ -1822,6 +1822,7 @@ fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack
 
     // Partial ACK with matching generation clears only acknowledged entries
     let remaining = session.ack_security_effects(&IosSecurityEffectsAck {
+        session_instance_id: poll2.pending_security_effects.session_instance_id.clone(),
         generation: Some(poll2.pending_security_effects.generation),
         purged_secret_store: true,
         purged_all_kv: false,
@@ -1845,6 +1846,7 @@ fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack
 
     // Full ACK clears escalated purge_all_kv
     let cleared = session.ack_security_effects(&IosSecurityEffectsAck {
+        session_instance_id: escalated.session_instance_id.clone(),
         generation: Some(escalated.generation),
         purged_secret_store: false,
         purged_all_kv: true,

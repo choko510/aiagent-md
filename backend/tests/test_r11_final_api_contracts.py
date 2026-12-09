@@ -31,7 +31,8 @@ from aiagent_api.skills import (
     RollbackRequest,
     UpdateRequest,
 )
-from aiagent_domain.generated import TaskSubmitCommandV1
+from aiagent_artifact_generation.contracts import GenerationRequestV1
+from aiagent_domain.generated import ApprovalDecisionCommandV1, TaskSteerCommandV1, TaskSubmitCommandV1
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
 from pydantic import ValidationError
 
@@ -213,3 +214,68 @@ def test_r11_manifest_has_no_form_existence_only_flow_ids() -> None:
     assert len(flow_ids) == manifest["requiredFlowCount"]
     for fid in flow_ids:
         assert not fid.endswith("-FORMS"), f"Form-existence-only flow ID is prohibited in R11-Final: {fid}"
+
+
+def test_rust_emitted_contract_samples_validate_against_pydantic() -> None:
+    """Invoke Rust workspace_contracts unit test and validate EVERY Rust-emitted JSON
+    directly against Backend Pydantic models (zero hardcoded-only drift)."""
+    import os
+    import shutil
+    import subprocess
+
+    cargo = shutil.which("cargo") or "/usr/local/cargo/bin/cargo"
+    if not Path(cargo).exists() and shutil.which("cargo") is None:
+        pytest.fail("cargo binary not found; cannot verify Rust-emitted contracts")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PATH"] = f"/usr/local/cargo/bin:{Path.home() / '.cargo/bin'}:{env.get('PATH', '')}"
+    env.setdefault("CARGO_TARGET_DIR", "/tmp/r11-contract-target")
+    proc = subprocess.run(
+        [
+            cargo,
+            "test",
+            "-p",
+            "client-app-web",
+            "r11_emit_contract_samples_for_cross_lang_parity",
+            "--locked",
+            "--",
+            "--nocapture",
+        ],
+        cwd=repo_root / "client-ui-rs",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    samples: dict[str, dict] = {}
+    for line in proc.stdout.splitlines():
+        if line.startswith("R11_CONTRACT_SAMPLE:"):
+            rest = line[len("R11_CONTRACT_SAMPLE:") :]
+            name, raw = rest.split("=", 1)
+            samples[name] = json.loads(raw)
+
+    assert len(samples) >= 14, f"Expected >= 14 Rust contract samples, got {sorted(samples)}"
+
+    IngestSourceRequest.model_validate(samples["skill_ingest_github"])
+    IngestSourceRequest.model_validate(samples["skill_ingest_clawhub"])
+    CreateApprovalRequest.model_validate(samples["skill_approval"])
+    InstallRequest.model_validate(samples["skill_install"])
+    EnableRequest.model_validate(samples["skill_enable"])
+    RevisionRequest.model_validate(samples["skill_disable"])
+    UpdateRequest.model_validate(samples["skill_update"])
+    RollbackRequest.model_validate(samples["skill_update"])
+
+    DiscoverMcpEndpointRequest.model_validate(samples["mcp_discover"])
+    RegisterMcpProviderRequest.model_validate(samples["mcp_register"])
+    ApproveMcpProviderRequest.model_validate(samples["mcp_approve"])
+    EnableMcpProviderRequest.model_validate(samples["mcp_approve"])
+    PinMcpProviderRequest.model_validate(samples["mcp_pin"])
+    DisableMcpProviderRequest.model_validate(samples["mcp_disable"])
+    UpgradeMcpProviderRequest.model_validate(samples["mcp_upgrade"])
+
+    TaskSubmitCommandV1.model_validate(samples["mm_handoff"])
+    assert "artifact_ids" not in samples["mm_handoff"]
+    ApprovalDecisionCommandV1.model_validate(samples["approval_decision"])
+    TaskSteerCommandV1.model_validate(samples["task_steer"])
+    GenerationRequestV1.model_validate(samples["artifact_html"])

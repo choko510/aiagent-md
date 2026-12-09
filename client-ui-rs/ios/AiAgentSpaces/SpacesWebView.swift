@@ -52,6 +52,7 @@ struct SpacesWebView: UIViewRepresentable {
         webView.accessibilityHint = "Use the left vertical Space rail and channel drawer to navigate."
 
         context.coordinator.webView = webView
+        context.coordinator.registerRevokeObserver()
         context.coordinator.lastOriginSwitchRevision = bridge.originSwitchRevision
         context.coordinator.lastRenderedRevision = bridge.shellRevision
         webView.load(URLRequest(url: LocalSchemeHandler.shellEntryURL))
@@ -64,6 +65,7 @@ struct SpacesWebView: UIViewRepresentable {
             forName: Coordinator.bridgeHandlerName
         )
         webView.navigationDelegate = nil
+        coordinator.unregisterRevokeObserver()
         coordinator.webView = nil
     }
 
@@ -171,8 +173,36 @@ struct SpacesWebView: UIViewRepresentable {
         weak var webView: WKWebView?
         var lastRenderedRevision: UInt64 = 0
         var lastOriginSwitchRevision: UInt64 = 0
+        var revokeObserver: NSObjectProtocol?
         var lastInsets: (Int, Int, Int, Int) = (-1, -1, -1, -1)
         var pendingPickerSnapshot: AttachmentOperationSnapshot?
+
+        func registerRevokeObserver() {
+            unregisterRevokeObserver()
+            revokeObserver = NotificationCenter.default.addObserver(
+                forName: Notification.Name("AiAgentRevokeObjectUrls"),
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let urls = (note.userInfo?["urls"] as? [String]) ?? []
+                let overflowed = (note.userInfo?["overflowed"] as? Bool) ?? false
+                URLCache.shared.removeAllCachedResponses()
+                guard let webView = self?.webView else { return }
+                if overflowed {
+                    webView.evaluateJavaScript("window.aiagentRevokeAllObjectUrls && window.aiagentRevokeAllObjectUrls();", completionHandler: nil)
+                } else if let data = try? JSONSerialization.data(withJSONObject: urls),
+                          let json = String(data: data, encoding: .utf8) {
+                    webView.evaluateJavaScript("window.aiagentRevokeObjectUrls && window.aiagentRevokeObjectUrls(\(json));", completionHandler: nil)
+                }
+            }
+        }
+
+        func unregisterRevokeObserver() {
+            if let obs = revokeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                revokeObserver = nil
+            }
+        }
 
         init(bridge: RustSessionBridge, onRequestReauth: @escaping () -> Void) {
             self.bridge = bridge

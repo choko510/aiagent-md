@@ -666,6 +666,19 @@ impl ChatTimelineState {
         self.finalized_run_order.push_back(run_id.to_owned());
     }
 
+    /// Applies a stream delta only when `expected_stream_epoch` matches `self.stream_epoch`,
+    /// fencing stale SSE chunks emitted prior to `clear_messages()` or `purge()`.
+    pub fn apply_stream_delta_with_epoch(
+        &mut self,
+        expected_stream_epoch: u64,
+        input: StreamDeltaInput,
+    ) {
+        if expected_stream_epoch != self.stream_epoch {
+            return;
+        }
+        self.apply_stream_delta(input);
+    }
+
     pub fn apply_stream_delta(&mut self, input: StreamDeltaInput) {
         if self.is_run_finalized_or_below_watermark(&input.run_id) {
             return;
@@ -703,6 +716,20 @@ impl ChatTimelineState {
         if input.cursor.is_some() {
             entry.last_cursor = input.cursor;
         }
+    }
+
+    /// Applies a run state transition only when `expected_stream_epoch` matches `self.stream_epoch`.
+    pub fn apply_run_state_with_epoch(
+        &mut self,
+        expected_stream_epoch: u64,
+        run_id: String,
+        task_id: Option<String>,
+        state: String,
+    ) {
+        if expected_stream_epoch != self.stream_epoch {
+            return;
+        }
+        self.apply_run_state(run_id, task_id, state);
     }
 
     pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
@@ -827,8 +854,6 @@ impl ChatTimelineState {
         self.finalized_run_order.clear();
         self.evicted_finalized_watermark_run_id = None;
         self.stream_epoch = self.stream_epoch.saturating_add(1);
-        self.evicted_finalized_watermark_run_id = None;
-        self.stream_epoch = self.stream_epoch.saturating_add(1);
         self.draft_text.clear();
         self.ime_guard = ImeCompositionGuard::default();
         self.selected_model = None;
@@ -926,5 +951,26 @@ mod r11_chat_tests {
         tl.clear_messages();
         assert_eq!(tl.stream_epoch, prev_epoch + 1);
         assert!(tl.evicted_finalized_watermark_run_id.is_none());
+
+        // Stale epoch delta/state must be dropped after clear_messages()
+        tl.apply_stream_delta_with_epoch(
+            prev_epoch,
+            StreamDeltaInput {
+                run_id: "stale-run-after-clear".to_owned(),
+                task_id: None,
+                reply_to_message_id: None,
+                chunk_id: "c1".to_owned(),
+                delta: "should not resurrect".to_owned(),
+                seq: 1,
+                cursor: None,
+            },
+        );
+        tl.apply_run_state_with_epoch(
+            prev_epoch,
+            "stale-run-after-clear".to_owned(),
+            None,
+            "RUNNING".to_owned(),
+        );
+        assert!(!tl.active_streams.contains_key("stale-run-after-clear"));
     }
 }

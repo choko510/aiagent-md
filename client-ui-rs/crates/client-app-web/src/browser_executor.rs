@@ -1859,11 +1859,29 @@ pub fn apply_chat_sse_event(
     channel_id: &str,
     event: ChatSseEvent,
 ) -> bool {
+    let stream_epoch = ctrl.state.chat.stream_epoch;
+    apply_chat_sse_event_with_stream_epoch(
+        ctrl,
+        session_epoch,
+        stream_epoch,
+        channel_id,
+        event,
+    )
+}
+
+pub fn apply_chat_sse_event_with_stream_epoch(
+    ctrl: &mut WebAppController,
+    session_epoch: u64,
+    expected_stream_epoch: u64,
+    channel_id: &str,
+    event: ChatSseEvent,
+) -> bool {
     if !ctrl
         .state
         .session
         .scope
         .matches_session_epoch(session_epoch)
+        || ctrl.state.chat.stream_epoch != expected_stream_epoch
     {
         return false;
     }
@@ -1892,7 +1910,7 @@ pub fn apply_chat_sse_event(
             });
             let effective_chunk_id =
                 chunk_id.unwrap_or_else(|| format!("{run_id}-seq-{effective_seq}"));
-            ctrl.state.chat.apply_stream_delta(StreamDeltaInput {
+            ctrl.state.chat.apply_stream_delta_with_epoch(expected_stream_epoch, StreamDeltaInput {
                 run_id: run_id.clone(),
                 task_id,
                 reply_to_message_id,
@@ -1927,7 +1945,7 @@ pub fn apply_chat_sse_event(
             task_id,
             state,
         } => {
-            ctrl.state.chat.apply_run_state(run_id, task_id, state);
+            ctrl.state.chat.apply_run_state_with_epoch(expected_stream_epoch, run_id, task_id, state);
             true
         }
         ChatSseEvent::MessageFinal { message } => {
@@ -3191,8 +3209,15 @@ pub mod wasm_net {
                             .unwrap_or(0);
                         for frame in frames {
                             with_ctrl(&mut |c| {
+                                let cur_stream_epoch = c.state.chat.stream_epoch;
                                 if let Ok(evt) = c.sse.on_frame(&frame, now_ms)
-                                    && apply_chat_sse_event(c, session_epoch, &channel_id, evt)
+                                    && apply_chat_sse_event_with_stream_epoch(
+                                        c,
+                                        session_epoch,
+                                        cur_stream_epoch,
+                                        &channel_id,
+                                        evt,
+                                    )
                                 {
                                     changed = true;
                                 }
@@ -4518,15 +4543,23 @@ pub mod wasm_net {
                 epoch = c.state.session.scope.session_epoch;
             });
             let body = serde_json::json!({ "schemaVersion": "1.0", "goal": goal }).to_string();
+            let idem_pair = ws_idem_begin(&format!("create_task:{epoch}:{}", fnv1a_hex(body.as_bytes()))).ok();
+            let idem_key = idem_pair.as_ref().map(|(_, k)| k.as_str());
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
                 client_transport::routes::ROUTE_TASKS,
                 csrf.as_deref(),
-                None,
+                idem_key,
                 Some(body),
             ) {
-                let _ = execute_api_json::<serde_json::Value>(&req).await;
+                let ok = matches!(
+                    execute_api_json::<serde_json::Value>(&req).await,
+                    Ok((st, _)) if (200..300).contains(&st)
+                );
+                if let Some((ref scoped, _)) = idem_pair {
+                    ws_idem_finish(scoped, ok);
+                }
             }
             let mut still_same_epoch = false;
             with_ctrl(&mut |c| {
@@ -4567,15 +4600,30 @@ pub mod wasm_net {
                 "{}/{suffix}",
                 client_transport::routes::route_task(&task_id)
             );
+            let idem_pair = if idempotency_key.trim().is_empty() {
+                ws_idem_begin(&format!("console_task:{task_id}:{suffix}:{epoch}")).ok()
+            } else {
+                None
+            };
+            let eff_idem = idem_pair
+                .as_ref()
+                .map(|(_, k)| k.as_str())
+                .unwrap_or(idempotency_key.as_str());
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
                 &path,
                 csrf.as_deref(),
-                Some(&idempotency_key),
+                Some(eff_idem),
                 Some("{}".to_owned()),
             ) {
-                let _ = execute_api_json::<serde_json::Value>(&req).await;
+                let ok = matches!(
+                    execute_api_json::<serde_json::Value>(&req).await,
+                    Ok((st, _)) if (200..300).contains(&st)
+                );
+                if let Some((ref scoped, _)) = idem_pair {
+                    ws_idem_finish(scoped, ok);
+                }
             }
             let mut still_same_epoch = false;
             with_ctrl(&mut |c| {
@@ -4639,15 +4687,23 @@ pub mod wasm_net {
                             "{}/{dev_id}/emergency-stop",
                             client_transport::routes::ROUTE_DEVICES
                         );
+                        let idem_pair = ws_idem_begin(&format!("device_estop:{dev_id}:{epoch}")).ok();
+                        let idem_key = idem_pair.as_ref().map(|(_, k)| k.as_str());
                         if let Ok(req) = build_workspace_api_request(
                             &origin,
                             HttpMethod::Post,
                             &stop_path,
                             csrf.as_deref(),
-                            None,
+                            idem_key,
                             Some("{}".to_owned()),
                         ) {
-                            let _ = execute_api_json::<serde_json::Value>(&req).await;
+                            let ok = matches!(
+                                execute_api_json::<serde_json::Value>(&req).await,
+                                Ok((st, _)) if (200..300).contains(&st)
+                            );
+                            if let Some((ref scoped, _)) = idem_pair {
+                                ws_idem_finish(scoped, ok);
+                            }
                         }
                     }
                 }
@@ -4689,22 +4745,38 @@ pub mod wasm_net {
                                 }
                             });
                         }
-                        "skills" => {
-                            let skills = crate::workspace_hub::parse_installed_skills_json(&raw);
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch == epoch {
-                                    c.state.workspace.installed_skills = skills.clone();
-                                }
-                            });
-                        }
-                        "mcp" => {
-                            let providers = crate::workspace_hub::parse_mcp_providers_json(&raw);
-                            with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch == epoch {
-                                    c.state.workspace.mcp_providers = providers.clone();
-                                }
-                            });
-                        }
+                        "skills" => match crate::workspace_contracts::parse_skill_installations_response(&raw) {
+                            Ok(skills) => {
+                                with_ctrl(&mut |c| {
+                                    if c.state.session.scope.session_epoch == epoch {
+                                        c.state.workspace.installed_skills = skills.clone();
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                with_ctrl(&mut |c| {
+                                    if c.state.session.scope.session_epoch == epoch {
+                                        c.state.workspace.error_banner = Some(err.to_string());
+                                    }
+                                });
+                            }
+                        },
+                        "mcp" => match crate::workspace_contracts::parse_mcp_providers_response(&raw) {
+                            Ok(providers) => {
+                                with_ctrl(&mut |c| {
+                                    if c.state.session.scope.session_epoch == epoch {
+                                        c.state.workspace.mcp_providers = providers.clone();
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                with_ctrl(&mut |c| {
+                                    if c.state.session.scope.session_epoch == epoch {
+                                        c.state.workspace.error_banner = Some(err.to_string());
+                                    }
+                                });
+                            }
+                        },
                         _ => {}
                     }
                 }
@@ -4732,14 +4804,19 @@ pub mod wasm_net {
             ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
                 && (200..300).contains(&status)
             {
-                let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                let max_bytes = val.get("maxUploadBytes").or_else(|| val.get("max_upload_bytes")).and_then(|v| v.as_u64()).unwrap_or(0);
-                let media_cnt = val.get("supportedMediaTypes").or_else(|| val.get("supported_media_types")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                let isolation = val
+                    .get("parserIsolation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let formats_cnt = val
+                    .get("supportedFormats")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let ext_vision = val.get("externalVision").and_then(|v| v.as_bool()).unwrap_or(false);
+                let local_ocr = val.get("localOcr").and_then(|v| v.as_bool()).unwrap_or(false);
                 let bounded = format!(
-                    "Multimodal Ingestion: {} (media types: {}, max bytes: {})",
-                    if enabled { "enabled" } else { "disabled" },
-                    media_cnt,
-                    max_bytes
+                    "Multimodal Ingestion: {isolation} (formats: {formats_cnt}, ocr: {local_ocr}, externalVision: {ext_vision})"
                 );
                 with_ctrl(&mut |c| {
                     if c.state.session.scope.session_epoch == epoch {
@@ -4780,9 +4857,11 @@ pub mod wasm_net {
         finish_succeeded: Option<bool>,
     ) -> Result<(String, String), &'static str> {
         use std::cell::RefCell;
+        use std::collections::HashMap;
         thread_local! {
             static TRACKER: RefCell<client_core::IdempotencyTracker> =
                 RefCell::new(client_core::IdempotencyTracker::default());
+            static COMPLETED_GEN: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
         }
         let now = ws_now_ms();
         if let Some(succeeded) = finish_succeeded {
@@ -4794,10 +4873,21 @@ pub mod wasm_net {
                     let _ = tracker.mark_failed_retryable(id_or_scoped, "retryable".to_owned(), now);
                 }
             });
+            if succeeded
+                && let Some((base_key, _)) = id_or_scoped.rsplit_once(":attempt=")
+            {
+                COMPLETED_GEN.with(|m| {
+                    let mut map = m.borrow_mut();
+                    let next = map.get(base_key).copied().unwrap_or(0).saturating_add(1);
+                    map.insert(base_key.to_owned(), next);
+                });
+            }
             return Ok((id_or_scoped.to_owned(), String::new()));
         }
         let nonce = workspace_boot_nonce();
-        let scoped_op = format!("ws:{nonce}:{id_or_scoped}");
+        let base_key = format!("ws:{nonce}:{id_or_scoped}");
+        let attempt_gen = COMPLETED_GEN.with(|m| m.borrow().get(&base_key).copied().unwrap_or(0));
+        let scoped_op = format!("{base_key}:attempt={attempt_gen}");
         TRACKER.with(|cell| {
             let mut tracker = cell.borrow_mut();
             if let Some(existing) = tracker.get(&scoped_op)
@@ -4816,6 +4906,15 @@ pub mod wasm_net {
                 .map_err(|_| "operation already completed or locked")?;
             Ok((scoped_op, key))
         })
+    }
+
+    fn fnv1a_hex(data: &[u8]) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in data {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
     }
 
     fn set_workspace_error(
@@ -4944,6 +5043,7 @@ pub mod wasm_net {
             let mut skill_versions: Vec<client_core::product_workspace::SkillVersionEntry> = Vec::new();
             let mut mcp_provider: Option<client_core::product_workspace::McpProviderItem> = None;
             let mut mcp_discovered_tools_json = String::new();
+            let mut mkt_item: Option<client_core::product_workspace::MarketplaceCatalogItem> = None;
 
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
@@ -4967,6 +5067,13 @@ pub mod wasm_net {
                     .find(|p| p.provider_id == target_id || p.id == target_id)
                     .cloned();
                 mcp_discovered_tools_json = c.state.workspace.mcp_discovered_tools_json.clone();
+                mkt_item = c
+                    .state
+                    .workspace
+                    .marketplace_items
+                    .iter()
+                    .find(|m| m.id == target_id || m.slug == target_id)
+                    .cloned();
             });
 
             let check_seg = |s: &str| -> Result<(), &'static str> {
@@ -5085,9 +5192,15 @@ pub mod wasm_net {
                     )
                 } else {
                     let sub_act = if action == "skill_update" { "update" } else { "rollback" };
+                    let payload_ver = payload_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_owned))
+                        .filter(|s| !s.trim().is_empty());
                     let chosen_rel = extra
                         .clone()
                         .filter(|s| !s.trim().is_empty())
+                        .or(payload_ver)
                         .or_else(|| active_ingest.as_ref().and_then(|j| j.stage_id.clone()))
                         .or_else(|| skill_versions.first().map(|v| v.release_id.clone()))
                         .unwrap_or_default();
@@ -5196,12 +5309,36 @@ pub mod wasm_net {
                         None,
                         "mkt_catalog",
                     )),
-                    "mkt_stage_item" => Ok((
-                        HttpMethod::Post,
-                        "/v1/marketplace/skills/stage".to_owned(),
-                        Some(serde_json::json!({ "sourceKind": "clawhub", "slug": target_id }).to_string()),
-                        "skill_job",
-                    )),
+                    "mkt_stage_item" => {
+                        let owner = mkt_item
+                            .as_ref()
+                            .map(|m| m.owner_handle.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| extra.as_deref().filter(|s| !s.trim().is_empty()));
+                        let slug = mkt_item
+                            .as_ref()
+                            .map(|m| m.slug.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(target_id.as_str());
+                        match owner {
+                            Some(owner_handle) => Ok((
+                                HttpMethod::Post,
+                                "/v1/marketplace/skills/stage".to_owned(),
+                                Some(
+                                    serde_json::json!({
+                                        "sourceKind": "clawhub",
+                                        "ownerHandle": owner_handle,
+                                        "slug": slug,
+                                    })
+                                    .to_string(),
+                                ),
+                                "skill_job",
+                            )),
+                            None => Err(format!(
+                                "Protocol error (mkt_stage_item): missing ownerHandle for catalog item '{target_id}'"
+                            )),
+                        }
+                    }
                     "skill_poll_job" => check_seg(&target_id)
                         .map(|()| (HttpMethod::Get, format!("/v1/marketplace/jobs/{target_id}"), None, "skill_job"))
                         .map_err(|e| e.to_owned()),
@@ -5403,7 +5540,7 @@ pub mod wasm_net {
                             crate::workspace_contracts::build_mcp_upgrade_request(
                                 p.record_version,
                                 &p.endpoint,
-                                if p.pinned_version.is_empty() { "1.0.0" } else { &p.pinned_version },
+                                &p.pinned_version,
                                 tools_opt,
                             )
                             .map(|v| (
@@ -5435,14 +5572,19 @@ pub mod wasm_net {
                     "task_inspect" => check_seg(&target_id)
                         .map(|()| (HttpMethod::Get, client_transport::routes::route_task(&target_id), None, "task_detail"))
                         .map_err(|e| e.to_owned()),
-                    "task_approval_decide" => check_seg(&target_id)
-                        .map(|()| (
-                            HttpMethod::Post,
-                            client_transport::routes::route_approval_decision(&target_id),
-                            payload_json.or_else(|| Some("{}".to_owned())),
-                            "refresh_console",
-                        ))
-                        .map_err(|e| e.to_owned()),
+                    "task_approval_decide" => {
+                        check_seg(&target_id).map_err(|e| e.to_owned()).and_then(|()| {
+                            let body = payload_json.ok_or_else(|| {
+                                "Protocol error (task_approval_decide): missing ApprovalDecisionCommandV1 payload".to_owned()
+                            })?;
+                            Ok((
+                                HttpMethod::Post,
+                                client_transport::routes::route_approval_decision(&target_id),
+                                Some(body),
+                                "refresh_console",
+                            ))
+                        })
+                    }
                     // Console: Memory & Policy
                     "memory_reindex" => Ok((
                         HttpMethod::Post,
@@ -5479,24 +5621,35 @@ pub mod wasm_net {
                             .map_err(|e| e.to_owned())
                     }
                     // Console: Automation & Notifications
-                    "campaign_pause" | "campaign_resume" | "campaign_cancel" => {
-                        let sub_act = action.trim_start_matches("campaign_");
-                        check_seg(&target_id)
-                            .map(|()| (
-                                HttpMethod::Post,
-                                client_transport::routes::route_campaign_action(&target_id, sub_act),
-                                Some("{}".to_owned()),
-                                "refresh_console",
-                            ))
-                            .map_err(|e| e.to_owned())
+                    "campaign_pause" | "campaign_resume" | "campaign_stop" | "campaign_cancel" => {
+                        let sub_act = match action.as_str() {
+                            "campaign_cancel" | "campaign_stop" => "stop",
+                            other => other.trim_start_matches("campaign_"),
+                        };
+                        check_seg(&target_id).map_err(|e| e.to_owned()).and_then(|()| {
+                            crate::workspace_contracts::build_campaign_control_request(1)
+                                .map(|v| (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_campaign_action(&target_id, sub_act),
+                                    Some(v.to_string()),
+                                    "refresh_console",
+                                ))
+                                .map_err(|e| e.to_string())
+                        })
                     }
                     "notify_consent" | "notify_optout" => {
-                        let suffix = if action == "notify_consent" { "consent" } else { "opt-out" };
+                        let is_consent = action == "notify_consent";
+                        let suffix = if is_consent { "consent" } else { "opt-out" };
+                        let body = if is_consent {
+                            crate::workspace_contracts::build_notify_consent_request(true).to_string()
+                        } else {
+                            "{}".to_owned()
+                        };
                         check_seg(&target_id)
                             .map(|()| (
                                 HttpMethod::Post,
                                 format!("{}/{target_id}/{suffix}", client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS),
-                                Some("{}".to_owned()),
+                                Some(body),
                                 "refresh_console",
                             ))
                             .map_err(|e| e.to_owned())
@@ -5522,19 +5675,27 @@ pub mod wasm_net {
                         } else {
                             action.trim_start_matches("device_")
                         };
-                        let body = if action == "device_consent" {
-                            serde_json::json!({ "granted": true, "scope": "control" }).to_string()
+                        let body_res: Result<String, String> = if action == "device_consent" {
+                            crate::workspace_contracts::build_device_consent_request(
+                                "desktop_input",
+                                true,
+                                serde_json::json!({ "scope": "control" }),
+                            )
+                            .map(|v| v.to_string())
+                            .map_err(|e| e.to_string())
                         } else {
-                            "{}".to_owned()
+                            Ok("{}".to_owned())
                         };
-                        check_seg(&target_id)
-                            .map(|()| (
-                                HttpMethod::Post,
-                                client_transport::routes::route_device_action(&target_id, suffix),
-                                Some(body),
-                                "refresh_console",
-                            ))
-                            .map_err(|e| e.to_owned())
+                        body_res.and_then(|body| {
+                            check_seg(&target_id)
+                                .map(|()| (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_device_action(&target_id, suffix),
+                                    Some(body),
+                                    "refresh_console",
+                                ))
+                                .map_err(|e| e.to_owned())
+                        })
                     }
                     // Console: Extraction
                     "extraction_run" | "extraction_revoke" => {
@@ -5569,19 +5730,30 @@ pub mod wasm_net {
                     "connector_review" | "connector_activate" | "connector_publish"
                     | "connector_enable" | "connector_disable" | "connector_test"
                     | "connector_oauth_start" | "connector_revoke" => {
-                        let suffix = if action == "connector_oauth_start" {
+                        let is_oauth = action == "connector_oauth_start";
+                        let suffix = if is_oauth {
                             "oauth/start"
                         } else {
                             action.trim_start_matches("connector_")
                         };
-                        check_seg(&target_id)
-                            .map(|()| (
-                                HttpMethod::Post,
-                                format!("{}/{target_id}/{suffix}", client_transport::routes::ROUTE_CONNECTORS),
-                                Some("{}".to_owned()),
-                                "refresh_console",
-                            ))
-                            .map_err(|e| e.to_owned())
+                        let body_res: Result<String, String> = if is_oauth {
+                            let cb = format!("{origin}/v1/connectors/providers/{target_id}/oauth/callback");
+                            crate::workspace_contracts::build_connector_oauth_start_request(&cb)
+                                .map(|v| v.to_string())
+                                .map_err(|e| e.to_string())
+                        } else {
+                            Ok("{}".to_owned())
+                        };
+                        body_res.and_then(|body| {
+                            check_seg(&target_id)
+                                .map(|()| (
+                                    HttpMethod::Post,
+                                    format!("{}/{target_id}/{suffix}", client_transport::routes::ROUTE_CONNECTORS),
+                                    Some(body),
+                                    "refresh_console",
+                                ))
+                                .map_err(|e| e.to_owned())
+                        })
                     }
                     // Console: Intelligence
                     "intelligence_override" => check_seg(&target_id)
@@ -5594,20 +5766,32 @@ pub mod wasm_net {
                         .map_err(|e| e.to_owned()),
                     // Console: Events & Webhooks
                     "event_dry_run" | "event_pause" | "event_resume" | "event_rotate_secret" => {
+                        let is_dry_run = action == "event_dry_run";
                         let suffix = match action.as_str() {
                             "event_dry_run" => "dry-run",
                             "event_rotate_secret" => "rotate-secret",
                             "event_pause" => "pause",
                             _ => "resume",
                         };
-                        check_seg(&target_id)
-                            .map(|()| (
-                                HttpMethod::Post,
-                                client_transport::routes::route_event_subscription_action(&target_id, suffix),
-                                Some("{}".to_owned()),
-                                "refresh_console",
-                            ))
-                            .map_err(|e| e.to_owned())
+                        let body_res: Result<String, String> = if is_dry_run {
+                            crate::workspace_contracts::build_event_dry_run_request(
+                                serde_json::json!({ "source": "console", "event": "dry_run" }),
+                            )
+                            .map(|v| v.to_string())
+                            .map_err(|e| e.to_string())
+                        } else {
+                            Ok("{}".to_owned())
+                        };
+                        body_res.and_then(|body| {
+                            check_seg(&target_id)
+                                .map(|()| (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_event_subscription_action(&target_id, suffix),
+                                    Some(body),
+                                    "refresh_console",
+                                ))
+                                .map_err(|e| e.to_owned())
+                        })
                     }
                     "event_delete" => check_seg(&target_id)
                         .map(|()| (
@@ -5963,7 +6147,7 @@ pub mod wasm_net {
                 req_gen = c.state.workspace.active_request_generation;
                 c.state.workspace.error_banner = None;
             });
-            let logical_id = format!("form:{label}:{route}:{epoch}:{req_gen}:{}", body_json.len());
+            let logical_id = format!("form:{label}:{route}:{epoch}:{req_gen}:{}", fnv1a_hex(body_json.as_bytes()));
             let (scoped_op, idem_key) = match ws_idem_begin(&logical_id) {
                 Ok(pair) => pair,
                 Err(_) => {

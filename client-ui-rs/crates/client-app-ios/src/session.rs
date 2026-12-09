@@ -3053,9 +3053,8 @@ impl IosSession {
     /// match the current session so a delayed ACK from an older generation or previous session
     /// cannot erase a newer purge request.
     pub fn ack_security_effects(&mut self, ack: &IosSecurityEffectsAck) -> IosSecurityEffectsBatch {
-        if let Some(ref ack_sid) = ack.session_instance_id
-            && ack_sid != &self.session_instance_id.as_u64().to_string()
-        {
+        let expected_sid = self.session_instance_id.as_u64().to_string();
+        if ack.session_instance_id.as_deref() != Some(expected_sid.as_str()) {
             return self.pending_security_effects();
         }
         if self.security_effects_generation > 0

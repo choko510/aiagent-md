@@ -3021,11 +3021,10 @@ mod wasm_entry {
         if let Some(action) = btn.get_attribute("data-console-task-action")
             && let Some(task_id) = btn.get_attribute("data-task-id")
         {
-            let t = now_ms();
             wasm_net::spawn_console_task_action(
                 task_id,
                 action,
-                format!("console-task-{t}"),
+                String::new(),
                 with_controller,
                 patch_dom,
             );
@@ -3104,25 +3103,26 @@ mod wasm_entry {
                 .get_attribute("data-extra")
                 .or_else(|| btn.get_attribute("data-approval-id"));
             let payload_json = if action == "task_approval_decide" {
-                let decision = extra.as_deref().unwrap_or("deny");
+                let decision = extra.as_deref().unwrap_or("REJECTED");
                 let sha = btn.get_attribute("data-sha").unwrap_or_default();
                 let rec_ver = btn
                     .get_attribute("data-rec-ver")
                     .and_then(|v| v.parse::<i64>().ok())
                     .unwrap_or(1);
-                let goal_rev = btn
-                    .get_attribute("data-goal-rev")
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(1);
-                Some(
-                    serde_json::json!({
-                        "decision": decision,
-                        "request_sha256": sha,
-                        "expected_record_version": rec_ver,
-                        "expected_goal_revision": goal_rev,
-                    })
-                    .to_string(),
-                )
+                match crate::workspace_contracts::build_approval_decision_request(
+                    decision,
+                    rec_ver,
+                    if sha.trim().is_empty() { None } else { Some(sha.as_str()) },
+                ) {
+                    Ok(v) => Some(v.to_string()),
+                    Err(err) => {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                        });
+                        patch_dom();
+                        return;
+                    }
+                }
             } else {
                 None
             };
@@ -3378,20 +3378,29 @@ mod wasm_entry {
                 let git_ref = read_input(&doc, "v8-skill-github-ref");
                 clear_input(&doc, "v8-skill-github-url");
                 clear_input(&doc, "v8-skill-github-ref");
-                if !url.is_empty() {
-                    let locator = if git_ref.is_empty() { url } else { format!("{url}@{git_ref}") };
-                    let body = serde_json::json!({
-                        "sourceKind": "github",
-                        "locator": locator
-                    }).to_string();
-                    wasm_net::spawn_workspace_json_post(
-                        "github".to_owned(),
-                        "/v1/extensions/skills/ingest-source".to_owned(),
-                        body,
-                        "skill_job",
-                        with_controller,
-                        patch_dom,
-                    );
+                let locator = if git_ref.is_empty() { url } else { format!("{url}@{git_ref}") };
+                match crate::workspace_contracts::build_skill_ingest_source_request(
+                    "github",
+                    &locator,
+                    None,
+                    None,
+                ) {
+                    Ok(body_val) => {
+                        wasm_net::spawn_workspace_json_post(
+                            "github".to_owned(),
+                            "/v1/extensions/skills/ingest-source".to_owned(),
+                            body_val.to_string(),
+                            "skill_job",
+                            with_controller,
+                            patch_dom,
+                        );
+                    }
+                    Err(err) => {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                        });
+                        patch_dom();
+                    }
                 }
             }
             return;
@@ -3402,14 +3411,18 @@ mod wasm_entry {
                 let owner = read_input(&doc, "v8-skill-clawhub-owner");
                 let slug = read_input(&doc, "v8-skill-clawhub-slug");
                 let ver = read_input(&doc, "v8-skill-clawhub-ver");
-                let _ = ver;
                 match crate::workspace_contracts::build_skill_ingest_source_request(
                     "clawhub",
                     &slug,
                     Some(&owner),
                     Some(&slug),
                 ) {
-                    Ok(body_val) => {
+                    Ok(mut body_val) => {
+                        if !ver.trim().is_empty()
+                            && let Some(obj) = body_val.as_object_mut()
+                        {
+                            obj.insert("version".to_owned(), serde_json::Value::String(ver.trim().to_owned()));
+                        }
                         clear_input(&doc, "v8-skill-clawhub-owner");
                         clear_input(&doc, "v8-skill-clawhub-slug");
                         clear_input(&doc, "v8-skill-clawhub-ver");
@@ -3455,16 +3468,23 @@ mod wasm_entry {
             ev.prevent_default();
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 let url = read_input(&doc, "v8-mcp-discover-url");
-                if !url.is_empty() {
-                    let body = serde_json::json!({ "endpointUrl": url }).to_string();
-                    wasm_net::spawn_workspace_json_post(
-                        "mcp_discover".to_owned(),
-                        "/v1/mcp/providers/discover".to_owned(),
-                        body,
-                        "mcp_discover",
-                        with_controller,
-                        patch_dom,
-                    );
+                match crate::workspace_contracts::build_mcp_discover_request(&url) {
+                    Ok(body_val) => {
+                        wasm_net::spawn_workspace_json_post(
+                            "mcp_discover".to_owned(),
+                            "/v1/mcp/providers/discover".to_owned(),
+                            body_val.to_string(),
+                            "mcp_discover",
+                            with_controller,
+                            patch_dom,
+                        );
+                    }
+                    Err(err) => {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                        });
+                        patch_dom();
+                    }
                 }
             }
             return;
@@ -3577,11 +3597,13 @@ mod wasm_entry {
                             .map(|t| t.goal_revision.max(1))
                             .unwrap_or(1)
                     });
-                    let body = serde_json::json!({
-                        "schemaVersion": "1.0",
-                        "goal": msg,
-                        "expectedGoalRevision": expected_rev
-                    }).to_string();
+                    let Ok(body_val) = crate::workspace_contracts::build_task_steer_request(
+                        &msg,
+                        expected_rev,
+                    ) else {
+                        return;
+                    };
+                    let body = body_val.to_string();
                     wasm_net::spawn_workspace_json_post(
                         "task_steer".to_owned(),
                         client_transport::routes::route_task_steer(&tid),
@@ -3734,18 +3756,14 @@ mod wasm_entry {
                 clear_input(&doc, "v8-artifact-title");
                 clear_input(&doc, "v8-artifact-prompt");
                 if !title.is_empty() && !prompt.is_empty() {
-                    let fmt = match kind.as_str() {
-                        "html" | "pdf" | "docx" | "xlsx" | "pptx" | "svg" | "png" => kind.as_str(),
-                        _ => "html",
+                    let Ok(body_val) = crate::workspace_contracts::build_artifact_generate_request(
+                        &kind,
+                        &title,
+                        &prompt,
+                    ) else {
+                        return;
                     };
-                    let body = serde_json::json!({
-                        "format": fmt,
-                        "fileName": format!("{title}.{fmt}"),
-                        "plan": {
-                            "title": title,
-                            "sections": [{ "heading": title, "body": prompt }]
-                        }
-                    }).to_string();
+                    let body = body_val.to_string();
                     wasm_net::spawn_workspace_json_post(
                         "artifact_generate".to_owned(),
                         client_transport::routes::ROUTE_ARTIFACTS_GENERATED.to_owned(),

@@ -275,8 +275,10 @@ pub fn parse_skill_ingest_response(
         .map(str::to_owned);
 
     let job_id = v
-        .pointer("/receipt/receiptId")
+        .pointer("/job/id")
         .and_then(Value::as_str)
+        .or_else(|| v.pointer("/receipt/id").and_then(Value::as_str))
+        .or_else(|| v.pointer("/receipt/receiptId").and_then(Value::as_str))
         .or_else(|| v.get("jobId").and_then(Value::as_str))
         .or_else(|| v.get("id").and_then(Value::as_str))
         .map(str::trim)
@@ -285,7 +287,7 @@ pub fn parse_skill_ingest_response(
         .or_else(|| stage_id.clone())
         .ok_or(ContractError::MissingRequiredField {
             operation: op,
-            field: "receipt.result.release.id",
+            field: "job.id",
         })?;
 
     let content_digest = release
@@ -296,9 +298,10 @@ pub fn parse_skill_ingest_response(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let status = release
-        .and_then(|r| r.get("state"))
+    let status = v
+        .pointer("/job/status")
         .and_then(Value::as_str)
+        .or_else(|| release.and_then(|r| r.get("state")).and_then(Value::as_str))
         .or_else(|| v.pointer("/receipt/status").and_then(Value::as_str))
         .or_else(|| v.get("status").and_then(Value::as_str))
         .map(str::trim)
@@ -435,7 +438,7 @@ pub fn parse_skill_installations_response(
                 .get("version")
                 .or_else(|| item.get("policyRevision"))
                 .and_then(Value::as_str)
-                .unwrap_or("1.0.0")
+                .unwrap_or("")
                 .to_owned(),
             enabled,
             status,
@@ -482,7 +485,7 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             field: "releases",
         })?;
     let mut out = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
+    for item in arr {
         let release_id = item
             .get("id")
             .or_else(|| item.get("releaseId"))
@@ -498,17 +501,13 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             .pointer("/manifest/version")
             .and_then(Value::as_str)
             .or_else(|| item.get("version").and_then(Value::as_str))
-            .unwrap_or(if release_id.is_empty() {
-                "unknown"
-            } else {
-                release_id.as_str()
-            })
+            .unwrap_or("")
             .to_owned();
         let status = item
             .get("state")
             .or_else(|| item.get("status"))
             .and_then(Value::as_str)
-            .unwrap_or("staged")
+            .unwrap_or("")
             .to_owned();
         let installed_at = item
             .get("createdAt")
@@ -525,7 +524,7 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             active: item
                 .get("active")
                 .and_then(Value::as_bool)
-                .unwrap_or(idx == 0),
+                .unwrap_or(false),
         });
     }
     Ok(out)
@@ -693,19 +692,29 @@ pub fn build_mcp_pin_request(
             reason: "at least one tool schema is required to pin".to_owned(),
         });
     }
+    let mut normalized_tools: Vec<Value> = Vec::with_capacity(arr.len());
     for tool in arr {
-        if tool.get("name").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
-            return Err(ContractError::InvalidContractValue {
+        let name = tool
+            .get("name")
+            .or_else(|| tool.get("sourceName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ContractError::InvalidContractValue {
                 operation: op,
                 field: "tools",
-                reason: "every tool schema must include a non-empty 'name'".to_owned(),
-            });
-        }
+                reason: "every tool schema must include a non-empty 'name' or 'sourceName'".to_owned(),
+            })?;
+        let mut obj = tool.as_object().cloned().unwrap_or_default();
+        obj.insert("name".to_owned(), Value::String(name.to_owned()));
+        obj.entry("inputSchema".to_owned())
+            .or_insert_with(|| json!({ "type": "object", "properties": {} }));
+        normalized_tools.push(Value::Object(obj));
     }
     Ok(json!({
         "expectedRecordVersion": rev,
         "expectedSchemaDigest": schema,
-        "tools": arr,
+        "tools": normalized_tools,
     }))
 }
 
@@ -748,10 +757,20 @@ pub fn build_mcp_upgrade_request(
         })?;
         if let Some(arr) = parsed.as_array() {
             for item in arr {
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                if let Some(name) = item
+                    .get("name")
+                    .or_else(|| item.get("sourceName"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     allowed_tools.push(name.to_owned());
+                    let mut obj = item.as_object().cloned().unwrap_or_default();
+                    obj.insert("name".to_owned(), Value::String(name.to_owned()));
+                    obj.entry("inputSchema".to_owned())
+                        .or_insert_with(|| json!({ "type": "object", "properties": {} }));
+                    tool_schemas.push(Value::Object(obj));
                 }
-                tool_schemas.push(item.clone());
             }
         }
     }
@@ -1117,7 +1136,12 @@ pub fn parse_multimodal_answer_response(
     let status = v
         .get("status")
         .and_then(Value::as_str)
-        .unwrap_or("GROUNDED")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ContractError::MissingRequiredField {
+            operation: op,
+            field: "status",
+        })?
         .to_owned();
     let mut citations = Vec::new();
     if let Some(arr) = v.get("citations").and_then(Value::as_array) {
@@ -1125,17 +1149,22 @@ pub fn parse_multimodal_answer_response(
             let chunk_id = c
                 .get("chunkId")
                 .or_else(|| c.get("anchor"))
+                .or_else(|| c.get("fieldKey"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let quote = c
                 .get("quote")
                 .or_else(|| c.get("excerpt"))
+                .or_else(|| c.get("rawText"))
+                .or_else(|| c.get("normalized"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if !chunk_id.is_empty() && !quote.is_empty() {
                 citations.push(format!("[{chunk_id}] {quote}"));
             } else if !chunk_id.is_empty() {
                 citations.push(format!("[{chunk_id}]"));
+            } else if !quote.is_empty() {
+                citations.push(quote.to_owned());
             } else if let Some(s) = c.as_str().filter(|s| !s.is_empty()) {
                 citations.push(s.to_owned());
             }
@@ -1171,6 +1200,168 @@ pub fn build_multimodal_handoff_task_request(
         map.insert("model".to_owned(), Value::String(m.to_owned()));
     }
     Ok(Value::Object(map))
+}
+
+/// Builds `POST /v1/campaigns/{id}/{action}` payload (`expectedControlVersion`).
+pub fn build_campaign_control_request(expected_control_version: i64) -> Result<Value, ContractError> {
+    let rev = require_positive_revision(
+        "campaign_control",
+        "expectedControlVersion",
+        expected_control_version,
+    )?;
+    Ok(json!({ "expectedControlVersion": rev }))
+}
+
+/// Builds `POST /v1/notifications/bindings/{id}/consent` payload (`granted`).
+pub fn build_notify_consent_request(granted: bool) -> Value {
+    json!({ "granted": granted })
+}
+
+/// Builds `POST /v1/events/subscriptions/{id}/dry-run` payload (`payload` dict).
+pub fn build_event_dry_run_request(payload: Value) -> Result<Value, ContractError> {
+    if !payload.is_object() {
+        return Err(ContractError::InvalidContractValue {
+            operation: "event_dry_run",
+            field: "payload",
+            reason: "payload must be a JSON object".to_owned(),
+        });
+    }
+    Ok(json!({ "payload": payload }))
+}
+
+/// Builds `POST /v1/tasks/{id}/approvals/{approvalId}/decision` (`ApprovalDecisionCommandV1`).
+/// Builds `POST /v1/tasks/{taskId}/steer` payload (`TaskSteerCommandV1`).
+/// Builds `POST /v1/artifacts/generated` payload (`GenerationRequestV1`) with strict per-format plan.
+pub fn build_artifact_generate_request(
+    format: &str,
+    title: &str,
+    prompt: &str,
+) -> Result<Value, ContractError> {
+    let op = "artifact_generate";
+    let t = require_non_empty(op, "title", title)?;
+    let p = require_non_empty(op, "prompt", prompt)?;
+    let fmt = match format.trim().to_ascii_lowercase().as_str() {
+        "html" | "pdf" | "docx" | "xlsx" | "pptx" | "svg" | "png" => format.trim().to_ascii_lowercase(),
+        other => {
+            return Err(ContractError::InvalidContractValue {
+                operation: op,
+                field: "format",
+                reason: format!("unsupported artifact format '{other}'"),
+            });
+        }
+    };
+    let plan = match fmt.as_str() {
+        "html" => json!({
+            "format": "html",
+            "title": t,
+            "sections": [{ "heading": t, "paragraphs": [p] }],
+        }),
+        "pdf" => json!({
+            "format": "pdf",
+            "title": t,
+            "blocks": [{ "kind": "paragraph", "text": p }],
+        }),
+        "docx" => json!({
+            "format": "docx",
+            "title": t,
+            "blocks": [{ "kind": "paragraph", "text": p }],
+        }),
+        "pptx" => json!({
+            "format": "pptx",
+            "title": t,
+            "slides": [{ "layout": "title_content", "title": t, "bullets": [p] }],
+        }),
+        "xlsx" => json!({
+            "format": "xlsx",
+            "title": t,
+            "sheets": [{ "name": "Summary", "rows": [[t, p]] }],
+        }),
+        "svg" | "png" => json!({
+            "format": fmt,
+            "title": t,
+            "categories": [t],
+            "series": [{ "name": "Value", "values": [1.0] }],
+        }),
+        _ => unreachable!(),
+    };
+    Ok(json!({
+        "format": fmt,
+        "fileName": format!("{t}.{fmt}"),
+        "plan": plan,
+    }))
+}
+
+pub fn build_task_steer_request(
+    goal: &str,
+    expected_goal_revision: i64,
+) -> Result<Value, ContractError> {
+    let op = "task_steer";
+    let g = require_non_empty(op, "goal", goal)?;
+    let rev = require_positive_revision(op, "expectedGoalRevision", expected_goal_revision)?;
+    Ok(json!({
+        "schemaVersion": "1.0",
+        "goal": g,
+        "expectedGoalRevision": rev.to_string(),
+    }))
+}
+
+pub fn build_approval_decision_request(
+    decision: &str,
+    expected_record_version: i64,
+    request_sha256: Option<&str>,
+) -> Result<Value, ContractError> {
+    let op = "task_approval_decide";
+    let rev = require_positive_revision(op, "expectedRecordVersion", expected_record_version)?;
+    let norm = match decision.trim().to_ascii_uppercase().as_str() {
+        "APPROVE" | "APPROVED" => "APPROVED",
+        "DENY" | "REJECT" | "REJECTED" => "REJECTED",
+        other => {
+            return Err(ContractError::InvalidContractValue {
+                operation: op,
+                field: "decision",
+                reason: format!("unsupported decision '{other}'"),
+            });
+        }
+    };
+    let mut obj = json!({
+        "schemaVersion": "1.0",
+        "decision": norm,
+        "expectedRecordVersion": rev.to_string(),
+    });
+    if let Some(sha) = request_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.as_object_mut()
+            .expect("json object")
+            .insert("requestSha256".to_owned(), Value::String(sha.to_owned()));
+    }
+    Ok(obj)
+}
+
+/// Builds `POST /v1/devices/{id}/consents` (`ConsentUpdateRequest`, `extra="forbid"`).
+pub fn build_device_consent_request(
+    capability_kind: &str,
+    granted: bool,
+    target_scope: Value,
+) -> Result<Value, ContractError> {
+    let op = "device_consent";
+    let cap = require_non_empty(op, "capabilityKind", capability_kind)?;
+    if !target_scope.is_object() {
+        return Err(ContractError::InvalidContractValue {
+            operation: op,
+            field: "targetScope",
+            reason: "targetScope must be a JSON object".to_owned(),
+        });
+    }
+    Ok(json!({
+        "capabilityKind": cap,
+        "granted": granted,
+        "targetScope": target_scope,
+    }))
+}
+
+/// Builds `POST /v1/connectors/providers/{id}/oauth/start` payload (`redirectUri`).
+pub fn build_connector_oauth_start_request(redirect_uri: &str) -> Result<Value, ContractError> {
+    let uri = require_non_empty("connector_oauth_start", "redirectUri", redirect_uri)?;
+    Ok(json!({ "redirectUri": uri }))
 }
 
 #[cfg(test)]
@@ -1334,5 +1525,71 @@ mod tests {
             .expect("valid handoff");
         assert_eq!(handoff["schemaVersion"], "1.0");
         assert!(handoff.get("artifact_ids").is_none());
+    }
+
+    #[test]
+    fn r11_emit_contract_samples_for_cross_lang_parity() {
+        let samples = vec![
+            ("skill_ingest_github", build_skill_ingest_source_request("github", "https://github.com/org/repo", None, None).unwrap()),
+            ("skill_ingest_clawhub", build_skill_ingest_source_request("clawhub", "", Some("alice"), Some("demo-skill")).unwrap()),
+            ("skill_approval", build_skill_approval_request("install", "rel-1", SAMPLE_SHA, None, None, None).unwrap()),
+            ("skill_install", build_skill_install_request(SAMPLE_SHA, "apr-1").unwrap()),
+            ("skill_enable", build_skill_enable_request(1, SAMPLE_SHA, "apr-2").unwrap()),
+            ("skill_disable", build_skill_revision_request(2).unwrap()),
+            ("skill_update", build_skill_update_or_rollback_request("rel-2", 2, SAMPLE_SHA, "apr-3").unwrap()),
+            ("mcp_discover", build_mcp_discover_request("https://mcp.example.test/rpc").unwrap()),
+            (
+                "mcp_register",
+                build_mcp_register_request(
+                    "demo-mcp",
+                    "Demo MCP",
+                    "https://mcp.example.test/rpc",
+                    "1.0.0",
+                    Some("none"),
+                    Some(r#"[{"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}]"#),
+                )
+                .unwrap(),
+            ),
+            ("mcp_approve", build_mcp_approve_or_enable_request(1, SAMPLE_SHA, SAMPLE_SHA_2).unwrap()),
+            (
+                "mcp_pin",
+                build_mcp_pin_request(
+                    2,
+                    SAMPLE_SHA_2,
+                    r#"[{"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}]"#,
+                )
+                .unwrap(),
+            ),
+            ("mcp_disable", build_mcp_disable_request(3).unwrap()),
+            (
+                "mcp_upgrade",
+                build_mcp_upgrade_request(
+                    4,
+                    "https://mcp.example.test/rpc",
+                    "1.1.0",
+                    Some(r#"[{"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}]"#),
+                )
+                .unwrap(),
+            ),
+            (
+                "mm_handoff",
+                build_multimodal_handoff_task_request("Analyze multimodal artifact art-1", Some("default"), None).unwrap(),
+            ),
+            (
+                "approval_decision",
+                build_approval_decision_request("APPROVED", 1, Some(SAMPLE_SHA)).unwrap(),
+            ),
+            (
+                "task_steer",
+                build_task_steer_request("R11 steer verification", 1).unwrap(),
+            ),
+            (
+                "artifact_html",
+                build_artifact_generate_request("html", "R11 Artifact Report", "Generate summary").unwrap(),
+            ),
+        ];
+        for (name, val) in samples {
+            println!("R11_CONTRACT_SAMPLE:{name}={}", val);
+        }
     }
 }

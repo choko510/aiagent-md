@@ -171,6 +171,10 @@ pub struct MarketplaceCatalogItem {
     pub source: String,
     pub version: String,
     pub summary: String,
+    #[serde(default)]
+    pub owner_handle: String,
+    #[serde(default)]
+    pub slug: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1131,7 +1131,8 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                             .unwrap_or("")
                             .to_owned(),
                         created_at: v
-                            .get("created_at")
+                            .get("createdAt")
+                            .or_else(|| v.get("created_at"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
                             .to_owned(),
@@ -1145,7 +1146,8 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                 .take(100)
                 .filter_map(|v| {
                     let id = v
-                        .get("artifact_id")
+                        .get("artifactId")
+                        .or_else(|| v.get("artifact_id"))
                         .or_else(|| v.get("id"))
                         .and_then(|x| x.as_str())?
                         .to_owned();
@@ -1153,6 +1155,7 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                         id: id.clone(),
                         title: v
                             .get("title")
+                            .or_else(|| v.get("fileName"))
                             .or_else(|| v.get("filename"))
                             .and_then(|x| x.as_str())
                             .unwrap_or(&id)

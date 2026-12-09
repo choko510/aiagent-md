@@ -830,8 +830,8 @@ final class RustSessionBridge: ObservableObject {
             ackDict["purged_kv_prefixes"] = prefixes
         }
         if urlsOverflowed || !urls.isEmpty {
-            // Notify WKWebView host on MainActor to revoke blob/object URLs deterministically.
-            Task { @MainActor in
+            // Notify WKWebView host synchronously on MainActor BEFORE acknowledging to Rust.
+            let postRevoke = {
                 NotificationCenter.default.post(
                     name: Notification.Name("AiAgentRevokeObjectUrls"),
                     object: nil,
@@ -840,6 +840,11 @@ final class RustSessionBridge: ObservableObject {
                         "overflowed": urlsOverflowed,
                     ]
                 )
+            }
+            if Thread.isMainThread {
+                postRevoke()
+            } else {
+                DispatchQueue.main.sync(execute: postRevoke)
             }
             if urlsOverflowed {
                 ackDict["acknowledged_url_overflow"] = true
