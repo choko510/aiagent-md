@@ -1,3 +1,0 @@
-target/
-**/*.log
-bench_out*.json

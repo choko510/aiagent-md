@@ -577,6 +577,11 @@ def _compute_next_watch_iso(row: dict[str, Any], s: Scope, eval_now: datetime) -
     return nxt.isoformat().replace("+00:00", "Z") if nxt else None
 
 
+def _validate_dispatch_profile(*, dispatch_task: bool, profile: str) -> None:
+    if dispatch_task and profile not in commands.DEFAULT_MODELS:
+        raise UiSpacesError("UNKNOWN_PROFILE", 422)
+
+
 class UiSpacesStore(Protocol):
     def list_chats(self, s: Scope, *, q: str | None = None, include_archived: bool = False) -> list[dict[str, Any]]: ...
     def create_chat(
@@ -1609,8 +1614,7 @@ class PostgresUiSpacesStore:
         selected_model: str | None = None,
         request_hash: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        if dispatch_task and profile not in commands.DEFAULT_MODELS:
-            raise UiSpacesError("UNKNOWN_PROFILE", 422)
+        _validate_dispatch_profile(dispatch_task=dispatch_task, profile=profile)
         eff_hash = request_hash or _canonical_message_request_sha256(
             thread_id=thread_id,
             role=role,
@@ -3438,6 +3442,7 @@ class InMemoryUiSpacesStore:
         selected_model: str | None = None,
         request_hash: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        _validate_dispatch_profile(dispatch_task=dispatch_task, profile=profile)
         eff_hash = request_hash or _canonical_message_request_sha256(
             thread_id=thread_id,
             role=role,

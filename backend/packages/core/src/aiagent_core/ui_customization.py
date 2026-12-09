@@ -1792,6 +1792,32 @@ def _check_not_revoked_or_quarantined(status: str) -> None:
         raise UiCustomizationError("RELEASE_QUARANTINED", 409)
 
 
+
+
+def _validate_activation_preconditions(
+    rel: Mapping[str, Any],
+    *,
+    expected_sha256: str | None = None,
+) -> None:
+    """Shared activation guard for both InMemory and PostgreSQL customization stores."""
+    _check_not_revoked_or_quarantined(str(rel["status"]))
+    if rel["status"] not in ("INSTALLED_DISABLED", "DISABLED", "ACTIVE"):
+        raise UiCustomizationError("RELEASE_NOT_INSTALLED", 409, {"status": rel["status"]})
+
+    artifact = dict(rel["artifact_json"] or {})
+    verify_artifact_sha256(artifact, expected_sha256, stored_sha256=rel.get("artifact_sha256"))
+    _validate_release_artifact_by_kind(str(rel["package_kind"]), artifact)
+
+    req_set = {str(x) for x in (rel.get("requested_capabilities_json") or [])}
+    app_set = {str(x) for x in (rel.get("approved_capabilities_json") or [])}
+    if not req_set.issubset(app_set) or req_set != app_set:
+        raise UiCustomizationError(
+            "CAPABILITY_REAPPROVAL_REQUIRED",
+            409,
+            {"requestedCapabilities": sorted(req_set), "approvedCapabilities": sorted(app_set)},
+        )
+
+
 class UiCustomizationStore(Protocol):
     def get_state(self, s: Scope) -> dict[str, Any]: ...
     def list_releases(
@@ -2134,25 +2160,7 @@ class InMemoryUiCustomizationStore:
         expected_sha256: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         rel = self._get_release(s, release_id)
-        _check_not_revoked_or_quarantined(rel["status"])
-        if rel["status"] not in ("INSTALLED_DISABLED", "DISABLED", "ACTIVE"):
-            raise UiCustomizationError("RELEASE_NOT_INSTALLED", 409, {"status": rel["status"]})
-
-        verify_artifact_sha256(
-            rel["artifact_json"],
-            expected_sha256,
-            stored_sha256=rel["artifact_sha256"],
-        )
-        _validate_release_artifact_by_kind(rel["package_kind"], rel["artifact_json"])
-
-        req_set = {str(c) for c in rel["requested_capabilities_json"]}
-        app_set = {str(c) for c in rel["approved_capabilities_json"]}
-        if not req_set.issubset(app_set) or req_set != app_set:
-            raise UiCustomizationError(
-                "CAPABILITY_REAPPROVAL_REQUIRED",
-                409,
-                {"requestedCapabilities": sorted(req_set), "approvedCapabilities": sorted(app_set)},
-            )
+        _validate_activation_preconditions(rel, expected_sha256=expected_sha256)
 
         now = _now_utc()
         slot = self._ensure_install(s, rel["package_kind"])
@@ -2701,22 +2709,7 @@ class PostgresUiCustomizationStore:
         with self._begin_owner_tx(s) as c:
             self._set_owner(c, s)
             rel = self._get_release_row(c, s, release_id, for_update=True)
-            _check_not_revoked_or_quarantined(str(rel["status"]))
-            if rel["status"] not in ("INSTALLED_DISABLED", "DISABLED", "ACTIVE"):
-                raise UiCustomizationError("RELEASE_NOT_INSTALLED", 409, {"status": rel["status"]})
-
-            artifact = dict(rel["artifact_json"] or {})
-            verify_artifact_sha256(artifact, expected_sha256, stored_sha256=rel.get("artifact_sha256"))
-            _validate_release_artifact_by_kind(str(rel["package_kind"]), artifact)
-
-            req_set = {str(x) for x in (rel.get("requested_capabilities_json") or [])}
-            app_set = {str(x) for x in (rel.get("approved_capabilities_json") or [])}
-            if not req_set.issubset(app_set) or req_set != app_set:
-                raise UiCustomizationError(
-                    "CAPABILITY_REAPPROVAL_REQUIRED",
-                    409,
-                    {"requestedCapabilities": sorted(req_set), "approvedCapabilities": sorted(app_set)},
-                )
+            _validate_activation_preconditions(rel, expected_sha256=expected_sha256)
 
             kind = str(rel["package_kind"])
             slot = self._ensure_install_row(c, s, kind)
