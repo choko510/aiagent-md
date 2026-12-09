@@ -465,6 +465,7 @@ impl WebAppController {
         self.watches.clear();
         self.watch_error = None;
         self.watch_busy_ids.clear();
+        self.state.workspace.purge_for_session_change();
         urls
     }
 
@@ -2474,6 +2475,9 @@ mod wasm_entry {
 
         let id = btn.id();
         if id == "btn-logout" {
+            PENDING_SKILL_ZIP.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
             wasm_net::spawn_logout_and_purge(with_controller, patch_dom);
             return;
         }
@@ -3043,17 +3047,32 @@ mod wasm_entry {
             return;
         }
         if btn.get_attribute("data-ws-confirm-execute").is_some() {
-            let pending = CONTROLLER.with(|c| c.borrow_mut().state.workspace.pending_confirmation.take());
+            let verified_conf = CONTROLLER.with(|c| {
+                let mut ctrl = c.borrow_mut();
+                let conf = ctrl.state.workspace.pending_confirmation.take()?;
+                let cur_epoch = ctrl.state.session.scope.session_epoch;
+                let cur_gen = ctrl.state.workspace.active_request_generation;
+                let Some(ref intent) = conf.intent else {
+                    ctrl.state.workspace.error_banner =
+                        Some("confirmation integrity failed: missing typed intent".to_owned());
+                    return None;
+                };
+                let Ok(serialized) = serde_json::to_string(intent) else {
+                    ctrl.state.workspace.error_banner =
+                        Some("confirmation integrity failed: unable to serialize intent".to_owned());
+                    return None;
+                };
+                let computed_sha = client_transport::sha256_hex(serialized.as_bytes());
+                if let Err(err) = conf.verify_integrity(cur_epoch, cur_gen, &computed_sha) {
+                    ctrl.state.workspace.error_banner = Some(err.to_owned());
+                    return None;
+                }
+                ctrl.state.workspace.error_banner = None;
+                Some(conf)
+            });
             patch_dom();
-            if let Some(conf) = pending {
-                wasm_net::spawn_workspace_action(
-                    conf.action_kind,
-                    conf.target_id,
-                    None,
-                    Some(conf.payload_json),
-                    with_controller,
-                    patch_dom,
-                );
+            if let Some(conf) = verified_conf {
+                wasm_net::spawn_confirmed_workspace_intent(conf, with_controller, patch_dom);
             }
             return;
         }
@@ -3067,18 +3086,554 @@ mod wasm_entry {
                 .get_attribute("data-confirm-detail")
                 .unwrap_or_else(|| format!("{kind} ({target_id}) を実行しますか？"));
             let extra = btn.get_attribute("data-extra");
-            let payload_json = extra
-                .map(|v| serde_json::json!({ "version": v }).to_string())
-                .unwrap_or_else(|| "{}".to_owned());
             CONTROLLER.with(|c| {
-                c.borrow_mut().state.workspace.pending_confirmation =
-                    Some(client_core::product_workspace::PendingWorkspaceConfirmation {
-                        action_kind: kind,
-                        target_id,
-                        title,
-                        detail,
-                        payload_json,
-                    });
+                use client_core::product_workspace::WorkspaceOperationIntent;
+                let mut ctrl = c.borrow_mut();
+                let session_epoch = ctrl.state.session.scope.session_epoch;
+                let req_gen = ctrl.state.workspace.active_request_generation;
+                let ws = &mut ctrl.state.workspace;
+                ws.error_banner = None;
+
+                let built: Result<(WorkspaceOperationIntent, Vec<(String, String)>), String> =
+                    match kind.as_str() {
+                        "skill_approve" => {
+                            let release_meta = ws
+                                .staged_releases_by_id
+                                .get(&target_id)
+                                .map(|r| {
+                                    (
+                                        r.content_digest.clone(),
+                                        r.policy_revision.clone(),
+                                        r.skill_name.clone(),
+                                        r.version.clone(),
+                                        r.scan_blocking,
+                                        r.requested_capabilities.clone(),
+                                    )
+                                })
+                                .or_else(|| {
+                                    ws.active_ingest_job
+                                        .as_ref()
+                                        .filter(|j| j.stage_id.as_deref() == Some(target_id.as_str()))
+                                        .map(|j| {
+                                            (
+                                                j.content_digest.clone().unwrap_or_default(),
+                                                j.policy_revision.clone().unwrap_or_default(),
+                                                j.skill_name.clone().unwrap_or_default(),
+                                                j.version.clone().unwrap_or_default(),
+                                                j.scan_blocking,
+                                                j.requested_capabilities.clone(),
+                                            )
+                                        })
+                                });
+                            match release_meta {
+                                Some((digest, policy_rev, sname, ver, scan_blocking, caps)) => {
+                                    if scan_blocking {
+                                        Err(format!(
+                                            "Blocked (skill_approve): release '{target_id}' failed security scan"
+                                        ))
+                                    } else if digest.trim().is_empty() {
+                                        Err(format!(
+                                            "Protocol error (skill_approve): missing contentDigest for release '{target_id}'"
+                                        ))
+                                    } else {
+                                        let rows = vec![
+                                            ("Release ID".to_owned(), target_id.clone()),
+                                            ("Skill".to_owned(), if sname.is_empty() { target_id.clone() } else { format!("{sname} {ver}").trim().to_owned() }),
+                                            ("Content Digest".to_owned(), digest.clone()),
+                                            (
+                                                "Capabilities".to_owned(),
+                                                if caps.is_empty() { "none".to_owned() } else { caps.join(", ") },
+                                            ),
+                                        ];
+                                        Ok((
+                                            WorkspaceOperationIntent::SkillApproveRelease {
+                                                approval_id: String::new(),
+                                                stage_id: target_id.clone(),
+                                                content_digest: digest,
+                                                policy_revision: policy_rev,
+                                            },
+                                            rows,
+                                        ))
+                                    }
+                                }
+                                None => Err(format!(
+                                    "Protocol error (skill_approve): staged release '{target_id}' not loaded"
+                                )),
+                            }
+                        }
+                        "skill_enable" => {
+                            if let Some(sk) = ws.installed_skills.iter().find(|s| s.id == target_id) {
+                                let rows = vec![
+                                    ("Installation ID".to_owned(), sk.id.clone()),
+                                    ("Skill".to_owned(), format!("{} ({})", sk.name, sk.version)),
+                                    ("Release ID".to_owned(), sk.release_id.clone()),
+                                    ("Record Version".to_owned(), sk.record_version.to_string()),
+                                    ("Content Digest".to_owned(), sk.content_digest.clone()),
+                                ];
+                                Ok((
+                                    WorkspaceOperationIntent::SkillEnable {
+                                        installation_id: sk.id.clone(),
+                                        record_version: sk.record_version,
+                                        content_digest: sk.content_digest.clone(),
+                                        policy_revision: sk.policy_revision.clone(),
+                                    },
+                                    rows,
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Protocol error (skill_enable): installed skill '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "skill_update" | "skill_rollback" => {
+                            let is_update = kind == "skill_update";
+                            let target_rel = extra
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            match (
+                                ws.installed_skills.iter().find(|s| s.id == target_id),
+                                target_rel,
+                            ) {
+                                (Some(sk), Some(rel_id)) => {
+                                    let inst_history = ws
+                                        .skill_history_by_installation
+                                        .get(&target_id);
+                                    let candidate = inst_history
+                                        .and_then(|hist| hist.iter().find(|v| v.release_id == rel_id))
+                                        .map(|v| {
+                                            (
+                                                v.skill_name.clone(),
+                                                v.version.clone(),
+                                                v.content_digest.clone(),
+                                                v.policy_revision.clone(),
+                                                v.requested_capabilities.clone(),
+                                                v.scan_blocking,
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            ws.staged_releases_by_id.get(rel_id).map(|s| {
+                                                (
+                                                    s.skill_name.clone(),
+                                                    s.version.clone(),
+                                                    s.content_digest.clone(),
+                                                    s.policy_revision.clone(),
+                                                    s.requested_capabilities.clone(),
+                                                    s.scan_blocking,
+                                                )
+                                            })
+                                        });
+                                    match candidate {
+                                        Some((
+                                            cand_name,
+                                            cand_ver,
+                                            cand_digest,
+                                            cand_policy_rev,
+                                            cand_caps,
+                                            scan_blocking,
+                                        )) => {
+                                            if scan_blocking {
+                                                Err(format!(
+                                                    "Blocked ({kind}): target release '{rel_id}' failed security scan"
+                                                ))
+                                            } else if let Err(err) = crate::workspace_contracts::verify_skill_target_belongs_to_installation(
+                                                sk,
+                                                &cand_name,
+                                                rel_id,
+                                                &cand_digest,
+                                            ) {
+                                                Err(err.to_string())
+                                            } else {
+                                                let current_caps: Vec<String> = inst_history
+                                                    .and_then(|hist| {
+                                                        hist.iter().find(|v| v.release_id == sk.release_id)
+                                                    })
+                                                    .map(|v| v.requested_capabilities.clone())
+                                                    .or_else(|| {
+                                                        ws.staged_releases_by_id
+                                                            .get(&sk.release_id)
+                                                            .map(|s| s.requested_capabilities.clone())
+                                                    })
+                                                    .unwrap_or_default();
+                                                let (added_caps, removed_caps) =
+                                                    crate::workspace_contracts::compute_capability_diff(
+                                                        &current_caps,
+                                                        &cand_caps,
+                                                    );
+                                                let rows = vec![
+                                                    ("Installation ID".to_owned(), sk.id.clone()),
+                                                    ("Skill".to_owned(), sk.name.clone()),
+                                                    (
+                                                        "Release".to_owned(),
+                                                        format!("{} -> {} ({})", sk.release_id, rel_id, cand_ver),
+                                                    ),
+                                                    ("Record Version".to_owned(), sk.record_version.to_string()),
+                                                    ("Target Digest".to_owned(), cand_digest.clone()),
+                                                    (
+                                                        "Capabilities Added".to_owned(),
+                                                        if added_caps.is_empty() {
+                                                            "none".to_owned()
+                                                        } else {
+                                                            added_caps.join(", ")
+                                                        },
+                                                    ),
+                                                    (
+                                                        "Capabilities Removed".to_owned(),
+                                                        if removed_caps.is_empty() {
+                                                            "none".to_owned()
+                                                        } else {
+                                                            removed_caps.join(", ")
+                                                        },
+                                                    ),
+                                                ];
+                                                let intent = if is_update {
+                                                    WorkspaceOperationIntent::SkillUpdate {
+                                                        installation_id: sk.id.clone(),
+                                                        target_release_id: rel_id.to_owned(),
+                                                        record_version: sk.record_version,
+                                                        content_digest: cand_digest,
+                                                        policy_revision: cand_policy_rev,
+                                                    }
+                                                } else {
+                                                    WorkspaceOperationIntent::SkillRollback {
+                                                        installation_id: sk.id.clone(),
+                                                        target_release_id: rel_id.to_owned(),
+                                                        record_version: sk.record_version,
+                                                        content_digest: cand_digest,
+                                                        policy_revision: cand_policy_rev,
+                                                    }
+                                                };
+                                                Ok((intent, rows))
+                                            }
+                                        }
+                                        None => Err(format!(
+                                            "Protocol error ({kind}): target release '{rel_id}' not found in installation history or staged releases"
+                                        )),
+                                    }
+                                }
+                                (None, _) => Err(format!(
+                                    "Protocol error ({kind}): installed skill '{target_id}' not loaded"
+                                )),
+                                (_, None) => Err(format!(
+                                    "Protocol error ({kind}): explicit targetReleaseId is required"
+                                )),
+                            }
+                        }
+                        "skill_remove" => {
+                            if let Some(sk) = ws.installed_skills.iter().find(|s| s.id == target_id) {
+                                let rows = vec![
+                                    ("Installation ID".to_owned(), sk.id.clone()),
+                                    ("Skill".to_owned(), sk.name.clone()),
+                                    ("Record Version".to_owned(), sk.record_version.to_string()),
+                                ];
+                                Ok((
+                                    WorkspaceOperationIntent::SkillRemove {
+                                        installation_id: sk.id.clone(),
+                                        record_version: sk.record_version,
+                                    },
+                                    rows,
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Protocol error (skill_remove): installed skill '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "skill_revoke" => {
+                            if let Some(sk) = ws.installed_skills.iter().find(|s| s.id == target_id) {
+                                let rows = vec![
+                                    ("Installation ID".to_owned(), sk.id.clone()),
+                                    ("Skill".to_owned(), sk.name.clone()),
+                                    ("Record Version".to_owned(), sk.record_version.to_string()),
+                                ];
+                                Ok((
+                                    WorkspaceOperationIntent::SkillRevoke {
+                                        installation_id: sk.id.clone(),
+                                        record_version: sk.record_version,
+                                        reason: None,
+                                    },
+                                    rows,
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Protocol error (skill_revoke): installed skill '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "mcp_approve" => {
+                            if let Some(p) = ws
+                                .mcp_providers
+                                .iter()
+                                .find(|p| p.provider_id == target_id || p.id == target_id)
+                            {
+                                let slug = if p.provider_id.is_empty() {
+                                    p.id.clone()
+                                } else {
+                                    p.provider_id.clone()
+                                };
+                                let rows = vec![
+                                    ("Provider".to_owned(), format!("{} ({slug})", p.name)),
+                                    ("Record Version".to_owned(), p.record_version.to_string()),
+                                    ("Manifest Digest".to_owned(), p.manifest_digest.clone()),
+                                    ("Schema Digest".to_owned(), p.schema_digest.clone()),
+                                ];
+                                Ok((
+                                    WorkspaceOperationIntent::McpApprove {
+                                        provider_id: slug,
+                                        record_version: p.record_version,
+                                        manifest_digest: p.manifest_digest.clone(),
+                                        schema_digest: p.schema_digest.clone(),
+                                    },
+                                    rows,
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Protocol error (mcp_approve): MCP provider '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "mcp_pin" => {
+                            if let Some(p) = ws
+                                .mcp_providers
+                                .iter()
+                                .find(|p| p.provider_id == target_id || p.id == target_id)
+                            {
+                                let slug = if p.provider_id.is_empty() {
+                                    p.id.clone()
+                                } else {
+                                    p.provider_id.clone()
+                                };
+                                // HF-05: Per-provider discovery first, then provider's pinned_tools_json (NEVER another provider's discovery)
+                                let (tools_json, schema_digest, tool_count) =
+                                    if let Some(disc) = ws.mcp_discovery_by_provider.get(&slug)
+                                        && !disc.tools_json.is_empty()
+                                        && disc.tools_json != "[]"
+                                    {
+                                        let digest = if !disc.schema_digest.is_empty() {
+                                            disc.schema_digest.clone()
+                                        } else {
+                                            p.schema_digest.clone()
+                                        };
+                                        (disc.tools_json.clone(), digest, disc.tool_names.len())
+                                    } else {
+                                        let count = serde_json::from_str::<serde_json::Value>(
+                                            &p.pinned_tools_json,
+                                        )
+                                        .ok()
+                                        .and_then(|v| v.as_array().map(Vec::len))
+                                        .unwrap_or(0);
+                                        (p.pinned_tools_json.clone(), p.schema_digest.clone(), count)
+                                    };
+                                if let Err(err) = crate::workspace_contracts::build_mcp_pin_request(
+                                    p.record_version,
+                                    &schema_digest,
+                                    &tools_json,
+                                ) {
+                                    Err(err.to_string())
+                                } else {
+                                    let rows = vec![
+                                        ("Provider".to_owned(), format!("{} ({slug})", p.name)),
+                                        ("Record Version".to_owned(), p.record_version.to_string()),
+                                        ("Pinned Version".to_owned(), p.pinned_version.clone()),
+                                        ("Schema Digest".to_owned(), schema_digest.clone()),
+                                        ("Tools Count".to_owned(), tool_count.to_string()),
+                                    ];
+                                    Ok((
+                                        WorkspaceOperationIntent::McpPin {
+                                            provider_id: slug,
+                                            record_version: p.record_version,
+                                            pinned_version: p.pinned_version.clone(),
+                                            schema_digest,
+                                            tools_json,
+                                        },
+                                        rows,
+                                    ))
+                                }
+                            } else {
+                                Err(format!(
+                                    "Protocol error (mcp_pin): MCP provider '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "mcp_enable" => {
+                            if let Some(p) = ws
+                                .mcp_providers
+                                .iter()
+                                .find(|p| p.provider_id == target_id || p.id == target_id)
+                            {
+                                let slug = if p.provider_id.is_empty() {
+                                    p.id.clone()
+                                } else {
+                                    p.provider_id.clone()
+                                };
+                                let rows = vec![
+                                    ("Provider".to_owned(), format!("{} ({slug})", p.name)),
+                                    ("Record Version".to_owned(), p.record_version.to_string()),
+                                    ("Manifest Digest".to_owned(), p.manifest_digest.clone()),
+                                    ("Schema Digest".to_owned(), p.schema_digest.clone()),
+                                ];
+                                Ok((
+                                    WorkspaceOperationIntent::McpEnable {
+                                        provider_id: slug,
+                                        record_version: p.record_version,
+                                        schema_digest: p.schema_digest.clone(),
+                                    },
+                                    rows,
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Protocol error (mcp_enable): MCP provider '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "mcp_revoke" => {
+                            if let Some(p) = ws
+                                .mcp_providers
+                                .iter()
+                                .find(|p| p.provider_id == target_id || p.id == target_id)
+                            {
+                                let slug = if p.provider_id.is_empty() {
+                                    p.id.clone()
+                                } else {
+                                    p.provider_id.clone()
+                                };
+                                let rows = vec![
+                                    ("Provider".to_owned(), format!("{} ({slug})", p.name)),
+                                    ("Record Version".to_owned(), p.record_version.to_string()),
+                                ];
+                                Ok((
+                                    WorkspaceOperationIntent::McpRevoke {
+                                        provider_id: slug,
+                                        record_version: p.record_version,
+                                        reason: None,
+                                    },
+                                    rows,
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Protocol error (mcp_revoke): MCP provider '{target_id}' not loaded"
+                                ))
+                            }
+                        }
+                        "memory_delete" => {
+                            let version = ws
+                                .memory_items
+                                .iter()
+                                .find(|m| m.id == target_id)
+                                .map(|m| m.version)
+                                .unwrap_or(1);
+                            Ok((
+                                WorkspaceOperationIntent::MemoryDelete {
+                                    memory_id: target_id.clone(),
+                                    version,
+                                },
+                                vec![("Memory ID".to_owned(), target_id.clone())],
+                            ))
+                        }
+                        "memory_consent_revoke" => Ok((
+                            WorkspaceOperationIntent::MemoryConsentRevoke {
+                                consent_id: target_id.clone(),
+                                scope: target_id.clone(),
+                            },
+                            vec![("Scope".to_owned(), target_id.clone())],
+                        )),
+                        "notify_delete_binding" => Ok((
+                            WorkspaceOperationIntent::NotifyDeleteBinding {
+                                binding_id: target_id.clone(),
+                            },
+                            vec![("Binding ID".to_owned(), target_id.clone())],
+                        )),
+                        "device_revoke" => Ok((
+                            WorkspaceOperationIntent::DeviceRevoke {
+                                session_id: target_id.clone(),
+                            },
+                            vec![("Device ID".to_owned(), target_id.clone())],
+                        )),
+                        "extraction_revoke" => Ok((
+                            WorkspaceOperationIntent::ExtractionRevoke {
+                                extraction_id: target_id.clone(),
+                            },
+                            vec![("Extraction ID".to_owned(), target_id.clone())],
+                        )),
+                        "artifact_delete" => {
+                            let version = ws
+                                .generated_artifacts
+                                .iter()
+                                .find(|a| a.id == target_id)
+                                .map(|a| a.version)
+                                .unwrap_or(1);
+                            Ok((
+                                WorkspaceOperationIntent::ArtifactDelete {
+                                    artifact_id: target_id.clone(),
+                                    version,
+                                },
+                                vec![("Artifact ID".to_owned(), target_id.clone())],
+                            ))
+                        }
+                        "connector_revoke" => Ok((
+                            WorkspaceOperationIntent::ConnectorRevoke {
+                                connector_id: target_id.clone(),
+                            },
+                            vec![("Connector ID".to_owned(), target_id.clone())],
+                        )),
+                        "event_rotate_secret" => Ok((
+                            WorkspaceOperationIntent::EventRotateSecret {
+                                subscription_id: target_id.clone(),
+                            },
+                            vec![("Subscription ID".to_owned(), target_id.clone())],
+                        )),
+                        "event_delete" => Ok((
+                            WorkspaceOperationIntent::EventDelete {
+                                subscription_id: target_id.clone(),
+                            },
+                            vec![("Subscription ID".to_owned(), target_id.clone())],
+                        )),
+                        "mm_revoke_artifact" => Ok((
+                            WorkspaceOperationIntent::MultimodalRevokeArtifact {
+                                artifact_id: target_id.clone(),
+                            },
+                            vec![("Artifact ID".to_owned(), target_id.clone())],
+                        )),
+                        _ => {
+                            let payload_json = extra
+                                .as_ref()
+                                .map(|v| serde_json::json!({ "version": v }).to_string());
+                            Ok((
+                                WorkspaceOperationIntent::LegacyRaw {
+                                    action_kind: kind.clone(),
+                                    target_id: target_id.clone(),
+                                    payload_json,
+                                },
+                                vec![
+                                    ("Action".to_owned(), kind.clone()),
+                                    ("Target".to_owned(), target_id.clone()),
+                                ],
+                            ))
+                        }
+                    };
+
+                match built {
+                    Ok((intent, summary_rows)) => {
+                        match crate::workspace_contracts::build_pending_confirmation(
+                            intent,
+                            session_epoch,
+                            req_gen,
+                            title,
+                            detail,
+                            summary_rows,
+                        ) {
+                            Ok(conf) => ws.pending_confirmation = Some(conf),
+                            Err(err) => {
+                                ws.pending_confirmation = None;
+                                ws.error_banner = Some(err.to_string());
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        ws.pending_confirmation = None;
+                        ws.error_banner = Some(err_msg);
+                    }
+                }
             });
             patch_dom();
             return;
@@ -3098,6 +3653,122 @@ mod wasm_entry {
                     c.borrow_mut().state.workspace.selected_mcp_id = Some(target_id);
                 });
                 patch_dom();
+                return;
+            }
+            if action == "skill_open_update_picker" {
+                CONTROLLER.with(|c| {
+                    let ws = &mut c.borrow_mut().state.workspace;
+                    ws.skill_update_picker_installation_id = Some(target_id.clone());
+                    ws.error_banner = None;
+                });
+                patch_dom();
+                wasm_net::spawn_workspace_action(
+                    "skill_history".to_owned(),
+                    target_id,
+                    None,
+                    None,
+                    with_controller,
+                    patch_dom,
+                );
+                return;
+            }
+            if action == "skill_close_update_picker" {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut()
+                        .state
+                        .workspace
+                        .skill_update_picker_installation_id = None;
+                });
+                patch_dom();
+                return;
+            }
+            if action == "mcp_open_upgrade" {
+                CONTROLLER.with(|c| {
+                    let ws = &mut c.borrow_mut().state.workspace;
+                    if let Some(p) = ws
+                        .mcp_providers
+                        .iter()
+                        .find(|p| p.provider_id == target_id || p.id == target_id)
+                        .cloned()
+                    {
+                        let slug = if p.provider_id.is_empty() {
+                            p.id.clone()
+                        } else {
+                            p.provider_id.clone()
+                        };
+                        let existing_disc = ws.mcp_discovery_by_provider.get(&slug).cloned();
+                        ws.mcp_upgrade_draft = Some(client_core::product_workspace::McpUpgradeDraft {
+                            provider_id: slug,
+                            endpoint_url: p.endpoint,
+                            pinned_version: p.pinned_version,
+                            discovered: existing_disc,
+                        });
+                        ws.error_banner = None;
+                    } else {
+                        ws.error_banner = Some(format!(
+                            "Protocol error (mcp_open_upgrade): MCP provider '{target_id}' not loaded"
+                        ));
+                    }
+                });
+                patch_dom();
+                return;
+            }
+            if action == "mcp_close_upgrade" {
+                CONTROLLER.with(|c| {
+                    c.borrow_mut().state.workspace.mcp_upgrade_draft = None;
+                });
+                patch_dom();
+                return;
+            }
+            if action == "mcp_upgrade_discover" {
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    let read_input = |el_id: &str| -> String {
+                        doc.get_element_by_id(el_id)
+                            .and_then(|el| js_sys::Reflect::get(&el, &JsValue::from_str("value")).ok())
+                            .and_then(|v| v.as_string())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned()
+                    };
+                    let endpoint = read_input("v8-mcp-upgrade-endpoint");
+                    let version = read_input("v8-mcp-upgrade-version");
+                    CONTROLLER.with(|c| {
+                        let ws = &mut c.borrow_mut().state.workspace;
+                        if let Some(ref mut draft) = ws.mcp_upgrade_draft {
+                            if !endpoint.is_empty() {
+                                draft.endpoint_url = endpoint.clone();
+                            }
+                            if !version.is_empty() {
+                                draft.pinned_version = version.clone();
+                            }
+                        } else {
+                            ws.mcp_upgrade_draft = Some(client_core::product_workspace::McpUpgradeDraft {
+                                provider_id: target_id.clone(),
+                                endpoint_url: endpoint.clone(),
+                                pinned_version: version.clone(),
+                                discovered: None,
+                            });
+                        }
+                    });
+                    match crate::workspace_contracts::build_mcp_discover_request(&endpoint) {
+                        Ok(body_val) => {
+                            wasm_net::spawn_workspace_json_post(
+                                "mcp_upgrade_discover".to_owned(),
+                                "/v1/mcp/providers/discover".to_owned(),
+                                body_val.to_string(),
+                                "mcp_upgrade_discover",
+                                with_controller,
+                                patch_dom,
+                            );
+                        }
+                        Err(err) => {
+                            CONTROLLER.with(|c| {
+                                c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                            });
+                            patch_dom();
+                        }
+                    }
+                }
                 return;
             }
             let extra = btn
@@ -3471,6 +4142,15 @@ mod wasm_entry {
                 let ab_promise = file.array_buffer();
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(ab_promise).await {
+                        let still_same_epoch = CONTROLLER.with(|c| {
+                            c.borrow().state.session.scope.session_epoch == current_epoch
+                        });
+                        if !still_same_epoch {
+                            PENDING_SKILL_ZIP.with(|slot| {
+                                *slot.borrow_mut() = None;
+                            });
+                            return;
+                        }
                         let bytes = js_sys::Uint8Array::new(&ab).to_vec();
                         wasm_net::spawn_skill_zip_upload(fname, bytes, with_controller, patch_dom);
                     }
@@ -3575,6 +4255,182 @@ mod wasm_entry {
                         patch_dom,
                     );
                 }
+            }
+            return;
+        }
+        if id == "v8-mcp-upgrade-form" {
+            ev.prevent_default();
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let endpoint = read_input(&doc, "v8-mcp-upgrade-endpoint");
+                let target_version = read_input(&doc, "v8-mcp-upgrade-version");
+                let attr_pid = target.get_attribute("data-mcp-id").unwrap_or_default();
+                CONTROLLER.with(|c| {
+                    use client_core::product_workspace::WorkspaceOperationIntent;
+                    let mut ctrl = c.borrow_mut();
+                    let session_epoch = ctrl.state.session.scope.session_epoch;
+                    let req_gen = ctrl.state.workspace.active_request_generation;
+                    let ws = &mut ctrl.state.workspace;
+                    ws.error_banner = None;
+
+                    let pid = if !attr_pid.trim().is_empty() {
+                        attr_pid.trim().to_owned()
+                    } else {
+                        ws.mcp_upgrade_draft
+                            .as_ref()
+                            .map(|d| d.provider_id.clone())
+                            .unwrap_or_default()
+                    };
+                    if endpoint.trim().is_empty() {
+                        ws.error_banner = Some(
+                            "Protocol error (mcp_upgrade): endpointUrl is required".to_owned(),
+                        );
+                        return;
+                    }
+                    if target_version.trim().is_empty()
+                        || target_version.trim().eq_ignore_ascii_case("latest")
+                    {
+                        ws.error_banner = Some(
+                            "Protocol error (mcp_upgrade): pinnedVersion must be non-empty and cannot be 'latest'"
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    let Some(p) = ws
+                        .mcp_providers
+                        .iter()
+                        .find(|p| p.provider_id == pid || p.id == pid)
+                        .cloned()
+                    else {
+                        ws.error_banner = Some(format!(
+                            "Protocol error (mcp_upgrade): MCP provider '{pid}' not loaded"
+                        ));
+                        return;
+                    };
+                    let slug = if p.provider_id.is_empty() {
+                        p.id.clone()
+                    } else {
+                        p.provider_id.clone()
+                    };
+                    let current_tools: Vec<String> = serde_json::from_str::<serde_json::Value>(
+                        &p.pinned_tools_json,
+                    )
+                    .ok()
+                    .and_then(|v| {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    t.get("name")
+                                        .or_else(|| t.get("sourceName"))
+                                        .and_then(|x| x.as_str())
+                                        .or_else(|| t.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        ws.mcp_discovery_by_provider
+                            .get(&slug)
+                            .map(|d| d.tool_names.clone())
+                            .unwrap_or_default()
+                    });
+
+                    let draft_disc = ws
+                        .mcp_upgrade_draft
+                        .as_ref()
+                        .and_then(|d| d.discovered.as_ref());
+                    let (next_tools, next_tools_json, next_schema_digest) =
+                        if let Some(disc) = draft_disc {
+                            let digest = if !disc.schema_digest.is_empty() {
+                                disc.schema_digest.clone()
+                            } else {
+                                p.schema_digest.clone()
+                            };
+                            (disc.tool_names.clone(), disc.tools_json.clone(), digest)
+                        } else {
+                            (
+                                current_tools.clone(),
+                                p.pinned_tools_json.clone(),
+                                p.schema_digest.clone(),
+                            )
+                        };
+
+                    if let Err(err) = crate::workspace_contracts::build_mcp_upgrade_request(
+                        p.record_version,
+                        endpoint.trim(),
+                        target_version.trim(),
+                        if next_tools_json.trim().is_empty() {
+                            None
+                        } else {
+                            Some(next_tools_json.as_str())
+                        },
+                    ) {
+                        ws.error_banner = Some(err.to_string());
+                        return;
+                    }
+
+                    let (added_tools, removed_tools) =
+                        crate::workspace_contracts::compute_mcp_schema_diff(
+                            &current_tools,
+                            &next_tools,
+                        );
+                    let summary_rows = vec![
+                        ("Provider".to_owned(), format!("{} ({slug})", p.name)),
+                        ("Record Version".to_owned(), p.record_version.to_string()),
+                        (
+                            "Endpoint".to_owned(),
+                            format!("{} -> {}", p.endpoint, endpoint.trim()),
+                        ),
+                        (
+                            "Version".to_owned(),
+                            format!("{} -> {}", p.pinned_version, target_version.trim()),
+                        ),
+                        ("Schema Digest".to_owned(), next_schema_digest.clone()),
+                        (
+                            "Tools Added".to_owned(),
+                            if added_tools.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                added_tools.join(", ")
+                            },
+                        ),
+                        (
+                            "Tools Removed".to_owned(),
+                            if removed_tools.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                removed_tools.join(", ")
+                            },
+                        ),
+                    ];
+                    let intent = WorkspaceOperationIntent::McpUpgrade {
+                        provider_id: slug.clone(),
+                        record_version: p.record_version,
+                        target_version: target_version.trim().to_owned(),
+                        endpoint_url: endpoint.trim().to_owned(),
+                        schema_digest: next_schema_digest,
+                        tools_json: next_tools_json,
+                    };
+                    match crate::workspace_contracts::build_pending_confirmation(
+                        intent,
+                        session_epoch,
+                        req_gen,
+                        "MCPアップグレード確認".to_owned(),
+                        format!(
+                            "プロバイダ {} ({slug}) を {} へアップグレードしますか？",
+                            p.name,
+                            target_version.trim()
+                        ),
+                        summary_rows,
+                    ) {
+                        Ok(conf) => ws.pending_confirmation = Some(conf),
+                        Err(err) => {
+                            ws.pending_confirmation = None;
+                            ws.error_banner = Some(err.to_string());
+                        }
+                    }
+                });
+                patch_dom();
             }
             return;
         }

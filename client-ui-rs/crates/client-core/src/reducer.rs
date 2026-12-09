@@ -836,6 +836,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             if let Some(SseRecoveryAction::FullSnapshotReload { reason }) =
                 state.sse.on_http_status(status_code)
             {
+                state.chat.begin_full_snapshot_resync();
                 return vec![Effect::ReloadFullSnapshot {
                     session_epoch: state.session.scope.session_epoch,
                     reason,
@@ -982,8 +983,10 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     ApprovalSettleResult::Expired => {
                         approval.status = ApprovalStatus::Expired;
                         approval.last_error = Some("approval expired on server".to_owned());
-                        let _ = state.idempotency.mark_failed_retryable(
+                        let _ = state.idempotency.mark_failed_definitive(
                             &logical_op_id,
+                            Some(409),
+                            Some("APPROVAL_EXPIRED".to_owned()),
                             "expired".to_owned(),
                             now_ms,
                         );

@@ -55,6 +55,8 @@ pub fn core_to_dto_message(msg: &ChatMessage, space_id: &str) -> MessageDto {
         content: msg.content.clone(),
         task_id: None,
         run_id: msg.run_id.clone(),
+        reply_to_message_id: None,
+        delivery_status: None,
         artifact_ids: msg.artifact_ids.clone(),
         ui_surface: msg
             .ui_surface

@@ -1683,7 +1683,7 @@ fn r10_0_01_idempotency_never_drops_active_or_recent_succeeded_past_512() {
         .unwrap();
     assert_eq!(
         tracker.get("op-unknown").unwrap().outcome,
-        OperationOutcome::Succeeded
+        OperationOutcome::Succeeded { receipt_ref: None }
     );
     tracker.purge();
     assert!(tracker.is_empty());

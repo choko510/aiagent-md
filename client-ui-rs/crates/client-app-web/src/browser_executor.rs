@@ -17,7 +17,7 @@ use crate::browser_adapter::{
     BrowserAdapterError, FetchRequestPlan, HttpMethod, build_same_origin_fetch_plan,
 };
 use client_core::{
-    Action, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalItem,
+    Action, ActiveRunSnapshot, ActivityBadgeCounts, ActivityItem, ActivityItemKind, ApprovalItem,
     ApprovalSettleResult, ApprovalStatus, ArtifactDownloadState, ArtifactItem,
     ArtifactPreviewState, AuthStatus, Capabilities, ChannelSummary, ChatMessage, DeliveryStatus,
     Effect, KeysetPageInfo, MessageRole, NoteSummary, PersonalChatSummary, SpaceSummary,
@@ -1726,7 +1726,23 @@ pub fn apply_messages_page_response(
     {
         return false;
     }
+    if ctrl.state.chat.channel_id.as_deref() != Some(channel_id) {
+        return false;
+    }
     let items: Vec<ChatMessage> = page.items.iter().map(dto_to_chat_message).collect();
+    let active_runs: Vec<ActiveRunSnapshot> = page
+        .active_runs
+        .iter()
+        .map(|ar| ActiveRunSnapshot {
+            run_id: ar.run_id.clone(),
+            task_id: ar.task_id.clone(),
+            reply_to_message_id: ar.reply_to_message_id.clone(),
+            status: ar.state.clone(),
+            provisional_content: ar.provisional_content.clone(),
+            chunk_ids: ar.chunk_ids.clone(),
+            next_cursor: ar.next_cursor.clone(),
+        })
+        .collect();
     let page_info = KeysetPageInfo {
         limit: page.page_info.limit as u32,
         has_more_before: page.page_info.has_more_older,
@@ -1736,13 +1752,15 @@ pub fn apply_messages_page_response(
         next_before_cursor: page.page_info.next_before_cursor.clone(),
         next_after_cursor: page.page_info.next_after_cursor.clone(),
     };
-    let _ = ctrl.dispatch(Action::MessagesPageLoaded {
-        session_epoch,
-        channel_id: channel_id.to_owned(),
-        items,
-        page_info,
-        preserve_older,
-    });
+    let recommended_cursor =
+        ctrl.state
+            .chat
+            .hydrate_page(items, active_runs, page_info, preserve_older);
+    if !preserve_older
+        && let Some(cursor) = recommended_cursor
+    {
+        ctrl.sse.seed_cursor_if_empty(&cursor);
+    }
     true
 }
 
@@ -1949,12 +1967,10 @@ pub fn apply_chat_sse_event_with_stream_epoch(
             true
         }
         ChatSseEvent::MessageFinal { message } => {
-            if let Some(ref run_id) = message.run_id {
-                let stream_placeholder_id = format!("stream-{run_id}");
-                ctrl.state.chat.remove_message_by_id(&stream_placeholder_id);
-            }
             let chat_msg = dto_to_chat_message(&message);
-            ctrl.state.chat.apply_message_final(chat_msg);
+            ctrl.state
+                .chat
+                .apply_message_final_with_epoch(expected_stream_epoch, chat_msg);
             true
         }
         ChatSseEvent::Unknown { .. } => false,
@@ -3081,9 +3097,20 @@ pub mod wasm_net {
                         // 410 Gone: cursor expired -> full snapshot reload, then resume live stream
                         with_ctrl(&mut |c| {
                             c.sse_resync_count = c.sse_resync_count.saturating_add(1);
+                            c.state.chat.begin_full_snapshot_resync();
                         });
                         fetch_initial_workspace_data(&origin, session_epoch, with_ctrl, patch_ui)
                             .await;
+                        let still_current =
+                            ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                        let mut same_epoch = false;
+                        with_ctrl(&mut |c| {
+                            same_epoch = matches!(c.state.session.status, AuthStatus::Authenticated)
+                                && c.state.session.scope.matches_session_epoch(session_epoch);
+                        });
+                        if !still_current || !same_epoch {
+                            return;
+                        }
                         let query = MessagePageQuery {
                             before: None,
                             after: None,
@@ -3093,16 +3120,28 @@ pub mod wasm_net {
                             && let Ok((200, Some(page))) =
                                 execute_api_json::<MessagePageDto>(&req).await
                         {
+                            let still_current =
+                                ACTIVE_SSE.with(|s| s.borrow().generation == generation);
+                            if !still_current {
+                                return;
+                            }
+                            let mut applied = false;
                             with_ctrl(&mut |c| {
-                                let _ = apply_messages_page_response(
-                                    c,
-                                    session_epoch,
-                                    &channel_id,
-                                    &page,
-                                    false,
-                                );
+                                if matches!(c.state.session.status, AuthStatus::Authenticated)
+                                    && c.state.session.scope.matches_session_epoch(session_epoch)
+                                {
+                                    applied = apply_messages_page_response(
+                                        c,
+                                        session_epoch,
+                                        &channel_id,
+                                        &page,
+                                        false,
+                                    );
+                                }
                             });
-                            patch_ui();
+                            if applied {
+                                patch_ui();
+                            }
                         }
                         let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
                             if let Some(win) = web_sys::window() {
@@ -4555,9 +4594,13 @@ pub mod wasm_net {
                 epoch = c.state.session.scope.session_epoch;
             });
             let body = serde_json::json!({ "schemaVersion": "1.0", "goal": goal }).to_string();
-            let Ok((scoped, idem_key)) =
-                ws_idem_begin(&format!("create_task:{epoch}:{}", fnv1a_hex(body.as_bytes())))
-            else {
+            let body_sha = sha256_hex(body.as_bytes());
+            let Ok(idem) = ws_idem_begin(
+                with_ctrl,
+                &format!("create_task:{epoch}:{body_sha}"),
+                client_core::OperationKind::TaskCreate,
+                body.as_bytes(),
+            ) else {
                 return;
             };
             if let Ok(req) = build_workspace_api_request(
@@ -4565,16 +4608,35 @@ pub mod wasm_net {
                 HttpMethod::Post,
                 client_transport::routes::ROUTE_TASKS,
                 csrf.as_deref(),
-                Some(idem_key.as_str()),
+                Some(idem.key.as_str()),
                 Some(body),
             ) {
-                let ok = matches!(
-                    execute_api_json::<serde_json::Value>(&req).await,
-                    Ok((st, _)) if (200..300).contains(&st)
-                );
-                ws_idem_finish(&scoped, ok);
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((st, _)) if (200..300).contains(&st) => {
+                        ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                    }
+                    Ok((st, _)) => {
+                        ws_idem_settle_http_error(with_ctrl, &idem, st, "create_task rejected");
+                    }
+                    Err(err) => {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::Unknown {
+                                reason: err.to_string(),
+                            },
+                        );
+                    }
+                }
             } else {
-                ws_idem_finish(&scoped, false);
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "request build failed".to_owned(),
+                    },
+                );
             }
             let mut still_same_epoch = false;
             with_ctrl(&mut |c| {
@@ -4615,18 +4677,22 @@ pub mod wasm_net {
                 "{}/{suffix}",
                 client_transport::routes::route_task(&task_id)
             );
-            let idem_pair = if idempotency_key.trim().is_empty() {
-                let Ok(pair) = ws_idem_begin(&format!("console_task:{task_id}:{suffix}:{epoch}"))
-                else {
+            let idem_handle = if idempotency_key.trim().is_empty() {
+                let Ok(handle) = ws_idem_begin(
+                    with_ctrl,
+                    &format!("console_task:{task_id}:{suffix}:{epoch}"),
+                    client_core::OperationKind::TaskControl,
+                    b"{}",
+                ) else {
                     return;
                 };
-                Some(pair)
+                Some(handle)
             } else {
                 None
             };
-            let eff_idem = idem_pair
+            let eff_idem = idem_handle
                 .as_ref()
-                .map(|(_, k)| k.as_str())
+                .map(|h| h.key.as_str())
                 .unwrap_or(idempotency_key.as_str());
             if let Ok(req) = build_workspace_api_request(
                 &origin,
@@ -4636,13 +4702,43 @@ pub mod wasm_net {
                 Some(eff_idem),
                 Some("{}".to_owned()),
             ) {
-                let ok = matches!(
-                    execute_api_json::<serde_json::Value>(&req).await,
-                    Ok((st, _)) if (200..300).contains(&st)
-                );
-                if let Some((ref scoped, _)) = idem_pair {
-                    ws_idem_finish(scoped, ok);
+                match execute_api_json::<serde_json::Value>(&req).await {
+                    Ok((st, _)) if (200..300).contains(&st) => {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Succeeded);
+                        }
+                    }
+                    Ok((st, _)) => {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle_http_error(
+                                with_ctrl,
+                                handle,
+                                st,
+                                "console_task rejected",
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::Unknown {
+                                    reason: err.to_string(),
+                                },
+                            );
+                        }
+                    }
                 }
+            } else if let Some(ref handle) = idem_handle {
+                ws_idem_settle(
+                    with_ctrl,
+                    handle,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "request build failed".to_owned(),
+                    },
+                );
             }
             let mut still_same_epoch = false;
             with_ctrl(&mut |c| {
@@ -4706,9 +4802,12 @@ pub mod wasm_net {
                             "{}/{dev_id}/emergency-stop",
                             client_transport::routes::ROUTE_DEVICES
                         );
-                        let Ok((scoped, idem_key)) =
-                            ws_idem_begin(&format!("device_estop:{dev_id}:{epoch}"))
-                        else {
+                        let Ok(idem) = ws_idem_begin(
+                            with_ctrl,
+                            &format!("device_estop:{dev_id}:{epoch}"),
+                            client_core::OperationKind::DeviceControl,
+                            b"{}",
+                        ) else {
                             continue;
                         };
                         if let Ok(req) = build_workspace_api_request(
@@ -4716,16 +4815,40 @@ pub mod wasm_net {
                             HttpMethod::Post,
                             &stop_path,
                             csrf.as_deref(),
-                            Some(idem_key.as_str()),
+                            Some(idem.key.as_str()),
                             Some("{}".to_owned()),
                         ) {
-                            let ok = matches!(
-                                execute_api_json::<serde_json::Value>(&req).await,
-                                Ok((st, _)) if (200..300).contains(&st)
-                            );
-                            ws_idem_finish(&scoped, ok);
+                            match execute_api_json::<serde_json::Value>(&req).await {
+                                Ok((st, _)) if (200..300).contains(&st) => {
+                                    ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                                }
+                                Ok((st, _)) => {
+                                    ws_idem_settle_http_error(
+                                        with_ctrl,
+                                        &idem,
+                                        st,
+                                        "device_estop rejected",
+                                    );
+                                }
+                                Err(err) => {
+                                    ws_idem_settle(
+                                        with_ctrl,
+                                        &idem,
+                                        WsIdemSettlement::Unknown {
+                                            reason: err.to_string(),
+                                        },
+                                    );
+                                }
+                            }
                         } else {
-                            ws_idem_finish(&scoped, false);
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::FailedRetryable {
+                                    http_status: None,
+                                    reason: "request build failed".to_owned(),
+                                },
+                            );
                         }
                     }
                 }
@@ -4883,77 +5006,196 @@ pub mod wasm_net {
         js_sys::Date::now() as u64
     }
 
-    fn ws_idem_begin(logical_op_id: &str) -> Result<(String, String), &'static str> {
-        ws_idem_op(logical_op_id, None)
+    #[derive(Debug, Clone)]
+    struct WsIdemHandle {
+        base_id: String,
+        scoped_op: String,
+        key: String,
     }
 
-    fn ws_idem_finish(scoped_op: &str, succeeded: bool) {
-        let _ = ws_idem_op(scoped_op, Some(succeeded));
+    enum WsIdemSettlement {
+        Succeeded,
+        ProtocolErrorAfterPossibleCommit {
+            http_status: u16,
+            reason: String,
+        },
+        FailedDefinitive {
+            http_status: Option<u16>,
+            reason: String,
+        },
+        FailedRetryable {
+            http_status: Option<u16>,
+            reason: String,
+        },
+        Unknown {
+            reason: String,
+        },
     }
 
-    fn ws_idem_op(
-        id_or_scoped: &str,
-        finish_succeeded: Option<bool>,
-    ) -> Result<(String, String), &'static str> {
-        use std::cell::RefCell;
-        use std::collections::HashMap;
-        thread_local! {
-            static TRACKER: RefCell<client_core::IdempotencyTracker> =
-                RefCell::new(client_core::IdempotencyTracker::default());
-            static COMPLETED_GEN: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    fn fence_alive(with_ctrl: ControllerAccessor, epoch: u64, req_gen: u64) -> bool {
+        let mut alive = false;
+        with_ctrl(&mut |c| {
+            alive = c.state.session.scope.session_epoch == epoch
+                && c.state.workspace.active_request_generation == req_gen;
+        });
+        alive
+    }
+
+    fn ws_session_scope(c: &WebAppController) -> client_core::SessionScopeKey {
+        let sc = &c.state.session.scope;
+        client_core::SessionScopeKey {
+            tenant_id: sc.tenant_id.clone().unwrap_or_default(),
+            account_id: sc.account_id.clone().unwrap_or_default(),
+            workspace_id: sc.workspace_id.clone().unwrap_or_default(),
+            session_epoch: sc.session_epoch,
+            revocation_epoch: sc.revocation_epoch,
         }
+    }
+
+    fn ws_operation_kind(action_or_label: &str) -> client_core::OperationKind {
+        use client_core::OperationKind;
+        match action_or_label {
+            "create_task" | "mm_handoff_task" => OperationKind::TaskCreate,
+            "task_approval_decide" => OperationKind::ApprovalDecision,
+            "console_task" | "task_steer" => OperationKind::TaskControl,
+            "mcp_credentials" => OperationKind::Custom("mcp_credential_set".to_owned()),
+            "mm_upload" | "mm-upload" => OperationKind::UploadInit,
+            s if s.starts_with("task_") => OperationKind::TaskControl,
+            s if s.starts_with("skill_") || s.starts_with("mkt_") => OperationKind::SkillLifecycle,
+            s if s.starts_with("mcp_") => OperationKind::McpLifecycle,
+            s if s.starts_with("device_") => OperationKind::DeviceControl,
+            s if s.starts_with("memory_") => OperationKind::MemoryControl,
+            s if s.starts_with("campaign_") => OperationKind::CampaignControl,
+            s if s.starts_with("notify_") => OperationKind::NotificationControl,
+            s if s.starts_with("event_") => OperationKind::EventControl,
+            s if s.starts_with("artifact_") => OperationKind::ArtifactControl,
+            s if s.starts_with("connector_") => OperationKind::ConnectorControl,
+            s if s.starts_with("intelligence_") => OperationKind::IntelligenceControl,
+            s if s.starts_with("dev_") => OperationKind::DevelopmentControl,
+            s if s.starts_with("browser_") => OperationKind::BrowserTakeover,
+            s if s.starts_with("mm_") => OperationKind::MultimodalControl,
+            other => OperationKind::Custom(other.to_owned()),
+        }
+    }
+
+    fn ws_idem_begin(
+        with_ctrl: ControllerAccessor,
+        base_logical_id: &str,
+        kind: client_core::OperationKind,
+        payload_bytes: &[u8],
+    ) -> Result<WsIdemHandle, String> {
         let now = ws_now_ms();
-        if let Some(succeeded) = finish_succeeded {
-            TRACKER.with(|cell| {
-                let mut tracker = cell.borrow_mut();
-                if succeeded {
-                    let _ = tracker.mark_succeeded(id_or_scoped, now);
-                } else {
-                    let _ = tracker.mark_failed_retryable(id_or_scoped, "retryable".to_owned(), now);
-                }
-            });
-            if succeeded
-                && let Some((base_key, _)) = id_or_scoped.rsplit_once(":attempt=")
-            {
-                COMPLETED_GEN.with(|m| {
-                    let mut map = m.borrow_mut();
-                    let next = map.get(base_key).copied().unwrap_or(0).saturating_add(1);
-                    map.insert(base_key.to_owned(), next);
-                });
-            }
-            return Ok((id_or_scoped.to_owned(), String::new()));
-        }
         let nonce = workspace_boot_nonce();
-        let base_key = format!("ws:{nonce}:{id_or_scoped}");
-        let attempt_gen = COMPLETED_GEN.with(|m| m.borrow().get(&base_key).copied().unwrap_or(0));
-        let scoped_op = format!("{base_key}:attempt={attempt_gen}");
-        TRACKER.with(|cell| {
-            let mut tracker = cell.borrow_mut();
-            if let Some(existing) = tracker.get(&scoped_op)
-                && matches!(existing.outcome, client_core::OperationOutcome::Pending)
-            {
-                return Err("operation already in flight");
+        let base_id = format!("ws:{nonce}:{base_logical_id}");
+        let mut result: Result<WsIdemHandle, String> = Err("controller unavailable".to_owned());
+        with_ctrl(&mut |c| {
+            let scope = ws_session_scope(c);
+            let attempt_gen = c.state.idempotency.current_generation(&base_id);
+            let scoped_op = format!("{base_id}:attempt={attempt_gen}");
+            match c.state.idempotency.begin_scoped(
+                &scoped_op,
+                kind.clone(),
+                payload_bytes,
+                &scope,
+                now,
+            ) {
+                Ok(key) => {
+                    result = Ok(WsIdemHandle {
+                        base_id: base_id.clone(),
+                        scoped_op,
+                        key,
+                    });
+                }
+                Err(err) => {
+                    result = Err(err.to_string());
+                }
             }
-            let key = tracker
-                .begin_or_reuse(
-                    &scoped_op,
-                    client_core::OperationKind::TaskControl,
-                    scoped_op.as_bytes(),
-                    0,
-                    now,
-                )
-                .map_err(|_| "operation already completed or locked")?;
-            Ok((scoped_op, key))
-        })
+        });
+        result
     }
 
-    fn fnv1a_hex(data: &[u8]) -> String {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in data {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        format!("{h:016x}")
+    fn ws_idem_settle(
+        with_ctrl: ControllerAccessor,
+        handle: &WsIdemHandle,
+        settlement: WsIdemSettlement,
+    ) {
+        let now = ws_now_ms();
+        with_ctrl(&mut |c| match &settlement {
+            WsIdemSettlement::Succeeded => {
+                let _ = c.state.idempotency.mark_succeeded(&handle.scoped_op, now);
+                let _ = c.state.idempotency.allocate_generation(&handle.base_id, now);
+            }
+            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                http_status,
+                reason,
+            } => {
+                let _ = c
+                    .state
+                    .idempotency
+                    .mark_protocol_error_after_possible_commit(
+                        &handle.scoped_op,
+                        *http_status,
+                        reason.clone(),
+                        now,
+                    );
+            }
+            WsIdemSettlement::FailedDefinitive {
+                http_status,
+                reason,
+            } => {
+                let _ = c.state.idempotency.mark_failed_definitive(
+                    &handle.scoped_op,
+                    *http_status,
+                    None,
+                    reason.clone(),
+                    now,
+                );
+            }
+            WsIdemSettlement::FailedRetryable {
+                http_status,
+                reason,
+            } => {
+                let _ = c.state.idempotency.mark_failed_retryable_with_status(
+                    &handle.scoped_op,
+                    *http_status,
+                    reason.clone(),
+                    now,
+                );
+            }
+            WsIdemSettlement::Unknown { reason } => {
+                let _ = c
+                    .state
+                    .idempotency
+                    .mark_unknown(&handle.scoped_op, reason.clone(), now);
+            }
+        });
+    }
+
+    fn ws_idem_settle_http_error(
+        with_ctrl: ControllerAccessor,
+        handle: &WsIdemHandle,
+        status: u16,
+        detail: &str,
+    ) {
+        let settlement = match status {
+            400 | 401 | 403 | 404 | 409 | 422 => WsIdemSettlement::FailedDefinitive {
+                http_status: Some(status),
+                reason: detail.to_owned(),
+            },
+            408 | 429 | 500 | 502 | 503 | 504 => WsIdemSettlement::FailedRetryable {
+                http_status: Some(status),
+                reason: detail.to_owned(),
+            },
+            s if (400..500).contains(&s) => WsIdemSettlement::FailedDefinitive {
+                http_status: Some(s),
+                reason: detail.to_owned(),
+            },
+            _ => WsIdemSettlement::FailedRetryable {
+                http_status: Some(status),
+                reason: detail.to_owned(),
+            },
+        };
+        ws_idem_settle(with_ctrl, handle, settlement);
     }
 
     fn set_workspace_error(
@@ -5079,9 +5321,15 @@ pub mod wasm_net {
             let mut req_gen = 0u64;
             let mut active_ingest: Option<client_core::product_workspace::SkillIngestJobSnapshot> = None;
             let mut installed_skill: Option<client_core::product_workspace::InstalledSkillItem> = None;
-            let mut skill_versions: Vec<client_core::product_workspace::SkillVersionEntry> = Vec::new();
+            let mut skill_history: Vec<client_core::product_workspace::SkillVersionEntry> = Vec::new();
+            let mut staged_releases: std::collections::BTreeMap<
+                String,
+                client_core::product_workspace::SkillReleaseSnapshot,
+            > = std::collections::BTreeMap::new();
             let mut mcp_provider: Option<client_core::product_workspace::McpProviderItem> = None;
-            let mut mcp_discovered_tools_json = String::new();
+            let mut mcp_provider_discovery: Option<
+                client_core::product_workspace::McpDiscoverySnapshot,
+            > = None;
             let mut mkt_item: Option<client_core::product_workspace::MarketplaceCatalogItem> = None;
 
             with_ctrl(&mut |c| {
@@ -5097,7 +5345,14 @@ pub mod wasm_net {
                     .iter()
                     .find(|s| s.id == target_id)
                     .cloned();
-                skill_versions = c.state.workspace.skill_versions.clone();
+                skill_history = c
+                    .state
+                    .workspace
+                    .skill_history_by_installation
+                    .get(&target_id)
+                    .cloned()
+                    .unwrap_or_default();
+                staged_releases = c.state.workspace.staged_releases_by_id.clone();
                 mcp_provider = c
                     .state
                     .workspace
@@ -5105,7 +5360,15 @@ pub mod wasm_net {
                     .iter()
                     .find(|p| p.provider_id == target_id || p.id == target_id)
                     .cloned();
-                mcp_discovered_tools_json = c.state.workspace.mcp_discovered_tools_json.clone();
+                if let Some(ref p) = mcp_provider {
+                    let slug = if p.provider_id.is_empty() {
+                        p.id.as_str()
+                    } else {
+                        p.provider_id.as_str()
+                    };
+                    mcp_provider_discovery =
+                        c.state.workspace.mcp_discovery_by_provider.get(slug).cloned();
+                }
                 mkt_item = c
                     .state
                     .workspace
@@ -5176,23 +5439,34 @@ pub mod wasm_net {
                 return;
             }
 
-            // Logical operation idempotency key for mutations
+            // Logical operation idempotency key for mutations (routed via AppState::idempotency)
             let is_mutation = !matches!(
                 action.as_str(),
                 "mkt_detail" | "mkt_next_page" | "skill_poll_job" | "skill_list_files"
                     | "skill_history" | "task_inspect" | "memory_revisions"
                     | "artifact_preview" | "artifact_versions" | "mm_load_context"
             );
-            let logical_id = format!("{action}:{target_id}:{}:{epoch}:{req_gen}", extra.as_deref().unwrap_or(""));
-            let idem_pair = if is_mutation {
-                match ws_idem_begin(&logical_id) {
-                    Ok(pair) => Some(pair),
-                    Err(_) => {
+            let payload_fingerprint_src = format!(
+                "{action}:{target_id}:{}:{}",
+                extra.as_deref().unwrap_or(""),
+                payload_json.as_deref().unwrap_or("")
+            );
+            let payload_sha = sha256_hex(payload_fingerprint_src.as_bytes());
+            let logical_id = format!("{action}:{target_id}:{epoch}:{req_gen}:{payload_sha}");
+            let idem_handle = if is_mutation {
+                match ws_idem_begin(
+                    with_ctrl,
+                    &logical_id,
+                    ws_operation_kind(&action),
+                    payload_fingerprint_src.as_bytes(),
+                ) {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
                         set_workspace_error(
                             with_ctrl,
                             epoch,
                             req_gen,
-                            format!("{action} is already in flight"),
+                            format!("{action}: {err}"),
                             patch_ui,
                         );
                         return;
@@ -5201,7 +5475,7 @@ pub mod wasm_net {
             } else {
                 None
             };
-            let idem_key = idem_pair.as_ref().map(|(_, k)| k.clone());
+            let idem_key = idem_handle.as_ref().map(|h| h.key.clone());
 
             // Helper to acquire a short-lived Skill Approval token for enable/update/rollback
             let mut acquired_approval_id: Option<String> = None;
@@ -5210,8 +5484,15 @@ pub mod wasm_net {
 
             if matches!(action.as_str(), "skill_enable" | "skill_update" | "skill_rollback") {
                 let Some(ref sk) = installed_skill else {
-                    if let Some((ref scoped, _)) = idem_pair {
-                        ws_idem_finish(scoped, false);
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::FailedDefinitive {
+                                http_status: None,
+                                reason: format!("installed skill '{target_id}' not loaded"),
+                            },
+                        );
                     }
                     set_workspace_error(
                         with_ctrl,
@@ -5234,22 +5515,107 @@ pub mod wasm_net {
                     let payload_ver = payload_json
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_owned))
+                        .and_then(|v| {
+                            v.get("targetReleaseId")
+                                .or_else(|| v.get("version"))
+                                .and_then(|x| x.as_str())
+                                .map(str::to_owned)
+                        })
                         .filter(|s| !s.trim().is_empty());
-                    let chosen_rel = extra
+                    let Some(chosen_rel) = extra
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .or(payload_ver)
-                        .or_else(|| active_ingest.as_ref().and_then(|j| j.stage_id.clone()))
-                        .or_else(|| skill_versions.first().map(|v| v.release_id.clone()))
-                        .unwrap_or_default();
-                    let chosen_digest = skill_versions
+                    else {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::FailedDefinitive {
+                                    http_status: None,
+                                    reason: "missing explicit targetReleaseId".to_owned(),
+                                },
+                            );
+                        }
+                        set_workspace_error(
+                            with_ctrl,
+                            epoch,
+                            req_gen,
+                            format!("Protocol error ({action}): explicit targetReleaseId is required"),
+                            patch_ui,
+                        );
+                        return;
+                    };
+                    let target_meta: Option<(String, String, bool)> = skill_history
                         .iter()
                         .find(|v| v.release_id == chosen_rel)
-                        .map(|v| v.content_digest.clone())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| active_ingest.as_ref().and_then(|j| j.content_digest.clone()))
-                        .unwrap_or_else(|| sk.content_digest.clone());
+                        .map(|v| (v.skill_name.clone(), v.content_digest.clone(), v.scan_blocking))
+                        .or_else(|| {
+                            staged_releases.get(&chosen_rel).map(|s| {
+                                (s.skill_name.clone(), s.content_digest.clone(), s.scan_blocking)
+                            })
+                        });
+                    let Some((candidate_name, chosen_digest, scan_blocking)) = target_meta else {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::FailedDefinitive {
+                                    http_status: None,
+                                    reason: format!("target release '{chosen_rel}' not found for installation"),
+                                },
+                            );
+                        }
+                        set_workspace_error(
+                            with_ctrl,
+                            epoch,
+                            req_gen,
+                            format!(
+                                "Protocol error ({action}): target release '{chosen_rel}' not found in installation history or staged releases"
+                            ),
+                            patch_ui,
+                        );
+                        return;
+                    };
+                    if scan_blocking {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::FailedDefinitive {
+                                    http_status: None,
+                                    reason: "target release blocked by security scan".to_owned(),
+                                },
+                            );
+                        }
+                        set_workspace_error(
+                            with_ctrl,
+                            epoch,
+                            req_gen,
+                            format!("Blocked ({action}): target release '{chosen_rel}' failed security scan"),
+                            patch_ui,
+                        );
+                        return;
+                    }
+                    if let Err(err) = crate::workspace_contracts::verify_skill_target_belongs_to_installation(
+                        sk,
+                        &candidate_name,
+                        &chosen_rel,
+                        &chosen_digest,
+                    ) {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::FailedDefinitive {
+                                    http_status: None,
+                                    reason: err.to_string(),
+                                },
+                            );
+                        }
+                        set_workspace_error(with_ctrl, epoch, req_gen, err.to_string(), patch_ui);
+                        return;
+                    }
                     (sub_act, chosen_rel.clone(), chosen_digest, Some(chosen_rel))
                 };
                 resolved_target_release_id = target_rel.clone();
@@ -5265,8 +5631,15 @@ pub mod wasm_net {
                 ) {
                     Ok(v) => v.to_string(),
                     Err(err) => {
-                        if let Some((ref scoped, _)) = idem_pair {
-                            ws_idem_finish(scoped, false);
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::FailedDefinitive {
+                                    http_status: None,
+                                    reason: err.to_string(),
+                                },
+                            );
                         }
                         set_workspace_error(with_ctrl, epoch, req_gen, err.to_string(), patch_ui);
                         return;
@@ -5281,19 +5654,46 @@ pub mod wasm_net {
                     apr_idem.as_deref(),
                     Some(apr_body),
                 ) else {
-                    if let Some((ref scoped, _)) = idem_pair {
-                        ws_idem_finish(scoped, false);
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::FailedRetryable {
+                                http_status: None,
+                                reason: "Failed to build approval request".to_owned(),
+                            },
+                        );
                     }
                     set_workspace_error(with_ctrl, epoch, req_gen, "Failed to build approval request".to_owned(), patch_ui);
                     return;
                 };
                 match execute_api_json::<serde_json::Value>(&apr_req).await {
                     Ok((st, Some(v))) if (200..300).contains(&st) => {
+                        if !fence_alive(with_ctrl, epoch, req_gen) {
+                            if let Some(ref handle) = idem_handle {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    handle,
+                                    WsIdemSettlement::FailedRetryable {
+                                        http_status: None,
+                                        reason: "session epoch or workspace generation changed before follow-up".to_owned(),
+                                    },
+                                );
+                            }
+                            return;
+                        }
                         match crate::workspace_contracts::parse_skill_approval_response(&v.to_string()) {
                             Ok(parsed) => acquired_approval_id = Some(parsed.approval_id),
                             Err(err) => {
-                                if let Some((ref scoped, _)) = idem_pair {
-                                    ws_idem_finish(scoped, false);
+                                if let Some(ref handle) = idem_handle {
+                                    ws_idem_settle(
+                                        with_ctrl,
+                                        handle,
+                                        WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                            http_status: st,
+                                            reason: err.to_string(),
+                                        },
+                                    );
                                 }
                                 set_workspace_error(with_ctrl, epoch, req_gen, err.to_string(), patch_ui);
                                 return;
@@ -5301,13 +5701,13 @@ pub mod wasm_net {
                         }
                     }
                     Ok((st, v_opt)) => {
-                        if let Some((ref scoped, _)) = idem_pair {
-                            ws_idem_finish(scoped, false);
-                        }
                         let detail = v_opt
                             .as_ref()
                             .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
                             .unwrap_or("approval rejected");
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle_http_error(with_ctrl, handle, st, detail);
+                        }
                         set_workspace_error(
                             with_ctrl,
                             epoch,
@@ -5318,8 +5718,14 @@ pub mod wasm_net {
                         return;
                     }
                     Err(err) => {
-                        if let Some((ref scoped, _)) = idem_pair {
-                            ws_idem_finish(scoped, false);
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::Unknown {
+                                    reason: err.to_string(),
+                                },
+                            );
                         }
                         set_workspace_error(with_ctrl, epoch, req_gen, format!("{action} approval error: {err}"), patch_ui);
                         return;
@@ -5527,17 +5933,40 @@ pub mod wasm_net {
                             Err(format!("Protocol error ({action}): MCP provider '{target_id}' not loaded"))
                         }
                     }
+                    "mcp_verify" => {
+                        if let Some(ref p) = mcp_provider {
+                            let slug = if p.provider_id.is_empty() { &p.id } else { &p.provider_id };
+                            check_seg(slug)
+                                .map(|()| (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_mcp_provider_action(slug, "discover"),
+                                    Some("{}".to_owned()),
+                                    "mcp_verify",
+                                ))
+                                .map_err(|e| e.to_owned())
+                        } else {
+                            Err(format!("Protocol error (mcp_verify): MCP provider '{target_id}' not loaded"))
+                        }
+                    }
                     "mcp_pin" => {
                         if let Some(ref p) = mcp_provider {
                             let slug = if p.provider_id.is_empty() { &p.id } else { &p.provider_id };
-                            let tools_json = if !p.pinned_tools_json.is_empty() && p.pinned_tools_json != "[]" {
-                                p.pinned_tools_json.as_str()
+                            let (tools_json, schema_digest) = if let Some(ref disc) = mcp_provider_discovery
+                                && !disc.tools_json.is_empty()
+                                && disc.tools_json != "[]"
+                            {
+                                let digest = if !disc.schema_digest.is_empty() {
+                                    disc.schema_digest.as_str()
+                                } else {
+                                    p.schema_digest.as_str()
+                                };
+                                (disc.tools_json.as_str(), digest)
                             } else {
-                                mcp_discovered_tools_json.as_str()
+                                (p.pinned_tools_json.as_str(), p.schema_digest.as_str())
                             };
                             crate::workspace_contracts::build_mcp_pin_request(
                                 p.record_version,
-                                &p.schema_digest,
+                                schema_digest,
                                 tools_json,
                             )
                             .map(|v| (
@@ -5569,10 +5998,13 @@ pub mod wasm_net {
                     "mcp_upgrade" => {
                         if let Some(ref p) = mcp_provider {
                             let slug = if p.provider_id.is_empty() { &p.id } else { &p.provider_id };
-                            let tools_opt = if !p.pinned_tools_json.is_empty() {
+                            let tools_opt = if let Some(ref disc) = mcp_provider_discovery
+                                && !disc.tools_json.is_empty()
+                                && disc.tools_json != "[]"
+                            {
+                                Some(disc.tools_json.as_str())
+                            } else if !p.pinned_tools_json.is_empty() {
                                 Some(p.pinned_tools_json.as_str())
-                            } else if !mcp_discovered_tools_json.is_empty() {
-                                Some(mcp_discovered_tools_json.as_str())
                             } else {
                                 None
                             };
@@ -5919,8 +6351,15 @@ pub mod wasm_net {
             let (method, path, body_opt, post_kind) = match built {
                 Ok(v) => v,
                 Err(err) => {
-                    if let Some((ref scoped, _)) = idem_pair {
-                        ws_idem_finish(scoped, false);
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::FailedDefinitive {
+                                http_status: None,
+                                reason: err.clone(),
+                            },
+                        );
                     }
                     set_workspace_error(with_ctrl, epoch, req_gen, err, patch_ui);
                     return;
@@ -5935,8 +6374,15 @@ pub mod wasm_net {
                 idem_key.as_deref(),
                 body_opt,
             ) else {
-                if let Some((ref scoped, _)) = idem_pair {
-                    ws_idem_finish(scoped, false);
+                if let Some(ref handle) = idem_handle {
+                    ws_idem_settle(
+                        with_ctrl,
+                        handle,
+                        WsIdemSettlement::FailedRetryable {
+                            http_status: None,
+                            reason: format!("Failed to build request for {action}"),
+                        },
+                    );
                 }
                 set_workspace_error(
                     with_ctrl,
@@ -5950,15 +6396,13 @@ pub mod wasm_net {
 
             match execute_api_json::<serde_json::Value>(&req).await {
                 Ok((status, val_opt)) if (200..300).contains(&status) => {
-                    if let Some((ref scoped, _)) = idem_pair {
-                        ws_idem_finish(scoped, true);
-                    }
                     let raw = val_opt
                         .as_ref()
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "{}".to_owned());
                     let mut should_refresh_mkt = false;
                     let mut should_refresh_console = false;
+                    let mut protocol_err: Option<String> = None;
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch != epoch
                             || c.state.workspace.active_request_generation != req_gen
@@ -5978,8 +6422,19 @@ pub mod wasm_net {
                             }
                             "skill_job" => {
                                 match crate::workspace_contracts::parse_skill_ingest_response(&raw, "marketplace") {
-                                    Ok(snap) => c.state.workspace.active_ingest_job = Some(snap),
+                                    Ok(snap) => {
+                                        c.state.workspace.active_ingest_job = Some(snap);
+                                        if let Ok(rel_snap) =
+                                            crate::workspace_contracts::parse_skill_release_snapshot(&raw)
+                                        {
+                                            c.state
+                                                .workspace
+                                                .staged_releases_by_id
+                                                .insert(rel_snap.release_id.clone(), rel_snap);
+                                        }
+                                    }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -5989,6 +6444,7 @@ pub mod wasm_net {
                                 match crate::workspace_contracts::parse_skill_files_response(&raw) {
                                     Ok(files) => c.state.workspace.staged_files = files,
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6005,6 +6461,7 @@ pub mod wasm_net {
                                         }
                                     }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6013,8 +6470,47 @@ pub mod wasm_net {
                             "skill_history" => {
                                 c.state.workspace.selected_skill_id = Some(target_id.clone());
                                 match crate::workspace_contracts::parse_skill_history_response(&raw) {
-                                    Ok(vers) => c.state.workspace.skill_versions = vers,
+                                    Ok(vers) => {
+                                        c.state
+                                            .workspace
+                                            .skill_history_by_installation
+                                            .insert(target_id.clone(), vers.clone());
+                                        c.state.workspace.skill_versions = vers;
+                                    }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
+                                        c.state.workspace.feedback_banner = None;
+                                        c.state.workspace.error_banner = Some(err.to_string());
+                                    }
+                                }
+                            }
+                            "mcp_verify" => {
+                                let (slug, endpoint) = mcp_provider
+                                    .as_ref()
+                                    .map(|p| {
+                                        let s = if p.provider_id.is_empty() {
+                                            p.id.clone()
+                                        } else {
+                                            p.provider_id.clone()
+                                        };
+                                        (s, p.endpoint.clone())
+                                    })
+                                    .unwrap_or_else(|| (target_id.clone(), String::new()));
+                                match crate::workspace_contracts::parse_mcp_discovery_snapshot(
+                                    Some(&slug),
+                                    &endpoint,
+                                    &raw,
+                                ) {
+                                    Ok(snap) => {
+                                        c.state.workspace.mcp_discovery_generation =
+                                            c.state.workspace.mcp_discovery_generation.saturating_add(1);
+                                        c.state
+                                            .workspace
+                                            .mcp_discovery_by_provider
+                                            .insert(slug, snap);
+                                    }
+                                    Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6122,6 +6618,7 @@ pub mod wasm_net {
                                         );
                                     }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6141,6 +6638,7 @@ pub mod wasm_net {
                                         }
                                     }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6155,6 +6653,20 @@ pub mod wasm_net {
                             _ => {}
                         }
                     });
+                    if let Some(ref handle) = idem_handle {
+                        if let Some(reason) = protocol_err {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                    http_status: status,
+                                    reason,
+                                },
+                            );
+                        } else {
+                            ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Succeeded);
+                        }
+                    }
                     if should_refresh_mkt {
                         spawn_refresh_marketplace(with_ctrl, patch_ui);
                     } else if should_refresh_console {
@@ -6164,13 +6676,13 @@ pub mod wasm_net {
                     }
                 }
                 Ok((status, val_opt)) => {
-                    if let Some((ref scoped, _)) = idem_pair {
-                        ws_idem_finish(scoped, false);
-                    }
                     let detail = val_opt
                         .as_ref()
                         .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
                         .unwrap_or("request rejected");
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle_http_error(with_ctrl, handle, status, detail);
+                    }
                     set_workspace_error(
                         with_ctrl,
                         epoch,
@@ -6180,14 +6692,942 @@ pub mod wasm_net {
                     );
                 }
                 Err(err) => {
-                    if let Some((ref scoped, _)) = idem_pair {
-                        ws_idem_finish(scoped, false);
+                    if let Some(ref handle) = idem_handle {
+                        ws_idem_settle(
+                            with_ctrl,
+                            handle,
+                            WsIdemSettlement::Unknown {
+                                reason: err.to_string(),
+                            },
+                        );
                     }
                     set_workspace_error(
                         with_ctrl,
                         epoch,
                         req_gen,
                         format!("{action} error: {err}"),
+                        patch_ui,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Executes an immutable, SHA-256-verified [`PendingWorkspaceConfirmation`] intent (HF-03).
+    ///
+    /// Verifies `session_epoch`, `active_request_generation`, and recomputed intent SHA-256
+    /// fail-closed before dispatch, and executes ONLY the fixed fields inside `conf.intent`
+    /// without ever re-reading mutable `workspace` state after confirmation.
+    pub fn spawn_confirmed_workspace_intent(
+        conf: client_core::product_workspace::PendingWorkspaceConfirmation,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        let Some(intent) = conf.intent.clone() else {
+            with_ctrl(&mut |c| {
+                c.state.workspace.error_banner =
+                    Some("confirmation integrity failed: missing typed intent".to_owned());
+            });
+            patch_ui();
+            return;
+        };
+        let Ok(serialized_intent) = serde_json::to_string(&intent) else {
+            with_ctrl(&mut |c| {
+                c.state.workspace.error_banner =
+                    Some("confirmation integrity failed: unable to serialize intent".to_owned());
+            });
+            patch_ui();
+            return;
+        };
+        let computed_sha = sha256_hex(serialized_intent.as_bytes());
+        let mut csrf = None;
+        let mut cur_epoch = 0u64;
+        let mut cur_gen = 0u64;
+        let mut integrity_err: Option<&'static str> = None;
+        with_ctrl(&mut |c| {
+            cur_epoch = c.state.session.scope.session_epoch;
+            cur_gen = c.state.workspace.active_request_generation;
+            csrf = c.csrf_token_str().map(str::to_owned);
+            if let Err(err) = conf.verify_integrity(cur_epoch, cur_gen, &computed_sha) {
+                integrity_err = Some(err);
+                c.state.workspace.error_banner = Some(err.to_owned());
+            } else {
+                c.state.workspace.error_banner = None;
+            }
+        });
+        if integrity_err.is_some() {
+            patch_ui();
+            return;
+        }
+
+        let epoch = cur_epoch;
+        let req_gen = cur_gen;
+        let action_label = conf.action_kind.clone();
+        let summary_rows = conf.summary_rows.clone();
+        let intent_id = conf.intent_id.clone();
+
+        spawn_local(async move {
+            use client_core::product_workspace::WorkspaceOperationIntent;
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let check_seg = |s: &str| -> Result<(), &'static str> {
+                client_transport::routes::validate_segment(s).map(|_| ())
+            };
+            let lookup_summary = |key: &str| -> Option<String> {
+                summary_rows
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            };
+
+            let logical_id = format!("confirmed:{intent_id}:{epoch}:{req_gen}:{computed_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                ws_operation_kind(&action_label),
+                serialized_intent.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    set_workspace_error(
+                        with_ctrl,
+                        epoch,
+                        req_gen,
+                        format!("{action_label}: {err}"),
+                        patch_ui,
+                    );
+                    return;
+                }
+            };
+
+            // Step 1 for 2-step skill lifecycle operations (enable / update / rollback):
+            // acquire approval token, then re-verify fence_alive BEFORE dispatching step 2.
+            let mut acquired_approval_id: Option<String> = None;
+            struct SkillApprovalSpec {
+                sub_action: &'static str,
+                rel_id: String,
+                digest: String,
+                rec_ver: i64,
+                inst_id: String,
+                target_rel: Option<String>,
+            }
+            let approval_spec = match &intent {
+                WorkspaceOperationIntent::SkillEnable {
+                    installation_id,
+                    record_version,
+                    content_digest,
+                    ..
+                } => {
+                    let release_id = lookup_summary("Release ID")
+                        .unwrap_or_else(|| installation_id.clone());
+                    Some(SkillApprovalSpec {
+                        sub_action: "enable",
+                        rel_id: release_id,
+                        digest: content_digest.clone(),
+                        rec_ver: *record_version,
+                        inst_id: installation_id.clone(),
+                        target_rel: None,
+                    })
+                }
+                WorkspaceOperationIntent::SkillUpdate {
+                    installation_id,
+                    target_release_id,
+                    record_version,
+                    content_digest,
+                    ..
+                } => Some(SkillApprovalSpec {
+                    sub_action: "update",
+                    rel_id: target_release_id.clone(),
+                    digest: content_digest.clone(),
+                    rec_ver: *record_version,
+                    inst_id: installation_id.clone(),
+                    target_rel: Some(target_release_id.clone()),
+                }),
+                WorkspaceOperationIntent::SkillRollback {
+                    installation_id,
+                    target_release_id,
+                    record_version,
+                    content_digest,
+                    ..
+                } => Some(SkillApprovalSpec {
+                    sub_action: "rollback",
+                    rel_id: target_release_id.clone(),
+                    digest: content_digest.clone(),
+                    rec_ver: *record_version,
+                    inst_id: installation_id.clone(),
+                    target_rel: Some(target_release_id.clone()),
+                }),
+                _ => None,
+            };
+
+            if let Some(SkillApprovalSpec {
+                sub_action,
+                rel_id,
+                digest,
+                rec_ver,
+                inst_id,
+                target_rel,
+            }) = approval_spec
+            {
+                let apr_body = match crate::workspace_contracts::build_skill_approval_request(
+                    sub_action,
+                    &rel_id,
+                    &digest,
+                    Some(rec_ver),
+                    Some(&inst_id),
+                    target_rel.as_deref(),
+                ) {
+                    Ok(v) => v.to_string(),
+                    Err(err) => {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::FailedDefinitive {
+                                http_status: None,
+                                reason: err.to_string(),
+                            },
+                        );
+                        set_workspace_error(with_ctrl, epoch, req_gen, err.to_string(), patch_ui);
+                        return;
+                    }
+                };
+                let apr_idem = format!("{}-apr", idem.key);
+                let Ok(apr_req) = build_workspace_api_request(
+                    &origin,
+                    HttpMethod::Post,
+                    "/v1/extensions/skills/approvals",
+                    csrf.as_deref(),
+                    Some(apr_idem.as_str()),
+                    Some(apr_body),
+                ) else {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedRetryable {
+                            http_status: None,
+                            reason: "Failed to build approval request".to_owned(),
+                        },
+                    );
+                    set_workspace_error(
+                        with_ctrl,
+                        epoch,
+                        req_gen,
+                        "Failed to build approval request".to_owned(),
+                        patch_ui,
+                    );
+                    return;
+                };
+                match execute_api_json::<serde_json::Value>(&apr_req).await {
+                    Ok((st, Some(v))) if (200..300).contains(&st) => {
+                        if !fence_alive(with_ctrl, epoch, req_gen) {
+                            ws_idem_settle(
+                                with_ctrl,
+                                &idem,
+                                WsIdemSettlement::FailedRetryable {
+                                    http_status: None,
+                                    reason: "session epoch or workspace generation changed before follow-up".to_owned(),
+                                },
+                            );
+                            return;
+                        }
+                        match crate::workspace_contracts::parse_skill_approval_response(&v.to_string()) {
+                            Ok(parsed) => acquired_approval_id = Some(parsed.approval_id),
+                            Err(err) => {
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    &idem,
+                                    WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                        http_status: st,
+                                        reason: err.to_string(),
+                                    },
+                                );
+                                set_workspace_error(
+                                    with_ctrl,
+                                    epoch,
+                                    req_gen,
+                                    err.to_string(),
+                                    patch_ui,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    Ok((st, v_opt)) => {
+                        let detail = v_opt
+                            .as_ref()
+                            .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
+                            .unwrap_or("approval rejected");
+                        ws_idem_settle_http_error(with_ctrl, &idem, st, detail);
+                        set_workspace_error(
+                            with_ctrl,
+                            epoch,
+                            req_gen,
+                            format!("{action_label} approval failed (HTTP {st}): {detail}"),
+                            patch_ui,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::Unknown {
+                                reason: err.to_string(),
+                            },
+                        );
+                        set_workspace_error(
+                            with_ctrl,
+                            epoch,
+                            req_gen,
+                            format!("{action_label} approval error: {err}"),
+                            patch_ui,
+                        );
+                        return;
+                    }
+                }
+            }
+
+            let mut clear_update_picker = false;
+            let mut clear_mcp_upgrade_draft = false;
+
+            let built: Result<(HttpMethod, String, Option<String>, &'static str), String> =
+                match &intent {
+                    WorkspaceOperationIntent::SkillApproveRelease {
+                        stage_id,
+                        content_digest,
+                        ..
+                    } => crate::workspace_contracts::build_skill_approval_request(
+                        "install",
+                        stage_id,
+                        content_digest,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map(|v| {
+                        (
+                            HttpMethod::Post,
+                            "/v1/extensions/skills/approvals".to_owned(),
+                            Some(v.to_string()),
+                            "skill_approved",
+                        )
+                    })
+                    .map_err(|e| e.to_string()),
+                    WorkspaceOperationIntent::SkillEnable {
+                        installation_id,
+                        record_version,
+                        content_digest,
+                        ..
+                    } => check_seg(installation_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            let aid = acquired_approval_id.as_deref().unwrap_or("");
+                            crate::workspace_contracts::build_skill_enable_request(
+                                *record_version,
+                                content_digest,
+                                aid,
+                            )
+                            .map(|v| {
+                                (
+                                    HttpMethod::Post,
+                                    format!("/v1/extensions/skills/installations/{installation_id}/enable"),
+                                    Some(v.to_string()),
+                                    "refresh_mkt",
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::SkillUpdate {
+                        installation_id,
+                        target_release_id,
+                        record_version,
+                        content_digest,
+                        ..
+                    } => {
+                        clear_update_picker = true;
+                        check_seg(installation_id)
+                            .map_err(|e| e.to_owned())
+                            .and_then(|()| {
+                                let aid = acquired_approval_id.as_deref().unwrap_or("");
+                                crate::workspace_contracts::build_skill_update_or_rollback_request(
+                                    target_release_id,
+                                    *record_version,
+                                    content_digest,
+                                    aid,
+                                )
+                                .map(|v| {
+                                    (
+                                        HttpMethod::Post,
+                                        format!("/v1/extensions/skills/installations/{installation_id}/update"),
+                                        Some(v.to_string()),
+                                        "refresh_mkt",
+                                    )
+                                })
+                                .map_err(|e| e.to_string())
+                            })
+                    }
+                    WorkspaceOperationIntent::SkillRollback {
+                        installation_id,
+                        target_release_id,
+                        record_version,
+                        content_digest,
+                        ..
+                    } => check_seg(installation_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            let aid = acquired_approval_id.as_deref().unwrap_or("");
+                            crate::workspace_contracts::build_skill_update_or_rollback_request(
+                                target_release_id,
+                                *record_version,
+                                content_digest,
+                                aid,
+                            )
+                            .map(|v| {
+                                (
+                                    HttpMethod::Post,
+                                    format!("/v1/extensions/skills/installations/{installation_id}/rollback"),
+                                    Some(v.to_string()),
+                                    "refresh_mkt",
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::SkillRemove {
+                        installation_id,
+                        record_version,
+                    } => check_seg(installation_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            crate::workspace_contracts::build_skill_revision_request(*record_version)
+                                .map(|v| {
+                                    (
+                                        HttpMethod::Post,
+                                        format!("/v1/extensions/skills/installations/{installation_id}/remove"),
+                                        Some(v.to_string()),
+                                        "refresh_mkt",
+                                    )
+                                })
+                                .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::SkillRevoke {
+                        installation_id,
+                        reason,
+                        ..
+                    } => check_seg(installation_id)
+                        .map(|()| {
+                            let body = match reason {
+                                Some(r) if !r.trim().is_empty() => {
+                                    serde_json::json!({ "reason": r }).to_string()
+                                }
+                                _ => "{}".to_owned(),
+                            };
+                            (
+                                HttpMethod::Post,
+                                format!("/v1/extensions/skills/installations/{installation_id}/revoke"),
+                                Some(body),
+                                "refresh_mkt",
+                            )
+                        })
+                        .map_err(|e| e.to_owned()),
+                    WorkspaceOperationIntent::McpApprove {
+                        provider_id,
+                        record_version,
+                        manifest_digest,
+                        schema_digest,
+                    } => check_seg(provider_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            crate::workspace_contracts::build_mcp_approve_or_enable_request(
+                                *record_version,
+                                manifest_digest,
+                                schema_digest,
+                            )
+                            .map(|v| {
+                                (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_mcp_provider_action(
+                                        provider_id,
+                                        "approve",
+                                    ),
+                                    Some(v.to_string()),
+                                    "refresh_mkt",
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::McpPin {
+                        provider_id,
+                        record_version,
+                        schema_digest,
+                        tools_json,
+                        ..
+                    } => check_seg(provider_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            crate::workspace_contracts::build_mcp_pin_request(
+                                *record_version,
+                                schema_digest,
+                                tools_json,
+                            )
+                            .map(|v| {
+                                (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_mcp_provider_action(
+                                        provider_id,
+                                        "pin",
+                                    ),
+                                    Some(v.to_string()),
+                                    "refresh_mkt",
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::McpEnable {
+                        provider_id,
+                        record_version,
+                        schema_digest,
+                    } => check_seg(provider_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            let manifest_digest = lookup_summary("Manifest Digest")
+                                .unwrap_or_else(|| schema_digest.clone());
+                            crate::workspace_contracts::build_mcp_approve_or_enable_request(
+                                *record_version,
+                                &manifest_digest,
+                                schema_digest,
+                            )
+                            .map(|v| {
+                                (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_mcp_provider_action(
+                                        provider_id,
+                                        "enable",
+                                    ),
+                                    Some(v.to_string()),
+                                    "refresh_mkt",
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::McpUpgrade {
+                        provider_id,
+                        record_version,
+                        target_version,
+                        endpoint_url,
+                        tools_json,
+                        ..
+                    } => {
+                        clear_mcp_upgrade_draft = true;
+                        check_seg(provider_id)
+                            .map_err(|e| e.to_owned())
+                            .and_then(|()| {
+                                let tools_opt = if tools_json.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(tools_json.as_str())
+                                };
+                                crate::workspace_contracts::build_mcp_upgrade_request(
+                                    *record_version,
+                                    endpoint_url,
+                                    target_version,
+                                    tools_opt,
+                                )
+                                .map(|v| {
+                                    (
+                                        HttpMethod::Post,
+                                        client_transport::routes::route_mcp_provider_action(
+                                            provider_id,
+                                            "upgrade",
+                                        ),
+                                        Some(v.to_string()),
+                                        "refresh_mkt",
+                                    )
+                                })
+                                .map_err(|e| e.to_string())
+                            })
+                    }
+                    WorkspaceOperationIntent::McpRevoke {
+                        provider_id,
+                        reason,
+                        ..
+                    } => check_seg(provider_id)
+                        .map(|()| {
+                            let body = match reason {
+                                Some(r) if !r.trim().is_empty() => {
+                                    serde_json::json!({ "reason": r }).to_string()
+                                }
+                                _ => "{}".to_owned(),
+                            };
+                            (
+                                HttpMethod::Post,
+                                client_transport::routes::route_mcp_provider_action(
+                                    provider_id,
+                                    "revoke",
+                                ),
+                                Some(body),
+                                "refresh_mkt",
+                            )
+                        })
+                        .map_err(|e| e.to_owned()),
+                    WorkspaceOperationIntent::TaskApprovalDecide {
+                        approval_id,
+                        decision,
+                        request_sha256,
+                        record_version,
+                        ..
+                    } => check_seg(approval_id)
+                        .map_err(|e| e.to_owned())
+                        .and_then(|()| {
+                            let sha_opt = if request_sha256.trim().is_empty() {
+                                None
+                            } else {
+                                Some(request_sha256.as_str())
+                            };
+                            crate::workspace_contracts::build_approval_decision_request(
+                                decision,
+                                *record_version,
+                                sha_opt,
+                            )
+                            .map(|v| {
+                                (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_approval_decision(approval_id),
+                                    Some(v.to_string()),
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                        }),
+                    WorkspaceOperationIntent::MemoryDelete { memory_id, .. } => {
+                        check_seg(memory_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Delete,
+                                    format!(
+                                        "{}/{memory_id}",
+                                        client_transport::routes::ROUTE_MEMORY_CONSENTS
+                                    ),
+                                    None,
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::MemoryConsentRevoke { consent_id, .. } => {
+                        check_seg(consent_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Delete,
+                                    format!(
+                                        "{}/{consent_id}",
+                                        client_transport::routes::ROUTE_MEMORY_CONSENTS
+                                    ),
+                                    None,
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::NotifyDeleteBinding { binding_id } => {
+                        check_seg(binding_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Delete,
+                                    format!(
+                                        "{}/{binding_id}",
+                                        client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS
+                                    ),
+                                    None,
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::NotifyOptOut { binding_id, .. } => {
+                        check_seg(binding_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Post,
+                                    format!(
+                                        "{}/{binding_id}/opt-out",
+                                        client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS
+                                    ),
+                                    Some("{}".to_owned()),
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::ArtifactDelete { artifact_id, .. } => {
+                        check_seg(artifact_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Delete,
+                                    format!(
+                                        "{}/{artifact_id}",
+                                        client_transport::routes::ROUTE_ARTIFACTS_GENERATED
+                                    ),
+                                    None,
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::MultimodalRevokeArtifact { artifact_id } => {
+                        check_seg(artifact_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Delete,
+                                    format!("/v1/multimodal/artifacts/{artifact_id}"),
+                                    None,
+                                    "mm_revoked",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::DeviceRevoke { session_id } => {
+                        check_seg(session_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_device_action(
+                                        session_id, "revoke",
+                                    ),
+                                    Some("{}".to_owned()),
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::ExtractionRevoke { extraction_id } => {
+                        check_seg(extraction_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Post,
+                                    format!(
+                                        "{}/{extraction_id}/revoke",
+                                        client_transport::routes::ROUTE_WEB_EXTRACTION_ARTIFACTS
+                                    ),
+                                    Some("{}".to_owned()),
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::ConnectorRevoke { connector_id } => {
+                        check_seg(connector_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Post,
+                                    format!(
+                                        "{}/{connector_id}/revoke",
+                                        client_transport::routes::ROUTE_CONNECTORS
+                                    ),
+                                    Some("{}".to_owned()),
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::EventRotateSecret { subscription_id } => {
+                        check_seg(subscription_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Post,
+                                    client_transport::routes::route_event_subscription_action(
+                                        subscription_id,
+                                        "rotate-secret",
+                                    ),
+                                    Some("{}".to_owned()),
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::EventDelete { subscription_id } => {
+                        check_seg(subscription_id)
+                            .map(|()| {
+                                (
+                                    HttpMethod::Delete,
+                                    format!(
+                                        "{}/{subscription_id}",
+                                        client_transport::routes::ROUTE_EVENTS_SUBSCRIPTIONS
+                                    ),
+                                    None,
+                                    "refresh_console",
+                                )
+                            })
+                            .map_err(|e| e.to_owned())
+                    }
+                    WorkspaceOperationIntent::LegacyRaw {
+                        action_kind,
+                        target_id,
+                        payload_json,
+                    } => {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::FailedRetryable {
+                                http_status: None,
+                                reason: "delegated to spawn_workspace_action".to_owned(),
+                            },
+                        );
+                        spawn_workspace_action(
+                            action_kind.clone(),
+                            target_id.clone(),
+                            None,
+                            payload_json.clone(),
+                            with_ctrl,
+                            patch_ui,
+                        );
+                        return;
+                    }
+                };
+
+            let (method, path, body_opt, post_kind) = match built {
+                Ok(v) => v,
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedDefinitive {
+                            http_status: None,
+                            reason: err.clone(),
+                        },
+                    );
+                    set_workspace_error(with_ctrl, epoch, req_gen, err, patch_ui);
+                    return;
+                }
+            };
+
+            let Ok(req) = build_workspace_api_request(
+                &origin,
+                method,
+                &path,
+                csrf.as_deref(),
+                Some(idem.key.as_str()),
+                body_opt,
+            ) else {
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: format!("Failed to build request for {action_label}"),
+                    },
+                );
+                set_workspace_error(
+                    with_ctrl,
+                    epoch,
+                    req_gen,
+                    format!("Failed to build request for {action_label}"),
+                    patch_ui,
+                );
+                return;
+            };
+
+            match execute_api_json::<serde_json::Value>(&req).await {
+                Ok((status, val_opt)) if (200..300).contains(&status) => {
+                    let raw = val_opt
+                        .as_ref()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_owned());
+                    let mut should_refresh_mkt = false;
+                    let mut should_refresh_console = false;
+                    let mut protocol_err: Option<String> = None;
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch != epoch
+                            || c.state.workspace.active_request_generation != req_gen
+                        {
+                            return;
+                        }
+                        c.state.workspace.feedback_banner =
+                            Some(format!("{action_label} completed ({status})"));
+                        c.state.workspace.error_banner = None;
+                        if clear_update_picker {
+                            c.state.workspace.skill_update_picker_installation_id = None;
+                        }
+                        if clear_mcp_upgrade_draft {
+                            c.state.workspace.mcp_upgrade_draft = None;
+                        }
+                        match post_kind {
+                            "skill_approved" => {
+                                match crate::workspace_contracts::parse_skill_approval_response(&raw) {
+                                    Ok(parsed) => {
+                                        if let Some(ref mut job) =
+                                            c.state.workspace.active_ingest_job
+                                        {
+                                            job.approval_id = Some(parsed.approval_id);
+                                            job.expires_at = parsed.expires_at;
+                                            job.policy_revision = parsed.policy_revision;
+                                            job.status = "APPROVED".to_owned();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        protocol_err = Some(err.to_string());
+                                        c.state.workspace.feedback_banner = None;
+                                        c.state.workspace.error_banner = Some(err.to_string());
+                                    }
+                                }
+                            }
+                            "mm_revoked" => {
+                                c.state.workspace.multimodal_artifact = None;
+                                c.state.workspace.multimodal_jobs.clear();
+                            }
+                            "refresh_mkt" => should_refresh_mkt = true,
+                            "refresh_console" => should_refresh_console = true,
+                            _ => {}
+                        }
+                    });
+                    if let Some(reason) = protocol_err {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                http_status: status,
+                                reason,
+                            },
+                        );
+                    } else {
+                        ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                    }
+                    if should_refresh_mkt {
+                        spawn_refresh_marketplace(with_ctrl, patch_ui);
+                    } else if should_refresh_console {
+                        spawn_refresh_console_subtab(with_ctrl, patch_ui);
+                    } else {
+                        patch_ui();
+                    }
+                }
+                Ok((status, val_opt)) => {
+                    let detail = val_opt
+                        .as_ref()
+                        .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
+                        .unwrap_or("request rejected");
+                    ws_idem_settle_http_error(with_ctrl, &idem, status, detail);
+                    set_workspace_error(
+                        with_ctrl,
+                        epoch,
+                        req_gen,
+                        format!("{action_label} failed (HTTP {status}): {detail}"),
+                        patch_ui,
+                    );
+                }
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::Unknown {
+                            reason: err.to_string(),
+                        },
+                    );
+                    set_workspace_error(
+                        with_ctrl,
+                        epoch,
+                        req_gen,
+                        format!("{action_label} error: {err}"),
                         patch_ui,
                     );
                 }
@@ -6217,11 +7657,17 @@ pub mod wasm_net {
                 req_gen = c.state.workspace.active_request_generation;
                 c.state.workspace.error_banner = None;
             });
-            let logical_id = format!("form:{label}:{route}:{epoch}:{req_gen}:{}", fnv1a_hex(body_json.as_bytes()));
-            let (scoped_op, idem_key) = match ws_idem_begin(&logical_id) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    set_workspace_error(with_ctrl, epoch, req_gen, format!("{label} is already in flight"), patch_ui);
+            let body_sha = sha256_hex(body_json.as_bytes());
+            let logical_id = format!("form:{label}:{route}:{epoch}:{req_gen}:{body_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                ws_operation_kind(&label),
+                body_json.as_bytes(),
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    set_workspace_error(with_ctrl, epoch, req_gen, format!("{label}: {err}"), patch_ui);
                     return;
                 }
             };
@@ -6230,21 +7676,28 @@ pub mod wasm_net {
                 HttpMethod::Post,
                 &route,
                 csrf.as_deref(),
-                Some(&idem_key),
+                Some(idem.key.as_str()),
                 Some(body_json),
             ) else {
-                ws_idem_finish(&scoped_op, false);
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: format!("Failed to build request for {label}"),
+                    },
+                );
                 set_workspace_error(with_ctrl, epoch, req_gen, format!("Failed to build request for {label}"), patch_ui);
                 return;
             };
             match execute_api_json::<serde_json::Value>(&req).await {
                 Ok((status, val_opt)) if (200..300).contains(&status) => {
-                    ws_idem_finish(&scoped_op, true);
                     let raw = val_opt
                         .as_ref()
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "{}".to_owned());
                     let mut same_epoch = false;
+                    let mut protocol_err: Option<String> = None;
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch == epoch
                             && c.state.workspace.active_request_generation == req_gen
@@ -6254,8 +7707,19 @@ pub mod wasm_net {
                             c.state.workspace.error_banner = None;
                             if refresh_target == "skill_job" {
                                 match crate::workspace_contracts::parse_skill_ingest_response(&raw, &label) {
-                                    Ok(snap) => c.state.workspace.active_ingest_job = Some(snap),
+                                    Ok(snap) => {
+                                        c.state.workspace.active_ingest_job = Some(snap);
+                                        if let Ok(rel_snap) =
+                                            crate::workspace_contracts::parse_skill_release_snapshot(&raw)
+                                        {
+                                            c.state
+                                                .workspace
+                                                .staged_releases_by_id
+                                                .insert(rel_snap.release_id.clone(), rel_snap);
+                                        }
+                                    }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6271,8 +7735,42 @@ pub mod wasm_net {
                                             if disc.provider_id.is_empty() { None } else { Some(disc.provider_id) };
                                         c.state.workspace.mcp_discovered_endpoint_url =
                                             if disc.endpoint_url.is_empty() { None } else { Some(disc.endpoint_url) };
+                                        if let Ok(snap) =
+                                            crate::workspace_contracts::parse_mcp_discovery_snapshot(None, "", &raw)
+                                        {
+                                            c.state.workspace.mcp_discovery_generation =
+                                                c.state.workspace.mcp_discovery_generation.saturating_add(1);
+                                            c.state.workspace.mcp_adhoc_discovery = Some(snap);
+                                        }
                                     }
                                     Err(err) => {
+                                        protocol_err = Some(err.to_string());
+                                        c.state.workspace.feedback_banner = None;
+                                        c.state.workspace.error_banner = Some(err.to_string());
+                                    }
+                                }
+                            } else if refresh_target == "mcp_upgrade_discover" {
+                                let (draft_pid, draft_ep) = c
+                                    .state
+                                    .workspace
+                                    .mcp_upgrade_draft
+                                    .as_ref()
+                                    .map(|d| (Some(d.provider_id.clone()), d.endpoint_url.clone()))
+                                    .unwrap_or_else(|| (None, String::new()));
+                                match crate::workspace_contracts::parse_mcp_discovery_snapshot(
+                                    draft_pid.as_deref(),
+                                    &draft_ep,
+                                    &raw,
+                                ) {
+                                    Ok(snap) => {
+                                        c.state.workspace.mcp_discovery_generation =
+                                            c.state.workspace.mcp_discovery_generation.saturating_add(1);
+                                        if let Some(ref mut draft) = c.state.workspace.mcp_upgrade_draft {
+                                            draft.discovered = Some(snap);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        protocol_err = Some(err.to_string());
                                         c.state.workspace.feedback_banner = None;
                                         c.state.workspace.error_banner = Some(err.to_string());
                                     }
@@ -6280,6 +7778,18 @@ pub mod wasm_net {
                             }
                         }
                     });
+                    if let Some(reason) = protocol_err {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                http_status: status,
+                                reason,
+                            },
+                        );
+                    } else {
+                        ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                    }
                     if same_epoch {
                         match refresh_target {
                             "marketplace" => spawn_refresh_marketplace(with_ctrl, patch_ui),
@@ -6289,11 +7799,11 @@ pub mod wasm_net {
                     }
                 }
                 Ok((status, val_opt)) => {
-                    ws_idem_finish(&scoped_op, false);
                     let detail = val_opt
                         .as_ref()
                         .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
                         .unwrap_or("request rejected");
+                    ws_idem_settle_http_error(with_ctrl, &idem, status, detail);
                     set_workspace_error(
                         with_ctrl,
                         epoch,
@@ -6303,7 +7813,13 @@ pub mod wasm_net {
                     );
                 }
                 Err(err) => {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::Unknown {
+                            reason: err.to_string(),
+                        },
+                    );
                     set_workspace_error(with_ctrl, epoch, req_gen, format!("{label} error: {err}"), patch_ui);
                 }
             }
@@ -6332,11 +7848,17 @@ pub mod wasm_net {
                 req_gen = c.state.workspace.active_request_generation;
                 c.state.workspace.error_banner = None;
             });
-            let logical_id = format!("mm-upload:{file_name}:{}:{epoch}:{req_gen}", bytes.len());
-            let (scoped_op, idem_key) = match ws_idem_begin(&logical_id) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    set_workspace_error(with_ctrl, epoch, req_gen, "Multimodal upload already in flight".to_owned(), patch_ui);
+            let file_sha = sha256_hex(&bytes);
+            let logical_id = format!("mm-upload:{file_name}:{epoch}:{req_gen}:{file_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::UploadInit,
+                &bytes,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    set_workspace_error(with_ctrl, epoch, req_gen, format!("Multimodal upload: {err}"), patch_ui);
                     return;
                 }
             };
@@ -6346,32 +7868,80 @@ pub mod wasm_net {
                 &file_name,
                 &media_type,
                 &bytes,
-                &idem_key,
+                &idem.key,
             ) else {
-                ws_idem_finish(&scoped_op, false);
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "Failed to build multimodal upload init request".to_owned(),
+                    },
+                );
                 set_workspace_error(with_ctrl, epoch, req_gen, "Failed to build multimodal upload init request".to_owned(), patch_ui);
                 return;
             };
-            let Ok((status, Some(init_resp))) =
-                execute_api_json::<AttachmentUploadInitResponse>(&init_req).await
-            else {
-                ws_idem_finish(&scoped_op, false);
-                set_workspace_error(with_ctrl, epoch, req_gen, "multimodal upload init failed".to_owned(), patch_ui);
-                return;
+            let init_resp = match execute_api_json::<AttachmentUploadInitResponse>(&init_req).await {
+                Ok((status, Some(resp))) if (200..300).contains(&status) => resp,
+                Ok((status, None)) if (200..300).contains(&status) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                            http_status: status,
+                            reason: "multimodal upload init missing body".to_owned(),
+                        },
+                    );
+                    set_workspace_error(with_ctrl, epoch, req_gen, "multimodal upload init protocol error".to_owned(), patch_ui);
+                    return;
+                }
+                Ok((status, _)) => {
+                    ws_idem_settle_http_error(with_ctrl, &idem, status, "multimodal upload init rejected");
+                    set_workspace_error(
+                        with_ctrl,
+                        epoch,
+                        req_gen,
+                        format!("multimodal upload init rejected (HTTP {status})"),
+                        patch_ui,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::Unknown {
+                            reason: err.to_string(),
+                        },
+                    );
+                    set_workspace_error(with_ctrl, epoch, req_gen, format!("multimodal upload init error: {err}"), patch_ui);
+                    return;
+                }
             };
-            if !(200..300).contains(&status) {
-                ws_idem_finish(&scoped_op, false);
-                set_workspace_error(
+            if !fence_alive(with_ctrl, epoch, req_gen) {
+                ws_idem_settle(
                     with_ctrl,
-                    epoch,
-                    req_gen,
-                    format!("multimodal upload init rejected (HTTP {status})"),
-                    patch_ui,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "session epoch or workspace generation changed".to_owned(),
+                    },
                 );
                 return;
             }
             let chunks = split_attachment_chunks(&bytes, init_resp.max_chunk_bytes);
             for (idx, chunk) in chunks.iter().enumerate() {
+                if !fence_alive(with_ctrl, epoch, req_gen) {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedRetryable {
+                            http_status: None,
+                            reason: "session epoch or workspace generation changed".to_owned(),
+                        },
+                    );
+                    return;
+                }
                 let Ok(chunk_plan) = build_attachment_upload_chunk_plan(
                     &origin,
                     csrf.as_deref(),
@@ -6379,17 +7949,30 @@ pub mod wasm_net {
                     idx as u32,
                     chunk,
                 ) else {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::FailedRetryable {
+                            http_status: None,
+                            reason: "Failed to build chunk upload request".to_owned(),
+                        },
+                    );
                     set_workspace_error(with_ctrl, epoch, req_gen, "Failed to build chunk upload request".to_owned(), patch_ui);
                     return;
                 };
                 let Ok(resp) = execute_fetch_raw(&chunk_plan, None, Some(chunk)).await else {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::Unknown {
+                            reason: "Chunk upload network error".to_owned(),
+                        },
+                    );
                     set_workspace_error(with_ctrl, epoch, req_gen, "Chunk upload network error".to_owned(), patch_ui);
                     return;
                 };
                 if !(200..300).contains(&resp.status()) {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle_http_error(with_ctrl, &idem, resp.status(), "Chunk upload rejected");
                     set_workspace_error(
                         with_ctrl,
                         epoch,
@@ -6400,10 +7983,28 @@ pub mod wasm_net {
                     return;
                 }
             }
+            if !fence_alive(with_ctrl, epoch, req_gen) {
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "session epoch or workspace generation changed".to_owned(),
+                    },
+                );
+                return;
+            }
             let Ok(complete_req) =
                 build_attachment_upload_complete_request(&origin, csrf.as_deref(), &init_resp.upload_id)
             else {
-                ws_idem_finish(&scoped_op, false);
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "Failed to build upload complete request".to_owned(),
+                    },
+                );
                 set_workspace_error(with_ctrl, epoch, req_gen, "Failed to build upload complete request".to_owned(), patch_ui);
                 return;
             };
@@ -6416,7 +8017,14 @@ pub mod wasm_net {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                     else {
-                        ws_idem_finish(&scoped_op, false);
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem,
+                            WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                http_status: c_status,
+                                reason: "missing required field 'artifactId'".to_owned(),
+                            },
+                        );
                         set_workspace_error(
                             with_ctrl,
                             epoch,
@@ -6426,7 +8034,7 @@ pub mod wasm_net {
                         );
                         return;
                     };
-                    ws_idem_finish(&scoped_op, true);
+                    ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch == epoch
                             && c.state.workspace.active_request_generation == req_gen
@@ -6449,7 +8057,7 @@ pub mod wasm_net {
                     patch_ui();
                 }
                 Ok((c_status, _)) => {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle_http_error(with_ctrl, &idem, c_status, "Multimodal upload complete rejected");
                     set_workspace_error(
                         with_ctrl,
                         epoch,
@@ -6459,7 +8067,13 @@ pub mod wasm_net {
                     );
                 }
                 Err(err) => {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::Unknown {
+                            reason: err.to_string(),
+                        },
+                    );
                     set_workspace_error(
                         with_ctrl,
                         epoch,
@@ -6493,11 +8107,17 @@ pub mod wasm_net {
                 req_gen = c.state.workspace.active_request_generation;
                 c.state.workspace.error_banner = None;
             });
-            let logical_id = format!("skill-zip:{file_name}:{}:{epoch}:{req_gen}", bytes.len());
-            let (scoped_op, idem_key) = match ws_idem_begin(&logical_id) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    set_workspace_error(with_ctrl, epoch, req_gen, "Skill ZIP upload already in flight".to_owned(), patch_ui);
+            let zip_sha = sha256_hex(&bytes);
+            let logical_id = format!("skill-zip:{file_name}:{epoch}:{req_gen}:{zip_sha}");
+            let idem = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::SkillLifecycle,
+                &bytes,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    set_workspace_error(with_ctrl, epoch, req_gen, format!("Skill ZIP upload: {err}"), patch_ui);
                     return;
                 }
             };
@@ -6507,12 +8127,19 @@ pub mod wasm_net {
                 HttpMethod::Post,
                 csrf.as_deref(),
             ) else {
-                ws_idem_finish(&scoped_op, false);
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem,
+                    WsIdemSettlement::FailedRetryable {
+                        http_status: None,
+                        reason: "Failed to build skill ZIP upload request".to_owned(),
+                    },
+                );
                 set_workspace_error(with_ctrl, epoch, req_gen, "Failed to build skill ZIP upload request".to_owned(), patch_ui);
                 return;
             };
             plan.headers.insert("Content-Type".to_owned(), "application/zip".to_owned());
-            plan.headers.insert("Idempotency-Key".to_owned(), idem_key);
+            plan.headers.insert("Idempotency-Key".to_owned(), idem.key.clone());
             match execute_fetch_raw(&plan, None, Some(&bytes)).await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -6524,24 +8151,40 @@ pub mod wasm_net {
                     if (200..300).contains(&status) {
                         match crate::workspace_contracts::parse_skill_ingest_response(&text, &file_name) {
                             Ok(snap) => {
-                                ws_idem_finish(&scoped_op, true);
+                                ws_idem_settle(with_ctrl, &idem, WsIdemSettlement::Succeeded);
+                                let rel_snap_opt =
+                                    crate::workspace_contracts::parse_skill_release_snapshot(&text)
+                                        .ok();
                                 with_ctrl(&mut |c| {
                                     if c.state.session.scope.session_epoch == epoch
                                         && c.state.workspace.active_request_generation == req_gen
                                     {
                                         c.state.workspace.active_ingest_job = Some(snap.clone());
+                                        if let Some(ref rel_snap) = rel_snap_opt {
+                                            c.state
+                                                .workspace
+                                                .staged_releases_by_id
+                                                .insert(rel_snap.release_id.clone(), rel_snap.clone());
+                                        }
                                         c.state.workspace.feedback_banner = Some(format!("Skill ZIP staged ({status})"));
                                     }
                                 });
                                 patch_ui();
                             }
                             Err(err) => {
-                                ws_idem_finish(&scoped_op, false);
+                                ws_idem_settle(
+                                    with_ctrl,
+                                    &idem,
+                                    WsIdemSettlement::ProtocolErrorAfterPossibleCommit {
+                                        http_status: status,
+                                        reason: err.to_string(),
+                                    },
+                                );
                                 set_workspace_error(with_ctrl, epoch, req_gen, err.to_string(), patch_ui);
                             }
                         }
                     } else {
-                        ws_idem_finish(&scoped_op, false);
+                        ws_idem_settle_http_error(with_ctrl, &idem, status, "Skill ZIP upload failed");
                         set_workspace_error(
                             with_ctrl,
                             epoch,
@@ -6552,7 +8195,13 @@ pub mod wasm_net {
                     }
                 }
                 Err(err) => {
-                    ws_idem_finish(&scoped_op, false);
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem,
+                        WsIdemSettlement::Unknown {
+                            reason: err.to_string(),
+                        },
+                    );
                     set_workspace_error(with_ctrl, epoch, req_gen, format!("Skill ZIP upload error: {err}"), patch_ui);
                 }
             }

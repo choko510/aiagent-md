@@ -418,6 +418,25 @@ impl BrowserSseAdapter {
             None => BrowserSseAction::Exhausted,
         }
     }
+
+    /// Seeds the durable SSE cursor / `Last-Event-ID` when no cursor is currently set.
+    /// Never overwrites an existing cursor or `Last-Event-ID`.
+    pub fn seed_cursor_if_empty(&mut self, cursor: &str) {
+        let trimmed = cursor.trim();
+        if trimmed.is_empty()
+            || self.state.after_cursor().is_some()
+            || self.state.last_event_id().is_some()
+        {
+            return;
+        }
+        let frame = SseFrame {
+            id: Some(trimmed.to_owned()),
+            event: Some("heartbeat".to_owned()),
+            data: String::new(),
+            retry_ms: None,
+        };
+        let _ = self.state.record_frame(&frame);
+    }
 }
 
 // ============================================================================
@@ -1025,5 +1044,44 @@ pub fn evaluate_browser_support(caps: &BrowserCapabilities) -> BrowserSupportDec
             missing_features: missing,
             fallback_path: STATIC_RECOVERY_PATH.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_cursor_if_empty_seeds_once_and_never_overwrites_existing_cursor() {
+        let mut adapter = BrowserSseAdapter::default();
+        assert_eq!(adapter.state.after_cursor(), None);
+        assert_eq!(adapter.state.last_event_id(), None);
+
+        // Blank cursor is ignored.
+        adapter.seed_cursor_if_empty("   ");
+        assert_eq!(adapter.state.after_cursor(), None);
+        assert_eq!(adapter.state.last_event_id(), None);
+
+        // First non-empty cursor seeds both after_cursor and last_event_id.
+        adapter.seed_cursor_if_empty(" cur_initial_001 ");
+        assert_eq!(adapter.state.after_cursor(), Some("cur_initial_001"));
+        assert_eq!(adapter.state.last_event_id(), Some("cur_initial_001"));
+
+        // Subsequent seed call must NOT overwrite the existing cursor.
+        adapter.seed_cursor_if_empty("cur_overwrite_attempt");
+        assert_eq!(adapter.state.after_cursor(), Some("cur_initial_001"));
+        assert_eq!(adapter.state.last_event_id(), Some("cur_initial_001"));
+
+        // After advancing via an incoming SSE frame, seed_cursor_if_empty still does not overwrite.
+        let frame = SseFrame {
+            id: Some("cur_live_002".to_owned()),
+            event: Some("heartbeat".to_owned()),
+            data: String::new(),
+            retry_ms: None,
+        };
+        let _ = adapter.on_frame(&frame, 1000).expect("valid frame");
+        assert_eq!(adapter.state.after_cursor(), Some("cur_live_002"));
+        adapter.seed_cursor_if_empty("cur_stale_000");
+        assert_eq!(adapter.state.after_cursor(), Some("cur_live_002"));
     }
 }

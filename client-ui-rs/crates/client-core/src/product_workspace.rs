@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::navigation::PrimarySection;
@@ -592,8 +594,130 @@ fn decode_query_component(raw: &str) -> String {
 }
 
 
-/// Pending explicit user confirmation for a destructive or security-sensitive workspace action.
+/// Typed operation intent for immutable workspace confirmation flows (HF-03).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceOperationIntent {
+    SkillApproveRelease {
+        approval_id: String,
+        stage_id: String,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillEnable {
+        installation_id: String,
+        record_version: i64,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillUpdate {
+        installation_id: String,
+        target_release_id: String,
+        record_version: i64,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillRollback {
+        installation_id: String,
+        target_release_id: String,
+        record_version: i64,
+        content_digest: String,
+        policy_revision: String,
+    },
+    SkillRemove {
+        installation_id: String,
+        record_version: i64,
+    },
+    SkillRevoke {
+        installation_id: String,
+        record_version: i64,
+        reason: Option<String>,
+    },
+    McpApprove {
+        provider_id: String,
+        record_version: i64,
+        manifest_digest: String,
+        schema_digest: String,
+    },
+    McpPin {
+        provider_id: String,
+        record_version: i64,
+        pinned_version: String,
+        schema_digest: String,
+        tools_json: String,
+    },
+    McpEnable {
+        provider_id: String,
+        record_version: i64,
+        schema_digest: String,
+    },
+    McpUpgrade {
+        provider_id: String,
+        record_version: i64,
+        target_version: String,
+        endpoint_url: String,
+        schema_digest: String,
+        tools_json: String,
+    },
+    McpRevoke {
+        provider_id: String,
+        record_version: i64,
+        reason: Option<String>,
+    },
+    TaskApprovalDecide {
+        task_id: String,
+        approval_id: String,
+        decision: String,
+        request_sha256: String,
+        record_version: i64,
+        goal_revision: i64,
+    },
+    MemoryDelete {
+        memory_id: String,
+        version: i64,
+    },
+    MemoryConsentRevoke {
+        consent_id: String,
+        scope: String,
+    },
+    NotifyDeleteBinding {
+        binding_id: String,
+    },
+    NotifyOptOut {
+        binding_id: String,
+        reason: Option<String>,
+    },
+    ArtifactDelete {
+        artifact_id: String,
+        version: i64,
+    },
+    MultimodalRevokeArtifact {
+        artifact_id: String,
+    },
+    DeviceRevoke {
+        session_id: String,
+    },
+    ExtractionRevoke {
+        extraction_id: String,
+    },
+    ConnectorRevoke {
+        connector_id: String,
+    },
+    EventRotateSecret {
+        subscription_id: String,
+    },
+    EventDelete {
+        subscription_id: String,
+    },
+    LegacyRaw {
+        action_kind: String,
+        target_id: String,
+        payload_json: Option<String>,
+    },
+}
+
+/// Pending explicit user confirmation for a destructive or security-sensitive workspace action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingWorkspaceConfirmation {
     pub action_kind: String,
@@ -601,6 +725,56 @@ pub struct PendingWorkspaceConfirmation {
     pub title: String,
     pub detail: String,
     pub payload_json: String,
+    #[serde(default)]
+    pub intent_id: String,
+    #[serde(default)]
+    pub captured_session_epoch: u64,
+    #[serde(default)]
+    pub captured_request_generation: u64,
+    #[serde(default)]
+    pub summary_rows: Vec<(String, String)>,
+    #[serde(default)]
+    pub intent: Option<WorkspaceOperationIntent>,
+    #[serde(default)]
+    pub payload_sha256: String,
+}
+
+impl PendingWorkspaceConfirmation {
+    /// Verifies that this confirmation is still bound to the active session epoch,
+    /// workspace request generation, and immutable payload SHA-256 digest (fail-closed).
+    pub fn verify_integrity(
+        &self,
+        current_session_epoch: u64,
+        current_request_generation: u64,
+        recomputed_sha256: &str,
+    ) -> Result<(), &'static str> {
+        if self.captured_session_epoch != current_session_epoch {
+            return Err("confirmation expired: session epoch changed");
+        }
+        if self.captured_request_generation != current_request_generation {
+            return Err("confirmation expired: request generation changed");
+        }
+        if self.payload_sha256.trim().is_empty() || recomputed_sha256.trim().is_empty() {
+            return Err("confirmation integrity failed: missing payload digest");
+        }
+        if !constant_time_str_eq(&self.payload_sha256, recomputed_sha256) {
+            return Err("confirmation integrity failed: payload digest mismatch");
+        }
+        Ok(())
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,6 +807,14 @@ pub struct SkillIngestJobSnapshot {
     pub policy_revision: Option<String>,
     #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub skill_name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
+    #[serde(default)]
+    pub scan_blocking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -662,6 +844,61 @@ pub struct SkillVersionEntry {
     pub status: String,
     pub installed_at: String,
     pub active: bool,
+    #[serde(default)]
+    pub skill_name: String,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
+    #[serde(default)]
+    pub scan_blocking: bool,
+    #[serde(default)]
+    pub trust_level: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub policy_revision: String,
+}
+
+/// Staged or candidate skill release snapshot for explicit update and rollback selection (HF-02).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReleaseSnapshot {
+    pub release_id: String,
+    pub skill_name: String,
+    pub version: String,
+    pub content_digest: String,
+    pub state: String,
+    pub trust_level: String,
+    pub scan_blocking: bool,
+    pub requested_capabilities: Vec<String>,
+    pub dependencies: Vec<String>,
+    pub policy_revision: String,
+}
+
+/// Per-provider or ad-hoc MCP discovery snapshot (HF-05).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDiscoverySnapshot {
+    pub provider_id: String,
+    pub endpoint_url: String,
+    pub transport: String,
+    pub protocol_revision: String,
+    pub server_name: String,
+    pub server_version: String,
+    pub schema_digest: String,
+    pub tools_json: String,
+    pub tool_names: Vec<String>,
+    pub discovery_generation: u64,
+    pub matches_pinned_schema: Option<bool>,
+}
+
+/// Draft state for upgrading an existing pinned MCP provider (HF-05).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpUpgradeDraft {
+    pub provider_id: String,
+    pub endpoint_url: String,
+    pub pinned_version: String,
+    pub discovered: Option<McpDiscoverySnapshot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -953,6 +1190,9 @@ pub struct ProductWorkspaceState {
     pub installed_skills: Vec<InstalledSkillItem>,
     pub selected_skill_id: Option<String>,
     pub skill_versions: Vec<SkillVersionEntry>,
+    pub skill_history_by_installation: BTreeMap<String, Vec<SkillVersionEntry>>,
+    pub staged_releases_by_id: BTreeMap<String, SkillReleaseSnapshot>,
+    pub skill_update_picker_installation_id: Option<String>,
     pub mcp_providers: Vec<McpProviderItem>,
     pub selected_mcp_id: Option<String>,
     pub mcp_discovered_tools: Vec<String>,
@@ -960,6 +1200,10 @@ pub struct ProductWorkspaceState {
     pub mcp_discovered_schema_digest: Option<String>,
     pub mcp_discovered_provider_id: Option<String>,
     pub mcp_discovered_endpoint_url: Option<String>,
+    pub mcp_discovery_by_provider: BTreeMap<String, McpDiscoverySnapshot>,
+    pub mcp_adhoc_discovery: Option<McpDiscoverySnapshot>,
+    pub mcp_discovery_generation: u64,
+    pub mcp_upgrade_draft: Option<McpUpgradeDraft>,
     // Console: Browser & Live
     pub browser_sessions: Vec<BrowserSessionItem>,
     pub live_sessions: Vec<LiveSessionItem>,
@@ -1040,6 +1284,9 @@ impl ProductWorkspaceState {
         self.installed_skills.clear();
         self.selected_skill_id = None;
         self.skill_versions.clear();
+        self.skill_history_by_installation.clear();
+        self.staged_releases_by_id.clear();
+        self.skill_update_picker_installation_id = None;
         self.mcp_providers.clear();
         self.selected_mcp_id = None;
         self.mcp_discovered_tools.clear();
@@ -1047,6 +1294,10 @@ impl ProductWorkspaceState {
         self.mcp_discovered_schema_digest = None;
         self.mcp_discovered_provider_id = None;
         self.mcp_discovered_endpoint_url = None;
+        self.mcp_discovery_by_provider.clear();
+        self.mcp_adhoc_discovery = None;
+        self.mcp_discovery_generation = self.mcp_discovery_generation.saturating_add(1);
+        self.mcp_upgrade_draft = None;
         self.browser_sessions.clear();
         self.live_sessions.clear();
         self.extraction_records.clear();
@@ -1075,6 +1326,11 @@ impl ProductWorkspaceState {
         self.multimodal_jobs.clear();
         self.multimodal_status_summary = None;
         self.safe_start.emergency_stopped = false;
+    }
+
+    /// Purges all tenant-scoped workspace state on session or workspace change.
+    pub fn purge_for_session_change(&mut self) {
+        self.purge();
     }
 }
 
@@ -1167,5 +1423,252 @@ mod tests {
 
         let unicode_key = r#"{"\u0074oken":"secret","lkgThemeId":"clean"}"#;
         assert!(migrate_legacy_safestart_json(unicode_key).is_none());
+    }
+
+    #[test]
+    fn pending_workspace_confirmation_verify_integrity_enforces_epoch_generation_and_digest() {
+        let confirm = PendingWorkspaceConfirmation {
+            action_kind: "skill_update".into(),
+            target_id: "inst-1".into(),
+            title: "Update skill".into(),
+            detail: "Update inst-1 to release rel-2".into(),
+            payload_json: r#"{"targetReleaseId":"rel-2"}"#.into(),
+            intent_id: "intent-42".into(),
+            captured_session_epoch: 7,
+            captured_request_generation: 13,
+            summary_rows: vec![
+                ("Installation".into(), "inst-1".into()),
+                ("Release".into(), "rel-2".into()),
+            ],
+            intent: Some(WorkspaceOperationIntent::SkillUpdate {
+                installation_id: "inst-1".into(),
+                target_release_id: "rel-2".into(),
+                record_version: 3,
+                content_digest: "sha256:abc".into(),
+                policy_revision: "pol-9".into(),
+            }),
+            payload_sha256: "e3b0c44298fc1c149afbf4c8996fb924".into(),
+        };
+
+        assert_eq!(
+            confirm.verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924"),
+            Ok(())
+        );
+        assert!(confirm
+            .verify_integrity(8, 13, "e3b0c44298fc1c149afbf4c8996fb924")
+            .is_err());
+        assert!(confirm
+            .verify_integrity(7, 14, "e3b0c44298fc1c149afbf4c8996fb924")
+            .is_err());
+        assert!(confirm
+            .verify_integrity(7, 13, "deadbeef000000000000000000000000")
+            .is_err());
+        assert!(confirm.verify_integrity(7, 13, "").is_err());
+
+        let missing_digest = PendingWorkspaceConfirmation {
+            payload_sha256: String::new(),
+            ..confirm.clone()
+        };
+        assert!(missing_digest
+            .verify_integrity(7, 13, "e3b0c44298fc1c149afbf4c8996fb924")
+            .is_err());
+
+        let legacy_default = PendingWorkspaceConfirmation {
+            action_kind: "skill_revoke".into(),
+            target_id: "sk1".into(),
+            title: "Revoke".into(),
+            detail: "d".into(),
+            payload_json: "{}".into(),
+            ..Default::default()
+        };
+        assert!(legacy_default.intent.is_none());
+        assert_eq!(legacy_default.captured_session_epoch, 0);
+        assert!(legacy_default.payload_sha256.is_empty());
+        assert!(legacy_default
+            .verify_integrity(0, 0, "e3b0c44298fc1c149afbf4c8996fb924")
+            .is_err());
+    }
+
+    #[test]
+    fn skill_history_by_installation_isolates_entries_per_installation() {
+        let mut ws = ProductWorkspaceState::default();
+        ws.skill_history_by_installation.insert(
+            "inst-alpha".into(),
+            vec![SkillVersionEntry {
+                release_id: "rel-a1".into(),
+                content_digest: "sha256:aaa".into(),
+                version: "1.0.0".into(),
+                status: "ACTIVE".into(),
+                installed_at: "2026-12-09T00:00:00Z".into(),
+                active: true,
+                skill_name: "alpha-skill".into(),
+                requested_capabilities: vec!["net.read".into()],
+                scan_blocking: false,
+                trust_level: "verified".into(),
+                dependencies: vec!["core@1".into()],
+                policy_revision: "pol-1".into(),
+            }],
+        );
+        ws.skill_history_by_installation.insert(
+            "inst-beta".into(),
+            vec![SkillVersionEntry {
+                release_id: "rel-b2".into(),
+                content_digest: "sha256:bbb".into(),
+                version: "2.1.0".into(),
+                status: "STAGED".into(),
+                installed_at: "2026-12-09T01:00:00Z".into(),
+                active: false,
+                skill_name: "beta-skill".into(),
+                requested_capabilities: vec!["fs.write".into()],
+                scan_blocking: true,
+                trust_level: "untrusted".into(),
+                dependencies: vec![],
+                policy_revision: "pol-2".into(),
+            }],
+        );
+
+        ws.skill_history_by_installation.remove("inst-alpha");
+        assert!(!ws.skill_history_by_installation.contains_key("inst-alpha"));
+        let beta = ws
+            .skill_history_by_installation
+            .get("inst-beta")
+            .expect("inst-beta history remains intact");
+        assert_eq!(beta.len(), 1);
+        assert_eq!(beta[0].skill_name, "beta-skill");
+        assert!(beta[0].scan_blocking);
+        assert_eq!(beta[0].policy_revision, "pol-2");
+    }
+
+    #[test]
+    fn mcp_discovery_by_provider_isolates_snapshots_and_adhoc_state() {
+        let mut ws = ProductWorkspaceState::default();
+        let prov1 = McpDiscoverySnapshot {
+            provider_id: "prov-1".into(),
+            endpoint_url: "https://mcp1.example/rpc".into(),
+            transport: "streamable_http".into(),
+            protocol_revision: "2025-03-26".into(),
+            server_name: "SearchMCP".into(),
+            server_version: "1.2.0".into(),
+            schema_digest: "sha256:s1".into(),
+            tools_json: r#"[{"name":"search"}]"#.into(),
+            tool_names: vec!["search".into()],
+            discovery_generation: 1,
+            matches_pinned_schema: Some(true),
+        };
+        let prov2 = McpDiscoverySnapshot {
+            provider_id: "prov-2".into(),
+            endpoint_url: "https://mcp2.example/rpc".into(),
+            transport: "sse".into(),
+            protocol_revision: "2025-03-26".into(),
+            server_name: "CalendarMCP".into(),
+            server_version: "2.0.0".into(),
+            schema_digest: "sha256:s2".into(),
+            tools_json: r#"[{"name":"list_events"}]"#.into(),
+            tool_names: vec!["list_events".into()],
+            discovery_generation: 2,
+            matches_pinned_schema: Some(false),
+        };
+        let adhoc = McpDiscoverySnapshot {
+            provider_id: String::new(),
+            endpoint_url: "https://adhoc.example/rpc".into(),
+            transport: "streamable_http".into(),
+            protocol_revision: "2025-03-26".into(),
+            server_name: "AdhocMCP".into(),
+            server_version: "0.1.0".into(),
+            schema_digest: "sha256:adhoc".into(),
+            tools_json: "[]".into(),
+            tool_names: vec![],
+            discovery_generation: 3,
+            matches_pinned_schema: None,
+        };
+
+        ws.mcp_discovery_by_provider
+            .insert("prov-1".into(), prov1.clone());
+        ws.mcp_discovery_by_provider
+            .insert("prov-2".into(), prov2.clone());
+        ws.mcp_adhoc_discovery = Some(adhoc.clone());
+        ws.mcp_discovery_generation = 3;
+
+        ws.mcp_discovery_by_provider.remove("prov-1");
+        assert!(!ws.mcp_discovery_by_provider.contains_key("prov-1"));
+        assert_eq!(ws.mcp_discovery_by_provider.get("prov-2"), Some(&prov2));
+        assert_eq!(ws.mcp_adhoc_discovery.as_ref(), Some(&adhoc));
+    }
+
+    #[test]
+    fn purge_for_session_change_wipes_all_hf02_hf03_hf05_state() {
+        let mut ws = ProductWorkspaceState::default();
+        ws.skill_history_by_installation.insert(
+            "inst-1".into(),
+            vec![SkillVersionEntry {
+                release_id: "rel-1".into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            }],
+        );
+        ws.staged_releases_by_id.insert(
+            "rel-2".into(),
+            SkillReleaseSnapshot {
+                release_id: "rel-2".into(),
+                skill_name: "demo".into(),
+                version: "1.1.0".into(),
+                content_digest: "sha256:110".into(),
+                state: "STAGED".into(),
+                trust_level: "verified".into(),
+                scan_blocking: false,
+                requested_capabilities: vec!["net.read".into()],
+                dependencies: vec![],
+                policy_revision: "pol-3".into(),
+            },
+        );
+        ws.skill_update_picker_installation_id = Some("inst-1".into());
+        let snap = McpDiscoverySnapshot {
+            provider_id: "prov-1".into(),
+            endpoint_url: "https://mcp.example/rpc".into(),
+            discovery_generation: 4,
+            ..Default::default()
+        };
+        ws.mcp_discovery_by_provider
+            .insert("prov-1".into(), snap.clone());
+        ws.mcp_adhoc_discovery = Some(snap.clone());
+        ws.mcp_discovery_generation = 4;
+        ws.mcp_upgrade_draft = Some(McpUpgradeDraft {
+            provider_id: "prov-1".into(),
+            endpoint_url: "https://mcp.example/rpc".into(),
+            pinned_version: "1.0.0".into(),
+            discovered: Some(snap),
+        });
+        ws.pending_confirmation = Some(PendingWorkspaceConfirmation {
+            action_kind: "mcp_upgrade".into(),
+            target_id: "prov-1".into(),
+            title: "Upgrade MCP".into(),
+            detail: "Confirm upgrade".into(),
+            payload_json: "{}".into(),
+            intent_id: "i-1".into(),
+            captured_session_epoch: 1,
+            captured_request_generation: 2,
+            summary_rows: vec![("Provider".into(), "prov-1".into())],
+            intent: Some(WorkspaceOperationIntent::McpRevoke {
+                provider_id: "prov-1".into(),
+                record_version: 2,
+                reason: Some("test".into()),
+            }),
+            payload_sha256: "abc".into(),
+        });
+
+        let prev_req_gen = ws.active_request_generation;
+        let prev_disc_gen = ws.mcp_discovery_generation;
+
+        ws.purge_for_session_change();
+
+        assert!(ws.skill_history_by_installation.is_empty());
+        assert!(ws.staged_releases_by_id.is_empty());
+        assert!(ws.skill_update_picker_installation_id.is_none());
+        assert!(ws.mcp_discovery_by_provider.is_empty());
+        assert!(ws.mcp_adhoc_discovery.is_none());
+        assert!(ws.mcp_upgrade_draft.is_none());
+        assert!(ws.pending_confirmation.is_none());
+        assert_eq!(ws.active_request_generation, prev_req_gen + 1);
+        assert_eq!(ws.mcp_discovery_generation, prev_disc_gen + 1);
     }
 }

@@ -9,10 +9,13 @@
 //!   of fabricating fallback IDs/statuses or sending empty `{}` payloads.
 
 use client_core::product_workspace::{
-    InstalledSkillItem, McpProviderItem, SkillIngestJobSnapshot, SkillVersionEntry,
-    StagedSkillFileEntry,
+    InstalledSkillItem, McpDiscoverySnapshot, McpProviderItem, PendingWorkspaceConfirmation,
+    SkillIngestJobSnapshot, SkillReleaseSnapshot, SkillVersionEntry, StagedSkillFileEntry,
+    WorkspaceOperationIntent,
 };
+use client_transport::sha256_hex;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Protocol or contract validation error surfaced directly to the UI error banner.
@@ -102,6 +105,110 @@ fn require_positive_revision(
         });
     }
     Ok(value)
+}
+
+fn extract_string_list(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    match val {
+        Some(Value::Array(arr)) => {
+            for entry in arr {
+                let candidate = entry
+                    .as_str()
+                    .or_else(|| entry.get("name").and_then(Value::as_str))
+                    .or_else(|| entry.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(item) = candidate
+                    && !out.iter().any(|existing: &String| existing == item)
+                {
+                    out.push(item.to_owned());
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for key in map.keys() {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_requested_capabilities(release: Option<&Value>, root: Option<&Value>) -> Vec<String> {
+    let candidates = [
+        release.and_then(|r| r.pointer("/manifest/permissions")),
+        release.and_then(|r| r.get("requestedCapabilities")),
+        release.and_then(|r| r.pointer("/manifest/capabilities")),
+        release.and_then(|r| r.get("capabilities")),
+        root.and_then(|r| r.get("requestedCapabilities")),
+        root.and_then(|r| r.pointer("/manifest/permissions")),
+        root.and_then(|r| r.pointer("/manifest/capabilities")),
+        root.and_then(|r| r.get("capabilities")),
+    ];
+    for candidate in candidates {
+        let items = extract_string_list(candidate);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    Vec::new()
+}
+
+fn extract_dependencies(release: Option<&Value>) -> Vec<String> {
+    let candidates = [
+        release.and_then(|r| r.pointer("/manifest/dependencies")),
+        release.and_then(|r| r.get("dependencies")),
+    ];
+    for candidate in candidates {
+        let items = extract_string_list(candidate);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    Vec::new()
+}
+
+fn extract_scan_blocking(release: Option<&Value>, root: Option<&Value>) -> bool {
+    if let Some(flag) = release
+        .and_then(|r| r.pointer("/scan/blocking"))
+        .and_then(Value::as_bool)
+        .or_else(|| release.and_then(|r| r.get("scanBlocking")).and_then(Value::as_bool))
+        .or_else(|| root.and_then(|r| r.pointer("/scan/blocking")).and_then(Value::as_bool))
+        .or_else(|| root.and_then(|r| r.get("scanBlocking")).and_then(Value::as_bool))
+    {
+        return flag;
+    }
+    release
+        .and_then(|r| r.pointer("/scan/decision"))
+        .or_else(|| root.and_then(|r| r.pointer("/scan/decision")))
+        .and_then(Value::as_str)
+        .map(|s| {
+            let norm = s.trim().to_ascii_lowercase();
+            matches!(norm.as_str(), "block" | "blocked")
+        })
+        .unwrap_or(false)
+}
+
+fn compute_sorted_string_diff(current: &[String], next: &[String]) -> (Vec<String>, Vec<String>) {
+    let current_set: BTreeSet<String> = current
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let next_set: BTreeSet<String> = next
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let added = next_set.difference(&current_set).cloned().collect();
+    let removed = current_set.difference(&next_set).cloned().collect();
+    (added, removed)
 }
 
 // ============================================================================
@@ -325,6 +432,30 @@ pub fn parse_skill_ingest_response(
         .or_else(|| v.get("approvalId").and_then(Value::as_str))
         .map(str::to_owned);
 
+    let skill_name = release
+        .and_then(|r| r.pointer("/manifest/name"))
+        .and_then(Value::as_str)
+        .or_else(|| release.and_then(|r| r.get("skillName")).and_then(Value::as_str))
+        .or_else(|| release.and_then(|r| r.get("name")).and_then(Value::as_str))
+        .or_else(|| v.get("skillName").and_then(Value::as_str))
+        .or_else(|| v.pointer("/manifest/name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let version = release
+        .and_then(|r| r.pointer("/manifest/version"))
+        .and_then(Value::as_str)
+        .or_else(|| release.and_then(|r| r.get("version")).and_then(Value::as_str))
+        .or_else(|| v.get("version").and_then(Value::as_str))
+        .or_else(|| v.pointer("/manifest/version").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let requested_capabilities = extract_requested_capabilities(release, Some(&v));
+    let scan_blocking = extract_scan_blocking(release, Some(&v));
+
     Ok(SkillIngestJobSnapshot {
         job_id,
         source_type: source_type.to_owned(),
@@ -337,11 +468,16 @@ pub fn parse_skill_ingest_response(
         policy_revision: receipt_result
             .and_then(|r| r.get("policyRevision"))
             .and_then(Value::as_str)
+            .or_else(|| release.and_then(|r| r.get("policyRevision")).and_then(Value::as_str))
             .map(str::to_owned),
         expires_at: receipt_result
             .and_then(|r| r.get("expiresAt"))
             .and_then(Value::as_str)
             .map(str::to_owned),
+        skill_name,
+        version,
+        requested_capabilities,
+        scan_blocking,
     })
 }
 
@@ -551,6 +687,33 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let skill_name = item
+            .pointer("/manifest/name")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("skillName").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let requested_capabilities = extract_requested_capabilities(Some(item), None);
+        let scan_blocking = extract_scan_blocking(Some(item), None);
+        let trust_level = item
+            .get("trustLevel")
+            .or_else(|| item.pointer("/trust/level"))
+            .or_else(|| item.pointer("/scan/riskClass"))
+            .or_else(|| item.pointer("/scan/decision"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let dependencies = extract_dependencies(Some(item));
+        let policy_revision = item
+            .get("policyRevision")
+            .or_else(|| item.pointer("/policy/revision"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         out.push(SkillVersionEntry {
             release_id,
             content_digest,
@@ -561,9 +724,278 @@ pub fn parse_skill_history_response(body: &str) -> Result<Vec<SkillVersionEntry>
                 .get("active")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            skill_name,
+            requested_capabilities,
+            scan_blocking,
+            trust_level,
+            dependencies,
+            policy_revision,
         });
     }
     Ok(out)
+}
+
+/// Strictly parses a staged skill release snapshot from ingest, stage, or job responses
+/// (supports `receipt.result.release`, `release`, or top-level release object).
+pub fn parse_skill_release_snapshot(body: &str) -> Result<SkillReleaseSnapshot, ContractError> {
+    let op = "parse_skill_release_snapshot";
+    let v: Value = serde_json::from_str(body).map_err(|e| ContractError::InvalidJson {
+        operation: op,
+        detail: e.to_string(),
+    })?;
+    let receipt_result = v.pointer("/receipt/result");
+    let rel = receipt_result
+        .and_then(|r| r.get("release"))
+        .or_else(|| v.get("release"))
+        .unwrap_or(&v);
+
+    let release_id = rel
+        .get("id")
+        .or_else(|| rel.get("releaseId"))
+        .or_else(|| v.get("releaseId"))
+        .or_else(|| v.get("stageId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ContractError::MissingRequiredField {
+            operation: op,
+            field: "release.id",
+        })?
+        .to_owned();
+
+    let content_digest = rel
+        .get("contentDigest")
+        .or_else(|| v.get("contentDigest"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ContractError::MissingRequiredField {
+            operation: op,
+            field: "release.contentDigest",
+        })?
+        .to_owned();
+
+    let state = rel
+        .get("state")
+        .or_else(|| rel.get("status"))
+        .or_else(|| v.pointer("/job/status"))
+        .or_else(|| v.get("status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ContractError::MissingRequiredField {
+            operation: op,
+            field: "release.state",
+        })?
+        .to_owned();
+
+    let skill_name = rel
+        .pointer("/manifest/name")
+        .and_then(Value::as_str)
+        .or_else(|| rel.get("skillName").and_then(Value::as_str))
+        .or_else(|| rel.get("name").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    let version = rel
+        .pointer("/manifest/version")
+        .and_then(Value::as_str)
+        .or_else(|| rel.get("version").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    let trust_level = rel
+        .get("trustLevel")
+        .or_else(|| rel.pointer("/trust/level"))
+        .or_else(|| rel.pointer("/scan/riskClass"))
+        .or_else(|| rel.pointer("/scan/decision"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    let policy_revision = rel
+        .get("policyRevision")
+        .or_else(|| receipt_result.and_then(|r| r.get("policyRevision")))
+        .or_else(|| v.get("policyRevision"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    Ok(SkillReleaseSnapshot {
+        release_id,
+        skill_name,
+        version,
+        content_digest,
+        state,
+        trust_level,
+        scan_blocking: extract_scan_blocking(Some(rel), Some(&v)),
+        requested_capabilities: extract_requested_capabilities(Some(rel), Some(&v)),
+        dependencies: extract_dependencies(Some(rel)),
+        policy_revision,
+    })
+}
+
+/// Computes deterministic `(added, removed)` capability diffs between installed and target releases.
+#[must_use]
+pub fn compute_capability_diff(
+    installed_caps: &[String],
+    target_caps: &[String],
+) -> (Vec<String>, Vec<String>) {
+    compute_sorted_string_diff(installed_caps, target_caps)
+}
+
+/// Fail-closed validation ensuring a candidate release target belongs to the selected installation
+/// and represents a real, SHA-256-verified state transition (HF-02).
+pub fn verify_skill_target_belongs_to_installation(
+    installed: &InstalledSkillItem,
+    target_skill_name: &str,
+    target_release_id: &str,
+    target_digest: &str,
+) -> Result<(), ContractError> {
+    let op = "verify_skill_target_belongs_to_installation";
+    let rel_id = require_non_empty(op, "targetReleaseId", target_release_id)?;
+    let _ = require_sha256(op, "targetDigest", target_digest)?;
+    if rel_id == installed.release_id.trim() {
+        return Err(ContractError::InvalidContractValue {
+            operation: op,
+            field: "targetReleaseId",
+            reason: format!(
+                "target release '{rel_id}' is already the active release for this installation"
+            ),
+        });
+    }
+    let installed_name = installed.name.trim();
+    let candidate_name = target_skill_name.trim();
+    if !installed_name.is_empty()
+        && !candidate_name.is_empty()
+        && !installed_name.eq_ignore_ascii_case(candidate_name)
+    {
+        return Err(ContractError::InvalidContractValue {
+            operation: op,
+            field: "targetSkillName",
+            reason: format!(
+                "cross-skill target mismatch: installation is '{installed_name}' but target release belongs to '{candidate_name}'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Builds an immutable, SHA-256-bound [`PendingWorkspaceConfirmation`] from a typed
+/// [`WorkspaceOperationIntent`] (HF-03).
+pub fn build_pending_confirmation(
+    intent: WorkspaceOperationIntent,
+    session_epoch: u64,
+    request_generation: u64,
+    title: String,
+    detail: String,
+    summary_rows: Vec<(String, String)>,
+) -> Result<PendingWorkspaceConfirmation, ContractError> {
+    let op = "build_pending_confirmation";
+    let (action_kind, target_id) = match &intent {
+        WorkspaceOperationIntent::SkillApproveRelease { stage_id, .. } => {
+            ("skill_approve_release".to_owned(), stage_id.clone())
+        }
+        WorkspaceOperationIntent::SkillEnable {
+            installation_id, ..
+        } => ("skill_enable".to_owned(), installation_id.clone()),
+        WorkspaceOperationIntent::SkillUpdate {
+            installation_id, ..
+        } => ("skill_update".to_owned(), installation_id.clone()),
+        WorkspaceOperationIntent::SkillRollback {
+            installation_id, ..
+        } => ("skill_rollback".to_owned(), installation_id.clone()),
+        WorkspaceOperationIntent::SkillRemove {
+            installation_id, ..
+        } => ("skill_remove".to_owned(), installation_id.clone()),
+        WorkspaceOperationIntent::SkillRevoke {
+            installation_id, ..
+        } => ("skill_revoke".to_owned(), installation_id.clone()),
+        WorkspaceOperationIntent::McpApprove { provider_id, .. } => {
+            ("mcp_approve".to_owned(), provider_id.clone())
+        }
+        WorkspaceOperationIntent::McpPin { provider_id, .. } => {
+            ("mcp_pin".to_owned(), provider_id.clone())
+        }
+        WorkspaceOperationIntent::McpEnable { provider_id, .. } => {
+            ("mcp_enable".to_owned(), provider_id.clone())
+        }
+        WorkspaceOperationIntent::McpUpgrade { provider_id, .. } => {
+            ("mcp_upgrade".to_owned(), provider_id.clone())
+        }
+        WorkspaceOperationIntent::McpRevoke { provider_id, .. } => {
+            ("mcp_revoke".to_owned(), provider_id.clone())
+        }
+        WorkspaceOperationIntent::TaskApprovalDecide { approval_id, .. } => {
+            ("task_approval_decide".to_owned(), approval_id.clone())
+        }
+        WorkspaceOperationIntent::MemoryDelete { memory_id, .. } => {
+            ("memory_delete".to_owned(), memory_id.clone())
+        }
+        WorkspaceOperationIntent::MemoryConsentRevoke { consent_id, .. } => {
+            ("memory_consent_revoke".to_owned(), consent_id.clone())
+        }
+        WorkspaceOperationIntent::NotifyDeleteBinding { binding_id } => {
+            ("notify_delete_binding".to_owned(), binding_id.clone())
+        }
+        WorkspaceOperationIntent::NotifyOptOut { binding_id, .. } => {
+            ("notify_opt_out".to_owned(), binding_id.clone())
+        }
+        WorkspaceOperationIntent::ArtifactDelete { artifact_id, .. } => {
+            ("artifact_delete".to_owned(), artifact_id.clone())
+        }
+        WorkspaceOperationIntent::MultimodalRevokeArtifact { artifact_id } => {
+            ("multimodal_revoke_artifact".to_owned(), artifact_id.clone())
+        }
+        WorkspaceOperationIntent::DeviceRevoke { session_id } => {
+            ("device_revoke".to_owned(), session_id.clone())
+        }
+        WorkspaceOperationIntent::ExtractionRevoke { extraction_id } => {
+            ("extraction_revoke".to_owned(), extraction_id.clone())
+        }
+        WorkspaceOperationIntent::ConnectorRevoke { connector_id } => {
+            ("connector_revoke".to_owned(), connector_id.clone())
+        }
+        WorkspaceOperationIntent::EventRotateSecret { subscription_id } => {
+            ("event_rotate_secret".to_owned(), subscription_id.clone())
+        }
+        WorkspaceOperationIntent::EventDelete { subscription_id } => {
+            ("event_delete".to_owned(), subscription_id.clone())
+        }
+        WorkspaceOperationIntent::LegacyRaw {
+            action_kind,
+            target_id,
+            ..
+        } => (action_kind.clone(), target_id.clone()),
+    };
+
+    let clean_action_kind = require_non_empty(op, "actionKind", &action_kind)?.to_owned();
+    let clean_target_id = require_non_empty(op, "targetId", &target_id)?.to_owned();
+    let payload_json = serde_json::to_string(&intent).map_err(|e| ContractError::InvalidJson {
+        operation: op,
+        detail: e.to_string(),
+    })?;
+    let payload_sha256 = sha256_hex(payload_json.as_bytes());
+    let short_hash = &payload_sha256[..16.min(payload_sha256.len())];
+    let intent_id = format!("{clean_action_kind}:{clean_target_id}:{short_hash}");
+
+    Ok(PendingWorkspaceConfirmation {
+        action_kind: clean_action_kind,
+        target_id: clean_target_id,
+        title,
+        detail,
+        payload_json,
+        intent_id,
+        captured_session_epoch: session_epoch,
+        captured_request_generation: request_generation,
+        summary_rows,
+        intent: Some(intent),
+        payload_sha256,
+    })
 }
 
 /// Parses `GET /v1/extensions/skills/releases/{id}/files` (`files[].relativePath`, `byteSize`).
@@ -876,6 +1308,142 @@ pub fn parse_mcp_discover_response(body: &str) -> Result<ParsedMcpDiscovery, Con
         tool_names,
         tools_json,
     })
+}
+
+/// Parses `POST /v1/mcp/providers/discover` or `POST /v1/mcp/providers/{id}/discover`
+/// into a structured [`McpDiscoverySnapshot`] (HF-05).
+pub fn parse_mcp_discovery_snapshot(
+    provider_id: Option<&str>,
+    endpoint_url: &str,
+    body: &str,
+) -> Result<McpDiscoverySnapshot, ContractError> {
+    let op = "parse_mcp_discovery_snapshot";
+    let v: Value = serde_json::from_str(body).map_err(|e| ContractError::InvalidJson {
+        operation: op,
+        detail: e.to_string(),
+    })?;
+    let target = v
+        .get("discovery")
+        .or_else(|| v.pointer("/receipt/result"))
+        .unwrap_or(&v);
+    let tools = target
+        .get("tools")
+        .or_else(|| target.get("toolSchemas"))
+        .or_else(|| v.get("tools"))
+        .or_else(|| v.get("toolSchemas"))
+        .and_then(Value::as_array)
+        .ok_or(ContractError::MissingRequiredField {
+            operation: op,
+            field: "tools",
+        })?;
+    let tool_names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .or_else(|| t.get("sourceName"))
+                .and_then(Value::as_str)
+                .or_else(|| t.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    let tools_json = serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_owned());
+    let resolved_provider_id = provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            target
+                .get("providerId")
+                .or_else(|| v.get("providerId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_owned();
+    let resolved_endpoint_url = target
+        .get("endpointUrl")
+        .or_else(|| target.get("endpoint"))
+        .or_else(|| v.get("endpointUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| endpoint_url.trim())
+        .to_owned();
+    let transport = target
+        .get("transport")
+        .or_else(|| v.get("transport"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("streamable_http")
+        .to_owned();
+    let protocol_revision = target
+        .get("protocolRevision")
+        .or_else(|| target.get("protocolVersion"))
+        .or_else(|| v.get("protocolRevision"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let server_name = target
+        .get("serverName")
+        .or_else(|| target.pointer("/serverInfo/name"))
+        .or_else(|| v.get("serverName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let server_version = target
+        .get("serverVersion")
+        .or_else(|| target.pointer("/serverInfo/version"))
+        .or_else(|| v.get("serverVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let schema_digest = target
+        .get("schemaDigest")
+        .or_else(|| target.get("manifestDigest"))
+        .or_else(|| v.get("schemaDigest"))
+        .or_else(|| v.get("manifestDigest"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let discovery_generation = target
+        .get("discoveryGeneration")
+        .or_else(|| v.get("discoveryGeneration"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let matches_pinned_schema = target
+        .get("matchesPinnedSchema")
+        .or_else(|| v.get("matchesPinnedSchema"))
+        .and_then(Value::as_bool);
+
+    Ok(McpDiscoverySnapshot {
+        provider_id: resolved_provider_id,
+        endpoint_url: resolved_endpoint_url,
+        transport,
+        protocol_revision,
+        server_name,
+        server_version,
+        schema_digest,
+        tools_json,
+        tool_names,
+        discovery_generation,
+        matches_pinned_schema,
+    })
+}
+
+/// Computes deterministic `(added, removed)` tool name diffs for MCP schema drift review (HF-05).
+#[must_use]
+pub fn compute_mcp_schema_diff(
+    current_tools: &[String],
+    next_tools: &[String],
+) -> (Vec<String>, Vec<String>) {
+    compute_sorted_string_diff(current_tools, next_tools)
 }
 
 /// Parses `GET /v1/mcp/providers` preserving slug `providerId`, `recordVersion`, and digests.
@@ -1651,5 +2219,269 @@ mod tests {
         for (name, val) in samples {
             println!("R11_CONTRACT_SAMPLE:{name}={}", val);
         }
+    }
+
+    #[test]
+    fn hf02_skill_ingest_history_and_release_snapshot_populate_metadata_and_scan_blocking() {
+        let ingest_json = json!({
+            "receipt": {
+                "receiptId": "rcpt-hf02",
+                "status": "STAGED",
+                "result": {
+                    "policyRevision": "pol-v4",
+                    "release": {
+                        "id": "rel-100",
+                        "contentDigest": SAMPLE_SHA,
+                        "state": "staged",
+                        "trustLevel": "reviewed",
+                        "manifest": {
+                            "name": "repo-auditor",
+                            "version": "2.1.0",
+                            "permissions": ["fs:read", "net:https"],
+                            "dependencies": ["core-utils"]
+                        },
+                        "scan": {
+                            "decision": "block",
+                            "riskClass": "high"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let job = parse_skill_ingest_response(&ingest_json, "github").expect("valid ingest");
+        assert_eq!(job.skill_name.as_deref(), Some("repo-auditor"));
+        assert_eq!(job.version.as_deref(), Some("2.1.0"));
+        assert_eq!(
+            job.requested_capabilities,
+            vec!["fs:read".to_owned(), "net:https".to_owned()]
+        );
+        assert!(job.scan_blocking);
+        assert_eq!(job.policy_revision.as_deref(), Some("pol-v4"));
+
+        let release = parse_skill_release_snapshot(&ingest_json).expect("valid release snapshot");
+        assert_eq!(release.release_id, "rel-100");
+        assert_eq!(release.skill_name, "repo-auditor");
+        assert_eq!(release.version, "2.1.0");
+        assert_eq!(release.content_digest, SAMPLE_SHA);
+        assert_eq!(release.state, "staged");
+        assert_eq!(release.trust_level, "reviewed");
+        assert!(release.scan_blocking);
+        assert_eq!(
+            release.requested_capabilities,
+            vec!["fs:read".to_owned(), "net:https".to_owned()]
+        );
+        assert_eq!(release.dependencies, vec!["core-utils".to_owned()]);
+        assert_eq!(release.policy_revision, "pol-v4");
+
+        // Fail-closed on missing required release fields.
+        assert!(parse_skill_release_snapshot("{}").is_err());
+
+        let history_json = json!({
+            "releases": [
+                {
+                    "id": "rel-99",
+                    "contentDigest": SAMPLE_SHA_2,
+                    "state": "installed",
+                    "createdAt": "2026-12-08T00:00:00Z",
+                    "active": true,
+                    "policyRevision": "pol-v3",
+                    "manifest": {
+                        "name": "repo-auditor",
+                        "version": "2.0.0",
+                        "capabilities": ["fs:read"],
+                        "dependencies": ["base-lib"]
+                    },
+                    "scan": {
+                        "blocking": false,
+                        "riskClass": "low"
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let history = parse_skill_history_response(&history_json).expect("valid history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].skill_name, "repo-auditor");
+        assert_eq!(history[0].requested_capabilities, vec!["fs:read".to_owned()]);
+        assert_eq!(history[0].dependencies, vec!["base-lib".to_owned()]);
+        assert!(!history[0].scan_blocking);
+        assert_eq!(history[0].trust_level, "low");
+        assert_eq!(history[0].policy_revision, "pol-v3");
+    }
+
+    #[test]
+    fn hf02_capability_diff_and_target_verification_enforce_cross_skill_guard() {
+        let installed_caps = vec!["net:http".to_owned(), "fs:read".to_owned(), "fs:read".to_owned()];
+        let target_caps = vec!["proc:exec".to_owned(), "fs:read".to_owned(), "env:read".to_owned()];
+        let (added, removed) = compute_capability_diff(&installed_caps, &target_caps);
+        assert_eq!(added, vec!["env:read".to_owned(), "proc:exec".to_owned()]);
+        assert_eq!(removed, vec!["net:http".to_owned()]);
+
+        let installed = InstalledSkillItem {
+            id: "inst-1".to_owned(),
+            name: "Repo-Auditor".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            status: "enabled".to_owned(),
+            release_id: "rel-1".to_owned(),
+            record_version: 2,
+            content_digest: SAMPLE_SHA.to_owned(),
+            policy_revision: "pol-1".to_owned(),
+            pending_approval_id: None,
+        };
+
+        // Valid same-skill update (case-insensitive trimmed name match).
+        assert!(
+            verify_skill_target_belongs_to_installation(
+                &installed,
+                " repo-auditor ",
+                "rel-2",
+                SAMPLE_SHA_2,
+            )
+            .is_ok()
+        );
+
+        // Reject empty target release ID.
+        assert!(
+            verify_skill_target_belongs_to_installation(
+                &installed,
+                "repo-auditor",
+                "   ",
+                SAMPLE_SHA_2,
+            )
+            .is_err()
+        );
+
+        // Reject invalid SHA-256 digest.
+        assert!(
+            verify_skill_target_belongs_to_installation(
+                &installed,
+                "repo-auditor",
+                "rel-2",
+                "not-a-valid-sha",
+            )
+            .is_err()
+        );
+
+        // Reject no-op update/rollback targeting the currently active release.
+        assert!(
+            verify_skill_target_belongs_to_installation(
+                &installed,
+                "repo-auditor",
+                "rel-1",
+                SAMPLE_SHA_2,
+            )
+            .is_err()
+        );
+
+        // Reject cross-skill target mismatch.
+        assert!(
+            verify_skill_target_belongs_to_installation(
+                &installed,
+                "totally-different-skill",
+                "rel-2",
+                SAMPLE_SHA_2,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hf03_pending_confirmation_hashes_intent_and_detects_tampering_or_epoch_drift() {
+        let intent = WorkspaceOperationIntent::SkillUpdate {
+            installation_id: "inst-42".to_owned(),
+            target_release_id: "rel-99".to_owned(),
+            record_version: 5,
+            content_digest: SAMPLE_SHA_2.to_owned(),
+            policy_revision: "pol-7".to_owned(),
+        };
+        let mut pending = build_pending_confirmation(
+            intent,
+            10,
+            25,
+            "Confirm Skill Update".to_owned(),
+            "Upgrade repo-auditor to rel-99".to_owned(),
+            vec![
+                ("Installation".to_owned(), "inst-42".to_owned()),
+                ("Target Release".to_owned(), "rel-99".to_owned()),
+            ],
+        )
+        .expect("valid pending confirmation");
+
+        assert_eq!(pending.action_kind, "skill_update");
+        assert_eq!(pending.target_id, "inst-42");
+        assert_eq!(pending.captured_session_epoch, 10);
+        assert_eq!(pending.captured_request_generation, 25);
+        assert_eq!(pending.payload_sha256.len(), 64);
+        assert!(pending.intent.is_some());
+
+        let recomputed = sha256_hex(pending.payload_json.as_bytes());
+        assert_eq!(pending.verify_integrity(10, 25, &recomputed), Ok(()));
+
+        // Session epoch drift fails closed.
+        assert!(pending.verify_integrity(11, 25, &recomputed).is_err());
+
+        // Request generation drift fails closed.
+        assert!(pending.verify_integrity(10, 26, &recomputed).is_err());
+
+        // Payload tampering fails closed.
+        pending.payload_json.push(' ');
+        let tampered = sha256_hex(pending.payload_json.as_bytes());
+        assert!(pending.verify_integrity(10, 25, &tampered).is_err());
+    }
+
+    #[test]
+    fn hf05_mcp_discovery_snapshot_and_schema_diff_parse_and_compare_tools() {
+        let discover_json = json!({
+            "providerId": "docs-mcp",
+            "endpointUrl": "https://mcp.example.test/v2",
+            "transport": "streamable_http",
+            "protocolRevision": "2025-03-26",
+            "serverInfo": {
+                "name": "Docs MCP",
+                "version": "1.4.0"
+            },
+            "schemaDigest": SAMPLE_SHA,
+            "discoveryGeneration": 3,
+            "matchesPinnedSchema": false,
+            "toolSchemas": [
+                {"name": "search_docs", "inputSchema": {"type": "object"}},
+                {"name": "fetch_page", "inputSchema": {"type": "object"}}
+            ]
+        })
+        .to_string();
+
+        let snap = parse_mcp_discovery_snapshot(
+            Some("docs-mcp"),
+            "https://fallback.example.test",
+            &discover_json,
+        )
+        .expect("valid discovery snapshot");
+        assert_eq!(snap.provider_id, "docs-mcp");
+        assert_eq!(snap.endpoint_url, "https://mcp.example.test/v2");
+        assert_eq!(snap.server_name, "Docs MCP");
+        assert_eq!(snap.server_version, "1.4.0");
+        assert_eq!(snap.protocol_revision, "2025-03-26");
+        assert_eq!(snap.schema_digest, SAMPLE_SHA);
+        assert_eq!(snap.discovery_generation, 3);
+        assert_eq!(snap.matches_pinned_schema, Some(false));
+        assert_eq!(
+            snap.tool_names,
+            vec!["search_docs".to_owned(), "fetch_page".to_owned()]
+        );
+        assert!(snap.tools_json.contains("search_docs"));
+
+        // Fail-closed when tools/toolSchemas is missing.
+        assert!(parse_mcp_discovery_snapshot(None, "https://mcp.example.test", "{}").is_err());
+
+        let (added, removed) = compute_mcp_schema_diff(
+            &["search_docs".to_owned(), "legacy_list".to_owned()],
+            &snap.tool_names,
+        );
+        assert_eq!(added, vec!["fetch_page".to_owned()]);
+        assert_eq!(removed, vec!["legacy_list".to_owned()]);
     }
 }

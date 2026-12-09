@@ -21,14 +21,16 @@ pub use browser_observe::{
     TakeoverTrustedState,
 };
 pub use chat::{
-    AttachmentDraft, AttachmentUploadStatus, ChatManagementState, ChatMessage, ChatTimelineState,
-    DEFAULT_IME_GRACE_MS, DeliveryStatus, ImeCompositionGuard, KeysetCursorState, KeysetPageInfo,
-    MessageRole, ScrollAnchor, StreamDeltaInput, StreamingRunBuffer, VirtualWindow,
-    VirtualizerState, estimate_message_height,
+    ActiveRunSnapshot, AttachmentDraft, AttachmentUploadStatus, ChatManagementState, ChatMessage,
+    ChatTimelineState, DEFAULT_IME_GRACE_MS, DeliveryStatus, ImeCompositionGuard,
+    KeysetCursorState, KeysetPageInfo, MAX_RECENT_FINALIZED_RUNS, MessageRole, ScrollAnchor,
+    StreamCursor, StreamDeltaInput, StreamingRunBuffer, VirtualWindow, VirtualizerState,
+    estimate_message_height,
 };
 pub use idempotency::{
-    DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, OperationKind,
-    OperationOutcome, TrackedOperation,
+    DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, MAX_COMPLETED_GEN_ENTRIES,
+    MAX_SETTLED_ENTRIES, OperationKind, OperationOutcome, ReconciliationResult, SessionScopeKey,
+    TrackedOperation, UnknownRecoveryPolicy, UnresolvedOperationSnapshot,
 };
 pub use navigation::{
     ChannelSummary, ComposerPlacement, HISTORY_HOVER_DELAY_MS, HistoryOverlayState,
@@ -58,7 +60,8 @@ pub use studio::{
 
 pub use product_workspace::{
     CapabilityBadge, ConsoleSubTab, ConsoleTaskSummary, InstalledSkillItem, LegacyUrlRoute,
-    MarketplaceCatalogItem, McpProviderItem, MultimodalArtifactSummary, ProductWorkspaceState,
-    SafeStartState, SystemStatusSnapshot, WorkspaceTab, migrate_legacy_safestart_json,
-    parse_legacy_url_query,
+    MarketplaceCatalogItem, McpDiscoverySnapshot, McpProviderItem, McpUpgradeDraft,
+    MultimodalArtifactSummary, PendingWorkspaceConfirmation, ProductWorkspaceState, SafeStartState,
+    SkillReleaseSnapshot, SystemStatusSnapshot, WorkspaceOperationIntent, WorkspaceTab,
+    migrate_legacy_safestart_json, parse_legacy_url_query,
 };

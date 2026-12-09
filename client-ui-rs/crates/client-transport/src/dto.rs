@@ -148,6 +148,10 @@ pub struct MessageDto {
     #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub delivery_status: Option<String>,
+    #[serde(default)]
     pub artifact_ids: Vec<String>,
     #[serde(default)]
     pub ui_surface: Option<Value>,
@@ -445,10 +449,16 @@ pub struct ActiveRunDto {
     pub run_id: String,
     #[serde(default)]
     pub task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "status")]
     pub state: String,
     #[serde(default)]
     pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub provisional_content: String,
+    #[serde(default)]
+    pub chunk_ids: Vec<String>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -778,4 +788,44 @@ pub struct StudioReleaseActionResponse {
     pub revocation_epoch: Option<u64>,
     #[serde(default)]
     pub status: Option<String>,
+}
+
+#[cfg(test)]
+mod hf01_dto_tests {
+    use super::*;
+
+    #[test]
+    fn message_dto_and_active_run_dto_deserialize_backend_hf01_fields() {
+        let msg_json = r#"{
+            "id": "m-1",
+            "spaceId": "s-1",
+            "channelId": "c-1",
+            "role": "assistant",
+            "content": "hello",
+            "runId": "r-1",
+            "replyToMessageId": "u-1",
+            "deliveryStatus": "final"
+        }"#;
+        let msg: MessageDto = serde_json::from_str(msg_json).expect("parse MessageDto");
+        assert_eq!(msg.reply_to_message_id.as_deref(), Some("u-1"));
+        assert_eq!(msg.delivery_status.as_deref(), Some("final"));
+
+        let run_json = r#"{
+            "runId": "r-2",
+            "taskId": "t-2",
+            "replyToMessageId": "u-2",
+            "status": "RUNNING",
+            "provisionalContent": "partial text",
+            "chunkIds": ["att-1:1", "att-1:2"],
+            "nextCursor": "WyIyMDI2LTEyLTA5VDEwOjAwOjAwKzAwOjAwIiwiYXR0LTEiLDJd"
+        }"#;
+        let run: ActiveRunDto = serde_json::from_str(run_json).expect("parse ActiveRunDto");
+        assert_eq!(run.state, "RUNNING");
+        assert_eq!(run.provisional_content, "partial text");
+        assert_eq!(run.chunk_ids, vec!["att-1:1", "att-1:2"]);
+        assert_eq!(
+            run.next_cursor.as_deref(),
+            Some("WyIyMDI2LTEyLTA5VDEwOjAwOjAwKzAwOjAwIiwiYXR0LTEiLDJd")
+        );
+    }
 }

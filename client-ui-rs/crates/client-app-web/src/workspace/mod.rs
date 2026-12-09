@@ -86,10 +86,33 @@ pub fn render_workspace_hub_html(
         .unwrap_or_default();
 
     let confirm_dialog = if let Some(ref c) = ws.pending_confirmation {
+        let summary_html = if c.summary_rows.is_empty() {
+            String::new()
+        } else {
+            let mut items = String::new();
+            for (k, v) in &c.summary_rows {
+                items.push_str(&format!(
+                    "<dt>{}</dt><dd>{}</dd>",
+                    escape_html(k),
+                    escape_html(v),
+                ));
+            }
+            format!("<dl class=\"v8-confirm-summary\">{items}</dl>")
+        };
+        let sha_html = if c.payload_sha256.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"v8-muted\" data-testid=\"confirm-payload-sha256\">Intent SHA-256: <code>{}</code></p>",
+                escape_html(&c.payload_sha256),
+            )
+        };
         format!(
             "<div id=\"v8-workspace-confirm-dialog\" class=\"v8-confirm-dialog\" role=\"alertdialog\" aria-label=\"{title}\">\
                <h4>{title}</h4>\
                <p>{detail}</p>\
+               {summary_html}\
+               {sha_html}\
                <div class=\"v8-toolbar\">\
                  <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-confirm-execute=\"1\">実行を確認</button>\
                  <button type=\"button\" class=\"v8-btn\" data-ws-confirm-cancel=\"1\">キャンセル</button>\
@@ -155,7 +178,9 @@ pub fn render_workspace_hub_html(
 mod tests {
     use super::*;
     use crate::WebAppController;
-    use client_core::product_workspace::{ConsoleSubTab, PendingWorkspaceConfirmation};
+    use client_core::product_workspace::{
+        ConsoleSubTab, PendingWorkspaceConfirmation, WorkspaceOperationIntent,
+    };
 
     #[test]
     fn workspace_hub_renders_all_tabs_and_11_interactive_console_subtabs_without_raw_json_only() {
@@ -185,7 +210,21 @@ mod tests {
                 target_id: "sk1".into(),
                 title: "Revoke".into(),
                 detail: "Confirm revoke".into(),
-                payload_json: "{}".into(),
+                payload_json: r#"{"installationId":"sk1","recordVersion":3}"#.into(),
+                intent_id: "intent-revoke-1".into(),
+                captured_session_epoch: 1,
+                captured_request_generation: 2,
+                summary_rows: vec![
+                    ("Installation".into(), "sk1".into()),
+                    ("Record Version".into(), "3".into()),
+                    ("Reason".into(), "compromised <key>".into()),
+                ],
+                intent: Some(WorkspaceOperationIntent::SkillRevoke {
+                    installation_id: "sk1".into(),
+                    record_version: 3,
+                    reason: Some("compromised <key>".into()),
+                }),
+                payload_sha256: "e3b0c44298fc1c149afbf4c8996fb924".into(),
             }),
             ..Default::default()
         };
@@ -197,11 +236,22 @@ mod tests {
         assert!(mkt_html.contains("v8-mcp-discover-form"));
         assert!(mkt_html.contains("v8-mcp-register-form"));
         assert!(mkt_html.contains("v8-workspace-confirm-dialog"));
+        assert!(mkt_html.contains("class=\"v8-confirm-summary\""));
+        assert!(mkt_html.contains("<dt>Installation</dt><dd>sk1</dd>"));
+        assert!(mkt_html.contains("<dt>Record Version</dt><dd>3</dd>"));
+        assert!(mkt_html.contains("<dt>Reason</dt><dd>compromised &lt;key&gt;</dd>"));
+        assert!(mkt_html.contains("data-testid=\"confirm-payload-sha256\""));
+        assert!(mkt_html.contains("e3b0c44298fc1c149afbf4c8996fb924"));
+        assert!(mkt_html.contains("data-ws-confirm-execute=\"1\""));
+        assert!(mkt_html.contains("data-ws-confirm-cancel=\"1\""));
+        assert!(!mkt_html.contains("style="));
+        assert!(!mkt_html.contains("<script"));
 
         ws.active_tab = WorkspaceTab::Multimodal;
         let mm_html = render_workspace_hub_html("ws-prod", 1, 1, "Dark", &ws);
         assert!(mm_html.contains("v8-multimodal-upload-form"));
         assert!(!mm_html.contains("style="));
+        assert!(!mm_html.contains("<script"));
     }
 
     #[test]
