@@ -907,8 +907,9 @@ class ProdComposeE2EHarness:
             "    out['api_to_tg_bad'] = getattr(e, 'code', str(e))\n"
             "  mcli = RpcClient(mg_ep, 'api', mg_key, timeout_s=15.0)\n"
             "  probe = await mcli.call('model.probe', {'providerId': 'anthropic', 'mode': 'models_api'})\n"
-            "  out['api_to_mg_probe_ok'] = bool(probe.get('ok'))\n"
-            "  out['api_to_mg_models'] = probe.get('models') or []\n"
+            "  out['api_to_mg_probe_ok'] = bool(probe.get('supported')) and not probe.get('error') and bool(probe.get('discoveredModels'))\n"
+            "  out['api_to_mg_models'] = probe.get('discoveredModels') or []\n"
+            "  out['api_to_mg_error'] = probe.get('error')\n"
             "  return out\n"
             "print(json.dumps(asyncio.run(main())))\n"
         )
