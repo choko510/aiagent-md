@@ -153,6 +153,7 @@ jobs:
       - name: Run Real Full-Stack Docker Compose Resource Benchmark (R1-07 — core-2g, standard-4g, expanded-8g)
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
+          sudo sh -c "printf '%s' 'sk-ant-bench-local-only-00000000000000000000000000000000' > deploy/compose/secrets/anthropic_api_key && chown 0:10001 deploy/compose/secrets/anthropic_api_key && chmod 0440 deploy/compose/secrets/anthropic_api_key"
           cp -n deploy/compose/egress.json.example deploy/compose/egress.json || true
           printf '{}\n' > deploy/compose/isolation.json
           chmod 644 deploy/compose/isolation.json

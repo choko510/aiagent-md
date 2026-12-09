@@ -848,9 +848,23 @@ def benchmark_profile(
         _cold_bootstrap_isolation_attestation(compose_files, project)
         up_res = _run_cmd(_compose_cmd(compose_files, project, "up", "-d", "--wait"), timeout=300.0)
         if up_res.returncode != 0:
-            logs = _run_cmd(_compose_cmd(compose_files, project, "logs", "--tail=40"), timeout=30.0)
+            logs = _run_cmd(
+                _compose_cmd(
+                    compose_files,
+                    project,
+                    "logs",
+                    "--tail=30",
+                    "model-gateway",
+                    "tool-gateway",
+                    "api",
+                    "sentinel",
+                    "runtime",
+                ),
+                timeout=30.0,
+            )
+            _run_cmd(_compose_cmd(compose_files, project, "down", "-v", "--remove-orphans"), timeout=120.0)
             raise RuntimeError(
-                f"docker compose up failed for {profile}: {up_res.stderr.strip()}\n{logs.stdout[-1500:]}"
+                f"docker compose up failed for {profile}: {up_res.stderr.strip()}\n{logs.stdout[-3000:]}"
             )
     try:
         startup_s = _wait_for_readyz(api_base_url, timeout_s=180.0)
