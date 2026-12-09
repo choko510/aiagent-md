@@ -148,7 +148,7 @@ services:
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
     volumes:
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
-    entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins"]
+    entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins && ([ -f /var/lib/aiagent/memory-tombstones/memory.jsonl ] || python -m aiagent_core.admin memory-tombstone-init)"]
     healthcheck: {disable: true}
 
   api:
