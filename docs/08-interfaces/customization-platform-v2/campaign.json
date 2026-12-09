@@ -1,0 +1,35 @@
+{
+  "campaign": "AI Customization Platform 2.0",
+  "repository": "choko510/aiagent-md",
+  "integration_branch": "integration/customization-platform-v2",
+  "base_pr": 168,
+  "base_branch": "integration/rust-mobile-r5-final",
+  "base_sha": "1bf7e4a6d750230467c01ba49348218b3cf7d34b",
+  "parallel_prs": {
+    "169": {
+      "branch": "integration/docker-first-selfhosting",
+      "sha": "2cf93109a749af98617a3e654f336300b7f21670",
+      "schema_version": 62
+    },
+    "170": {
+      "branch": "integration/device-native-exec-fastsh",
+      "sha": "c750c8637360655944b36451fccd3c64c8000ab1",
+      "schema_version": 62
+    }
+  },
+  "main_sha": "9bf0036d8b773752c3c511004e8341acfdc53393",
+  "base_schema_version": 65,
+  "reserved_migrations": ["0066"],
+  "phases": {
+    "phase_0": { "status": "IN_PROGRESS", "waves": ["0-A", "0-B", "0-C"] },
+    "phase_1": { "status": "PENDING" },
+    "phase_2": { "status": "PENDING" },
+    "phase_3": { "status": "PENDING" },
+    "phase_4": { "status": "PENDING" },
+    "phase_5": { "status": "PENDING" },
+    "phase_6": { "status": "PENDING" },
+    "phase_7": { "status": "PENDING" },
+    "phase_8": { "status": "PENDING" },
+    "phase_9": { "status": "PENDING" }
+  }
+}
