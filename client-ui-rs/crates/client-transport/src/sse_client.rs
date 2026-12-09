@@ -409,7 +409,7 @@ fn validate_cursor_param(cursor: &str) -> Result<(), TransportError> {
 // Native blocking SSE stream reader over reqwest::blocking::Response
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub struct ProductSseStream {
     response: reqwest::blocking::Response,
     parser: crate::sse::SseParser,
@@ -419,7 +419,7 @@ pub struct ProductSseStream {
     eof_reached: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 impl ProductSseStream {
     pub(crate) fn new(response: reqwest::blocking::Response, state: DurableSseState) -> Self {
         Self {

@@ -934,10 +934,17 @@ impl IosSession {
                     self.pending_secret_store_purge = true;
                 }
                 Effect::PurgeKvPrefix { prefix } => {
+                    if self.pending_kv_purge_prefixes.len() >= 64 {
+                        self.pending_kv_purge_prefixes.remove(0);
+                    }
                     self.pending_kv_purge_prefixes.push(prefix.clone());
                 }
                 Effect::RevokeObjectUrls { urls } => {
                     self.revoked_object_urls.extend(urls.iter().cloned());
+                    if self.revoked_object_urls.len() > 64 {
+                        let excess = self.revoked_object_urls.len() - 64;
+                        self.revoked_object_urls.drain(..excess);
+                    }
                 }
                 Effect::PostMessage {
                     session_epoch,
@@ -1076,6 +1083,9 @@ impl IosSession {
                     }
                 }
                 Effect::EmitNotice { message } => {
+                    if self.notices.len() >= 64 {
+                        self.notices.remove(0);
+                    }
                     self.notices.push(message.clone());
                 }
             }

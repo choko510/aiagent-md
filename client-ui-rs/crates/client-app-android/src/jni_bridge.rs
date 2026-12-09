@@ -10,8 +10,8 @@ use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 use crate::{
     create_session, destroy_session, dispatch_json, dispatch_webview_json, get_status_json,
     login_with_token_json, on_lifecycle_background, on_lifecycle_resume, poll_events_json,
-    render_patch_json, render_shell_html, render_skeleton_html, should_submit_on_enter,
-    upload_attachment_file_json, validate_origin_https_only,
+    render_patch_json, render_skeleton_html, should_submit_on_enter, upload_attachment_file_json,
+    validate_origin_https_only,
 };
 
 #[inline]
@@ -140,20 +140,6 @@ pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderPatchJson<
         .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
             let patch = render_patch_json(decode_handle(handle));
             JString::from_str(env, patch)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_aiagent_spaces_RustBridge_nativeRenderShellHtml<'caller>(
-    mut unowned_env: EnvUnowned<'caller>,
-    _class: JClass<'caller>,
-    handle: jlong,
-) -> JString<'caller> {
-    unowned_env
-        .with_env(|env| -> Result<JString<'caller>, jni::errors::Error> {
-            let html = render_shell_html(decode_handle(handle));
-            JString::from_str(env, html)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

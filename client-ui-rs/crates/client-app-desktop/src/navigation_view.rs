@@ -137,7 +137,17 @@ pub fn render_left_navigation_sidebar(
                 intents.push(NavUiIntent::CoreAction(Action::HistoryHoverTick { now_ms }));
             }
             if !core.navigation.history_overlay.is_open {
-                ui.ctx().request_repaint();
+                let remaining_ms =
+                    core.navigation
+                        .history_overlay
+                        .hover_started_ms
+                        .map_or(50, |started| {
+                            200u64
+                                .saturating_sub(now_ms.saturating_sub(started))
+                                .max(16)
+                        });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(remaining_ms));
             }
         } else if core.navigation.history_overlay.hover_started_ms.is_some() {
             intents.push(NavUiIntent::CoreAction(Action::HistoryHoverCancel));

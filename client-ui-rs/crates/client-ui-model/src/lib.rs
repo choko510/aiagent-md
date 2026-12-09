@@ -1,5 +1,6 @@
 pub mod json_scanner;
 pub mod queue;
+pub mod sha256;
 pub mod types;
 pub mod validator;
 
@@ -7,6 +8,7 @@ pub use json_scanner::{
     StrictParseError, parse_strict_json_object_bytes, parse_strict_json_object_str,
 };
 pub use queue::SurfaceUpdateQueue;
+pub use sha256::{StreamingSha256, sha256_bytes, sha256_hex};
 pub use types::{
     ActionIntentV1, ActionKind, CATALOG_ID, CanonicalUiSurfaceV1, ComponentKind, MAX_ACTIONS,
     MAX_ACTIVE_SURFACES, MAX_AGGREGATE_UPDATES_PER_SEC, MAX_CHART_POINTS, MAX_CHILDREN_PER_NODE,

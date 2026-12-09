@@ -8,5 +8,4 @@ license.workspace = true
 client-ui-model = { path = "../client-ui-model" }
 client-theme = { path = "../client-theme" }
 egui.workspace = true
-serde.workspace = true
 serde_json.workspace = true

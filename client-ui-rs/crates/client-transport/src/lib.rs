@@ -5,7 +5,7 @@ pub mod error;
 /// New product code should use [`product_http::ProductClient`] on native targets.
 pub mod http;
 pub mod observe_ws;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub mod product_http;
 pub mod routes;
 pub mod secret_store;
@@ -39,7 +39,7 @@ pub use observe_ws::{
     OBSERVE_WS_SUBPROTOCOL, ObserveBinaryFrame, ObserveClientCommand, ObserveFrameDecoder,
     ObserveFrameMeta, ObserveStatusMessage, ObserveWsSubprotocolHeader,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub use product_http::{ProductClient, validate_product_endpoint_path};
 pub use routes::{
     ROUTE_ARTIFACTS_GENERATED, ROUTE_AUTH_LOGIN, ROUTE_AUTH_SESSION, ROUTE_CHANNELS_STANDALONE,
@@ -64,6 +64,6 @@ pub use sse::{
     MAX_SSE_EVENT_BYTES, MAX_SSE_LINE_BYTES, MAX_SSE_QUEUE_LEN, OverflowPolicy, QueuePushOutcome,
     QueuedSseItem, SseCoalescingQueue, SseFrame, SseParser, SseQueueMetrics,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub use sse_client::ProductSseStream;
 pub use sse_client::{ChatSseEvent, DurableSseState, SseDisconnectReason, SseReconnectPolicy};

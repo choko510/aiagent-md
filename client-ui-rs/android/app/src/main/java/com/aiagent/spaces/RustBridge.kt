@@ -42,7 +42,6 @@ object RustBridge {
     external fun nativeRenderPatchJson(handle: Long): String
 
     @JvmStatic
-    external fun nativeRenderShellHtml(handle: Long): String
 
     @JvmStatic
     external fun nativeOnLifecycleBackground(handle: Long): String

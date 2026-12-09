@@ -3009,7 +3009,8 @@ pub mod wasm_net {
         });
 
         spawn_local(async move {
-            let mut reconnect_attempts: u32 = 0;
+            let mut error_attempts: u32 = 0;
+            let mut consecutive_idle_eofs: u32 = 0;
             loop {
                 let mut should_continue = false;
                 with_ctrl(&mut |c| {
@@ -3017,10 +3018,9 @@ pub mod wasm_net {
                         && c.state.session.scope.matches_session_epoch(session_epoch);
                 });
                 let still_current = ACTIVE_SSE.with(|s| s.borrow().generation == generation);
-                if !still_current || !should_continue || reconnect_attempts >= 60 {
+                if !still_current || !should_continue || error_attempts >= 60 {
                     return;
                 }
-                reconnect_attempts = reconnect_attempts.saturating_add(1);
 
                 let mut stream_plan = None;
                 with_ctrl(&mut |c| {
@@ -3031,10 +3031,14 @@ pub mod wasm_net {
                 };
 
                 let Ok(resp) = execute_fetch_raw(&plan, None, None).await else {
+                    error_attempts = error_attempts.saturating_add(1);
+                    let err_delay_ms =
+                        (500i32.saturating_mul(1i32 << error_attempts.min(3))).min(4000);
                     let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
                         if let Some(win) = web_sys::window() {
                             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                &resolve, 500,
+                                &resolve,
+                                err_delay_ms,
                             );
                         } else {
                             let _ = resolve.call0(&JsValue::UNDEFINED);
@@ -3195,6 +3199,7 @@ pub mod wasm_net {
                             });
                         }
                         if changed {
+                            consecutive_idle_eofs = 0;
                             patch_ui();
                         }
                     }
@@ -3222,10 +3227,15 @@ pub mod wasm_net {
                         });
                         patch_ui();
                     }
+                    error_attempts = 0;
+                    let idle_delay_ms =
+                        (500i32.saturating_mul(1i32 << consecutive_idle_eofs.min(3))).min(4000);
+                    consecutive_idle_eofs = consecutive_idle_eofs.saturating_add(1);
                     let sleep_promise = js_sys::Promise::new(&mut |resolve, _reject| {
                         if let Some(win) = web_sys::window() {
                             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                &resolve, 500,
+                                &resolve,
+                                idle_delay_ms,
                             );
                         } else {
                             let _ = resolve.call0(&JsValue::UNDEFINED);
@@ -4317,7 +4327,4 @@ pub mod wasm_net {
             }
         });
     }
-
-    #[allow(dead_code)]
-    fn _ensure_object_import(_: &Object) {}
 }

@@ -559,7 +559,18 @@ impl ChatTimelineState {
                 return;
             }
         } else {
+            let is_strictly_newer = self
+                .messages
+                .last()
+                .is_none_or(|last| (&last.created_at, &last.id) < (&msg.created_at, &msg.id));
+            let idx = self.messages.len();
+            let id = msg.id.clone();
             self.messages.push(msg);
+            if is_strictly_newer {
+                self.index_by_id.insert(id, idx);
+                self.refresh_search_matches();
+                return;
+            }
         }
 
         self.messages.sort_by(|a, b| {
@@ -605,6 +616,21 @@ impl ChatTimelineState {
     }
 
     pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
+        let is_terminal = matches!(
+            state.as_str(),
+            "failed" | "canceled" | "cancelled" | "completed"
+        );
+        if is_terminal {
+            if let Some(existing) = self.active_streams.get(&run_id)
+                && existing.accumulated_text.is_empty()
+            {
+                self.active_streams.remove(&run_id);
+                return;
+            }
+            if !self.active_streams.contains_key(&run_id) {
+                return;
+            }
+        }
         let entry = self
             .active_streams
             .entry(run_id.clone())

@@ -162,6 +162,7 @@ impl IdempotencyTracker {
             updated_at_ms: now_ms,
         };
         self.operations.insert(logical_op_id.to_owned(), op);
+        self.prune_settled(512);
         Ok(idempotency_key)
     }
 
@@ -176,6 +177,7 @@ impl IdempotencyTracker {
             .ok_or_else(|| IdempotencyError::NotFound(logical_op_id.to_owned()))?;
         op.outcome = OperationOutcome::Succeeded;
         op.updated_at_ms = now_ms;
+        self.prune_settled(512);
         Ok(())
     }
 
@@ -254,6 +256,30 @@ impl IdempotencyTracker {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.operations.is_empty()
+    }
+
+    /// Evicts oldest settled (`Succeeded` / `FailedRetryable`) entries when their count
+    /// exceeds `max_settled`. `Pending` and `UnknownNeedsReconciliation` entries are NEVER evicted.
+    pub fn prune_settled(&mut self, max_settled: usize) {
+        let mut settled: Vec<(u64, String)> = self
+            .operations
+            .iter()
+            .filter(|(_, op)| {
+                matches!(
+                    op.outcome,
+                    OperationOutcome::Succeeded | OperationOutcome::FailedRetryable { .. }
+                )
+            })
+            .map(|(k, op)| (op.updated_at_ms, k.clone()))
+            .collect();
+        if settled.len() <= max_settled {
+            return;
+        }
+        settled.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let to_remove = settled.len() - max_settled;
+        for (_, key) in settled.into_iter().take(to_remove) {
+            self.operations.remove(&key);
+        }
     }
 
     pub fn purge(&mut self) {

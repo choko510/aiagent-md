@@ -12,7 +12,7 @@
 //! - Side-effectful write / approval timeouts or disconnects return `TransportError::OutcomeUnknown`
 //!   so callers never blindly retry without reconciliation.
 
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 
 use crate::auth::{
     AuthCredentials, ProductClientConfig, ProductOrigin, RedirectPolicy, SecretString,

@@ -8,7 +8,11 @@ use std::time::{Duration, Instant};
 struct ExperimentalDesktopApp {
     state: DesktopAppState,
     cli: CliConfig,
-    tracker: BenchTracker,
+    process_start: Instant,
+    first_frame_marked: bool,
+    /// Only instantiated when an explicit benchmark mode is requested (`--bench-scroll`,
+    /// `--bench-launch`, `--smoke-bench`). Normal product runs allocate zero benchmark vectors.
+    bench: Option<BenchTracker>,
 }
 
 impl ExperimentalDesktopApp {
@@ -25,10 +29,14 @@ impl ExperimentalDesktopApp {
             });
         }
 
+        let bench = (cli.bench_mode != BenchMode::None).then(|| BenchTracker::new(process_start));
+
         Self {
             state,
             cli,
-            tracker: BenchTracker::new(process_start),
+            process_start,
+            first_frame_marked: false,
+            bench,
         }
     }
 
@@ -36,40 +44,31 @@ impl ExperimentalDesktopApp {
         let Some(out_path) = &self.cli.bench_out else {
             return;
         };
+        let Some(tracker) = &self.bench else {
+            return;
+        };
         let report = DesktopBenchReport {
             scenario: scenario.to_string(),
             renderer: "glow".to_string(),
             experimental_badge: EXPERIMENTAL_BADGE_TEXT.to_string(),
             fixture_count: self.state.messages.len(),
-            first_interactive_ms: self.tracker.first_frame_ms.unwrap_or(0.0),
-            frame_count: self.tracker.update_cpu_ms.len(),
-            update_cpu_mean_ms: mean(&self.tracker.update_cpu_ms),
-            update_cpu_p95_ms: percentile_95(&self.tracker.update_cpu_ms),
-            update_cpu_max_ms: max_val(&self.tracker.update_cpu_ms),
-            frame_interval_mean_ms: mean(&self.tracker.frame_intervals_ms),
-            frame_interval_p95_ms: percentile_95(&self.tracker.frame_intervals_ms),
-            frame_interval_max_ms: max_val(&self.tracker.frame_intervals_ms),
-            max_visible_items: self
-                .tracker
-                .visible_counts
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0),
-            min_visible_items: self
-                .tracker
-                .visible_counts
-                .iter()
-                .copied()
-                .min()
-                .unwrap_or(0),
+            first_interactive_ms: tracker.first_frame_ms.unwrap_or(0.0),
+            frame_count: tracker.update_cpu_ms.len(),
+            update_cpu_mean_ms: mean(&tracker.update_cpu_ms),
+            update_cpu_p95_ms: percentile_95(&tracker.update_cpu_ms),
+            update_cpu_max_ms: max_val(&tracker.update_cpu_ms),
+            frame_interval_mean_ms: mean(&tracker.frame_intervals_ms),
+            frame_interval_p95_ms: percentile_95(&tracker.frame_intervals_ms),
+            frame_interval_max_ms: max_val(&tracker.frame_intervals_ms),
+            max_visible_items: tracker.visible_counts.iter().copied().max().unwrap_or(0),
+            min_visible_items: tracker.visible_counts.iter().copied().min().unwrap_or(0),
             total_virtual_height: self.state.virtualizer.total_height(),
-            scroll_anchor_preserved: self.tracker.scroll_anchor_ok,
+            scroll_anchor_preserved: tracker.scroll_anchor_ok,
             safe_start_source: self.state.safe_start_source_label().to_string(),
             proportional_jp_font: self.state.font_info.proportional_jp.clone(),
             monospace_font: self.state.font_info.monospace_font.clone(),
-            update_cpu_samples_ms: self.tracker.update_cpu_ms.clone(),
-            frame_interval_samples_ms: self.tracker.frame_intervals_ms.clone(),
+            update_cpu_samples_ms: tracker.update_cpu_ms.clone(),
+            frame_interval_samples_ms: tracker.frame_intervals_ms.clone(),
         };
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -82,17 +81,15 @@ impl ExperimentalDesktopApp {
 
 impl eframe::App for ExperimentalDesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let frame_start = Instant::now();
-        if let Some(prev) = self.tracker.last_frame_start {
-            let interval_ms = frame_start.duration_since(prev).as_secs_f64() * 1000.0;
-            self.tracker.frame_intervals_ms.push(interval_ms);
+        let bench_active = self.bench.as_ref().is_some_and(|t| !t.finished);
+        let frame_start = bench_active.then(Instant::now);
+        if let (Some(tracker), Some(start)) = (self.bench.as_mut(), frame_start) {
+            tracker.record_frame_start(start);
         }
-        self.tracker.last_frame_start = Some(frame_start);
 
-        if self.cli.bench_mode == BenchMode::Scroll10k && !self.tracker.finished {
+        if self.cli.bench_mode == BenchMode::Scroll10k && bench_active {
             let total_h = self.state.virtualizer.total_height();
-            let step = self.tracker.scroll_step;
+            let step = self.bench.as_ref().map_or(0, |t| t.scroll_step);
             let max_steps = 150usize;
             if step < max_steps {
                 let t_norm = if step < max_steps / 2 {
@@ -102,8 +99,10 @@ impl eframe::App for ExperimentalDesktopApp {
                 };
                 let max_scroll = (total_h - self.state.last_viewport_h).max(1.0);
                 self.state.program_scroll_y = Some(max_scroll * t_norm);
-                self.tracker.scroll_step += 1;
-                ctx.request_repaint();
+                if let Some(tracker) = self.bench.as_mut() {
+                    tracker.scroll_step += 1;
+                }
+                ui.ctx().request_repaint();
             } else {
                 let mid_y = (total_h * 0.4).max(100.0);
                 let anchor = self
@@ -121,44 +120,49 @@ impl eframe::App for ExperimentalDesktopApp {
                     .state
                     .virtualizer
                     .resolve_anchor(&anchor, self.state.last_viewport_h);
-                self.tracker.scroll_anchor_ok = (restored - mid_y).abs() < 2.0;
-
-                self.tracker.finished = true;
+                if let Some(tracker) = self.bench.as_mut() {
+                    tracker.scroll_anchor_ok = (restored - mid_y).abs() < 2.0;
+                    tracker.stop();
+                }
                 self.write_bench_report("p03_scroll_10k");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
         let tel = self.state.render_ui(ui);
-        let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
-        self.tracker.update_cpu_ms.push(update_ms);
-        self.tracker.visible_counts.push(tel.visible_message_count);
+        if let (Some(tracker), Some(start)) = (self.bench.as_mut(), frame_start) {
+            let update_ms = start.elapsed().as_secs_f64() * 1000.0;
+            tracker.record_frame_end(update_ms, tel.visible_message_count);
+        }
 
-        if self.tracker.first_frame_ms.is_none() {
-            let first_ms = self.tracker.process_start.elapsed().as_secs_f64() * 1000.0;
-            self.tracker.first_frame_ms = Some(first_ms);
+        if !self.first_frame_marked {
+            self.first_frame_marked = true;
             self.state.mark_first_frame_succeeded();
-            println!("FIRST_FRAME_MS={first_ms:.3}");
-            if matches!(
-                self.cli.bench_mode,
-                BenchMode::Launch | BenchMode::SmokeBench
-            ) && !self.tracker.finished
-            {
-                self.tracker.finished = true;
-                let scenario = if self.cli.bench_mode == BenchMode::SmokeBench {
-                    "smoke_bench"
-                } else {
-                    "p02_launch"
-                };
-                self.write_bench_report(scenario);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if let Some(tracker) = self.bench.as_mut() {
+                let first_ms = tracker.process_start.elapsed().as_secs_f64() * 1000.0;
+                tracker.first_frame_ms = Some(first_ms);
+                println!("FIRST_FRAME_MS={first_ms:.3}");
+                if matches!(
+                    self.cli.bench_mode,
+                    BenchMode::Launch | BenchMode::SmokeBench
+                ) && !tracker.finished
+                {
+                    tracker.stop();
+                    let scenario = if self.cli.bench_mode == BenchMode::SmokeBench {
+                        "smoke_bench"
+                    } else {
+                        "p02_launch"
+                    };
+                    self.write_bench_report(scenario);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
 
         if let Some(hold_secs) = self.cli.idle_hold_secs
-            && self.tracker.process_start.elapsed().as_secs_f64() >= hold_secs
+            && self.process_start.elapsed().as_secs_f64() >= hold_secs
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
@@ -177,14 +181,13 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let cli_for_app = cli.clone();
     eframe::run_native(
-        "aiagent-spaces-v8-desktop-experimental",
+        "aiagent-md Spaces V8",
         options,
         Box::new(move |cc| {
             Ok(Box::new(ExperimentalDesktopApp::new(
                 cc,
-                cli_for_app,
+                cli,
                 process_start,
             )))
         }),

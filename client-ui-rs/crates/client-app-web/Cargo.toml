@@ -3,7 +3,7 @@ name = "client-app-web"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-React Rust/WASM DOM application for Spaces V8 sharing client-core, client-view-model, client-theme, client-ui-model, and client-transport."
+description = "Zero-React Rust/WASM DOM application for Spaces V8 sharing client-core, client-view-model, client-theme, and client-transport."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -11,8 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 client-core = { path = "../client-core" }
 client-theme = { path = "../client-theme" }
-client-transport = { path = "../client-transport" }
-client-ui-model = { path = "../client-ui-model" }
+client-transport = { path = "../client-transport", default-features = false }
 client-view-model = { path = "../client-view-model" }
 serde.workspace = true
 serde_json.workspace = true
@@ -34,15 +33,12 @@ web-sys = { version = "0.3", features = [
     "FileList",
     "Headers",
     "HtmlAnchorElement",
-    "HtmlButtonElement",
     "HtmlElement",
-    "HtmlFormElement",
     "HtmlInputElement",
     "HtmlTextAreaElement",
     "KeyboardEvent",
     "Location",
     "MessageEvent",
-    "MouseEvent",
     "Node",
     "Performance",
     "ReadableStream",

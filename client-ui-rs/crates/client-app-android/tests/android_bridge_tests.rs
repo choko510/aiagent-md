@@ -6,9 +6,8 @@ use client_app_android::{
     AndroidAppSession, AndroidCommand, AndroidDispatchResponse, AndroidLifecycleReport,
     AndroidStatusSnapshot, MIN_TOUCH_TARGET_DP, create_session, destroy_session, dispatch_json,
     dispatch_webview_json, get_status_json, login_with_token_json, on_lifecycle_background,
-    on_lifecycle_resume, poll_events_json, render_patch_json, render_shell_html,
-    render_skeleton_html, should_submit_on_enter, upload_attachment_file_json,
-    validate_origin_https_only, with_session,
+    on_lifecycle_resume, poll_events_json, render_patch_json, render_skeleton_html,
+    should_submit_on_enter, upload_attachment_file_json, validate_origin_https_only, with_session,
 };
 use client_core::{ObserveFrameMeta, ObserveFreshness, ObserveRejectReason, StreamDeltaInput};
 use client_transport::SecretStore;
@@ -22,7 +21,7 @@ fn session_lifecycle_create_dispatch_render_and_destroy() {
     let handle = create_session();
     assert!(handle > 0);
 
-    let html = render_shell_html(handle);
+    let html = render_skeleton_html(handle);
     assert!(html.contains("data-platform=\"android\""));
     assert!(html.contains("data-rail-orientation=\"left-vertical\""));
     assert!(html.contains("data-drawer-edge=\"left\""));
@@ -70,10 +69,15 @@ fn enforces_discord_left_vertical_space_rail_and_48dp_touch_targets() {
     assert!(layout.min_touch_target_dp >= 48);
     assert_eq!(layout.min_touch_target_dp, MIN_TOUCH_TARGET_DP);
 
-    let html = client_app_android::render::render_shell_html(&session);
-    assert!(html.contains("class=\"touch-target space-pill"));
-    assert!(html.contains("class=\"touch-target drawer-toggle\""));
-    assert!(html.contains("class=\"touch-target send-btn\""));
+    let skeleton = client_app_android::render::render_skeleton_html(&session);
+    let snap = client_app_android::render::snapshot_from_session(&session);
+    let space_list_html = snap
+        .regions
+        .get(&client_mobile_shell::MobileDomPatchRegion::SpaceList)
+        .expect("space list region");
+    assert!(space_list_html.contains("class=\"touch-target space-pill"));
+    assert!(skeleton.contains("class=\"touch-target drawer-toggle\""));
+    assert!(skeleton.contains("class=\"touch-target send-btn\""));
 }
 
 #[test]
@@ -170,9 +174,16 @@ fn observe_defaults_to_production_hard_off_and_background_wipes_frames() {
     assert!(!resume_report.sse_connected);
     assert!(!resume_report.observe_ws_connected);
 
-    let html_after_resume = render_shell_html(handle);
-    assert!(html_after_resume.contains("data-requires-reauth=\"true\""));
-    assert!(html_after_resume.contains("data-reauth-required=\"true\""));
+    let patch_after_resume: client_mobile_shell::MobileDomPatch =
+        serde_json::from_str(&render_patch_json(handle)).expect("valid patch JSON");
+    assert!(patch_after_resume.attrs.requires_reauth);
+    let status_html = patch_after_resume
+        .changed_regions
+        .iter()
+        .find(|r| r.region == client_mobile_shell::MobileDomPatchRegion::ActivityPanel)
+        .map(|r| r.content.as_str())
+        .unwrap_or("");
+    assert!(status_html.contains("data-reauth-required=\"true\""));
 
     destroy_session(handle);
 }
@@ -832,10 +843,10 @@ mod live_loopback_tests {
         });
         assert!(msg_polled.status.message_count >= 1);
 
-        let html = render_shell_html(handle);
-        assert!(!html.contains("<script>alert(1)</script>"));
-        assert!(!html.contains("javascript:alert(1)"));
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        let patch = render_patch_json(handle);
+        assert!(!patch.contains("<script>alert(1)</script>"));
+        assert!(!patch.contains("javascript:alert(1)"));
+        assert!(patch.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
         // 3. Background cancels real SSE immediately; Resume requires server verification.
         let bg: AndroidLifecycleReport =

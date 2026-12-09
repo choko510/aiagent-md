@@ -237,6 +237,20 @@ impl SseIngestionQueue {
             self.flush_run_reorder_buffer(&key, true);
             self.next_expected_seq_by_run.remove(&key);
             self.reorder_buffer_by_run.remove(&key);
+        } else if let SseEventKind::RunState {
+            ref run_id,
+            ref state,
+            ..
+        } = event.kind
+            && matches!(
+                state.as_str(),
+                "failed" | "canceled" | "cancelled" | "completed"
+            )
+        {
+            let key = run_id.clone();
+            self.flush_run_reorder_buffer(&key, true);
+            self.next_expected_seq_by_run.remove(&key);
+            self.reorder_buffer_by_run.remove(&key);
         }
 
         self.push_with_coalescing(event)

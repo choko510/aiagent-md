@@ -359,6 +359,9 @@ impl DesktopAppState {
     }
 
     pub fn reload_preview_surface(&mut self) {
+        if self.is_live_mode {
+            return;
+        }
         let val = sample_preview_surface();
         self.preview_surface_validation = validate_surface_value(&val);
     }
@@ -1425,6 +1428,10 @@ impl DesktopAppState {
                             if !out.emitted_intents.is_empty() {
                                 self.recorded_read_only_intents
                                     .extend(out.emitted_intents.clone());
+                                if self.recorded_read_only_intents.len() > 64 {
+                                    let excess = self.recorded_read_only_intents.len() - 64;
+                                    self.recorded_read_only_intents.drain(..excess);
+                                }
                                 self.status_notice =
                                     "Read-only preview: action intent recorded locally (not dispatched)"
                                         .to_string();

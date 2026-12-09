@@ -2889,7 +2889,9 @@ fn run_worker_loop(
                 let wk = wakeup.clone();
 
                 thread::spawn(move || {
-                    const IDLE_EOF_RECONNECT_MS: u64 = 150;
+                    const IDLE_EOF_BASE_MS: u64 = 150;
+                    const IDLE_EOF_MAX_MS: u64 = 3_000;
+                    let mut consecutive_idle_eofs: u32 = 0;
                     let mut jitter_seed =
                         envelope.session_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     let sleep_cancellable = |total_ms: u64| -> bool {
@@ -2914,9 +2916,12 @@ fn run_worker_loop(
                         ) {
                             Ok(mut stream) => {
                                 let mut disconnect_reason: Option<SseDisconnectReason> = None;
+                                let mut saw_frame = false;
                                 while !cancel.load(Ordering::SeqCst) {
                                     match stream.next_frame() {
                                         Ok(Some(frame)) => {
+                                            saw_frame = true;
+                                            consecutive_idle_eofs = 0;
                                             if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
                                                 && let Some(incoming) =
                                                     chat_sse_to_incoming_event(frame.id, parsed)
@@ -2946,7 +2951,16 @@ fn run_worker_loop(
                                 match disconnect_reason {
                                     Some(SseDisconnectReason::EndOfStream) | None => {
                                         durable.reset_attempts();
-                                        if !sleep_cancellable(IDLE_EOF_RECONNECT_MS) {
+                                        let delay_ms = if saw_frame {
+                                            IDLE_EOF_BASE_MS
+                                        } else {
+                                            let shift = consecutive_idle_eofs.min(5);
+                                            consecutive_idle_eofs =
+                                                consecutive_idle_eofs.saturating_add(1);
+                                            (IDLE_EOF_BASE_MS.saturating_mul(1u64 << shift))
+                                                .min(IDLE_EOF_MAX_MS)
+                                        };
+                                        if !sleep_cancellable(delay_ms) {
                                             break;
                                         }
                                     }

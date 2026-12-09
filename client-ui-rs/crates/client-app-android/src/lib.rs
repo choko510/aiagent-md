@@ -2738,13 +2738,6 @@ pub fn render_patch_json(handle: u64) -> String {
     .unwrap_or_else(|| "{\"changedRegions\":[],\"attrsChanged\":false}".to_owned())
 }
 
-/// Renders the local Rust-authored DOM HTML/CSS for the given session handle (diagnostics & tests).
-#[must_use]
-pub fn render_shell_html(handle: u64) -> String {
-    with_session(handle, |session| render::render_shell_html(session))
-        .unwrap_or_else(|| "<div class=\"v8-error\">Session unavailable</div>".to_owned())
-}
-
 /// Handles `Activity.onStop()` background transition for the given session handle.
 #[must_use]
 pub fn on_lifecycle_background(handle: u64) -> String {

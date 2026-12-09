@@ -1577,7 +1577,9 @@ fn run_durable_channel_sse_loop(
     ctx: egui::Context,
     session_epoch: u64,
 ) {
-    const IDLE_EOF_RECONNECT_MS: u64 = 150;
+    const IDLE_EOF_BASE_MS: u64 = 150;
+    const IDLE_EOF_MAX_MS: u64 = 3_000;
+    let mut consecutive_idle_eofs: u32 = 0;
     let mut jitter_seed = session_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
 
     while !cancel.load(Ordering::SeqCst) {
@@ -1585,9 +1587,12 @@ fn run_durable_channel_sse_loop(
         match client.open_channel_sse(&channel_id, thread_id.as_deref(), None, state_snapshot) {
             Ok(mut stream) => {
                 let mut disconnect_reason: Option<SseDisconnectReason> = None;
+                let mut saw_frame = false;
                 while !cancel.load(Ordering::SeqCst) {
                     match stream.next_frame() {
                         Ok(Some(frame)) => {
+                            saw_frame = true;
+                            consecutive_idle_eofs = 0;
                             if let Ok(parsed) = ChatSseEvent::from_frame(&frame)
                                 && let Some(incoming) = chat_sse_to_incoming_event(frame.id, parsed)
                             {
@@ -1615,9 +1620,16 @@ fn run_durable_channel_sse_loop(
                 match disconnect_reason {
                     Some(SseDisconnectReason::EndOfStream) | None => {
                         // Backend closes SSE cleanly when no run is currently active or after maxPolls.
-                        // Preserve Last-Event-ID / afterCursor and reconnect after a short cancellable pause.
+                        // Preserve Last-Event-ID / afterCursor and back off exponentially when idle.
                         durable.reset_attempts();
-                        if !sleep_cancellable(&cancel, IDLE_EOF_RECONNECT_MS) {
+                        let delay_ms = if saw_frame {
+                            IDLE_EOF_BASE_MS
+                        } else {
+                            let shift = consecutive_idle_eofs.min(5);
+                            consecutive_idle_eofs = consecutive_idle_eofs.saturating_add(1);
+                            (IDLE_EOF_BASE_MS.saturating_mul(1u64 << shift)).min(IDLE_EOF_MAX_MS)
+                        };
+                        if !sleep_cancellable(&cancel, delay_ms) {
                             break;
                         }
                     }
