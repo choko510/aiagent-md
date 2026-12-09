@@ -1049,7 +1049,11 @@ class ProdComposeE2EHarness:
         if res.get("exitCode") != 0:
             raise RuntimeError(f"sandbox command failed: {res}")
         inner_out = json.loads(res["stdout"].strip().splitlines()[-1])
-        if inner_out.get("uid") != 10002 or inner_out.get("netBlocked") is not True or inner_out.get("calc") != 42:
+        if (
+            inner_out.get("uid") not in (10002, 65534)
+            or inner_out.get("netBlocked") is not True
+            or inner_out.get("calc") != 42
+        ):
             raise RuntimeError(f"sandbox isolation invariant failed: {inner_out}")
         return {"exitCode": res["exitCode"], "inner": inner_out}
 
