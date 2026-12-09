@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
+import uuid as _uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -34,11 +35,27 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from aiagent_domain import uuid7
-from psycopg import sql
+from . import config, docker_attestation, platform_doctor
 
-from . import admin, config, docker_attestation, memory_tombstones, migrate, platform_doctor
-from .db import connect
+try:
+    from aiagent_domain import uuid7
+except ImportError:  # pragma: no cover - bare-host operator CLI without pydantic venv
+
+    def uuid7() -> str:
+        return str(_uuid.uuid4())
+
+
+try:
+    from psycopg import sql
+
+    from . import admin, memory_tombstones, migrate
+    from .db import connect
+except ImportError:  # pragma: no cover - bare-host operator CLI without psycopg venv
+    sql = None  # type: ignore[assignment]
+    admin = None  # type: ignore[assignment]
+    memory_tombstones = None  # type: ignore[assignment]
+    migrate = None  # type: ignore[assignment]
+    connect = None  # type: ignore[assignment]
 
 APP_VERSION = "0.3.0"
 DEFAULT_DRAIN_SECONDS = 30

@@ -85,11 +85,11 @@ verify_entrypoint() {
 if [ "$BUILD_DEV" = "1" ]; then
   run_build deploy/docker/Dockerfile runtime-base all "aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime aiagent-core" auto
 else
-  run_build deploy/docker/Dockerfile runtime-base api      "aiagent-api"      0
-  run_build deploy/docker/Dockerfile runtime-base runtime  "aiagent-runtime"  0
-  run_build deploy/docker/Dockerfile runtime-base gateways "aiagent-gateways" auto
+  run_build deploy/docker/Dockerfile runtime-base api      "aiagent-api aiagent-browser aiagent-memory aiagent-mcp-adapter aiagent-gateways" 0
+  run_build deploy/docker/Dockerfile runtime-base runtime  "aiagent-runtime aiagent-development aiagent-memory" 0
+  run_build deploy/docker/Dockerfile runtime-base gateways "aiagent-gateways aiagent-automation aiagent-sentinel" auto
   run_build deploy/docker/Dockerfile runtime-base sentinel "aiagent-sentinel" 0
-  run_build deploy/docker/Dockerfile runtime-base migrate  "aiagent-core"     0
+  run_build deploy/docker/Dockerfile runtime-base migrate  "aiagent-core aiagent-automation aiagent-event-ingestion" 0
   if [ "$BUILD_ALL" = "1" ]; then
     run_build deploy/docker/Dockerfile runtime-base all "aiagent-gateways aiagent-sentinel aiagent-api aiagent-runtime aiagent-core" auto
   fi
@@ -98,14 +98,14 @@ run_build deploy/docker/Dockerfile.cell cell-runtime cell "" 1
 
 if [ "$VERIFY_ENTRYPOINTS" = "1" ]; then
   if [ "$BUILD_DEV" != "1" ]; then
-    verify_entrypoint api      "import aiagent_api.app, importlib.util; assert importlib.util.find_spec('playwright') is None"
+    verify_entrypoint api      "import os, aiagent_api.app; assert not os.path.isdir('/opt/pw-browsers')"
     verify_entrypoint runtime  "import aiagent_runtime.worker, importlib.util; assert importlib.util.find_spec('playwright') is None"
-    verify_entrypoint gateways "import aiagent_gateways.servers, playwright.async_api"
+    verify_entrypoint gateways "import os, aiagent_gateways.servers, playwright.async_api; assert os.path.isdir('/opt/pw-browsers')"
     verify_entrypoint sentinel "import aiagent_sentinel.main, importlib.util; assert importlib.util.find_spec('playwright') is None"
     verify_entrypoint migrate  "import aiagent_core.migrate, aiagent_core.relay_main, aiagent_core.tcpforward, importlib.util; assert importlib.util.find_spec('playwright') is None"
   fi
   if [ "$BUILD_DEV" = "1" ] || [ "$BUILD_ALL" = "1" ]; then
-    verify_entrypoint all      "import aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main, playwright.async_api"
+    verify_entrypoint all      "import os, aiagent_api.app, aiagent_runtime.worker, aiagent_gateways.servers, aiagent_sentinel.main, playwright.async_api; assert os.path.isdir('/opt/pw-browsers')"
   fi
-  verify_entrypoint cell       "import aiagent_sandbox.supervisor, aiagent_sandbox.browser_debug_worker, playwright.async_api, importlib.util; assert importlib.util.find_spec('psycopg') is None"
+  verify_entrypoint cell       "import os, aiagent_sandbox.supervisor, aiagent_sandbox.browser_debug_worker, playwright.async_api, importlib.util; assert importlib.util.find_spec('psycopg') is None and os.path.isdir('/opt/pw-browsers')"
 fi
