@@ -407,10 +407,12 @@ def evaluate_container_posture(
 
     non_root_ok = all_control_present and all(c.user not in ("", "0", "root", "0:0") for c in present_control)
     cap_drop_control_ok = all_control_present and all(
-        any(cap.upper() == "ALL" for cap in c.cap_drop) and not c.cap_add for c in present_control
+        any(cap.upper().removeprefix("CAP_") == "ALL" for cap in c.cap_drop) and not c.cap_add
+        for c in present_control
     )
     cap_drop_untrusted_ok = all_untrusted_present and all(
-        any(cap.upper() == "ALL" for cap in c.cap_drop) and {cap.upper() for cap in c.cap_add} <= ALLOWED_CELL_CAPS
+        any(cap.upper().removeprefix("CAP_") == "ALL" for cap in c.cap_drop)
+        and {cap.upper().removeprefix("CAP_") for cap in c.cap_add} <= ALLOWED_CELL_CAPS
         for c in present_untrusted
     )
     cap_drop_ok = cap_drop_control_ok and cap_drop_untrusted_ok
