@@ -811,6 +811,10 @@ def req_json(method: str, path: str, payload: dict | None = None, headers: dict 
 
 status, sess = req_json("POST", "/v1/auth/session", {"token": TOKEN})
 assert status in (200, 201), f"POST /v1/auth/session failed: {status}"
+# Verify production Secure cookie flag is set, then allow loopback HTTP CookieJar transmission (matches browser localhost behavior)
+assert any(c.name == "aiagent_session" and c.secure for c in jar), "Expected Secure aiagent_session cookie in production profile"
+for c in jar:
+    c.secure = False
 csrf = sess.get("csrfToken") or next((c.value for c in jar if c.name == "aiagent_csrf"), "")
 assert csrf, "Missing CSRF token"
 
