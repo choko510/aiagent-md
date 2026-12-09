@@ -5,13 +5,25 @@
 //! All authorization (`CloudGrant`, `StartPermit`, `AuthorityGate`, `LocalJournal`) remains
 //! enforced by `aiagent-device-core` and `aiagent-device-drivers`.
 
+pub mod builtins;
 pub mod config;
 pub mod encoding;
+pub mod native;
 pub mod security;
 pub mod windows;
 
+pub use builtins::{execute_native_direct, execute_native_operation};
 pub use config::{CancelToken, NativeExecConfig};
 pub use encoding::{decode_bytes, resolve_encoding_mode, DecodedText, EncodingMode};
+pub use native::{
+    CompareFilesRequest, CompareFilesResponse, CountLinesRequest, CountLinesResponse, DiffLine,
+    DirectFsProvider, DirectoryEntry, DiskUsageEntry, DiskUsageRequest, DiskUsageResponse,
+    FileContentProvider, FileMetadataRequest, FileMetadataResponse, FindFilesRequest,
+    FindFilesResponse, FoundEntry, ListDirectoryRequest, ListDirectoryResponse, NativeError,
+    NativeExecContext, NativeOperation, NativeResult, RangeMode, ReadFileRangeRequest,
+    ReadFileRangeResponse, ReadFileRequest, ReadFileResponse, SearchMatch, SearchTextRequest,
+    SearchTextResponse, SortLinesRequest, TextLinesResponse, UniqueLinesRequest,
+};
 pub use security::{
     is_reparse_or_symlink, is_sensitive_component, sha256_file_bounded,
     verify_no_reparse_ancestors, ExecSecurityError, PinnedExecutable, WorkspacePathFence,
