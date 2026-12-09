@@ -1597,9 +1597,7 @@ class ProdComposeE2EHarness:
             probe_details=full_probes.get("details") if isinstance(full_probes.get("details"), dict) else None,
         )
         signed_full = docker_attestation.sign_docker_attestation(full_att, signing_key)
-        f_ok, f_failures = docker_attestation.write_attestation_atomically(
-            root_iso, signed_full, verify_key=verify_key
-        )
+        f_ok, f_failures = docker_attestation.write_attestation_atomically(root_iso, signed_full, verify_key=verify_key)
         if not f_ok:
             raise RuntimeError(f"failed re-attesting FULL_RUNTIME_VERIFIED: {', '.join(f_failures)}")
         os.chmod(att_dir_iso, 0o644)

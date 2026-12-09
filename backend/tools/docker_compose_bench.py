@@ -624,7 +624,9 @@ def _peak_with_timestamp(series: list[tuple[int | float, str | None]]) -> tuple[
     return best_val, best_ts
 
 
-def _sum_per_container_peaks(per_container_peaks: dict[str, dict[str, int | float | str]], metric: str) -> int | float | str:
+def _sum_per_container_peaks(
+    per_container_peaks: dict[str, dict[str, int | float | str]], metric: str
+) -> int | float | str:
     vals = [m.get(metric) for m in per_container_peaks.values() if _is_real_num(m.get(metric))]
     if not vals:
         return NOT_VERIFIED
@@ -1714,10 +1716,7 @@ def _run_agent_and_memory_workload(
         cat_lats["toolExecutionMs"].append(float(pg_ev["toolExecutionMs"]))
 
     agent_execution_verified = (
-        run_state == "SUCCEEDED"
-        and lease_epoch >= 1
-        and completed_models >= 2
-        and confirmed_tools >= 1
+        run_state == "SUCCEEDED" and lease_epoch >= 1 and completed_models >= 2 and confirmed_tools >= 1
     )
     if agent_execution_verified:
         succeeded += 1
@@ -2242,11 +2241,13 @@ def _load_bench_attestation_keys(compose_dir: Path) -> tuple[bytes, bytes] | Non
     signing_p = secrets_dir / "attestation_signing_key"
     verify_p = secrets_dir / "attestation_verify_key"
     if signing_p.exists() and verify_p.exists():
+
         def _read_bytes(p: Path) -> bytes:
             try:
                 return p.read_bytes().strip()
             except PermissionError:
                 return _run_cmd(["sudo", "cat", str(p)], timeout=15.0).stdout.encode("utf-8").strip()
+
         return _read_bytes(signing_p), _read_bytes(verify_p)
     hmac_p = secrets_dir / "attestation_hmac_key"
     if not hmac_p.exists():
@@ -2871,7 +2872,9 @@ def benchmark_profile(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Real Full-Stack Docker Compose Resource Benchmark Runner (R2-06 / R3-04)")
+    parser = argparse.ArgumentParser(
+        description="Real Full-Stack Docker Compose Resource Benchmark Runner (R2-06 / R3-04)"
+    )
     parser.add_argument(
         "--profiles",
         default="core-2g",

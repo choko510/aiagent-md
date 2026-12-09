@@ -721,9 +721,7 @@ class UserFacingInstallerE2EHarness:
             timeout_s=60,
         )
         if sched_status_proc.returncode != 0:
-            raise RuntimeError(
-                f"aiagent-ops renew-schedule --status failed: {sched_status_proc.stderr.strip()[-400:]}"
-            )
+            raise RuntimeError(f"aiagent-ops renew-schedule --status failed: {sched_status_proc.stderr.strip()[-400:]}")
 
         return {
             "opsStopRc": stop_proc.returncode,
@@ -748,9 +746,7 @@ class UserFacingInstallerE2EHarness:
                 )
                 uninstall_rc = uninst.returncode
                 if uninstall_rc != 0:
-                    raise RuntimeError(
-                        f"aiagent-ops renew-schedule --uninstall failed: {uninst.stderr.strip()[-400:]}"
-                    )
+                    raise RuntimeError(f"aiagent-ops renew-schedule --uninstall failed: {uninst.stderr.strip()[-400:]}")
 
         down_rc = 0
         if self.workdir is not None and (self.workdir / "deploy" / "compose" / "compose.yaml").is_file():

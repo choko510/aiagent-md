@@ -411,7 +411,11 @@ class _MockAnthropicHandler(BaseHTTPRequestHandler):
         tool_result_seen = has_tool_result(messages)
         delay_ms = extract_bench_delay_ms(messages)
         emit_tool_use = (BENCH_TOOL_MARKER in user_text) and not tool_result_seen
-        final_text = BENCH_TOOL_FINAL_TEXT if (BENCH_TOOL_MARKER in user_text and tool_result_seen) else self.server.response_text
+        final_text = (
+            BENCH_TOOL_FINAL_TEXT
+            if (BENCH_TOOL_MARKER in user_text and tool_result_seen)
+            else self.server.response_text
+        )
 
         # Record only non-secret metadata (never log API keys or message contents).
         self.server.record_request(

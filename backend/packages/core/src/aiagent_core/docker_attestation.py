@@ -595,13 +595,21 @@ def validate_docker_attestation(
     if expected_service_name and expected_self_container_id:
         actual_cids_self = container_ids if isinstance(container_ids, dict) else {}
         act_self_cid = str(actual_cids_self.get(expected_service_name) or "")
-        if not act_self_cid and isinstance(identities, dict) and isinstance(identities.get(expected_service_name), dict):
+        if (
+            not act_self_cid
+            and isinstance(identities, dict)
+            and isinstance(identities.get(expected_service_name), dict)
+        ):
             act_self_cid = str(identities[expected_service_name].get("containerId") or "")
         exp_self_cid = str(expected_self_container_id).strip()
-        if not act_self_cid or not exp_self_cid or not (
-            act_self_cid == exp_self_cid
-            or act_self_cid.startswith(exp_self_cid[:12])
-            or exp_self_cid.startswith(act_self_cid[:12])
+        if (
+            not act_self_cid
+            or not exp_self_cid
+            or not (
+                act_self_cid == exp_self_cid
+                or act_self_cid.startswith(exp_self_cid[:12])
+                or exp_self_cid.startswith(act_self_cid[:12])
+            )
         ):
             failures.append(f"container_id_mismatch:{expected_service_name}")
 
@@ -1910,9 +1918,17 @@ def handle_attestation_failure(
         eff_sign_key = verify_key
 
     prev_att_gen = existing.get("attestationGeneration")
-    next_att_gen = (prev_att_gen + 1) if (isinstance(prev_att_gen, int) and not isinstance(prev_att_gen, bool) and prev_att_gen >= 1) else 1
+    next_att_gen = (
+        (prev_att_gen + 1)
+        if (isinstance(prev_att_gen, int) and not isinstance(prev_att_gen, bool) and prev_att_gen >= 1)
+        else 1
+    )
     prev_dep_gen = existing.get("deploymentGeneration")
-    eff_dep_gen = prev_dep_gen if (isinstance(prev_dep_gen, int) and not isinstance(prev_dep_gen, bool) and prev_dep_gen >= 1) else 1
+    eff_dep_gen = (
+        prev_dep_gen
+        if (isinstance(prev_dep_gen, int) and not isinstance(prev_dep_gen, bool) and prev_dep_gen >= 1)
+        else 1
+    )
     revoked_record = build_revoked_attestation(
         eff_reason,
         failures=failures,

@@ -230,7 +230,6 @@ def _mac(key: bytes, *parts: Any) -> str:
     return hmac.new(key, "|".join(str(p) for p in parts).encode(), hashlib.sha256).hexdigest()
 
 
-
 def _require_sentinel_admission() -> None:
     try:
         config.require_untrusted_admission("sentinel")

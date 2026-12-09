@@ -616,9 +616,7 @@ def _make_passing_mixed_report(bench: Any) -> dict[str, Any]:
         docker_daemon_rss_bytes=bench.UNAVAILABLE,
         disk_usage=[],
         images=[],
-        containers=[
-            {"name": "aiagent-api-1", "service": "api", "oomKilled": False, "restartCount": 0, "exitCode": 0}
-        ],
+        containers=[{"name": "aiagent-api-1", "service": "api", "oomKilled": False, "restartCount": 0, "exitCode": 0}],
         benchmark_classification=bench.BenchmarkClass.MIXED_WORKLOAD_SOAK,
         executed_classifications=[
             bench.BenchmarkClass.IDLE_STACK_BENCHMARK,
@@ -675,9 +673,7 @@ def _make_passing_mixed_report(bench: Any) -> dict[str, Any]:
     )
 
 
-def test_r3_04_benchmark_gate_positive_and_negative_controls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r3_04_benchmark_gate_positive_and_negative_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bench = _load_tool_module("docker_compose_bench_r3", "backend/tools/docker_compose_bench.py")
 
     # Positive control: clean mixed report passes gate and main() exits 0
@@ -691,7 +687,9 @@ def test_r3_04_benchmark_gate_positive_and_negative_controls(
 
     out_ok = tmp_path / "bench-ok.json"
     monkeypatch.setattr(bench, "benchmark_profile", lambda **_kw: good)
-    rc_ok = bench.main(["--profiles", "core-2g", "--workload-mode", "mixed", "--provider-fixture", "--output-json", str(out_ok)])
+    rc_ok = bench.main(
+        ["--profiles", "core-2g", "--workload-mode", "mixed", "--provider-fixture", "--output-json", str(out_ok)]
+    )
     assert rc_ok == 0
     saved_ok = json.loads(out_ok.read_text(encoding="utf-8"))
     assert saved_ok["gate"]["ok"] is True
@@ -846,10 +844,34 @@ def test_r3_04_simultaneous_peaks_vs_lifetime_peak_sums_and_latency_categories()
     # Sweep-line concurrency calculation
     sweep = bench.compute_sweep_line_concurrency(
         [
-            {"taskId": "t1", "statusCode": "SUCCEEDED", "createdAtEpoch": 100.0, "startedAtEpoch": 100.2, "endedAtEpoch": 102.0},
-            {"taskId": "t2", "statusCode": "SUCCEEDED", "createdAtEpoch": 100.0, "startedAtEpoch": 100.4, "endedAtEpoch": 102.2},
-            {"taskId": "t3", "statusCode": "SUCCEEDED", "createdAtEpoch": 100.0, "startedAtEpoch": 101.0, "endedAtEpoch": 103.0},
-            {"taskId": "t4", "statusCode": "CANCELLED", "createdAtEpoch": 100.0, "startedAtEpoch": 102.5, "endedAtEpoch": 103.5},
+            {
+                "taskId": "t1",
+                "statusCode": "SUCCEEDED",
+                "createdAtEpoch": 100.0,
+                "startedAtEpoch": 100.2,
+                "endedAtEpoch": 102.0,
+            },
+            {
+                "taskId": "t2",
+                "statusCode": "SUCCEEDED",
+                "createdAtEpoch": 100.0,
+                "startedAtEpoch": 100.4,
+                "endedAtEpoch": 102.2,
+            },
+            {
+                "taskId": "t3",
+                "statusCode": "SUCCEEDED",
+                "createdAtEpoch": 100.0,
+                "startedAtEpoch": 101.0,
+                "endedAtEpoch": 103.0,
+            },
+            {
+                "taskId": "t4",
+                "statusCode": "CANCELLED",
+                "createdAtEpoch": 100.0,
+                "startedAtEpoch": 102.5,
+                "endedAtEpoch": 103.5,
+            },
         ]
     )
     assert sweep["maxSimultaneousRunning"] == 3

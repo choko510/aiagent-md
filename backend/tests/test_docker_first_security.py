@@ -1275,7 +1275,9 @@ def test_r3_02_missing_phase_rejected_fail_closed(tmp_path: Path, monkeypatch: p
 def test_r3_02_mandatory_bindings_engine_generation_rollback_and_self_cid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target, priv_pem, pub_pem, base_att = _setup_ed25519_env(tmp_path, monkeypatch, generation=3, deployment_generation=2)
+    target, priv_pem, pub_pem, base_att = _setup_ed25519_env(
+        tmp_path, monkeypatch, generation=3, deployment_generation=2
+    )
     assert "AIAGENT_ENGINE_IDENTITY" in docker_attestation.COMPOSE_DIGEST_EXCLUDED_ENV_KEYS
     assert "AIAGENT_MIN_ATTESTATION_GENERATION" in docker_attestation.COMPOSE_DIGEST_EXCLUDED_ENV_KEYS
 
@@ -1420,7 +1422,9 @@ def test_r3_02_ed25519_key_separation_gen_secrets_probe_and_compose(tmp_path: Pa
 
     # probe_secret_non_exposure rejects attestation_signing_key on ANY container (control or untrusted)
     base = _make_healthy_containers()
-    bad_ctrl = [replace(c, secrets=(*c.secrets, "attestation_signing_key")) if c.service == "runtime" else c for c in base]
+    bad_ctrl = [
+        replace(c, secrets=(*c.secrets, "attestation_signing_key")) if c.service == "runtime" else c for c in base
+    ]
     sec_ctrl = docker_attestation.probe_secret_non_exposure(bad_ctrl)
     assert sec_ctrl["ok"] is False
     assert any("runtime:forbidden_secrets=attestation_signing_key" in v for v in sec_ctrl["violations"])
@@ -1611,7 +1615,9 @@ async def test_r3_01_runtime_admission_enforcement_across_commands_control_relay
         lambda: sent.authorize_human_takeover("t1", "u1", "w1", "s1", "https", "example.com", 443, "POST"),
         lambda: sent.authorize_notification("t1", "u1", "w1", "i1", "b1", "https", "example.com", 443),
         lambda: sent.authorize_mcp_control("t1", "u1", "p1", "https", "example.com", 443, "POST", "initialize"),
-        lambda: sent.authorize_connector_control("t1", "u1", "w1", "p1", "oauth_token", "https", "example.com", 443, "POST"),
+        lambda: sent.authorize_connector_control(
+            "t1", "u1", "w1", "p1", "oauth_token", "https", "example.com", 443, "POST"
+        ),
         lambda: sent.authorize_marketplace_read("t1", "u1", "w1", "https", "example.com", 443),
     )
     for fn in calls:
