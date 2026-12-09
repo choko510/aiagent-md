@@ -67,6 +67,7 @@ from aiagent_api.model_routes import build_model_router, fetch_model_catalog, qu
 from aiagent_api.multimodal_api import build_router, production_gate
 from aiagent_api.system_status import build_system_status
 from aiagent_api.ui_customization_routes import build_ui_customization_router
+from aiagent_api.ui_customization_v2_routes import build_ui_customization_v2_router
 from aiagent_api.ui_spaces_routes import build_ui_spaces_router
 
 from .browser_observe_routes import (
@@ -780,6 +781,7 @@ def create_app(
             model_studio_invoker=model_studio_invoker,
         )
     )
+    app.include_router(build_ui_customization_v2_router(get_db, scope))
 
     @app.exception_handler(CommandError)
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:
