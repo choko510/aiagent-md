@@ -6,7 +6,7 @@
   "pr162Url": "https://github.com/choko510/aiagent-md/pull/162",
   "verdicts": {
     "productVerdict": "RUST_PRODUCT_CODE_ACCEPTED_WITH_EXTERNAL_GATES",
-    "prConsolidationVerdict": "PENDING_FINAL_REVIEW_AND_BASE_MIGRATION",
+    "prConsolidationVerdict": "CONSOLIDATED_ON_PR_168_WITH_MAIN_BACKEND_CONFLICT",
     "backendIntegrationVerdict": [
       "STATIC_COMPATIBILITY_PASS",
       "INTEGRATION_HARNESS_PASS",
@@ -47,6 +47,7 @@
     "evidence/r8-final-backend-integration.json",
     "evidence/r8-final-migration-verification.json",
     "evidence/r8-final-pr-inventory.json",
-    "evidence/r8-final-document-preservation.json"
+    "evidence/r8-final-document-preservation.json",
+    "evidence/r8-final-pr-consolidation.json"
   ]
 }
