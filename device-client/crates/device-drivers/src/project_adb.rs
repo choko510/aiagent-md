@@ -5,17 +5,17 @@
 //! argument recipes (no arbitrary shell), Win32 Job Object containment, and
 //! explicit serial + package + APK digest fencing for ADB.
 
-use crate::job_object::ChildJobGuard;
 use aiagent_device_core::discovery::{GitHead, ProjectCandidate, WorkspaceRoot};
 use aiagent_device_core::protocol::hex_digest;
+use aiagent_device_exec::{
+    decode_bytes, EncodingMode, PinnedExecutable, ProcessError, ProcessRunner, ProcessSpec,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_BINARY_HASH_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_APK_HASH_BYTES: u64 = 512 * 1024 * 1024;
@@ -53,20 +53,8 @@ impl std::fmt::Display for ProjectAdbError {
 impl std::error::Error for ProjectAdbError {}
 
 fn is_reparse_or_symlink(path: &Path) -> Result<bool, ProjectAdbError> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| ProjectAdbError::ExecutionFailed(format!("metadata failed: {e}")))?;
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    aiagent_device_exec::is_reparse_or_symlink(path)
+        .map_err(|e| ProjectAdbError::ExecutionFailed(format!("metadata failed: {e}")))
 }
 
 fn blocked_path_component(name: &str) -> bool {
@@ -293,8 +281,8 @@ pub fn run_fixed_build_recipe(
         return Err(ProjectAdbError::InvalidPath("WORKSPACE_ROOT_NOT_DIR"));
     }
 
-    let (bin_path, fixed_args, extra_env): (
-        PathBuf,
+    let (pin, fixed_args, extra_env): (
+        &PinnedBinary,
         Vec<&'static str>,
         Vec<(&'static str, &'static str)>,
     ) = match recipe {
@@ -303,18 +291,14 @@ pub fn run_fixed_build_recipe(
                 .cargo
                 .as_ref()
                 .ok_or(ProjectAdbError::RecipeDenied("CARGO_PIN_MISSING"))?;
-            (
-                pin.verify()?,
-                vec!["check", "--offline", "--locked"],
-                vec![],
-            )
+            (pin, vec!["check", "--offline", "--locked"], vec![])
         }
         BuildRecipeKind::CargoTest => {
             let pin = pins
                 .cargo
                 .as_ref()
                 .ok_or(ProjectAdbError::RecipeDenied("CARGO_PIN_MISSING"))?;
-            (pin.verify()?, vec!["test", "--offline", "--locked"], vec![])
+            (pin, vec!["test", "--offline", "--locked"], vec![])
         }
         BuildRecipeKind::GradleAssembleDebug => {
             let pin = pins
@@ -322,7 +306,7 @@ pub fn run_fixed_build_recipe(
                 .as_ref()
                 .ok_or(ProjectAdbError::RecipeDenied("GRADLE_PIN_MISSING"))?;
             (
-                pin.verify()?,
+                pin,
                 vec!["assembleDebug", "--offline", "--no-daemon"],
                 vec![],
             )
@@ -333,7 +317,7 @@ pub fn run_fixed_build_recipe(
                 .as_ref()
                 .ok_or(ProjectAdbError::RecipeDenied("GRADLE_PIN_MISSING"))?;
             (
-                pin.verify()?,
+                pin,
                 vec!["testDebugUnitTest", "--offline", "--no-daemon"],
                 vec![],
             )
@@ -345,7 +329,7 @@ pub fn run_fixed_build_recipe(
                 .ok_or(ProjectAdbError::RecipeDenied("GIT_PIN_MISSING"))?;
             let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
             (
-                pin.verify()?,
+                pin,
                 vec![
                     "-c",
                     "core.fsmonitor=false",
@@ -369,7 +353,7 @@ pub fn run_fixed_build_recipe(
         }
     };
 
-    spawn_bounded_command(&bin_path, &fixed_args, &cwd, &extra_env, timeout)
+    spawn_bounded_command(pin, &fixed_args, &cwd, &extra_env, timeout)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -443,9 +427,9 @@ impl AdbAdapter {
                 "ADB_LIST_CONSENT_REQUIRED",
             ));
         }
-        let bin = self.adb_pin.verify()?;
+        let _ = self.adb_pin.verify()?;
         let cwd = verify_no_reparse_ancestors(cwd)?;
-        let out = spawn_bounded_command(&bin, &["devices"], &cwd, &[], timeout)?;
+        let out = spawn_bounded_command(&self.adb_pin, &["devices"], &cwd, &[], timeout)?;
         let mut visible = Vec::new();
         for line in out.stdout.lines() {
             let trimmed = line.trim();
@@ -503,12 +487,12 @@ impl AdbAdapter {
             return Err(ProjectAdbError::ApkDigestMismatch);
         }
 
-        let bin = self.adb_pin.verify()?;
+        let _ = self.adb_pin.verify()?;
         let apk_str = apk_verified
             .to_str()
             .ok_or(ProjectAdbError::InvalidPath("NON_UTF8_APK_PATH"))?;
         spawn_bounded_command(
-            &bin,
+            &self.adb_pin,
             &["-s", req.serial, "install", "-r", "-d", apk_str],
             &root_verified,
             &[],
@@ -545,11 +529,11 @@ impl AdbAdapter {
                 "INVALID_ANDROID_ACTIVITY",
             ));
         }
-        let bin = self.adb_pin.verify()?;
+        let _ = self.adb_pin.verify()?;
         let cwd = verify_no_reparse_ancestors(cwd)?;
         let component = format!("{package_id}/{activity_name}");
         spawn_bounded_command(
-            &bin,
+            &self.adb_pin,
             &["-s", serial, "shell", "am", "start", "-n", &component],
             &cwd,
             &[],
@@ -580,10 +564,10 @@ impl AdbAdapter {
                 "ADB_PACKAGE_NOT_PERMITTED",
             ));
         }
-        let bin = self.adb_pin.verify()?;
+        let _ = self.adb_pin.verify()?;
         let cwd = verify_no_reparse_ancestors(cwd)?;
         let mut out = spawn_bounded_command(
-            &bin,
+            &self.adb_pin,
             &["-s", serial, "logcat", "-d", "-t", "200"],
             &cwd,
             &[],
@@ -615,92 +599,35 @@ fn redact_sensitive_lines(raw: &str) -> String {
 }
 
 fn spawn_bounded_command(
-    bin: &Path,
+    pin: &PinnedBinary,
     args: &[&str],
     cwd: &Path,
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<BuildOutput, ProjectAdbError> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(sys_root) = std::env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", sys_root);
-    }
+    let mut spec = ProcessSpec::pinned(
+        PinnedExecutable::new(pin.path.clone(), pin.expected_sha256.clone()),
+        cwd.to_path_buf(),
+    )
+    .args(args)
+    .timeout(timeout)
+    .max_output_bytes(MAX_OUTPUT_BYTES);
     for (k, v) in extra_env {
-        cmd.env(k, v);
+        spec = spec.env(k, v);
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| ProjectAdbError::ExecutionFailed(e.to_string()))?;
-    let mut guard =
-        ChildJobGuard::bind(child).map_err(|e| ProjectAdbError::ExecutionFailed(e.to_string()))?;
-    let (stdout_pipe, stderr_pipe) = {
-        let ch = guard
-            .child_mut()
-            .ok_or_else(|| ProjectAdbError::ExecutionFailed("child missing".into()))?;
-        (ch.stdout.take(), ch.stderr.take())
-    };
-    let out_rx = spawn_bounded_reader(stdout_pipe);
-    let err_rx = spawn_bounded_reader(stderr_pipe);
-
-    let status = match guard.wait_bounded(timeout) {
-        Ok(st) => st,
-        Err(e) if e.code == "CHILD_TIMEOUT" => return Err(ProjectAdbError::Timeout),
-        Err(e) => return Err(ProjectAdbError::ExecutionFailed(e.to_string())),
-    };
-    let (stdout_raw, out_trunc) = out_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap_or_default();
-    let (stderr_raw, err_trunc) = err_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap_or_default();
+    let out = ProcessRunner::run(&spec).map_err(|err| match err {
+        ProcessError::Timeout => ProjectAdbError::Timeout,
+        ProcessError::Security(e) => ProjectAdbError::BinaryVerificationFailed(e.to_string()),
+        other => ProjectAdbError::ExecutionFailed(other.to_string()),
+    })?;
+    let stdout = decode_bytes(&out.stdout, EncodingMode::Auto, None).text;
+    let stderr = decode_bytes(&out.stderr, EncodingMode::Auto, None).text;
     Ok(BuildOutput {
-        exit_code: status.code(),
-        stdout: String::from_utf8_lossy(&stdout_raw).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_raw).into_owned(),
-        truncated: out_trunc || err_trunc,
+        exit_code: out.exit_code,
+        stdout,
+        stderr,
+        truncated: out.truncated(),
     })
-}
-
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-) -> mpsc::Receiver<(Vec<u8>, bool)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let Some(mut reader) = pipe else {
-            let _ = tx.send((Vec::new(), false));
-            return;
-        };
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut truncated = false;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let remain = MAX_OUTPUT_BYTES.saturating_sub(buf.len());
-                    if remain == 0 {
-                        truncated = true;
-                        continue;
-                    }
-                    let take = remain.min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send((buf, truncated));
-    });
-    rx
 }
 
 pub fn valid_android_serial(serial: &str) -> bool {

@@ -1,0 +1,37 @@
+[package]
+name = "aiagent-device-exec"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Selective fastsh-derived native process runner, typed read-only workspace builtins, scoped cache, and parallel batch engine for aiagent-md Device Client"
+
+[dependencies]
+encoding_rs = "0.8"
+glob = "0.3"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+memchr = "2.8"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
