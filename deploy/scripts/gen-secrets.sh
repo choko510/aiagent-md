@@ -265,6 +265,19 @@ else
   if [ -O "$D" ]; then
     chmod 0750 "$D" 2>/dev/null || chmod 0700 "$D" 2>/dev/null || true
   fi
+  # On native Linux rootful Docker, containers run as UID 10001 (control plane) or UID 0 without CAP_DAC_OVERRIDE (cell).
+  # Grant read-only POSIX ACLs strictly to UID 0 and UID/GID $SERVICE_GID while keeping other=--- (0) so non-root
+  # installs work without sudo AND untrusted sandbox UID 10002 / other host users remain denied.
+  if [ "$(uname -s)" = "Linux" ] && command -v setfacl >/dev/null 2>&1; then
+    if [ -O "$D" ]; then
+      setfacl -m "u:0:rx,u:${SERVICE_GID}:rx,g:${SERVICE_GID}:rx,o::---" "$D" 2>/dev/null || true
+    fi
+    for f in "$D"/*; do
+      if [ -f "$f" ] && [ -O "$f" ]; then
+        setfacl -m "u:0:r,u:${SERVICE_GID}:r,g:${SERVICE_GID}:r,o::---" "$f" 2>/dev/null || true
+      fi
+    done
+  fi
 fi
 
 echo "secrets ready in $D (created=$CREATED, preserved=$PRESERVED; populate provider key file(s) such as anthropic_api_key/openai_api_key before production start)"
