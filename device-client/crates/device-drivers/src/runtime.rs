@@ -23,6 +23,7 @@ use crate::win32_driver::{
     Win32PermittedTargets, WindowInfo,
 };
 use crate::RealDriverConfig;
+use aiagent_device_core::protocol::hex_digest;
 use aiagent_device_exec::{
     execute_batch_blocking, execute_native_operation, BatchRequest, BatchResponse, CacheScopeKey,
     CancelToken, FileContentProvider, NativeOperation, NativeResult, ScopedWorkspaceCache,
@@ -31,6 +32,7 @@ use aiagent_device_exec::{
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +69,36 @@ pub struct AdmittedDispatch<'a> {
     pub grant: &'a SignedDriverEnvelope,
     pub permit: &'a SignedDriverEnvelope,
     pub now_ms: u64,
+}
+
+/// Canonical verified arguments contract for a single typed native workspace operation.
+/// Deserialized strictly from `DriverActionIntent::args_bytes` after SHA-256 + Ed25519 verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedNativeOperationArgs {
+    pub workspace_id: String,
+    pub native_payload: NativeOperation,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub operation: Option<DriverOperation>,
+    #[serde(default)]
+    pub expires_at_ms: Option<Value>,
+}
+
+/// Canonical verified arguments contract for a typed parallel native workspace batch.
+/// Deserialized strictly from `DriverActionIntent::args_bytes` after SHA-256 + Ed25519 verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedNativeBatchArgs {
+    pub workspace_id: String,
+    pub native_payload: BatchRequest,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub operation: Option<DriverOperation>,
+    #[serde(default)]
+    pub expires_at_ms: Option<Value>,
 }
 
 pub struct RealDriverContext {
@@ -202,13 +234,20 @@ impl RealDriverContext {
         self.workspace_cache.invalidate_all();
     }
 
+    /// Immediately cancels in-flight native operations/batches and purges cached workspace entries
+    /// on gateway disconnect so no background work survives an offline transition.
+    pub fn trigger_disconnect(&self) {
+        self.cancel_token.cancel();
+        self.workspace_cache.invalidate_all();
+    }
+
     /// Purges all cached workspace entries owned by `(tenant_id, owner_user_id)`.
     pub fn invalidate_owner_cache(&self, tenant_id: &str, owner_user_id: &str) {
         self.workspace_cache
             .invalidate_owner(tenant_id, owner_user_id);
     }
 
-    /// Resets the cancellation token after a stop has been explicitly cleared.
+    /// Resets the cancellation token after a stop/disconnect has been explicitly cleared.
     pub fn reset_cancel_token(&mut self) {
         self.cancel_token = CancelToken::new();
     }
@@ -221,13 +260,167 @@ impl RealDriverContext {
         );
     }
 
+    fn verify_intent_args_digest(admitted: &DriverActionIntent) -> Result<&[u8], GateError> {
+        let computed = hex_digest(&Sha256::digest(&admitted.args_bytes));
+        if computed != admitted.args_digest {
+            return Err(GateError::Invalid("ARGS_DIGEST_MISMATCH"));
+        }
+        Ok(&admitted.args_bytes)
+    }
+
+    fn prepare_native_workspace(
+        &self,
+        admitted: &DriverActionIntent,
+        workspace_id: &str,
+    ) -> Result<
+        (
+            String,
+            Arc<WorkspacePathFence>,
+            aiagent_device_exec::ScopedCacheProvider,
+        ),
+        GateError,
+    > {
+        if !self.config.is_active() {
+            return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
+        }
+        if !self.config.native_exec.enabled {
+            return Err(GateError::Disabled("NATIVE_EXEC_DISABLED"));
+        }
+        let ws = self
+            .build_workspace
+            .as_ref()
+            .ok_or_else(|| GateError::DriverFailed("WORKSPACE_UNCONFIGURED".to_owned()))?;
+        if ws.workspace_id != workspace_id || admitted.scope.workspace_id != workspace_id {
+            return Err(GateError::ScopeMismatch("WORKSPACE_ID_MISMATCH"));
+        }
+        let path_fence = Arc::new(
+            WorkspacePathFence::new(&ws.root_path)
+                .map_err(|e| GateError::DriverFailed(e.to_string()))?,
+        );
+        let scope_key = CacheScopeKey {
+            device_id: admitted.scope.device_id.clone(),
+            owner_user_id: admitted.scope.user_id.clone(),
+            tenant_id: admitted.scope.tenant_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            workspace_root_identity: path_fence.root().to_string_lossy().into_owned(),
+            policy_generation: admitted.scope.policy_revision.0,
+        };
+        let provider = self
+            .workspace_cache
+            .provider_for(scope_key, (*path_fence).clone());
+        Ok((ws.workspace_id.clone(), path_fence, provider))
+    }
+
+    fn execute_admitted_native_readonly_inner(
+        &self,
+        admitted: &DriverActionIntent,
+    ) -> Result<(String, NativeResult), GateError> {
+        let raw = Self::verify_intent_args_digest(admitted)?;
+        let parsed: VerifiedNativeOperationArgs = serde_json::from_slice(raw)
+            .map_err(|_| GateError::Invalid("INVALID_NATIVE_OPERATION_PAYLOAD"))?;
+        if let Some(ref dev_id) = parsed.device_id {
+            if dev_id != &admitted.scope.device_id {
+                return Err(GateError::ScopeMismatch("DEVICE_ID_MISMATCH"));
+            }
+        }
+        if let Some(op_field) = parsed.operation {
+            if op_field != admitted.operation {
+                return Err(GateError::Invalid("OPERATION_MISMATCH"));
+            }
+        }
+        verify_native_op_matches(admitted.operation, &parsed.native_payload)?;
+        let (ws_id, path_fence, provider) =
+            self.prepare_native_workspace(admitted, &parsed.workspace_id)?;
+        let res = execute_native_operation(
+            &self.config.native_exec,
+            &path_fence,
+            &provider,
+            &parsed.native_payload,
+            Some(&self.cancel_token),
+        )
+        .map_err(|e| GateError::DriverFailed(e.to_string()))?;
+        Ok((ws_id, res))
+    }
+
+    fn execute_admitted_native_batch_inner(
+        &self,
+        admitted: &DriverActionIntent,
+    ) -> Result<(String, BatchResponse), GateError> {
+        if admitted.operation != DriverOperation::NativeBatchReadonly {
+            return Err(GateError::Invalid("OPERATION_MISMATCH"));
+        }
+        let raw = Self::verify_intent_args_digest(admitted)?;
+        let parsed: VerifiedNativeBatchArgs = serde_json::from_slice(raw)
+            .map_err(|_| GateError::Invalid("INVALID_NATIVE_BATCH_PAYLOAD"))?;
+        if let Some(ref dev_id) = parsed.device_id {
+            if dev_id != &admitted.scope.device_id {
+                return Err(GateError::ScopeMismatch("DEVICE_ID_MISMATCH"));
+            }
+        }
+        if let Some(op_field) = parsed.operation {
+            if op_field != admitted.operation {
+                return Err(GateError::Invalid("OPERATION_MISMATCH"));
+            }
+        }
+        let (ws_id, path_fence, provider) =
+            self.prepare_native_workspace(admitted, &parsed.workspace_id)?;
+        let provider_arc: Arc<dyn FileContentProvider> = Arc::new(provider);
+        let cancel_clone = self.cancel_token.clone();
+        let auth = Arc::new(move |_item: &aiagent_device_exec::BatchItem| {
+            if cancel_clone.is_cancelled() {
+                return Err("LOCAL_STOP_OR_REVOKED".to_owned());
+            }
+            Ok(())
+        });
+        let resp = execute_batch_blocking(
+            Arc::new(self.config.native_exec.clone()),
+            path_fence,
+            provider_arc,
+            parsed.native_payload,
+            Some(self.cancel_token.clone()),
+            auth,
+        )
+        .map_err(|e| GateError::DriverFailed(e.to_string()))?;
+        Ok((ws_id, resp))
+    }
+
+    /// Single unified execution entry point for ANY admitted native workspace operation or batch.
+    /// Constructs the execution target strictly from `admitted.args_bytes` (whose SHA-256 digest
+    /// has already been verified against signed `CLOUD_GRANT` and `START_PERMIT`).
+    pub(crate) fn execute_admitted_native_intent(
+        &self,
+        admitted: &DriverActionIntent,
+    ) -> Result<Value, GateError> {
+        if !admitted.operation.is_native_workspace_readonly() {
+            return Err(GateError::Invalid("OPERATION_MISMATCH"));
+        }
+        if admitted.operation == DriverOperation::NativeBatchReadonly {
+            let (ws_id, resp) = self.execute_admitted_native_batch_inner(admitted)?;
+            let val = serde_json::to_value(&resp)
+                .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
+            Ok(json!({
+                "readOnly": true,
+                "workspaceId": ws_id,
+                "batch": val,
+            }))
+        } else {
+            let (ws_id, res) = self.execute_admitted_native_readonly_inner(admitted)?;
+            let val = serde_json::to_value(&res)
+                .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
+            Ok(json!({
+                "readOnly": true,
+                "workspaceId": ws_id,
+                "result": val,
+            }))
+        }
+    }
+
     /// Executes a single typed read-only native workspace operation through `AuthorityGate`.
+    /// Target workspace and operation are deserialized strictly from the signed intent's canonical args.
     pub fn execute_native_readonly<E: EffectFencePort>(
         &self,
         fence: &mut E,
         dispatch: &AdmittedDispatch<'_>,
-        workspace_id: &str,
-        operation: &NativeOperation,
     ) -> Result<DriverExecutionOutcome<NativeResult>, GateError> {
         if !self.config.is_active() || !dispatch.status.real_drivers_enabled {
             return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
@@ -235,27 +428,6 @@ impl RealDriverContext {
         if !self.config.native_exec.enabled {
             return Err(GateError::Disabled("NATIVE_EXEC_DISABLED"));
         }
-        verify_native_op_matches(dispatch.intent.operation, operation)?;
-        let ws = self
-            .build_workspace
-            .as_ref()
-            .ok_or_else(|| GateError::DriverFailed("WORKSPACE_UNCONFIGURED".to_owned()))?;
-        if ws.workspace_id != workspace_id || dispatch.intent.scope.workspace_id != workspace_id {
-            return Err(GateError::ScopeMismatch("WORKSPACE_ID_MISMATCH"));
-        }
-        let path_fence = WorkspacePathFence::new(&ws.root_path)
-            .map_err(|e| GateError::DriverFailed(e.to_string()))?;
-        let scope_key = CacheScopeKey {
-            device_id: dispatch.intent.scope.device_id.clone(),
-            owner_user_id: dispatch.intent.scope.user_id.clone(),
-            tenant_id: dispatch.intent.scope.tenant_id.clone(),
-            workspace_id: ws.workspace_id.clone(),
-            workspace_root_identity: path_fence.root().to_string_lossy().into_owned(),
-            policy_generation: dispatch.intent.scope.policy_revision.0,
-        };
-        let provider = self
-            .workspace_cache
-            .provider_for(scope_key, path_fence.clone());
         enforce_and_execute(
             dispatch.status,
             fence,
@@ -263,26 +435,19 @@ impl RealDriverContext {
             dispatch.grant,
             dispatch.permit,
             dispatch.now_ms,
-            |_| {
-                execute_native_operation(
-                    &self.config.native_exec,
-                    &path_fence,
-                    &provider,
-                    operation,
-                    Some(&self.cancel_token),
-                )
-                .map_err(|e| GateError::DriverFailed(e.to_string()))
+            |admitted| {
+                let (_ws_id, res) = self.execute_admitted_native_readonly_inner(admitted)?;
+                Ok(res)
             },
         )
     }
 
     /// Executes a bounded parallel batch of typed read-only native operations through `AuthorityGate`.
+    /// Target workspace and batch request are deserialized strictly from the signed intent's canonical args.
     pub fn execute_native_batch<E: EffectFencePort>(
         &self,
         fence: &mut E,
         dispatch: &AdmittedDispatch<'_>,
-        workspace_id: &str,
-        request: &BatchRequest,
     ) -> Result<DriverExecutionOutcome<BatchResponse>, GateError> {
         if !self.config.is_active() || !dispatch.status.real_drivers_enabled {
             return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
@@ -293,40 +458,6 @@ impl RealDriverContext {
         if dispatch.intent.operation != DriverOperation::NativeBatchReadonly {
             return Err(GateError::Invalid("OPERATION_MISMATCH"));
         }
-        let ws = self
-            .build_workspace
-            .as_ref()
-            .ok_or_else(|| GateError::DriverFailed("WORKSPACE_UNCONFIGURED".to_owned()))?;
-        if ws.workspace_id != workspace_id || dispatch.intent.scope.workspace_id != workspace_id {
-            return Err(GateError::ScopeMismatch("WORKSPACE_ID_MISMATCH"));
-        }
-        let path_fence = Arc::new(
-            WorkspacePathFence::new(&ws.root_path)
-                .map_err(|e| GateError::DriverFailed(e.to_string()))?,
-        );
-        let scope_key = CacheScopeKey {
-            device_id: dispatch.intent.scope.device_id.clone(),
-            owner_user_id: dispatch.intent.scope.user_id.clone(),
-            tenant_id: dispatch.intent.scope.tenant_id.clone(),
-            workspace_id: ws.workspace_id.clone(),
-            workspace_root_identity: path_fence.root().to_string_lossy().into_owned(),
-            policy_generation: dispatch.intent.scope.policy_revision.0,
-        };
-        let provider: Arc<dyn FileContentProvider> = Arc::new(
-            self.workspace_cache
-                .provider_for(scope_key, (*path_fence).clone()),
-        );
-        let stopped_or_revoked = dispatch.status.stopped
-            || dispatch.status.emergency_stopped
-            || dispatch.status.revoked
-            || dispatch.status.paused;
-        let cancel_clone = self.cancel_token.clone();
-        let auth = Arc::new(move |_item: &aiagent_device_exec::BatchItem| {
-            if stopped_or_revoked || cancel_clone.is_cancelled() {
-                return Err("LOCAL_STOP_OR_REVOKED".to_owned());
-            }
-            Ok(())
-        });
         enforce_and_execute(
             dispatch.status,
             fence,
@@ -334,16 +465,9 @@ impl RealDriverContext {
             dispatch.grant,
             dispatch.permit,
             dispatch.now_ms,
-            |_| {
-                execute_batch_blocking(
-                    Arc::new(self.config.native_exec.clone()),
-                    Arc::clone(&path_fence),
-                    Arc::clone(&provider),
-                    request.clone(),
-                    Some(self.cancel_token.clone()),
-                    Arc::clone(&auth),
-                )
-                .map_err(|e| GateError::DriverFailed(e.to_string()))
+            |admitted| {
+                let (_ws_id, resp) = self.execute_admitted_native_batch_inner(admitted)?;
+                Ok(resp)
             },
         )
     }
@@ -912,14 +1036,10 @@ mod tests {
             active_scope: scope.clone(),
         };
 
-        let mk_dispatch = |intent_id: &str, op: DriverOperation, nonce: &str| {
-            let intent = DriverActionIntent::new(
-                intent_id.into(),
-                scope.clone(),
-                None,
-                op,
-                br#"{"workspaceId":"ws-native"}"#.to_vec(),
-            );
+        let mk_dispatch = |intent_id: &str, op: DriverOperation, nonce: &str, args_val: Value| {
+            let args_bytes = crate::authority_gate::canonical_json_bytes(&args_val).unwrap();
+            let intent =
+                DriverActionIntent::new(intent_id.into(), scope.clone(), None, op, args_bytes);
             let grant_pl = DriverAuthorityPayload {
                 kind: "CLOUD_GRANT".into(),
                 device_id: scope.device_id.clone(),
@@ -961,10 +1081,18 @@ mod tests {
             max_bytes: None,
             encoding: None,
         });
+        let read_args = json!({
+            "workspaceId": "ws-native",
+            "nativePayload": read_op,
+        });
 
         let mut fence = InMemoryJournalFence::default();
-        let (intent0, grant0, permit0) =
-            mk_dispatch("intent-n0", DriverOperation::NativeReadFile, "1");
+        let (intent0, grant0, permit0) = mk_dispatch(
+            "intent-n0",
+            DriverOperation::NativeReadFile,
+            "1",
+            read_args.clone(),
+        );
         let err_disabled = ctx
             .execute_native_readonly(
                 &mut fence,
@@ -975,8 +1103,6 @@ mod tests {
                     permit: &permit0,
                     now_ms: 2_000,
                 },
-                "ws-native",
-                &read_op,
             )
             .unwrap_err();
         assert!(matches!(
@@ -993,9 +1119,13 @@ mod tests {
             DriverAvailability::Available
         );
 
-        // Operation mismatch (grant for FileMetadata, payload for ReadFile) -> rejected!
-        let (intent_spoof, grant_spoof, permit_spoof) =
-            mk_dispatch("intent-spoof", DriverOperation::NativeFileMetadata, "2");
+        // Operation mismatch (grant for FileMetadata, canonical payload for ReadFile) -> rejected!
+        let (intent_spoof, grant_spoof, permit_spoof) = mk_dispatch(
+            "intent-spoof",
+            DriverOperation::NativeFileMetadata,
+            "2",
+            read_args.clone(),
+        );
         let err_spoof = ctx
             .execute_native_readonly(
                 &mut fence,
@@ -1006,8 +1136,6 @@ mod tests {
                     permit: &permit_spoof,
                     now_ms: 2_000,
                 },
-                "ws-native",
-                &read_op,
             )
             .unwrap_err();
         assert!(matches!(
@@ -1015,9 +1143,69 @@ mod tests {
             GateError::Invalid("NATIVE_OPERATION_MISMATCH")
         ));
 
+        // R4: Unknown extra field in signed args -> rejected by deny_unknown_fields!
+        let bad_args = json!({
+            "workspaceId": "ws-native",
+            "nativePayload": read_op,
+            "injectedExtra": true,
+        });
+        let (intent_bad, grant_bad, permit_bad) = mk_dispatch(
+            "intent-bad-field",
+            DriverOperation::NativeReadFile,
+            "6",
+            bad_args,
+        );
+        let err_bad = ctx
+            .execute_native_readonly(
+                &mut fence,
+                &AdmittedDispatch {
+                    status: &status,
+                    intent: &intent_bad,
+                    grant: &grant_bad,
+                    permit: &permit_bad,
+                    now_ms: 2_000,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_bad,
+            GateError::Invalid("INVALID_NATIVE_OPERATION_PAYLOAD")
+        ));
+
+        // R4: Tampered args_bytes after signing -> rejected by digest verification!
+        let (mut intent_tampered, grant_t, permit_t) = mk_dispatch(
+            "intent-tampered",
+            DriverOperation::NativeReadFile,
+            "7",
+            read_args.clone(),
+        );
+        intent_tampered.args_bytes =
+            br#"{"workspaceId":"ws-native","nativePayload":{"op":"read_file","path":"evil.txt"}}"#
+                .to_vec();
+        let err_tampered = ctx
+            .execute_native_readonly(
+                &mut fence,
+                &AdmittedDispatch {
+                    status: &status,
+                    intent: &intent_tampered,
+                    grant: &grant_t,
+                    permit: &permit_t,
+                    now_ms: 2_000,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_tampered,
+            GateError::Invalid("ARGS_DIGEST_MISMATCH")
+        ));
+
         // Valid admitted ReadFile executes and populates scoped cache
-        let (intent1, grant1, permit1) =
-            mk_dispatch("intent-n1", DriverOperation::NativeReadFile, "3");
+        let (intent1, grant1, permit1) = mk_dispatch(
+            "intent-n1",
+            DriverOperation::NativeReadFile,
+            "3",
+            read_args.clone(),
+        );
         let out = ctx
             .execute_native_readonly(
                 &mut fence,
@@ -1028,8 +1216,6 @@ mod tests {
                     permit: &permit1,
                     now_ms: 2_000,
                 },
-                "ws-native",
-                &read_op,
             )
             .unwrap();
         match out {
@@ -1040,7 +1226,7 @@ mod tests {
         }
         assert!(ctx.workspace_cache.stats().entries >= 1);
 
-        // Batch execution through AuthorityGate
+        // Batch execution through AuthorityGate (strictly from signed canonical args)
         let batch_req = BatchRequest {
             items: vec![BatchItem {
                 id: "b1".into(),
@@ -1052,8 +1238,16 @@ mod tests {
             max_concurrency: Some(2),
             fail_fast: false,
         };
-        let (intent_b, grant_b, permit_b) =
-            mk_dispatch("intent-nb1", DriverOperation::NativeBatchReadonly, "4");
+        let batch_args = json!({
+            "workspaceId": "ws-native",
+            "nativePayload": batch_req,
+        });
+        let (intent_b, grant_b, permit_b) = mk_dispatch(
+            "intent-nb1",
+            DriverOperation::NativeBatchReadonly,
+            "4",
+            batch_args,
+        );
         let batch_out = ctx
             .execute_native_batch(
                 &mut fence,
@@ -1064,8 +1258,6 @@ mod tests {
                     permit: &permit_b,
                     now_ms: 2_000,
                 },
-                "ws-native",
-                &batch_req,
             )
             .unwrap();
         match batch_out {
@@ -1082,7 +1274,7 @@ mod tests {
         assert_eq!(ctx.workspace_cache.stats().entries, 0);
 
         let (intent2, grant2, permit2) =
-            mk_dispatch("intent-n2", DriverOperation::NativeReadFile, "5");
+            mk_dispatch("intent-n2", DriverOperation::NativeReadFile, "5", read_args);
         let stopped_err = ctx
             .execute_native_readonly(
                 &mut fence,
@@ -1093,8 +1285,6 @@ mod tests {
                     permit: &permit2,
                     now_ms: 2_000,
                 },
-                "ws-native",
-                &read_op,
             )
             .unwrap_err();
         assert!(matches!(stopped_err, GateError::DriverFailed(_)));

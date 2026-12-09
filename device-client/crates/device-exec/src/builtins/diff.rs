@@ -50,7 +50,11 @@ fn intern_lines<'a>(a: &'a [String], b: &'a [String]) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Computes a minimal edit script using linear-space Myers-Hirschberg with safe fallback.
-pub fn compute_diff_ops(a: &[String], b: &[String]) -> Vec<DiffOp> {
+pub fn compute_diff_ops(
+    ctx: &NativeExecContext<'_>,
+    a: &[String],
+    b: &[String],
+) -> Result<Vec<DiffOp>, NativeError> {
     let (ka, kb) = intern_lines(a, b);
     let mut ops = Vec::with_capacity(ka.len().max(kb.len()));
 
@@ -75,18 +79,19 @@ pub fn compute_diff_ops(a: &[String], b: &[String]) -> Vec<DiffOp> {
         let mut vf = vec![0isize; 2 * max_len + 3];
         let mut vb = vec![0isize; 2 * max_len + 3];
         myers_hirschberg(
-            &ka, prefix, a_end, &kb, prefix, b_end, &mut vf, &mut vb, &mut ops,
-        );
+            ctx, &ka, prefix, a_end, &kb, prefix, b_end, &mut vf, &mut vb, &mut ops,
+        )?;
     }
 
     for i in a_end..ka.len() {
         ops.push(DiffOp::Equal(i));
     }
-    ops
+    Ok(ops)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn myers_hirschberg(
+    ctx: &NativeExecContext<'_>,
     ka: &[u32],
     mut a0: usize,
     mut a1: usize,
@@ -96,8 +101,9 @@ fn myers_hirschberg(
     vf: &mut [isize],
     vb: &mut [isize],
     ops: &mut Vec<DiffOp>,
-) {
+) -> Result<(), NativeError> {
     loop {
+        ctx.check_abort()?;
         while a0 < a1 && b0 < b1 && ka[a0] == kb[b0] {
             ops.push(DiffOp::Equal(a0));
             a0 += 1;
@@ -120,7 +126,7 @@ fn myers_hirschberg(
             for i in a1..orig_a1 {
                 ops.push(DiffOp::Equal(i));
             }
-            return;
+            return Ok(());
         }
         if m == 0 {
             for i in a0..a1 {
@@ -129,11 +135,11 @@ fn myers_hirschberg(
             for i in a1..orig_a1 {
                 ops.push(DiffOp::Equal(i));
             }
-            return;
+            return Ok(());
         }
 
         let Some((x_start, y_start, x_end, y_end)) =
-            find_middle_snake(&ka[a0..a1], &kb[b0..b1], vf, vb)
+            find_middle_snake(ctx, &ka[a0..a1], &kb[b0..b1], vf, vb)?
         else {
             for i in a0..a1 {
                 ops.push(DiffOp::Delete(i));
@@ -144,7 +150,7 @@ fn myers_hirschberg(
             for i in a1..orig_a1 {
                 ops.push(DiffOp::Equal(i));
             }
-            return;
+            return Ok(());
         };
 
         let left_n = x_start;
@@ -159,7 +165,7 @@ fn myers_hirschberg(
             for i in a1..orig_a1 {
                 ops.push(DiffOp::Equal(i));
             }
-            return;
+            return Ok(());
         }
 
         if left_n == n && left_m == m {
@@ -172,11 +178,11 @@ fn myers_hirschberg(
             for i in a1..orig_a1 {
                 ops.push(DiffOp::Equal(i));
             }
-            return;
+            return Ok(());
         }
 
         if left_n + left_m > 0 {
-            myers_hirschberg(ka, a0, a0 + x_start, kb, b0, b0 + y_start, vf, vb, ops);
+            myers_hirschberg(ctx, ka, a0, a0 + x_start, kb, b0, b0 + y_start, vf, vb, ops)?;
         }
         for k in x_start..x_end {
             ops.push(DiffOp::Equal(a0 + k));
@@ -188,21 +194,22 @@ fn myers_hirschberg(
             continue;
         }
         if right_n + right_m > 0 {
-            myers_hirschberg(ka, a0 + x_end, a1, kb, b0 + y_end, b1, vf, vb, ops);
+            myers_hirschberg(ctx, ka, a0 + x_end, a1, kb, b0 + y_end, b1, vf, vb, ops)?;
         }
         for i in a1..orig_a1 {
             ops.push(DiffOp::Equal(i));
         }
-        return;
+        return Ok(());
     }
 }
 
 fn find_middle_snake(
+    ctx: &NativeExecContext<'_>,
     a: &[u32],
     b: &[u32],
     vf: &mut [isize],
     vb: &mut [isize],
-) -> Option<(usize, usize, usize, usize)> {
+) -> Result<Option<(usize, usize, usize, usize)>, NativeError> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let delta = n - m;
@@ -214,6 +221,9 @@ fn find_middle_snake(
     vb[offset + 1] = 0;
 
     for d in 0..=max_d {
+        if (d & 63) == 0 {
+            ctx.check_abort()?;
+        }
         let mut k = -d;
         while k <= d {
             let idx = (offset as isize + k) as usize;
@@ -236,7 +246,7 @@ fn find_middle_snake(
                 if back_k >= -(d - 1) && back_k <= (d - 1) {
                     let b_idx = (offset as isize + back_k) as usize;
                     if x + vb[b_idx] >= n {
-                        return Some((x0 as usize, y0 as usize, x as usize, y as usize));
+                        return Ok(Some((x0 as usize, y0 as usize, x as usize, y as usize)));
                     }
                 }
             }
@@ -269,14 +279,14 @@ fn find_middle_snake(
                         let y_start = (m - by) as usize;
                         let x_end = (n - bx0) as usize;
                         let y_end = (m - by0) as usize;
-                        return Some((x_start, y_start, x_end, y_end));
+                        return Ok(Some((x_start, y_start, x_end, y_end)));
                     }
                 }
             }
             k += 2;
         }
     }
-    None
+    Ok(None)
 }
 
 pub fn execute_compare_files(
@@ -293,8 +303,12 @@ pub fn execute_compare_files(
     };
 
     let cap = ctx.config.effective_max_output_bytes();
-    let (left_bytes, left_trunc) = ctx.provider.read_file_bounded(&left_verified, cap)?;
-    let (right_bytes, right_trunc) = ctx.provider.read_file_bounded(&right_verified, cap)?;
+    let (left_bytes, left_trunc) =
+        ctx.provider
+            .read_file_bounded_cancellable(ctx.fence, &left_verified, cap, ctx.cancel)?;
+    let (right_bytes, right_trunc) =
+        ctx.provider
+            .read_file_bounded_cancellable(ctx.fence, &right_verified, cap, ctx.cancel)?;
     if is_binary_sample(&left_bytes) {
         return Err(NativeError::BinaryFile(
             ctx.fence.relative_display(&left_verified),
@@ -324,7 +338,7 @@ pub fn execute_compare_files(
         .map(|l| normalize_diff_line(l, req.ignore_case, req.ignore_whitespace))
         .collect();
 
-    let ops = compute_diff_ops(&left_norm, &right_norm);
+    let ops = compute_diff_ops(ctx, &left_norm, &right_norm)?;
     let mut additions = 0usize;
     let mut deletions = 0usize;
     let mut changes = Vec::new();

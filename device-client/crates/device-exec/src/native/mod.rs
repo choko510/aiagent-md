@@ -48,36 +48,46 @@ impl From<ExecSecurityError> for NativeError {
 
 /// Pluggable file-byte provider (direct FS in Phase 2; `ScopedWorkspaceCache` in Phase 3).
 pub trait FileContentProvider: Send + Sync {
-    /// Reads up to `max_bytes + 1` bytes from an already-fenced regular file.
+    /// Reads up to `max_bytes + 1` bytes from a regular file strictly anchored to `fence`.
     /// Returns `(bytes, truncated_on_read)`.
     fn read_file_bounded(
         &self,
+        fence: &WorkspacePathFence,
         verified_path: &Path,
         max_bytes: usize,
     ) -> Result<(Arc<Vec<u8>>, bool), NativeError>;
+
+    /// Cancellable variant of [`Self::read_file_bounded`] so coalesced single-flight waiters
+    /// respect [`CancelToken`] cancellation promptly.
+    fn read_file_bounded_cancellable(
+        &self,
+        fence: &WorkspacePathFence,
+        verified_path: &Path,
+        max_bytes: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        if let Some(c) = cancel {
+            if c.is_cancelled() {
+                return Err(NativeError::Cancelled);
+            }
+        }
+        self.read_file_bounded(fence, verified_path, max_bytes)
+    }
 }
 
-/// Direct filesystem reader without caching.
+/// Direct filesystem reader without caching (directory-handle-anchored via `WorkspacePathFence`).
 #[derive(Default, Debug, Clone, Copy)]
 pub struct DirectFsProvider;
 
 impl FileContentProvider for DirectFsProvider {
     fn read_file_bounded(
         &self,
+        fence: &WorkspacePathFence,
         verified_path: &Path,
         max_bytes: usize,
     ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
         use std::io::Read;
-        let mut open_opts = std::fs::OpenOptions::new();
-        open_opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = open_opts
-            .open(verified_path)
-            .map_err(|e| NativeError::Io(format!("open {}: {e}", verified_path.display())))?;
+        let (_checked, file) = fence.open_file_in_workspace(verified_path)?;
         let meta = file
             .metadata()
             .map_err(|e| NativeError::Io(format!("metadata {}: {e}", verified_path.display())))?;

@@ -2,11 +2,12 @@
 //!
 //! On Windows, uses `ReadDirectoryChangesW` with overlapped I/O and a RAII stop guard
 //! (selectively adapted from `fastsh/src/workspace_cache.rs`, commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`).
-//! On notification overflow (`ERROR_NOTIFY_ENUM_DIR`) or any watcher error, fails closed by
-//! marking the watcher inactive and invoking the invalidation callback.
+//! On notification overflow (`ERROR_NOTIFY_ENUM_DIR`), startup failure, or any watcher error/stop,
+//! fails closed by marking `active = false`, `failed = true`, advancing `epoch`, and invoking
+//! the invalidation callback so no stale entries remain or can be re-inserted.
 //!
-//! On non-Windows platforms, provides a lightweight epoch handle paired with live `symlink_metadata`
-//! `(size, mtime_ns, dev, ino)` verification on every lookup.
+//! On non-Windows platforms, provides a lightweight epoch handle paired with live handle-anchored
+//! [`FileIdentity`](crate::security::FileIdentity) `(size, mtime_ns, dev, ino)` verification on every lookup.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +26,7 @@ pub enum WatchEvent {
 pub struct DirWatcher {
     root: PathBuf,
     active: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     #[cfg(windows)]
     stop_flag: Arc<AtomicBool>,
@@ -46,6 +48,7 @@ impl DirWatcher {
             Self {
                 root,
                 active: Arc::new(AtomicBool::new(false)),
+                failed: Arc::new(AtomicBool::new(false)),
                 epoch: Arc::new(AtomicU64::new(1)),
             }
         }
@@ -59,6 +62,25 @@ impl DirWatcher {
         self.active.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if the watcher failed to start, overflowed, or stopped abnormally.
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if cache lookups/inserts may rely on this watcher's health.
+    /// On Windows, the OS watcher MUST be active and non-failed.
+    /// On non-Windows (stat-validated mode), it is healthy unless explicitly marked failed.
+    pub fn is_healthy_for_caching(&self) -> bool {
+        #[cfg(windows)]
+        {
+            !self.is_failed() && self.is_active()
+        }
+        #[cfg(not(windows))]
+        {
+            !self.is_failed()
+        }
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
@@ -66,6 +88,7 @@ impl DirWatcher {
     /// Forces fail-closed invalidation (e.g. on Local Stop, revocation, or overflow recovery).
     pub fn force_invalidate(&self) {
         self.active.store(false, Ordering::Release);
+        self.failed.store(true, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -106,12 +129,16 @@ mod win32_watcher {
 
     pub(super) fn start_win32(root: PathBuf, on_event: InvalidateCallback) -> DirWatcher {
         let active = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
         let epoch = Arc::new(AtomicU64::new(1));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let Ok(stop_ev) = create_manual_reset_event() else {
+            failed.store(true, Ordering::Release);
+            on_event(WatchEvent::OverflowOrError);
             return DirWatcher {
                 root,
                 active,
+                failed,
                 epoch,
                 stop_flag,
                 stop_event: Arc::new(OwnedHandle(null_mut())),
@@ -137,9 +164,12 @@ mod win32_watcher {
             )
         };
         if dir_raw == INVALID_HANDLE_VALUE || dir_raw.is_null() {
+            failed.store(true, Ordering::Release);
+            on_event(WatchEvent::OverflowOrError);
             return DirWatcher {
                 root,
                 active,
+                failed,
                 epoch,
                 stop_flag,
                 stop_event,
@@ -149,16 +179,23 @@ mod win32_watcher {
         let dir_handle = OwnedHandle(dir_raw);
 
         let active_bg = Arc::clone(&active);
+        let failed_bg = Arc::clone(&failed);
         let epoch_bg = Arc::clone(&epoch);
         let stop_flag_bg = Arc::clone(&stop_flag);
         let stop_ev_bg = Arc::clone(&stop_event);
+        let on_event_bg = Arc::clone(&on_event);
 
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         let join = std::thread::Builder::new()
             .name("device-exec-dir-watcher".to_owned())
             .spawn(move || {
+                let on_event = on_event_bg;
+                let mut signaled_ready = false;
                 let Ok(io_evt) = create_manual_reset_event() else {
                     active_bg.store(false, Ordering::Release);
+                    failed_bg.store(true, Ordering::Release);
                     epoch_bg.fetch_add(1, Ordering::AcqRel);
+                    let _ = ready_tx.send(false);
                     on_event(WatchEvent::OverflowOrError);
                     return;
                 };
@@ -194,10 +231,19 @@ mod win32_watcher {
                         let err = unsafe { GetLastError() };
                         if err != ERROR_IO_PENDING {
                             active_bg.store(false, Ordering::Release);
+                            failed_bg.store(true, Ordering::Release);
                             epoch_bg.fetch_add(1, Ordering::AcqRel);
+                            if !signaled_ready {
+                                let _ = ready_tx.send(false);
+                            }
                             on_event(WatchEvent::OverflowOrError);
                             break;
                         }
+                    }
+                    if !signaled_ready {
+                        signaled_ready = true;
+                        active_bg.store(true, Ordering::Release);
+                        let _ = ready_tx.send(true);
                     }
 
                     let handles = [io_evt.raw(), stop_ev_bg.raw()];
@@ -218,6 +264,7 @@ mod win32_watcher {
                             let _ = GetOverlappedResult(dir_handle.raw(), &ov, &mut dummy, 1);
                         }
                         active_bg.store(false, Ordering::Release);
+                        failed_bg.store(true, Ordering::Release);
                         epoch_bg.fetch_add(1, Ordering::AcqRel);
                         on_event(WatchEvent::OverflowOrError);
                         break;
@@ -236,6 +283,7 @@ mod win32_watcher {
                             }
                         }
                         active_bg.store(false, Ordering::Release);
+                        failed_bg.store(true, Ordering::Release);
                         epoch_bg.fetch_add(1, Ordering::AcqRel);
                         on_event(WatchEvent::OverflowOrError);
                         break;
@@ -245,6 +293,7 @@ mod win32_watcher {
                     if transferred == 0 {
                         // Zero-byte completion indicates notification buffer overflow -> fail closed.
                         active_bg.store(false, Ordering::Release);
+                        failed_bg.store(true, Ordering::Release);
                         on_event(WatchEvent::OverflowOrError);
                         break;
                     }
@@ -254,12 +303,24 @@ mod win32_watcher {
             })
             .ok();
         if join.is_some() {
-            active.store(true, Ordering::Release);
+            let armed = matches!(
+                ready_rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(true)
+            );
+            if !armed {
+                active.store(false, Ordering::Release);
+                failed.store(true, Ordering::Release);
+                on_event(WatchEvent::OverflowOrError);
+            }
+        } else {
+            failed.store(true, Ordering::Release);
+            on_event(WatchEvent::OverflowOrError);
         }
 
         DirWatcher {
             root,
             active,
+            failed,
             epoch,
             stop_flag,
             stop_event,

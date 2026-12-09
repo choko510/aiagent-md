@@ -16,7 +16,8 @@ pub mod windows;
 
 pub use batch::{
     execute_batch, execute_batch_blocking, validate_batch_dag, BatchItem, BatchItemOutcome,
-    BatchItemResult, BatchRequest, BatchResponse, BatchStatus, MAX_BATCH_ITEMS,
+    BatchItemResult, BatchRequest, BatchResponse, BatchStatus, HARD_MAX_BATCH_OUTPUT_BYTES,
+    MAX_BATCH_ITEMS,
 };
 pub use builtins::{execute_native_direct, execute_native_operation};
 pub use cache::{CacheScopeKey, CacheStats, ScopedCacheProvider, ScopedWorkspaceCache};
@@ -32,7 +33,8 @@ pub use native::{
     SearchTextResponse, SortLinesRequest, TextLinesResponse, UniqueLinesRequest,
 };
 pub use security::{
-    is_reparse_or_symlink, is_sensitive_component, sha256_file_bounded,
-    verify_no_reparse_ancestors, ExecSecurityError, PinnedExecutable, WorkspacePathFence,
+    file_identity_from_file, is_reparse_or_symlink, is_sensitive_component, sha256_file_bounded,
+    verify_no_reparse_ancestors, ExecSecurityError, FileIdentity, PinnedExecutable,
+    VerifiedExecutableHandle, WorkspacePathFence,
 };
 pub use windows::{ProcessError, ProcessOutput, ProcessRunner, ProcessSpec};

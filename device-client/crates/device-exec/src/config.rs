@@ -1,9 +1,11 @@
-//! Configuration, safe resource bounds, and cooperative cancellation for `device-exec`.
+//! Configuration, safe resource bounds, and hierarchical cooperative cancellation for `device-exec`.
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Default maximum in-memory workspace cache size (64 MiB).
 pub const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -78,45 +80,113 @@ impl NativeExecConfig {
     }
 }
 
-/// Cooperative cancellation handle shared across native operations, child processes, and batches.
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken {
-    cancelled: Arc<AtomicBool>,
+#[derive(Debug)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+    children: Mutex<Vec<Weak<CancelState>>>,
     #[cfg(windows)]
     event: Option<Arc<crate::windows::runner::OwnedHandle>>,
 }
 
-impl CancelToken {
-    pub fn new() -> Self {
+impl CancelState {
+    fn new() -> Arc<Self> {
         #[cfg(windows)]
         let event = crate::windows::runner::create_manual_reset_event()
             .ok()
             .map(Arc::new);
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+            children: Mutex::new(Vec::new()),
             #[cfg(windows)]
             event,
-        }
+        })
     }
 
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+    fn cancel_tree(&self) {
+        let was_cancelled = self.cancelled.swap(true, Ordering::AcqRel);
         #[cfg(windows)]
         if let Some(ref ev) = self.event {
             crate::windows::runner::signal_event(ev);
         }
+        self.notify.notify_waiters();
+        if !was_cancelled {
+            let live_children: Vec<Arc<CancelState>> = {
+                let mut guard = self.children.lock();
+                guard.retain(|w| w.strong_count() > 0);
+                guard.iter().filter_map(Weak::upgrade).collect()
+            };
+            for child in live_children {
+                child.cancel_tree();
+            }
+        }
+    }
+}
+
+/// Hierarchical cooperative cancellation handle shared across native operations, child processes,
+/// and batches. Cancelling a parent (e.g. Local Stop / Revoke / Disconnect) immediately cancels
+/// all active child tokens (and signals their Win32 events + async waiters); cancelling a child
+/// token (e.g. per-item timeout) affects only that child.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    state: Arc<CancelState>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            state: CancelState::new(),
+        }
+    }
+
+    /// Creates a child [`CancelToken`] linked to `self`.
+    pub fn child(&self) -> Self {
+        let child_state = CancelState::new();
+        {
+            let mut guard = self.state.children.lock();
+            guard.retain(|w| w.strong_count() > 0);
+            guard.push(Arc::downgrade(&child_state));
+        }
+        if self.is_cancelled() {
+            child_state.cancel_tree();
+        }
+        Self { state: child_state }
+    }
+
+    pub fn cancel(&self) {
+        self.state.cancel_tree();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.state.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Asynchronously waits until this token (or any ancestor) is cancelled.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn flag_ref(&self) -> &AtomicBool {
-        &self.cancelled
+        &self.state.cancelled
     }
 
     #[cfg(windows)]
     pub(crate) fn win32_event(&self) -> Option<&crate::windows::runner::OwnedHandle> {
-        self.event.as_deref()
+        self.state.event.as_deref()
     }
 }

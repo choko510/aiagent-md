@@ -11,7 +11,8 @@ use aiagent_device_core::{
     ActionRequest, Agent, CloudGrant, CloudPairingConfig, ConnectionPhase, ControlRecord, Decision,
     Fence, LocalAdapters, LocalJournal, LocalPolicy, Scope, StartPermit, TlsAuthenticatedChannel,
 };
-use aiagent_device_drivers::RealDriverConfig;
+use aiagent_device_drivers::project_adb::TrustedProjectRoot;
+use aiagent_device_drivers::runtime::RealDriverContext;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -28,6 +29,10 @@ struct UiPermissions {
     chrome_action: bool,
     build_recipe: bool,
     android_adb: bool,
+    workspace_read_native: bool,
+    native_workspace_id: Option<String>,
+    native_cache_enabled: bool,
+    native_cache_max_bytes: usize,
     allowed_desktop_apps: Vec<String>,
     allowed_browser_origins: Vec<String>,
 }
@@ -92,7 +97,7 @@ struct UiState {
     journal_path: PathBuf,
     phase: ConnectionPhase,
     policy: LocalPolicy,
-    driver_config: RealDriverConfig,
+    driver_ctx: RealDriverContext,
     target_windows: Vec<UiTargetWindow>,
     grant_expires_at_ms: Option<String>,
     journal_history: Vec<UiJournalEntry>,
@@ -192,7 +197,7 @@ impl UiState {
                 journal_path: PathBuf::new(),
                 phase: ConnectionPhase::Unpaired,
                 policy: LocalPolicy::default(),
-                driver_config: RealDriverConfig::disabled(),
+                driver_ctx: RealDriverContext::default(),
                 target_windows: Vec::new(),
                 grant_expires_at_ms: None,
                 journal_history: Vec::new(),
@@ -244,7 +249,7 @@ impl UiState {
                         ConnectionPhase::Unpaired
                     },
                     policy,
-                    driver_config: RealDriverConfig::disabled(),
+                    driver_ctx: RealDriverContext::default(),
                     target_windows: Vec::new(),
                     grant_expires_at_ms: None,
                     journal_history,
@@ -270,7 +275,7 @@ impl UiState {
                     journal_path: path.to_path_buf(),
                     phase: ConnectionPhase::Unpaired,
                     policy,
-                    driver_config: RealDriverConfig::disabled(),
+                    driver_ctx: RealDriverContext::default(),
                     target_windows: Vec::new(),
                     grant_expires_at_ms: None,
                     journal_history: Vec::new(),
@@ -340,6 +345,7 @@ impl UiState {
 
     fn pause_local(&mut self) -> Result<(), String> {
         self.paused = true;
+        self.driver_ctx.trigger_local_stop();
         self.audit
             .push("LOCAL_PAUSE: 新規ローカル操作を一時停止".into());
         if let Err(err) = self.persist_control() {
@@ -363,11 +369,13 @@ impl UiState {
             return Err("UNKNOWN_OPERATIONS_REQUIRE_CONFIRMATION".into());
         }
         self.paused = false;
+        self.driver_ctx.reset_cancel_token();
         self.audit.push("LOCAL_RESUME: 一時停止を解除".into());
         self.persist_control()
     }
 
     fn stop_local_emergency(&mut self) -> Result<(), String> {
+        self.driver_ctx.trigger_local_stop();
         if !self.stopped {
             self.control_persisted = false;
             self.paused = true;
@@ -391,6 +399,7 @@ impl UiState {
     }
 
     fn revoke_local_device(&mut self) -> Result<(), String> {
+        self.driver_ctx.trigger_local_stop();
         if !self.revoked {
             self.control_persisted = false;
             self.paused = true;
@@ -504,7 +513,62 @@ impl UiState {
         self.persist_control()
     }
 
+    /// Configures typed read-only native workspace execution, permitted workspace root, and
+    /// in-memory cache settings. Defaults remain fail-closed (`enabled: false`).
+    fn configure_native_exec(
+        &mut self,
+        enabled: bool,
+        workspace_id: Option<String>,
+        workspace_root: Option<String>,
+        cache_enabled: bool,
+        max_cache_bytes: Option<usize>,
+    ) -> Result<(), String> {
+        if self.stopped || self.revoked || self.init_error.is_some() {
+            return Err("LOCAL_STOP_OR_REVOKED".into());
+        }
+        let next_workspace = match (workspace_id, workspace_root) {
+            (Some(ws_id), Some(root_str))
+                if !ws_id.trim().is_empty() && !root_str.trim().is_empty() =>
+            {
+                let trusted = TrustedProjectRoot::open_permitted(
+                    ws_id.trim().to_owned(),
+                    Path::new(root_str.trim()),
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                Some(trusted)
+            }
+            (None, None) => None,
+            _ => return Err("NATIVE_WORKSPACE_ID_AND_ROOT_REQUIRED".into()),
+        };
+        if enabled && next_workspace.is_none() {
+            return Err("NATIVE_WORKSPACE_REQUIRED_WHEN_ENABLED".into());
+        }
+        self.driver_ctx.build_workspace = next_workspace;
+        self.driver_ctx.config.native_exec.enabled = enabled;
+        self.driver_ctx.config.native_exec.cache_enabled = cache_enabled;
+        if let Some(cap) = max_cache_bytes {
+            self.driver_ctx.config.native_exec.max_cache_bytes = cap;
+        }
+        self.driver_ctx.rebuild_workspace_cache();
+        self.audit.push(format!(
+            "NATIVE_EXEC_CONFIGURED: enabled={} cache={} max_bytes={} workspace={}",
+            self.driver_ctx.config.native_exec.enabled,
+            self.driver_ctx.config.native_exec.cache_enabled,
+            self.driver_ctx
+                .config
+                .native_exec
+                .effective_max_cache_bytes(),
+            self.driver_ctx
+                .build_workspace
+                .as_ref()
+                .map_or("none", |w| w.workspace_id.as_str())
+        ));
+        self.persist_control()
+    }
+
     fn disconnect_local(&mut self) -> Result<(), String> {
+        self.driver_ctx.trigger_disconnect();
         if self.init_error.is_some() {
             return Err("JOURNAL_UNAVAILABLE".into());
         }
@@ -524,6 +588,7 @@ impl UiState {
     }
 
     fn unpair_local(&mut self) -> Result<(), String> {
+        self.driver_ctx.trigger_disconnect();
         if self.init_error.is_some() {
             return Err("JOURNAL_UNAVAILABLE".into());
         }
@@ -628,6 +693,13 @@ impl UiState {
         if self.policy.allow_mock_android {
             caps.push("Mock Android");
         }
+        if !self.stopped
+            && !self.revoked
+            && self.driver_ctx.config.native_exec.enabled
+            && self.driver_ctx.build_workspace.is_some()
+        {
+            caps.push("workspace_read_native");
+        }
         caps
     }
 
@@ -644,8 +716,23 @@ impl UiState {
             desktop_cloud_send: false,
             cua_action: false,
             chrome_action: false,
-            build_recipe: self.policy.allow_mock_build && self.driver_config.is_active(),
-            android_adb: self.policy.allow_mock_android && self.driver_config.is_active(),
+            build_recipe: self.policy.allow_mock_build && self.driver_ctx.config.is_active(),
+            android_adb: self.policy.allow_mock_android && self.driver_ctx.config.is_active(),
+            workspace_read_native: !self.stopped
+                && !self.revoked
+                && self.driver_ctx.config.native_exec.enabled
+                && self.driver_ctx.build_workspace.is_some(),
+            native_workspace_id: self
+                .driver_ctx
+                .build_workspace
+                .as_ref()
+                .map(|w| w.workspace_id.clone()),
+            native_cache_enabled: self.driver_ctx.config.native_exec.cache_enabled,
+            native_cache_max_bytes: self
+                .driver_ctx
+                .config
+                .native_exec
+                .effective_max_cache_bytes(),
             allowed_desktop_apps: desktop_apps,
             allowed_browser_origins: origins,
         }
@@ -696,7 +783,7 @@ impl UiState {
             persisted: self.control_persisted,
             audit: self.audit.clone(),
             cloud_authorized: false,
-            real_device_io_enabled: self.driver_config.is_active(),
+            real_device_io_enabled: self.driver_ctx.config.is_active(),
         }
     }
 }
@@ -916,6 +1003,30 @@ fn configure_local_policy(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn configure_native_exec(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Mutex<UiState>>,
+    ipc_token: String,
+    enabled: bool,
+    workspace_id: Option<String>,
+    workspace_root: Option<String>,
+    cache_enabled: bool,
+    max_cache_bytes: Option<usize>,
+) -> Result<UiSnapshot, String> {
+    let mut guard = state.lock().map_err(|_| "STATE_LOCKED")?;
+    guard.authorize_ipc(window.label(), &ipc_token)?;
+    guard.configure_native_exec(
+        enabled,
+        workspace_id,
+        workspace_root,
+        cache_enabled,
+        max_cache_bytes,
+    )?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
 fn disconnect_local(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Mutex<UiState>>,
@@ -953,6 +1064,7 @@ pub fn run() {
             recover_legacy_stop,
             configure_connection,
             configure_local_policy,
+            configure_native_exec,
             disconnect_local,
             unpair_local,
             pair_cloud,
@@ -1269,5 +1381,89 @@ mod tests {
         assert_eq!(unpaired.phase, "UNPAIRED");
         assert_eq!(unpaired.server_endpoint, "未接続");
         assert!(!unpaired.cloud_authorized);
+    }
+
+    #[test]
+    fn r5_native_exec_ui_config_capability_and_live_stop_revoke_cancellation() {
+        let dir = TempDir::new();
+        let ws_root = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let ws_canonical = ws_root.canonicalize().unwrap();
+
+        let mut state = UiState::open_in(&dir.path().join("journal.db"));
+        let initial = state.snapshot();
+        assert!(!initial.active_permissions.workspace_read_native);
+        assert!(!initial.capabilities.contains(&"workspace_read_native"));
+
+        // Enabling without a workspace root fails closed
+        assert_eq!(
+            state
+                .configure_native_exec(true, None, None, true, None)
+                .unwrap_err(),
+            "NATIVE_WORKSPACE_REQUIRED_WHEN_ENABLED"
+        );
+
+        // Configure permitted workspace + cache cap + enable native exec
+        state
+            .configure_native_exec(
+                true,
+                Some("ws-ui-1".into()),
+                Some(ws_canonical.to_string_lossy().into_owned()),
+                true,
+                Some(32 * 1024 * 1024),
+            )
+            .unwrap();
+        let configured = state.snapshot();
+        assert!(configured.active_permissions.workspace_read_native);
+        assert_eq!(
+            configured.active_permissions.native_workspace_id.as_deref(),
+            Some("ws-ui-1")
+        );
+        assert!(configured.active_permissions.native_cache_enabled);
+        assert_eq!(
+            configured.active_permissions.native_cache_max_bytes,
+            32 * 1024 * 1024
+        );
+        assert!(configured.capabilities.contains(&"workspace_read_native"));
+
+        // Clone the live cancel token (as an in-flight background worker does) and verify
+        // disconnect, pause/resume, stop, and revoke signal cancellation immediately.
+        let token_before_disc = state.driver_ctx.cancel_token.clone();
+        assert!(!token_before_disc.is_cancelled());
+        state.disconnect_local().unwrap();
+        assert!(
+            token_before_disc.is_cancelled(),
+            "disconnect_local MUST immediately cancel in-flight native work"
+        );
+
+        // Resume resets cancel token cleanly
+        state.resume_local().unwrap();
+        let token_in_flight = state.driver_ctx.cancel_token.clone();
+        assert!(!token_in_flight.is_cancelled());
+
+        // Local Stop aborts in-flight token immediately and drops workspace_read_native capability
+        state.stop_local_emergency().unwrap();
+        assert!(
+            token_in_flight.is_cancelled(),
+            "stop_local_emergency MUST immediately cancel in-flight native work"
+        );
+        let stopped_snap = state.snapshot();
+        assert!(!stopped_snap.active_permissions.workspace_read_native);
+        assert!(!stopped_snap.capabilities.contains(&"workspace_read_native"));
+
+        // Revoke keeps everything fail-closed and blocks re-configuration
+        state.revoke_local_device().unwrap();
+        assert_eq!(
+            state
+                .configure_native_exec(
+                    true,
+                    Some("ws-ui-1".into()),
+                    Some(ws_canonical.to_string_lossy().into_owned()),
+                    true,
+                    None
+                )
+                .unwrap_err(),
+            "LOCAL_STOP_OR_REVOKED"
+        );
     }
 }

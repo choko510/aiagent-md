@@ -47,7 +47,9 @@ fn read_text_lines(
         None => EncodingMode::Auto,
     };
     let cap = ctx.config.effective_max_output_bytes();
-    let (bytes, truncated) = ctx.provider.read_file_bounded(&verified, cap)?;
+    let (bytes, truncated) = ctx
+        .provider
+        .read_file_bounded_cancellable(ctx.fence, &verified, cap, ctx.cancel)?;
     if is_binary_sample(&bytes) {
         return Err(NativeError::BinaryFile(
             ctx.fence.relative_display(&verified),
@@ -93,6 +95,7 @@ pub fn execute_sort_lines(
         }
     });
 
+    ctx.check_abort()?;
     if req.unique {
         if req.case_insensitive {
             lines.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
@@ -101,6 +104,7 @@ pub fn execute_sort_lines(
         }
     }
 
+    ctx.check_abort()?;
     Ok(TextLinesResponse {
         path: rel,
         lines,

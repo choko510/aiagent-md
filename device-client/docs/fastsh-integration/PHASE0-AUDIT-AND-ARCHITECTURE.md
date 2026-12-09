@@ -120,3 +120,59 @@ Execution Router (`gateway_dispatch.rs` + `runtime.rs`)
 - **Phase 3**: `ScopedWorkspaceCache` enforces multi-tenant/device/owner/workspace/policy-generation isolation, 64 MiB default cap, LRU/CLOCK eviction, binary negative-cache, file-mutation invalidation, watcher-overflow fail-closed invalidation, and disable flag; zero disk persistence.
 - **Phase 4**: `BatchExecutor` enforces max concurrency, Tokio runtime reuse, per-item authorization hook, DAG validation (cycle rejection), same-target serialization, stable output ordering, explicit partial failure, cancellation, and Local Stop integration.
 - **Phase 5**: `AuthorityGate` + `RealDriverContext` + `GatewayDispatchHandler` + Backend `device_routes.py`/`device_executor.py` wire `workspace_read_native` (default OFF) end-to-end; all existing Rust + Python tests pass with zero regression; benchmarks measured locally; independent review 0 P0/P1; CI green; Draft PR created.
+
+## 9. R1–R6 Final Security & Product Integration Remediation Record (PR #170)
+
+Following Phase 0–5 initial completion (`c750c86`, 10/10 CI green), targeted security hardening and product-path integration remediation (R1–R6) were completed and independently audited on Draft PR #170.
+
+### 9.1 Remediation Summary (R1–R5)
+
+- **R1 (File & Process Execution Safety — TOCTOU & Binary Pinning)**:
+  - Anchored workspace file/metadata/directory access in `WorkspacePathFence` (`device-exec/src/security.rs`):
+    - **Unix**: Root directory FD (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) + component-by-component `openat(O_NOFOLLOW | O_NONBLOCK)` + `fstat`/`fstatat(AT_SYMLINK_NOFOLLOW)` + `fdopendir`/`readdir` using an independent root FD (`openat(".", O_DIRECTORY)`).
+    - **Windows**: Pinned root handle (`FILE_FLAG_BACKUP_SEMANTICS`, without `FILE_SHARE_DELETE`) + `open_dir_handle_no_reparse` + `GetFinalPathNameByHandleW` (`verify_final_path_within_workspace`) enforcing both workspace containment and sensitive-component denial on every resolved path segment; `metadata_in_workspace` uses `FILE_READ_ATTRIBUTES`.
+    - **Search/Walk**: `WalkBuilder::filter_entry` prunes reparse points/symlinks before descending, and `execute_find_files` re-verifies entries via `metadata_in_workspace`.
+  - Binary-swap TOCTOU prevention (`open_pinned_binary_file` / `VerifiedExecutableHandle`):
+    - **Unix**: Opens binary with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies `fstat` regular file & SHA-256 on the open FD, and spawns via `/proc/self/fd/<fd>` (with `O_CLOEXEC` preserved safely across `pre_exec` / fallback verification).
+    - **Windows**: Opens binary with `FILE_SHARE_READ` (no write/delete sharing), verifies SHA-256 on the locked handle, verifies normalized `GetFinalPathNameByHandleW` matches the expected canonical path, and holds the locked handle open across `CreateProcessW`.
+  - Expanded `reject_shell_executable` to deny both Windows (`cmd`, `powershell`, `pwsh`, `wscript`, `cscript`, `mshta`) and Unix shells (`sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `ash`).
+- **R2 (Cache Hardening)**:
+  - Added per-entry monotonic `cache_epoch` & pre/post-read `FileIdentity` (`dev`/`ino`/`len`/`mtime` on Unix; `volume_serial`/`file_index`/`len`/`mtime` on Windows) verification so stale reads after invalidation cannot re-insert.
+  - Added `InflightKey` keyed by `(scope, path, FileIdentity, cache_epoch)` with single-flight deduplication and cancellable waiter (`wait_cancellable`, 10 ms poll on `CancelToken`) so concurrent readers coalesce safely without leaking cross-version reads or stalling on cancellation.
+  - Synchronized Windows `DirWatcher::start_win32` via `mpsc::sync_channel::<bool>(1)` to confirm the first `ReadDirectoryChangesW` arm before marking active; watcher error/overflow/drop fails closed and invalidates the scoped cache.
+- **R3 (Parallel Execution & Cancellation)**:
+  - Propagated per-operation `CancelToken` through `NativeExecContext`, `FileContentProvider::read_file_bounded_cancellable`, `builtins/diff.rs` (Myers-Hirschberg recursion & `d`-loop checkpoints), `builtins/text_ops.rs` (`SortLines`), `builtins/fs_ops.rs` (`CountLines` byte cap + cancel), and `builtins/search.rs`.
+  - Fixed `BatchExecutor` (`device-exec/src/batch.rs`) so `Semaphore` permits stay held until `spawn_blocking` actually finishes (preventing orphaned tasks from exceeding concurrency caps), `fail_fast_notify` wakes waiting tasks immediately, and `batch_output_used` uses a `compare_exchange_weak` loop so rejected oversized outputs do not consume batch budget.
+  - Enforced batch-wide ceilings (max items, max concurrency, total output bytes, total timeout) and mandatory per-item authorization hook before every item.
+- **R4 (Authorization & Execution Contract)**:
+  - Bound signed `DriverActionIntent` (`intent_id`, `action`, canonical `params`) directly to `NativeOperation` / `BatchRequest` construction inside `device-drivers/src/runtime.rs` and `gateway_dispatch.rs`; execution targets are built exclusively from verified canonical parameters.
+  - Narrowed `execute_admitted_native_intent` visibility from `pub fn` to `pub(crate) fn` to eliminate external bypass paths around `AuthorityGate` / `enforce_and_execute`.
+  - Aligned wire contract tests (`backend/tests/test_device_native_exec_integration.py`) with exact camelCase Rust schemas (`after`, `maxConcurrency`, `failFast`).
+- **R5 (Product Integration Completion)**:
+  - Completed `src-tauri` (`device-client/src-tauri/src/lib.rs`) integration for `workspace_read_native` capability reporting, active permissions, cache settings (`enabled`, `max_bytes`, `max_file_bytes`), runtime toggle, and live `Local Stop` / `Revoke` cancellation of in-flight native executions; gated `workspace_read_native` capability & active permissions on `!stopped && !revoked`.
+  - Added full product-path E2E tests in `device-client/crates/device-drivers/tests/native_product_path_e2e.rs` (authority gate -> dispatch -> `device-exec` -> mid-flight `Local Stop` cancellation on 100k-line files) and `backend/tests/test_device_native_exec_integration.py` (including real `RpcDeviceDispatcher` fail-closed `DEVICE_RECEIPT_KEY_MISSING` verification).
+
+### 9.2 Independent Code & Security Audit Results (R6)
+
+Two independent subagent audits reviewed all R1–R5 changes:
+- **R1–R3 Security & Concurrency Audit**: Found **2 P0, 5 P1, 7 P2, 4 P3**; Non-Goals check **CLEAN**.
+  - Resolved **2/2 P0**: Windows `open_pinned_binary_file` final-path verification; `WalkBuilder::filter_entry` reparse pruning + `execute_find_files` re-verification.
+  - Resolved **5/5 P1**: Handle-anchored `read_dir_in_workspace` (Unix `openat`/`fdopendir`/`fstatat`, Windows `open_dir_handle_no_reparse`); Windows resolved-path sensitive-component check; Unix `O_NONBLOCK` FIFO DoS guard; `InflightKey` keyed by `(FileIdentity, cache_epoch)`; Windows `DirWatcher::start_win32` arm synchronization.
+  - Resolved **7/7 P2**: Unix shells in `reject_shell_executable`; omit `FILE_SHARE_DELETE` on Windows root dir; `FILE_READ_ATTRIBUTES` for Windows `metadata_in_workspace`; cancellable single-flight waiters; `fail_fast_notify` + post-permit recheck; `compare_exchange_weak` batch output budget; `diff.rs`/`text_ops.rs` abort checkpoints. (Plus 1 P3 bonus: `MAX_COUNT_BYTES` enforced inside `execute_count_lines` read loop.)
+- **R4–R5 Auth Contract & Integration Audit**: Found **0 P0, 2 P1, 3 P2, 3 P3**; LLM/UI `fastsh` non-exposure **CLEAN**.
+  - Resolved **2/2 P1**: `execute_admitted_native_intent` narrowed to `pub(crate)`; Python `native_batch_readonly` payload fixed to exact Rust camelCase contract.
+  - Resolved **3/3 P2**: `src-tauri` unused import removed + `workspace_read_native` gated on `!stopped && !revoked`; `native_product_path_e2e.rs` scaled to 100k lines with strict mid-flight cancel assertion; real `RpcDeviceDispatcher` fail-closed receipt-key test added. (Plus 1 P3 bonus: redundant `#[cfg(windows)]` removed in `gateway_dispatch.rs`.)
+
+### 9.3 Verification & Post-Remediation Performance Record (2026-12-09)
+
+- **Local Rust Workspace Tests (`--locked --workspace --exclude aiagent-device-desktop`)**: **122 passed, 0 failed** (`aiagent-device-core` 43, `guardrails` 30, `aiagent-device-drivers` 14, `native_product_path_e2e` 2, `aiagent-device-exec` 26, `aiagent-device-transport` 7).
+- **Local Rust Static Checks**: `cargo fmt --all -- --check` PASS; Linux `cargo clippy --all-targets -- -D warnings` PASS; Windows cross-clippy `cargo clippy -p aiagent-device-exec --target x86_64-pc-windows-msvc -- -D warnings` PASS.
+- **Local Python Tests & Static Checks (`backend/tests/test_device_native_exec_integration.py`)**: **7/7 passed**, `ruff check` PASS, `ruff format --check` PASS, `mypy` PASS.
+- **Post-Remediation Preliminary Release Benchmark (`cargo run --release -p aiagent-device-exec --example bench_native_exec --locked`, Linux)**:
+  - `cold_read_100x16KiB_ms = 3.11`
+  - `warm_read_100x16KiB_ms = 1.02` (**3.05x** speedup with handle-anchored open + `FileIdentity` + epoch + single-flight)
+  - `cache_entries = 100`, `cache_used_bytes = 1,632,520`, `hits = 100`, `misses = 100`
+  - `search_100_files_ms = 1.23`
+  - `batch_16x_seq_ms = 19.68` vs `batch_16x_par4_ms = 14.07` (**1.40x** parallel speedup)
+  - `process_runner_echo_avg_ms = 5.97`
+- **External Gate (Physical Windows Host)**: `BLOCKED_HOST_UNAVAILABLE` — GitHub Actions `windows-2022` CI verifies compilation, clippy, and automated Windows tests, while physical Windows 11 host validation (real NTFS junction stress, live Tauri desktop UI, Defender/antivirus interaction, and physical CP932/UTF-16 console/process verification) remains an explicit external pre-merge gate.

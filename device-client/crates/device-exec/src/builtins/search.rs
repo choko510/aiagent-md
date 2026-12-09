@@ -71,11 +71,12 @@ pub fn execute_search_text(
         .git_exclude(!req.no_ignore)
         .ignore(!req.no_ignore)
         .filter_entry(|entry| {
-            entry
+            let not_sensitive = entry
                 .file_name()
                 .to_str()
                 .map(|n| !is_sensitive_component(n))
-                .unwrap_or(true)
+                .unwrap_or(true);
+            not_sensitive && !is_reparse_or_symlink(entry.path()).unwrap_or(true)
         });
 
     for entry in walk_builder.build().flatten() {
@@ -101,7 +102,12 @@ pub fn execute_search_text(
             }
         }
 
-        let Ok((raw_bytes, _)) = ctx.provider.read_file_bounded(path, MAX_SEARCH_FILE_BYTES) else {
+        let Ok((raw_bytes, _)) = ctx.provider.read_file_bounded_cancellable(
+            ctx.fence,
+            path,
+            MAX_SEARCH_FILE_BYTES,
+            ctx.cancel,
+        ) else {
             continue;
         };
         if is_binary_sample(&raw_bytes) {
@@ -183,11 +189,12 @@ pub fn execute_find_files(
         .ignore(!req.no_ignore)
         .max_depth(req.max_depth.map(|d| d.min(64)))
         .filter_entry(|entry| {
-            entry
+            let not_sensitive = entry
                 .file_name()
                 .to_str()
                 .map(|n| !is_sensitive_component(n))
-                .unwrap_or(true)
+                .unwrap_or(true);
+            not_sensitive && !is_reparse_or_symlink(entry.path()).unwrap_or(true)
         });
 
     let mut entries: Vec<FoundEntry> = Vec::new();
@@ -202,7 +209,7 @@ pub fn execute_find_files(
         if is_reparse_or_symlink(path).unwrap_or(true) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok((_, meta)) = ctx.fence.metadata_in_workspace(path) else {
             continue;
         };
         let is_dir = meta.is_dir();

@@ -1,8 +1,11 @@
 //! Portable Unix process runner with dedicated process-group containment (`setsid` + `killpg`),
-//! concurrent bounded stdout/stderr pipes, timeout, cancellation, and descendant pipe-holder reaping.
+//! handle-pinned binary execution (`/proc/self/fd/<fd>` on Linux, `(dev, ino)` re-verification on
+//! other Unix), concurrent bounded stdout/stderr pipes, timeout, cancellation, and descendant
+//! pipe-holder reaping.
 
 use super::{ProcessError, ProcessOutput};
 use crate::config::CancelToken;
+use crate::security::VerifiedExecutableHandle;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -59,7 +62,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pinned_unix(
-    verified_exe: &Path,
+    verified_exe: &VerifiedExecutableHandle,
     args: &[OsString],
     verified_cwd: &Path,
     env_map: &HashMap<OsString, OsString>,
@@ -68,7 +71,27 @@ pub(crate) fn run_pinned_unix(
     max_stderr_bytes: usize,
     cancel: Option<&CancelToken>,
 ) -> Result<ProcessOutput, ProcessError> {
-    let mut cmd = Command::new(verified_exe);
+    // Eliminate SHA-256 -> spawn TOCTOU:
+    // - On Linux, execute `/proc/self/fd/<fd>` directly from the already-opened, SHA-256-verified
+    //   inode (with `arg0` set to the verified path). Even if the path on disk is unlinked or
+    //   replaced after verification, the kernel execs the exact verified inode.
+    // - On non-Linux Unix, keep the verified fd open and re-verify `(dev, ino, size, mtime)`
+    //   immediately before spawn.
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        use std::os::fd::AsRawFd;
+        let fd_path = format!("/proc/self/fd/{}", verified_exe.file().as_raw_fd());
+        let mut c = Command::new(&fd_path);
+        c.arg0(verified_exe.path());
+        c
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        verified_exe.verify_path_still_matches()?;
+        Command::new(verified_exe.path())
+    };
+
     cmd.args(args)
         .current_dir(verified_cwd)
         .env_clear()

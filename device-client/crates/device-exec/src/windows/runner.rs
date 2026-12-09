@@ -13,6 +13,7 @@
 
 use super::{ProcessError, ProcessOutput};
 use crate::config::CancelToken;
+use crate::security::VerifiedExecutableHandle;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
@@ -619,7 +620,7 @@ fn compute_wait_ms(deadline: Instant, now: Instant) -> u32 {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pinned_win32(
-    verified_exe: &Path,
+    verified_exe: &VerifiedExecutableHandle,
     args: &[OsString],
     verified_cwd: &Path,
     env_map: &HashMap<OsString, OsString>,
@@ -628,8 +629,9 @@ pub(crate) fn run_pinned_win32(
     max_stderr_bytes: usize,
     cancel: Option<&CancelToken>,
 ) -> Result<ProcessOutput, ProcessError> {
-    let mut cmdline_w = build_command_line(verified_exe, args)?;
-    let app_w = to_wide_null(verified_exe.as_os_str());
+    let exe_path = verified_exe.path();
+    let mut cmdline_w = build_command_line(exe_path, args)?;
+    let app_w = to_wide_null(exe_path.as_os_str());
     let cwd_w = to_wide_null(verified_cwd.as_os_str());
     let env_w = build_env_block(env_map);
 
@@ -730,7 +732,7 @@ pub(crate) fn run_pinned_win32(
     if ok == 0 {
         return Err(ProcessError::SpawnFailed(format!(
             "CreateProcessW('{}') failed: OS error {create_err}",
-            verified_exe.display()
+            exe_path.display()
         )));
     }
 

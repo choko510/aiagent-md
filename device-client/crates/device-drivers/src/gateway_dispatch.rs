@@ -6,17 +6,12 @@ use crate::authority_gate::{
     DriverOperation, DriverRuntimeStatus, DriverScopeBinding, EffectFencePort, GateError,
     SignedDriverEnvelope, WindowBinding,
 };
-use crate::runtime::{verify_native_op_matches, RealDriverContext};
+use crate::runtime::RealDriverContext;
 use aiagent_device_core::identity::DeviceIdentity;
 use aiagent_device_core::protocol::{hex_digest, Epoch};
-use aiagent_device_exec::{
-    execute_batch_blocking, execute_native_operation, BatchRequest, CacheScopeKey,
-    FileContentProvider, NativeOperation, WorkspacePathFence,
-};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 const MAX_CACHED_RECEIPTS: usize = 512;
 
@@ -95,6 +90,13 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
     pub fn trigger_revoke(&mut self) {
         self.status.revoked = true;
         self.context.trigger_local_stop();
+    }
+
+    /// Enforces immediate Disconnect cleanup: marks runtime offline, cancels in-flight native work,
+    /// and purges all scoped workspace cache entries.
+    pub fn trigger_disconnect(&mut self) {
+        self.status.online = false;
+        self.context.trigger_disconnect();
     }
 
     fn record_cached_receipt(&mut self, tool_intent_id: &str, receipt_frame: Value) {
@@ -294,7 +296,7 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
             &grant_env,
             &permit_env,
             now_ms,
-            |admitted| execute_readonly_or_scoped(ctx, admitted, arguments),
+            |admitted| execute_readonly_or_scoped(ctx, admitted),
         )?;
 
         let result_json = match outcome {
@@ -333,7 +335,6 @@ impl<E: EffectFencePort> GatewayDispatchHandler<E> {
 fn execute_readonly_or_scoped(
     ctx: &RealDriverContext,
     intent: &DriverActionIntent,
-    arguments: &Value,
 ) -> Result<Value, GateError> {
     if !ctx.config.is_active() {
         return Err(GateError::Disabled("REAL_DRIVERS_DISABLED"));
@@ -351,7 +352,9 @@ fn execute_readonly_or_scoped(
             }))
         }
         DriverOperation::ProjectDiscover => {
-            let ws_id = arguments
+            let parsed_args: Value = serde_json::from_slice(&intent.args_bytes)
+                .map_err(|_| GateError::Invalid("INVALID_ARGUMENTS_JSON"))?;
+            let ws_id = parsed_args
                 .get("workspaceId")
                 .and_then(Value::as_str)
                 .ok_or(GateError::ScopeMismatch("BUILD_WORKSPACE_ID_REQUIRED"))?;
@@ -389,88 +392,7 @@ fn execute_readonly_or_scoped(
                 "serials": serials,
             }))
         }
-        op if op.is_native_workspace_readonly() => {
-            if !ctx.config.native_exec.enabled {
-                return Err(GateError::Disabled("NATIVE_EXEC_DISABLED"));
-            }
-            let ws_id = arguments
-                .get("workspaceId")
-                .and_then(Value::as_str)
-                .ok_or(GateError::ScopeMismatch("WORKSPACE_ID_REQUIRED"))?;
-            let root = ctx
-                .build_workspace
-                .as_ref()
-                .ok_or_else(|| GateError::DriverFailed("WORKSPACE_UNCONFIGURED".into()))?;
-            if root.workspace_id != ws_id || intent.scope.workspace_id != ws_id {
-                return Err(GateError::ScopeMismatch("WORKSPACE_ID_MISMATCH"));
-            }
-            let payload = arguments
-                .get("nativePayload")
-                .ok_or(GateError::Invalid("MISSING_NATIVE_PAYLOAD"))?;
-            let path_fence = Arc::new(
-                WorkspacePathFence::new(&root.root_path)
-                    .map_err(|e| GateError::DriverFailed(e.to_string()))?,
-            );
-            let scope_key = CacheScopeKey {
-                device_id: intent.scope.device_id.clone(),
-                owner_user_id: intent.scope.user_id.clone(),
-                tenant_id: intent.scope.tenant_id.clone(),
-                workspace_id: root.workspace_id.clone(),
-                workspace_root_identity: path_fence.root().to_string_lossy().into_owned(),
-                policy_generation: intent.scope.policy_revision.0,
-            };
-            let provider = ctx
-                .workspace_cache
-                .provider_for(scope_key, (*path_fence).clone());
-
-            if op == DriverOperation::NativeBatchReadonly {
-                let batch_req: BatchRequest = serde_json::from_value(payload.clone())
-                    .map_err(|_| GateError::Invalid("INVALID_NATIVE_BATCH_PAYLOAD"))?;
-                let cancel_clone = ctx.cancel_token.clone();
-                let auth = Arc::new(move |_item: &aiagent_device_exec::BatchItem| {
-                    if cancel_clone.is_cancelled() {
-                        return Err("LOCAL_STOP_OR_CANCELLED".to_owned());
-                    }
-                    Ok(())
-                });
-                let provider_arc: Arc<dyn FileContentProvider> = Arc::new(provider);
-                let resp = execute_batch_blocking(
-                    Arc::new(ctx.config.native_exec.clone()),
-                    path_fence,
-                    provider_arc,
-                    batch_req,
-                    Some(ctx.cancel_token.clone()),
-                    auth,
-                )
-                .map_err(|e| GateError::DriverFailed(e.to_string()))?;
-                let val = serde_json::to_value(&resp)
-                    .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
-                Ok(json!({
-                    "readOnly": true,
-                    "workspaceId": root.workspace_id,
-                    "batch": val,
-                }))
-            } else {
-                let native_op: NativeOperation = serde_json::from_value(payload.clone())
-                    .map_err(|_| GateError::Invalid("INVALID_NATIVE_OPERATION_PAYLOAD"))?;
-                verify_native_op_matches(op, &native_op)?;
-                let res = execute_native_operation(
-                    &ctx.config.native_exec,
-                    &path_fence,
-                    &provider,
-                    &native_op,
-                    Some(&ctx.cancel_token),
-                )
-                .map_err(|e| GateError::DriverFailed(e.to_string()))?;
-                let val = serde_json::to_value(&res)
-                    .map_err(|_| GateError::Invalid("RESULT_SERIALIZE_FAILED"))?;
-                Ok(json!({
-                    "readOnly": true,
-                    "workspaceId": root.workspace_id,
-                    "result": val,
-                }))
-            }
-        }
+        op if op.is_native_workspace_readonly() => ctx.execute_admitted_native_intent(intent),
         _ => Err(GateError::DriverFailed(
             "OPERATION_REQUIRES_HOST_DRIVER_OPT_IN".into(),
         )),
@@ -489,7 +411,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    #[cfg(windows)]
     fn handles_readonly_dispatch_signed_receipt_and_rejects_stale_or_tampered() {
         let dir = tempdir().unwrap();
         aiagent_device_core::security::restrict_path_owner_only(dir.path(), true).unwrap();
@@ -691,7 +612,7 @@ mod portable_native_dispatch_tests {
         );
 
         // Disabled by default -> fail-closed
-        let err = execute_readonly_or_scoped(&ctx, &intent, &args).unwrap_err();
+        let err = execute_readonly_or_scoped(&ctx, &intent).unwrap_err();
         assert!(matches!(err, GateError::Disabled("NATIVE_EXEC_DISABLED")));
 
         // Enable native_exec + cache
@@ -699,7 +620,7 @@ mod portable_native_dispatch_tests {
         ctx.config.native_exec.cache_enabled = true;
         ctx.rebuild_workspace_cache();
 
-        let ok = execute_readonly_or_scoped(&ctx, &intent, &args).unwrap();
+        let ok = execute_readonly_or_scoped(&ctx, &intent).unwrap();
         assert_eq!(ok["readOnly"], true);
         assert_eq!(ok["result"]["content"], "line1\nline2\n");
 
@@ -711,7 +632,7 @@ mod portable_native_dispatch_tests {
             DriverOperation::NativeFileMetadata,
             serde_json::to_vec(&args).unwrap(),
         );
-        let err_spoof = execute_readonly_or_scoped(&ctx, &spoof_intent, &args).unwrap_err();
+        let err_spoof = execute_readonly_or_scoped(&ctx, &spoof_intent).unwrap_err();
         assert!(matches!(
             err_spoof,
             GateError::Invalid("NATIVE_OPERATION_MISMATCH")
@@ -734,7 +655,7 @@ mod portable_native_dispatch_tests {
             DriverOperation::NativeBatchReadonly,
             serde_json::to_vec(&batch_args).unwrap(),
         );
-        let batch_ok = execute_readonly_or_scoped(&ctx, &batch_intent, &batch_args).unwrap();
+        let batch_ok = execute_readonly_or_scoped(&ctx, &batch_intent).unwrap();
         assert_eq!(batch_ok["batch"]["status"], "completed");
         assert_eq!(batch_ok["batch"]["succeeded"], 2);
     }

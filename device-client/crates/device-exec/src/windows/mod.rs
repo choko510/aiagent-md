@@ -8,7 +8,9 @@ pub(crate) mod runner;
 mod unix_runner;
 
 use crate::config::{CancelToken, DEFAULT_PROCESS_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES};
-use crate::security::{verify_no_reparse_ancestors, ExecSecurityError, PinnedExecutable};
+use crate::security::{
+    verify_no_reparse_ancestors, ExecSecurityError, PinnedExecutable, VerifiedExecutableHandle,
+};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -154,7 +156,19 @@ fn reject_shell_executable(path: &Path) -> Result<(), ProcessError> {
         let low = stem.to_ascii_lowercase();
         if matches!(
             low.as_str(),
-            "cmd" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta"
+            "cmd"
+                | "powershell"
+                | "pwsh"
+                | "wscript"
+                | "cscript"
+                | "mshta"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "ksh"
+                | "fish"
+                | "ash"
         ) {
             return Err(ProcessError::ForbiddenExecutable(format!(
                 "shell interpreter '{stem}' is forbidden"
@@ -179,13 +193,20 @@ fn has_embedded_nul(s: &OsStr) -> bool {
 
 fn validate_and_prepare(
     spec: &ProcessSpec,
-) -> Result<(PathBuf, PathBuf, HashMap<OsString, OsString>), ProcessError> {
+) -> Result<
+    (
+        VerifiedExecutableHandle,
+        PathBuf,
+        HashMap<OsString, OsString>,
+    ),
+    ProcessError,
+> {
     if spec.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(ProcessError::Cancelled);
     }
     // Verify pinned binary SHA-256 and no reparse/symlink ancestors (also enforces absolute path -> no PATH lookup).
-    let verified_exe = spec.executable.verify()?;
-    reject_shell_executable(&verified_exe)?;
+    let verified_exe = spec.executable.verify_and_pin()?;
+    reject_shell_executable(verified_exe.path())?;
 
     // Verify cwd has no reparse/symlink ancestors and is a directory.
     let verified_cwd = verify_no_reparse_ancestors(&spec.cwd)?;

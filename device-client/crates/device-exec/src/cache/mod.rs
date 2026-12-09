@@ -1,4 +1,4 @@
-//! Trust-boundary-scoped in-memory workspace cache (Phase 3).
+//! Trust-boundary-scoped in-memory workspace cache (Phase 3 + R2 hardening).
 //!
 //! Selectively adapted from `fastsh/src/workspace_cache.rs` (commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`):
 //! - 16-way sharded saturating CLOCK LRU (`ContentLru`) with 64 MiB default memory ceiling.
@@ -6,26 +6,29 @@
 //! - Zero global singleton: strictly partitioned by [`CacheScopeKey`] (`device_id`,
 //!   `owner_user_id`, `tenant_id`, `workspace_id`, `workspace_root_identity`, `policy_generation`).
 //! - Purely in-memory (no disk persistence of file contents or secrets).
-//! - Live metadata validation (`size`, `mtime_ns`, and Unix `dev`/`ino`) on every lookup so
-//!   external edits, renames, deletions, or replacements never return stale data.
+//! - R2 hardening:
+//!   - Monotonic `cache_epoch` preventing stale read re-insertion after concurrent invalidation.
+//!   - Fail-closed bypass & eviction when a watcher fails, overflows, or stops.
+//!   - Pre-read and post-read OS [`FileIdentity`] verification (`size`, `mtime_ns`, `dev`/`vol`, `ino`/`file_index`)
+//!     anchored to open handles via [`WorkspacePathFence::open_file_in_workspace`].
+//!   - Single-flight deduplication eliminating duplicate concurrent disk reads for the same file.
 
 pub mod watcher;
 
 use crate::config::DEFAULT_MAX_CACHE_BYTES;
 use crate::encoding::is_binary_sample;
 use crate::native::{FileContentProvider, NativeError};
-use crate::security::WorkspacePathFence;
-use parking_lot::RwLock;
+use crate::security::{file_identity_from_file, FileIdentity, WorkspacePathFence};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::UNIX_EPOCH;
 use watcher::{DirWatcher, WatchEvent};
 
 const CACHE_SHARD_COUNT: usize = 16;
@@ -52,42 +55,90 @@ pub struct CacheScopeKey {
     pub policy_generation: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    size: u64,
-    mtime_ns: u128,
-    inode_id: u64,
-}
-
-fn read_file_stamp(meta: &fs::Metadata) -> FileStamp {
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let inode_id = {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino() ^ meta.dev().rotate_left(17)
-    };
-    #[cfg(not(unix))]
-    let inode_id = 0u64;
-    FileStamp {
-        size: meta.len(),
-        mtime_ns,
-        inode_id,
-    }
-}
-
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct EntryKey {
     scope: CacheScopeKey,
     path_key: String,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct InflightKey {
+    entry: EntryKey,
+    max_bytes: usize,
+    identity: FileIdentity,
+    cache_epoch: u64,
+}
+
+type BoundedReadResult = Result<(Arc<Vec<u8>>, bool), NativeError>;
+
+struct InflightSlot {
+    result: Mutex<Option<BoundedReadResult>>,
+    cv: Condvar,
+}
+
+impl InflightSlot {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, res: Result<(Arc<Vec<u8>>, bool), NativeError>) {
+        let mut guard = self.result.lock();
+        *guard = Some(res);
+        self.cv.notify_all();
+    }
+
+    fn wait_cancellable(
+        &self,
+        cancel: Option<&crate::config::CancelToken>,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        let mut guard = self.result.lock();
+        while guard.is_none() {
+            if let Some(c) = cancel {
+                if c.is_cancelled() {
+                    return Err(NativeError::Cancelled);
+                }
+                self.cv
+                    .wait_for(&mut guard, std::time::Duration::from_millis(10));
+            } else {
+                self.cv.wait(&mut guard);
+            }
+        }
+        guard.as_ref().expect("notified with result").clone()
+    }
+}
+
+struct InflightGuard<'a> {
+    table: &'a Mutex<HashMap<InflightKey, Arc<InflightSlot>>>,
+    key: InflightKey,
+    slot: Arc<InflightSlot>,
+    completed: bool,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn finish(mut self, res: &Result<(Arc<Vec<u8>>, bool), NativeError>) {
+        self.table.lock().remove(&self.key);
+        self.slot.complete(res.clone());
+        self.completed = true;
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.table.lock().remove(&self.key);
+            self.slot.complete(Err(NativeError::Io(
+                "SINGLE_FLIGHT_LEADER_ABORTED".to_owned(),
+            )));
+        }
+    }
+}
+
 struct FileContentEntry {
-    stamp: FileStamp,
+    identity: FileIdentity,
+    cache_epoch: u64,
     watcher_epoch: u64,
     gen_num: u64,
     is_binary: bool,
@@ -151,7 +202,8 @@ impl ContentLru {
     fn insert(
         &mut self,
         key: EntryKey,
-        stamp: FileStamp,
+        identity: FileIdentity,
+        cache_epoch: u64,
         watcher_epoch: u64,
         is_binary: bool,
         bytes: Arc<Vec<u8>>,
@@ -217,7 +269,8 @@ impl ContentLru {
         self.map.insert(
             key,
             FileContentEntry {
-                stamp,
+                identity,
+                cache_epoch,
                 watcher_epoch,
                 gen_num,
                 is_binary,
@@ -259,6 +312,8 @@ pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub invalidations: u64,
+    pub single_flight_dedups: u64,
+    pub stale_insert_rejections: u64,
 }
 
 /// Trust-boundary-scoped, 16-way sharded in-memory workspace cache.
@@ -267,7 +322,13 @@ pub struct ScopedWorkspaceCache {
     max_bytes: usize,
     shards: Vec<CacheShard>,
     watchers: RwLock<HashMap<CacheScopeKey, Arc<DirWatcher>>>,
+    inflight: Mutex<HashMap<InflightKey, Arc<InflightSlot>>>,
+    cache_epoch: AtomicU64,
     invalidations: AtomicU64,
+    single_flight_dedups: AtomicU64,
+    stale_insert_rejections: AtomicU64,
+    #[cfg(test)]
+    test_after_open_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ScopedWorkspaceCache {
@@ -291,7 +352,13 @@ impl ScopedWorkspaceCache {
             max_bytes: cap,
             shards,
             watchers: RwLock::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            cache_epoch: AtomicU64::new(1),
             invalidations: AtomicU64::new(0),
+            single_flight_dedups: AtomicU64::new(0),
+            stale_insert_rejections: AtomicU64::new(0),
+            #[cfg(test)]
+            test_after_open_hook: Mutex::new(None),
         })
     }
 
@@ -309,6 +376,10 @@ impl ScopedWorkspaceCache {
         if !next {
             self.invalidate_all();
         }
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::Acquire)
     }
 
     fn shard_index(key: &EntryKey) -> usize {
@@ -329,7 +400,9 @@ impl ScopedWorkspaceCache {
     /// Registers a directory watcher for `scope` at `root` (idempotent).
     pub fn ensure_watcher(self: &Arc<Self>, scope: &CacheScopeKey, root: &Path) -> Arc<DirWatcher> {
         if let Some(existing) = self.watchers.read().get(scope) {
-            return Arc::clone(existing);
+            if existing.is_healthy_for_caching() {
+                return Arc::clone(existing);
+            }
         }
         let weak_cache = Arc::downgrade(self);
         let scope_clone = scope.clone();
@@ -350,14 +423,19 @@ impl ScopedWorkspaceCache {
                 }
             }),
         ));
-        self.watchers
+        let prev = self
+            .watchers
             .write()
             .insert(scope.clone(), Arc::clone(&watcher));
+        drop(prev);
         watcher
     }
 
     /// Invalidates cached shard entries for `scope` while keeping any active directory watcher attached.
     pub fn invalidate_scope_entries(&self, scope: &CacheScopeKey) {
+        // Advance cache_epoch BEFORE evicting so any concurrent reader that began before this
+        // invalidation will see an epoch mismatch and refuse to re-insert stale bytes.
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
             shard.lru.write().retain_scopes(|s| s != scope);
         }
@@ -366,6 +444,7 @@ impl ScopedWorkspaceCache {
 
     /// Invalidates all entries for a single workspace scope (workspace switch, watcher overflow, mutation).
     pub fn invalidate_scope(&self, scope: &CacheScopeKey) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
             shard.lru.write().retain_scopes(|s| s != scope);
         }
@@ -380,6 +459,7 @@ impl ScopedWorkspaceCache {
 
     /// Invalidates all entries belonging to a `(tenant_id, owner_user_id)` (logout / owner change).
     pub fn invalidate_owner(&self, tenant_id: &str, owner_user_id: &str) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
             shard
                 .lru
@@ -404,6 +484,7 @@ impl ScopedWorkspaceCache {
 
     /// Invalidates the entire cache (Local Stop, device revoke, or cache disable).
     pub fn invalidate_all(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
             shard.lru.write().clear();
         }
@@ -438,6 +519,8 @@ impl ScopedWorkspaceCache {
             hits,
             misses,
             invalidations: self.invalidations.load(Ordering::Relaxed),
+            single_flight_dedups: self.single_flight_dedups.load(Ordering::Relaxed),
+            stale_insert_rejections: self.stale_insert_rejections.load(Ordering::Relaxed),
         }
     }
 
@@ -458,39 +541,67 @@ impl ScopedWorkspaceCache {
     }
 }
 
-/// [`FileContentProvider`] backed by [`ScopedWorkspaceCache`] with per-read path fence & stamp checks.
+/// [`FileContentProvider`] backed by [`ScopedWorkspaceCache`] with handle-anchored TOCTOU fencing,
+/// pre/post-read OS file identity verification, epoch-fenced insertion, fail-closed watcher checks,
+/// and single-flight deduplication.
 pub struct ScopedCacheProvider {
     cache: Arc<ScopedWorkspaceCache>,
     scope: CacheScopeKey,
     fence: WorkspacePathFence,
 }
 
-impl FileContentProvider for ScopedCacheProvider {
-    fn read_file_bounded(
-        &self,
-        verified_path: &Path,
-        max_bytes: usize,
-    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
-        // Always re-verify path containment and no-reparse/sensitive boundary even on cache hit!
-        let checked_path: PathBuf = self.fence.resolve_existing(verified_path)?;
-        let meta = fs::symlink_metadata(&checked_path)
-            .map_err(|e| NativeError::Io(format!("metadata {}: {e}", checked_path.display())))?;
-        if !meta.is_file() {
-            return Err(NativeError::InvalidInput("TARGET_NOT_REGULAR_FILE".into()));
-        }
-        let stamp = read_file_stamp(&meta);
-
-        if !self.cache.is_enabled() {
-            return read_from_disk_bounded(&checked_path, max_bytes);
-        }
-
-        let watcher_epoch = self
-            .cache
+impl ScopedCacheProvider {
+    fn watcher_snapshot(&self) -> Option<(u64, bool)> {
+        self.cache
             .watchers
             .read()
             .get(&self.scope)
-            .map(|w| w.epoch())
-            .unwrap_or(0);
+            .map(|w| (w.epoch(), w.is_healthy_for_caching()))
+    }
+
+    fn read_file_handle_bounded(
+        file: &mut File,
+        max_bytes: usize,
+        path_display: &Path,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        let mut buf = Vec::new();
+        let mut handle = file.take((max_bytes as u64).saturating_add(1));
+        handle
+            .read_to_end(&mut buf)
+            .map_err(|e| NativeError::Io(format!("read {}: {e}", path_display.display())))?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        Ok((Arc::new(buf), truncated))
+    }
+}
+
+impl ScopedCacheProvider {
+    fn read_file_bounded_inner(
+        &self,
+        verified_path: &Path,
+        max_bytes: usize,
+        cancel: Option<&crate::config::CancelToken>,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        if let Some(c) = cancel {
+            if c.is_cancelled() {
+                return Err(NativeError::Cancelled);
+            }
+        }
+        // 1. Snapshot cache epoch + watcher health BEFORE opening the file.
+        let epoch_before = self.cache.cache_epoch.load(Ordering::Acquire);
+        let watcher_before = self.watcher_snapshot();
+        let watcher_healthy_before = watcher_before.is_some_and(|(_, healthy)| healthy);
+        let watcher_epoch_before = watcher_before.map(|(ep, _)| ep).unwrap_or(0);
+
+        // 2. Always open via directory-handle-anchored fence (zero path-based TOCTOU).
+        let (checked_path, mut file) = self.fence.open_file_in_workspace(verified_path)?;
+        let identity_before = file_identity_from_file(&file)?;
+
+        if !self.cache.is_enabled() || !watcher_healthy_before {
+            return Self::read_file_handle_bounded(&mut file, max_bytes, &checked_path);
+        }
 
         let entry_key = EntryKey {
             scope: self.scope.clone(),
@@ -498,11 +609,14 @@ impl FileContentProvider for ScopedCacheProvider {
         };
         let shard = &self.cache.shards[ScopedWorkspaceCache::shard_index(&entry_key)];
 
-        // Fast read-lock probe verified against live file stamp + watcher epoch.
+        // 3. Fast read-lock probe verified against live open-handle FileIdentity + watcher epoch.
         {
             let guard = shard.lru.read();
             if let Some(entry) = guard.map.get(&entry_key) {
-                if entry.stamp == stamp && entry.watcher_epoch == watcher_epoch {
+                if entry.identity == identity_before
+                    && entry.watcher_epoch == watcher_epoch_before
+                    && entry.cache_epoch <= epoch_before
+                {
                     ContentLru::touch(entry);
                     shard.hits.fetch_add(1, Ordering::Relaxed);
                     if entry.is_binary {
@@ -517,51 +631,127 @@ impl FileContentProvider for ScopedCacheProvider {
             }
         }
 
-        shard.misses.fetch_add(1, Ordering::Relaxed);
-        let (bytes, truncated) = read_from_disk_bounded(&checked_path, max_bytes)?;
+        // 4. Single-flight deduplication scoped to (entry, max_bytes, FileIdentity, cache_epoch)
+        //    so followers NEVER coalesce onto a leader reading a different file version or epoch.
+        let inflight_key = InflightKey {
+            entry: entry_key.clone(),
+            max_bytes,
+            identity: identity_before,
+            cache_epoch: epoch_before,
+        };
+        let leader_guard = {
+            let mut table = self.cache.inflight.lock();
+            if let Some(existing) = table.get(&inflight_key).cloned() {
+                drop(table);
+                drop(file); // Release duplicate fd while waiting on single-flight leader.
+                self.cache
+                    .single_flight_dedups
+                    .fetch_add(1, Ordering::Relaxed);
+                return existing.wait_cancellable(cancel);
+            }
+            let slot = Arc::new(InflightSlot::new());
+            table.insert(inflight_key.clone(), Arc::clone(&slot));
+            InflightGuard {
+                table: &self.cache.inflight,
+                key: inflight_key,
+                slot,
+                completed: false,
+            }
+        };
 
-        // Cache complete files up to MAX_SINGLE_CACHED_FILE_BYTES (never cache truncated partials).
-        if !truncated && bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
+        shard.misses.fetch_add(1, Ordering::Relaxed);
+
+        #[cfg(test)]
+        if let Some(hook) = self.cache.test_after_open_hook.lock().clone() {
+            hook();
+        }
+
+        let read_res = Self::read_file_handle_bounded(&mut file, max_bytes, &checked_path);
+        let Ok((bytes, truncated)) = read_res else {
+            let err = read_res.unwrap_err();
+            leader_guard.finish(&Err(err.clone()));
+            return Err(err);
+        };
+
+        // 5. Post-read verification:
+        //    (a) open handle identity unchanged during read (catches in-place modification)
+        //    (b) live path identity unchanged (catches unlink+replace during read)
+        //    (c) cache_epoch and watcher health/epoch unchanged (prevents stale re-insertion after invalidation)
+        let identity_after_handle = file_identity_from_file(&file).ok();
+        let identity_after_live = self
+            .fence
+            .open_file_in_workspace(verified_path)
+            .ok()
+            .and_then(|(_, f2)| file_identity_from_file(&f2).ok());
+        let epoch_after = self.cache.cache_epoch.load(Ordering::Acquire);
+        let watcher_after = self.watcher_snapshot();
+        let watcher_still_valid =
+            watcher_after == Some((watcher_epoch_before, true)) && watcher_healthy_before;
+
+        let can_cache = !truncated
+            && bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
+            && self.cache.is_enabled()
+            && epoch_after == epoch_before
+            && watcher_still_valid
+            && identity_after_handle == Some(identity_before)
+            && identity_after_live == Some(identity_before);
+
+        if can_cache {
             let is_bin = is_binary_sample(&bytes);
             let stored = if is_bin {
                 empty_bytes()
             } else {
                 Arc::clone(&bytes)
             };
-            shard
-                .lru
-                .write()
-                .insert(entry_key, stamp, watcher_epoch, is_bin, stored);
+            let mut guard = shard.lru.write();
+            // Final epoch check under shard write lock to close any race with invalidate_*.
+            if self.cache.cache_epoch.load(Ordering::Acquire) == epoch_before
+                && self.cache.is_enabled()
+            {
+                guard.insert(
+                    entry_key,
+                    identity_before,
+                    epoch_before,
+                    watcher_epoch_before,
+                    is_bin,
+                    stored,
+                );
+            } else {
+                self.cache
+                    .stale_insert_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else if !truncated && bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
+            self.cache
+                .stale_insert_rejections
+                .fetch_add(1, Ordering::Relaxed);
         }
 
-        Ok((bytes, truncated))
+        let result = Ok((bytes, truncated));
+        leader_guard.finish(&result);
+        result
     }
 }
 
-fn read_from_disk_bounded(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
-    let mut open_opts = fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
+impl FileContentProvider for ScopedCacheProvider {
+    fn read_file_bounded(
+        &self,
+        _fence: &WorkspacePathFence,
+        verified_path: &Path,
+        max_bytes: usize,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        self.read_file_bounded_inner(verified_path, max_bytes, None)
     }
-    let file = open_opts
-        .open(path)
-        .map_err(|e| NativeError::Io(format!("open {}: {e}", path.display())))?;
-    let mut buf = Vec::new();
-    let mut handle = file.take((max_bytes as u64).saturating_add(1));
-    handle
-        .read_to_end(&mut buf)
-        .map_err(|e| NativeError::Io(format!("read {}: {e}", path.display())))?;
-    let truncated = buf.len() > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes);
+
+    fn read_file_bounded_cancellable(
+        &self,
+        _fence: &WorkspacePathFence,
+        verified_path: &Path,
+        max_bytes: usize,
+        cancel: Option<&crate::config::CancelToken>,
+    ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+        self.read_file_bounded_inner(verified_path, max_bytes, cancel)
     }
-    Ok((Arc::new(buf), truncated))
 }
 
 #[cfg(test)]
@@ -570,6 +760,8 @@ mod tests {
     use crate::builtins::execute_native_operation;
     use crate::config::NativeExecConfig;
     use crate::native::{NativeOperation, NativeResult, ReadFileRequest};
+    use std::fs;
+    use std::sync::Barrier;
     use tempfile::tempdir;
 
     fn scope(tenant: &str, owner: &str, ws: &str, policy_gen: u64, root: &Path) -> CacheScopeKey {
@@ -655,12 +847,12 @@ mod tests {
         // Tiny 16 KiB total cache (~4 KiB per shard min)
         let cache = ScopedWorkspaceCache::new(true, 16 * 1024);
         let s = scope("t", "u", "w", 1, &root);
-        let prov = cache.provider_for(s, fence);
+        let prov = cache.provider_for(s, fence.clone());
 
         for i in 0..32 {
             let p = root.join(format!("f_{i}.txt"));
             fs::write(&p, vec![b'x'; 2048]).unwrap();
-            let _ = prov.read_file_bounded(&p, 8192).unwrap();
+            let _ = prov.read_file_bounded(&fence, &p, 8192).unwrap();
         }
         let st = cache.stats();
         assert!(st.total_bytes <= 16 * 4096, "total_bytes bounded");
@@ -670,7 +862,131 @@ mod tests {
         assert!(!cache.is_enabled());
         assert_eq!(cache.stats().entries, 0);
         let p0 = root.join("f_0.txt");
-        let _ = prov.read_file_bounded(&p0, 8192).unwrap();
+        let _ = prov.read_file_bounded(&fence, &p0, 8192).unwrap();
         assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn r2_prevents_stale_read_reinsertion_after_concurrent_invalidation() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("race.txt");
+        fs::write(&file, "old-value").unwrap();
+
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        let cache = ScopedWorkspaceCache::default_64mib();
+        let s = scope("t", "u", "w", 1, &root);
+        let prov = cache.provider_for(s, fence.clone());
+
+        // Simulate invalidation firing mid-read (after open, before insert).
+        let cache_for_hook = Arc::clone(&cache);
+        *cache.test_after_open_hook.lock() = Some(Arc::new(move || {
+            cache_for_hook.invalidate_all();
+        }));
+
+        let (bytes, _) = prov.read_file_bounded(&fence, &file, 4096).unwrap();
+        assert_eq!(&*bytes, b"old-value");
+        assert_eq!(
+            cache.stats().entries,
+            0,
+            "stale read after invalidation MUST NOT be inserted into cache"
+        );
+        assert_eq!(cache.stats().stale_insert_rejections, 1);
+    }
+
+    #[test]
+    fn r2_rejects_caching_when_file_mutated_mid_read() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("mutated.txt");
+        fs::write(&file, "initial").unwrap();
+
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        let cache = ScopedWorkspaceCache::default_64mib();
+        let s = scope("t", "u", "w", 1, &root);
+        let prov = cache.provider_for(s, fence.clone());
+
+        let file_for_hook = file.clone();
+        *cache.test_after_open_hook.lock() = Some(Arc::new(move || {
+            let _ = fs::write(&file_for_hook, "modified-during-read-longer");
+        }));
+
+        let _ = prov.read_file_bounded(&fence, &file, 4096).unwrap();
+        assert_eq!(
+            cache.stats().entries,
+            0,
+            "mid-read file identity change MUST prevent caching"
+        );
+        assert_eq!(cache.stats().stale_insert_rejections, 1);
+    }
+
+    #[test]
+    fn r2_single_flight_deduplicates_concurrent_misses() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("shared.txt");
+        fs::write(&file, "hello-single-flight").unwrap();
+
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        let cache = ScopedWorkspaceCache::default_64mib();
+        let s = scope("t", "u", "w", 1, &root);
+
+        // Hold the leader briefly so all other threads coalesce onto its single-flight slot.
+        *cache.test_after_open_hook.lock() = Some(Arc::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }));
+
+        let n_threads = 6;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::new();
+        for _ in 0..n_threads {
+            let cache_c = Arc::clone(&cache);
+            let s_c = s.clone();
+            let fence_c = fence.clone();
+            let file_c = file.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let prov = cache_c.provider_for(s_c, fence_c.clone());
+                barrier_c.wait();
+                prov.read_file_bounded(&fence_c, &file_c, 4096).unwrap()
+            }));
+        }
+        for h in handles {
+            let (bytes, truncated) = h.join().unwrap();
+            assert!(!truncated);
+            assert_eq!(&*bytes, b"hello-single-flight");
+        }
+        let st = cache.stats();
+        assert_eq!(st.misses, 1, "only 1 leader disk read should execute");
+        assert_eq!(
+            st.single_flight_dedups,
+            (n_threads - 1) as u64,
+            "remaining threads must coalesce onto single-flight"
+        );
+    }
+
+    #[test]
+    fn r2_watcher_failure_fails_closed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("watch.txt");
+        fs::write(&file, "v1").unwrap();
+
+        let fence = WorkspacePathFence::new(&root).unwrap();
+        let cache = ScopedWorkspaceCache::default_64mib();
+        let s = scope("t", "u", "w", 1, &root);
+        let prov = cache.provider_for(s.clone(), fence.clone());
+
+        let _ = prov.read_file_bounded(&fence, &file, 4096).unwrap();
+        assert_eq!(cache.stats().entries, 1);
+
+        // Simulate watcher failure/overflow
+        if let Some(w) = cache.watchers.read().get(&s).cloned() {
+            w.force_invalidate();
+        }
+        // Subsequent read MUST fail-closed (no hit, no re-insert while watcher is failed)
+        let (bytes, _) = prov.read_file_bounded(&fence, &file, 4096).unwrap();
+        assert_eq!(&*bytes, b"v1");
+        assert_eq!(cache.stats().hits, 0);
     }
 }

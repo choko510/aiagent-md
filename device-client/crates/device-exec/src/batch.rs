@@ -1,6 +1,8 @@
 //! Typed parallel batch execution engine with Tokio Semaphore concurrency control,
-//! Kahn's cycle-checked DAG scheduling, mandatory per-item authorization, same-target
-//! serialization, stable result ordering, and cooperative Local Stop / cancellation (Phase 4).
+//! Kahn's cycle-checked DAG scheduling, mandatory per-item authorization (pre- and post-permit),
+//! same-target serialization, stable result ordering, zero-orphan per-item timeout cancellation
+//! (holding Semaphore permits until blocking worker exit), batch-wide output resource ceiling,
+//! and immediate Local Stop / Revoke / Disconnect cancellation (Phase 4 + R3).
 //!
 //! Selectively adapted from `fastsh/src/shell/batch.rs` (commit `ed05f34362725afe932bfbaa76f1fa270ec9512e`).
 
@@ -11,13 +13,15 @@ use crate::security::WorkspacePathFence;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::{Notify, Semaphore};
 
 /// Maximum number of items permitted in a single batch request.
 pub const MAX_BATCH_ITEMS: usize = 64;
+/// Hard ceiling for aggregate output bytes accumulated across all items in a single batch (8 MiB).
+pub const HARD_MAX_BATCH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -82,6 +86,57 @@ pub struct BatchResponse {
     pub cancelled: usize,
     pub total_elapsed_ms: u64,
     pub items: Vec<BatchItemResult>,
+}
+
+/// Conservative memory/payload byte estimate for a [`NativeResult`] used to enforce
+/// the batch-wide aggregate resource ceiling.
+fn estimate_result_bytes(res: &NativeResult) -> usize {
+    match res {
+        NativeResult::ReadFile(r) => r.content.len() + r.path.len() + 64,
+        NativeResult::ReadFileRange(r) => r.content.len() + r.path.len() + 64,
+        NativeResult::SearchText(r) => r
+            .matches
+            .iter()
+            .map(|m| m.path.len() + m.line.len() + 24)
+            .sum::<usize>()
+            .saturating_add(64),
+        NativeResult::FindFiles(r) => r
+            .entries
+            .iter()
+            .map(|e| e.path.len() + 24)
+            .sum::<usize>()
+            .saturating_add(64),
+        NativeResult::ListDirectory(r) => r
+            .entries
+            .iter()
+            .map(|e| e.name.len() + e.path.len() + 32)
+            .sum::<usize>()
+            .saturating_add(64),
+        NativeResult::FileMetadata(r) => r.path.len() + 64,
+        NativeResult::CountLines(r) => r.path.len() + 64,
+        NativeResult::DiskUsage(r) => r
+            .entries
+            .iter()
+            .map(|e| e.path.len() + 24)
+            .sum::<usize>()
+            .saturating_add(64),
+        NativeResult::SortLines(r) | NativeResult::UniqueLines(r) => r
+            .lines
+            .iter()
+            .map(|l| l.len() + 8)
+            .sum::<usize>()
+            .saturating_add(r.path.len() + 64),
+        NativeResult::CompareFiles(r) => r
+            .changes
+            .iter()
+            .map(|c| match c {
+                crate::native::DiffLine::Equal { line }
+                | crate::native::DiffLine::Delete { line }
+                | crate::native::DiffLine::Insert { line } => line.len() + 16,
+            })
+            .sum::<usize>()
+            .saturating_add(r.left_path.len() + r.right_path.len() + 64),
+    }
 }
 
 /// Validates item IDs (unique case-insensitively), dependency references, and DAG acyclicity via Kahn's algorithm.
@@ -149,10 +204,12 @@ pub fn validate_batch_dag(items: &[BatchItem]) -> Result<(), String> {
 
 /// Executes a typed batch concurrently on the active Tokio runtime with:
 /// - `NativeExecConfig::enabled` fail-closed check
-/// - Mandatory per-item authorization (`authorize_item`) before every operation
-/// - Semaphore-bounded concurrency (`1..=HARD_MAX_CONCURRENCY`)
+/// - Mandatory per-item authorization (`authorize_item`) before queueing AND after acquiring permits
+/// - Semaphore-bounded concurrency (`1..=HARD_MAX_CONCURRENCY`) held until blocking worker exit
+/// - Zero-orphan per-item timeout via hierarchical child `CancelToken` (awaited to exit, never detached)
 /// - Kahn's DAG ordering + per-`target_lock_key` async mutex serialization
-/// - Cooperative `CancelToken` / Local Stop handling and stable result ordering
+/// - Batch-wide aggregate output byte ceiling (`HARD_MAX_BATCH_OUTPUT_BYTES`)
+/// - Immediate cooperative Local Stop / Revoke / Disconnect handling and stable result ordering
 pub async fn execute_batch<A>(
     config: Arc<NativeExecConfig>,
     fence: Arc<WorkspacePathFence>,
@@ -174,11 +231,21 @@ where
         .max_concurrency
         .unwrap_or_else(|| config.effective_max_concurrency())
         .clamp(1, config.effective_max_concurrency());
+    let batch_output_budget = config
+        .effective_max_output_bytes()
+        .saturating_mul(8)
+        .min(HARD_MAX_BATCH_OUTPUT_BYTES);
+    let batch_output_used = Arc::new(AtomicUsize::new(0));
 
     let n = request.items.len();
     let sem = Arc::new(Semaphore::new(conc));
     let notify = Arc::new(Notify::new());
     let fail_fast_triggered = Arc::new(AtomicBool::new(false));
+    let fail_fast_notify = Arc::new(tokio::sync::Notify::new());
+    let batch_cancel = match cancel {
+        Some(parent) => parent.child(),
+        None => CancelToken::new(),
+    };
     let id_map: Arc<HashMap<String, usize>> = Arc::new(
         request
             .items
@@ -212,19 +279,21 @@ where
         let sem = Arc::clone(&sem);
         let notify = Arc::clone(&notify);
         let fail_fast_triggered = Arc::clone(&fail_fast_triggered);
+        let fail_fast_notify = Arc::clone(&fail_fast_notify);
+        let batch_output_used = Arc::clone(&batch_output_used);
         let id_map = Arc::clone(&id_map);
         let target_locks = Arc::clone(&target_locks);
         let done_states = Arc::clone(&done_states);
         let results_slots = Arc::clone(&results_slots);
         let authorize_item = Arc::clone(&authorize_item);
-        let cancel = cancel.clone();
+        let batch_cancel = batch_cancel.clone();
         let fail_fast = request.fail_fast;
 
         handles.push(tokio::spawn(async move {
             let item_start = Instant::now();
             let item_id = item.id.clone();
 
-            // 1. Wait for DAG dependencies if any.
+            // 1. Wait for DAG dependencies if any (wakes immediately on Local Stop / Revoke / Disconnect).
             let mut skip_reason: Option<String> = None;
             if !item.after.is_empty() {
                 loop {
@@ -232,7 +301,7 @@ where
                     tokio::pin!(notified);
                     notified.as_mut().enable();
 
-                    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    if batch_cancel.is_cancelled() {
                         break;
                     }
                     if fail_fast && fail_fast_triggered.load(Ordering::Acquire) {
@@ -260,12 +329,17 @@ where
                     if all_ready || skip_reason.is_some() {
                         break;
                     }
-                    notified.await;
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = batch_cancel.cancelled() => {
+                            break;
+                        }
+                    }
                 }
             }
 
             // 2. Check cancellation / fail-fast / skipped.
-            let outcome = if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            let outcome = if batch_cancel.is_cancelled() {
                 BatchItemOutcome::Cancelled
             } else if let Some(reason) = skip_reason {
                 BatchItemOutcome::Skipped { reason }
@@ -279,73 +353,200 @@ where
                     Err(reason) => {
                         if fail_fast {
                             fail_fast_triggered.store(true, Ordering::Release);
+                            fail_fast_notify.notify_waiters();
                         }
                         BatchItemOutcome::Denied { error: reason }
                     }
                     Ok(()) => {
-                        // 4. Acquire optional same-target lock, then concurrency semaphore.
-                        let _target_guard = match item.target_lock_key.as_ref() {
-                            Some(k) => Some(target_locks[k].clone().lock_owned().await),
+                        // 4. Acquire optional same-target lock (abortable on cancel or fail_fast).
+                        let target_guard = match item.target_lock_key.as_ref() {
+                            Some(k) => {
+                                let lock = target_locks[k].clone();
+                                tokio::select! {
+                                    g = lock.lock_owned() => Some(g),
+                                    _ = batch_cancel.cancelled() => None,
+                                    _ = fail_fast_notify.notified(), if fail_fast => None,
+                                }
+                            }
                             None => None,
                         };
-                        let permit = sem.acquire_owned().await;
-                        match permit {
-                            Err(_) => BatchItemOutcome::Cancelled,
-                            Ok(_permit) => {
-                                if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                                    BatchItemOutcome::Cancelled
-                                } else {
-                                    let mut item_cfg = (*config).clone();
-                                    if let Some(ms) = item.timeout_ms {
-                                        item_cfg.default_timeout_ms =
-                                            ms.min(config.default_timeout_ms);
+                        if item.target_lock_key.is_some() && target_guard.is_none() {
+                            if fail_fast
+                                && fail_fast_triggered.load(Ordering::Acquire)
+                                && !batch_cancel.is_cancelled()
+                            {
+                                BatchItemOutcome::Skipped {
+                                    reason: "FAIL_FAST_ABORTED".to_owned(),
+                                }
+                            } else {
+                                BatchItemOutcome::Cancelled
+                            }
+                        } else {
+                            // 5. Acquire concurrency semaphore (abortable on cancel or fail_fast).
+                            let permit = tokio::select! {
+                                p = sem.acquire_owned() => p.ok(),
+                                _ = batch_cancel.cancelled() => None,
+                                _ = fail_fast_notify.notified(), if fail_fast => None,
+                            };
+                            match permit {
+                                None => {
+                                    if fail_fast
+                                        && fail_fast_triggered.load(Ordering::Acquire)
+                                        && !batch_cancel.is_cancelled()
+                                    {
+                                        BatchItemOutcome::Skipped {
+                                            reason: "FAIL_FAST_ABORTED".to_owned(),
+                                        }
+                                    } else {
+                                        BatchItemOutcome::Cancelled
                                     }
-                                    let timeout_dur = item_cfg.effective_timeout();
-                                    let op = item.operation;
-                                    let cancel_bg = cancel.clone();
-                                    let join_res = tokio::time::timeout(
-                                        timeout_dur + Duration::from_millis(250),
-                                        tokio::task::spawn_blocking(move || {
+                                }
+                                Some(permit) => {
+                                    // 6. Re-verify cancellation, fail_fast, and authorization AFTER acquiring permit
+                                    //    so a mid-queue revoke/Local Stop/fail_fast is never bypassed.
+                                    if batch_cancel.is_cancelled() {
+                                        drop(permit);
+                                        drop(target_guard);
+                                        BatchItemOutcome::Cancelled
+                                    } else if fail_fast
+                                        && fail_fast_triggered.load(Ordering::Acquire)
+                                    {
+                                        drop(permit);
+                                        drop(target_guard);
+                                        BatchItemOutcome::Skipped {
+                                            reason: "FAIL_FAST_ABORTED".to_owned(),
+                                        }
+                                    } else if let Err(reason) = authorize_item(&item) {
+                                        drop(permit);
+                                        drop(target_guard);
+                                        if fail_fast {
+                                            fail_fast_triggered.store(true, Ordering::Release);
+                                            fail_fast_notify.notify_waiters();
+                                        }
+                                        BatchItemOutcome::Denied { error: reason }
+                                    } else {
+                                        let mut item_cfg = (*config).clone();
+                                        if let Some(ms) = item.timeout_ms {
+                                            item_cfg.default_timeout_ms =
+                                                ms.min(config.default_timeout_ms);
+                                        }
+                                        let timeout_dur = item_cfg.effective_timeout();
+                                        // Child token: cancelling it on item timeout aborts ONLY this item,
+                                        // while cancelling `batch_cancel` aborts this item immediately too.
+                                        let item_cancel = batch_cancel.child();
+                                        let item_timed_out = Arc::new(AtomicBool::new(false));
+
+                                        let timer_cancel = item_cancel.clone();
+                                        let timer_flag = Arc::clone(&item_timed_out);
+                                        let timer_handle = tokio::spawn(async move {
+                                            tokio::select! {
+                                                _ = tokio::time::sleep(timeout_dur) => {
+                                                    timer_flag.store(true, Ordering::Release);
+                                                    timer_cancel.cancel();
+                                                }
+                                                _ = timer_cancel.cancelled() => {}
+                                            }
+                                        });
+
+                                        let op = item.operation;
+                                        let cancel_bg = item_cancel.clone();
+                                        // Move `permit` and `target_guard` INTO `spawn_blocking` so they are
+                                        // strictly held until the blocking worker exits (zero permit leak,
+                                        // zero orphaned task on timeout).
+                                        let join_res = tokio::task::spawn_blocking(move || {
+                                            let _permit_held = permit;
+                                            let _target_held = target_guard;
                                             execute_native_operation(
                                                 &item_cfg,
                                                 &fence,
                                                 provider.as_ref(),
                                                 &op,
-                                                cancel_bg.as_ref(),
+                                                Some(&cancel_bg),
                                             )
-                                        }),
-                                    )
-                                    .await;
+                                        })
+                                        .await;
 
-                                    match join_res {
-                                        Ok(Ok(Ok(res))) => {
-                                            BatchItemOutcome::Completed { result: res }
-                                        }
-                                        Ok(Ok(Err(NativeError::Cancelled))) => {
-                                            BatchItemOutcome::Cancelled
-                                        }
-                                        Ok(Ok(Err(err))) => {
-                                            if fail_fast {
-                                                fail_fast_triggered.store(true, Ordering::Release);
+                                        item_cancel.cancel();
+                                        timer_handle.abort();
+
+                                        match join_res {
+                                            Ok(Ok(res)) => {
+                                                let est = estimate_result_bytes(&res);
+                                                let reserved = loop {
+                                                    let cur =
+                                                        batch_output_used.load(Ordering::Acquire);
+                                                    let next = cur.saturating_add(est);
+                                                    if next > batch_output_budget {
+                                                        break Err(cur);
+                                                    }
+                                                    if batch_output_used
+                                                        .compare_exchange_weak(
+                                                            cur,
+                                                            next,
+                                                            Ordering::AcqRel,
+                                                            Ordering::Acquire,
+                                                        )
+                                                        .is_ok()
+                                                    {
+                                                        break Ok(next);
+                                                    }
+                                                };
+                                                if reserved.is_err() {
+                                                    if fail_fast {
+                                                        fail_fast_triggered
+                                                            .store(true, Ordering::Release);
+                                                        fail_fast_notify.notify_waiters();
+                                                    }
+                                                    BatchItemOutcome::Failed {
+                                                        error: "BATCH_OUTPUT_BUDGET_EXCEEDED"
+                                                            .to_owned(),
+                                                    }
+                                                } else {
+                                                    BatchItemOutcome::Completed { result: res }
+                                                }
                                             }
-                                            BatchItemOutcome::Failed {
-                                                error: err.to_string(),
+                                            Ok(Err(NativeError::Cancelled)) => {
+                                                if !batch_cancel.is_cancelled()
+                                                    && item_timed_out.load(Ordering::Acquire)
+                                                {
+                                                    if fail_fast {
+                                                        fail_fast_triggered
+                                                            .store(true, Ordering::Release);
+                                                        fail_fast_notify.notify_waiters();
+                                                    }
+                                                    BatchItemOutcome::Failed {
+                                                        error: "EXECUTION_TIMEOUT".to_owned(),
+                                                    }
+                                                } else {
+                                                    BatchItemOutcome::Cancelled
+                                                }
                                             }
-                                        }
-                                        Ok(Err(join_err)) => {
-                                            if fail_fast {
-                                                fail_fast_triggered.store(true, Ordering::Release);
+                                            Ok(Err(NativeError::Timeout)) => {
+                                                if fail_fast {
+                                                    fail_fast_triggered
+                                                        .store(true, Ordering::Release);
+                                                }
+                                                BatchItemOutcome::Failed {
+                                                    error: "EXECUTION_TIMEOUT".to_owned(),
+                                                }
                                             }
-                                            BatchItemOutcome::Failed {
-                                                error: format!("TASK_PANIC: {join_err}"),
+                                            Ok(Err(err)) => {
+                                                if fail_fast {
+                                                    fail_fast_triggered
+                                                        .store(true, Ordering::Release);
+                                                }
+                                                BatchItemOutcome::Failed {
+                                                    error: err.to_string(),
+                                                }
                                             }
-                                        }
-                                        Err(_) => {
-                                            if fail_fast {
-                                                fail_fast_triggered.store(true, Ordering::Release);
-                                            }
-                                            BatchItemOutcome::Failed {
-                                                error: "EXECUTION_TIMEOUT".to_owned(),
+                                            Err(join_err) => {
+                                                if fail_fast {
+                                                    fail_fast_triggered
+                                                        .store(true, Ordering::Release);
+                                                }
+                                                BatchItemOutcome::Failed {
+                                                    error: format!("TASK_PANIC: {join_err}"),
+                                                }
                                             }
                                         }
                                     }
@@ -407,7 +608,7 @@ where
 
     let status = if succeeded == n {
         BatchStatus::Completed
-    } else if cancel.as_ref().is_some_and(CancelToken::is_cancelled) && succeeded == 0 {
+    } else if batch_cancel.is_cancelled() && succeeded == 0 {
         BatchStatus::Cancelled
     } else if succeeded > 0 {
         BatchStatus::PartialFailure
@@ -471,6 +672,8 @@ where
 mod tests {
     use super::*;
     use crate::native::{CountLinesRequest, DirectFsProvider, ReadFileRequest};
+    use std::path::Path;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -639,5 +842,159 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status, BatchStatus::Cancelled);
         assert_eq!(resp.cancelled, 1);
+    }
+
+    struct SlowProvider {
+        active: Arc<AtomicUsize>,
+        max_observed: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    impl FileContentProvider for SlowProvider {
+        fn read_file_bounded(
+            &self,
+            fence: &WorkspacePathFence,
+            verified_path: &Path,
+            max_bytes: usize,
+        ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_observed.fetch_max(cur, Ordering::AcqRel);
+            std::thread::sleep(self.delay);
+            let res = DirectFsProvider.read_file_bounded(fence, verified_path, max_bytes);
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            res
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_holds_semaphore_until_worker_exit_and_enforces_batch_budget() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("big.txt"), vec![b'A'; 4096]).unwrap();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn FileContentProvider> = Arc::new(SlowProvider {
+            active: Arc::clone(&active),
+            max_observed: Arc::clone(&max_observed),
+            delay: Duration::from_millis(80),
+        });
+
+        let mut cfg = NativeExecConfig::enabled_default();
+        cfg.max_concurrency = 1;
+        cfg.max_output_bytes = 1024; // batch budget = 1024 * 8 = 8192 bytes
+        let cfg = Arc::new(cfg);
+        let fence = Arc::new(WorkspacePathFence::new(&root).unwrap());
+
+        // 10 items * 1024 bytes > 8192 batch budget, concurrency strictly 1
+        let items: Vec<BatchItem> = (0..10)
+            .map(|i| BatchItem {
+                id: format!("it_{i}"),
+                operation: NativeOperation::ReadFile(ReadFileRequest {
+                    path: "big.txt".into(),
+                    max_bytes: Some(1024),
+                    encoding: None,
+                }),
+                after: vec![],
+                target_lock_key: None,
+                timeout_ms: Some(150),
+            })
+            .collect();
+        let req = BatchRequest {
+            items,
+            max_concurrency: Some(1),
+            fail_fast: false,
+        };
+
+        let resp = execute_batch(
+            cfg,
+            fence,
+            provider,
+            req,
+            None,
+            Arc::new(|_: &BatchItem| Ok(())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            0,
+            "zero orphaned blocking workers may remain after execute_batch returns"
+        );
+        assert_eq!(
+            max_observed.load(Ordering::Acquire),
+            1,
+            "Semaphore permit must be held until worker exits"
+        );
+        assert!(
+            resp.items.iter().any(|r| matches!(
+                &r.outcome,
+                BatchItemOutcome::Failed { error } if error == "BATCH_OUTPUT_BUDGET_EXCEEDED"
+            )),
+            "aggregate batch output budget must be enforced"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_mid_execution_cancel_aborts_queued_items_immediately() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+
+        let provider: Arc<dyn FileContentProvider> = Arc::new(SlowProvider {
+            active: Arc::new(AtomicUsize::new(0)),
+            max_observed: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(120),
+        });
+        let cfg = Arc::new(NativeExecConfig::enabled_default());
+        let fence = Arc::new(WorkspacePathFence::new(&root).unwrap());
+        let token = CancelToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            trigger.cancel();
+        });
+
+        let req = BatchRequest {
+            items: vec![
+                BatchItem {
+                    id: "step1".into(),
+                    operation: NativeOperation::ReadFile(ReadFileRequest {
+                        path: "a.txt".into(),
+                        max_bytes: None,
+                        encoding: None,
+                    }),
+                    after: vec![],
+                    target_lock_key: None,
+                    timeout_ms: None,
+                },
+                BatchItem {
+                    id: "step2".into(),
+                    operation: NativeOperation::ReadFile(ReadFileRequest {
+                        path: "a.txt".into(),
+                        max_bytes: None,
+                        encoding: None,
+                    }),
+                    after: vec!["step1".into()],
+                    target_lock_key: None,
+                    timeout_ms: None,
+                },
+            ],
+            max_concurrency: Some(1),
+            fail_fast: false,
+        };
+
+        let resp = execute_batch(
+            cfg,
+            fence,
+            provider,
+            req,
+            Some(token),
+            Arc::new(|_: &BatchItem| Ok(())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.items[1].outcome, BatchItemOutcome::Cancelled);
     }
 }

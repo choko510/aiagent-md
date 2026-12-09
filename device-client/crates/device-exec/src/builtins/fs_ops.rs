@@ -8,9 +8,7 @@ use crate::native::{
     ListDirectoryResponse, NativeError, NativeExecContext, RangeMode, ReadFileRangeRequest,
     ReadFileRangeResponse, ReadFileRequest, ReadFileResponse,
 };
-use crate::security::{is_reparse_or_symlink, is_sensitive_component};
 use std::collections::VecDeque;
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,7 +43,9 @@ pub fn execute_read_file(
         .unwrap_or_else(|| ctx.config.effective_max_output_bytes())
         .min(ctx.config.effective_max_output_bytes());
 
-    let (bytes, truncated) = ctx.provider.read_file_bounded(&verified, cap)?;
+    let (bytes, truncated) = ctx
+        .provider
+        .read_file_bounded_cancellable(ctx.fence, &verified, cap, ctx.cancel)?;
     if is_binary_sample(&bytes) {
         return Err(NativeError::BinaryFile(
             ctx.fence.relative_display(&verified),
@@ -78,7 +78,9 @@ pub fn execute_read_file_range(
     let read_cap = cap
         .saturating_mul(4)
         .min(crate::config::HARD_MAX_OUTPUT_BYTES);
-    let (bytes, read_truncated) = ctx.provider.read_file_bounded(&verified, read_cap)?;
+    let (bytes, read_truncated) = ctx
+        .provider
+        .read_file_bounded_cancellable(ctx.fence, &verified, read_cap, ctx.cancel)?;
     if is_binary_sample(&bytes) {
         return Err(NativeError::BinaryFile(
             ctx.fence.relative_display(&verified),
@@ -140,13 +142,8 @@ pub fn execute_list_directory(
     req: &ListDirectoryRequest,
 ) -> Result<ListDirectoryResponse, NativeError> {
     ctx.check_abort()?;
-    let target = match req.path.as_deref() {
-        Some(p) if !p.is_empty() => ctx.fence.resolve_existing(Path::new(p))?,
-        _ => ctx.fence.root().to_path_buf(),
-    };
-    if !target.is_dir() {
-        return Err(NativeError::InvalidInput("TARGET_NOT_DIRECTORY".into()));
-    }
+    let target_arg = req.path.as_deref().unwrap_or("");
+    let (target, dir_entries) = ctx.fence.read_dir_in_workspace(Path::new(target_arg))?;
     let max_entries = req
         .max_entries
         .unwrap_or(DEFAULT_MAX_DIR_ENTRIES)
@@ -154,41 +151,22 @@ pub fn execute_list_directory(
 
     let mut raw_entries: Vec<DirectoryEntry> = Vec::new();
     let mut truncated = false;
-    let rd = fs::read_dir(&target)
-        .map_err(|e| NativeError::Io(format!("read_dir {}: {e}", target.display())))?;
-
-    for item in rd {
+    for entry in dir_entries {
         ctx.check_abort()?;
-        let entry = match item {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !req.include_hidden && name.starts_with('.') {
+        if !req.include_hidden && entry.name.starts_with('.') {
             continue;
         }
-        if is_sensitive_component(&name) {
-            continue;
-        }
-        let path = entry.path();
-        if is_reparse_or_symlink(&path).unwrap_or(true) {
-            continue;
-        }
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
         if raw_entries.len() >= max_entries {
             truncated = true;
             break;
         }
         raw_entries.push(DirectoryEntry {
-            name,
-            path: ctx.fence.relative_display(&path),
-            is_dir: meta.is_dir(),
-            is_file: meta.is_file(),
-            size_bytes: if meta.is_file() { meta.len() } else { 0 },
-            modified_epoch_ms: meta.modified().ok().and_then(system_time_to_epoch_ms),
+            name: entry.name,
+            path: ctx.fence.relative_display(&entry.path),
+            is_dir: entry.is_dir,
+            is_file: entry.is_file,
+            size_bytes: entry.size_bytes,
+            modified_epoch_ms: entry.modified_epoch_ms,
         });
     }
 
@@ -205,9 +183,7 @@ pub fn execute_file_metadata(
     req: &FileMetadataRequest,
 ) -> Result<FileMetadataResponse, NativeError> {
     ctx.check_abort()?;
-    let verified = ctx.fence.resolve_existing(Path::new(&req.path))?;
-    let meta = fs::symlink_metadata(&verified)
-        .map_err(|e| NativeError::Io(format!("metadata {}: {e}", verified.display())))?;
+    let (verified, meta) = ctx.fence.metadata_in_workspace(Path::new(&req.path))?;
     Ok(FileMetadataResponse {
         path: ctx.fence.relative_display(&verified),
         is_file: meta.is_file(),
@@ -223,9 +199,7 @@ pub fn execute_count_lines(
     req: &CountLinesRequest,
 ) -> Result<CountLinesResponse, NativeError> {
     ctx.check_abort()?;
-    let verified = ctx.fence.resolve_existing(Path::new(&req.path))?;
-    let mut file = fs::File::open(&verified)
-        .map_err(|e| NativeError::Io(format!("open {}: {e}", verified.display())))?;
+    let (verified, mut file) = ctx.fence.open_file_in_workspace(Path::new(&req.path))?;
     let meta = file
         .metadata()
         .map_err(|e| NativeError::Io(format!("metadata {}: {e}", verified.display())))?;
@@ -252,6 +226,9 @@ pub fn execute_count_lines(
         }
         let chunk = &buf[..n];
         bytes = bytes.saturating_add(n as u64);
+        if bytes > MAX_COUNT_BYTES {
+            return Err(NativeError::InvalidInput("FILE_TOO_LARGE_FOR_COUNT".into()));
+        }
         lines = lines.saturating_add(memchr::memchr_iter(b'\n', chunk).count() as u64);
         for &b in chunk {
             let ws = b.is_ascii_whitespace();
@@ -277,10 +254,8 @@ pub fn execute_disk_usage(
     req: &DiskUsageRequest,
 ) -> Result<DiskUsageResponse, NativeError> {
     ctx.check_abort()?;
-    let target = match req.path.as_deref() {
-        Some(p) if !p.is_empty() => ctx.fence.resolve_existing(Path::new(p))?,
-        _ => ctx.fence.root().to_path_buf(),
-    };
+    let target_arg = req.path.as_deref().unwrap_or("");
+    let (target, root_meta) = ctx.fence.metadata_in_workspace(Path::new(target_arg))?;
     let max_depth = req.max_depth.unwrap_or(6).min(32);
     let max_entries = req
         .max_entries
@@ -292,63 +267,43 @@ pub fn execute_disk_usage(
     let mut entries: Vec<DiskUsageEntry> = Vec::new();
     let mut truncated = false;
 
-    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
-    queue.push_back((target.clone(), 0));
+    if root_meta.is_file() {
+        total_bytes = root_meta.len();
+        file_count = 1;
+        entries.push(DiskUsageEntry {
+            path: ctx.fence.relative_display(&target),
+            bytes: root_meta.len(),
+            is_dir: false,
+        });
+    } else if root_meta.is_dir() {
+        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+        queue.push_back((target.clone(), 0));
 
-    while let Some((dir, depth)) = queue.pop_front() {
-        ctx.check_abort()?;
-        let meta = match fs::symlink_metadata(&dir) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.is_file() {
-            total_bytes = total_bytes.saturating_add(meta.len());
-            file_count = file_count.saturating_add(1);
-            if entries.len() < max_entries {
-                entries.push(DiskUsageEntry {
-                    path: ctx.fence.relative_display(&dir),
-                    bytes: meta.len(),
-                    is_dir: false,
-                });
-            } else {
-                truncated = true;
-            }
-            continue;
-        }
-        if !meta.is_dir() || depth > max_depth {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in rd {
+        while let Some((dir, depth)) = queue.pop_front() {
             ctx.check_abort()?;
-            let Ok(entry) = item else { continue };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_sensitive_component(&name) {
+            if depth > max_depth {
                 continue;
             }
-            let p = entry.path();
-            if is_reparse_or_symlink(&p).unwrap_or(true) {
-                continue;
-            }
-            let Ok(m) = fs::symlink_metadata(&p) else {
+            let Ok((_, dir_entries)) = ctx.fence.read_dir_in_workspace(&dir) else {
                 continue;
             };
-            if m.is_file() {
-                total_bytes = total_bytes.saturating_add(m.len());
-                file_count = file_count.saturating_add(1);
-                if entries.len() < max_entries {
-                    entries.push(DiskUsageEntry {
-                        path: ctx.fence.relative_display(&p),
-                        bytes: m.len(),
-                        is_dir: false,
-                    });
-                } else {
-                    truncated = true;
+            for entry in dir_entries {
+                ctx.check_abort()?;
+                if entry.is_file {
+                    total_bytes = total_bytes.saturating_add(entry.size_bytes);
+                    file_count = file_count.saturating_add(1);
+                    if entries.len() < max_entries {
+                        entries.push(DiskUsageEntry {
+                            path: ctx.fence.relative_display(&entry.path),
+                            bytes: entry.size_bytes,
+                            is_dir: false,
+                        });
+                    } else {
+                        truncated = true;
+                    }
+                } else if entry.is_dir && depth < max_depth {
+                    queue.push_back((entry.path, depth + 1));
                 }
-            } else if m.is_dir() && depth < max_depth {
-                queue.push_back((p, depth + 1));
             }
         }
     }
