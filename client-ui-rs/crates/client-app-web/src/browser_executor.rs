@@ -8996,13 +8996,6 @@ pub mod wasm_net {
             let Ok(origin) = app_origin() else {
                 return;
             };
-            let idem_key = retry_key.unwrap_or_else(|| {
-                let mut ts = js_sys::Date::now() as u64;
-                if ts == 0 {
-                    ts = 1;
-                }
-                format!("task-create-{ts}-{}", goal.len())
-            });
             let mut csrf = None;
             with_ctrl(&mut |c| {
                 csrf = c.csrf_token_str().map(str::to_owned);
@@ -9022,6 +9015,25 @@ pub mod wasm_net {
                 obj.insert("deadlineAt".to_owned(), serde_json::Value::String(deadline.clone()));
             }
             let body = serde_json::Value::Object(obj).to_string();
+            let body_sha = sha256_hex(body.as_bytes());
+            let logical_id = build_create_task_logical_id(&body_sha);
+            let idem_handle = match ws_idem_begin(
+                with_ctrl,
+                &logical_id,
+                client_core::OperationKind::TaskCreate,
+                body.as_bytes(),
+            ) {
+                Ok(handle) => handle,
+                Err(reason) => {
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.feedback_banner = None;
+                        c.state.workspace.error_banner = Some(format!("タスク送信ロック中: {reason}"));
+                    });
+                    patch_ui();
+                    return;
+                }
+            };
+            let idem_key = retry_key.unwrap_or_else(|| idem_handle.key.clone());
             let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
@@ -9030,6 +9042,14 @@ pub mod wasm_net {
                 Some(idem_key.as_str()),
                 Some(body),
             ) else {
+                ws_idem_settle(
+                    with_ctrl,
+                    &idem_handle,
+                    WsIdemSettlement::FailedDefinitive {
+                        http_status: None,
+                        reason: "invalid_request".to_owned(),
+                    },
+                );
                 return;
             };
             match execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await {
@@ -9037,6 +9057,7 @@ pub mod wasm_net {
                     let created_id = serde_json::from_str::<serde_json::Value>(&text)
                         .ok()
                         .and_then(|v| v.get("taskId").or_else(|| v.get("id")).and_then(|s| s.as_str()).map(ToOwned::to_owned));
+                    ws_idem_settle(with_ctrl, &idem_handle, WsIdemSettlement::Succeeded);
                     with_ctrl(&mut |c| {
                         c.state.workspace.console_task_goal_draft.clear();
                         c.state.workspace.console_task_profile_draft.clear();
@@ -9063,6 +9084,7 @@ pub mod wasm_net {
                     spawn_refresh_console_subtab(with_ctrl, patch_ui);
                 }
                 Ok((status, text)) => {
+                    ws_idem_settle_http_error(with_ctrl, &idem_handle, status, &text);
                     with_ctrl(&mut |c| {
                         c.state.workspace.feedback_banner = None;
                         c.state.workspace.error_banner = Some(format!(
@@ -9075,6 +9097,13 @@ pub mod wasm_net {
                     });
                 }
                 Err(e) => {
+                    ws_idem_settle(
+                        with_ctrl,
+                        &idem_handle,
+                        WsIdemSettlement::Unknown {
+                            reason: e.clone(),
+                        },
+                    );
                     with_ctrl(&mut |c| {
                         c.state.workspace.feedback_banner = None;
                         c.state.workspace.error_banner = Some(format!("タスク送信通信エラー: {e}"));

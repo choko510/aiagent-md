@@ -2623,6 +2623,28 @@ mod wasm_entry {
             .active_element()
             .filter(|ae| ae.get_attribute("role").as_deref() == Some("tab"))
             .and_then(|ae| ae.get_attribute("data-workspace-tab"));
+        let focused_ws_input: Option<(String, String)> = doc.active_element().and_then(|ae| {
+            let id = ae.id();
+            if id.is_empty() || id == "v8-input" {
+                return None;
+            }
+            if let Ok(inp) = ae.clone().dyn_into::<HtmlInputElement>() {
+                let kind = inp.type_();
+                if matches!(kind.as_str(), "password" | "file" | "checkbox" | "radio") {
+                    return None;
+                }
+                let val = inp.value();
+                if !val.is_empty() {
+                    return Some((id, val));
+                }
+            } else if let Ok(ta) = ae.dyn_into::<HtmlTextAreaElement>() {
+                let val = ta.value();
+                if !val.is_empty() {
+                    return Some((id, val));
+                }
+            }
+            None
+        });
         for (region, content) in plan.changed_regions {
             if let Some(el) = doc.get_element_by_id(region.element_id()) {
                 if region.is_text_only() {
@@ -2630,6 +2652,21 @@ mod wasm_entry {
                 } else {
                     el.set_inner_html(&content);
                 }
+            }
+        }
+        if let Some((ref inp_id, ref inp_val)) = focused_ws_input
+            && let Some(el) = doc.get_element_by_id(inp_id)
+        {
+            if let Ok(inp) = el.clone().dyn_into::<HtmlInputElement>() {
+                if inp.value().is_empty() {
+                    inp.set_value(inp_val);
+                }
+                let _ = inp.focus();
+            } else if let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>() {
+                if ta.value().is_empty() {
+                    ta.set_value(inp_val);
+                }
+                let _ = ta.focus();
             }
         }
         if let Some(tab_key) = focused_ws_tab
@@ -5569,21 +5606,19 @@ mod wasm_entry {
                 let profile = read_input(&doc, "v8-console-task-profile");
                 let deadline = read_input(&doc, "v8-console-task-deadline");
                 if !goal.is_empty() {
-                    let idem_key = CONTROLLER.with(|c| {
+                    let retry_key = CONTROLLER.with(|c| {
                         let mut ctrl = c.borrow_mut();
                         let ws = &mut ctrl.state.workspace;
                         ws.console_task_goal_draft = goal.clone();
                         ws.console_task_profile_draft = profile.clone();
                         ws.console_task_deadline_draft = deadline.clone();
-                        ws.last_failed_task_idempotency_key
-                            .clone()
-                            .unwrap_or_else(|| format!("task-create-{}-{}", wasm_net::boot_nonce(), now_ms()))
+                        ws.last_failed_task_idempotency_key.clone()
                     });
                     wasm_net::spawn_create_console_task_resilient(
                         goal,
                         profile,
                         deadline,
-                        Some(idem_key),
+                        retry_key,
                         with_controller,
                         patch_dom,
                     );

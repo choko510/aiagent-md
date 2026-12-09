@@ -20,8 +20,8 @@ import pytest
 import uvicorn
 from aiagent_api.app import create_app
 from aiagent_core import admin
-from aiagent_gateways.context_keys import KeyRing
 from aiagent_core.db import Database
+from aiagent_gateways.context_keys import KeyRing
 
 try:
     from conftest import PgEnv
@@ -47,6 +47,7 @@ def _require_wasm_and_playwright() -> Any:
         pytest.skip("Rust/WASM bundle not built; run build-web-wasm.sh first")
     if os.environ.get("AIAGENT_RUST_WEB_DIST_DIR"):
         from playwright import sync_api as playwright_sync
+
         return playwright_sync
     return pytest.importorskip("playwright.sync_api")
 
@@ -68,7 +69,9 @@ def _start_uvicorn_thread(app: Any) -> tuple[int, uvicorn.Server, threading.Thre
     return port, server, th, sock
 
 
-def _make_live_server(pg: PgEnv, dbs: dict[str, Database], tmp_path: Path, *, notify_allow_private: frozenset[str] | None = None) -> tuple[str, str, str, uvicorn.Server, threading.Thread, socket.socket, Database]:
+def _make_live_server(
+    pg: PgEnv, dbs: dict[str, Database], tmp_path: Path, *, notify_allow_private: frozenset[str] | None = None
+) -> tuple[str, str, str, uvicorn.Server, threading.Thread, socket.socket, Database]:
     t1 = admin.provision_tenant(pg.owner)
     owner_db = Database(pg.owner)
     ring = KeyRing.single(b"a" * 32, key_id="r11-store")
@@ -175,43 +178,53 @@ def test_r11_legacy_01_browser_takeover_context_policy_and_automation_notify_pg_
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({
-                        "items": [{
-                            "id": bs_id,
-                            "taskId": task_id,
-                            "state": "OPEN",
-                            "mode": obs_state["mode"],
-                            "currentUrl": "https://example.com/checkout",
-                        }]
-                    }),
+                    body=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": bs_id,
+                                    "taskId": task_id,
+                                    "state": "OPEN",
+                                    "mode": obs_state["mode"],
+                                    "currentUrl": "https://example.com/checkout",
+                                }
+                            ]
+                        }
+                    ),
                 )
 
             def handle_bs_obs(route: Any) -> None:
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({
-                        "sessionId": bs_id,
-                        "taskId": task_id,
-                        "state": "OPEN",
-                        "mode": obs_state["mode"],
-                        "generation": obs_state["gen"],
-                        "currentUrl": "https://example.com/checkout",
-                        "lastObservationText": obs_state["text"],
-                    }),
+                    body=json.dumps(
+                        {
+                            "sessionId": bs_id,
+                            "taskId": task_id,
+                            "state": "OPEN",
+                            "mode": obs_state["mode"],
+                            "generation": obs_state["gen"],
+                            "currentUrl": "https://example.com/checkout",
+                            "lastObservationText": obs_state["text"],
+                        }
+                    ),
                 )
 
             def handle_bs_start(route: Any) -> None:
                 obs_state["mode"] = "takeover"
                 obs_state["gen"] += 1
                 obs_state["text"] = "Takeover active DOM snapshot"
-                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "mode": "takeover"}))
+                route.fulfill(
+                    status=200, content_type="application/json", body=json.dumps({"ok": True, "mode": "takeover"})
+                )
 
             def handle_bs_complete(route: Any) -> None:
                 obs_state["mode"] = "observe"
                 obs_state["gen"] += 1
                 obs_state["text"] = "Post-takeover DOM snapshot"
-                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "mode": "observe"}))
+                route.fulfill(
+                    status=200, content_type="application/json", body=json.dumps({"ok": True, "mode": "observe"})
+                )
 
             page.route("**/v1/browser/sessions", handle_bs_list)
             page.route(f"**/v1/browser/sessions/{bs_id}/observation", handle_bs_obs)
@@ -317,7 +330,7 @@ def test_r11_legacy_01_browser_takeover_context_policy_and_automation_notify_pg_
             # 6) Live ConfirmDialog send -> delivered + READ ack
             page.click("#btn-notify-send-live")
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10000)
-            page.click('[data-ws-confirm-execute]')
+            page.click("[data-ws-confirm-execute]")
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-ws-action=\"notify_mark_read\"]').length > 0",
                 timeout=10000,
@@ -437,7 +450,12 @@ def test_r11_legacy_02_sse_races_confirm_escape_422_tabs_a11y_mobile_and_logout_
             # Ensure a binding exists so we can open ConfirmDialog
             api.post(
                 "/v1/notifications/bindings",
-                json={"channel": "webhook", "label": "EscHook", "destination": {"url": "https://hooks.example.com/esc"}, "consentGranted": True},
+                json={
+                    "channel": "webhook",
+                    "label": "EscHook",
+                    "destination": {"url": "https://hooks.example.com/esc"},
+                    "consentGranted": True,
+                },
                 headers={"X-CSRF-Token": csrf},
             )
             page.click('[data-workspace-refresh="console"]')
@@ -451,7 +469,14 @@ def test_r11_legacy_02_sse_races_confirm_escape_422_tabs_a11y_mobile_and_logout_
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10000)
 
             escaped_sends: list[str] = []
-            page.route("**/v1/notifications", lambda r: (escaped_sends.append(r.request.method), r.continue_()) if r.request.method == "POST" else r.continue_())
+            page.route(
+                "**/v1/notifications",
+                lambda r: (
+                    (escaped_sends.append(r.request.method), r.continue_())
+                    if r.request.method == "POST"
+                    else r.continue_()
+                ),
+            )
             page.keyboard.press("Escape")
             page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=5000)
             assert len(escaped_sends) == 0, "Escape closing ConfirmDialog must trigger 0 network calls"
@@ -462,27 +487,60 @@ def test_r11_legacy_02_sse_races_confirm_escape_422_tabs_a11y_mobile_and_logout_
                 lambda r: r.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({
-                        "items": [
-                            {"id": "sess-a", "taskId": task_id, "state": "OPEN", "mode": "observe", "currentUrl": "https://a.example"},
-                            {"id": "sess-b", "taskId": task_id, "state": "OPEN", "mode": "observe", "currentUrl": "https://b.example"},
-                        ]
-                    }),
+                    body=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": "sess-a",
+                                    "taskId": task_id,
+                                    "state": "OPEN",
+                                    "mode": "observe",
+                                    "currentUrl": "https://a.example",
+                                },
+                                {
+                                    "id": "sess-b",
+                                    "taskId": task_id,
+                                    "state": "OPEN",
+                                    "mode": "observe",
+                                    "currentUrl": "https://b.example",
+                                },
+                            ]
+                        }
+                    ),
                 ),
             )
+
             def obs_a(route: Any) -> None:
                 time.sleep(0.35)
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({"sessionId": "sess-a", "state": "OPEN", "mode": "observe", "generation": 1, "lastObservationText": "STALE_SESSION_A_TEXT"}),
+                    body=json.dumps(
+                        {
+                            "sessionId": "sess-a",
+                            "state": "OPEN",
+                            "mode": "observe",
+                            "generation": 1,
+                            "lastObservationText": "STALE_SESSION_A_TEXT",
+                        }
+                    ),
                 )
+
             def obs_b(route: Any) -> None:
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({"sessionId": "sess-b", "state": "OPEN", "mode": "observe", "generation": 2, "lastObservationText": "FRESH_SESSION_B_TEXT"}),
+                    body=json.dumps(
+                        {
+                            "sessionId": "sess-b",
+                            "state": "OPEN",
+                            "mode": "observe",
+                            "generation": 2,
+                            "lastObservationText": "FRESH_SESSION_B_TEXT",
+                        }
+                    ),
                 )
+
             page.route("**/v1/browser/sessions/sess-a/observation", obs_a)
             page.route("**/v1/browser/sessions/sess-b/observation", obs_b)
             page.click('[data-console-subtab="browser"]')
@@ -509,9 +567,11 @@ def test_r11_legacy_02_sse_races_confirm_escape_422_tabs_a11y_mobile_and_logout_
             page.set_viewport_size({"width": 1280, "height": 800})
             page.route(
                 "**/v1/auth/session",
-                lambda r: r.fulfill(status=500, content_type="application/json", body='{"detail":"boom"}')
-                if r.request.method == "DELETE"
-                else r.continue_(),
+                lambda r: (
+                    r.fulfill(status=500, content_type="application/json", body='{"detail":"boom"}')
+                    if r.request.method == "DELETE"
+                    else r.continue_()
+                ),
             )
             page.click("#btn-logout")
             page.wait_for_function("() => document.body.innerText.includes('500')", timeout=10000)
@@ -549,14 +609,25 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
         # Seed binding + 1 queued notification in PG15
         br = api.post(
             "/v1/notifications/bindings",
-            json={"channel": "webhook", "label": "OutboxHook", "destination": {"url": "https://hooks.example.com/outbox"}, "consentGranted": True},
+            json={
+                "channel": "webhook",
+                "label": "OutboxHook",
+                "destination": {"url": "https://hooks.example.com/outbox"},
+                "consentGranted": True,
+            },
             headers={"X-CSRF-Token": csrf},
         )
         assert br.status_code in (200, 201), br.text
         binding_id = br.json().get("id") or br.json().get("binding", {}).get("id")
         nr = api.post(
             "/v1/notifications",
-            json={"bindingId": binding_id, "title": "Queued A", "summaryText": "Body A", "dryRun": False, "dispatch": False},
+            json={
+                "bindingId": binding_id,
+                "title": "Queued A",
+                "summaryText": "Body A",
+                "dryRun": False,
+                "dispatch": False,
+            },
             headers={"X-CSRF-Token": csrf},
         )
         assert nr.status_code in (200, 201), nr.text
@@ -595,23 +666,47 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
                 lambda r: r.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({"items": [{"id": "bs-takeover-3", "taskId": task_id, "state": "OPEN", "mode": "observe", "currentUrl": "https://ex.test"}]}),
+                    body=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": "bs-takeover-3",
+                                    "taskId": task_id,
+                                    "state": "OPEN",
+                                    "mode": "observe",
+                                    "currentUrl": "https://ex.test",
+                                }
+                            ]
+                        }
+                    ),
                 ),
             )
             page.route(
                 "**/v1/browser/sessions/bs-takeover-3/takeover/start",
                 lambda r: r.fulfill(status=200, content_type="application/json", body='{"ok":true,"mode":"takeover"}'),
             )
+
             def handle_obs3(route: Any) -> None:
                 obs_calls["count"] += 1
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({"sessionId": "bs-takeover-3", "state": "OPEN", "mode": "takeover", "generation": obs_calls["count"], "lastObservationText": "AUTO_REFRESHED_ON_TAKEOVER"}),
+                    body=json.dumps(
+                        {
+                            "sessionId": "bs-takeover-3",
+                            "state": "OPEN",
+                            "mode": "takeover",
+                            "generation": obs_calls["count"],
+                            "lastObservationText": "AUTO_REFRESHED_ON_TAKEOVER",
+                        }
+                    ),
                 )
+
             page.route("**/v1/browser/sessions/bs-takeover-3/observation", handle_obs3)
             page.click('[data-console-subtab="browser"]')
-            page.wait_for_selector('[data-ws-action="browser_takeover_start"][data-target-id="bs-takeover-3"]', timeout=10000)
+            page.wait_for_selector(
+                '[data-ws-action="browser_takeover_start"][data-target-id="bs-takeover-3"]', timeout=10000
+            )
             page.click('[data-ws-action="browser_takeover_start"][data-target-id="bs-takeover-3"]')
             page.wait_for_function(
                 "() => (document.getElementById('v8-browser-observation-box')?.innerText || '').includes('AUTO_REFRESHED_ON_TAKEOVER')",
@@ -622,17 +717,39 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
             # 3) Campaign A/B fast-switch discards delayed A stream events
             page.route(
                 "**/v1/campaigns",
-                lambda r: r.fulfill(
-                    status=200,
-                    content_type="application/json",
-                    body=json.dumps({"items": [{"id": "camp-a", "name": "Camp A", "state": "ACTIVE"}, {"id": "camp-b", "name": "Camp B", "state": "ACTIVE"}]}),
-                ) if r.request.method == "GET" else r.continue_(),
+                lambda r: (
+                    r.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "items": [
+                                    {"id": "camp-a", "name": "Camp A", "state": "ACTIVE"},
+                                    {"id": "camp-b", "name": "Camp B", "state": "ACTIVE"},
+                                ]
+                            }
+                        ),
+                    )
+                    if r.request.method == "GET"
+                    else r.continue_()
+                ),
             )
+
             def camp_a_sse(route: Any) -> None:
                 time.sleep(0.35)
-                route.fulfill(status=200, content_type="text/event-stream", body='data: {"campaign":"A","event":"STALE_CAMP_A"}\n\n')
+                route.fulfill(
+                    status=200,
+                    content_type="text/event-stream",
+                    body='data: {"campaign":"A","event":"STALE_CAMP_A"}\n\n',
+                )
+
             def camp_b_sse(route: Any) -> None:
-                route.fulfill(status=200, content_type="text/event-stream", body='data: {"campaign":"B","event":"FRESH_CAMP_B"}\n\n')
+                route.fulfill(
+                    status=200,
+                    content_type="text/event-stream",
+                    body='data: {"campaign":"B","event":"FRESH_CAMP_B"}\n\n',
+                )
+
             page.route("**/v1/campaigns/camp-a/events/stream*", camp_a_sse)
             page.route("**/v1/campaigns/camp-b/events/stream*", camp_b_sse)
             page.click('[data-console-subtab="automation"]')
@@ -650,11 +767,13 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
 
             # 4) Pending Outbox preview + ConfirmDialog Tab/Shift+Tab focus trap + background inert + cancel 0-send vs confirm deliver
             dispatch_live_calls: list[dict[str, Any]] = []
+
             def track_dispatch(route: Any) -> None:
                 body = json.loads(route.request.post_data or "{}")
                 if body.get("dryRun") is False:
                     dispatch_live_calls.append(body)
                 route.continue_()
+
             page.route("**/v1/notifications/dispatch", track_dispatch)
 
             page.click('[data-ws-action="notify_dispatch_preview"]')
@@ -677,7 +796,7 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
                 )
 
             # Cancel sends 0 live dispatch calls and removes inert
-            page.click('[data-ws-confirm-cancel]')
+            page.click("[data-ws-confirm-cancel]")
             page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=5000)
             assert len(dispatch_live_calls) == 0
             assert page.evaluate("() => document.getElementById('v8-rail')?.hasAttribute('inert') === false")
@@ -685,7 +804,7 @@ def test_r11_legacy_03_task_sse_refresh_takeover_campaign_switch_outbox_and_focu
             # Re-open and Confirm -> delivers live!
             page.click('[data-ws-action="notify_dispatch_preview"]')
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10000)
-            page.click('[data-ws-confirm-execute]')
+            page.click("[data-ws-confirm-execute]")
             page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=10000)
             page.wait_for_timeout(300)
             assert len(dispatch_live_calls) == 1
@@ -712,7 +831,12 @@ def test_r11_legacy_04_pending_outbox_dispatch_toctou_snapshot_and_cancel_zero_s
     try:
         br = api.post(
             "/v1/notifications/bindings",
-            json={"channel": "webhook", "label": "ToctouHook", "destination": {"url": "https://hooks.example.com/toctou"}, "consentGranted": True},
+            json={
+                "channel": "webhook",
+                "label": "ToctouHook",
+                "destination": {"url": "https://hooks.example.com/toctou"},
+                "consentGranted": True,
+            },
             headers={"X-CSRF-Token": csrf},
         )
         assert br.status_code in (200, 201), br.text
@@ -720,7 +844,13 @@ def test_r11_legacy_04_pending_outbox_dispatch_toctou_snapshot_and_cancel_zero_s
 
         na = api.post(
             "/v1/notifications",
-            json={"bindingId": binding_id, "title": "TOCTOU Item A", "summaryText": "Only A", "dryRun": False, "dispatch": False},
+            json={
+                "bindingId": binding_id,
+                "title": "TOCTOU Item A",
+                "summaryText": "Only A",
+                "dryRun": False,
+                "dispatch": False,
+            },
             headers={"X-CSRF-Token": csrf},
         )
         assert na.status_code in (200, 201), na.text
@@ -733,11 +863,13 @@ def test_r11_legacy_04_pending_outbox_dispatch_toctou_snapshot_and_cancel_zero_s
             page = context.new_page()
 
             live_payloads: list[dict[str, Any]] = []
+
             def track_disp(route: Any) -> None:
                 body = json.loads(route.request.post_data or "{}")
                 if body.get("dryRun") is False:
                     live_payloads.append(body)
                 route.continue_()
+
             page.route("**/v1/notifications/dispatch", track_disp)
 
             _login_in_page(page, base_url, token)
@@ -753,7 +885,13 @@ def test_r11_legacy_04_pending_outbox_dispatch_toctou_snapshot_and_cancel_zero_s
             # Inject [B] into PG15 WHILE ConfirmDialog is open!
             nb = api.post(
                 "/v1/notifications",
-                json={"bindingId": binding_id, "title": "TOCTOU Item B", "summaryText": "Injected B", "dryRun": False, "dispatch": False},
+                json={
+                    "bindingId": binding_id,
+                    "title": "TOCTOU Item B",
+                    "summaryText": "Injected B",
+                    "dryRun": False,
+                    "dispatch": False,
+                },
                 headers={"X-CSRF-Token": csrf},
             )
             assert nb.status_code in (200, 201), nb.text
@@ -761,7 +899,7 @@ def test_r11_legacy_04_pending_outbox_dispatch_toctou_snapshot_and_cancel_zero_s
             assert id_b and id_b != id_a
 
             # Confirm dispatches ONLY snapshotted [A]
-            page.click('[data-ws-confirm-execute]')
+            page.click("[data-ws-confirm-execute]")
             page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=10000)
             page.wait_for_timeout(400)
 
@@ -780,7 +918,7 @@ def test_r11_legacy_04_pending_outbox_dispatch_toctou_snapshot_and_cancel_zero_s
             # Now preview [B] and Cancel -> 0 additional live dispatches, [B] stays QUEUED
             page.click('[data-ws-action="notify_dispatch_preview"]')
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10000)
-            page.click('[data-ws-confirm-cancel]')
+            page.click("[data-ws-confirm-cancel]")
             page.wait_for_function("() => !document.getElementById('v8-workspace-confirm-dialog')", timeout=5000)
             assert len(live_payloads) == 1
             lst2 = api.get("/v1/notifications")
@@ -809,7 +947,12 @@ def test_r11_legacy_05_development_design_picker_and_demo_approval_pg_e2e(
         # Create real Dev Project in PG15
         pr = api.post(
             "/v1/development/projects",
-            json={"name": "Legacy05 WebApp", "repository": "example/legacy05", "defaultBranch": "main", "framework": "web"},
+            json={
+                "name": "Legacy05 WebApp",
+                "repository": "example/legacy05",
+                "defaultBranch": "main",
+                "framework": "web",
+            },
             headers={"X-CSRF-Token": csrf},
         )
         assert pr.status_code in (200, 201), pr.text
@@ -832,7 +975,9 @@ def test_r11_legacy_05_development_design_picker_and_demo_approval_pg_e2e(
                 lambda r: r.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({"items": [{"id": cycle_id, "projectId": proj_id, "state": "DEMO_READY", "title": "Cycle 1"}]}),
+                    body=json.dumps(
+                        {"items": [{"id": cycle_id, "projectId": proj_id, "state": "DEMO_READY", "title": "Cycle 1"}]}
+                    ),
                 ),
             )
             page.route(
@@ -840,32 +985,46 @@ def test_r11_legacy_05_development_design_picker_and_demo_approval_pg_e2e(
                 lambda r: r.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({
-                        "cycle": {"id": cycle_id, "projectId": proj_id, "state": "DEMO_READY"},
-                        "designDecisions": [{
-                            "designRevision": 2,
-                            "selectedCandidateId": selected_cand["id"],
-                            "demoDecision": demo_state["decision"],
-                            "demoSnapshotDigest": digest,
-                            "candidates": [
-                                {"id": "cand-1", "title": "Minimalist Layout", "summary": "Clean 2-column"},
-                                {"id": "cand-2", "title": "Dashboard Pro", "summary": "Dense KPI grid"},
-                                {"id": "cand-3", "title": "Editorial Focus", "summary": "Reader-first"},
+                    body=json.dumps(
+                        {
+                            "cycle": {"id": cycle_id, "projectId": proj_id, "state": "DEMO_READY"},
+                            "designDecisions": [
+                                {
+                                    "designRevision": 2,
+                                    "selectedCandidateId": selected_cand["id"],
+                                    "demoDecision": demo_state["decision"],
+                                    "demoSnapshotDigest": digest,
+                                    "candidates": [
+                                        {"id": "cand-1", "title": "Minimalist Layout", "summary": "Clean 2-column"},
+                                        {"id": "cand-2", "title": "Dashboard Pro", "summary": "Dense KPI grid"},
+                                        {"id": "cand-3", "title": "Editorial Focus", "summary": "Reader-first"},
+                                    ],
+                                }
                             ],
-                        }],
-                    }),
+                        }
+                    ),
                 ),
             )
+
             def handle_design_dec(route: Any) -> None:
                 body = json.loads(route.request.post_data or "{}")
                 design_posts.append(body)
                 selected_cand["id"] = body.get("selectedCandidateId")
-                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "selectedCandidateId": selected_cand["id"]}))
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True, "selectedCandidateId": selected_cand["id"]}),
+                )
+
             def handle_demo_dec(route: Any) -> None:
                 body = json.loads(route.request.post_data or "{}")
                 demo_posts.append(body)
                 demo_state["decision"] = body.get("decision", "APPROVED")
-                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "decision": demo_state["decision"]}))
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True, "decision": demo_state["decision"]}),
+                )
 
             page.route(f"**/v1/development/cycles/{cycle_id}/design-decision", handle_design_dec)
             page.route(f"**/v1/development/cycles/{cycle_id}/demo-decision", handle_demo_dec)
@@ -896,7 +1055,7 @@ def test_r11_legacy_05_development_design_picker_and_demo_approval_pg_e2e(
             # Demo approval via ConfirmDialog
             page.click(f'[data-ws-action="dev_demo_approve_open"][data-target-id="{cycle_id}"]')
             page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10000)
-            page.click('[data-ws-confirm-execute]')
+            page.click("[data-ws-confirm-execute]")
             page.wait_for_function(
                 "() => (document.getElementById('v8-dev-demo-status')?.innerText || '').includes('APPROVED')",
                 timeout=10000,
@@ -929,7 +1088,9 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
         # Create a Space & Channel in PG15 so Right-Panel Threads & Notes have a scope
         sp = api.post("/v1/ui/spaces", json={"name": "Legacy06 Space"}, headers={"X-CSRF-Token": csrf})
         assert sp.status_code in (200, 201), sp.text
-        w_res = api.post("/v1/watches", json={"title": "Legacy06 Watch", "prompt": "Monitor"}, headers={"X-CSRF-Token": csrf})
+        w_res = api.post(
+            "/v1/watches", json={"title": "Legacy06 Watch", "prompt": "Monitor"}, headers={"X-CSRF-Token": csrf}
+        )
         assert w_res.status_code in (200, 201), w_res.text
         watch_id = w_res.json().get("watchId") or w_res.json().get("id") or w_res.json().get("watch", {}).get("id")
 
@@ -948,13 +1109,15 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
             page.wait_for_selector('#v8-root[data-auth-state="authenticated"]', timeout=15000)
             assert page.get_attribute("#v8-root", "data-safe-mode") == "false"
             page.keyboard.press("Control+Alt+Shift+R")
-            page.wait_for_function("() => document.getElementById('v8-root')?.getAttribute('data-safe-mode') === 'true'", timeout=5000)
+            page.wait_for_function(
+                "() => document.getElementById('v8-root')?.getAttribute('data-safe-mode') === 'true'", timeout=5000
+            )
             assert page.get_attribute("#v8-root", "data-theme") == "dark"
 
             # 2) Right-Panel Threads CRUD & Notes CRUD/shareScope on real PG15
-            page.click('.v8-space-btn')
-            page.wait_for_selector('.v8-channel-btn', timeout=10000)
-            page.click('.v8-channel-btn')
+            page.click(".v8-space-btn")
+            page.wait_for_selector(".v8-channel-btn", timeout=10000)
+            page.click(".v8-channel-btn")
             page.click("#btn-open-runs")
             page.wait_for_selector('[data-panel-tab="thread"]', timeout=10000)
             page.click('[data-panel-tab="thread"]')
@@ -967,9 +1130,11 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
             note_posts: list[dict[str, Any]] = []
             page.route(
                 "**/v1/ui/notes",
-                lambda r: (note_posts.append(json.loads(r.request.post_data or "{}")), r.continue_())
-                if r.request.method == "POST"
-                else r.continue_(),
+                lambda r: (
+                    (note_posts.append(json.loads(r.request.post_data or "{}")), r.continue_())
+                    if r.request.method == "POST"
+                    else r.continue_()
+                ),
             )
             page.click('[data-panel-tab="notes"]')
             page.wait_for_selector("#v8-create-note-form", timeout=10000)
@@ -983,12 +1148,15 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
 
             # 3) Activity Center 5-filter + Watch pause/resume + UNKNOWN non-green styling
             watch_ui_status = {"status": "ACTIVE"}
+
             def track_watch_pause(r: Any) -> None:
                 watch_ui_status["status"] = "PAUSED"
                 r.continue_()
+
             def track_watch_resume(r: Any) -> None:
                 watch_ui_status["status"] = "ACTIVE"
                 r.continue_()
+
             page.route(f"**/v1/watches/{watch_id}/pause", track_watch_pause)
             page.route(f"**/v1/watches/{watch_id}/resume", track_watch_resume)
             page.route(
@@ -996,15 +1164,27 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
                 lambda r: r.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({
-                        "items": [
-                            {"id": "act-unk", "kind": "run", "title": "Unknown Effect Run", "status": "WAITING_RECONCILIATION"},
-                            {"id": "act-done", "kind": "completed", "title": "Done Run", "status": "COMPLETED"},
-                            {"id": "act-ap", "kind": "approval", "title": "Pending Approval", "status": "PENDING"},
-                            {"id": watch_id, "kind": "watch", "title": "Legacy06 Watch", "status": watch_ui_status["status"]},
-                        ],
-                        "badges": {"runningRuns": 1, "pendingApprovals": 1, "activeWatches": 1},
-                    }),
+                    body=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": "act-unk",
+                                    "kind": "run",
+                                    "title": "Unknown Effect Run",
+                                    "status": "WAITING_RECONCILIATION",
+                                },
+                                {"id": "act-done", "kind": "completed", "title": "Done Run", "status": "COMPLETED"},
+                                {"id": "act-ap", "kind": "approval", "title": "Pending Approval", "status": "PENDING"},
+                                {
+                                    "id": watch_id,
+                                    "kind": "watch",
+                                    "title": "Legacy06 Watch",
+                                    "status": watch_ui_status["status"],
+                                },
+                            ],
+                            "badges": {"runningRuns": 1, "pendingApprovals": 1, "activeWatches": 1},
+                        }
+                    ),
                 ),
             )
             page.click("#btn-nav-activity")
@@ -1035,22 +1215,26 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
                 lambda r: r.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps({
-                        "id": "task-ntlint-06",
-                        "state": "WAITING_APPROVAL",
-                        "approvals": [{
-                            "id": ap_id,
-                            "tool": "ntlint.scan",
-                            "summary": "ntlint Scan Unavailable",
-                            "decision": "PENDING",
-                            "requestSha256": "2" * 64,
-                            "recordVersion": 1,
-                            "goalRevision": 1,
-                            "expired": False,
-                            "actionAvailable": False,
-                            "disclosure": {"rule": "typesafe-systemone", "file": "TrustedApprovalDialog.tsx"},
-                        }],
-                    }),
+                    body=json.dumps(
+                        {
+                            "id": "task-ntlint-06",
+                            "state": "WAITING_APPROVAL",
+                            "approvals": [
+                                {
+                                    "id": ap_id,
+                                    "tool": "ntlint.scan",
+                                    "summary": "ntlint Scan Unavailable",
+                                    "decision": "PENDING",
+                                    "requestSha256": "2" * 64,
+                                    "recordVersion": 1,
+                                    "goalRevision": 1,
+                                    "expired": False,
+                                    "actionAvailable": False,
+                                    "disclosure": {"rule": "typesafe-systemone", "file": "TrustedApprovalDialog.tsx"},
+                                }
+                            ],
+                        }
+                    ),
                 ),
             )
             # Trigger loading task approvals into Runs & Approvals panel via reconcile or task fetch
@@ -1062,11 +1246,17 @@ def test_r11_legacy_06_core_shell_activity_approval_right_panel_and_safemode_pg_
             )
             page.route(
                 "**/v1/tasks",
-                lambda r: r.fulfill(
-                    status=200,
-                    content_type="application/json",
-                    body=json.dumps({"items": [{"id": "task-ntlint-06", "goal": "ntlint scan", "state": "WAITING_APPROVAL"}]}),
-                ) if r.request.method == "GET" else r.continue_(),
+                lambda r: (
+                    r.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {"items": [{"id": "task-ntlint-06", "goal": "ntlint scan", "state": "WAITING_APPROVAL"}]}
+                        ),
+                    )
+                    if r.request.method == "GET"
+                    else r.continue_()
+                ),
             )
             page.click("#btn-nav-workspace")
             page.click('[data-workspace-tab="console"]')
@@ -1142,22 +1332,30 @@ def test_r11_legacy_07_ui2b_flyout_chat_crud_drafts_branch_proposal_and_theme_pg
 
             # Pin Beta Chat
             page.click(f'[data-chat-action="toggle_pin"][data-target-chat-id="{chat2_id}"]')
-            page.wait_for_selector(f'.v8-history-row[data-history-chat-id="{chat2_id}"][data-pinned="true"]', timeout=10000)
+            page.wait_for_selector(
+                f'.v8-history-row[data-history-chat-id="{chat2_id}"][data-pinned="true"]', timeout=10000
+            )
 
             # Rename Beta Chat
             page.click(f'[data-chat-action="rename_open"][data-target-chat-id="{chat2_id}"]')
-            page.fill(f'#v8-chat-rename-input-{chat2_id}', "Beta Renamed")
+            page.fill(f"#v8-chat-rename-input-{chat2_id}", "Beta Renamed")
             page.click(f'[data-chat-rename-form="{chat2_id}"] button[type="submit"]')
-            page.wait_for_function("() => document.getElementById('v8-history-list').innerText.includes('Beta Renamed')", timeout=10000)
+            page.wait_for_function(
+                "() => document.getElementById('v8-history-list').innerText.includes('Beta Renamed')", timeout=10000
+            )
 
             # Archive Beta Renamed -> toggle Archived view -> Delete Beta Renamed
             page.click(f'[data-chat-action="toggle_archive"][data-target-chat-id="{chat2_id}"]')
-            page.wait_for_function(f"() => !document.querySelector('[data-history-chat-id=\"{chat2_id}\"]')", timeout=10000)
+            page.wait_for_function(
+                f"() => !document.querySelector('[data-history-chat-id=\"{chat2_id}\"]')", timeout=10000
+            )
             page.click("#btn-flyout-archived")
             page.wait_for_selector(f'[data-history-chat-id="{chat2_id}"]', timeout=10000)
             page.click(f'[data-chat-action="delete_open"][data-target-chat-id="{chat2_id}"]')
             page.click(f'[data-chat-action="delete_confirm"][data-target-chat-id="{chat2_id}"]')
-            page.wait_for_function(f"() => !document.querySelector('[data-history-chat-id=\"{chat2_id}\"]')", timeout=10000)
+            page.wait_for_function(
+                f"() => !document.querySelector('[data-history-chat-id=\"{chat2_id}\"]')", timeout=10000
+            )
             page.click("#btn-flyout-archived")
 
             # 3) Per-target unsent draft preservation across chat / Space switches
@@ -1175,7 +1373,9 @@ def test_r11_legacy_07_ui2b_flyout_chat_crud_drafts_branch_proposal_and_theme_pg
             page.click("#btn-home")
             page.wait_for_selector(f'.v8-history-item[data-chat-id="{chat1_id}"]', timeout=5000)
             page.click(f'.v8-history-item[data-chat-id="{chat1_id}"]')
-            page.wait_for_function("() => document.getElementById('v8-input').value === 'Unsent draft for Alpha'", timeout=5000)
+            page.wait_for_function(
+                "() => document.getElementById('v8-input').value === 'Unsent draft for Alpha'", timeout=5000
+            )
 
             # 4) Message branch-to-thread & Space proposal accept UI
             page.wait_for_selector("[data-branch-msg-id]", timeout=10000)
@@ -1245,9 +1445,9 @@ def test_r11_legacy_08_wave4_mobile_viewports_touch_targets_ime_and_focus_visibl
             msg_posts: list[str] = []
             page.route(
                 "**/v1/ui/channels/*/messages",
-                lambda r: (msg_posts.append(r.request.url), r.continue_())
-                if r.request.method == "POST"
-                else r.continue_(),
+                lambda r: (
+                    (msg_posts.append(r.request.url), r.continue_()) if r.request.method == "POST" else r.continue_()
+                ),
             )
             cdp = context.new_cdp_session(page)
             page.click("#v8-input")
@@ -1258,10 +1458,14 @@ def test_r11_legacy_08_wave4_mobile_viewports_touch_targets_ime_and_focus_visibl
 
             # 4) :focus-visible >=2px keyboard outline verification
             page.set_viewport_size({"width": 1280, "height": 800})
-            page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); document.body.focus(); }")
+            page.evaluate(
+                "() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); document.body.focus(); }"
+            )
             for _ in range(6):
                 page.keyboard.press("Tab")
-                if page.evaluate("() => document.activeElement && document.activeElement.matches(':focus-visible') && ['BUTTON','INPUT','TEXTAREA','A','SELECT'].includes(document.activeElement.tagName)"):
+                if page.evaluate(
+                    "() => document.activeElement && document.activeElement.matches(':focus-visible') && ['BUTTON','INPUT','TEXTAREA','A','SELECT'].includes(document.activeElement.tagName)"
+                ):
                     break
             outline_info = page.evaluate("""() => {
                 const el = document.activeElement;
@@ -1302,7 +1506,7 @@ def test_r11_legacy_09_wave4_console_503_idempotency_safemarkdown_and_deeplink_p
         xss_md = (
             "Hello **safe** "
             "<script>window.__xss_fired=1</script>"
-            "<img src=x onerror=\"window.__xss_fired=2\">"
+            '<img src=x onerror="window.__xss_fired=2">'
             "[SafeLink](https://example.com/docs) "
             "[EvilLink](javascript:alert(1))"
         )
@@ -1324,7 +1528,9 @@ def test_r11_legacy_09_wave4_console_503_idempotency_safemarkdown_and_deeplink_p
             assert page.evaluate("() => typeof window.__xss_fired === 'undefined'")
             assert page.locator(".v8-md script").count() == 0
             assert page.locator('.v8-md a[href^="javascript:"]').count() == 0
-            assert page.get_attribute('.v8-md a[href="https://example.com/docs"]', "rel") == "noopener noreferrer nofollow"
+            assert (
+                page.get_attribute('.v8-md a[href="https://example.com/docs"]', "rel") == "noopener noreferrer nofollow"
+            )
 
             # 2) Console Task submit HTTP 503 form preservation + retry with identical Idempotency-Key
             page.click("#btn-nav-workspace")
@@ -1333,12 +1539,17 @@ def test_r11_legacy_09_wave4_console_503_idempotency_safemarkdown_and_deeplink_p
 
             idem_keys: list[str] = []
             first_503 = {"done": False}
+
             def intercept_task_post(route: Any) -> None:
                 if route.request.method == "POST":
                     idem_keys.append(route.request.headers.get("idempotency-key", ""))
                     if not first_503["done"]:
                         first_503["done"] = True
-                        route.fulfill(status=503, content_type="application/json", body='{"detail":"service temporarily unavailable"}')
+                        route.fulfill(
+                            status=503,
+                            content_type="application/json",
+                            body='{"detail":"service temporarily unavailable"}',
+                        )
                         return
                 route.continue_()
 
