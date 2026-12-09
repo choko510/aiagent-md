@@ -702,6 +702,30 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 revocation_epoch: sc.revocation_epoch,
             };
 
+            let base_op_id = logical_op_id
+                .rsplit_once(":attempt=")
+                .map_or(logical_op_id.as_str(), |(base, _)| base);
+            if let Some(existing) = state.idempotency.find_unresolved_for_base(base_op_id)
+                && existing.logical_op_id != logical_op_id
+            {
+                let message = match existing.outcome {
+                    crate::idempotency::OperationOutcome::Pending => format!(
+                        "operation '{}' is already in flight (key {})",
+                        existing.logical_op_id, existing.idempotency_key
+                    ),
+                    crate::idempotency::OperationOutcome::ProtocolErrorAfterPossibleCommit {
+                        http_status,
+                        ..
+                    } => format!(
+                        "operation '{}' encountered HTTP {} after possible commit; reconciliation required (key {})",
+                        existing.logical_op_id, http_status, existing.idempotency_key
+                    ),
+                    _ => "message delivery status is UNKNOWN; reconciliation required before retry"
+                        .to_owned(),
+                };
+                return vec![Effect::EmitNotice { message }];
+            }
+
             let payload = format!(
                 "{}|{}|{}",
                 content,

@@ -56,8 +56,8 @@
 ## 4. 最終検証結果サマリ
 
 - **Rust Clippy (`--workspace --all-targets --locked -- -D warnings` & `wasm32-unknown-unknown`)**: PASS (0 warnings)
-- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **276 passed, 0 failed, 0 ignored**
-- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,747,464` B / gzip `660,973` B / SHA-256 `9d5f81a588b6ae2b33237d1cde30ac1c78213a29a3db8168506e6fe15ec988ca`
+- **Rust Workspace Tests (`cargo test --workspace --locked`)**: **277 passed, 0 failed, 0 ignored**
+- **WASM 成果物 (`client_app_web_bg.wasm`)**: raw `2,752,585` B / gzip `662,113` B / SHA-256 `01fd576faac5ba41fa9a203dbe38a54c71c55f406a4aa408c4cb2c7c75069e0f`
 - **Cross-Language API Contract + Idempotency Lock + Product Parity + 9 Legacy Regression PG15 Real Chromium E2E**: **21 passed, 0 failed, 0 skipped**（CI fail-closed 下限 `min_tests = 20`）
 - **Zero-React 監査 (`audit/cross-contract/check_no_react_product.py`)**: PASS
 - **60 分最終 Soak**: `SKIPPED_BY_USER_REQUEST`
