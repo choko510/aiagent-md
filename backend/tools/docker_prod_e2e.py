@@ -2009,19 +2009,26 @@ class ProdComposeE2EHarness:
             deploymentGeneration=1,
             attestationGeneration=4,
         )
-        t_drift = time.monotonic()
-        drift_res = ops.check_docker_attestation_drift(
-            drift_paths,
-            state=drift_state,
-            project=self.project,
-            docker_context="default",
-            expected_deployment_identity=f"e2e-{self.project}",
-            target=att_dir_iso,
-            docker_bin=self.docker_bin,
-            runner=self._attestation_runner,
-            env=self._compose_env(),
-        )
-        drift_elapsed_ms = round((time.monotonic() - t_drift) * 1000.0, 2)
+        drift_vk_file = self.workdir / ".e2e-verify-key.pub"
+        drift_vk_file.write_bytes(verify_key)
+        os.chmod(drift_vk_file, 0o600)
+        try:
+            drift_env = {**self._compose_env(), "AIAGENT_ATTESTATION_VERIFY_KEY_FILE": str(drift_vk_file)}
+            t_drift = time.monotonic()
+            drift_res = ops.check_docker_attestation_drift(
+                drift_paths,
+                state=drift_state,
+                project=self.project,
+                docker_context="default",
+                expected_deployment_identity=f"e2e-{self.project}",
+                target=att_dir_iso,
+                docker_bin=self.docker_bin,
+                runner=self._attestation_runner,
+                env=drift_env,
+            )
+            drift_elapsed_ms = round((time.monotonic() - t_drift) * 1000.0, 2)
+        finally:
+            drift_vk_file.unlink(missing_ok=True)
         if drift_res.get("ok") is not True or drift_res.get("driftDetected") is not False:
             raise RuntimeError(f"post-recovery drift check failed: {drift_res}")
 
