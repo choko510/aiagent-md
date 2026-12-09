@@ -1,8 +1,8 @@
-"""Universal Platform Doctor for Docker-first Self-Hosting (D4-B, PLAT-05).
+"""Universal Platform Doctor for Docker-first Self-Hosting (D4-B, PLAT-05, R2-07).
 
 Evaluates host OS, architecture, RAM, disk, Docker Engine, Compose v2, active Docker Context,
-Linux container mode, cgroup v2, Landlock, seccomp, namespaces, ports, secret permissions,
-DNS, clock, WSL2, and Rootless Docker compatibility.
+DOCKER_HOST vs DOCKER_CONTEXT conflicts, Linux container mode, cgroup v2, Landlock, seccomp,
+namespaces, ports, secret permissions, DNS, clock, WSL2, and Rootless Docker compatibility.
 
 Classifies each check and the overall platform into:
 - SUPPORTED
@@ -17,6 +17,7 @@ Read-only diagnostic tool: NEVER modifies host settings or weakens security cons
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import socket
@@ -139,9 +140,12 @@ def run_platform_doctor(
     port: int = 8080,
     min_disk_gib: float = 4.0,
     docker_bin: str | None = None,
+    docker_context: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run all Platform Doctor checks and return a secret-free structured report."""
     checks: list[DiagnosticCheck] = []
+    eff_env = env if env is not None else dict(os.environ)
     sys_name = platform.system()
     arch = platform.machine().lower()
     is_wsl2 = _detect_wsl2()
@@ -212,8 +216,22 @@ def run_platform_doctor(
     else:
         checks.append(DiagnosticCheck("disk_space", "SUPPORTED", f"{free_gib:.2f} GiB free"))
 
-    # 4. Docker Engine, Compose v2, Context, Linux Container Mode, Rootless
+    # 4. Docker Engine, Compose v2, Context, DOCKER_HOST conflict, Linux Container Mode, Rootless
+    eff_ctx = (docker_context or eff_env.get("AIAGENT_DOCKER_CONTEXT") or eff_env.get("DOCKER_CONTEXT") or "").strip()
+    docker_host = eff_env.get("DOCKER_HOST", "").strip()
+    has_ctx_conflict = bool(docker_host and eff_ctx and eff_ctx != "default")
+
     exe = docker_bin or shutil.which("docker")
+    if has_ctx_conflict:
+        checks.append(
+            DiagnosticCheck(
+                "docker_context",
+                "BLOCKED_BY_ENVIRONMENT",
+                f"DOCKER_HOST is set alongside non-default DOCKER_CONTEXT ({eff_ctx!r})",
+                "Unset DOCKER_HOST or DOCKER_CONTEXT so Docker CLI targets a single unambiguous engine",
+            )
+        )
+
     if not exe:
         checks.append(
             DiagnosticCheck(
@@ -224,10 +242,12 @@ def run_platform_doctor(
             )
         )
         checks.append(DiagnosticCheck("docker_compose", "NOT_VERIFIED", "docker CLI unavailable"))
-        checks.append(DiagnosticCheck("docker_context", "NOT_VERIFIED", "docker CLI unavailable"))
+        if not has_ctx_conflict:
+            checks.append(DiagnosticCheck("docker_context", "NOT_VERIFIED", "docker CLI unavailable"))
         checks.append(DiagnosticCheck("rootless_docker", "NOT_VERIFIED", "docker CLI unavailable"))
     else:
-        rc, out, err = _run_quick([exe, "info", "--format", "{{json .}}"])
+        ctx_prefix = [exe, "--context", eff_ctx] if (eff_ctx and eff_ctx != "default") else [exe]
+        rc, out, err = _run_quick([*ctx_prefix, "info", "--format", "{{json .}}"])
         if rc != 0:
             checks.append(
                 DiagnosticCheck(
@@ -238,7 +258,8 @@ def run_platform_doctor(
                 )
             )
             checks.append(DiagnosticCheck("docker_compose", "NOT_VERIFIED", "Docker daemon unreachable"))
-            checks.append(DiagnosticCheck("docker_context", "NOT_VERIFIED", "Docker daemon unreachable"))
+            if not has_ctx_conflict:
+                checks.append(DiagnosticCheck("docker_context", "NOT_VERIFIED", "Docker daemon unreachable"))
             checks.append(DiagnosticCheck("rootless_docker", "NOT_VERIFIED", "Docker daemon unreachable"))
         else:
             info = {}
@@ -279,7 +300,7 @@ def run_platform_doctor(
                 checks.append(DiagnosticCheck("rootless_docker", "SUPPORTED", "Rootful Docker daemon detected"))
 
             # Compose v2
-            c_rc, c_out, c_err = _run_quick([exe, "compose", "version", "--short"])
+            c_rc, c_out, c_err = _run_quick([*ctx_prefix, "compose", "version", "--short"])
             if c_rc == 0 and c_out:
                 checks.append(DiagnosticCheck("docker_compose", "SUPPORTED", f"Docker Compose v{c_out.lstrip('v')}"))
             else:
@@ -293,14 +314,15 @@ def run_platform_doctor(
                 )
 
             # Active context
-            ctx_rc, ctx_out, _ = _run_quick([exe, "context", "show"])
-            checks.append(
-                DiagnosticCheck(
-                    "docker_context",
-                    "SUPPORTED" if ctx_rc == 0 else "NOT_VERIFIED",
-                    f"active context: {ctx_out or 'unknown'}",
+            if not has_ctx_conflict:
+                ctx_rc, ctx_out, _ = _run_quick([*ctx_prefix, "context", "show"])
+                checks.append(
+                    DiagnosticCheck(
+                        "docker_context",
+                        "SUPPORTED" if ctx_rc == 0 else "NOT_VERIFIED",
+                        f"active context: {ctx_out or eff_ctx or 'unknown'}",
+                    )
                 )
-            )
 
     # 5. Kernel features: cgroup v2, Landlock, seccomp
     cg = _detect_cgroup_version()
@@ -349,7 +371,7 @@ def run_platform_doctor(
                     "secret_permissions",
                     "BLOCKED_BY_ENVIRONMENT",
                     f"World-accessible secret files found ({len(world_readable)} files)",
-                    "Run `chmod 0440 deploy/compose/secrets/*` (Linux) so secrets are not world-readable",
+                    "Run `chmod 0600 deploy/compose/secrets/*` (non-root) or `chmod 0440` (root:10001) so secrets are not world-readable",
                 )
             )
         else:

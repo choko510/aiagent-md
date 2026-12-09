@@ -1,12 +1,14 @@
 <#
 .SYNOPSIS
-  Docker-first Cold Bootstrap & Lifecycle Helper for Windows 11 + WSL2 / Docker Desktop (D4-C, D5-A, R1-03, R1-08).
+  Docker-first Cold Bootstrap & Lifecycle Helper for Windows 11 + WSL2 / Docker Desktop (D4-C, D5-A, R1-03, R1-08, R2-05, R2-07).
 .DESCRIPTION
-  Verifies WSL2, detects Docker Desktop vs WSL2 Docker Engine, displays the active Docker Context
-  to prevent accidental multi-daemon deployments, verifies Linux Container Mode, persists
-  deployment configuration in `deploy/compose/.aiagent-deploy.json`, and runs the non-circular
-  Cold Bootstrap & operator lifecycle (`doctor`, `bootstrap`, `install`, `start`, `stop`,
-  `restart`, `status`, `logs`, `update`, `backup`, `restore`) without weakening security.
+  Verifies WSL2, detects Docker Desktop vs WSL2 Docker Engine, displays and enforces the active
+  Docker Context (rejecting DOCKER_HOST vs DOCKER_CONTEXT conflicts), verifies Linux Container Mode,
+  safely quotes paths with spaces or non-ASCII/Japanese characters, locks down secret file ACLs so
+  secrets are never world-readable, persists deployment configuration in
+  `deploy/compose/.aiagent-deploy.json`, and runs the non-circular Cold Bootstrap & operator
+  lifecycle (`doctor`, `bootstrap`, `install`, `start`, `stop`, `restart`, `status`, `logs`,
+  `update`, `backup`, `restore`, `attest-renew`, `renew-schedule`) with strict non-zero exit codes.
 .EXAMPLE
   .\deploy\scripts\install.ps1 -Action doctor
   .\deploy\scripts\install.ps1 -Action install -Profile standard-4g -Port 8080
@@ -14,13 +16,13 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("doctor", "bootstrap", "install", "start", "stop", "restart", "status", "logs", "update", "backup", "restore")]
+    [ValidateSet("doctor", "bootstrap", "install", "start", "stop", "restart", "status", "logs", "update", "backup", "restore", "attest-renew", "renew-schedule")]
     [string]$Action = "doctor",
 
-    [ValidateSet("core-2g", "standard-4g", "expanded-8g")]
+    [ValidateSet("", "core-2g", "standard-4g", "expanded-8g")]
     [string]$Profile = "",
 
-    [ValidateSet("docker", "kvm")]
+    [ValidateSet("", "docker", "kvm")]
     [string]$Mode = "",
 
     [string]$Project = "",
@@ -34,173 +36,319 @@ param(
     [string]$BackupFile = ""
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$ComposeDir = Join-Path $RepoRoot "deploy\compose"
-$StateFile = Join-Path $ComposeDir ".aiagent-deploy.json"
 
-# Load persisted deployment state so lifecycle commands never drift from production/profile
-$SavedState = $null
-if (Test-Path $StateFile) {
-    try {
-        $SavedState = Get-Content -Path $StateFile -Raw -Encoding utf8 | ConvertFrom-Json
-    } catch {
-        Write-Warning "[aiagent-win] Could not parse $StateFile; using explicit/default parameters."
+# Ensure UTF-8 I/O so paths containing Japanese or other non-ASCII characters are handled safely
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # Non-interactive hosts without console handles may not allow setting Console.OutputEncoding
+}
+
+function Invoke-ExternalChecked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$FailureMessage = "Command failed"
+    )
+    & $FilePath @Arguments
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) {
+        throw "$FailureMessage (exit code $rc)"
     }
 }
 
-$EffProfile = if ($Profile) { $Profile } elseif ($SavedState -and $SavedState.resourceProfile) { $SavedState.resourceProfile } else { "standard-4g" }
-$EffMode = if ($Mode) { $Mode } elseif ($SavedState -and $SavedState.deploymentMode) { $SavedState.deploymentMode } else { "docker" }
-$EffProject = if ($Project) { $Project } elseif ($SavedState -and $SavedState.composeProject) { $SavedState.composeProject } else { "aiagent" }
-$EffContext = if ($DockerContext) { $DockerContext } elseif ($SavedState -and $SavedState.dockerContext) { $SavedState.dockerContext } else { "" }
-$EffImagePrefix = if ($ImagePrefix) { $ImagePrefix } elseif ($SavedState -and $SavedState.imagePrefix) { $SavedState.imagePrefix } else { "aiagent" }
-$EffTag = if ($Tag) { $Tag } elseif ($SavedState -and $SavedState.imageTag) { $SavedState.imageTag } else { "dev" }
-$EffPort = if ($Port -gt 0) { $Port } elseif ($SavedState -and $SavedState.port) { [int]$SavedState.port } else { 8080 }
-
-$ComposeBase = Join-Path $ComposeDir "compose.yaml"
-$OverlayName = if ($EffMode -eq "kvm") { "compose.kvm-legacy.yaml" } else { "compose.$EffProfile.yaml" }
-$ComposeOverlay = Join-Path $ComposeDir $OverlayName
-
-function Assert-DockerLinuxMode {
-    $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
-    if (-not $dockerCmd) {
-        throw "docker CLI not found in PATH. Install Docker Desktop (Linux Containers) or Docker Engine inside WSL2."
+function Assert-SafeIdentifier {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Pattern
+    )
+    if ($Value -match '\.\.' -or $Value -match '[/\\]' -or ($Value -notmatch $Pattern)) {
+        throw "Invalid $Name '$Value': contains disallowed characters or path traversal."
     }
-
-    $ctxArgs = @()
-    if ($EffContext -and $EffContext -ne "default") {
-        $ctxArgs = @("--context", $EffContext)
-    }
-
-    $activeCtx = (& docker @ctxArgs context show).Trim()
-    Write-Host "[aiagent-win] Active Docker Context: $activeCtx"
-
-    $osType = (& docker @ctxArgs info --format "{{.OSType}}").Trim().ToLower()
-    if ($osType -ne "linux") {
-        throw "Docker is running in '$osType' container mode. Switch Docker Desktop to Linux Containers mode."
-    }
-
-    $composeVer = (& docker @ctxArgs compose version --short).Trim()
-    Write-Host "[aiagent-win] Docker Compose: $composeVer (OSType=$osType)"
-
-    $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
-    if ($wslCmd) {
-        Write-Host "[aiagent-win] WSL2 CLI detected."
-    } else {
-        Write-Warning "[aiagent-win] WSL2 CLI not found; ensure Docker Desktop Linux VM is healthy."
-    }
-    return @{ CtxArgs = $ctxArgs; ActiveContext = $activeCtx }
 }
 
-function Invoke-AiagentOps {
-    param([string[]]$OpsArgs)
-    $opsScript = Join-Path $PSScriptRoot "aiagent-ops.py"
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
-    if (-not $pyCmd) {
-        throw "Python 3 is required to run aiagent-ops Cold Bootstrap and attestation verification."
+function Protect-SecretsDirectoryAcl {
+    param([Parameter(Mandatory = $true)][string]$SecretsPath)
+    if (-not (Test-Path -LiteralPath $SecretsPath -PathType Container)) {
+        return
     }
-    & $pyCmd.Source $opsScript @OpsArgs
+    $icacls = Get-Command icacls.exe -ErrorAction SilentlyContinue
+    if (-not $icacls) {
+        Write-Warning "[aiagent-win] icacls.exe not found; verify NTFS permissions on '$SecretsPath' manually so secrets are not world-readable."
+        return
+    }
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if (-not $currentUser) {
+        $currentUser = "$($env:USERDOMAIN)\$($env:USERNAME)"
+    }
+    # Remove inherited Users/Everyone ACLs and grant full control exclusively to current user + SYSTEM
+    & $icacls.Source "$SecretsPath" /inheritance:r /grant:r "${currentUser}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "aiagent-ops failed with exit code $LASTEXITCODE"
+        throw "Failed to restrict NTFS ACLs on secrets directory '$SecretsPath' (icacls exit code $LASTEXITCODE)."
     }
 }
 
-$dockerInfo = Assert-DockerLinuxMode
-$ctxArgs = $dockerInfo.CtxArgs
-$activeCtx = $dockerInfo.ActiveContext
-
-if ($Action -eq "doctor") {
-    Write-Host "[aiagent-win] Checking localhost:$EffPort availability..."
-    $conn = Test-NetConnection -ComputerName 127.0.0.1 -Port $EffPort -WarningAction SilentlyContinue
-    if ($conn.TcpTestSucceeded) {
-        Write-Warning "[aiagent-win] Port $EffPort is currently in use."
-    } else {
-        Write-Host "[aiagent-win] Port $EffPort is available."
+function Resolve-WslPath {
+    param([Parameter(Mandatory = $true)][string]$WindowsPath)
+    $wslPath = (& wsl wslpath -a -- "$WindowsPath" 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $wslPath) {
+        throw "Failed to translate Windows path '$WindowsPath' for WSL."
     }
-    Write-Host "[aiagent-win] Validating compose files ($OverlayName)..."
-    & docker @ctxArgs compose -p $EffProject -f $ComposeBase -f $ComposeOverlay config --quiet
-    Write-Host "[aiagent-win] Platform check passed (SUPPORTED_WITH_LIMITATIONS: WSL2/Docker Desktop lacks native Linux host nftables; relies on Docker internal networks + Sentinel)."
-    exit 0
+    return ($wslPath | Select-Object -First 1).Trim()
 }
 
-$env:AIAGENT_PORT = "$EffPort"
-$env:AIAGENT_IMAGE_PREFIX = "$EffImagePrefix"
-$env:TAG = "$EffTag"
-$env:AIAGENT_DEPLOYMENT_MODE = "$EffMode"
-$env:AIAGENT_RESOURCE_PROFILE = "$EffProfile"
-$composeArgs = @("compose", "-p", $EffProject, "-f", $ComposeBase, "-f", $ComposeOverlay)
+try {
+    $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
+    $ComposeDir = Join-Path $RepoRoot "deploy\compose"
+    $StateFile = Join-Path $ComposeDir ".aiagent-deploy.json"
 
-switch ($Action) {
-    { $_ -in @("install", "bootstrap") } {
-        $secretsDir = Join-Path $ComposeDir "secrets"
-        $isoPath = Join-Path $ComposeDir "isolation.json"
-        if (Test-Path $isoPath -PathType Container) {
-            throw "$isoPath is a directory. Remove it before running install."
+    # Load persisted deployment state so lifecycle commands never drift from production/profile
+    $SavedState = $null
+    if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
+        try {
+            $SavedState = Get-Content -LiteralPath $StateFile -Raw -Encoding utf8 | ConvertFrom-Json
+        } catch {
+            throw "[aiagent-win] Corrupted deployment state file '$StateFile': $($_.Exception.Message)"
+        }
+    }
+
+    # Precedence: explicit CLI args > saved .aiagent-deploy.json > environment variables > defaults
+    $EffProfile = if ($Profile) { $Profile } elseif ($SavedState -and $SavedState.resourceProfile) { "$($SavedState.resourceProfile)" } elseif ($env:AIAGENT_RESOURCE_PROFILE) { $env:AIAGENT_RESOURCE_PROFILE } else { "standard-4g" }
+    $EffMode = if ($Mode) { $Mode } elseif ($SavedState -and $SavedState.deploymentMode) { "$($SavedState.deploymentMode)" } elseif ($env:AIAGENT_DEPLOYMENT_MODE) { $env:AIAGENT_DEPLOYMENT_MODE } else { "docker" }
+    $EffProject = if ($Project) { $Project } elseif ($SavedState -and $SavedState.composeProject) { "$($SavedState.composeProject)" } elseif ($env:AIAGENT_COMPOSE_PROJECT) { $env:AIAGENT_COMPOSE_PROJECT } else { "aiagent" }
+    $EffContext = if ($DockerContext) { $DockerContext } elseif ($SavedState -and $SavedState.dockerContext) { "$($SavedState.dockerContext)" } elseif ($env:AIAGENT_DOCKER_CONTEXT) { $env:AIAGENT_DOCKER_CONTEXT } elseif ($env:DOCKER_CONTEXT) { $env:DOCKER_CONTEXT } else { "" }
+    $EffImagePrefix = if ($ImagePrefix) { $ImagePrefix } elseif ($SavedState -and $SavedState.imagePrefix) { "$($SavedState.imagePrefix)" } elseif ($env:AIAGENT_IMAGE_PREFIX) { $env:AIAGENT_IMAGE_PREFIX } else { "aiagent" }
+    $EffTag = if ($Tag) { $Tag } elseif ($SavedState -and $SavedState.imageTag) { "$($SavedState.imageTag)" } elseif ($env:TAG) { $env:TAG } else { "dev" }
+    $EffPort = if ($Port -gt 0) { $Port } elseif ($SavedState -and $SavedState.port) { [int]$SavedState.port } elseif ($env:AIAGENT_PORT) { [int]$env:AIAGENT_PORT } else { 8080 }
+
+    Assert-SafeIdentifier -Name "Project" -Value $EffProject -Pattern '^[a-z0-9][a-z0-9_-]{0,62}$'
+    if ($EffContext) {
+        Assert-SafeIdentifier -Name "DockerContext" -Value $EffContext -Pattern '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$'
+    }
+    if ($EffPort -lt 1 -or $EffPort -gt 65535) {
+        throw "Invalid Port '$EffPort': must be between 1 and 65535."
+    }
+
+    # Refuse DOCKER_HOST vs DOCKER_CONTEXT conflict
+    if ($env:DOCKER_HOST -and $EffContext -and $EffContext -ne "default") {
+        throw "DOCKER_HOST ('$($env:DOCKER_HOST)') and DOCKER_CONTEXT ('$EffContext') are both set. Unset one to avoid targeting the wrong Docker Engine."
+    }
+
+    $ComposeBase = Join-Path $ComposeDir "compose.yaml"
+    $OverlayName = if ($EffMode -eq "kvm") { "compose.kvm-legacy.yaml" } else { "compose.$EffProfile.yaml" }
+    $ComposeOverlay = Join-Path $ComposeDir $OverlayName
+
+    function Assert-DockerLinuxMode {
+        $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+        if (-not $dockerCmd) {
+            throw "docker CLI not found in PATH. Install Docker Desktop (Linux Containers) or Docker Engine inside WSL2."
         }
 
-        if (-not $DryRun) {
-            Write-Host "[aiagent-win] Ensuring secrets via upgrade-safe gen-secrets.sh (existing secrets preserved)..."
-            if (Get-Command bash -ErrorAction SilentlyContinue) {
-                & bash (Join-Path $PSScriptRoot "gen-secrets.sh")
-            } elseif (Get-Command wsl -ErrorAction SilentlyContinue) {
-                & wsl sh "deploy/scripts/gen-secrets.sh"
+        $ctxArgs = @()
+        if ($EffContext -and $EffContext -ne "default") {
+            $ctxArgs = @("--context", $EffContext)
+        }
+
+        $activeCtxRaw = (& $dockerCmd.Source @ctxArgs context show 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to query active Docker context: $activeCtxRaw"
+        }
+        $activeCtx = ($activeCtxRaw | Select-Object -First 1).ToString().Trim()
+        Write-Host "[aiagent-win] Active Docker Context: $activeCtx"
+
+        $osTypeRaw = (& $dockerCmd.Source @ctxArgs info --format "{{.OSType}}" 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Docker daemon is unreachable for context '$activeCtx': $osTypeRaw"
+        }
+        $osType = ($osTypeRaw | Select-Object -First 1).ToString().Trim().ToLower()
+        if ($osType -ne "linux") {
+            throw "Docker is running in '$osType' container mode. Switch Docker Desktop to Linux Containers mode."
+        }
+
+        $composeVerRaw = (& $dockerCmd.Source @ctxArgs compose version --short 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Docker Compose v2 plugin is unavailable: $composeVerRaw"
+        }
+        $composeVer = ($composeVerRaw | Select-Object -First 1).ToString().Trim()
+        Write-Host "[aiagent-win] Docker Compose: $composeVer (OSType=$osType)"
+
+        $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
+        if ($wslCmd) {
+            & $wslCmd.Source --status *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "[aiagent-win] WSL2 runtime detected and healthy."
             } else {
-                throw "Neither bash nor wsl found to run gen-secrets.sh."
+                Write-Warning "[aiagent-win] WSL2 CLI found but 'wsl --status' returned exit code $LASTEXITCODE; verify Docker Desktop WSL2 backend."
             }
         } else {
-            Write-Host "[aiagent-win] [dry-run] Would run upgrade-safe gen-secrets.sh for $secretsDir"
+            Write-Warning "[aiagent-win] WSL2 CLI not found; ensure Docker Desktop Linux VM is healthy."
         }
+        return @{ DockerExe = $dockerCmd.Source; CtxArgs = $ctxArgs; ActiveContext = $activeCtx }
+    }
 
-        $egressPath = Join-Path $ComposeDir "egress.json"
-        if (-not (Test-Path $egressPath)) {
-            if (-not $DryRun) {
-                Copy-Item (Join-Path $ComposeDir "egress.json.example") $egressPath
+    function Invoke-AiagentOps {
+        param([string[]]$OpsArgs)
+        $opsScript = Join-Path $PSScriptRoot "aiagent-ops.py"
+        if (-not (Test-Path -LiteralPath $opsScript -PathType Leaf)) {
+            throw "Operator CLI script not found at '$opsScript'."
+        }
+        $venvPy = Join-Path $RepoRoot "backend\.venv\Scripts\python.exe"
+        $pyExe = $null
+        if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
+            $pyExe = $venvPy
+        } else {
+            $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+            if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+            if ($pyCmd) { $pyExe = $pyCmd.Source }
+        }
+        if (-not $pyExe) {
+            throw "Python 3.10+ is required to run aiagent-ops Cold Bootstrap and attestation verification."
+        }
+        & $pyExe "$opsScript" @OpsArgs
+        $rc = $LASTEXITCODE
+        if ($rc -ne 0) {
+            throw "aiagent-ops failed with exit code $rc"
+        }
+    }
+
+    if ($Action -eq "renew-schedule") {
+        Invoke-AiagentOps -OpsArgs @("renew-schedule", "--format", "windows", "--print")
+        exit 0
+    }
+
+    $dockerInfo = Assert-DockerLinuxMode
+    $dockerExe = $dockerInfo.DockerExe
+    $ctxArgs = $dockerInfo.CtxArgs
+    $activeCtx = $dockerInfo.ActiveContext
+
+    if ($Action -eq "doctor") {
+        Write-Host "[aiagent-win] Checking localhost:$EffPort availability..."
+        $conn = Test-NetConnection -ComputerName 127.0.0.1 -Port $EffPort -WarningAction SilentlyContinue
+        if ($conn.TcpTestSucceeded) {
+            Write-Warning "[aiagent-win] Port $EffPort is currently in use."
+        } else {
+            Write-Host "[aiagent-win] Port $EffPort is available."
+        }
+        Write-Host "[aiagent-win] Validating compose files ($OverlayName)..."
+        Invoke-ExternalChecked -FilePath $dockerExe -Arguments (@($ctxArgs) + @("compose", "-p", $EffProject, "-f", "$ComposeBase", "-f", "$ComposeOverlay", "config", "--quiet")) -FailureMessage "docker compose config validation failed"
+        Write-Host "[aiagent-win] Platform check passed (SUPPORTED_WITH_LIMITATIONS: WSL2/Docker Desktop lacks native Linux host nftables; relies on Docker internal networks + Sentinel)."
+        exit 0
+    }
+
+    $env:AIAGENT_PORT = "$EffPort"
+    $env:AIAGENT_IMAGE_PREFIX = "$EffImagePrefix"
+    $env:TAG = "$EffTag"
+    $env:AIAGENT_DEPLOYMENT_MODE = "$EffMode"
+    $env:AIAGENT_RESOURCE_PROFILE = "$EffProfile"
+    $composeArgs = @("compose", "-p", $EffProject, "-f", "$ComposeBase", "-f", "$ComposeOverlay")
+
+    switch ($Action) {
+        { $_ -in @("install", "bootstrap") } {
+            $secretsDir = Join-Path $ComposeDir "secrets"
+            $isoPath = Join-Path $ComposeDir "isolation.json"
+            if (Test-Path -LiteralPath $isoPath -PathType Container) {
+                throw "'$isoPath' is a directory. Remove it before running install."
             }
-            Write-Host "[aiagent-win] Created $egressPath"
-        }
 
-        # Execute non-circular Cold Bootstrap state machine (cell probe -> signed isolation.json -> DB -> control services)
-        $bootArgs = @(
-            "bootstrap",
-            "--mode", $EffMode,
-            "--resource-profile", $EffProfile,
-            "--project", $EffProject,
-            "--docker-context", $activeCtx,
-            "--image-prefix", $EffImagePrefix,
-            "--tag", $EffTag,
-            "--port", "$EffPort"
-        )
-        if ($BuildLocal) { $bootArgs += "--build-local" }
-        if ($DryRun) { $bootArgs += "--dry-run" }
-        if ($NoStart) { $bootArgs += "--no-start" }
-        Invoke-AiagentOps -OpsArgs $bootArgs
-    }
-    "start"   { & docker @ctxArgs @composeArgs up -d }
-    "stop"    { & docker @ctxArgs @composeArgs stop }
-    "restart" { & docker @ctxArgs @composeArgs restart }
-    "status"  { & docker @ctxArgs @composeArgs ps }
-    "logs"    { & docker @ctxArgs @composeArgs logs --tail=100 }
-    "update"  {
-        Write-Host "[aiagent-win] Pulling updated images and restarting gracefully (no unattended auto-updates)..."
-        if (-not $DryRun) {
-            & docker @ctxArgs @composeArgs pull
-            & docker @ctxArgs @composeArgs up -d
+            if (-not $DryRun) {
+                Write-Host "[aiagent-win] Ensuring secrets via upgrade-safe gen-secrets.sh (existing secrets preserved)..."
+                $genScript = Join-Path $PSScriptRoot "gen-secrets.sh"
+                $bashCmd = Get-Command bash -ErrorAction SilentlyContinue
+                $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
+                $env:AIAGENT_SECRETS_DIR = "$secretsDir"
+                if ($bashCmd) {
+                    Invoke-ExternalChecked -FilePath $bashCmd.Source -Arguments @("$genScript") -FailureMessage "gen-secrets.sh failed under bash"
+                } elseif ($wslCmd) {
+                    $wslScript = Resolve-WslPath -WindowsPath $genScript
+                    $wslSecrets = Resolve-WslPath -WindowsPath $secretsDir
+                    Invoke-ExternalChecked -FilePath $wslCmd.Source -Arguments @("env", "AIAGENT_SECRETS_DIR=$wslSecrets", "sh", "$wslScript") -FailureMessage "gen-secrets.sh failed under WSL"
+                } else {
+                    throw "Neither bash (Git Bash) nor wsl found to run gen-secrets.sh."
+                }
+                Protect-SecretsDirectoryAcl -SecretsPath $secretsDir
+            } else {
+                Write-Host "[aiagent-win] [dry-run] Would run upgrade-safe gen-secrets.sh for '$secretsDir' and restrict NTFS ACLs"
+            }
+
+            $egressPath = Join-Path $ComposeDir "egress.json"
+            if (-not (Test-Path -LiteralPath $egressPath -PathType Leaf)) {
+                if (-not $DryRun) {
+                    Copy-Item -LiteralPath (Join-Path $ComposeDir "egress.json.example") -Destination $egressPath
+                }
+                Write-Host "[aiagent-win] Created $egressPath"
+            }
+
+            # Execute non-circular Cold Bootstrap state machine (cell probe -> signed isolation.json -> DB -> control services -> readiness)
+            $bootArgs = @(
+                "bootstrap",
+                "--mode", $EffMode,
+                "--resource-profile", $EffProfile,
+                "--project", $EffProject,
+                "--docker-context", $activeCtx,
+                "--image-prefix", $EffImagePrefix,
+                "--tag", $EffTag,
+                "--port", "$EffPort",
+                "--skip-secrets-if-present"
+            )
+            if ($BuildLocal) { $bootArgs += "--build-local" }
+            if ($DryRun) { $bootArgs += "--dry-run" }
+            if ($NoStart) { $bootArgs += "--no-start" }
+            Invoke-AiagentOps -OpsArgs $bootArgs
+        }
+        "start" {
+            Invoke-AiagentOps -OpsArgs @("start", "--project", $EffProject)
+        }
+        "stop" {
+            Invoke-AiagentOps -OpsArgs @("stop", "--project", $EffProject)
+        }
+        "restart" {
+            $rstArgs = @("restart", "--project", $EffProject)
+            if ($DryRun) { $rstArgs += "--dry-run" }
+            Invoke-AiagentOps -OpsArgs $rstArgs
+        }
+        "status" {
+            Invoke-ExternalChecked -FilePath $dockerExe -Arguments (@($ctxArgs) + $composeArgs + @("ps")) -FailureMessage "docker compose ps failed"
+        }
+        "logs" {
+            Invoke-ExternalChecked -FilePath $dockerExe -Arguments (@($ctxArgs) + $composeArgs + @("logs", "--tail=100")) -FailureMessage "docker compose logs failed"
+        }
+        "attest-renew" {
+            $attArgs = @("attest-renew", "--project", $EffProject)
+            if ($DryRun) { $attArgs += "--dry-run" }
+            Invoke-AiagentOps -OpsArgs $attArgs
+        }
+        "update" {
+            Write-Host "[aiagent-win] Running operator-controlled update lifecycle via aiagent-ops (no unattended auto-updates)..."
+            $updArgs = @("update")
+            if ($DryRun) { $updArgs += "--dry-run" }
+            Invoke-AiagentOps -OpsArgs $updArgs
+        }
+        "backup" {
+            $ts = Get-Date -Format "yyyyMMdd-HHmmss"
+            $out = if ($BackupFile) { $BackupFile } else { Join-Path $RepoRoot "aiagent-pg-$ts.sql" }
+            Write-Host "[aiagent-win] Backing up PostgreSQL to '$out'..."
+            if (-not $DryRun) {
+                $dumpOutput = & $dockerExe @ctxArgs @composeArgs exec -T postgres pg_dump -U postgres aiagent
+                if ($LASTEXITCODE -ne 0) {
+                    throw "pg_dump failed with exit code $LASTEXITCODE"
+                }
+                $dumpOutput | Set-Content -LiteralPath $out -Encoding utf8
+                Write-Host "[aiagent-win] Backup written: $out"
+            }
+        }
+        "restore" {
+            if (-not $BackupFile -or -not (Test-Path -LiteralPath $BackupFile)) {
+                throw "Specify an existing -BackupFile for restore."
+            }
+            Write-Host "[aiagent-win] Use 'aiagent-ops restore' for manifest-verified quarantined restore with incarnation fencing."
         }
     }
-    "backup"  {
-        $ts = Get-Date -Format "yyyyMMdd-HHmmss"
-        $out = if ($BackupFile) { $BackupFile } else { Join-Path $RepoRoot "aiagent-pg-$ts.sql" }
-        Write-Host "[aiagent-win] Backing up PostgreSQL to $out..."
-        if (-not $DryRun) {
-            & docker @ctxArgs @composeArgs exec -T postgres pg_dump -U postgres aiagent | Out-File -Encoding utf8 $out
-            Write-Host "[aiagent-win] Backup written: $out"
-        }
-    }
-    "restore" {
-        if (-not $BackupFile -or -not (Test-Path $BackupFile)) {
-            throw "Specify an existing -BackupFile for restore."
-        }
-        Write-Host "[aiagent-win] Use 'aiagent-ops restore' for manifest-verified quarantined restore with incarnation fencing."
-    }
+    exit 0
+} catch {
+    Write-Error "[aiagent-win] ERROR: $($_.Exception.Message)"
+    exit 1
 }

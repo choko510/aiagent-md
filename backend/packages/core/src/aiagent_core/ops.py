@@ -15,6 +15,7 @@ Security invariants:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -25,15 +26,21 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid as _uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 from . import config, docker_attestation, platform_doctor
 
@@ -133,8 +140,14 @@ BOOTSTRAP_STATES: tuple[str, ...] = (
     "ISOLATION_VERIFIED",
     "DATABASE_READY",
     "CONTROL_SERVICES_STARTING",
+    "FULL_RUNTIME_VERIFIED",
+    "SETUP_REQUIRED",
     "READY",
+    "DEGRADED",
+    "BLOCKED",
+    "FAILED",
 )
+BOOTSTRAP_FAILURE_STATES: frozenset[str] = frozenset({"DEGRADED", "BLOCKED", "FAILED"})
 CONTROL_PLANE_SERVICES: tuple[str, ...] = (
     "sentinel",
     "model-gateway",
@@ -143,6 +156,16 @@ CONTROL_PLANE_SERVICES: tuple[str, ...] = (
     "relay",
     "api",
     "edge",
+)
+REQUIRED_RUNTIME_CONTAINERS: tuple[str, ...] = (
+    "postgres",
+    "sentinel",
+    "model-gateway",
+    "tool-gateway",
+    "runtime",
+    "relay",
+    "api",
+    "cell",
 )
 BOOTSTRAP_REQUIRED_IMAGES: tuple[str, ...] = (
     "migrate",
@@ -153,6 +176,11 @@ BOOTSTRAP_REQUIRED_IMAGES: tuple[str, ...] = (
     "cell",
 )
 
+_PROJECT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_VOLUME_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+_DOCKER_CONTEXT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+_DEPLOY_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+
 BootstrapRunner = Callable[[list[str], dict[str, str] | None, int], subprocess.CompletedProcess[str]]
 
 
@@ -160,9 +188,65 @@ class OpsError(RuntimeError):
     """Fail-closed operator error (safe to surface without secret leakage)."""
 
 
+def validate_project_name(project: str) -> str:
+    val = (project or "").strip()
+    if not val or ".." in val or "/" in val or "\\" in val or not _PROJECT_NAME_RE.match(val):
+        raise OpsError(
+            f"invalid composeProject {project!r}: must match ^[a-z0-9][a-z0-9_-]{{0,62}}$ without path traversal"
+        )
+    return val
+
+
+def validate_volume_name(volume: str) -> str:
+    val = (volume or "").strip()
+    if not val or ".." in val or "/" in val or "\\" in val or not _VOLUME_NAME_RE.match(val):
+        raise OpsError(
+            f"invalid dataVolume {volume!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{{0,127}}$ without path traversal"
+        )
+    return val
+
+
+def validate_docker_context(context: str) -> str:
+    val = (context or "").strip() or "default"
+    if ".." in val or "/" in val or "\\" in val or not _DOCKER_CONTEXT_RE.match(val):
+        raise OpsError(f"invalid dockerContext {context!r}: contains disallowed characters")
+    return val
+
+
+def _validate_safe_path_str(raw: str, *, field_name: str, allow_absolute: bool = True) -> str:
+    val = (raw or "").strip()
+    if not val or "\x00" in val:
+        raise OpsError(f"invalid {field_name}: empty or contains null byte")
+    p = Path(val)
+    if ".." in p.parts:
+        raise OpsError(f"invalid {field_name} {raw!r}: path traversal ('..') is forbidden")
+    if not allow_absolute and p.is_absolute():
+        raise OpsError(f"invalid {field_name} {raw!r}: absolute path is not allowed")
+    return val
+
+
+def check_docker_host_context_conflict(
+    docker_context: str | None,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Fail closed when DOCKER_HOST is set alongside a non-default DOCKER_CONTEXT (R2-07)."""
+    eff_env = env if env is not None else dict(os.environ)
+    docker_host = eff_env.get("DOCKER_HOST", "").strip()
+    ctx = (
+        (docker_context or "").strip()
+        or eff_env.get("AIAGENT_DOCKER_CONTEXT", "").strip()
+        or eff_env.get("DOCKER_CONTEXT", "").strip()
+    )
+    if docker_host and ctx and ctx != "default":
+        raise OpsError(
+            f"DOCKER_HOST ({docker_host!r}) conflicts with DOCKER_CONTEXT ({ctx!r}): "
+            "Docker CLI ignores DOCKER_CONTEXT when DOCKER_HOST is set; unset one to avoid targeting the wrong daemon."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class DeploymentState:
-    """Persisted deployment state (`deploy/compose/.aiagent-deploy.json`) for operator lifecycle consistency (R1-08)."""
+    """Persisted deployment state (`deploy/compose/.aiagent-deploy.json`) for operator lifecycle consistency (R1-08, R2-07)."""
 
     deploymentIdentity: str
     deploymentMode: str = "docker"
@@ -178,9 +262,33 @@ class DeploymentState:
     bootstrapState: str = "UNINITIALIZED"
     updatedAt: str = ""
     profile: str = "production"
+    dockerEngineId: str = ""
+
+    def validate(self) -> None:
+        if not self.deploymentIdentity or not _DEPLOY_ID_RE.match(self.deploymentIdentity):
+            raise OpsError(f"invalid deploymentIdentity: {self.deploymentIdentity!r}")
+        if self.deploymentMode not in VALID_DEPLOYMENT_MODES:
+            raise OpsError(f"invalid deploymentMode: {self.deploymentMode!r}")
+        if self.resourceProfile not in VALID_RESOURCE_PROFILES:
+            raise OpsError(f"invalid resourceProfile: {self.resourceProfile!r}")
+        if self.bootstrapState not in BOOTSTRAP_STATES:
+            raise OpsError(f"invalid bootstrapState: {self.bootstrapState!r}")
+        if self.profile not in ("production", "development", "test"):
+            raise OpsError(f"invalid profile: {self.profile!r}")
+        validate_project_name(self.composeProject)
+        validate_volume_name(self.dataVolume)
+        validate_docker_context(self.dockerContext)
+        if not (1 <= int(self.port) <= 65535):
+            raise OpsError(f"invalid port: {self.port!r} (expected 1..65535)")
+        for ov in self.composeOverlays:
+            _validate_safe_path_str(ov, field_name="composeOverlays", allow_absolute=False)
+        _validate_safe_path_str(
+            self.isolationAttestationPath, field_name="isolationAttestationPath", allow_absolute=True
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        self.validate()
+        out: dict[str, Any] = {
             "schemaVersion": "1.0",
             "deploymentIdentity": self.deploymentIdentity,
             "deploymentMode": self.deploymentMode,
@@ -197,9 +305,15 @@ class DeploymentState:
             "updatedAt": self.updatedAt or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "profile": self.profile,
         }
+        if self.dockerEngineId:
+            out["dockerEngineId"] = self.dockerEngineId
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeploymentState:
+        schema_ver = data.get("schemaVersion")
+        if schema_ver is not None and str(schema_ver) != "1.0":
+            raise OpsError(f"unsupported deployment state schemaVersion: {schema_ver!r}")
         mode = str(data.get("deploymentMode") or "docker").strip().lower()
         if mode not in VALID_DEPLOYMENT_MODES:
             raise OpsError(f"invalid deploymentMode in state file: {mode!r}")
@@ -211,32 +325,41 @@ class DeploymentState:
             raise OpsError(f"invalid bootstrapState in state file: {boot_state!r}")
         prof = str(data.get("profile") or "production").strip().lower()
         if prof not in ("production", "development", "test"):
-            prof = "production"
+            raise OpsError(f"invalid profile in state file: {prof!r}")
         overlays_raw = data.get("composeOverlays")
+        if overlays_raw is not None and not isinstance(overlays_raw, list):
+            raise OpsError("invalid composeOverlays in state file: expected list")
         overlays = (
-            tuple(str(x) for x in overlays_raw if str(x).strip())
+            tuple(str(x).strip() for x in overlays_raw if str(x).strip())
             if isinstance(overlays_raw, list)
             else resolve_compose_overlays(profile=prof, deployment_mode=mode, resource_profile=res_prof)
         )
-        return cls(
-            deploymentIdentity=str(data.get("deploymentIdentity") or uuid7()),
+        try:
+            port_val = int(data.get("port") if data.get("port") is not None else 8080)
+        except (TypeError, ValueError) as exc:
+            raise OpsError(f"invalid port in state file: {data.get('port')!r}") from exc
+        state = cls(
+            deploymentIdentity=str(data.get("deploymentIdentity") or uuid7()).strip(),
             deploymentMode=mode,
             resourceProfile=res_prof,
-            composeProject=str(data.get("composeProject") or "aiagent").strip() or "aiagent",
+            composeProject=str(data.get("composeProject") or "aiagent").strip(),
             composeOverlays=overlays,
             dockerContext=str(data.get("dockerContext") or "default").strip() or "default",
             imagePrefix=str(data.get("imagePrefix") or "aiagent").strip() or "aiagent",
             imageTag=str(data.get("imageTag") or "dev").strip() or "dev",
-            port=int(data.get("port") or 8080),
-            dataVolume=str(data.get("dataVolume") or "pgdata").strip() or "pgdata",
+            port=port_val,
+            dataVolume=str(data.get("dataVolume") or "pgdata").strip(),
             isolationAttestationPath=str(
                 data.get("isolationAttestationPath")
                 or ("/etc/aiagent/isolation.json" if mode == "kvm" else "./isolation.json")
-            ),
+            ).strip(),
             bootstrapState=boot_state,
             updatedAt=str(data.get("updatedAt") or ""),
             profile=prof,
+            dockerEngineId=str(data.get("dockerEngineId") or "").strip(),
         )
+        state.validate()
+        return state
 
 
 def resolve_compose_overlays(
@@ -255,21 +378,45 @@ def resolve_compose_overlays(
     return (f"compose.{resource_profile}.yaml",)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
+@contextlib.contextmanager
+def _state_file_lock(path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory POSIX flock on a sidecar lockfile to serialize concurrent writes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    lock_path = path.parent / f".{path.name}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int = 0o600) -> Path:
     assert_secret_free_payload(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(raw)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except OSError:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    with _state_file_lock(path):
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+            os.replace(tmp_path, path)
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return path
 
 
@@ -286,8 +433,254 @@ def load_deployment_state(path: Path) -> DeploymentState | None:
 
 
 def save_deployment_state(path: Path, state: DeploymentState) -> Path:
+    state.validate()
     stamped = replace(state, updatedAt=datetime.now(UTC).isoformat().replace("+00:00", "Z"))
-    return _atomic_write_json(path, stamped.to_dict())
+    return _atomic_write_json(path, stamped.to_dict(), mode=0o600)
+
+
+def resolve_effective_deployment_config(
+    *,
+    saved_state: DeploymentState | None = None,
+    env: dict[str, str] | None = None,
+    cli_profile: str | None = None,
+    cli_project: str | None = None,
+    cli_docker_context: str | None = None,
+    cli_deployment_mode: str | None = None,
+    cli_resource_profile: str | None = None,
+    cli_image_prefix: str | None = None,
+    cli_image_tag: str | None = None,
+    cli_port: int | None = None,
+    cli_data_volume: str | None = None,
+    default_profile: str = "development",
+    allow_switch: bool = False,
+) -> dict[str, Any]:
+    """Resolve deployment parameters with strict precedence: CLI > saved state > env > defaults (R2-07).
+
+    Never lets a default or env var downgrade a saved `production` deployment to `development`,
+    and refuses to silently switch `project`, `dataVolume`, or `profile` on an existing deployment
+    unless `allow_switch=True`.
+    """
+    eff_env = env if env is not None else dict(os.environ)
+
+    if saved_state is not None and not allow_switch:
+        if cli_project is not None and cli_project.strip() and cli_project.strip() != saved_state.composeProject:
+            raise OpsError(
+                f"refusing to silently switch composeProject from {saved_state.composeProject!r} "
+                f"to {cli_project!r} on existing deployment {saved_state.deploymentIdentity!r} "
+                "(pass --allow-switch to override explicitly)"
+            )
+        if (
+            cli_data_volume is not None
+            and cli_data_volume.strip()
+            and cli_data_volume.strip() != saved_state.dataVolume
+        ):
+            raise OpsError(
+                f"refusing to silently switch dataVolume from {saved_state.dataVolume!r} "
+                f"to {cli_data_volume!r} on existing deployment {saved_state.deploymentIdentity!r} "
+                "(pass --allow-switch to override explicitly)"
+            )
+        if cli_profile is not None and cli_profile.strip().lower() != saved_state.profile:
+            raise OpsError(
+                f"refusing to silently switch profile from {saved_state.profile!r} "
+                f"to {cli_profile!r} on existing deployment {saved_state.deploymentIdentity!r} "
+                "(pass --allow-switch to override explicitly)"
+            )
+
+    def _pick(cli_val: str | None, state_val: str | None, env_keys: tuple[str, ...], default_val: str) -> str:
+        if cli_val is not None and str(cli_val).strip():
+            return str(cli_val).strip()
+        if state_val is not None and str(state_val).strip():
+            return str(state_val).strip()
+        for k in env_keys:
+            v = eff_env.get(k, "").strip()
+            if v:
+                return v
+        return default_val
+
+    eff_profile = resolve_profile(
+        _pick(cli_profile, saved_state.profile if saved_state else None, ("AIAGENT_PROFILE",), default_profile)
+    )
+    eff_project = validate_project_name(
+        _pick(cli_project, saved_state.composeProject if saved_state else None, ("AIAGENT_COMPOSE_PROJECT",), "aiagent")
+    )
+    eff_ctx = validate_docker_context(
+        _pick(
+            cli_docker_context,
+            saved_state.dockerContext if saved_state else None,
+            ("AIAGENT_DOCKER_CONTEXT", "DOCKER_CONTEXT"),
+            "default",
+        )
+    )
+    eff_mode = _pick(
+        cli_deployment_mode,
+        saved_state.deploymentMode if saved_state else None,
+        ("AIAGENT_DEPLOYMENT_MODE",),
+        "docker",
+    ).lower()
+    if eff_mode not in VALID_DEPLOYMENT_MODES:
+        raise OpsError(f"invalid deploymentMode {eff_mode!r}; expected one of {VALID_DEPLOYMENT_MODES}")
+    eff_res = _pick(
+        cli_resource_profile,
+        saved_state.resourceProfile if saved_state else None,
+        ("AIAGENT_RESOURCE_PROFILE",),
+        "standard-4g",
+    ).lower()
+    if eff_res not in VALID_RESOURCE_PROFILES:
+        raise OpsError(f"invalid resourceProfile {eff_res!r}; expected one of {VALID_RESOURCE_PROFILES}")
+    eff_prefix = _pick(
+        cli_image_prefix,
+        saved_state.imagePrefix if saved_state else None,
+        ("AIAGENT_IMAGE_PREFIX",),
+        "aiagent",
+    )
+    eff_tag = _pick(cli_image_tag, saved_state.imageTag if saved_state else None, ("TAG",), "dev")
+    eff_vol = validate_volume_name(
+        _pick(cli_data_volume, saved_state.dataVolume if saved_state else None, ("AIAGENT_DATA_VOLUME",), "pgdata")
+    )
+    if cli_port is not None:
+        eff_port = int(cli_port)
+    elif saved_state is not None:
+        eff_port = int(saved_state.port)
+    elif eff_env.get("AIAGENT_PORT", "").strip():
+        eff_port = int(eff_env["AIAGENT_PORT"].strip())
+    else:
+        eff_port = 8080
+    if not (1 <= eff_port <= 65535):
+        raise OpsError(f"invalid port {eff_port!r}; expected 1..65535")
+
+    return {
+        "profile": eff_profile,
+        "project": eff_project,
+        "dockerContext": eff_ctx,
+        "deploymentMode": eff_mode,
+        "resourceProfile": eff_res,
+        "imagePrefix": eff_prefix,
+        "imageTag": eff_tag,
+        "dataVolume": eff_vol,
+        "port": eff_port,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class DockerCommandBuilder:
+    """Single canonical Docker & Docker Compose command builder enforcing `--context` everywhere (R2-07)."""
+
+    docker_bin: str = "docker"
+    docker_context: str = "default"
+    project: str = "aiagent"
+    compose_files: tuple[Path, ...] = ()
+
+    @classmethod
+    def from_state(
+        cls,
+        paths: DeployPaths,
+        profile: str,
+        *,
+        project: str | None = None,
+        docker_context: str | None = None,
+        state: DeploymentState | None = None,
+        docker_bin: str = "docker",
+    ) -> DockerCommandBuilder:
+        eff_project = validate_project_name(project or (state.composeProject if state is not None else "aiagent"))
+        eff_ctx = validate_docker_context(
+            docker_context if docker_context is not None else (state.dockerContext if state is not None else "default")
+        )
+        files = _compose_files_for(paths, profile, state=state)
+        return cls(docker_bin=docker_bin, docker_context=eff_ctx, project=eff_project, compose_files=files)
+
+    def _base(self) -> list[str]:
+        cmd = [self.docker_bin]
+        if self.docker_context and self.docker_context != "default":
+            cmd.extend(["--context", self.docker_context])
+        return cmd
+
+    def docker(self, *args: str) -> list[str]:
+        return [*self._base(), *args]
+
+    def compose(self, *args: str) -> list[str]:
+        cmd = [*self._base(), "compose", "-p", self.project]
+        for cf in self.compose_files:
+            cmd.extend(["-f", str(cf)])
+        cmd.extend(args)
+        return cmd
+
+    def image_inspect(self, image_ref: str, *extra: str) -> list[str]:
+        return self.docker("image", "inspect", *extra, image_ref)
+
+    def volume_create(self, volume_name: str, *extra: str) -> list[str]:
+        return self.docker("volume", "create", *extra, volume_name)
+
+    def build(self, *args: str) -> list[str]:
+        return self.docker("build", *args)
+
+    def pull(self, *args: str) -> list[str]:
+        return self.docker("pull", *args)
+
+    def inspect(self, *args: str) -> list[str]:
+        return self.docker("inspect", *args)
+
+    def network_inspect(self, *args: str) -> list[str]:
+        return self.docker("network", "inspect", *args)
+
+    def stats(self, *args: str) -> list[str]:
+        return self.docker("stats", *args)
+
+    def logs(self, *args: str) -> list[str]:
+        return self.docker("logs", *args)
+
+    def info(self, *args: str) -> list[str]:
+        return self.docker("info", *args)
+
+    def ps(self, *args: str) -> list[str]:
+        return self.docker("ps", *args)
+
+    def check_context_conflict(self, env: dict[str, str] | None = None) -> None:
+        check_docker_host_context_conflict(self.docker_context, env=env)
+
+    def build_env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        eff = dict(os.environ if base_env is None else base_env)
+        self.check_context_conflict(eff)
+        if self.docker_context and self.docker_context != "default":
+            eff["DOCKER_CONTEXT"] = self.docker_context
+        return eff
+
+
+def verify_docker_engine_identity(
+    builder: DockerCommandBuilder,
+    *,
+    expected_engine_id: str | None = None,
+    runner: BootstrapRunner | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Verify target Docker Engine identity before destructive/lifecycle operations (R2-07)."""
+    eff_env = builder.build_env(env)
+    cmd = builder.info("--format", "{{json .}}")
+    res = runner(cmd, eff_env, 15) if runner is not None else _run_cmd(cmd, env=eff_env, timeout=15)
+    if res.returncode != 0:
+        raise OpsError(
+            f"unable to verify Docker Engine identity for context {builder.docker_context!r}: "
+            f"{res.stderr.strip() or res.stdout.strip() or f'exit {res.returncode}'}"
+        )
+    try:
+        info = json.loads(res.stdout)
+    except ValueError as exc:
+        raise OpsError(f"invalid JSON from docker info for context {builder.docker_context!r}") from exc
+    if not isinstance(info, dict):
+        raise OpsError("unexpected docker info payload")
+    engine_id = str(info.get("ID") or "").strip()
+    if not engine_id:
+        raise OpsError(f"Docker Engine identity (ID) missing for context {builder.docker_context!r}")
+    if expected_engine_id and engine_id != expected_engine_id:
+        raise OpsError(
+            f"Docker Engine identity mismatch for context {builder.docker_context!r}: "
+            f"expected {expected_engine_id!r}, got {engine_id!r} (refusing destructive operation)"
+        )
+    return {
+        "engineId": engine_id,
+        "name": str(info.get("Name") or ""),
+        "osType": str(info.get("OSType") or ""),
+        "dockerContext": builder.docker_context,
+    }
 
 
 def load_bootstrap_state(path: Path) -> dict[str, Any]:
@@ -1148,6 +1541,8 @@ def _compose_env_for(
         eff_env["AIAGENT_PORT"] = str(state.port)
         eff_env["AIAGENT_DEPLOYMENT_IDENTITY"] = state.deploymentIdentity
         eff_env["AIAGENT_COMPOSE_PROJECT"] = state.composeProject
+        if state.dockerContext and state.dockerContext != "default":
+            eff_env["DOCKER_CONTEXT"] = state.dockerContext
         iso_path = Path(state.isolationAttestationPath)
         eff_iso = iso_path if iso_path.is_absolute() else (paths.compose_file.parent / iso_path).resolve()
         eff_env["AIAGENT_ISOLATION_HOST_FILE"] = str(eff_iso)
@@ -1165,15 +1560,14 @@ def _compose_cmd(
     state: DeploymentState | None = None,
     docker_bin: str = "docker",
 ) -> list[str]:
-    eff_project = project or (state.composeProject if state is not None else "aiagent")
-    cmd = [docker_bin]
-    if state is not None and state.dockerContext and state.dockerContext != "default":
-        cmd.extend(["--context", state.dockerContext])
-    cmd.extend(["compose", "-p", eff_project])
-    for cf in _compose_files_for(paths, profile, state=state):
-        cmd.extend(["-f", str(cf)])
-    cmd.extend(args)
-    return cmd
+    builder = DockerCommandBuilder.from_state(
+        paths,
+        profile,
+        project=project or None,
+        state=state,
+        docker_bin=docker_bin,
+    )
+    return builder.compose(*args)
 
 
 def _resolve_signing_and_verify_keys(
@@ -1369,6 +1763,190 @@ def run_docker_attest(
     return result
 
 
+def _all_required_secrets_present(secrets_dir: Path, *, mode: str = "docker") -> tuple[bool, list[str]]:
+    """Return (all_present, missing_names) checking existence of all required secret files without reading root-owned files."""
+    required = list(REQUIRED_PROD_SECRET_FILES)
+    if mode == "docker" and "attestation_hmac_key" not in required:
+        required.append("attestation_hmac_key")
+    missing = [name for name in required if not (secrets_dir / name).is_file()]
+    return (len(missing) == 0), missing
+
+
+def inspect_compose_container_health(
+    builder: DockerCommandBuilder,
+    *,
+    runner: BootstrapRunner | None = None,
+    env: dict[str, str] | None = None,
+    required_services: tuple[str, ...] = REQUIRED_RUNTIME_CONTAINERS,
+) -> dict[str, Any]:
+    """Inspect compose container health/running state using DockerCommandBuilder (R2-04, R2-07)."""
+    eff_env = builder.build_env(env)
+    ps_cmd = builder.compose("ps", "-a", "--format", "json")
+    res = runner(ps_cmd, eff_env, 20) if runner is not None else _run_cmd(ps_cmd, env=eff_env, timeout=20)
+    if res.returncode != 0 or not res.stdout.strip():
+        return {
+            "checked": False,
+            "healthy": True,
+            "unhealthy": [],
+            "stopped": [],
+            "missing": [],
+            "services": {},
+            "note": "ps_json_unavailable",
+        }
+    rows: list[dict[str, Any]] = []
+    raw = res.stdout.strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            rows = [r for r in parsed if isinstance(r, dict)]
+        elif isinstance(parsed, dict):
+            rows = [parsed]
+    except ValueError:
+        for raw_line in raw.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except ValueError:
+                continue
+    if not rows:
+        return {
+            "checked": False,
+            "healthy": True,
+            "unhealthy": [],
+            "stopped": [],
+            "missing": [],
+            "services": {},
+            "note": "no_ps_rows",
+        }
+    by_service: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        svc = str(row.get("Service") or row.get("Name") or "").strip()
+        if not svc:
+            continue
+        st = str(row.get("State") or "").strip().lower()
+        hlth = str(row.get("Health") or "").strip().lower()
+        by_service[svc] = {"state": st, "health": hlth, "status": str(row.get("Status") or "")}
+
+    stopped: list[str] = []
+    unhealthy: list[str] = []
+    missing: list[str] = []
+    for req in required_services:
+        info = by_service.get(req)
+        if info is None:
+            missing.append(req)
+        elif info["state"] not in ("running", "up"):
+            stopped.append(req)
+        elif info["health"] in ("unhealthy", "starting"):
+            unhealthy.append(req)
+
+    return {
+        "checked": True,
+        "healthy": not stopped and not unhealthy and not missing,
+        "unhealthy": unhealthy,
+        "stopped": stopped,
+        "missing": missing,
+        "services": by_service,
+    }
+
+
+def wait_for_readiness(
+    url: str,
+    *,
+    timeout_s: float = 60.0,
+    initial_backoff_s: float = 0.5,
+    max_backoff_s: float = 5.0,
+    max_attempts: int | None = None,
+    probe_fn: Callable[[str], tuple[int | None, dict[str, Any] | None, str | None]] | None = None,
+    inspect_containers_fn: Callable[[], dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Bounded exponential-backoff readiness wait helper with structured diagnostics (R2-04).
+
+    Succeeds ONLY when `/readyz` returns HTTP 200 with valid JSON containing `ready: true`
+    (or explicit `setupRequired: true` for initial setup). Never treats non-200, invalid JSON,
+    `ready: false`, connection refused, or timeout as ready.
+    """
+    probe = probe_fn or _probe_http_json
+    start_t = monotonic_fn()
+    deadline = start_t + max(0.0, float(timeout_s))
+    backoff = max(0.01, float(initial_backoff_s))
+    cap_backoff = max(backoff, float(max_backoff_s))
+
+    attempts = 0
+    last_code: int | None = None
+    last_body: dict[str, Any] | None = None
+    last_err: str | None = None
+    timed_out = False
+
+    while True:
+        attempts += 1
+        code, body, err = probe(url)
+        last_code, last_body, last_err = code, body, err
+
+        is_valid_dict = isinstance(body, dict)
+        is_ready = code == 200 and is_valid_dict and err is None and body.get("ready") is True
+        is_setup_req = code == 200 and is_valid_dict and err is None and body.get("setupRequired") is True
+        if is_ready or is_setup_req:
+            break
+
+        now = monotonic_fn()
+        if (max_attempts is not None and attempts >= max_attempts) or now >= deadline:
+            timed_out = True
+            break
+
+        sleep_dur = min(backoff, max(0.0, deadline - now))
+        if sleep_dur > 0:
+            sleep_fn(sleep_dur)
+        backoff = min(backoff * 2.0, cap_backoff)
+
+    elapsed = max(0.0, monotonic_fn() - start_t)
+    containers = inspect_containers_fn() if inspect_containers_fn is not None else {"checked": False, "healthy": True}
+    containers_healthy = bool(containers.get("healthy", True))
+
+    is_valid_dict = isinstance(last_body, dict)
+    http_ready = last_code == 200 and is_valid_dict and last_err is None and last_body.get("ready") is True
+    http_setup_req = last_code == 200 and is_valid_dict and last_err is None and last_body.get("setupRequired") is True
+
+    failure_reason: str | None = None
+    if not containers_healthy:
+        failure_reason = "CONTAINERS_UNHEALTHY"
+    elif http_ready or http_setup_req:
+        failure_reason = None
+    elif last_err:
+        failure_reason = last_err
+    elif last_code is None:
+        failure_reason = "CONNECTION_FAILED"
+    elif last_code != 200:
+        failure_reason = f"HTTP_{last_code}"
+    elif not is_valid_dict:
+        failure_reason = "INVALID_JSON"
+    elif last_body.get("ready") is False:
+        failure_reason = "READYZ_FALSE"
+    elif timed_out:
+        failure_reason = "TIMEOUT"
+    else:
+        failure_reason = "NOT_READY"
+
+    return {
+        "ready": bool(http_ready and containers_healthy),
+        "setupRequired": bool(http_setup_req and containers_healthy),
+        "url": url,
+        "attempts": attempts,
+        "elapsedSeconds": round(elapsed, 3),
+        "timedOut": timed_out,
+        "lastStatus": last_code,
+        "lastError": last_err,
+        "lastBody": last_body,
+        "failureReason": failure_reason,
+        "containers": containers,
+    }
+
+
 def cold_bootstrap(
     paths: DeployPaths,
     *,
@@ -1383,17 +1961,28 @@ def cold_bootstrap(
     build_local: bool = False,
     dry_run: bool = False,
     no_start: bool = False,
+    skip_secrets_if_present: bool = True,
+    allow_switch: bool = False,
     min_disk_bytes: int = DEFAULT_MIN_DISK_BYTES,
+    readiness_timeout_s: float = 60.0,
+    readiness_initial_backoff_s: float = 0.5,
+    readiness_max_backoff_s: float = 5.0,
+    readiness_max_attempts: int | None = None,
     runner: BootstrapRunner | None = None,
     attest_fn: Callable[..., dict[str, Any]] | None = None,
     readyz_probe_fn: Callable[[str], tuple[int | None, dict[str, Any] | None, str | None]] | None = None,
+    container_health_fn: Callable[[], dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Non-circular Cold Bootstrap state machine (R1-03, R1-08).
+    """Non-circular Cold Bootstrap state machine with strict readiness verification (R1-03, R1-08, R2-04, R2-05, R2-07).
 
     States:
       UNINITIALIZED -> PRECHECK -> IMAGES_VERIFIED -> SECRETS_READY ->
       ISOLATION_PROBE_RUNNING -> ISOLATION_VERIFIED -> DATABASE_READY ->
-      CONTROL_SERVICES_STARTING -> READY
+      CONTROL_SERVICES_STARTING -> FULL_RUNTIME_VERIFIED -> (SETUP_REQUIRED | READY)
+      Error/Terminal states: DEGRADED, BLOCKED, FAILED.
     """
     mode = deployment_mode.strip().lower()
     if mode not in VALID_DEPLOYMENT_MODES:
@@ -1402,9 +1991,25 @@ def cold_bootstrap(
     if res_prof not in VALID_RESOURCE_PROFILES:
         raise OpsError(f"invalid resource_profile {res_prof!r}; expected one of {VALID_RESOURCE_PROFILES}")
     prof = resolve_profile(profile)
-    overlays = resolve_compose_overlays(profile=prof, deployment_mode=mode, resource_profile=res_prof)
+    eff_project = validate_project_name(project)
+    eff_ctx = validate_docker_context(docker_context or "default")
+    if not (1 <= int(port) <= 65535):
+        raise OpsError(f"invalid port {port!r}; expected 1..65535")
 
+    overlays = resolve_compose_overlays(profile=prof, deployment_mode=mode, resource_profile=res_prof)
     existing_state = load_deployment_state(paths.effective_deploy_state_file)
+    if existing_state is not None and not allow_switch:
+        if eff_project != existing_state.composeProject:
+            raise OpsError(
+                f"refusing to silently switch composeProject from {existing_state.composeProject!r} "
+                f"to {eff_project!r} on existing deployment {existing_state.deploymentIdentity!r}"
+            )
+        if prof != existing_state.profile:
+            raise OpsError(
+                f"refusing to silently switch profile from {existing_state.profile!r} "
+                f"to {prof!r} on existing deployment {existing_state.deploymentIdentity!r}"
+            )
+
     deploy_id = existing_state.deploymentIdentity if existing_state is not None else uuid7()
     iso_rel = "/etc/aiagent/isolation.json" if mode == "kvm" else "./isolation.json"
     iso_target = Path(iso_rel) if Path(iso_rel).is_absolute() else (paths.compose_file.parent / iso_rel).resolve()
@@ -1416,16 +2021,17 @@ def cold_bootstrap(
         deploymentIdentity=deploy_id,
         deploymentMode=mode,
         resourceProfile=res_prof,
-        composeProject=project,
+        composeProject=eff_project,
         composeOverlays=overlays,
-        dockerContext=docker_context or "default",
+        dockerContext=eff_ctx,
         imagePrefix=image_prefix,
         imageTag=image_tag,
-        port=port,
+        port=int(port),
         dataVolume=existing_state.dataVolume if existing_state else "pgdata",
         isolationAttestationPath=iso_rel,
         bootstrapState="UNINITIALIZED",
         profile=prof,
+        dockerEngineId=existing_state.dockerEngineId if existing_state else "",
     )
 
     if dry_run:
@@ -1460,29 +2066,54 @@ def cold_bootstrap(
         )
 
     def exec_cmd(
-        cmd: list[str], env: dict[str, str] | None = None, timeout: int = 120
+        cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
     ) -> subprocess.CompletedProcess[str]:
         if runner is not None:
-            return runner(cmd, env, timeout)
-        return _run_cmd(cmd, cwd=paths.repo_root, env=env, timeout=timeout)
+            return runner(cmd, cmd_env, timeout)
+        return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
 
-    eff_env = _compose_env_for(paths, prof, state=state)
-    compose_files = _compose_files_for(paths, prof, state=state)
+    builder = DockerCommandBuilder.from_state(
+        paths,
+        prof,
+        project=eff_project,
+        docker_context=eff_ctx,
+        state=state,
+    )
+    base_env = _compose_env_for(paths, prof, state=state, extra_env=env)
+    try:
+        eff_env = builder.build_env(base_env)
+    except OpsError as exc:
+        transition("BLOCKED", {"stage": "PRECHECK", "reason": str(exc)})
+        raise
+    compose_files = builder.compose_files
 
     # 1. PRECHECK
     if iso_target.is_dir():
-        raise OpsError(f"PRECHECK failed: {iso_target} is a directory; remove it and retry")
-    docker_ver = exec_cmd(["docker", "compose", "version"], eff_env, 15)
+        msg = f"PRECHECK failed: {iso_target} is a directory; remove it and retry"
+        transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
+        raise OpsError(msg)
+    docker_ver = exec_cmd(builder.docker("compose", "version"), eff_env, 15)
     if docker_ver.returncode != 0:
-        raise OpsError(f"PRECHECK failed: docker compose v2 unavailable: {docker_ver.stderr.strip()}")
+        msg = f"PRECHECK failed: docker compose v2 unavailable: {docker_ver.stderr.strip()}"
+        transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
+        raise OpsError(msg)
     usage = shutil.disk_usage(paths.repo_root)
     if usage.free < min_disk_bytes:
-        raise OpsError(f"PRECHECK failed: insufficient free disk ({usage.free} < {min_disk_bytes})")
+        msg = f"PRECHECK failed: insufficient free disk ({usage.free} < {min_disk_bytes})"
+        transition("BLOCKED", {"stage": "PRECHECK", "reason": msg})
+        raise OpsError(msg)
     if not paths.egress_file.is_file():
         example_egress = paths.compose_file.parent / "egress.json.example"
         if example_egress.is_file():
             shutil.copy2(example_egress, paths.egress_file)
-    transition("PRECHECK", {"diskFreeBytes": usage.free, "composeVersion": docker_ver.stdout.strip()})
+    transition(
+        "PRECHECK",
+        {
+            "diskFreeBytes": usage.free,
+            "composeVersion": docker_ver.stdout.strip(),
+            "dockerContext": eff_ctx,
+        },
+    )
 
     # 2. IMAGES_VERIFIED
     if build_local:
@@ -1491,58 +2122,71 @@ def cold_bootstrap(
         bld_cmd = [sh_bin, str(build_script)]
         if prof != "production":
             bld_cmd.append("--dev")
+        if eff_ctx and eff_ctx != "default":
+            bld_cmd.extend(["--docker-context", eff_ctx])
         bld_res = exec_cmd(bld_cmd, eff_env, 900)
         if bld_res.returncode != 0:
-            raise OpsError(f"IMAGES_VERIFIED failed: local build failed: {bld_res.stderr.strip()[-400:]}")
+            msg = f"IMAGES_VERIFIED failed: local build failed: {bld_res.stderr.strip()[-400:]}"
+            transition("FAILED", {"stage": "IMAGES_VERIFIED", "reason": msg})
+            raise OpsError(msg)
         img_detail: dict[str, Any] = {"mode": "build_local"}
     else:
         missing_imgs: list[str] = []
         for svc_img in BOOTSTRAP_REQUIRED_IMAGES:
             full_ref = f"{image_prefix}/{svc_img}:{image_tag}"
-            insp = exec_cmd(["docker", "image", "inspect", full_ref], eff_env, 20)
+            insp = exec_cmd(builder.image_inspect(full_ref), eff_env, 20)
             if insp.returncode != 0:
                 missing_imgs.append(full_ref)
         if missing_imgs:
-            pull_cmd = _compose_cmd(paths, prof, project, "pull", state=state)
+            pull_cmd = builder.compose("pull")
             pull_res = exec_cmd(pull_cmd, eff_env, 600)
             if pull_res.returncode != 0:
-                raise OpsError(
+                msg = (
                     f"IMAGES_VERIFIED failed: missing local images ({', '.join(missing_imgs)}) and pull failed: "
                     f"{pull_res.stderr.strip()[-400:]}"
                 )
+                transition("FAILED", {"stage": "IMAGES_VERIFIED", "reason": msg})
+                raise OpsError(msg)
         img_detail = {"mode": "verified_or_pulled", "pulledCount": len(missing_imgs)}
     transition("IMAGES_VERIFIED", img_detail)
 
-    # 3. SECRETS_READY (upgrade-safe, per-file idempotent)
+    # 3. SECRETS_READY (R2-05: unified, non-root-safe, upgrade-safe, avoids double-run privilege conflicts)
+    secrets_complete, missing_sec = _all_required_secrets_present(paths.secrets_dir, mode=mode)
+    sec_action = "preserved_existing"
     gen_script = paths.repo_root / "deploy" / "scripts" / "gen-secrets.sh"
-    if gen_script.is_file():
+    if not (skip_secrets_if_present and secrets_complete) and gen_script.is_file():
         sh_bin = shutil.which("sh") or shutil.which("bash") or "sh"
         sec_env = {**eff_env, "AIAGENT_SECRETS_DIR": str(paths.secrets_dir)}
         sec_res = exec_cmd([sh_bin, str(gen_script)], sec_env, 60)
         if sec_res.returncode != 0:
-            raise OpsError(
-                f"SECRETS_READY failed: gen-secrets.sh exited {sec_res.returncode}: {sec_res.stderr.strip()}"
-            )
+            msg = f"SECRETS_READY failed: gen-secrets.sh exited {sec_res.returncode}: {sec_res.stderr.strip()}"
+            transition("FAILED", {"stage": "SECRETS_READY", "reason": msg})
+            raise OpsError(msg)
+        sec_action = "generated_or_repaired"
     if mode == "docker":
         sign_key, verify_key = _resolve_signing_and_verify_keys(paths, eff_env)
         if sign_key is None or verify_key is None:
-            raise OpsError("SECRETS_READY failed: attestation_hmac_key (or signing/verify key pair) missing")
-    transition("SECRETS_READY", {"secretsDir": str(paths.secrets_dir)})
+            msg = "SECRETS_READY failed: attestation_hmac_key (or signing/verify key pair) missing"
+            transition("BLOCKED", {"stage": "SECRETS_READY", "reason": msg})
+            raise OpsError(msg)
+    transition(
+        "SECRETS_READY", {"secretsDir": str(paths.secrets_dir), "action": sec_action, "missingBefore": len(missing_sec)}
+    )
 
     # 4. ISOLATION_PROBE_RUNNING (probe-only: start ONLY cell + networks, NEVER control APIs)
     transition("ISOLATION_PROBE_RUNNING", {"mode": mode, "phase": "bootstrap-probe"})
     if mode == "docker":
-        probe_up = _compose_cmd(paths, prof, project, "up", "-d", "--no-deps", "cell", state=state)
+        probe_up = builder.compose("up", "-d", "--no-deps", "cell")
         up_res = exec_cmd(probe_up, eff_env, 120)
         if up_res.returncode != 0:
-            raise OpsError(
-                f"ISOLATION_PROBE_RUNNING failed: could not start probe cell: {up_res.stderr.strip()[-400:]}"
-            )
+            msg = f"ISOLATION_PROBE_RUNNING failed: could not start probe cell: {up_res.stderr.strip()[-400:]}"
+            transition("FAILED", {"stage": "ISOLATION_PROBE_RUNNING", "reason": msg})
+            raise OpsError(msg)
 
         if attest_fn is not None:
             att_res = attest_fn(
                 paths,
-                project=project,
+                project=eff_project,
                 compose_files=compose_files,
                 target=iso_target,
                 phase="bootstrap-probe",
@@ -1552,7 +2196,7 @@ def cold_bootstrap(
         else:
             att_res = run_docker_attest(
                 paths,
-                project=project,
+                project=eff_project,
                 compose_files=compose_files,
                 target=iso_target,
                 phase="bootstrap-probe",
@@ -1562,10 +2206,12 @@ def cold_bootstrap(
                 env=eff_env,
             )
         if not att_res.get("ok"):
-            raise OpsError(
+            msg = (
                 f"ISOLATION_PROBE_RUNNING failed (fail-closed): bootstrap-probe attestation failed: "
                 f"{', '.join(att_res.get('failures') or [])}"
             )
+            transition("BLOCKED", {"stage": "ISOLATION_PROBE_RUNNING", "failures": att_res.get("failures") or []})
+            raise OpsError(msg)
 
     # 5. ISOLATION_VERIFIED (strict fail-closed verification via config.verify_isolation_attestation)
     verify_env = {
@@ -1583,7 +2229,9 @@ def cold_bootstrap(
             verify_env["AIAGENT_ATTESTATION_HMAC_KEY_FILE"] = str(key_cand)
     iso_ok, iso_failures = config.verify_isolation_attestation(verify_env, require_signature=True)
     if not iso_ok:
-        raise OpsError(f"ISOLATION_VERIFIED failed (fail-closed): {', '.join(iso_failures)}")
+        msg = f"ISOLATION_VERIFIED failed (fail-closed): {', '.join(iso_failures)}"
+        transition("BLOCKED", {"stage": "ISOLATION_VERIFIED", "failures": list(iso_failures)})
+        raise OpsError(msg)
     transition(
         "ISOLATION_VERIFIED",
         {"isolationFile": str(iso_target), "phase": "bootstrap-probe" if mode == "docker" else "kvm"},
@@ -1603,29 +2251,36 @@ def cold_bootstrap(
         return result
 
     # 6. DATABASE_READY (start postgres + run migrate)
-    pg_up = _compose_cmd(paths, prof, project, "up", "-d", "--wait", "postgres", state=state)
+    pg_up = builder.compose("up", "-d", "--wait", "postgres")
     pg_res = exec_cmd(pg_up, eff_env, 180)
     if pg_res.returncode != 0:
-        raise OpsError(f"DATABASE_READY failed: postgres failed to become healthy: {pg_res.stderr.strip()[-400:]}")
-    mig_up = _compose_cmd(paths, prof, project, "up", "--exit-code-from", "migrate", "migrate", state=state)
+        msg = f"DATABASE_READY failed: postgres failed to become healthy: {pg_res.stderr.strip()[-400:]}"
+        transition("FAILED", {"stage": "DATABASE_READY", "reason": msg})
+        raise OpsError(msg)
+    mig_up = builder.compose("up", "--exit-code-from", "migrate", "migrate")
     mig_res = exec_cmd(mig_up, eff_env, 180)
     if mig_res.returncode != 0:
-        raise OpsError(f"DATABASE_READY failed: migrate exited {mig_res.returncode}: {mig_res.stderr.strip()[-400:]}")
+        msg = f"DATABASE_READY failed: migrate exited {mig_res.returncode}: {mig_res.stderr.strip()[-400:]}"
+        transition("FAILED", {"stage": "DATABASE_READY", "reason": msg})
+        raise OpsError(msg)
     transition("DATABASE_READY", {"postgres": "healthy", "migrate": "completed"})
 
     # 7. CONTROL_SERVICES_STARTING
     transition("CONTROL_SERVICES_STARTING", {"services": list(CONTROL_PLANE_SERVICES)})
-    ctrl_up = _compose_cmd(paths, prof, project, "up", "-d", *CONTROL_PLANE_SERVICES, state=state)
+    ctrl_up = builder.compose("up", "-d", *CONTROL_PLANE_SERVICES)
     ctrl_res = exec_cmd(ctrl_up, eff_env, 240)
     if ctrl_res.returncode != 0:
-        raise OpsError(f"CONTROL_SERVICES_STARTING failed: {ctrl_res.stderr.strip()[-400:]}")
+        msg = f"CONTROL_SERVICES_STARTING failed: {ctrl_res.stderr.strip()[-400:]}"
+        transition("FAILED", {"stage": "CONTROL_SERVICES_STARTING", "reason": msg})
+        raise OpsError(msg)
 
+    # 8. FULL_RUNTIME_VERIFIED
     full_att_res: dict[str, Any] | None = None
     if mode == "docker":
         if attest_fn is not None:
             full_att_res = attest_fn(
                 paths,
-                project=project,
+                project=eff_project,
                 compose_files=compose_files,
                 target=iso_target,
                 phase="full-runtime",
@@ -1635,7 +2290,7 @@ def cold_bootstrap(
         else:
             full_att_res = run_docker_attest(
                 paths,
-                project=project,
+                project=eff_project,
                 compose_files=compose_files,
                 target=iso_target,
                 phase="full-runtime",
@@ -1645,38 +2300,135 @@ def cold_bootstrap(
                 env=eff_env,
             )
         if not full_att_res.get("ok"):
-            raise OpsError(
-                f"CONTROL_SERVICES_STARTING failed (fail-closed): full-runtime attestation failed: "
+            msg = (
+                f"FULL_RUNTIME_VERIFIED failed (fail-closed): full-runtime attestation failed: "
                 f"{', '.join(full_att_res.get('failures') or [])}"
             )
+            transition("BLOCKED", {"stage": "FULL_RUNTIME_VERIFIED", "failures": full_att_res.get("failures") or []})
+            raise OpsError(msg)
+    transition(
+        "FULL_RUNTIME_VERIFIED",
+        {"phase": "full-runtime" if mode == "docker" else "kvm", "attested": True},
+    )
 
-    # 8. READY
-    ready_url = f"http://127.0.0.1:{port}/readyz"
-    probe_http = readyz_probe_fn or _probe_http_json
-    r_code, r_body, r_err = probe_http(ready_url)
+    # 9. Bounded readiness verification -> READY | SETUP_REQUIRED | DEGRADED | FAILED
+    ready_url = f"http://127.0.0.1:{int(port)}/readyz"
+    inspect_fn = container_health_fn or (
+        lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env)
+    )
+    readiness = wait_for_readiness(
+        ready_url,
+        timeout_s=readiness_timeout_s,
+        initial_backoff_s=readiness_initial_backoff_s,
+        max_backoff_s=readiness_max_backoff_s,
+        max_attempts=readiness_max_attempts,
+        probe_fn=readyz_probe_fn,
+        inspect_containers_fn=inspect_fn,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
     prov = _configured_providers(paths, eff_env)
+    last_body = readiness.get("lastBody") if isinstance(readiness.get("lastBody"), dict) else {}
+    containers_diag = readiness.get("containers") if isinstance(readiness.get("containers"), dict) else {}
+    containers_healthy = bool(containers_diag.get("healthy", True))
+
     next_steps: list[str] = []
-    if not prov["realProviderConfigured"]:
-        next_steps.append(
-            f"Populate an LLM API key file (e.g. {paths.secrets_dir / 'anthropic_api_key'}) and restart model-gateway."
+    if not containers_healthy or (not readiness["ready"] and not readiness["setupRequired"]):
+        # NEVER transition to READY or return ok: true when /readyz or container health fails!
+        is_http_200_degraded = (
+            readiness["lastStatus"] == 200
+            and isinstance(readiness.get("lastBody"), dict)
+            and readiness["lastBody"].get("ready") is False
+            and containers_healthy
         )
-    if r_code != 200:
-        next_steps.append(f"Verify stack readiness at {ready_url} (last status={r_code}, err={r_err}).")
+        final_state = "DEGRADED" if is_http_200_degraded else "FAILED"
+        next_steps.append(
+            f"Inspect container logs (`aiagent-ops logs`) and resolve readiness failure "
+            f"(reason={readiness['failureReason']}, status={readiness['lastStatus']}, err={readiness['lastError']})."
+        )
+        transition(
+            final_state,
+            {
+                "readyzStatus": readiness["lastStatus"],
+                "readyzReady": False,
+                "failureReason": readiness["failureReason"],
+                "containersHealthy": containers_healthy,
+            },
+        )
+        result = {
+            "kind": "ops_bootstrap",
+            "ok": False,
+            "ready": False,
+            "setupRequired": False,
+            "state": state.bootstrapState,
+            "deploymentState": state.to_dict(),
+            "readyzUrl": ready_url,
+            "readyzStatus": readiness["lastStatus"],
+            "readiness": readiness,
+            "realProviderConfigured": prov["realProviderConfigured"],
+            "nextSteps": next_steps,
+            "fullRuntimeAttestation": full_att_res,
+            "history": history,
+        }
+        _record_ops_audit(paths, "bootstrap", result)
+        assert_secret_free_payload(result)
+        return result
+
+    owner_unregistered = last_body.get("ownerRegistered") is False
+    needs_setup = readiness["setupRequired"] or not prov["realProviderConfigured"] or owner_unregistered
+    if needs_setup:
+        if not prov["realProviderConfigured"]:
+            next_steps.append(
+                f"Populate an LLM API key file (e.g. {paths.secrets_dir / 'anthropic_api_key'}) and restart model-gateway."
+            )
+        if owner_unregistered:
+            next_steps.append("Complete initial owner registration via the setup console or `aiagent-admin`.")
+        transition(
+            "SETUP_REQUIRED",
+            {
+                "readyzStatus": readiness["lastStatus"],
+                "readyzReady": readiness["ready"],
+                "realProviderConfigured": prov["realProviderConfigured"],
+                "ownerRegistered": not owner_unregistered,
+            },
+        )
+        result = {
+            "kind": "ops_bootstrap",
+            "ok": True,
+            "ready": False,
+            "setupRequired": True,
+            "state": state.bootstrapState,
+            "deploymentState": state.to_dict(),
+            "readyzUrl": ready_url,
+            "readyzStatus": readiness["lastStatus"],
+            "readiness": readiness,
+            "realProviderConfigured": prov["realProviderConfigured"],
+            "nextSteps": next_steps,
+            "fullRuntimeAttestation": full_att_res,
+            "history": history,
+        }
+        _record_ops_audit(paths, "bootstrap", result)
+        assert_secret_free_payload(result)
+        return result
+
     transition(
         "READY",
         {
-            "readyzStatus": r_code,
-            "readyzReady": bool(r_body and r_body.get("ready") is True),
+            "readyzStatus": readiness["lastStatus"],
+            "readyzReady": True,
             "realProviderConfigured": prov["realProviderConfigured"],
         },
     )
     result = {
         "kind": "ops_bootstrap",
         "ok": True,
+        "ready": True,
+        "setupRequired": False,
         "state": state.bootstrapState,
         "deploymentState": state.to_dict(),
         "readyzUrl": ready_url,
-        "readyzStatus": r_code,
+        "readyzStatus": readiness["lastStatus"],
+        "readiness": readiness,
         "realProviderConfigured": prov["realProviderConfigured"],
         "nextSteps": next_steps,
         "fullRuntimeAttestation": full_att_res,
@@ -1864,13 +2616,16 @@ def start_services(
         ):
             eff_env[hard_off] = "0"
 
+    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+    eff_env = builder.build_env(eff_env)
+
     vol_name = eff_env.get("AIAGENT_MEMORY_TOMBSTONE_VOLUME", "aiagent-memory-tombstones")
-    _run_cmd(["docker", "volume", "create", vol_name], env=eff_env, timeout=30)
+    _run_cmd(builder.volume_create(vol_name), env=eff_env, timeout=30)
 
     args = ["up", "-d"]
     if wait:
         args.append("--wait")
-    cmd = _compose_cmd(paths, prof, eff_project, *args, state=eff_state)
+    cmd = builder.compose(*args)
     res = _run_cmd(cmd, cwd=paths.repo_root, env=eff_env, timeout=300)
     if res.returncode != 0:
         raise OpsError(f"compose start failed (rc={res.returncode}): {res.stderr.strip()[-600:]}")
@@ -1904,10 +2659,10 @@ def stop_services(
     eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
     prof = resolve_profile(profile if profile is not None else (eff_state.profile if eff_state else "development"))
     eff_project = project if project is not None else (eff_state.composeProject if eff_state else "aiagent")
-    cmd = _compose_cmd(paths, prof, eff_project, "stop", "-t", str(drain_seconds), state=eff_state)
-    res = _run_cmd(
-        cmd, cwd=paths.repo_root, env=_compose_env_for(paths, prof, state=eff_state), timeout=drain_seconds + 60
-    )
+    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+    stop_env = builder.build_env(_compose_env_for(paths, prof, state=eff_state))
+    cmd = builder.compose("stop", "-t", str(drain_seconds))
+    res = _run_cmd(cmd, cwd=paths.repo_root, env=stop_env, timeout=drain_seconds + 60)
     if res.returncode != 0:
         raise OpsError(f"compose stop failed (rc={res.returncode}): {res.stderr.strip()[-500:]}")
     report = {
@@ -1933,8 +2688,10 @@ def _probe_http_json(url: str, *, timeout: float = 2.5) -> tuple[int | None, dic
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = None
-            return int(resp.status), data if isinstance(data, dict) else None, None
+                return int(resp.status), None, "INVALID_JSON"
+            if not isinstance(data, dict):
+                return int(resp.status), None, "INVALID_JSON_OBJECT"
+            return int(resp.status), data, None
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         try:
@@ -2523,6 +3280,482 @@ def restore(
     return report
 
 
+# ------------------------------------------------------------------ R2-08 Attestation Renewal, Restart & Update Lifecycle
+
+
+def attestation_remaining_seconds(path: Path, *, now: datetime | None = None) -> float | None:
+    """Return remaining seconds until attestation `expiresAt`, or None if missing/unparseable."""
+    data = _read_isolation_attestation(path)
+    raw_exp = str(data.get("expiresAt") or "").strip()
+    if not raw_exp:
+        return None
+    try:
+        exp_dt = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    ref_now = now or datetime.now(UTC)
+    return (exp_dt - ref_now).total_seconds()
+
+
+def renew_docker_attestation(
+    paths: DeployPaths,
+    *,
+    state: DeploymentState | None = None,
+    project: str | None = None,
+    ttl_seconds: int = docker_attestation.DEFAULT_ATTESTATION_TTL_SECONDS,
+    min_remaining_seconds: int = 0,
+    target: Path | None = None,
+    dry_run: bool = False,
+    docker_bin: str | None = None,
+    runner: docker_attestation.CommandRunner | None = None,
+    probe_fn: Callable[..., dict[str, Any]] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Re-verify live containers and issue a fresh full-runtime attestation before TTL expiry (R2-08)."""
+    eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
+    prof = eff_state.profile if eff_state is not None else "production"
+    eff_project = validate_project_name(project or (eff_state.composeProject if eff_state else "aiagent"))
+    eff_target = target or paths.isolation_file
+    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+    builder.check_context_conflict(env)
+
+    remaining = attestation_remaining_seconds(eff_target)
+    current = verify_attestation_file(eff_target, secrets_dir=paths.secrets_dir)
+    if (
+        min_remaining_seconds > 0
+        and current.get("complete") is True
+        and remaining is not None
+        and remaining >= float(min_remaining_seconds)
+    ):
+        return {
+            "kind": "ops_attest_renew",
+            "ok": True,
+            "renewed": False,
+            "reason": "ttl_sufficient",
+            "remainingSeconds": round(remaining, 1),
+            "minRemainingSeconds": int(min_remaining_seconds),
+            "path": str(eff_target),
+            "dockerContext": builder.docker_context,
+        }
+
+    if dry_run:
+        return {
+            "kind": "ops_attest_renew",
+            "ok": True,
+            "dryRun": True,
+            "renewed": False,
+            "wouldRenew": True,
+            "remainingSeconds": round(remaining, 1) if remaining is not None else None,
+            "project": eff_project,
+            "dockerContext": builder.docker_context,
+            "composeFiles": [str(p) for p in builder.compose_files],
+            "targetPath": str(eff_target),
+        }
+
+    att = run_docker_attest(
+        paths,
+        project=eff_project,
+        compose_files=builder.compose_files,
+        target=eff_target,
+        phase="full-runtime",
+        state=eff_state,
+        ttl_seconds=ttl_seconds,
+        docker_bin=docker_bin,
+        runner=runner,
+        probe_fn=probe_fn,
+        env=env,
+    )
+    out = {
+        "kind": "ops_attest_renew",
+        "ok": bool(att.get("ok")),
+        "renewed": bool(att.get("ok")),
+        "previousRemainingSeconds": round(remaining, 1) if remaining is not None else None,
+        "attestation": att,
+    }
+    if out["ok"]:
+        _record_ops_audit(paths, "attest_renew", out)
+    assert_secret_free_payload(out)
+    return out
+
+
+def generate_renewal_schedule(
+    paths: DeployPaths,
+    *,
+    fmt: str = "systemd",
+    interval_hours: int = 6,
+    min_remaining_seconds: int = 7200,
+) -> dict[str, Any]:
+    """Generate lightweight host-side attestation renewal schedule snippets (R2-08).
+
+    Never adds a daemon and never grants the AI agent Docker permissions.
+    """
+    if fmt not in ("systemd", "cron", "windows", "all"):
+        raise OpsError(f"invalid schedule format {fmt!r}; expected systemd, cron, windows, or all")
+    if interval_hours < 1 or interval_hours > 24:
+        raise OpsError("interval_hours must be between 1 and 24")
+
+    ops_bin = paths.repo_root / "deploy" / "scripts" / "aiagent-ops"
+    ops_py = paths.repo_root / "deploy" / "scripts" / "aiagent-ops.py"
+    renew_cmd = f"{ops_bin} attest-renew --min-remaining-seconds {int(min_remaining_seconds)}"
+
+    systemd_service = (
+        "[Unit]\n"
+        "Description=Renew aiagent-md Docker isolation attestation\n"
+        "After=docker.service\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"WorkingDirectory={paths.repo_root}\n"
+        f"ExecStart={renew_cmd}\n"
+    )
+    systemd_timer = (
+        "[Unit]\n"
+        "Description=Periodic aiagent-md Docker isolation attestation renewal\n\n"
+        "[Timer]\n"
+        "OnBootSec=10min\n"
+        f"OnUnitActiveSec={int(interval_hours)}h\n"
+        "Persistent=true\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    cron_line = f"0 */{int(interval_hours)} * * * cd '{paths.repo_root}' && {renew_cmd} >> /var/log/aiagent-attest-renew.log 2>&1"
+    windows_ps = (
+        f"$action = New-ScheduledTaskAction -Execute 'python' "
+        f"-Argument '\"{ops_py}\" attest-renew --min-remaining-seconds {int(min_remaining_seconds)}' "
+        f"-WorkingDirectory '{paths.repo_root}'; "
+        f"$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) "
+        f"-RepetitionInterval (New-TimeSpan -Hours {int(interval_hours)}); "
+        "Register-ScheduledTask -TaskName 'AIAgentAttestationRenew' -Action $action -Trigger $trigger -Force"
+    )
+
+    snippets: dict[str, Any] = {}
+    if fmt in ("systemd", "all"):
+        snippets["systemd"] = {
+            "servicePath": "/etc/systemd/system/aiagent-attest-renew.service",
+            "timerPath": "/etc/systemd/system/aiagent-attest-renew.timer",
+            "serviceUnit": systemd_service,
+            "timerUnit": systemd_timer,
+        }
+    if fmt in ("cron", "all"):
+        snippets["cron"] = {"entry": cron_line}
+    if fmt in ("windows", "all"):
+        snippets["windows"] = {"powershell": windows_ps}
+
+    out = {
+        "kind": "ops_renew_schedule",
+        "ok": True,
+        "format": fmt,
+        "intervalHours": int(interval_hours),
+        "minRemainingSeconds": int(min_remaining_seconds),
+        "agentDockerAccessGranted": False,
+        "snippets": snippets,
+    }
+    assert_secret_free_payload(out)
+    return out
+
+
+def restart_services(
+    paths: DeployPaths,
+    *,
+    profile: str | None = None,
+    project: str | None = None,
+    owner_dsn: str | None = None,
+    drain_seconds: int = DEFAULT_DRAIN_SECONDS,
+    state: DeploymentState | None = None,
+    dry_run: bool = False,
+    runner: BootstrapRunner | None = None,
+    attest_fn: Callable[..., dict[str, Any]] | None = None,
+    readyz_probe_fn: Callable[[str], tuple[int | None, dict[str, Any] | None, str | None]] | None = None,
+    readiness_timeout_s: float = 60.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Gracefully stop, start, re-attest live containers, and verify readiness (R2-08)."""
+    eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
+    prof = resolve_profile(profile if profile is not None else (eff_state.profile if eff_state else "development"))
+    eff_project = validate_project_name(
+        project if project is not None else (eff_state.composeProject if eff_state else "aiagent")
+    )
+    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+    eff_env = builder.build_env(_compose_env_for(paths, prof, state=eff_state, extra_env=env))
+
+    if dry_run:
+        return {
+            "kind": "ops_restart",
+            "ok": True,
+            "dryRun": True,
+            "profile": prof,
+            "project": eff_project,
+            "dockerContext": builder.docker_context,
+            "resourceProfile": eff_state.resourceProfile if eff_state else None,
+            "composeFiles": [str(p) for p in builder.compose_files],
+            "renewsAttestation": (eff_state.deploymentMode if eff_state else "docker") == "docker",
+        }
+
+    def exec_cmd(
+        cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
+    ) -> subprocess.CompletedProcess[str]:
+        if runner is not None:
+            return runner(cmd, cmd_env, timeout)
+        return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
+
+    stop_res = exec_cmd(builder.compose("stop", "-t", str(drain_seconds)), eff_env, drain_seconds + 60)
+    if stop_res.returncode != 0:
+        raise OpsError(f"restart stop failed (rc={stop_res.returncode}): {stop_res.stderr.strip()[-400:]}")
+
+    start_res = exec_cmd(builder.compose("up", "-d"), eff_env, 240)
+    if start_res.returncode != 0:
+        raise OpsError(f"restart start failed (rc={start_res.returncode}): {start_res.stderr.strip()[-400:]}")
+
+    mode = eff_state.deploymentMode if eff_state is not None else "docker"
+    att_res: dict[str, Any] | None = None
+    if mode == "docker":
+        if attest_fn is not None:
+            att_res = attest_fn(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="full-runtime",
+                state=eff_state,
+                env=eff_env,
+            )
+        else:
+            att_res = run_docker_attest(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="full-runtime",
+                state=eff_state,
+                docker_bin="docker" if runner is not None else None,
+                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                env=eff_env,
+            )
+        if not att_res.get("ok"):
+            raise OpsError(
+                f"restart failed (fail-closed): attestation renewal failed: {', '.join(att_res.get('failures') or [])}"
+            )
+
+    port = eff_state.port if eff_state is not None else 8080
+    ready_url = f"http://127.0.0.1:{int(port)}/readyz"
+    readiness = wait_for_readiness(
+        ready_url,
+        timeout_s=readiness_timeout_s,
+        probe_fn=readyz_probe_fn,
+        inspect_containers_fn=lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env),
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    ok = bool(readiness["ready"] or readiness["setupRequired"])
+    report = {
+        "kind": "ops_restart",
+        "ok": ok,
+        "state": "READY" if readiness["ready"] else ("SETUP_REQUIRED" if readiness["setupRequired"] else "FAILED"),
+        "profile": prof,
+        "project": eff_project,
+        "dockerContext": builder.docker_context,
+        "resourceProfile": eff_state.resourceProfile if eff_state else None,
+        "composeFiles": [str(p) for p in builder.compose_files],
+        "attestation": att_res,
+        "readiness": readiness,
+    }
+    _record_ops_audit(paths, "restart", report)
+    assert_secret_free_payload(report)
+    return report
+
+
+def update_deployment(
+    paths: DeployPaths,
+    *,
+    owner_dsn: str | None = None,
+    mode: str = "offline",
+    backup_dir: Path | None = None,
+    drain_seconds: int = DEFAULT_DRAIN_SECONDS,
+    state: DeploymentState | None = None,
+    dry_run: bool = False,
+    skip_pull: bool = False,
+    runner: BootstrapRunner | None = None,
+    attest_fn: Callable[..., dict[str, Any]] | None = None,
+    upgrade_fn: Callable[..., dict[str, Any]] | None = None,
+    backup_fn: Callable[..., dict[str, Any]] | None = None,
+    readyz_probe_fn: Callable[[str], tuple[int | None, dict[str, Any] | None, str | None]] | None = None,
+    readiness_timeout_s: float = 60.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Operator-controlled update lifecycle with fail-closed schema & attestation verification (R2-08).
+
+    Sequence:
+      1. Check deployment metadata & Docker Engine identity
+      2. Optional backup (when backup_dir + owner_dsn provided)
+      3. Pull & verify image identity (image digests via DockerCommandBuilder)
+      4. Graceful drain
+      5. Forward-only schema upgrade (fail closed if schema incompatible; NO unsafe auto-rollback)
+      6. Invalidate stale attestation & recreate containers
+      7. Re-verify live containers & issue fresh full-runtime attestation
+      8. Wait for readiness (fail closed on failure)
+    """
+    eff_state = state if state is not None else load_deployment_state(paths.effective_deploy_state_file)
+    prof = eff_state.profile if eff_state is not None else "production"
+    eff_project = validate_project_name(eff_state.composeProject if eff_state is not None else "aiagent")
+    deploy_mode = eff_state.deploymentMode if eff_state is not None else "docker"
+    builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=eff_state)
+    eff_env = builder.build_env(_compose_env_for(paths, prof, state=eff_state, extra_env=env))
+
+    if dry_run:
+        schema_plan = None
+        if owner_dsn:
+            upg = upgrade_fn or upgrade
+            schema_plan = upg(paths, owner_dsn, mode=mode, dry_run=True)
+        return {
+            "kind": "ops_update",
+            "ok": True,
+            "dryRun": True,
+            "mode": mode,
+            "project": eff_project,
+            "dockerContext": builder.docker_context,
+            "composeFiles": [str(p) for p in builder.compose_files],
+            "deploymentState": eff_state.to_dict() if eff_state else None,
+            "schemaPlan": schema_plan,
+            "steps": [
+                "verify_metadata_and_engine",
+                "backup",
+                "verify_image_identity",
+                "graceful_drain",
+                "schema_upgrade_fail_closed",
+                "invalidate_attestation_and_recreate",
+                "reverify_full_runtime_attestation",
+                "wait_for_readiness",
+            ],
+            "autoRollback": False,
+        }
+
+    def exec_cmd(
+        cmd: list[str], cmd_env: dict[str, str] | None = None, timeout: int = 120
+    ) -> subprocess.CompletedProcess[str]:
+        if runner is not None:
+            return runner(cmd, cmd_env, timeout)
+        return _run_cmd(cmd, cwd=paths.repo_root, env=cmd_env, timeout=timeout)
+
+    # 1. Verify Docker Engine identity
+    engine_info = verify_docker_engine_identity(
+        builder,
+        expected_engine_id=eff_state.dockerEngineId if eff_state and eff_state.dockerEngineId else None,
+        runner=exec_cmd,
+        env=eff_env,
+    )
+
+    # 2. Backup (when requested)
+    backup_info: dict[str, Any] | None = None
+    if backup_dir is not None and owner_dsn is not None:
+        bak = backup_fn or backup
+        backup_info = bak(paths, owner_dsn, backup_dir)
+
+    # 3. Pull & verify image identity
+    if not skip_pull:
+        pull_res = exec_cmd(builder.compose("pull"), eff_env, 600)
+        if pull_res.returncode != 0:
+            raise OpsError(f"update image pull failed: {pull_res.stderr.strip()[-400:]}")
+    image_prefix = eff_state.imagePrefix if eff_state else "aiagent"
+    image_tag = eff_state.imageTag if eff_state else "dev"
+    image_digests: dict[str, str] = {}
+    for svc_img in BOOTSTRAP_REQUIRED_IMAGES:
+        ref = f"{image_prefix}/{svc_img}:{image_tag}"
+        insp = exec_cmd(builder.image_inspect(ref, "--format", "{{.Id}}"), eff_env, 20)
+        if insp.returncode != 0:
+            raise OpsError(f"update image identity verification failed for {ref}: {insp.stderr.strip()}")
+        image_digests[ref] = insp.stdout.strip()
+
+    # 4. Graceful drain
+    stop_res = exec_cmd(builder.compose("stop", "-t", str(drain_seconds)), eff_env, drain_seconds + 60)
+    if stop_res.returncode != 0:
+        raise OpsError(f"update graceful drain failed: {stop_res.stderr.strip()[-400:]}")
+
+    # 5. Forward-only schema upgrade (fail closed if schema incompatible; NO unsafe auto-rollback)
+    schema_out: dict[str, Any] | None = None
+    if owner_dsn is not None:
+        upg = upgrade_fn or upgrade
+        schema_out = upg(paths, owner_dsn, mode=mode, dry_run=False)
+
+    # 6. Invalidate stale attestation & recreate containers
+    if deploy_mode == "docker" and paths.isolation_file.is_file():
+        try:
+            paths.isolation_file.unlink()
+        except OSError:
+            pass
+
+    up_res = exec_cmd(builder.compose("up", "-d"), eff_env, 240)
+    if up_res.returncode != 0:
+        raise OpsError(f"update container recreate failed: {up_res.stderr.strip()[-400:]}")
+
+    # 7. Re-verify live containers & issue fresh full-runtime attestation
+    att_res: dict[str, Any] | None = None
+    if deploy_mode == "docker":
+        if attest_fn is not None:
+            att_res = attest_fn(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="full-runtime",
+                state=eff_state,
+                env=eff_env,
+            )
+        else:
+            att_res = run_docker_attest(
+                paths,
+                project=eff_project,
+                compose_files=builder.compose_files,
+                target=paths.isolation_file,
+                phase="full-runtime",
+                state=eff_state,
+                docker_bin="docker" if runner is not None else None,
+                runner=(lambda c, t: exec_cmd(c, eff_env, t)),
+                env=eff_env,
+            )
+        if not att_res.get("ok"):
+            raise OpsError(
+                f"update failed (fail-closed): post-update attestation failed: "
+                f"{', '.join(att_res.get('failures') or [])}"
+            )
+
+    # 8. Wait for readiness (fail closed; no unsafe auto-rollback)
+    port = eff_state.port if eff_state is not None else 8080
+    ready_url = f"http://127.0.0.1:{int(port)}/readyz"
+    readiness = wait_for_readiness(
+        ready_url,
+        timeout_s=readiness_timeout_s,
+        probe_fn=readyz_probe_fn,
+        inspect_containers_fn=lambda: inspect_compose_container_health(builder, runner=exec_cmd, env=eff_env),
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    ok = bool(readiness["ready"] or readiness["setupRequired"])
+    out = {
+        "kind": "ops_update",
+        "ok": ok,
+        "state": "READY" if readiness["ready"] else ("SETUP_REQUIRED" if readiness["setupRequired"] else "FAILED"),
+        "mode": mode,
+        "project": eff_project,
+        "dockerContext": builder.docker_context,
+        "engine": engine_info,
+        "backup": backup_info,
+        "imageDigests": image_digests,
+        "schemaUpgrade": schema_out,
+        "attestation": att_res,
+        "readiness": readiness,
+        "autoRollback": False,
+        "deploymentState": eff_state.to_dict() if eff_state else None,
+    }
+    _record_ops_audit(paths, "update", out)
+    assert_secret_free_payload(out)
+    return out
+
+
 def _default_repo_root() -> Path:
     here = Path(__file__).resolve()
     for p in here.parents:
@@ -2582,24 +3815,30 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--token-out", type=Path, default=None)
 
     p_boot = sub.add_parser("bootstrap", parents=[common])
-    p_boot.add_argument("--mode", choices=list(VALID_DEPLOYMENT_MODES), default="docker")
-    p_boot.add_argument("--resource-profile", choices=list(VALID_RESOURCE_PROFILES), default="standard-4g")
+    p_boot.add_argument("--mode", choices=list(VALID_DEPLOYMENT_MODES), default=None)
+    p_boot.add_argument("--resource-profile", choices=list(VALID_RESOURCE_PROFILES), default=None)
     p_boot.add_argument("--project", default=None)
     p_boot.add_argument("--docker-context", default=None)
-    p_boot.add_argument("--image-prefix", default="aiagent")
-    p_boot.add_argument("--tag", default="dev")
-    p_boot.add_argument("--port", type=int, default=8080)
+    p_boot.add_argument("--image-prefix", default=None)
+    p_boot.add_argument("--tag", default=None)
+    p_boot.add_argument("--port", type=int, default=None)
     p_boot.add_argument("--build-local", action="store_true")
     p_boot.add_argument("--dry-run", action="store_true")
     p_boot.add_argument("--no-start", action="store_true")
+    p_boot.add_argument("--skip-secrets-if-present", action="store_true", default=True)
+    p_boot.add_argument("--force-gen-secrets", action="store_true")
+    p_boot.add_argument("--allow-switch", action="store_true")
+    p_boot.add_argument("--readiness-timeout", type=float, default=60.0)
 
     p_start = sub.add_parser("start", parents=[common])
     p_start.add_argument("--project", default=None)
     p_start.add_argument("--no-wait", action="store_true")
+    p_start.add_argument("--allow-switch", action="store_true")
 
     p_stop = sub.add_parser("stop", parents=[common])
     p_stop.add_argument("--project", default=None)
     p_stop.add_argument("--drain-seconds", type=int, default=DEFAULT_DRAIN_SECONDS)
+    p_stop.add_argument("--allow-switch", action="store_true")
 
     sub.add_parser("status", parents=[common])
 
@@ -2624,6 +3863,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pdoc = sub.add_parser("platform-doctor", parents=[common])
     p_pdoc.add_argument("--port", type=int, default=None)
     p_pdoc.add_argument("--min-disk-gb", type=float, default=4.0)
+    p_pdoc.add_argument("--docker-context", default=None)
 
     p_att = sub.add_parser("docker-attest", parents=[common])
     p_att.add_argument("--project", default=None)
@@ -2631,10 +3871,27 @@ def main(argv: list[str] | None = None) -> int:
     p_att.add_argument("--ttl-seconds", type=int, default=docker_attestation.DEFAULT_ATTESTATION_TTL_SECONDS)
     p_att.add_argument("--out", type=Path, default=None)
     p_att.add_argument("--dry-run", action="store_true")
+    p_att.add_argument("--allow-switch", action="store_true")
+
+    p_ar = sub.add_parser("attest-renew", parents=[common])
+    p_ar.add_argument("--project", default=None)
+    p_ar.add_argument("--ttl-seconds", type=int, default=docker_attestation.DEFAULT_ATTESTATION_TTL_SECONDS)
+    p_ar.add_argument("--min-remaining-seconds", type=int, default=0)
+    p_ar.add_argument("--out", type=Path, default=None)
+    p_ar.add_argument("--dry-run", action="store_true")
+
+    p_rs = sub.add_parser("renew-schedule", parents=[common])
+    p_rs.add_argument("--format", choices=["systemd", "cron", "windows", "all"], default="systemd", dest="sched_format")
+    p_rs.add_argument("--interval-hours", type=int, default=6)
+    p_rs.add_argument("--min-remaining-seconds", type=int, default=7200)
+    p_rs.add_argument("--print", action="store_true", dest="print_snippets")
 
     p_rst = sub.add_parser("restart", parents=[common])
     p_rst.add_argument("--project", default=None)
+    p_rst.add_argument("--drain-seconds", type=int, default=DEFAULT_DRAIN_SECONDS)
+    p_rst.add_argument("--readiness-timeout", type=float, default=60.0)
     p_rst.add_argument("--dry-run", action="store_true")
+    p_rst.add_argument("--allow-switch", action="store_true")
 
     p_logs = sub.add_parser("logs", parents=[common])
     p_logs.add_argument("--project", default=None)
@@ -2643,6 +3900,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_upd = sub.add_parser("update", parents=[common])
     p_upd.add_argument("--mode", choices=["offline", "rolling"], default="offline")
+    p_upd.add_argument("--backup-dir", type=Path, default=None)
+    p_upd.add_argument("--drain-seconds", type=int, default=DEFAULT_DRAIN_SECONDS)
+    p_upd.add_argument("--skip-pull", action="store_true")
+    p_upd.add_argument("--readiness-timeout", type=float, default=60.0)
     p_upd.add_argument("--dry-run", action="store_true")
 
     p_rep = sub.add_parser("repair", parents=[common])
@@ -2653,6 +3914,7 @@ def main(argv: list[str] | None = None) -> int:
     p_uni.add_argument("--confirm", action="store_true")
     p_uni.add_argument("--purge-data", action="store_true")
     p_uni.add_argument("--dry-run", action="store_true")
+    p_uni.add_argument("--allow-switch", action="store_true")
 
     args = ap.parse_args(argv)
     root = args.repo_root or _default_repo_root()
@@ -2663,40 +3925,46 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         saved_state = load_deployment_state(paths.effective_deploy_state_file)
-        if args.profile is not None:
-            prof = resolve_profile(args.profile)
-        elif saved_state is not None:
-            prof = resolve_profile(saved_state.profile)
-        else:
-            prof = resolve_profile(None)
-
-        eff_project = getattr(args, "project", None) or (
-            saved_state.composeProject if saved_state is not None else "aiagent"
+        allow_switch = bool(getattr(args, "allow_switch", False))
+        eff_cfg = resolve_effective_deployment_config(
+            saved_state=saved_state,
+            cli_profile=args.profile,
+            cli_project=getattr(args, "project", None),
+            cli_docker_context=getattr(args, "docker_context", None),
+            cli_deployment_mode=getattr(args, "mode", None) if args.cmd == "bootstrap" else None,
+            cli_resource_profile=getattr(args, "resource_profile", None),
+            cli_image_prefix=getattr(args, "image_prefix", None),
+            cli_image_tag=getattr(args, "tag", None),
+            cli_port=getattr(args, "port", None) if args.cmd == "bootstrap" else None,
+            default_profile="production" if args.cmd == "bootstrap" else "development",
+            allow_switch=allow_switch,
         )
+        prof = eff_cfg["profile"]
+        eff_project = eff_cfg["project"]
         dsn = _resolve_dsn(args.dsn_file, required=False)
         out: dict[str, Any]
         exit_code = 0
 
         if args.cmd == "bootstrap":
-            boot_prof = (
-                resolve_profile(args.profile)
-                if args.profile is not None
-                else (saved_state.profile if saved_state else "production")
-            )
             out = cold_bootstrap(
                 paths,
-                deployment_mode=args.mode,
-                resource_profile=args.resource_profile,
-                profile=boot_prof,
-                project=args.project or (saved_state.composeProject if saved_state else "aiagent"),
-                docker_context=args.docker_context or (saved_state.dockerContext if saved_state else "default"),
-                image_prefix=args.image_prefix,
-                image_tag=args.tag,
-                port=args.port,
+                deployment_mode=eff_cfg["deploymentMode"],
+                resource_profile=eff_cfg["resourceProfile"],
+                profile=prof,
+                project=eff_project,
+                docker_context=eff_cfg["dockerContext"],
+                image_prefix=eff_cfg["imagePrefix"],
+                image_tag=eff_cfg["imageTag"],
+                port=eff_cfg["port"],
                 build_local=bool(args.build_local),
                 dry_run=bool(args.dry_run),
                 no_start=bool(args.no_start),
+                skip_secrets_if_present=bool(args.skip_secrets_if_present and not args.force_gen_secrets),
+                allow_switch=allow_switch,
+                readiness_timeout_s=float(args.readiness_timeout),
             )
+            if not out.get("ok") or out.get("state") in BOOTSTRAP_FAILURE_STATES:
+                exit_code = 2
         elif args.cmd == "doctor":
             out = doctor(paths, profile=prof, owner_dsn=dsn, min_disk_bytes=int(args.min_disk_gb * (1024**3)))
             if saved_state is not None:
@@ -2784,6 +4052,7 @@ def main(argv: list[str] | None = None) -> int:
                 secrets_dir=paths.secrets_dir,
                 port=eff_port,
                 min_disk_gib=args.min_disk_gb,
+                docker_context=eff_cfg["dockerContext"],
             )
             if out["overallStatus"] in ("UNSUPPORTED", "BLOCKED_BY_ENVIRONMENT"):
                 exit_code = 2
@@ -2794,6 +4063,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dryRun": True,
                     "phase": args.phase,
                     "project": eff_project,
+                    "dockerContext": eff_cfg["dockerContext"],
                     "composeFiles": [str(p) for p in _compose_files_for(paths, prof, state=saved_state)],
                     "targetPath": str(args.out or paths.isolation_file),
                 }
@@ -2809,68 +4079,132 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if not out.get("ok"):
                     exit_code = 2
+        elif args.cmd == "attest-renew":
+            out = renew_docker_attestation(
+                paths,
+                state=saved_state,
+                project=eff_project,
+                ttl_seconds=args.ttl_seconds,
+                min_remaining_seconds=args.min_remaining_seconds,
+                target=args.out,
+                dry_run=bool(args.dry_run),
+            )
+            if not out.get("ok"):
+                exit_code = 2
+        elif args.cmd == "renew-schedule":
+            out = generate_renewal_schedule(
+                paths,
+                fmt=args.sched_format,
+                interval_hours=args.interval_hours,
+                min_remaining_seconds=args.min_remaining_seconds,
+            )
+            if args.print_snippets and not args.as_json:
+                snippets = out["snippets"]
+                if "systemd" in snippets:
+                    print("# --- " + snippets["systemd"]["servicePath"] + " ---")
+                    print(snippets["systemd"]["serviceUnit"])
+                    print("# --- " + snippets["systemd"]["timerPath"] + " ---")
+                    print(snippets["systemd"]["timerUnit"])
+                if "cron" in snippets:
+                    print("# --- crontab ---")
+                    print(snippets["cron"]["entry"])
+                if "windows" in snippets:
+                    print("# --- PowerShell Scheduled Task ---")
+                    print(snippets["windows"]["powershell"])
+                return 0
         elif args.cmd == "restart":
-            if args.dry_run:
-                out = {
-                    "kind": "ops_restart",
-                    "dryRun": True,
-                    "profile": prof,
-                    "project": eff_project,
-                    "resourceProfile": saved_state.resourceProfile if saved_state else None,
-                    "composeFiles": [str(p) for p in _compose_files_for(paths, prof, state=saved_state)],
-                }
-            else:
-                stop_services(
-                    paths, profile=prof, project=eff_project, drain_seconds=DEFAULT_DRAIN_SECONDS, state=saved_state
-                )
-                out = start_services(
-                    paths, profile=prof, project=eff_project, owner_dsn=dsn, wait=True, state=saved_state
-                )
+            out = restart_services(
+                paths,
+                profile=prof,
+                project=eff_project,
+                owner_dsn=dsn,
+                drain_seconds=args.drain_seconds,
+                state=saved_state,
+                dry_run=bool(args.dry_run),
+                readiness_timeout_s=float(args.readiness_timeout),
+            )
+            if not out.get("ok"):
+                exit_code = 2
         elif args.cmd == "logs":
-            cmd = _compose_cmd(paths, prof, eff_project, "logs", f"--tail={args.tail}", state=saved_state)
+            builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=saved_state)
+            log_env = builder.build_env(_compose_env_for(paths, prof, state=saved_state))
+            cmd = builder.compose("logs", f"--tail={args.tail}")
             if args.service:
                 cmd.append(args.service)
-            res = _run_cmd(cmd, env=_compose_env_for(paths, prof, state=saved_state), timeout=30)
+            res = _run_cmd(cmd, env=log_env, timeout=30)
             redacted = _SENSITIVE_DSN_RE.sub("postgresql://<redacted>@", res.stdout[-8000:])
             for marker in _SECRET_SUBSTRINGS:
                 redacted = redacted.replace(marker, "<redacted>")
-            out = {"kind": "ops_logs", "returncode": res.returncode, "project": eff_project, "output": redacted}
+            out = {
+                "kind": "ops_logs",
+                "returncode": res.returncode,
+                "project": eff_project,
+                "dockerContext": builder.docker_context,
+                "output": redacted,
+            }
             if res.returncode != 0:
                 exit_code = 2
         elif args.cmd == "update":
-            req_dsn = dsn or _resolve_dsn(args.dsn_file, required=True)
-            assert req_dsn is not None
-            out = upgrade(paths, req_dsn, mode=args.mode, dry_run=bool(args.dry_run))
-            if saved_state is not None:
-                out["deploymentState"] = saved_state.to_dict()
+            out = update_deployment(
+                paths,
+                owner_dsn=dsn,
+                mode=args.mode,
+                backup_dir=args.backup_dir,
+                drain_seconds=args.drain_seconds,
+                state=saved_state,
+                dry_run=bool(args.dry_run),
+                skip_pull=bool(args.skip_pull),
+                readiness_timeout_s=float(args.readiness_timeout),
+            )
+            if not out.get("ok"):
+                exit_code = 2
         elif args.cmd == "repair":
             pdoc = platform_doctor.run_platform_doctor(
                 secrets_dir=paths.secrets_dir,
                 port=saved_state.port if saved_state else 8080,
+                docker_context=eff_cfg["dockerContext"],
             )
+            renew_info: dict[str, Any] | None = None
+            if not args.dry_run and (saved_state is None or saved_state.deploymentMode == "docker"):
+                att_check = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
+                if not att_check.get("complete"):
+                    renew_info = renew_docker_attestation(paths, state=saved_state, project=eff_project)
+                    if not renew_info.get("ok"):
+                        exit_code = 2
             out = {
                 "kind": "ops_repair",
                 "dryRun": bool(args.dry_run),
                 "platformStatus": pdoc["overallStatus"],
                 "deploymentState": saved_state.to_dict() if saved_state else None,
+                "attestationRenewal": renew_info,
                 "remediations": [c["remediation"] for c in pdoc["checks"] if c.get("remediation")],
             }
         else:  # uninstall
             if not args.confirm and not args.dry_run:
                 raise OpsError("uninstall requires --confirm (or --dry-run) to protect existing data")
+            builder = DockerCommandBuilder.from_state(paths, prof, project=eff_project, state=saved_state)
+            uni_env = builder.build_env(_compose_env_for(paths, prof, state=saved_state))
             out = {
                 "kind": "ops_uninstall",
                 "dryRun": bool(args.dry_run),
                 "profile": prof,
                 "project": eff_project,
-                "composeFiles": [str(p) for p in _compose_files_for(paths, prof, state=saved_state)],
+                "dockerContext": builder.docker_context,
+                "composeFiles": [str(p) for p in builder.compose_files],
                 "purgeData": bool(args.purge_data),
                 "dataProtected": not bool(args.purge_data),
             }
             if not args.dry_run:
+                verify_docker_engine_identity(
+                    builder,
+                    expected_engine_id=saved_state.dockerEngineId
+                    if saved_state and saved_state.dockerEngineId
+                    else None,
+                    env=uni_env,
+                )
                 down_args = ["down", "-v"] if args.purge_data else ["down"]
-                cmd = _compose_cmd(paths, prof, eff_project, *down_args, state=saved_state)
-                res = _run_cmd(cmd, env=_compose_env_for(paths, prof, state=saved_state), timeout=60)
+                cmd = builder.compose(*down_args)
+                res = _run_cmd(cmd, env=uni_env, timeout=60)
                 out["returncode"] = res.returncode
                 if res.returncode != 0:
                     exit_code = 2
