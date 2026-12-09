@@ -57,7 +57,7 @@ from aiagent_domain.generated import (
 from aiagent_domain.rpcwire import RpcError
 from aiagent_multimodal.pipeline import ParserExecutor
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
 from aiagent_api.artifact_gen_routes import build_artifact_gen_router
@@ -491,10 +491,50 @@ _RUST_WEB_MEDIA_TYPES: dict[str, str] = {
 }
 
 
-def _rust_web_feature_enabled(explicit: bool | None) -> bool:
+_STATIC_RECOVERY_HTML = """<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Agent MD — Static Recovery</title>
+</head>
+<body>
+  <main role="main">
+    <h1>AI Agent MD — 静的リカバリページ</h1>
+    <p>Rust/WASM クライアントが起動できない場合のリカバリ手順です（React UI は廃止済みです）。</p>
+    <ul>
+      <li><a href="/?safe_mode=1">Safe-Start で Rust/WASM クライアントを再起動する</a></li>
+      <li><a href="/healthz">API ヘルスチェック (/healthz)</a></li>
+      <li><a href="/readyz">API レディネス確認 (/readyz)</a></li>
+    </ul>
+    <p>改善しない場合はブラウザの localStorage 内の <code>aiagent.v8.*</code> キーを削除して再読み込みしてください。</p>
+  </main>
+</body>
+</html>
+"""
+
+
+def _rust_web_enabled_default(explicit: bool | None) -> bool:
     if explicit is not None:
         return bool(explicit)
-    return os.environ.get("AIAGENT_RUST_WEB_ENABLED", "").strip().lower() in {"1", "true"}
+    return True
+
+
+def _resolve_rust_web_dist_dir(
+    rust_web_dist_dir: Path | None,
+    legacy_web_dist_dir: Path | None,
+) -> Path | None:
+    if rust_web_dist_dir is not None:
+        return Path(rust_web_dist_dir)
+    env_rust = os.environ.get("AIAGENT_RUST_WEB_DIST_DIR", "").strip()
+    if env_rust:
+        return Path(env_rust)
+    if legacy_web_dist_dir is not None:
+        return Path(legacy_web_dist_dir)
+    default_repo_dist = Path(__file__).resolve().parents[5] / "client-ui-rs" / "dist" / "rust-web"
+    if (default_repo_dist / "index.html").is_file():
+        return default_repo_dist
+    return None
 
 
 def create_app(
@@ -978,9 +1018,7 @@ def create_app(
     @app.get("/v1/system/status")
     async def system_status(_scope: S) -> dict[str, Any]:
         """Authenticated, secret-free settings/health projection for Web UI (UX-05)."""
-        dist_path = web_dist_dir or (
-            Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
-        )
+        dist_path = _resolve_rust_web_dist_dir(rust_web_dist_dir, web_dist_dir)
         return await build_system_status(
             get_db(),
             governor,
@@ -3204,68 +3242,75 @@ def create_app(
         allow_loopback_for_tests=allow_marketplace_loopback_for_tests,
     )
 
-    # Optional same-origin built Web UI serving (for self-hosted console & real browser E2E)
-    resolved_dist = web_dist_dir or (
-        Path(os.environ["AIAGENT_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_WEB_DIST_DIR") else None
-    )
-    if resolved_dist is not None:
-        dist_root = resolved_dist.resolve()
-        if (dist_root / "index.html").is_file():
-
-            @app.get("/", include_in_schema=False)
-            async def web_index() -> FileResponse:
-                return FileResponse(dist_root / "index.html")
-
-            @app.get("/assets/{asset_path:path}", include_in_schema=False)
-            async def web_assets(asset_path: str) -> FileResponse:
-                candidate = (dist_root / "assets" / asset_path).resolve()
-                assets_dir = (dist_root / "assets").resolve()
-                if not candidate.is_relative_to(assets_dir) or not candidate.is_file():
-                    raise HTTPException(404)
-                return FileResponse(candidate)
-
-    # Optional feature-flagged Rust/WASM Web UI serving on isolated /rust-web route
-    if _rust_web_feature_enabled(rust_web_enabled):
-        resolved_rust_dist = (
-            Path(rust_web_dist_dir)
-            if rust_web_dist_dir is not None
-            else (
-                Path(os.environ["AIAGENT_RUST_WEB_DIST_DIR"]) if os.environ.get("AIAGENT_RUST_WEB_DIST_DIR") else None
-            )
+    # Always expose React-free static recovery page (/recovery)
+    @app.get("/recovery", include_in_schema=False)
+    async def static_recovery_page() -> HTMLResponse:
+        return HTMLResponse(
+            content=_STATIC_RECOVERY_HTML,
+            media_type="text/html; charset=utf-8",
+            headers={**_RUST_WEB_SECURITY_HEADERS, "Cache-Control": "no-store"},
         )
+
+    # Default Rust/WASM Web UI serving on / (React UI retired in R10)
+    if _rust_web_enabled_default(rust_web_enabled):
+        resolved_rust_dist = _resolve_rust_web_dist_dir(rust_web_dist_dir, web_dist_dir)
         if resolved_rust_dist is not None:
             rust_dist_root = resolved_rust_dist.resolve()
             if (rust_dist_root / "index.html").is_file():
+                html_headers = {**_RUST_WEB_SECURITY_HEADERS, "Cache-Control": "no-cache"}
+                asset_headers = {**_RUST_WEB_SECURITY_HEADERS, "Cache-Control": "public, max-age=3600"}
 
-                @app.get("/rust-web", include_in_schema=False)
-                async def rust_web_redirect() -> RedirectResponse:
-                    return RedirectResponse(
-                        url="/rust-web/",
-                        status_code=307,
-                        headers=_RUST_WEB_SECURITY_HEADERS,
-                    )
-
-                @app.get("/rust-web/", include_in_schema=False)
-                async def rust_web_index() -> FileResponse:
-                    return FileResponse(
-                        rust_dist_root / "index.html",
-                        media_type="text/html; charset=utf-8",
-                        headers=_RUST_WEB_SECURITY_HEADERS,
-                    )
-
-                @app.get("/rust-web/{asset_path:path}", include_in_schema=False)
-                async def rust_web_assets(asset_path: str) -> FileResponse:
-                    if not asset_path or "\x00" in asset_path or ".." in Path(asset_path).parts:
+                def _serve_rust_asset(rel_path: str) -> FileResponse:
+                    if not rel_path or "\x00" in rel_path or ".." in Path(rel_path).parts:
                         raise HTTPException(404)
-                    candidate = (rust_dist_root / asset_path).resolve()
+                    candidate = (rust_dist_root / rel_path).resolve()
                     if not candidate.is_relative_to(rust_dist_root) or not candidate.is_file():
                         raise HTTPException(404)
                     media_type = _RUST_WEB_MEDIA_TYPES.get(candidate.suffix.lower())
                     return FileResponse(
                         candidate,
                         media_type=media_type,
-                        headers=_RUST_WEB_SECURITY_HEADERS,
+                        headers=asset_headers,
                     )
+
+                @app.get("/", include_in_schema=False)
+                async def rust_web_root_index() -> FileResponse:
+                    return FileResponse(
+                        rust_dist_root / "index.html",
+                        media_type="text/html; charset=utf-8",
+                        headers=html_headers,
+                    )
+
+                @app.get("/app.css", include_in_schema=False)
+                async def rust_web_root_css() -> FileResponse:
+                    return _serve_rust_asset("app.css")
+
+                @app.get("/bootstrap.mjs", include_in_schema=False)
+                async def rust_web_root_bootstrap() -> FileResponse:
+                    return _serve_rust_asset("bootstrap.mjs")
+
+                @app.get("/fallback-nomodule.js", include_in_schema=False)
+                async def rust_web_root_nomodule() -> FileResponse:
+                    return _serve_rust_asset("fallback-nomodule.js")
+
+                @app.get("/pkg/{asset_path:path}", include_in_schema=False)
+                async def rust_web_root_pkg(asset_path: str) -> FileResponse:
+                    return _serve_rust_asset(f"pkg/{asset_path}")
+
+                @app.get("/rust-web", include_in_schema=False)
+                @app.get("/rust-web/", include_in_schema=False)
+                async def rust_web_legacy_redirect(request: Request) -> RedirectResponse:
+                    qs = request.url.query
+                    target = f"/?{qs}" if qs else "/"
+                    return RedirectResponse(
+                        url=target,
+                        status_code=307,
+                        headers=html_headers,
+                    )
+
+                @app.get("/rust-web/{asset_path:path}", include_in_schema=False)
+                async def rust_web_legacy_assets(asset_path: str) -> FileResponse:
+                    return _serve_rust_asset(asset_path)
 
     return app
 

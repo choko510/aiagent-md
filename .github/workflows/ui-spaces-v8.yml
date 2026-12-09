@@ -1,20 +1,20 @@
 name: ui-spaces-v8
-# Additive CI gates for Spaces V8 Web UI, Canonical IR parity, and Rust/egui client workspace.
+# Additive CI gates for Rust-only Spaces V8 clients and anti-React regression guard (R10).
 on:
   pull_request:
     paths:
-      - 'web/**'
       - 'client-ui-rs/**'
       - 'contracts/ui/**'
       - 'ui-shared/**'
+      - 'audit/cross-contract/check_no_react_product.py'
       - '.github/workflows/ui-spaces-v8.yml'
   push:
     branches: [main]
     paths:
-      - 'web/**'
       - 'client-ui-rs/**'
       - 'contracts/ui/**'
       - 'ui-shared/**'
+      - 'audit/cross-contract/check_no_react_product.py'
       - '.github/workflows/ui-spaces-v8.yml'
   workflow_dispatch:
 
@@ -26,25 +26,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  web-ui-and-parity:
-    name: Web UI typecheck, Vite build & IR validator parity
+  rust-only-guard-and-wasm:
+    name: React-free Guard & Rust WASM Clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Verify zero React product code or dependencies
+        run: python3 audit/cross-contract/check_no_react_product.py
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install Web UI dependencies
-        run: npm --prefix web ci --no-audit --no-fund
-      - name: TypeScript check
-        run: npm --prefix web run check
-      - name: Vite production build
-        run: npm --prefix web run build
-      - name: Canonical UI IR validator parity check
-        run: node web/src/ui-engine/validator.parity.mjs
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Rust/WASM Clippy check
+        run: cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --manifest-path client-ui-rs/Cargo.toml -- -D warnings
 
   rust-egui-client:
     name: Rust egui workspace test, clippy & Linux build check
@@ -60,12 +55,7 @@ jobs:
       - name: Cargo workspace clippy
         run: cargo clippy --workspace --all-targets --manifest-path client-ui-rs/Cargo.toml -- -D warnings
       - name: Cargo release check/build
-        run: |
-          if grep -q "client-app-desktop" client-ui-rs/Cargo.toml; then
-            cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
-          else
-            cargo build --release --workspace --manifest-path client-ui-rs/Cargo.toml
-          fi
+        run: cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
 
   rust-egui-windows-smoke:
     name: Rust egui Windows release & packaging smoke
@@ -83,14 +73,7 @@ jobs:
       - name: Cargo release / Windows package smoke
         shell: pwsh
         run: |
-          $manifest = Get-Content -Raw "client-ui-rs/Cargo.toml"
-          if ($manifest -match "client-app-desktop") {
-            cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
-          } else {
-            cargo build --release --workspace --manifest-path client-ui-rs/Cargo.toml
-          }
+          cargo build --release -p client-app-desktop --manifest-path client-ui-rs/Cargo.toml
           if (Test-Path "client-ui-rs/scripts/package-windows.ps1") {
             & client-ui-rs/scripts/package-windows.ps1
-          } elseif (Test-Path "scripts/package-windows.ps1") {
-            & scripts/package-windows.ps1
           }

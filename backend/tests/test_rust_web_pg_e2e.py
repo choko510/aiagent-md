@@ -404,7 +404,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                     boot_page.on("pageerror", lambda err: page_errors.append(str(err)))
                     try:
                         t0 = time.perf_counter()
-                        bresp = await boot_page.goto(f"{base_url}/rust-web/", wait_until="networkidle")
+                        bresp = await boot_page.goto(f"{base_url}/", wait_until="networkidle")
                         assert bresp is not None and bresp.status == 200
                         await boot_page.locator("#v8-login-view:not([hidden])").wait_for(timeout=15000)
                         cold_boot_trials_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
@@ -433,7 +433,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                 )
 
                 # 1. Unauthenticated boot (0 sample data, strict CSP)
-                resp = await page.goto(f"{base_url}/rust-web/", wait_until="networkidle")
+                resp = await page.goto(f"{base_url}/", wait_until="networkidle")
                 assert resp is not None and resp.status == 200
                 csp = resp.headers.get("content-security-policy", "")
                 assert "'wasm-unsafe-eval'" in csp

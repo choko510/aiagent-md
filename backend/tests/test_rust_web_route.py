@@ -1,4 +1,4 @@
-"""Tests for the isolated, feature-flagged /rust-web static WASM route."""
+"""Tests for R10 default Rust/WASM Web UI serving on /, /rust-web redirect, and /recovery."""
 
 from __future__ import annotations
 
@@ -21,14 +21,6 @@ EXPECTED_CSP = (
 )
 
 
-def _create_classic_dist(base: Path) -> Path:
-    dist = base / "classic-dist"
-    (dist / "assets").mkdir(parents=True)
-    (dist / "index.html").write_text("<!doctype html><html><body>classic-react</body></html>", encoding="utf-8")
-    (dist / "assets" / "app.js").write_text("console.log('classic');", encoding="utf-8")
-    return dist
-
-
 def _create_rust_dist(base: Path) -> Path:
     dist = base / "rust-web-dist"
     (dist / "pkg").mkdir(parents=True)
@@ -36,7 +28,9 @@ def _create_rust_dist(base: Path) -> Path:
     (dist / "pkg" / "client_app_web.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
     (dist / "pkg" / "boot.mjs").write_text("export const boot = () => {};", encoding="utf-8")
     (dist / "pkg" / "helper.js").write_text("console.log('rust-web');", encoding="utf-8")
-    (dist / "style.css").write_text("body { margin: 0; }", encoding="utf-8")
+    (dist / "app.css").write_text("body { margin: 0; }", encoding="utf-8")
+    (dist / "bootstrap.mjs").write_text("export const init = () => {};", encoding="utf-8")
+    (dist / "fallback-nomodule.js").write_text("console.log('recovery');", encoding="utf-8")
     return dist
 
 
@@ -50,85 +44,58 @@ def _assert_security_headers(headers: dict[str, str] | object) -> None:
     assert headers["referrer-policy"] == "no-referrer"  # type: ignore[index]
 
 
-@pytest.mark.parametrize("flag_value", [None, "", "0", "false", "FALSE", "yes", "on"])
-def test_rust_web_disabled_by_default_and_classic_react_unaffected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_value: str | None
+def test_rust_web_served_on_root_by_default_without_feature_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    classic_dist = _create_classic_dist(tmp_path)
-    rust_dist = _create_rust_dist(tmp_path)
-
-    if flag_value is None:
-        monkeypatch.delenv("AIAGENT_RUST_WEB_ENABLED", raising=False)
-    else:
-        monkeypatch.setenv("AIAGENT_RUST_WEB_ENABLED", flag_value)
-    monkeypatch.setenv("AIAGENT_RUST_WEB_DIST_DIR", str(rust_dist))
-
-    app = create_app(db=SimpleNamespace(), web_dist_dir=classic_dist)  # type: ignore[arg-type]
-    with TestClient(app) as client:
-        assert client.get("/rust-web").status_code == 404
-        assert client.get("/rust-web/").status_code == 404
-        assert client.get("/rust-web/pkg/client_app_web.wasm").status_code == 404
-
-        classic_root = client.get("/")
-        assert classic_root.status_code == 200
-        assert "classic-react" in classic_root.text
-        assert "content-security-policy" not in classic_root.headers
-
-        classic_asset = client.get("/assets/app.js")
-        assert classic_asset.status_code == 200
-        assert "classic" in classic_asset.text
-
-
-@pytest.mark.parametrize("flag_value", ["1", "true", "TRUE", " true "])
-def test_rust_web_enabled_serves_assets_headers_blocks_traversal_and_coexists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_value: str
-) -> None:
-    classic_dist = _create_classic_dist(tmp_path)
     rust_dist = _create_rust_dist(tmp_path)
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("TOP_SECRET", encoding="utf-8")
+    (rust_dist / "escape.txt").symlink_to(secret_file)
 
-    # Symlink escaping rust_dist_root must also be rejected
-    escape_link = rust_dist / "escape.txt"
-    escape_link.symlink_to(secret_file)
-
-    monkeypatch.setenv("AIAGENT_RUST_WEB_ENABLED", flag_value)
+    monkeypatch.delenv("AIAGENT_RUST_WEB_ENABLED", raising=False)
     monkeypatch.setenv("AIAGENT_RUST_WEB_DIST_DIR", str(rust_dist))
 
-    app = create_app(db=SimpleNamespace(), web_dist_dir=classic_dist)  # type: ignore[arg-type]
+    app = create_app(db=SimpleNamespace())  # type: ignore[arg-type]
     with TestClient(app) as client:
-        # Index on both /rust-web and /rust-web/
-        for path in ("/rust-web", "/rust-web/"):
-            resp = client.get(path)
-            assert resp.status_code == 200
-            assert "rust-wasm-shell" in resp.text
-            _assert_security_headers(resp.headers)
+        # Root / serves Rust WASM UI directly with strict CSP + Cache-Control
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "rust-wasm-shell" in root_resp.text
+        _assert_security_headers(root_resp.headers)
+        assert root_resp.headers["cache-control"] == "no-cache"
 
-        # .wasm served as application/wasm
-        wasm_resp = client.get("/rust-web/pkg/client_app_web.wasm")
+        # Root static assets served with exact MIME types & security headers
+        wasm_resp = client.get("/pkg/client_app_web.wasm")
         assert wasm_resp.status_code == 200
         assert wasm_resp.headers["content-type"].startswith("application/wasm")
         assert wasm_resp.content == b"\x00asm\x01\x00\x00\x00"
         _assert_security_headers(wasm_resp.headers)
+        assert "max-age=3600" in wasm_resp.headers["cache-control"]
 
-        # .mjs / .js served as application/javascript
-        for js_path in ("/rust-web/pkg/boot.mjs", "/rust-web/pkg/helper.js"):
+        for js_path in ("/bootstrap.mjs", "/fallback-nomodule.js", "/pkg/boot.mjs", "/pkg/helper.js"):
             js_resp = client.get(js_path)
             assert js_resp.status_code == 200
             assert js_resp.headers["content-type"].startswith("application/javascript")
             _assert_security_headers(js_resp.headers)
 
-        # .css served as text/css
-        css_resp = client.get("/rust-web/style.css")
+        css_resp = client.get("/app.css")
         assert css_resp.status_code == 200
         assert css_resp.headers["content-type"].startswith("text/css")
         _assert_security_headers(css_resp.headers)
 
-        # Path traversal attempts rejected with 404
+        # /rust-web and /rust-web/ redirect to / preserving query string
+        for legacy_path in ("/rust-web?tab=console&sub=tasks", "/rust-web/?ui=v8&safe_mode=1"):
+            redir = client.get(legacy_path, follow_redirects=False)
+            assert redir.status_code == 307
+            expected_qs = legacy_path.split("?", 1)[1]
+            assert redir.headers["location"] == f"/?{expected_qs}"
+            _assert_security_headers(redir.headers)
+
+        # Path traversal & symlink escapes rejected with 404
         for bad_path in (
+            "/pkg/%2e%2e/%2e%2e/secret.txt",
             "/rust-web/../secret.txt",
             "/rust-web/%2e%2e/secret.txt",
-            "/rust-web/pkg/%2e%2e/%2e%2e/secret.txt",
             "/rust-web/escape.txt",
             "/rust-web/does-not-exist.wasm",
         ):
@@ -136,51 +103,38 @@ def test_rust_web_enabled_serves_assets_headers_blocks_traversal_and_coexists(
             assert bad_resp.status_code == 404
             assert "TOP_SECRET" not in bad_resp.text
 
-        # Classic React / coexists untouched
-        classic_root = client.get("/")
-        assert classic_root.status_code == 200
-        assert "classic-react" in classic_root.text
-        assert "content-security-policy" not in classic_root.headers
 
-        classic_asset = client.get("/assets/app.js")
-        assert classic_asset.status_code == 200
-        assert "classic" in classic_asset.text
-
-
-def test_rust_web_explicit_args_override_env_and_require_index_html(
+def test_static_recovery_always_available_and_explicit_disable_respected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rust_dist = _create_rust_dist(tmp_path)
     empty_dist = tmp_path / "empty-rust-dist"
     empty_dist.mkdir()
 
-    # Explicit False disables even when env var is "1"
-    monkeypatch.setenv("AIAGENT_RUST_WEB_ENABLED", "1")
+    # Explicit False disables / static mounting, but /recovery remains available
     app_disabled = create_app(
         db=SimpleNamespace(),  # type: ignore[arg-type]
         rust_web_dist_dir=rust_dist,
         rust_web_enabled=False,
     )
     with TestClient(app_disabled) as client:
+        assert client.get("/").status_code == 404
         assert client.get("/rust-web").status_code == 404
+        rec = client.get("/recovery")
+        assert rec.status_code == 200
+        assert "Safe-Start" in rec.text
+        assert "/?safe_mode=1" in rec.text
+        assert "/healthz" in rec.text
+        assert rec.headers["cache-control"] == "no-store"
+        _assert_security_headers(rec.headers)
 
-    # Explicit True enables even when env var is unset
-    monkeypatch.delenv("AIAGENT_RUST_WEB_ENABLED", raising=False)
-    app_enabled = create_app(
-        db=SimpleNamespace(),  # type: ignore[arg-type]
-        rust_web_dist_dir=rust_dist,
-        rust_web_enabled=True,
-    )
-    with TestClient(app_enabled) as client:
-        resp = client.get("/rust-web")
-        assert resp.status_code == 200
-        _assert_security_headers(resp.headers)
-
-    # Missing index.html -> route not registered (404)
+    # Missing index.html -> / not registered (404), /recovery still works
+    monkeypatch.delenv("AIAGENT_RUST_WEB_DIST_DIR", raising=False)
     app_missing_index = create_app(
         db=SimpleNamespace(),  # type: ignore[arg-type]
         rust_web_dist_dir=empty_dist,
         rust_web_enabled=True,
     )
     with TestClient(app_missing_index) as client:
-        assert client.get("/rust-web").status_code == 404
+        assert client.get("/").status_code == 404
+        assert client.get("/recovery").status_code == 200

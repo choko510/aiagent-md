@@ -71,16 +71,6 @@ jobs:
       AIAGENT_TEST_PG_URL: postgresql://postgres:ci@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        if: matrix.suite != 'core'
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Build Web UI bundle for Playwright UI E2E
-        if: matrix.suite != 'core'
-        working-directory: web
-        run: npm ci --no-audit --no-fund && npm run build
       - uses: astral-sh/setup-uv@v6
         with: {version: '0.12.3'}
       - run: uv sync --locked --python ${{ matrix.python }}
