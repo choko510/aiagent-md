@@ -50,7 +50,11 @@ impl ActivityFilter {
             Self::Watch => kind == "watch",
             Self::Approval => kind == "approval",
             Self::Completed => {
-                kind == "completed" || matches!(status.as_str(), "COMPLETED" | "SUCCEEDED" | "DONE")
+                kind == "completed"
+                    || matches!(
+                        client_core::RunStatus::parse(&status),
+                        client_core::RunStatus::Completed | client_core::RunStatus::Partial
+                    )
             }
         }
     }

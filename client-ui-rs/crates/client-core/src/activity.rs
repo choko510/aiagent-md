@@ -69,9 +69,62 @@ pub enum RunStatus {
     Running,
     Paused,
     Completed,
+    Partial,
     Failed,
     Cancelled,
+    Expired,
+    BudgetExhausted,
     Unknown,
+}
+
+impl RunStatus {
+    /// Parses backend or SSE run status strings (case-insensitive) into the canonical
+    /// `RunStatus`, covering all backend terminal states (`SUCCEEDED`, `PARTIAL`, `FAILED`,
+    /// `CANCELLED`, `EXPIRED`, `BUDGET_EXHAUSTED`) and legacy aliases.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "QUEUED" | "PENDING" => Self::Queued,
+            "RUNNING" | "IN_PROGRESS" | "STREAMING" | "CANCELLING" | "CANCELING" => Self::Running,
+            "PAUSED" | "WAITING_APPROVAL" | "AWAITING_APPROVAL" => Self::Paused,
+            "SUCCEEDED" | "COMPLETED" | "DONE" => Self::Completed,
+            "PARTIAL" => Self::Partial,
+            "FAILED" | "ERROR" => Self::Failed,
+            "CANCELLED" | "CANCELED" => Self::Cancelled,
+            "EXPIRED" | "TIMED_OUT" | "TIMEOUT" => Self::Expired,
+            "BUDGET_EXHAUSTED" => Self::BudgetExhausted,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed
+                | Self::Partial
+                | Self::Failed
+                | Self::Cancelled
+                | Self::Expired
+                | Self::BudgetExhausted
+        )
+    }
+
+    #[must_use]
+    pub const fn as_canonical_str(self) -> &'static str {
+        match self {
+            Self::Queued => "QUEUED",
+            Self::Running => "RUNNING",
+            Self::Paused => "PAUSED",
+            Self::Completed => "SUCCEEDED",
+            Self::Partial => "PARTIAL",
+            Self::Failed => "FAILED",
+            Self::Cancelled => "CANCELLED",
+            Self::Expired => "EXPIRED",
+            Self::BudgetExhausted => "BUDGET_EXHAUSTED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

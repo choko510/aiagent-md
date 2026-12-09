@@ -1780,3 +1780,68 @@ fn f1_05_04_task_control_outcome_unknown_and_reconnect_reconciliation() {
         client_app_ios::IosTaskControlStatus::Cancelled
     );
 }
+
+#[test]
+fn r10_0_02_security_purge_and_revoke_effects_never_drop_past_64_and_require_ack() {
+    use client_app_ios::{IosSecurityEffectsAck, IosSession};
+
+    let mut session =
+        IosSession::new_with_url_session_queue("https://spaces.example.com").expect("session");
+
+    // Enqueue 100 distinct KV purge prefixes and 100 object URLs (> old 64 cap), plus duplicates
+    for i in 0..100usize {
+        session.enqueue_kv_purge_prefix(&format!("tenant-a:prefix-{i:03}"));
+        session.enqueue_kv_purge_prefix(&format!("tenant-a:prefix-{i:03}")); // duplicate
+        session.enqueue_revoked_object_urls(&[
+            format!("blob:https://spaces.example.com/{i:03}"),
+            format!("blob:https://spaces.example.com/{i:03}"),
+        ]);
+    }
+    session.pending_secret_store_purge = true;
+
+    // Poll returns all 100 items non-destructively (simulating host failure / retry)
+    let poll1 = session.poll_events();
+    assert!(poll1.pending_security_effects.purge_secret_store);
+    assert!(!poll1.pending_security_effects.purge_all_kv);
+    assert_eq!(poll1.pending_security_effects.purge_kv_prefixes.len(), 100);
+    assert_eq!(poll1.pending_security_effects.revoke_object_urls.len(), 100);
+
+    // Without ACK, a second poll (e.g. after background/resume) still delivers all 100 items
+    let _ = session.on_background();
+    let _ = session.on_resume();
+    let poll2 = session.poll_events();
+    assert_eq!(poll2.pending_security_effects.purge_kv_prefixes.len(), 100);
+    assert_eq!(poll2.pending_security_effects.revoke_object_urls.len(), 100);
+
+    // Partial ACK clears only acknowledged entries
+    let remaining = session.ack_security_effects(&IosSecurityEffectsAck {
+        purged_secret_store: true,
+        purged_all_kv: false,
+        purged_kv_prefixes: (0..40).map(|i| format!("tenant-a:prefix-{i:03}")).collect(),
+        revoked_object_urls: (0..50)
+            .map(|i| format!("blob:https://spaces.example.com/{i:03}"))
+            .collect(),
+    });
+    assert!(!remaining.purge_secret_store);
+    assert_eq!(remaining.purge_kv_prefixes.len(), 60);
+    assert_eq!(remaining.revoke_object_urls.len(), 50);
+
+    // Pushing past 256 unacknowledged KV prefixes escalates fail-closed to purge_all_kv
+    for i in 100..360usize {
+        session.enqueue_kv_purge_prefix(&format!("tenant-b:prefix-{i:03}"));
+    }
+    let escalated = session.pending_security_effects();
+    assert!(escalated.purge_all_kv);
+    assert!(escalated.purge_kv_prefixes.is_empty());
+
+    // Full ACK clears escalated purge_all_kv
+    let cleared = session.ack_security_effects(&IosSecurityEffectsAck {
+        purged_secret_store: false,
+        purged_all_kv: true,
+        purged_kv_prefixes: Vec::new(),
+        revoked_object_urls: escalated.revoke_object_urls,
+    });
+    assert!(!cleared.purge_all_kv);
+    assert!(cleared.purge_kv_prefixes.is_empty());
+    assert!(cleared.revoke_object_urls.is_empty());
+}

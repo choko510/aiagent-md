@@ -60,6 +60,17 @@ char *aiagent_ios_verify_session(
 char *aiagent_ios_poll_events_json(AiAgentIosSession *session);
 
 /**
+ * Acknowledges completed host-side security/resource-cleanup effects (secret store purge,
+ * KV prefix/full purge, object URL revocation) so only confirmed effects are dequeued.
+ *
+ * @param session Valid session handle from aiagent_ios_create_session.
+ * @param ack_json NUL-terminated UTF-8 JSON IosSecurityEffectsAck.
+ * @return Heap-allocated NUL-terminated UTF-8 JSON response. Must be freed with aiagent_ios_free_string.
+ */
+char *aiagent_ios_ack_security_effects_json(AiAgentIosSession *session, const char *ack_json);
+
+
+/**
  * Polls pending HTTP and Durable SSE transport requests queued by Rust for execution
  * by the Swift URLSession transport adapter (IosTransportAdapter.swift).
  *

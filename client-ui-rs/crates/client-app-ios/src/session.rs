@@ -476,6 +476,33 @@ pub struct IosPolledEventSummary {
     pub detail: Option<String>,
 }
 
+/// Pending security and resource-cleanup effects that MUST be executed and acknowledged
+/// by the Swift/iOS host. Unlike UI `notices`, these effects are never silently dropped on
+/// queue length; if unacknowledged KV purge prefixes grow past the coalescing threshold,
+/// `purge_all_kv` escalates fail-closed to a full KV wipe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct IosSecurityEffectsBatch {
+    pub purge_secret_store: bool,
+    pub purge_all_kv: bool,
+    pub purge_kv_prefixes: Vec<String>,
+    pub revoke_object_urls: Vec<String>,
+}
+
+/// Host acknowledgment payload confirming which security/resource effects completed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct IosSecurityEffectsAck {
+    #[serde(default)]
+    pub purged_secret_store: bool,
+    #[serde(default)]
+    pub purged_all_kv: bool,
+    #[serde(default)]
+    pub purged_kv_prefixes: Vec<String>,
+    #[serde(default)]
+    pub revoked_object_urls: Vec<String>,
+}
+
 /// Response returned from `aiagent_ios_poll_events_json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -483,6 +510,8 @@ pub struct IosPollEventsResponse {
     pub ok: bool,
     pub event_count: usize,
     pub events: Vec<IosPolledEventSummary>,
+    #[serde(default)]
+    pub pending_security_effects: IosSecurityEffectsBatch,
     pub state: IosSessionSnapshot,
 }
 
@@ -517,6 +546,7 @@ pub struct IosSession {
     pub keychain_contract: IosKeychainContract,
     pub available_models: Vec<String>,
     pub pending_secret_store_purge: bool,
+    pub pending_full_kv_purge: bool,
     pub pending_kv_purge_prefixes: Vec<String>,
     pub revoked_object_urls: Vec<String>,
     pub notices: Vec<String>,
@@ -586,6 +616,7 @@ impl IosSession {
             keychain_contract: IosKeychainContract::default(),
             available_models: Vec::new(),
             pending_secret_store_purge: false,
+            pending_full_kv_purge: false,
             pending_kv_purge_prefixes: Vec::new(),
             revoked_object_urls: Vec::new(),
             notices: Vec::new(),
@@ -934,17 +965,10 @@ impl IosSession {
                     self.pending_secret_store_purge = true;
                 }
                 Effect::PurgeKvPrefix { prefix } => {
-                    if self.pending_kv_purge_prefixes.len() >= 64 {
-                        self.pending_kv_purge_prefixes.remove(0);
-                    }
-                    self.pending_kv_purge_prefixes.push(prefix.clone());
+                    self.enqueue_kv_purge_prefix(prefix);
                 }
                 Effect::RevokeObjectUrls { urls } => {
-                    self.revoked_object_urls.extend(urls.iter().cloned());
-                    if self.revoked_object_urls.len() > 64 {
-                        let excess = self.revoked_object_urls.len() - 64;
-                        self.revoked_object_urls.drain(..excess);
-                    }
+                    self.enqueue_revoked_object_urls(urls);
                 }
                 Effect::PostMessage {
                     session_epoch,
@@ -2932,8 +2956,73 @@ impl IosSession {
             ok: true,
             event_count: summaries.len(),
             events: summaries,
+            pending_security_effects: self.pending_security_effects(),
             state: self.snapshot(),
         }
+    }
+
+    /// Enqueues a KV prefix purge without ever silently dropping unacknowledged entries.
+    /// Deduplicates identical prefixes and escalates fail-closed to `pending_full_kv_purge`
+    /// if a wildcard/empty prefix arrives or unacknowledged entries exceed 256.
+    pub fn enqueue_kv_purge_prefix(&mut self, prefix: &str) {
+        if self.pending_full_kv_purge {
+            return;
+        }
+        if prefix.is_empty() || prefix == "*" {
+            self.pending_full_kv_purge = true;
+            self.pending_kv_purge_prefixes.clear();
+            return;
+        }
+        if !self.pending_kv_purge_prefixes.iter().any(|p| p == prefix) {
+            if self.pending_kv_purge_prefixes.len() >= 256 {
+                // Fail-closed escalation: never drop an unacknowledged purge prefix;
+                // coalesce into a full KV wipe instead.
+                self.pending_full_kv_purge = true;
+                self.pending_kv_purge_prefixes.clear();
+            } else {
+                self.pending_kv_purge_prefixes.push(prefix.to_owned());
+            }
+        }
+    }
+
+    /// Enqueues object URLs for revocation without dropping unacknowledged URLs; deduplicates.
+    pub fn enqueue_revoked_object_urls(&mut self, urls: &[String]) {
+        for url in urls {
+            if !url.is_empty() && !self.revoked_object_urls.iter().any(|u| u == url) {
+                self.revoked_object_urls.push(url.clone());
+            }
+        }
+    }
+
+    /// Returns a non-destructive snapshot of all pending security/resource-cleanup effects.
+    #[must_use]
+    pub fn pending_security_effects(&self) -> IosSecurityEffectsBatch {
+        IosSecurityEffectsBatch {
+            purge_secret_store: self.pending_secret_store_purge,
+            purge_all_kv: self.pending_full_kv_purge,
+            purge_kv_prefixes: self.pending_kv_purge_prefixes.clone(),
+            revoke_object_urls: self.revoked_object_urls.clone(),
+        }
+    }
+
+    /// Clears only the security/resource-cleanup effects explicitly acknowledged as completed
+    /// by the host. Unacknowledged effects remain queued for retry on the next poll.
+    pub fn ack_security_effects(&mut self, ack: &IosSecurityEffectsAck) -> IosSecurityEffectsBatch {
+        if ack.purged_secret_store {
+            self.pending_secret_store_purge = false;
+        }
+        if ack.purged_all_kv {
+            self.pending_full_kv_purge = false;
+            self.pending_kv_purge_prefixes.clear();
+        } else if !ack.purged_kv_prefixes.is_empty() {
+            self.pending_kv_purge_prefixes
+                .retain(|p| !ack.purged_kv_prefixes.iter().any(|done| done == p));
+        }
+        if !ack.revoked_object_urls.is_empty() {
+            self.revoked_object_urls
+                .retain(|u| !ack.revoked_object_urls.iter().any(|done| done == u));
+        }
+        self.pending_security_effects()
     }
 
     fn sync_approvals_from_activity(&mut self, items: &[client_core::ActivityItem]) {

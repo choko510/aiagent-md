@@ -96,11 +96,20 @@ impl fmt::Display for IdempotencyError {
 
 impl std::error::Error for IdempotencyError {}
 
+/// Default retention window (24 hours) for `Succeeded` idempotency records before
+/// TTL-based cleanup may evict them. `Pending`, `FailedRetryable`, and
+/// `UnknownNeedsReconciliation` entries are never auto-evicted.
+pub const DEFAULT_SUCCEEDED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Minimum interval between opportunistic TTL sweeps (5 minutes) to avoid per-op scans.
+const TTL_SWEEP_INTERVAL_MS: u64 = 5 * 60 * 1000;
+
 /// Issues and retains a stable `idempotency_key` per logical operation, and
 /// blocks blind retries whenever an operation enters `UNKNOWN` status.
 #[derive(Debug, Clone, Default)]
 pub struct IdempotencyTracker {
     operations: BTreeMap<String, TrackedOperation>,
+    last_ttl_sweep_ms: u64,
 }
 
 impl IdempotencyTracker {
@@ -162,7 +171,7 @@ impl IdempotencyTracker {
             updated_at_ms: now_ms,
         };
         self.operations.insert(logical_op_id.to_owned(), op);
-        self.prune_settled(512);
+        self.maybe_sweep_expired_succeeded(now_ms);
         Ok(idempotency_key)
     }
 
@@ -177,7 +186,7 @@ impl IdempotencyTracker {
             .ok_or_else(|| IdempotencyError::NotFound(logical_op_id.to_owned()))?;
         op.outcome = OperationOutcome::Succeeded;
         op.updated_at_ms = now_ms;
-        self.prune_settled(512);
+        self.maybe_sweep_expired_succeeded(now_ms);
         Ok(())
     }
 
@@ -258,31 +267,31 @@ impl IdempotencyTracker {
         self.operations.is_empty()
     }
 
-    /// Evicts oldest settled (`Succeeded` / `FailedRetryable`) entries when their count
-    /// exceeds `max_settled`. `Pending` and `UnknownNeedsReconciliation` entries are NEVER evicted.
-    pub fn prune_settled(&mut self, max_settled: usize) {
-        let mut settled: Vec<(u64, String)> = self
-            .operations
-            .iter()
-            .filter(|(_, op)| {
-                matches!(
-                    op.outcome,
-                    OperationOutcome::Succeeded | OperationOutcome::FailedRetryable { .. }
-                )
-            })
-            .map(|(k, op)| (op.updated_at_ms, k.clone()))
-            .collect();
-        if settled.len() <= max_settled {
+    fn maybe_sweep_expired_succeeded(&mut self, now_ms: u64) {
+        if now_ms < self.last_ttl_sweep_ms.saturating_add(TTL_SWEEP_INTERVAL_MS) {
             return;
         }
-        settled.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let to_remove = settled.len() - max_settled;
-        for (_, key) in settled.into_iter().take(to_remove) {
-            self.operations.remove(&key);
-        }
+        self.last_ttl_sweep_ms = now_ms;
+        self.prune_expired_succeeded(now_ms, DEFAULT_SUCCEEDED_RETENTION_MS);
+    }
+
+    /// Removes only `Succeeded` entries strictly older than `max_age_ms` relative to `now_ms`.
+    ///
+    /// `Pending`, `FailedRetryable`, and `UnknownNeedsReconciliation` entries are NEVER evicted,
+    /// and recent `Succeeded` entries are never evicted solely due to entry count.
+    pub fn prune_expired_succeeded(&mut self, now_ms: u64, max_age_ms: u64) -> usize {
+        let before = self.operations.len();
+        self.operations.retain(|_, op| {
+            if !matches!(op.outcome, OperationOutcome::Succeeded) {
+                return true;
+            }
+            now_ms < op.updated_at_ms.saturating_add(max_age_ms)
+        });
+        before - self.operations.len()
     }
 
     pub fn purge(&mut self) {
         self.operations.clear();
+        self.last_ttl_sweep_ms = 0;
     }
 }

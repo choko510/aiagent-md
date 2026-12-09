@@ -26,7 +26,8 @@ pub use chat::{
     VirtualizerState, estimate_message_height,
 };
 pub use idempotency::{
-    IdempotencyError, IdempotencyTracker, OperationKind, OperationOutcome, TrackedOperation,
+    DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, OperationKind,
+    OperationOutcome, TrackedOperation,
 };
 pub use navigation::{
     ChannelSummary, ComposerPlacement, HISTORY_HOVER_DELAY_MS, HistoryOverlayState,

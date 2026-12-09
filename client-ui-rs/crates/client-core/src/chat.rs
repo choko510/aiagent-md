@@ -72,6 +72,8 @@ pub struct KeysetCursorState {
 }
 
 /// Per-run live streaming accumulation buffer supporting concurrent multi-run responses.
+use crate::activity::RunStatus;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamingRunBuffer {
@@ -444,6 +446,9 @@ pub struct ChatTimelineState {
     index_by_id: BTreeMap<String, usize>,
     pub cursor: KeysetCursorState,
     pub active_streams: BTreeMap<String, StreamingRunBuffer>,
+    /// Bounded set of recently finalized run IDs so delayed out-of-order `stream_delta`
+    /// or `run_state` events never resurrect a completed stream buffer.
+    finalized_run_ids: BTreeSet<String>,
     pub draft_text: String,
     pub ime_guard: ImeCompositionGuard,
     pub selected_model: Option<String>,
@@ -570,11 +575,21 @@ impl ChatTimelineState {
         if self.management.deleted_message_ids.contains(&msg.id) {
             return;
         }
+        let search_query = self.management.search_query.trim().to_lowercase();
         if let Some(idx) = self.resolve_index_by_id(&msg.id) {
             let order_unchanged = self.messages[idx].created_at == msg.created_at;
+            let was_matching = !search_query.is_empty()
+                && self.messages[idx]
+                    .content
+                    .to_lowercase()
+                    .contains(&search_query);
+            let now_matching =
+                !search_query.is_empty() && msg.content.to_lowercase().contains(&search_query);
             self.messages[idx] = msg;
             if order_unchanged {
-                self.refresh_search_matches();
+                if was_matching != now_matching {
+                    self.refresh_search_matches();
+                }
                 return;
             }
         } else {
@@ -584,10 +599,14 @@ impl ChatTimelineState {
                 .is_none_or(|last| (&last.created_at, &last.id) < (&msg.created_at, &msg.id));
             let idx = self.messages.len();
             let id = msg.id.clone();
+            let matches_search =
+                !search_query.is_empty() && msg.content.to_lowercase().contains(&search_query);
             self.messages.push(msg);
             if is_strictly_newer {
-                self.index_by_id.insert(id, idx);
-                self.refresh_search_matches();
+                self.index_by_id.insert(id.clone(), idx);
+                if matches_search {
+                    self.management.search_matches.push(id);
+                }
                 return;
             }
         }
@@ -601,7 +620,19 @@ impl ChatTimelineState {
         self.refresh_search_matches();
     }
 
+    fn record_finalized_run(&mut self, run_id: &str) {
+        if self.finalized_run_ids.len() >= 256
+            && let Some(oldest) = self.finalized_run_ids.iter().next().cloned()
+        {
+            self.finalized_run_ids.remove(&oldest);
+        }
+        self.finalized_run_ids.insert(run_id.to_owned());
+    }
+
     pub fn apply_stream_delta(&mut self, input: StreamDeltaInput) {
+        if self.finalized_run_ids.contains(&input.run_id) {
+            return;
+        }
         let entry = self
             .active_streams
             .entry(input.run_id.clone())
@@ -609,7 +640,7 @@ impl ChatTimelineState {
                 run_id: input.run_id,
                 task_id: input.task_id.clone(),
                 reply_to_message_id: input.reply_to_message_id.clone(),
-                state: "streaming".to_owned(),
+                state: "STREAMING".to_owned(),
                 accumulated_text: String::new(),
                 seen_chunk_ids: BTreeSet::new(),
                 last_seq: 0,
@@ -635,21 +666,28 @@ impl ChatTimelineState {
     }
 
     pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
-        let is_terminal = matches!(
-            state.as_str(),
-            "failed" | "canceled" | "cancelled" | "completed"
-        );
-        if is_terminal {
+        let parsed = RunStatus::parse(&state);
+        if self.finalized_run_ids.contains(&run_id) {
+            return;
+        }
+        if parsed.is_terminal() {
             if let Some(existing) = self.active_streams.get(&run_id)
                 && existing.accumulated_text.is_empty()
             {
                 self.active_streams.remove(&run_id);
+                self.record_finalized_run(&run_id);
                 return;
             }
             if !self.active_streams.contains_key(&run_id) {
+                self.record_finalized_run(&run_id);
                 return;
             }
         }
+        let normalized_state = if parsed == RunStatus::Unknown {
+            state
+        } else {
+            parsed.as_canonical_str().to_owned()
+        };
         let entry = self
             .active_streams
             .entry(run_id.clone())
@@ -657,7 +695,7 @@ impl ChatTimelineState {
                 run_id,
                 task_id: task_id.clone(),
                 reply_to_message_id: None,
-                state: state.clone(),
+                state: normalized_state.clone(),
                 accumulated_text: String::new(),
                 seen_chunk_ids: BTreeSet::new(),
                 last_seq: 0,
@@ -666,12 +704,13 @@ impl ChatTimelineState {
         if entry.task_id.is_none() {
             entry.task_id = task_id;
         }
-        entry.state = state;
+        entry.state = normalized_state;
     }
 
     pub fn apply_message_final(&mut self, message: ChatMessage) {
         if let Some(ref run_id) = message.run_id {
             self.active_streams.remove(run_id);
+            self.record_finalized_run(run_id);
         }
         self.upsert_message(message);
     }
@@ -741,6 +780,7 @@ impl ChatTimelineState {
         self.index_by_id.clear();
         self.cursor = KeysetCursorState::default();
         self.active_streams.clear();
+        self.finalized_run_ids.clear();
         self.draft_text.clear();
         self.ime_guard = ImeCompositionGuard::default();
         self.selected_model = None;

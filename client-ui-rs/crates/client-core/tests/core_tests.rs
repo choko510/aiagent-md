@@ -1558,3 +1558,277 @@ fn clear_messages_and_channel_switch_never_leave_stale_index_by_id() {
     assert_eq!(state.chat.messages.len(), 1);
     assert_eq!(state.chat.messages[0].content, "recovered");
 }
+
+// R10-0-01: IdempotencyTracker safety across >512 ops, retries, TTL expiration, and purge
+#[test]
+fn r10_0_01_idempotency_never_drops_active_or_recent_succeeded_past_512() {
+    use client_core::{
+        DEFAULT_SUCCEEDED_RETENTION_MS, IdempotencyError, IdempotencyTracker, OperationKind,
+        OperationOutcome,
+    };
+
+    let mut tracker = IdempotencyTracker::default();
+    let base_ts: u64 = 1_700_000_000_000;
+
+    // Register Pending, Unknown, and FailedRetryable operations first
+    let k_pending = tracker
+        .begin_or_reuse("op-pending", OperationKind::SendMessage, b"p", 1, base_ts)
+        .unwrap();
+    let _k_unknown = tracker
+        .begin_or_reuse(
+            "op-unknown",
+            OperationKind::ApprovalDecision,
+            b"u",
+            1,
+            base_ts,
+        )
+        .unwrap();
+    tracker
+        .mark_unknown("op-unknown", "timeout".into(), base_ts + 1)
+        .unwrap();
+    let k_retry = tracker
+        .begin_or_reuse("op-retry", OperationKind::TaskControl, b"r", 1, base_ts)
+        .unwrap();
+    tracker
+        .mark_failed_retryable("op-retry", "503".into(), base_ts + 2)
+        .unwrap();
+
+    // Register and succeed 600 operations (> 512) within the same session window
+    for i in 0..600u64 {
+        let op_id = format!("op-succ-{i:04}");
+        let payload = format!("payload-{i}");
+        tracker
+            .begin_or_reuse(
+                &op_id,
+                OperationKind::SendMessage,
+                payload.as_bytes(),
+                1,
+                base_ts + 10 + i,
+            )
+            .unwrap();
+        tracker.mark_succeeded(&op_id, base_ts + 10 + i).unwrap();
+    }
+
+    // Earliest succeeded op must STILL reject duplicate execution and payload mismatch
+    assert_eq!(
+        tracker.begin_or_reuse(
+            "op-succ-0000",
+            OperationKind::SendMessage,
+            b"payload-0",
+            1,
+            base_ts + 1000
+        ),
+        Err(IdempotencyError::AlreadySucceeded {
+            logical_op_id: "op-succ-0000".into()
+        })
+    );
+    assert_eq!(
+        tracker.begin_or_reuse(
+            "op-succ-0000",
+            OperationKind::SendMessage,
+            b"tampered",
+            1,
+            base_ts + 1000
+        ),
+        Err(IdempotencyError::PayloadMismatch {
+            logical_op_id: "op-succ-0000".into()
+        })
+    );
+
+    // Pending, Unknown, and FailedRetryable must all remain protected
+    assert_eq!(
+        tracker.begin_or_reuse(
+            "op-pending",
+            OperationKind::SendMessage,
+            b"p",
+            1,
+            base_ts + 1000
+        ),
+        Ok(k_pending)
+    );
+    assert!(tracker.is_locked_unknown("op-unknown"));
+    assert_eq!(
+        tracker.begin_or_reuse(
+            "op-retry",
+            OperationKind::TaskControl,
+            b"r",
+            1,
+            base_ts + 1000
+        ),
+        Ok(k_retry)
+    );
+    // Put op-retry back to FailedRetryable to verify TTL sweep protects it
+    tracker
+        .mark_failed_retryable("op-retry", "still 503".into(), base_ts + 1001)
+        .unwrap();
+
+    // After DEFAULT_SUCCEEDED_RETENTION_MS (24h), TTL sweep evicts ONLY expired Succeeded ops
+    let after_24h = base_ts + DEFAULT_SUCCEEDED_RETENTION_MS + 10_000;
+    let evicted = tracker.prune_expired_succeeded(after_24h, DEFAULT_SUCCEEDED_RETENTION_MS);
+    assert_eq!(evicted, 600);
+    assert!(tracker.get("op-succ-0000").is_none());
+    assert_eq!(
+        tracker.get("op-pending").unwrap().outcome,
+        OperationOutcome::Pending
+    );
+    assert!(tracker.is_locked_unknown("op-unknown"));
+    assert!(matches!(
+        tracker.get("op-retry").unwrap().outcome,
+        OperationOutcome::FailedRetryable { .. }
+    ));
+
+    // Reconcile unknown and session purge
+    tracker
+        .reconcile("op-unknown", true, after_24h + 1)
+        .unwrap();
+    assert_eq!(
+        tracker.get("op-unknown").unwrap().outcome,
+        OperationOutcome::Succeeded
+    );
+    tracker.purge();
+    assert!(tracker.is_empty());
+}
+
+// R10-0-03: Unified SSE RunStatus contract across all backend terminal states & out-of-order events
+#[test]
+fn r10_0_03_unified_run_status_and_out_of_order_stream_protection() {
+    use client_core::{RunStatus, StreamDeltaInput};
+
+    for raw in [
+        "SUCCEEDED",
+        "PARTIAL",
+        "FAILED",
+        "CANCELLED",
+        "EXPIRED",
+        "BUDGET_EXHAUSTED",
+        "succeeded",
+        "completed",
+        "canceled",
+        "budget_exhausted",
+    ] {
+        assert!(
+            RunStatus::parse(raw).is_terminal(),
+            "expected {raw} to be terminal"
+        );
+    }
+    for raw in [
+        "QUEUED",
+        "RUNNING",
+        "STREAMING",
+        "WAITING_APPROVAL",
+        "CANCELLING",
+    ] {
+        assert!(
+            !RunStatus::parse(raw).is_terminal(),
+            "expected {raw} to be non-terminal"
+        );
+    }
+
+    let mut state = AppState::default();
+    // Terminal state on empty buffer releases immediately and records finalized run
+    state.chat.apply_run_state(
+        "run-budget".into(),
+        Some("t-1".into()),
+        "BUDGET_EXHAUSTED".into(),
+    );
+    assert!(!state.chat.active_streams.contains_key("run-budget"));
+
+    // Delayed out-of-order delta for an already finalized run must not resurrect a zombie buffer
+    state.chat.apply_stream_delta(StreamDeltaInput {
+        run_id: "run-budget".into(),
+        task_id: Some("t-1".into()),
+        reply_to_message_id: None,
+        chunk_id: "c-late".into(),
+        seq: 1,
+        delta: "late chunk".into(),
+        cursor: None,
+    });
+    assert!(!state.chat.active_streams.contains_key("run-budget"));
+
+    // Run with accumulated text retains buffer until message_final arrives, normalizing state
+    state.chat.apply_stream_delta(StreamDeltaInput {
+        run_id: "run-partial".into(),
+        task_id: Some("t-2".into()),
+        reply_to_message_id: None,
+        chunk_id: "c-1".into(),
+        seq: 1,
+        delta: "partial output".into(),
+        cursor: None,
+    });
+    state
+        .chat
+        .apply_run_state("run-partial".into(), Some("t-2".into()), "partial".into());
+    assert_eq!(
+        state.chat.active_streams.get("run-partial").unwrap().state,
+        "PARTIAL"
+    );
+    let mut final_msg = sample_message("m-final", "ch-1", "2026-12-09T00:00:01Z", "partial output");
+    final_msg.run_id = Some("run-partial".into());
+    state.chat.apply_message_final(final_msg);
+    assert!(!state.chat.active_streams.contains_key("run-partial"));
+}
+
+// R10-0-04: Incremental search match update on append, edit, out-of-order insert, and delete
+#[test]
+fn r10_0_04_incremental_search_matches_stay_exact() {
+    let mut state = AppState::default();
+    state.chat.set_search_query("rust".into());
+
+    // Append matching and non-matching messages
+    state.chat.upsert_message(sample_message(
+        "m-1",
+        "ch-1",
+        "2026-12-09T00:00:01Z",
+        "Hello Rust",
+    ));
+    state.chat.upsert_message(sample_message(
+        "m-2",
+        "ch-1",
+        "2026-12-09T00:00:02Z",
+        "Hello Python",
+    ));
+    state.chat.upsert_message(sample_message(
+        "m-3",
+        "ch-1",
+        "2026-12-09T00:00:03Z",
+        "Rust WASM",
+    ));
+    assert_eq!(state.chat.management.search_matches, vec!["m-1", "m-3"]);
+
+    // Edit m-2 to match -> search_matches updates in chronological order
+    state.chat.upsert_message(sample_message(
+        "m-2",
+        "ch-1",
+        "2026-12-09T00:00:02Z",
+        "Python + Rust",
+    ));
+    assert_eq!(
+        state.chat.management.search_matches,
+        vec!["m-1", "m-2", "m-3"]
+    );
+
+    // Edit m-1 to stop matching
+    state.chat.upsert_message(sample_message(
+        "m-1",
+        "ch-1",
+        "2026-12-09T00:00:01Z",
+        "Plain text",
+    ));
+    assert_eq!(state.chat.management.search_matches, vec!["m-2", "m-3"]);
+
+    // Out-of-order historical insert
+    state.chat.upsert_message(sample_message(
+        "m-0",
+        "ch-1",
+        "2026-12-09T00:00:00Z",
+        "Earlier Rust",
+    ));
+    assert_eq!(
+        state.chat.management.search_matches,
+        vec!["m-0", "m-2", "m-3"]
+    );
+
+    // Delete m-2
+    state.chat.delete_message("m-2");
+    assert_eq!(state.chat.management.search_matches, vec!["m-0", "m-3"]);
+}

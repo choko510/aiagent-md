@@ -771,6 +771,60 @@ final class RustSessionBridge: ObservableObject {
         }
     }
 
+    private nonisolated func processAndAckPendingSecurityEffectsOnWorkerQueue(
+        handle: OpaquePointer,
+        pollJSON: String
+    ) {
+        guard let data = pollJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let effects = dict["pending_security_effects"] as? [String: Any] else {
+            return
+        }
+        let purgeSecret = (effects["purge_secret_store"] as? Bool) ?? false
+        let purgeAllKv = (effects["purge_all_kv"] as? Bool) ?? false
+        let prefixes = (effects["purge_kv_prefixes"] as? [String]) ?? []
+        let urls = (effects["revoke_object_urls"] as? [String]) ?? []
+        if !purgeSecret && !purgeAllKv && prefixes.isEmpty && urls.isEmpty {
+            return
+        }
+
+        var ackDict: [String: Any] = [:]
+        if purgeSecret {
+            if KeychainSecretStore.purgeAll() {
+                ackDict["purged_secret_store"] = true
+            }
+        }
+        if purgeAllKv {
+            if let bundleId = Bundle.main.bundleIdentifier {
+                UserDefaults.standard.removePersistentDomain(forName: bundleId)
+            }
+            ackDict["purged_all_kv"] = true
+        } else if !prefixes.isEmpty {
+            let defaults = UserDefaults.standard
+            let allKeys = Array(defaults.dictionaryRepresentation().keys)
+            for prefix in prefixes {
+                for key in allKeys where key.hasPrefix(prefix) {
+                    defaults.removeObject(forKey: key)
+                }
+            }
+            ackDict["purged_kv_prefixes"] = prefixes
+        }
+        if !urls.isEmpty {
+            // Blob/object URLs in WKWebView are revoked by session tear-down / URL cleanup.
+            ackDict["revoked_object_urls"] = urls
+        }
+        guard !ackDict.isEmpty,
+              let ackData = try? JSONSerialization.data(withJSONObject: ackDict),
+              let ackJSON = String(data: ackData, encoding: .utf8) else {
+            return
+        }
+        ackJSON.withCString { cStr in
+            if let ackPtr = aiagent_ios_ack_security_effects_json(handle, cStr) {
+                aiagent_ios_free_string(ackPtr)
+            }
+        }
+    }
+
     private nonisolated func pollEventsAndDrainTransportOnWorkerQueue(
         handle: OpaquePointer,
         expectedEpoch: UInt64
@@ -778,6 +832,7 @@ final class RustSessionBridge: ObservableObject {
         guard let ptr = aiagent_ios_poll_events_json(handle) else { return }
         defer { aiagent_ios_free_string(ptr) }
         let json = String(cString: ptr)
+        processAndAckPendingSecurityEffectsOnWorkerQueue(handle: handle, pollJSON: json)
         drainTransportRequestsOnWorkerQueue(handle: handle, expectedEpoch: expectedEpoch)
 
         Task { @MainActor [weak self] in

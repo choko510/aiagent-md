@@ -13,7 +13,7 @@
 //!   size and UTF-8 validation.
 //! - All returned heap strings MUST be freed with [`aiagent_ios_free_string`].
 
-use crate::session::IosSession;
+use crate::session::{IosSecurityEffectsAck, IosSession};
 use crate::worker::{IosSseChunk, IosTransportResponse};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char};
@@ -286,6 +286,57 @@ pub unsafe extern "C" fn aiagent_ios_poll_events_json(
         }
     }));
     result.unwrap_or_else(|_| json_error_ptr("internal panic in aiagent_ios_poll_events_json"))
+}
+
+/// Acknowledges completion of host-side security/resource-cleanup effects
+/// (`purge_secret_store`, `purge_all_kv`, `purge_kv_prefixes`, `revoke_object_urls`).
+///
+/// Unacknowledged effects remain queued for retry on subsequent polls.
+/// The returned JSON string contains the remaining `pending_security_effects` and must be
+/// freed with [`aiagent_ios_free_string`].
+///
+/// # Safety
+/// `session` must be a handle from [`aiagent_ios_create_session`], and `ack_json` must be
+/// a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aiagent_ios_ack_security_effects_json(
+    session: *mut AiAgentIosSession,
+    ack_json: *const c_char,
+) -> *mut c_char {
+    if session.is_null() {
+        return json_error_ptr("session pointer is null");
+    }
+    if ack_json.is_null() {
+        return json_error_ptr("ack_json pointer is null");
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees valid NUL-terminated C string.
+        let json_str = match unsafe { read_bounded_c_str(ack_json, MAX_FFI_INPUT_BYTES) } {
+            Ok(s) => s,
+            Err(err) => return json_error_ptr(err),
+        };
+        let ack: IosSecurityEffectsAck = match serde_json::from_str(&json_str) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return json_error_ptr(&format!("invalid security effects ack JSON: {err}"));
+            }
+        };
+        let remaining =
+            match with_live_session(session, |inner, _| inner.ack_security_effects(&ack)) {
+                Ok(rem) => rem,
+                Err(err) => return json_error_ptr(err),
+            };
+        match serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "pending_security_effects": remaining,
+        })) {
+            Ok(serialized) => to_c_string_ptr(serialized),
+            Err(err) => json_error_ptr(&format!("failed to serialize security effects ack: {err}")),
+        }
+    }));
+    result.unwrap_or_else(|_| {
+        json_error_ptr("internal panic in aiagent_ios_ack_security_effects_json")
+    })
 }
 
 /// Polls queued HTTP/SSE transport requests for Swift `URLSession` execution.
