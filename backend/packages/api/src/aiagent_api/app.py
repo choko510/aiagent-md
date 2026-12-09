@@ -689,6 +689,8 @@ def create_app(
 
     @app.exception_handler(CommandError)
     async def _cmd(_: Request, e: CommandError) -> JSONResponse:
+        if e.code == "ATTESTATION_REQUIRED" and e.detail:
+            return JSONResponse({"error": e.code, "detail": e.detail}, status_code=e.http)
         return JSONResponse({"error": e.code}, status_code=e.http)
 
     @app.exception_handler(config.UntrustedAdmissionError)

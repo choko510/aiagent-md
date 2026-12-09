@@ -356,6 +356,7 @@ class UserFacingInstallerE2EHarness:
             tmp / "deploy",
             ignore=shutil.ignore_patterns(
                 "secrets",
+                "attestation",
                 "isolation.json",
                 "egress.json",
                 ".aiagent-deploy.json",
@@ -516,7 +517,32 @@ class UserFacingInstallerE2EHarness:
             body=json.dumps({"schemaVersion": "1.0", "goal": "R2-05 installer persistence check"}).encode("utf-8"),
         )
         if t_code not in (200, 201):
-            raise RuntimeError(f"POST /v1/tasks returned {t_code}: {t_body.decode('utf-8', 'replace')}")
+            diag = ""
+            if t_code == 503:
+                try:
+                    d_proc = self._dc(
+                        "exec",
+                        "-T",
+                        "api",
+                        "python",
+                        "-c",
+                        (
+                            "import json, os; from aiagent_core import config; "
+                            "dec = config.check_untrusted_admission_allowed('diag'); "
+                            "print(json.dumps({'decision': dec.to_audit_record(), "
+                            "'path': config.resolve_attestation_file_path(), "
+                            "'expectedComposeSha': os.environ.get('AIAGENT_EFFECTIVE_COMPOSE_SHA256', ''), "
+                            "'expectedEngineId': os.environ.get('AIAGENT_ENGINE_IDENTITY', ''), "
+                            "'expectedDeployId': os.environ.get('AIAGENT_DEPLOYMENT_IDENTITY', ''), "
+                            "'expectedProject': os.environ.get('AIAGENT_COMPOSE_PROJECT', '')}))"
+                        ),
+                        timeout_s=20,
+                    )
+                    if d_proc.returncode == 0:
+                        diag = f" | api_diag={d_proc.stdout.strip()}"
+                except Exception:
+                    pass
+            raise RuntimeError(f"POST /v1/tasks returned {t_code}: {t_body.decode('utf-8', 'replace')}{diag}")
         self.task_id = str(json.loads(t_body.decode("utf-8"))["taskId"])
 
         # 4c. Real Sandbox execution inside cell
