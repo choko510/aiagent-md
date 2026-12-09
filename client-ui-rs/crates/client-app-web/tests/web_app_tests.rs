@@ -1651,6 +1651,8 @@ fn r8_backend_approval_payload_reconcile_and_channel_sse_isolation() {
             record_version: serde_json::json!("2"),
             goal_revision: serde_json::json!("1"),
             expired: false,
+            action_available: true,
+            disclosure: None,
         }],
     };
     assert!(apply_task_approvals_response(

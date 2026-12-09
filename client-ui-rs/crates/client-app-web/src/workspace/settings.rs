@@ -71,6 +71,11 @@ pub fn render_settings_tab_html(
              <button type=\"button\" class=\"v8-btn\" data-workspace-refresh=\"settings\">システム状態を再読込</button>\
              <button type=\"button\" class=\"v8-btn\" data-workspace-emergency-reset=\"1\">Safe-Start リセット (Ctrl+Alt+Shift+R)</button>\
            </div>\
+           <div class=\"v8-toolbar\" role=\"group\" aria-label=\"Theme Switcher\" data-testid=\"settings-theme-switcher\">\
+             <button type=\"button\" class=\"v8-btn\" data-set-theme=\"dark\" data-testid=\"settings-theme-dark\">Dark</button>\
+             <button type=\"button\" class=\"v8-btn\" data-set-theme=\"light\" data-testid=\"settings-theme-light\">Light</button>\
+             <button type=\"button\" class=\"v8-btn\" data-set-theme=\"warm-light\" data-testid=\"settings-theme-warm-light\">Warm Light</button>\
+           </div>\
            <dl class=\"v8-kv-list\">\
              <dt>Workspace</dt><dd>{}</dd>\
              <dt>Schema Version</dt><dd>{}</dd>\

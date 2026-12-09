@@ -1274,6 +1274,10 @@ pub fn apply_watch_http_error(
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskApprovalDto {
@@ -1292,6 +1296,10 @@ pub struct TaskApprovalDto {
     pub goal_revision: serde_json::Value,
     #[serde(default)]
     pub expired: bool,
+    #[serde(default = "default_true")]
+    pub action_available: bool,
+    #[serde(default)]
+    pub disclosure: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1366,6 +1374,15 @@ pub fn apply_task_approvals_response(
             idempotency_key: None,
             last_error: None,
         };
+        if !ap.action_available || ap.disclosure.is_some() {
+            let disc_str = ap
+                .disclosure
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_default();
+            ctrl.approval_disclosures
+                .insert(ap.id.clone(), (ap.action_available, disc_str));
+        }
         ctrl.state.activity.upsert_approval(item);
     }
     ctrl.state.activity.recompute_badges();
@@ -2672,6 +2689,27 @@ pub mod wasm_net {
                     if authed {
                         restore_unresolved_idempotency_from_storage(with_ctrl);
                         fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+                        let mut deep_task: Option<String> = None;
+                        with_ctrl(&mut |c| {
+                            if let Some(ref tid) = c.state.workspace.selected_task_id {
+                                deep_task = Some(tid.clone());
+                                c.state.navigation.section = PrimarySection::Console;
+                                c.state.workspace.active_tab = client_core::WorkspaceTab::Console;
+                                c.state.workspace.active_console_sub_tab =
+                                    client_core::ConsoleSubTab::Tasks;
+                            }
+                        });
+                        if let Some(tid) = deep_task {
+                            patch_ui();
+                            spawn_workspace_action(
+                                "task_inspect".to_owned(),
+                                tid,
+                                None,
+                                None,
+                                with_ctrl,
+                                patch_ui,
+                            );
+                        }
                     }
                 }
                 Ok(_) => {
@@ -2771,9 +2809,34 @@ pub mod wasm_net {
             if let Ok(origin) = app_origin()
                 && let Ok(req) = build_auth_session_logout(&origin, csrf.as_deref())
             {
-                let _ = execute_fetch_raw(&req.plan, None, None).await;
+                match execute_fetch_raw(&req.plan, None, None).await {
+                    Ok(resp) if resp.status() >= 500 => {
+                        let status = resp.status();
+                        with_ctrl(&mut |c| {
+                            c.state.workspace.feedback_banner = None;
+                            c.state.workspace.error_banner = Some(format!(
+                                "ログアウトに失敗しました (HTTP {status})。セッションは維持されています。"
+                            ));
+                        });
+                        patch_ui();
+                        return;
+                    }
+                    Err(e) => {
+                        with_ctrl(&mut |c| {
+                            c.state.workspace.feedback_banner = None;
+                            c.state.workspace.error_banner = Some(format!(
+                                "ログアウト通信に失敗しました ({e})。セッションは維持されています。"
+                            ));
+                        });
+                        patch_ui();
+                        return;
+                    }
+                    Ok(_) => {}
+                }
             }
             close_sse_stream();
+            close_task_sse_stream();
+            close_campaign_sse_stream();
             close_observe_ws();
             let mut urls_to_revoke = Vec::new();
             with_ctrl(&mut |c| {
@@ -2785,6 +2848,7 @@ pub mod wasm_net {
             clear_unresolved_storage();
             if let Some(win) = web_sys::window() {
                 set_programmatic_hash(&win, "");
+                scrub_url_query_params(&win);
             }
             revoke_object_urls(&urls_to_revoke);
             patch_ui();
@@ -5062,6 +5126,7 @@ pub mod wasm_net {
             let extra_routes: &[&str] = match sub {
                 client_core::ConsoleSubTab::Automation => &[
                     client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS,
+                    "/v1/notifications",
                 ],
                 client_core::ConsoleSubTab::Development => &[
                     client_transport::routes::ROUTE_DEVELOPMENT_CYCLES,
@@ -5088,6 +5153,13 @@ pub mod wasm_net {
                             .cloned()
                             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
                         serde_json::json!({ "bindings": arr }).to_string()
+                    } else if *extra == "/v1/notifications" {
+                        let arr = val
+                            .get("notifications")
+                            .or_else(|| val.get("items"))
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                        serde_json::json!({ "notifications": arr }).to_string()
                     } else {
                         val.to_string()
                     };
@@ -7037,6 +7109,9 @@ pub mod wasm_net {
                                 c.state.workspace.selected_task_id = Some(target_id.clone());
                                 c.state.workspace.selected_task_detail =
                                     crate::workspace_hub::parse_task_detail_json(&raw);
+                                if let Ok(dto) = serde_json::from_str::<TaskDetailDto>(&raw) {
+                                    let _ = apply_task_approvals_response(c, epoch, &target_id, &dto);
+                                }
                             }
                             "artifact_preview" => {
                                 let art_obj = val_opt
@@ -7153,6 +7228,10 @@ pub mod wasm_net {
                             }
                             "refresh_mkt" => should_refresh_mkt = true,
                             "refresh_console" => should_refresh_console = true,
+                            "refresh_dev_cycle" => {
+                                c.state.workspace.dev_demo_decision = Some("APPROVED".to_owned());
+                                should_refresh_console = true;
+                            }
                             _ => {}
                         }
                     });
@@ -7169,6 +7248,12 @@ pub mod wasm_net {
                         } else {
                             ws_idem_settle(with_ctrl, handle, WsIdemSettlement::Succeeded);
                         }
+                    }
+                    if action == "task_inspect" {
+                        set_task_url_param(&target_id);
+                        spawn_task_sse_stream(target_id.clone(), with_ctrl, patch_ui);
+                    } else if action == "browser_takeover_start" {
+                        spawn_browser_observe(target_id.clone(), with_ctrl, patch_ui);
                     }
                     if should_refresh_mkt {
                         spawn_refresh_marketplace(with_ctrl, patch_ui);
@@ -7951,6 +8036,58 @@ pub mod wasm_net {
                             })
                             .map_err(|e| e.to_owned())
                     }
+                    WorkspaceOperationIntent::NotifySendLive {
+                        binding_id,
+                        title,
+                        summary_text,
+                    } => Ok((
+                        HttpMethod::Post,
+                        "/v1/notifications".to_owned(),
+                        Some(
+                            serde_json::json!({
+                                "bindingId": binding_id,
+                                "title": title,
+                                "summaryText": summary_text,
+                                "dispatch": true,
+                                "dryRun": false,
+                            })
+                            .to_string(),
+                        ),
+                        "refresh_console",
+                    )),
+                    WorkspaceOperationIntent::NotifyDispatchPending { intent_ids } => Ok((
+                        HttpMethod::Post,
+                        "/v1/notifications/dispatch".to_owned(),
+                        Some(
+                            serde_json::json!({
+                                "dryRun": false,
+                                "intentIds": intent_ids,
+                            })
+                            .to_string(),
+                        ),
+                        "refresh_console",
+                    )),
+                    WorkspaceOperationIntent::DevDemoApprove {
+                        cycle_id,
+                        design_revision,
+                        demo_snapshot_digest,
+                    } => check_seg(cycle_id)
+                        .map(|()| {
+                            (
+                                HttpMethod::Post,
+                                format!("/v1/development/cycles/{cycle_id}/demo-decision"),
+                                Some(
+                                    serde_json::json!({
+                                        "designRevision": design_revision,
+                                        "decision": "APPROVED",
+                                        "demoSnapshotDigest": demo_snapshot_digest,
+                                    })
+                                    .to_string(),
+                                ),
+                                "refresh_dev_cycle",
+                            )
+                        })
+                        .map_err(|e| e.to_owned()),
                     WorkspaceOperationIntent::LegacyRaw {
                         action_kind,
                         target_id,
@@ -8075,6 +8212,10 @@ pub mod wasm_net {
                             }
                             "refresh_mkt" => should_refresh_mkt = true,
                             "refresh_console" => should_refresh_console = true,
+                            "refresh_dev_cycle" => {
+                                c.state.workspace.dev_demo_decision = Some("APPROVED".to_owned());
+                                should_refresh_console = true;
+                            }
                             _ => {}
                         }
                     });
@@ -8786,6 +8927,1011 @@ pub mod wasm_net {
                 });
             }
             patch_ui();
+        });
+    }
+
+    // =========================================================================
+    // Isolated R11 Legacy Regression Recovery Helpers (Agent B)
+    // =========================================================================
+
+    thread_local! {
+        static ACTIVE_TASK_SSE: RefCell<ActiveSseHandle> = RefCell::new(ActiveSseHandle::default());
+        static ACTIVE_CAMPAIGN_SSE: RefCell<ActiveSseHandle> = RefCell::new(ActiveSseHandle::default());
+    }
+
+    async fn execute_fetch_status_text(
+        plan: &FetchRequestPlan,
+        body_text: Option<&str>,
+    ) -> Result<(u16, String), String> {
+        let resp = execute_fetch_raw(plan, body_text, None).await?;
+        let status = resp.status();
+        let text = match resp.text() {
+            Ok(p) => JsFuture::from(p)
+                .await
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        Ok((status, text))
+    }
+
+    fn js_history_replace_url(win: &web_sys::Window, url: &str) {
+        if let Ok(hist) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("history"))
+            && let Ok(func_val) = js_sys::Reflect::get(&hist, &JsValue::from_str("replaceState"))
+            && let Ok(func) = func_val.dyn_into::<js_sys::Function>()
+        {
+            let _ = func.call3(&hist, &JsValue::NULL, &JsValue::from_str(""), &JsValue::from_str(url));
+        }
+    }
+
+    pub fn close_task_sse_stream() {
+        ACTIVE_TASK_SSE.with(|slot| slot.borrow_mut().cancel());
+    }
+
+    pub fn close_campaign_sse_stream() {
+        ACTIVE_CAMPAIGN_SSE.with(|slot| slot.borrow_mut().cancel());
+    }
+
+    pub fn scrub_url_query_params(win: &web_sys::Window) {
+        js_history_replace_url(win, "/");
+    }
+
+    pub fn set_task_url_param(task_id: &str) {
+        if let Some(win) = web_sys::window() {
+            let url = format!("/?tab=console&sub=tasks&task={}", js_sys::encode_uri_component(task_id));
+            js_history_replace_url(&win, &url);
+        }
+    }
+
+    pub fn spawn_create_console_task_resilient(
+        goal: String,
+        profile: String,
+        deadline: String,
+        retry_key: Option<String>,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let idem_key = retry_key.unwrap_or_else(|| {
+                let mut ts = js_sys::Date::now() as u64;
+                if ts == 0 {
+                    ts = 1;
+                }
+                format!("task-create-{ts}-{}", goal.len())
+            });
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                c.state.workspace.console_task_goal_draft = goal.clone();
+                c.state.workspace.console_task_profile_draft = profile.clone();
+                c.state.workspace.console_task_deadline_draft = deadline.clone();
+                c.state.workspace.feedback_banner = None;
+                c.state.workspace.error_banner = None;
+            });
+            let mut obj = serde_json::Map::new();
+            obj.insert("schemaVersion".to_owned(), serde_json::Value::String("1.0".to_owned()));
+            obj.insert("goal".to_owned(), serde_json::Value::String(goal.clone()));
+            if !profile.is_empty() {
+                obj.insert("profile".to_owned(), serde_json::Value::String(profile.clone()));
+            }
+            if !deadline.is_empty() {
+                obj.insert("deadlineAt".to_owned(), serde_json::Value::String(deadline.clone()));
+            }
+            let body = serde_json::Value::Object(obj).to_string();
+            let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                client_transport::routes::ROUTE_TASKS,
+                csrf.as_deref(),
+                Some(idem_key.as_str()),
+                Some(body),
+            ) else {
+                return;
+            };
+            match execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await {
+                Ok((status, text)) if (200..300).contains(&status) => {
+                    let created_id = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("taskId").or_else(|| v.get("id")).and_then(|s| s.as_str()).map(ToOwned::to_owned));
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.console_task_goal_draft.clear();
+                        c.state.workspace.console_task_profile_draft.clear();
+                        c.state.workspace.console_task_deadline_draft.clear();
+                        c.state.workspace.last_failed_task_idempotency_key = None;
+                        c.state.workspace.error_banner = None;
+                        c.state.workspace.feedback_banner = Some("タスクを投入しました。".to_owned());
+                        if let Some(ref tid) = created_id {
+                            c.state.workspace.selected_task_id = Some(tid.clone());
+                        }
+                    });
+                    if let Some(ref tid) = created_id {
+                        set_task_url_param(tid);
+                        spawn_workspace_action(
+                            "task_inspect".to_owned(),
+                            tid.clone(),
+                            None,
+                            None,
+                            with_ctrl,
+                            patch_ui,
+                        );
+                        spawn_task_sse_stream(tid.clone(), with_ctrl, patch_ui);
+                    }
+                    spawn_refresh_console_subtab(with_ctrl, patch_ui);
+                }
+                Ok((status, text)) => {
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.feedback_banner = None;
+                        c.state.workspace.error_banner = Some(format!(
+                            "タスク送信エラー (HTTP {status}): {}",
+                            text.chars().take(180).collect::<String>()
+                        ));
+                        if status == 503 || status == 429 || status >= 500 {
+                            c.state.workspace.last_failed_task_idempotency_key = Some(idem_key.clone());
+                        }
+                    });
+                }
+                Err(e) => {
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.feedback_banner = None;
+                        c.state.workspace.error_banner = Some(format!("タスク送信通信エラー: {e}"));
+                        c.state.workspace.last_failed_task_idempotency_key = Some(idem_key.clone());
+                    });
+                }
+            }
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_task_sse_stream(
+        task_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        close_task_sse_stream();
+        let Ok(origin) = app_origin() else {
+            return;
+        };
+        let sse_gen = ACTIVE_TASK_SSE.with(|slot| slot.borrow().generation);
+        let mut epoch = 0u64;
+        with_ctrl(&mut |c| {
+            epoch = c.state.session.scope.session_epoch;
+            c.state.workspace.task_sse_events.clear();
+            c.state.workspace.task_sse_truncated_count = 0;
+        });
+        spawn_local(async move {
+            let mut last_id: Option<String> = None;
+            let mut follow = false;
+            for _attempt in 0..8u32 {
+                let mut still_active = false;
+                with_ctrl(&mut |c| {
+                    still_active = c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.selected_task_id.as_deref() == Some(task_id.as_str());
+                });
+                if !still_active {
+                    return;
+                }
+                let path = if follow {
+                    format!("/v1/tasks/{task_id}/events/stream?follow=true")
+                } else {
+                    format!("/v1/tasks/{task_id}/events/stream?follow=true&after_offset=0")
+                };
+                let Ok(mut req) = build_workspace_api_request(&origin, HttpMethod::Get, &path, None, None, None) else {
+                    return;
+                };
+                if let Some(ref lid) = last_id {
+                    req.plan.headers.insert("Last-Event-ID".to_owned(), lid.clone());
+                }
+                if ACTIVE_TASK_SSE.with(|slot| slot.borrow().generation != sse_gen) { return; }
+                let Ok(resp) = execute_fetch_raw(&req.plan, None, None).await else {
+                    gloo_sleep_ms(200).await;
+                    follow = true;
+                    continue;
+                };
+                let status = resp.status();
+                if status == 410 {
+                    last_id = None;
+                    follow = true;
+                    gloo_sleep_ms(120).await;
+                    continue;
+                }
+                if status >= 500 || status == 429 {
+                    follow = true;
+                    gloo_sleep_ms(150).await;
+                    continue;
+                }
+                if !(200..300).contains(&status) {
+                    return;
+                }
+                let Some(body) = resp.body() else {
+                    follow = true;
+                    gloo_sleep_ms(150).await;
+                    continue;
+                };
+                let reader_js = body.get_reader();
+                let Ok(reader) = reader_js.dyn_into::<web_sys::ReadableStreamDefaultReader>() else {
+                    return;
+                };
+                let mut buf = String::new();
+                let mut saw_terminal = false;
+                loop {
+                    let Ok(chunk) = wasm_bindgen_futures::JsFuture::from(reader.read()).await else {
+                        break;
+                    };
+                    let done = js_sys::Reflect::get(&chunk, &wasm_bindgen::JsValue::from_str("done"))
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if done {
+                        break;
+                    }
+                    if let Ok(val) = js_sys::Reflect::get(&chunk, &wasm_bindgen::JsValue::from_str("value"))
+                        && let Ok(arr) = val.dyn_into::<js_sys::Uint8Array>()
+                    {
+                        let mut bytes = vec![0u8; arr.length() as usize];
+                        arr.copy_to(&mut bytes);
+                        let chunk_text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                        buf.push_str(&chunk_text);
+                        while let Some(pos) = buf.find("\n\n") {
+                            let block = buf[..pos].to_owned();
+                            buf.drain(..pos + 2);
+                            let mut data_lines = Vec::new();
+                            let mut ev_name = String::new();
+                            for line in block.lines() {
+                                if let Some(id_val) = line.strip_prefix("id:") {
+                                    let trimmed = id_val.trim();
+                                    if !trimmed.is_empty() {
+                                        last_id = Some(trimmed.to_owned());
+                                    }
+                                } else if let Some(ev) = line.strip_prefix("event:") {
+                                    ev_name = ev.trim().to_owned();
+                                } else if let Some(d) = line.strip_prefix("data:") {
+                                    data_lines.push(d.trim().to_owned());
+                                }
+                            }
+                            let data_str = data_lines.join("\n");
+                            if data_str.is_empty() {
+                                continue;
+                            }
+                            let mut new_state: Option<String> = None;
+                            let mut display = data_str.clone();
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data_str) {
+                                let kind = v
+                                    .get("kind")
+                                    .or_else(|| v.get("type"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or(if ev_name.is_empty() { "event" } else { ev_name.as_str() });
+                                if let Some(to_st) = v
+                                    .pointer("/payload/toState")
+                                    .or_else(|| v.pointer("/payload/state"))
+                                    .or_else(|| v.get("toState"))
+                                    .or_else(|| v.get("state"))
+                                    .and_then(|s| s.as_str())
+                                {
+                                    new_state = Some(to_st.to_owned());
+                                }
+                                let detail = v
+                                    .pointer("/payload/reason")
+                                    .or_else(|| v.get("reason"))
+                                    .or_else(|| v.get("note"))
+                                    .or_else(|| v.get("summary"))
+                                    .or_else(|| v.get("step"))
+                                    .or_else(|| v.get("message"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("");
+                                display = match (&new_state, detail.is_empty()) {
+                                    (Some(st), false) => format!("{kind} -> {st} ({detail})"),
+                                    (Some(st), true) => format!("{kind} -> {st}"),
+                                    (None, false) => format!("{kind} ({detail})"),
+                                    (None, true) => format!(
+                                        "{kind}: {}",
+                                        v.get("id").and_then(|s| s.as_str()).unwrap_or(&data_str)
+                                    ),
+                                };
+                            }
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.session_epoch != epoch
+                                    || c.state.workspace.selected_task_id.as_deref() != Some(task_id.as_str())
+                                {
+                                    return;
+                                }
+                                c.state.workspace.task_sse_events.push(display.clone());
+                                if c.state.workspace.task_sse_events.len() > 200 {
+                                    let excess = c.state.workspace.task_sse_events.len() - 200;
+                                    c.state.workspace.task_sse_events.drain(..excess);
+                                    c.state.workspace.task_sse_truncated_count =
+                                        c.state.workspace.task_sse_truncated_count.saturating_add(excess);
+                                }
+                                if let Some(ref st) = new_state {
+                                    if let Some(ref mut det) = c.state.workspace.selected_task_detail
+                                        && det.id == task_id
+                                    {
+                                        det.state = st.clone();
+                                    }
+                                    for row in &mut c.state.workspace.console_tasks {
+                                        if row.id == task_id {
+                                            row.state = st.clone();
+                                        }
+                                    }
+                                    if matches!(st.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED") {
+                                        saw_terminal = true;
+                                    }
+                                }
+                            });
+                            patch_ui();
+                        }
+                    }
+                }
+                if let Ok(dreq) = build_workspace_api_request(
+                    &origin,
+                    HttpMethod::Get,
+                    &format!("/v1/tasks/{task_id}"),
+                    None,
+                    None,
+                    None,
+                ) && let Ok((200, Some(val))) = execute_api_json::<serde_json::Value>(&dreq).await
+                    && let Some(det) = crate::workspace_hub::parse_task_detail_json(&val.to_string())
+                {
+                    let st_copy = det.state.clone();
+                    with_ctrl(&mut |c| {
+                        if c.state.session.scope.session_epoch == epoch
+                            && c.state.workspace.selected_task_id.as_deref() == Some(task_id.as_str())
+                        {
+                            c.state.workspace.selected_task_detail = Some(det.clone());
+                            for row in &mut c.state.workspace.console_tasks {
+                                if row.id == task_id {
+                                    row.state = st_copy.clone();
+                                }
+                            }
+                        }
+                    });
+                    patch_ui();
+                    if matches!(st_copy.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED") {
+                        return;
+                    }
+                }
+                if saw_terminal {
+                    return;
+                }
+                follow = true;
+                gloo_sleep_ms(120).await;
+            }
+        });
+    }
+
+    async fn gloo_sleep_ms(ms: i32) {
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            if let Some(win) = web_sys::window() {
+                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+
+    pub fn spawn_browser_observe(
+        session_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut epoch = 0u64;
+            let mut obs_gen = 0u64;
+            with_ctrl(&mut |c| {
+                epoch = c.state.session.scope.session_epoch;
+                c.state.workspace.browser_obs_request_gen =
+                    c.state.workspace.browser_obs_request_gen.saturating_add(1);
+                obs_gen = c.state.workspace.browser_obs_request_gen;
+                c.state.workspace.selected_browser_session_id = Some(session_id.clone());
+            });
+            let path = format!("/v1/browser/sessions/{session_id}/observation");
+            if let Ok(req) = build_workspace_api_request(&origin, HttpMethod::Get, &path, None, None, None)
+                && let Ok((200, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+            {
+                let snap = client_core::product_workspace::BrowserObservationSnapshot {
+                    session_id: session_id.clone(),
+                    mode: val.get("mode").and_then(|v| v.as_str()).unwrap_or("AGENT").to_owned(),
+                    state: val.get("state").and_then(|v| v.as_str()).unwrap_or("ACTIVE").to_owned(),
+                    current_url: val.get("currentUrl").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    observation_text: val
+                        .get("lastObservationText")
+                        .or_else(|| val.get("observationText"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                };
+                with_ctrl(&mut |c| {
+                    if c.state.session.scope.session_epoch == epoch
+                        && c.state.workspace.browser_obs_request_gen == obs_gen
+                    {
+                        c.state.workspace.selected_browser_observation = Some(snap.clone());
+                    }
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_campaign_sse_stream(
+        campaign_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        close_campaign_sse_stream();
+        let Ok(origin) = app_origin() else {
+            return;
+        };
+
+        let mut epoch = 0u64;
+        let mut stream_gen = 0u64;
+        with_ctrl(&mut |c| {
+            epoch = c.state.session.scope.session_epoch;
+            c.state.workspace.campaign_stream_gen =
+                c.state.workspace.campaign_stream_gen.saturating_add(1);
+            stream_gen = c.state.workspace.campaign_stream_gen;
+            c.state.workspace.selected_campaign_id = Some(campaign_id.clone());
+            c.state.workspace.campaign_sse_events.clear();
+        });
+        patch_ui();
+        spawn_local(async move {
+            let path = format!("/v1/campaigns/{campaign_id}/events/stream");
+            let Ok(req) = build_workspace_api_request(&origin, HttpMethod::Get, &path, None, None, None) else {
+                return;
+            };
+            let Ok((status, text)) = execute_fetch_status_text(&req.plan, None).await else {
+                return;
+            };
+            if !(200..300).contains(&status) {
+                return;
+            }
+            let mut parsed = Vec::new();
+            for line in text.lines() {
+                if let Some(d) = line.strip_prefix("data:") {
+                    let trimmed = d.trim();
+                    if !trimmed.is_empty() {
+                        parsed.push(trimmed.to_owned());
+                    }
+                }
+            }
+            with_ctrl(&mut |c| {
+                if c.state.session.scope.session_epoch == epoch
+                    && c.state.workspace.campaign_stream_gen == stream_gen
+                {
+                    c.state.workspace.campaign_sse_events.extend(parsed.clone());
+                }
+            });
+            patch_ui();
+        });
+    }
+
+    pub fn spawn_update_context_policy(
+        task_id: String,
+        recipient: String,
+        mode: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let path = format!("/v1/tasks/{task_id}/context-policy");
+            let body = serde_json::json!({
+                "recipient": recipient,
+                "model": "default",
+                "enabled": true,
+                "semanticVerifierMode": mode,
+            })
+            .to_string();
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Put,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some(body),
+            ) && let Ok((status, text)) = execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await
+            {
+                with_ctrl(&mut |c| {
+                    if (200..300).contains(&status) {
+                        c.state.workspace.context_policy_summary =
+                            Some(format!("task={task_id} recipient={recipient} mode={mode}"));
+                        c.state.workspace.error_banner = None;
+                        c.state.workspace.feedback_banner =
+                            Some("Context Policy を更新しました。".to_owned());
+                    } else {
+                        c.state.workspace.error_banner = Some(format!(
+                            "Context Policy 更新エラー (HTTP {status}): {}",
+                            text.chars().take(120).collect::<String>()
+                        ));
+                    }
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_notify_manual_dryrun(
+        binding_id: String,
+        title: String,
+        summary_text: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let body = serde_json::json!({
+                "bindingId": binding_id,
+                "title": title,
+                "summaryText": summary_text,
+                "dryRun": true,
+                "dispatch": false,
+            })
+            .to_string();
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                "/v1/notifications",
+                csrf.as_deref(),
+                None,
+                Some(body),
+            ) && let Ok((status, text)) = execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await
+            {
+                with_ctrl(&mut |c| {
+                    if (200..300).contains(&status) {
+                        c.state.workspace.notify_dry_run_preview = Some(text.clone());
+                        c.state.workspace.error_banner = None;
+                    } else {
+                        c.state.workspace.error_banner =
+                            Some(format!("Dry-Run エラー (HTTP {status})"));
+                    }
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_notify_dispatch_preview(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            let mut req_gen = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+                req_gen = c.state.workspace.active_request_generation;
+            });
+            let body = r#"{"dryRun":true}"#;
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                "/v1/notifications/dispatch",
+                csrf.as_deref(),
+                None,
+                Some(body.to_owned()),
+            ) && let Ok((200, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+            {
+                let items = val
+                    .pointer("/preview/items")
+                    .or_else(|| val.get("preview").filter(|p| p.is_array()))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut ids = Vec::new();
+                let mut titles = Vec::new();
+                for it in &items {
+                    if let Some(id) = it.get("intentId").or_else(|| it.get("id")).or_else(|| it.get("notificationId")).and_then(|v| v.as_str()) {
+                        ids.push(id.to_owned());
+                    }
+                    if let Some(t) = it.get("title").or_else(|| it.get("summaryText")).and_then(|v| v.as_str()) {
+                        titles.push(t.to_owned());
+                    }
+                }
+                let count = ids.len();
+                let summary_rows = vec![
+                    ("対象件数".to_owned(), format!("{count} 件")),
+                    ("対象通知".to_owned(), titles.join(", ")),
+                ];
+                let intent = client_core::product_workspace::WorkspaceOperationIntent::NotifyDispatchPending {
+                    intent_ids: ids,
+                };
+                if let Ok(conf) = crate::workspace_contracts::build_pending_confirmation(
+                    intent,
+                    epoch,
+                    req_gen,
+                    "保留 Outbox 配送確認".to_owned(),
+                    format!("スナップショット済みの {count} 件をライブ配送します。"),
+                    summary_rows,
+                ) {
+                    let mut conf_opt = Some(conf);
+                    with_ctrl(&mut |c| {
+                        c.state.workspace.pending_confirmation = conf_opt.take();
+                        c.state.workspace.error_banner = None;
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    pub fn spawn_notify_mark_read(
+        notification_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let path = format!("/v1/notifications/{notification_id}/read");
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some("{}".to_owned()),
+            ) && let Ok((status, _)) = execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await
+                && (200..300).contains(&status)
+            {
+                spawn_refresh_console_subtab(with_ctrl, patch_ui);
+            }
+        });
+    }
+
+    pub fn spawn_dev_load_cycle(
+        cycle_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let path = format!("/v1/development/cycles/{cycle_id}");
+            if let Ok(req) = build_workspace_api_request(&origin, HttpMethod::Get, &path, None, None, None)
+                && let Ok((200, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+            {
+                let latest_design = val
+                    .get("designDecisions")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.last())
+                    .cloned();
+                let mut rev = None;
+                let mut cands = Vec::new();
+                let mut demo_dec = None;
+                let mut demo_digest = None;
+                if let Some(d) = latest_design {
+                    rev = d
+                        .get("designRevision")
+                        .or_else(|| d.get("design_revision"))
+                        .and_then(|v| v.as_i64());
+                    let sel_id = d
+                        .get("selectedCandidateId")
+                        .or_else(|| d.get("selected_candidate_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    demo_dec = d
+                        .get("demoDecision")
+                        .or_else(|| d.get("demo_decision"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    demo_digest = d
+                        .get("demoSnapshotDigest")
+                        .or_else(|| d.get("demo_snapshot_digest"))
+                        .or_else(|| d.get("demoArtifactSha256"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    if let Some(arr) = d.get("candidates").and_then(|v| v.as_array()) {
+                        for c in arr {
+                            let cid = c
+                                .get("candidateId")
+                                .or_else(|| c.get("id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned();
+                            cands.push(client_core::product_workspace::DevDesignCandidateItem {
+                                selected: !sel_id.is_empty() && cid == sel_id,
+                                candidate_id: cid,
+                                label: c.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                summary: c.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                                fixture_ref: c.get("fixtureRef").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            });
+                        }
+                    }
+                }
+                with_ctrl(&mut |c| {
+                    c.state.workspace.selected_dev_cycle_id = Some(cycle_id.clone());
+                    c.state.workspace.dev_design_revision = rev;
+                    c.state.workspace.dev_design_candidates = cands.clone();
+                    c.state.workspace.dev_demo_decision = demo_dec.clone();
+                    c.state.workspace.dev_demo_snapshot_digest = demo_digest.clone();
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_dev_select_design(
+        cycle_id: String,
+        design_revision: i64,
+        candidate_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let path = format!("/v1/development/cycles/{cycle_id}/design-decision");
+            let body = serde_json::json!({
+                "designRevision": design_revision,
+                "selectedCandidateId": candidate_id,
+            })
+            .to_string();
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some(body),
+            ) && let Ok((status, _)) = execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await
+                && (200..300).contains(&status)
+            {
+                spawn_dev_load_cycle(cycle_id, with_ctrl, patch_ui);
+            }
+        });
+    }
+
+    pub fn spawn_patch_chat(
+        chat_id: String,
+        body_json: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let path = format!("/v1/ui/chats/{chat_id}");
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Patch,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some(body_json),
+            ) && let Ok((status, _)) = execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await
+                && (200..300).contains(&status)
+                && let Ok(lreq) = build_workspace_api_request(
+                    &origin,
+                    HttpMethod::Get,
+                    "/v1/ui/chats?includeArchived=true",
+                    None,
+                    None,
+                    None,
+                )
+                && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<PersonalChatDto>>(&lreq).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_chats_response(c, epoch, &env.items);
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_delete_chat(
+        chat_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let path = format!("/v1/ui/chats/{chat_id}");
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Delete,
+                &path,
+                csrf.as_deref(),
+                None,
+                None,
+            ) && let Ok((status, _)) = execute_fetch_status_text(&req.plan, req.body_json.as_deref()).await
+                && (200..300).contains(&status)
+                && let Ok(lreq) = build_list_chats_request(&origin)
+                && let Ok((200, Some(env))) = execute_api_json::<ItemsEnvelope<PersonalChatDto>>(&lreq).await
+            {
+                with_ctrl(&mut |c| {
+                    let _ = apply_chats_response(c, epoch, &env.items);
+                });
+                patch_ui();
+            }
+        });
+    }
+
+    pub fn spawn_create_note_with_scope(
+        scope_kind: String,
+        scope_id: String,
+        title: String,
+        body: String,
+        share_scope: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let payload = serde_json::json!({
+                "scopeKind": scope_kind,
+                "scopeId": scope_id,
+                "title": title,
+                "body": body,
+                "shareScope": share_scope,
+            })
+            .to_string();
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                "/v1/ui/notes",
+                csrf.as_deref(),
+                None,
+                Some(payload),
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let note_val = val.get("note").unwrap_or(&val);
+                if let Ok(dto) = serde_json::from_value::<NoteDto>(note_val.clone()) {
+                    let nid = dto.id.clone();
+                    with_ctrl(&mut |c| {
+                        let _ = apply_note_upserted_response(c, epoch, &dto);
+                        c.note_share_scopes.insert(nid.clone(), share_scope.clone());
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    pub fn spawn_create_space_proposal(
+        channel_id: String,
+        message_id: String,
+        title: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+            });
+            let path = format!("/v1/ui/channels/{channel_id}/proposals");
+            let payload = serde_json::json!({
+                "sourceMessageId": message_id,
+                "title": title,
+            })
+            .to_string();
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some(payload),
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let prop = val.get("proposal").unwrap_or(&val);
+                if let Some(pid) = prop.get("id").and_then(|v| v.as_str()) {
+                    let ptitle = prop.get("title").and_then(|v| v.as_str()).unwrap_or(&title).to_owned();
+                    with_ctrl(&mut |c| {
+                        c.pending_space_proposals.push((pid.to_owned(), ptitle.clone()));
+                    });
+                    patch_ui();
+                }
+            }
+        });
+    }
+
+    pub fn spawn_accept_space_proposal(
+        proposal_id: String,
+        with_ctrl: ControllerAccessor,
+        patch_ui: fn(),
+    ) {
+        spawn_local(async move {
+            let Ok(origin) = app_origin() else {
+                return;
+            };
+            let mut csrf = None;
+            let mut epoch = 0u64;
+            with_ctrl(&mut |c| {
+                csrf = c.csrf_token_str().map(str::to_owned);
+                epoch = c.state.session.scope.session_epoch;
+            });
+            let path = format!("/v1/ui/proposals/{proposal_id}/accept");
+            if let Ok(req) = build_workspace_api_request(
+                &origin,
+                HttpMethod::Post,
+                &path,
+                csrf.as_deref(),
+                None,
+                Some("{}".to_owned()),
+            ) && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
+                && (200..300).contains(&status)
+            {
+                let created_space_id = val
+                    .pointer("/space/id")
+                    .or_else(|| val.get("spaceId"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                with_ctrl(&mut |c| {
+                    c.pending_space_proposals.retain(|(id, _)| id != &proposal_id);
+                });
+                fetch_initial_workspace_data(&origin, epoch, with_ctrl, patch_ui).await;
+                if let Some(sid) = created_space_id {
+                    let eff = {
+                        let mut out = Vec::new();
+                        with_ctrl(&mut |c| {
+                            out = c.dispatch(Action::SelectSpace { space_id: sid.clone() });
+                        });
+                        out
+                    };
+                    patch_ui();
+                    spawn_execute_effects(eff, with_ctrl, patch_ui);
+                } else {
+                    patch_ui();
+                }
+            }
         });
     }
 

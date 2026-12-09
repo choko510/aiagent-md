@@ -975,6 +975,16 @@ pub fn build_pending_confirmation(
         WorkspaceOperationIntent::EventDelete { subscription_id } => {
             ("event_delete".to_owned(), subscription_id.clone())
         }
+        WorkspaceOperationIntent::NotifySendLive { binding_id, .. } => {
+            ("notify_send_live".to_owned(), binding_id.clone())
+        }
+        WorkspaceOperationIntent::NotifyDispatchPending { intent_ids } => (
+            "notify_dispatch_pending".to_owned(),
+            format!("pending:{}", intent_ids.len()),
+        ),
+        WorkspaceOperationIntent::DevDemoApprove { cycle_id, .. } => {
+            ("dev_demo_approve".to_owned(), cycle_id.clone())
+        }
         WorkspaceOperationIntent::LegacyRaw {
             action_kind,
             target_id,

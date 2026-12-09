@@ -711,6 +711,19 @@ pub enum WorkspaceOperationIntent {
     EventDelete {
         subscription_id: String,
     },
+    NotifySendLive {
+        binding_id: String,
+        title: String,
+        summary_text: String,
+    },
+    NotifyDispatchPending {
+        intent_ids: Vec<String>,
+    },
+    DevDemoApprove {
+        cycle_id: String,
+        design_revision: i64,
+        demo_snapshot_digest: String,
+    },
     LegacyRaw {
         action_kind: String,
         target_id: String,
@@ -1154,6 +1167,26 @@ pub struct MultimodalJobItem {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserObservationSnapshot {
+    pub session_id: String,
+    pub mode: String,
+    pub state: String,
+    pub current_url: String,
+    pub observation_text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevDesignCandidateItem {
+    pub candidate_id: String,
+    pub label: String,
+    pub summary: String,
+    pub fixture_ref: String,
+    pub selected: bool,
+}
+
 /// Unified Rust-only state for Settings, Console (11 sub-tabs), Marketplace,
 /// Installed Extensions, Multimodal Ingestion, Artifacts, and Safe-Start Recovery.
 #[derive(Debug, Clone, Default)]
@@ -1176,6 +1209,12 @@ pub struct ProductWorkspaceState {
     pub selected_task_id: Option<String>,
     pub selected_task_detail: Option<TaskDetailSnapshot>,
     pub console_section_summary: Option<String>,
+    pub console_task_goal_draft: String,
+    pub console_task_profile_draft: String,
+    pub console_task_deadline_draft: String,
+    pub last_failed_task_idempotency_key: Option<String>,
+    pub task_sse_events: Vec<String>,
+    pub task_sse_truncated_count: usize,
     // Marketplace & Skill Ingestion
     pub marketplace_query: String,
     pub marketplace_source_filter: String,
@@ -1208,6 +1247,9 @@ pub struct ProductWorkspaceState {
     pub mcp_upgrade_draft: Option<McpUpgradeDraft>,
     // Console: Browser & Live
     pub browser_sessions: Vec<BrowserSessionItem>,
+    pub selected_browser_session_id: Option<String>,
+    pub selected_browser_observation: Option<BrowserObservationSnapshot>,
+    pub browser_obs_request_gen: u64,
     pub live_sessions: Vec<LiveSessionItem>,
     // Console: Extraction
     pub extraction_records: Vec<ExtractionRecordItem>,
@@ -1221,12 +1263,25 @@ pub struct ProductWorkspaceState {
     // Console: Automation, Notifications & Changes
     pub watches: Vec<WatchItem>,
     pub campaigns: Vec<CampaignItem>,
+    pub selected_campaign_id: Option<String>,
+    pub campaign_sse_events: Vec<String>,
+    pub campaign_stream_gen: u64,
     pub notification_bindings: Vec<NotificationBindingItem>,
     pub notification_outbox: Vec<NotificationOutboxItem>,
+    pub notify_selected_binding_id: String,
+    pub notify_draft_title: String,
+    pub notify_draft_body: String,
+    pub notify_dry_run_preview: Option<String>,
     pub change_snapshots: Vec<ChangeSnapshotItem>,
     // Console: Development / ntlint
     pub dev_projects: Vec<DevProjectItem>,
     pub dev_cycles: Vec<DevCycleItem>,
+    pub selected_dev_project_id: Option<String>,
+    pub selected_dev_cycle_id: Option<String>,
+    pub dev_design_revision: Option<i64>,
+    pub dev_design_candidates: Vec<DevDesignCandidateItem>,
+    pub dev_demo_decision: Option<String>,
+    pub dev_demo_snapshot_digest: Option<String>,
     // Console: Events & Webhooks
     pub event_subscriptions: Vec<EventSubscriptionItem>,
     pub event_deliveries: Vec<EventDeliveryItem>,
@@ -1272,6 +1327,12 @@ impl ProductWorkspaceState {
         self.selected_task_id = None;
         self.selected_task_detail = None;
         self.console_section_summary = None;
+        self.console_task_goal_draft.clear();
+        self.console_task_profile_draft.clear();
+        self.console_task_deadline_draft.clear();
+        self.last_failed_task_idempotency_key = None;
+        self.task_sse_events.clear();
+        self.task_sse_truncated_count = 0;
         self.marketplace_query.clear();
         self.marketplace_source_filter.clear();
         self.marketplace_kind_filter.clear();
@@ -1301,6 +1362,9 @@ impl ProductWorkspaceState {
         self.mcp_discovery_generation = self.mcp_discovery_generation.saturating_add(1);
         self.mcp_upgrade_draft = None;
         self.browser_sessions.clear();
+        self.selected_browser_session_id = None;
+        self.selected_browser_observation = None;
+        self.browser_obs_request_gen = self.browser_obs_request_gen.saturating_add(1);
         self.live_sessions.clear();
         self.extraction_records.clear();
         self.device_sessions.clear();
@@ -1309,11 +1373,24 @@ impl ProductWorkspaceState {
         self.radar_items.clear();
         self.watches.clear();
         self.campaigns.clear();
+        self.selected_campaign_id = None;
+        self.campaign_sse_events.clear();
+        self.campaign_stream_gen = self.campaign_stream_gen.saturating_add(1);
         self.notification_bindings.clear();
         self.notification_outbox.clear();
+        self.notify_selected_binding_id.clear();
+        self.notify_draft_title.clear();
+        self.notify_draft_body.clear();
+        self.notify_dry_run_preview = None;
         self.change_snapshots.clear();
         self.dev_projects.clear();
         self.dev_cycles.clear();
+        self.selected_dev_project_id = None;
+        self.selected_dev_cycle_id = None;
+        self.dev_design_revision = None;
+        self.dev_design_candidates.clear();
+        self.dev_demo_decision = None;
+        self.dev_demo_snapshot_digest = None;
         self.event_subscriptions.clear();
         self.event_deliveries.clear();
         self.memory_items.clear();
