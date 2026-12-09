@@ -25,7 +25,7 @@ pub enum StudioPackageKind {
 impl StudioPackageKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ClientTheme => "client_theme",
+            Self::ClientTheme => "client-theme",
             Self::UiWidget => "ui_widget",
         }
     }
@@ -610,7 +610,7 @@ impl StudioPanelState {
             if let Some(gen_resp) = &mut self.last_generate {
                 gen_resp.release = Some(rel.clone());
             }
-            if rel.status.eq_ignore_ascii_case("active") && rel.package_kind == "client_theme" {
+            if rel.status.eq_ignore_ascii_case("active") && (rel.package_kind == "client-theme" || rel.package_kind == "client_theme") {
                 self.studio_state.active_theme_release = Some(rel);
             }
         }
@@ -989,4 +989,424 @@ fn extract_proposal_names(proposal: &Value, key: &str) -> Vec<String> {
                 })
         })
         .collect()
+}
+
+// =========================================================================
+// Platform 2.0: Studio 2.0, Extension Manager & Safe Mode / Bisect Controls
+// =========================================================================
+
+use client_core::{
+    CompatibilityDiagnostic, CompatibilityEngine, CompositionContext, CompositionPlan,
+    DiagnosticSeverity, ExtensionCandidate, all_reference_extension_candidates,
+};
+use client_render_egui::{
+    SurfaceV2RenderState, render_protected_shell_v2_chrome, render_surface_v2,
+};
+use client_theme::{
+    BisectOutcome, ConfigSnapshotLkg, EffectiveColorScheme, ExtensionBisect,
+    ExtensionCandidate as RecoveryBisectCandidate, ProbeResult, ResolvedThemeV2,
+    RevocationTombstoneStore, SemanticTokensV2, ThemeLayerPatchV2, WholeConfigSafeStart,
+    resolve_theme_v2,
+};
+use client_ui_model::{ManifestV2, validate_manifest_v2_str};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StudioV2Phase {
+    Idle,
+    DraftGenerated,
+    Patched,
+    Previewing,
+    Approved,
+    ValidationFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioV2Draft {
+    pub prompt: String,
+    pub raw_manifest_json: String,
+    pub artifact_sha256: String,
+    pub validated_manifest: Option<ManifestV2>,
+    pub validation_errors: Vec<String>,
+    pub phase: StudioV2Phase,
+    pub approved_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StudioV2PanelTelemetry {
+    pub active_extension_count: usize,
+    pub diagnostics_count: usize,
+    pub blocked_count: usize,
+    pub preview_rendered_nodes: usize,
+    pub safe_mode_active: bool,
+    pub last_bisect_summary: Option<String>,
+    pub rollback_performed: bool,
+}
+
+/// Self-contained Platform 2.0 Desktop Studio + Extension Manager + Safe Mode / Bisect controller.
+#[derive(Debug, Clone)]
+pub struct DesktopStudioV2Controller {
+    pub theme_v2: ResolvedThemeV2,
+    pub candidates: Vec<ExtensionCandidate>,
+    pub composition_plan: CompositionPlan,
+    pub draft: Option<StudioV2Draft>,
+    pub safe_start: WholeConfigSafeStart,
+    pub tombstones: RevocationTombstoneStore,
+    pub safe_mode_reason: Option<String>,
+    pub last_bisect_outcome: Option<BisectOutcome>,
+    pub surface_preview_state: SurfaceV2RenderState,
+    pub status_message: Option<String>,
+    pub config_revision: u64,
+}
+
+impl Default for DesktopStudioV2Controller {
+    fn default() -> Self {
+        Self::new_with_reference_extensions()
+    }
+}
+
+impl DesktopStudioV2Controller {
+    pub fn new_with_reference_extensions() -> Self {
+        let (theme_v2, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+        let candidates = all_reference_extension_candidates();
+        let mut ctrl = Self {
+            theme_v2,
+            candidates,
+            composition_plan: CompositionPlan {
+                config_revision: 1,
+                revocation_epoch: 1,
+                host_policy_version: "2.0".to_string(),
+                active_extension_ids: Vec::new(),
+                skipped_extension_ids: Vec::new(),
+                slot_plans: Default::default(),
+                diagnostics: Vec::new(),
+                has_blocked: false,
+                has_user_decision: false,
+                can_auto_activate: true,
+                total_expanded_nodes: 0,
+                snapshot_sha256: String::new(),
+            },
+            draft: None,
+            safe_start: WholeConfigSafeStart::default(),
+            tombstones: RevocationTombstoneStore::new("https://localhost", "desktop-local"),
+            safe_mode_reason: None,
+            last_bisect_outcome: None,
+            surface_preview_state: SurfaceV2RenderState::default(),
+            status_message: None,
+            config_revision: 1,
+        };
+        ctrl.recompose();
+        ctrl.record_healthy_lkg();
+        ctrl
+    }
+
+    pub fn recompose(&mut self) {
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: self.theme_v2.tokens.foreground.clone(),
+            theme_bg_hex: self.theme_v2.tokens.background.clone(),
+            config_revision: self.config_revision,
+            ..CompositionContext::default()
+        };
+        self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
+    }
+
+    pub fn build_current_snapshot(&self) -> ConfigSnapshotLkg {
+        let mut active_map = BTreeMap::new();
+        for c in &self.candidates {
+            if c.enabled {
+                active_map.insert(c.manifest.extension_id.clone(), c.artifact_sha256.clone());
+            }
+        }
+        let payload = serde_json::to_string(&active_map).unwrap_or_else(|_| "{}".to_string());
+        ConfigSnapshotLkg::new(
+            self.config_revision,
+            self.tombstones.min_revocation_epoch,
+            "theme-v2-desktop",
+            sha256_hex(self.theme_v2.tokens.background.as_bytes()),
+            active_map,
+            payload,
+        )
+    }
+
+    pub fn record_healthy_lkg(&mut self) {
+        let snap = self.build_current_snapshot();
+        let _ = self.safe_start.begin_boot(Some(&snap), &self.tombstones);
+        let _ = self.safe_start.mark_healthy();
+    }
+
+    /// Studio 2.0 Step 1: Generate / load a candidate Manifest v2 draft from prompt + JSON.
+    pub fn generate_draft(&mut self, prompt: impl Into<String>, raw_manifest_json: impl Into<String>) -> bool {
+        let raw = raw_manifest_json.into();
+        let digest = sha256_hex(raw.as_bytes());
+        let res = validate_manifest_v2_str(&raw);
+        if res.valid && let Some(manifest) = res.value {
+            self.draft = Some(StudioV2Draft {
+                prompt: prompt.into(),
+                raw_manifest_json: raw,
+                artifact_sha256: digest,
+                validated_manifest: Some(manifest),
+                validation_errors: Vec::new(),
+                phase: StudioV2Phase::DraftGenerated,
+                approved_digest: None,
+            });
+            self.status_message = Some("Studio 2.0 draft validated and ready for preview".to_string());
+            true
+        } else {
+            let err_msgs: Vec<String> = vec![format!("{:?}: {}", res.reject_code, res.message.unwrap_or_else(|| "invalid manifest".to_string()))];
+            self.draft = Some(StudioV2Draft {
+                prompt: prompt.into(),
+                raw_manifest_json: raw,
+                artifact_sha256: digest,
+                validated_manifest: None,
+                validation_errors: err_msgs,
+                phase: StudioV2Phase::ValidationFailed,
+                approved_digest: None,
+            });
+            self.status_message = Some("Studio 2.0 draft failed validation".to_string());
+            false
+        }
+    }
+
+    /// Studio 2.0 Step 2: Patch the active draft with updated JSON and re-validate.
+    pub fn patch_draft(&mut self, patched_manifest_json: impl Into<String>) -> bool {
+        let Some(existing) = &self.draft else {
+            return false;
+        };
+        let prompt = existing.prompt.clone();
+        let ok = self.generate_draft(prompt, patched_manifest_json);
+        if ok && let Some(d) = &mut self.draft {
+            d.phase = StudioV2Phase::Patched;
+            self.status_message = Some("Studio 2.0 draft patched and validated".to_string());
+        }
+        ok
+    }
+
+    /// Studio 2.0 Step 3: Enter read-only preview mode and run full-config compatibility diagnostics.
+    pub fn preview_draft_diagnostics(&mut self) -> Vec<CompatibilityDiagnostic> {
+        let Some(draft) = &mut self.draft else {
+            return Vec::new();
+        };
+        let Some(manifest) = draft.validated_manifest.clone() else {
+            return Vec::new();
+        };
+        draft.phase = StudioV2Phase::Previewing;
+
+        let mut preview_candidates = self.candidates.clone();
+        preview_candidates.retain(|c| c.manifest.extension_id != manifest.extension_id);
+        preview_candidates.push(ExtensionCandidate::from_manifest(
+            format!("preview-{}", manifest.extension_id),
+            draft.artifact_sha256.clone(),
+            manifest,
+            true,
+        ));
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: self.theme_v2.tokens.foreground.clone(),
+            theme_bg_hex: self.theme_v2.tokens.background.clone(),
+            config_revision: self.config_revision + 1,
+            ..CompositionContext::default()
+        };
+        CompatibilityEngine::compose(&preview_candidates, &ctx).diagnostics
+    }
+
+    /// Studio 2.0 Step 4: Approve the current draft (requires matching digest and zero BLOCKED diagnostics).
+    pub fn approve_draft(&mut self, expected_digest: &str) -> Result<String, String> {
+        let diags = self.preview_draft_diagnostics();
+        if diags.iter().any(|d| d.severity == DiagnosticSeverity::Blocked) {
+            return Err("cannot approve draft with BLOCKED compatibility diagnostics".to_string());
+        }
+        let Some(draft) = &mut self.draft else {
+            return Err("no active draft".to_string());
+        };
+        if draft.artifact_sha256 != expected_digest {
+            return Err("artifact digest mismatch".to_string());
+        }
+        let Some(manifest) = draft.validated_manifest.clone() else {
+            return Err("draft is not validated".to_string());
+        };
+        let ext_id = manifest.extension_id.clone();
+        draft.approved_digest = Some(draft.artifact_sha256.clone());
+        draft.phase = StudioV2Phase::Approved;
+
+        self.candidates
+            .retain(|c| c.manifest.extension_id != ext_id);
+        self.candidates.push(ExtensionCandidate::from_manifest(
+            format!("rel-{}", ext_id),
+            draft.artifact_sha256.clone(),
+            manifest,
+            true,
+        ));
+        self.config_revision += 1;
+        self.recompose();
+        self.record_healthy_lkg();
+        self.status_message = Some(format!("Approved & activated extension '{ext_id}'"));
+        Ok(ext_id)
+    }
+
+    /// Extension Manager: Enable or disable an extension and recompose.
+    pub fn set_extension_enabled(&mut self, extension_id: &str, enabled: bool) -> bool {
+        let mut updated = false;
+        for c in &mut self.candidates {
+            if c.manifest.extension_id == extension_id {
+                c.enabled = enabled;
+                updated = true;
+            }
+        }
+        if updated {
+            self.config_revision += 1;
+            self.recompose();
+            self.status_message = Some(format!(
+                "Extension '{}' {}",
+                extension_id,
+                if enabled { "enabled" } else { "disabled" }
+            ));
+        }
+        updated
+    }
+
+    /// Extension Manager / Recovery: Roll back active extensions to the latest verified LKG snapshot.
+    pub fn rollback_to_lkg(&mut self) -> bool {
+        let Some(lkg) = self.safe_start.lkg_ring.first().cloned() else {
+            return false;
+        };
+        if !lkg.verify_integrity() {
+            return false;
+        }
+        for c in &mut self.candidates {
+            c.enabled = lkg.active_extensions.contains_key(&c.manifest.extension_id);
+        }
+        self.safe_start.in_safe_mode = false;
+        self.safe_mode_reason = None;
+        self.config_revision = lkg.config_revision;
+        self.recompose();
+        self.status_message = Some(format!(
+            "Rolled back to LKG snapshot rev={}",
+            lkg.config_revision
+        ));
+        true
+    }
+
+    pub fn apply_theme_override(
+        &mut self,
+        patch: &ThemeLayerPatchV2,
+        system_scheme: EffectiveColorScheme,
+    ) {
+        let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
+        let (resolved, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), Some(patch), None, None, prefers_dark);
+        self.theme_v2 = resolved;
+        self.recompose();
+    }
+
+    /// Runs automated binary-search bisect over currently enabled extensions using the supplied fault oracle.
+    pub fn run_bisect<F>(&mut self, oracle: F) -> BisectOutcome
+    where
+        F: FnMut(&[String]) -> ProbeResult,
+    {
+        let bisect_candidates: Vec<RecoveryBisectCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| c.enabled)
+            .enumerate()
+            .map(|(idx, c)| RecoveryBisectCandidate {
+                id: c.manifest.extension_id.clone(),
+                recently_changed: idx == self.candidates.len().saturating_sub(1),
+                changed_at_epoch: self.config_revision,
+            })
+            .collect();
+        let outcome = ExtensionBisect::default().run(&bisect_candidates, oracle);
+        self.last_bisect_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Renders Studio 2.0, Extension Manager, and Safe Mode / Bisect controls into an `egui::Ui`.
+    pub fn render(&mut self, ui: &mut egui::Ui) -> StudioV2PanelTelemetry {
+        let mut telemetry = StudioV2PanelTelemetry {
+            active_extension_count: self.composition_plan.active_extension_ids.len(),
+            diagnostics_count: self.composition_plan.diagnostics.len(),
+            blocked_count: self
+                .composition_plan
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Blocked)
+                .count(),
+            safe_mode_active: self.safe_start.in_safe_mode,
+            last_bisect_summary: self.last_bisect_outcome.as_ref().map(|o| format!("{o:?}")),
+            ..Default::default()
+        };
+
+        let protected_events = render_protected_shell_v2_chrome(
+            ui,
+            &self.theme_v2.protected_shell,
+            self.safe_start.in_safe_mode,
+            self.safe_mode_reason.as_deref(),
+        );
+        if protected_events.rollback_lkg_clicked {
+            telemetry.rollback_performed = self.rollback_to_lkg();
+        }
+        if protected_events.exit_safe_mode_clicked {
+            self.safe_start.in_safe_mode = false;
+            self.safe_mode_reason = None;
+            telemetry.safe_mode_active = false;
+        }
+
+        ui.heading("Studio 2.0 & Extension Manager");
+        if let Some(msg) = &self.status_message {
+            ui.label(RichText::new(msg).strong());
+        }
+
+        // Extension Manager section
+        ui.group(|ui| {
+            ui.label(RichText::new("Extension Manager (Platform 2.0)").strong());
+            let mut toggles: Vec<(String, bool)> = Vec::new();
+            for cand in &self.candidates {
+                let mut enabled = cand.enabled;
+                let label = format!(
+                    "{} v{} (Tier {})",
+                    cand.manifest.extension_id, cand.manifest.version, cand.manifest.tier
+                );
+                if ui.checkbox(&mut enabled, label).changed() {
+                    toggles.push((cand.manifest.extension_id.clone(), enabled));
+                }
+            }
+            for (ext_id, enabled) in toggles {
+                self.set_extension_enabled(&ext_id, enabled);
+            }
+            if ui.button("Rollback to LKG").clicked() {
+                telemetry.rollback_performed = self.rollback_to_lkg();
+            }
+        });
+
+        // Studio 2.0 Draft Preview section
+        if let Some(draft) = &self.draft {
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Studio 2.0 Draft ({:?}) sha256={}",
+                        draft.phase,
+                        &draft.artifact_sha256[..draft.artifact_sha256.len().min(12)]
+                    ))
+                    .strong(),
+                );
+                if let Some(manifest) = &draft.validated_manifest {
+                    for surf in &manifest.surfaces {
+                        let out = render_surface_v2(
+                            ui,
+                            surf,
+                            &self.theme_v2,
+                            &mut self.surface_preview_state,
+                        );
+                        telemetry.preview_rendered_nodes += out.rendered_nodes;
+                    }
+                }
+                for err in &draft.validation_errors {
+                    ui.label(RichText::new(format!("Validation error: {err}")).color(egui::Color32::RED));
+                }
+            });
+        }
+
+        telemetry
+    }
 }

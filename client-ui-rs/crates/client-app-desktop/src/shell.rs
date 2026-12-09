@@ -1,7 +1,20 @@
 use crate::cli::{EXPERIMENTAL_BADGE_TEXT, READ_ONLY_APPROVAL_NOTICE};
-use client_render_egui::{TrustedShellChrome, TrustedShellEvents, TrustedShellState, to_color32};
-use client_theme::ProtectedShellInvariants;
+use client_core::{
+    CompatibilityEngine, CompositionContext, CompositionPlan, ExtensionCandidate,
+    all_reference_extension_candidates,
+};
+use client_render_egui::{
+    ProtectedShellV2Events, SlotStripItem, SurfaceV2RenderState, TrustedShellChrome,
+    TrustedShellEvents, TrustedShellState, apply_theme_v2_to_egui, render_extension_slot_strip,
+    render_protected_shell_v2_chrome, to_color32,
+};
+use client_theme::{
+    EffectiveColorScheme, ProtectedShellInvariants, ResolvedThemeV2, SemanticTokensV2,
+    ThemeLayerPatchV2, WholeConfigSafeStart, resolve_theme_v2,
+};
+use client_ui_model::SlotId;
 use egui::{CornerRadius, Frame, Margin, Rect, RichText, Stroke};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct DesktopShellRenderTelemetry {
@@ -87,6 +100,217 @@ pub fn render_trusted_desktop_shell_bar(
         ui.add_space(6.0);
         telemetry.shell_events = TrustedShellChrome::render(ui, shell_state, invariants);
     });
+
+    telemetry
+}
+
+/// Platform 2.0 Desktop Shell state holding Theme v2, Extension Host composition plan,
+/// 6 reference extensions (or user-managed candidates), Safe Mode state, and per-surface render state.
+#[derive(Debug, Clone)]
+pub struct DesktopPlatformV2ShellState {
+    pub theme_v2: ResolvedThemeV2,
+    pub candidates: Vec<ExtensionCandidate>,
+    pub composition_plan: CompositionPlan,
+    pub safe_start: WholeConfigSafeStart,
+    pub safe_mode_reason: Option<String>,
+    pub surface_state: SurfaceV2RenderState,
+    pub active_slot_order: Vec<SlotId>,
+}
+
+impl Default for DesktopPlatformV2ShellState {
+    fn default() -> Self {
+        Self::with_reference_extensions(EffectiveColorScheme::Dark)
+    }
+}
+
+impl DesktopPlatformV2ShellState {
+    /// Initializes the Desktop Platform 2.0 shell with Theme v2 and all 6 reference extensions composed.
+    pub fn with_reference_extensions(system_scheme: EffectiveColorScheme) -> Self {
+        let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
+        let (theme_v2, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, prefers_dark);
+        let candidates = all_reference_extension_candidates();
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: theme_v2.tokens.foreground.clone(),
+            theme_bg_hex: theme_v2.tokens.background.clone(),
+            ..CompositionContext::default()
+        };
+        let composition_plan = CompatibilityEngine::compose(&candidates, &ctx);
+        Self {
+            theme_v2,
+            candidates,
+            composition_plan,
+            safe_start: WholeConfigSafeStart::default(),
+            safe_mode_reason: None,
+            surface_state: SurfaceV2RenderState::default(),
+            active_slot_order: vec![
+                SlotId::ChatHeaderWidgets,
+                SlotId::ChatHeaderActions,
+                SlotId::ChatMessageActions,
+                SlotId::ComposerActions,
+                SlotId::WorkspacePanels,
+                SlotId::HomeLayout,
+                SlotId::NotificationsItems,
+            ],
+        }
+    }
+
+    pub fn apply_theme_patch(
+        &mut self,
+        active_theme: Option<&ThemeLayerPatchV2>,
+        user_override: Option<&ThemeLayerPatchV2>,
+        system_scheme: EffectiveColorScheme,
+    ) {
+        let prefers_dark = system_scheme == EffectiveColorScheme::Dark;
+        let (resolved, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), active_theme, user_override, None, prefers_dark);
+        self.theme_v2 = resolved;
+        self.recompose();
+    }
+
+    pub fn set_extension_enabled(&mut self, extension_id: &str, enabled: bool) -> bool {
+        let mut found = false;
+        for c in &mut self.candidates {
+            if c.manifest.extension_id == extension_id {
+                c.enabled = enabled;
+                found = true;
+            }
+        }
+        if found {
+            self.recompose();
+        }
+        found
+    }
+
+    pub fn recompose(&mut self) {
+        let ctx = CompositionContext {
+            platform: "desktop".to_string(),
+            viewport_width_px: 1280,
+            theme_fg_hex: self.theme_v2.tokens.foreground.clone(),
+            theme_bg_hex: self.theme_v2.tokens.background.clone(),
+            ..CompositionContext::default()
+        };
+        self.composition_plan = CompatibilityEngine::compose(&self.candidates, &ctx);
+    }
+
+    pub fn enter_safe_mode(&mut self, reason: impl Into<String>) {
+        self.safe_start.in_safe_mode = true;
+        self.safe_mode_reason = Some(reason.into());
+    }
+
+    pub fn exit_safe_mode(&mut self) {
+        self.safe_start.in_safe_mode = false;
+        self.safe_mode_reason = None;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DesktopPlatformV2ShellTelemetry {
+    pub protected_events: ProtectedShellV2Events,
+    pub rendered_slots: Vec<SlotId>,
+    pub rendered_extension_ids: Vec<String>,
+    pub total_rendered_nodes: usize,
+    pub triggered_actions: Vec<(String, String)>,
+    pub safe_mode_active: bool,
+}
+
+/// Renders the Platform 2.0 Desktop Shell:
+/// 1. Applies `ResolvedThemeV2` semantic tokens to `egui::Context`
+/// 2. Renders immutable Protected Shell v2 chrome (always visible, immune to extensions)
+/// 3. When NOT in Safe Mode, projects and renders all composed extension slots simultaneously.
+pub fn render_desktop_platform_v2_shell(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut DesktopPlatformV2ShellState,
+) -> DesktopPlatformV2ShellTelemetry {
+    apply_theme_v2_to_egui(ctx, &state.theme_v2);
+
+    let mut telemetry = DesktopPlatformV2ShellTelemetry {
+        safe_mode_active: state.safe_start.in_safe_mode,
+        ..Default::default()
+    };
+
+    telemetry.protected_events = render_protected_shell_v2_chrome(
+        ui,
+        &state.theme_v2.protected_shell,
+        state.safe_start.in_safe_mode,
+        state.safe_mode_reason.as_deref(),
+    );
+
+    if telemetry.protected_events.exit_safe_mode_clicked {
+        state.exit_safe_mode();
+        telemetry.safe_mode_active = false;
+    }
+
+    if state.safe_start.in_safe_mode {
+        ui.label(
+            RichText::new(
+                "Safe Mode: Extensions are suspended. Built-in standard desktop UI remains active.",
+            )
+            .strong(),
+        );
+        return telemetry;
+    }
+
+    // Build lookup of (extension_id, surface_id) -> &SurfaceV2
+    let mut surface_lookup: HashMap<(&str, &str), &client_ui_model::SurfaceV2> = HashMap::new();
+    for cand in &state.candidates {
+        if !cand.enabled {
+            continue;
+        }
+        for surf in &cand.manifest.surfaces {
+            surface_lookup.insert((cand.manifest.extension_id.as_str(), surf.surface_id.as_str()), surf);
+        }
+    }
+
+    let slot_order = state.active_slot_order.clone();
+    for slot in slot_order {
+        let Some(plan) = state.composition_plan.slot_plans.get(&slot) else {
+            continue;
+        };
+        if plan.visible.is_empty() {
+            continue;
+        }
+        let mut strip_items: Vec<SlotStripItem<'_>> = Vec::new();
+        for contrib in &plan.visible {
+            let Some(sid) = contrib.surface_id.as_deref() else {
+                continue;
+            };
+            if let Some(surface) = surface_lookup.get(&(contrib.extension_id.as_str(), sid)) {
+                strip_items.push(SlotStripItem {
+                    extension_id: contrib.extension_id.as_str(),
+                    display_name: contrib.provenance_display_name.as_str(),
+                    surface,
+                });
+            }
+        }
+        if strip_items.is_empty() {
+            continue;
+        }
+
+        ui.add_space(4.0);
+        let strip_out = render_extension_slot_strip(
+            ui,
+            slot,
+            &strip_items,
+            &state.theme_v2,
+            &mut state.surface_state,
+        );
+        telemetry.rendered_slots.push(slot);
+        telemetry.total_rendered_nodes += strip_out.total_rendered_nodes;
+        telemetry.triggered_actions.extend(strip_out.triggered_actions);
+        for item in &strip_items {
+            if !telemetry
+                .rendered_extension_ids
+                .iter()
+                .any(|id| id == item.extension_id)
+            {
+                telemetry
+                    .rendered_extension_ids
+                    .push(item.extension_id.to_string());
+            }
+        }
+    }
 
     telemetry
 }
