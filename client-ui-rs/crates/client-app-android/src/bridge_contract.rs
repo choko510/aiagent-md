@@ -13,6 +13,9 @@
 //!   `set_backend_origin`, `enable_observe`, `authenticate_session`, `reauthorize_session`, etc.)
 //!   when invoked from WebView JS.
 
+use client_mobile_shell::customization_v2::{
+    ALL_16_STABLE_SLOTS, CustomizationV2ApplyPayload, is_protected_slot_target,
+};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -414,6 +417,56 @@ pub const BRIDGE_ACTION_CONTRACTS: &[WebBridgeActionContract] = &[
         requires_auth: true,
         requires_scope: true,
     },
+    // --- Platform 2.0 Customization & Safe Mode (NativeOnly to preserve WebView allowlist) ---
+    WebBridgeActionContract {
+        action_type: "apply_customization_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{themePatch?: object, loadReferenceExtensions?: bool, safeMode?: bool, configRevision?: u64}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "render_extensions_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "enter_safe_mode_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{reason?: string}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "exit_safe_mode_v2",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{}",
+        requires_auth: false,
+        requires_scope: false,
+    },
+    WebBridgeActionContract {
+        action_type: "studio_v2_generate",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{prompt: string, packageKind?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "studio_v2_patch",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{baseReleaseId: string, expectedBaseArtifactSha256: string, prompt: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
+    WebBridgeActionContract {
+        action_type: "studio_v2_rollback",
+        privilege: BridgeActionPrivilege::NativeOnly,
+        input_schema: "{targetReleaseId?: string}",
+        requires_auth: true,
+        requires_scope: true,
+    },
     WebBridgeActionContract {
         action_type: "logout",
         privilege: BridgeActionPrivilege::NativeOnly,
@@ -649,4 +702,46 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         }
         Ok(serde_json::Value::Object(out))
     }
+}
+
+/// Validates a native Android Customization Platform 2.0 JSON bridge payload:
+/// enforces strict JSON hardening (`MAX_WEB_BRIDGE_PAYLOAD_BYTES`, no duplicate keys, bounded depth)
+/// and rejects protected/unknown extension slot targets.
+pub fn validate_customization_v2_bridge_json(
+    raw: &str,
+) -> Result<CustomizationV2ApplyPayload, String> {
+    if raw.len() > MAX_WEB_BRIDGE_PAYLOAD_BYTES {
+        return Err(format!(
+            "payload_too_large: {} bytes exceeds limit of {} bytes",
+            raw.len(),
+            MAX_WEB_BRIDGE_PAYLOAD_BYTES
+        ));
+    }
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let value = StrictValueSeed { depth: 0 }
+        .deserialize(&mut de)
+        .map_err(|e| format!("invalid_bridge_json: {e}"))?;
+    de.end()
+        .map_err(|e| format!("trailing_json_characters: {e}"))?;
+
+    let payload: CustomizationV2ApplyPayload = serde_json::from_value(value)
+        .map_err(|e| format!("invalid_customization_v2_payload: {e}"))?;
+
+    if let Some(contribs) = &payload.contributions {
+        for contrib in contribs {
+            if is_protected_slot_target(&contrib.slot) {
+                return Err(format!(
+                    "protected_slot_rejected: '{}' cannot target '{}'",
+                    contrib.extension_id, contrib.slot
+                ));
+            }
+            if !ALL_16_STABLE_SLOTS.contains(&contrib.slot.as_str()) {
+                return Err(format!(
+                    "unknown_slot_rejected: '{}' is not a valid Platform 2.0 slot",
+                    contrib.slot
+                ));
+            }
+        }
+    }
+    Ok(payload)
 }

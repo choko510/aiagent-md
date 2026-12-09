@@ -28,10 +28,15 @@ pub fn render_theme_css(theme: &ThemeSnapshot) -> String {
     tokens.to_css_root_block()
 }
 
+pub use client_mobile_shell::customization_v2::{
+    MobileCustomizationV2State, MobileV2ApplySummary, render_mobile_customization_v2_html,
+    theme_v2_cssom_json, theme_v2_cssom_properties, theme_v2_root_css_vars,
+};
 pub use client_mobile_shell::dom_patch::{
     MobileDomAttributes, MobileDomPatch, MobileDomPatchItem, MobileDomPatchRegion,
     MobileDomPatchTracker, MobileDomShellSnapshot,
 };
+use client_mobile_shell::MobilePlatform;
 
 /// Renders the static mobile skeleton DOM ONCE at initial mount.
 ///
@@ -119,6 +124,10 @@ pub fn render_skeleton_html(session: &AndroidAppSession) -> String {
     let _ = writeln!(
         html,
         "      <section id=\"v8-activity-panel\" class=\"activity-panel\" aria-live=\"polite\"></section>"
+    );
+    let _ = writeln!(
+        html,
+        "      <div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>"
     );
     let _ = writeln!(
         html,
@@ -545,4 +554,53 @@ fn render_inlines(inlines: &[MarkdownInline], out: &mut String) {
             }
         }
     }
+}
+
+/// Builds an Android Platform 2.0 state pre-loaded with all 6 reference extensions.
+#[must_use]
+pub fn android_reference_extensions_state() -> MobileCustomizationV2State {
+    MobileCustomizationV2State::with_reference_extensions(MobilePlatform::Android)
+}
+
+/// Emits CSP-safe Theme v2 CSSOM properties JSON for Android WebView `style.setProperty`.
+#[must_use]
+pub fn render_android_theme_v2_cssom_json(v2_state: &MobileCustomizationV2State) -> String {
+    theme_v2_cssom_json(&v2_state.theme, &v2_state.env)
+}
+
+/// Emits `:root { --aiagent-*: ...; }` Theme v2 custom properties for Android WebView.
+#[must_use]
+pub fn render_android_theme_v2_css(v2_state: &MobileCustomizationV2State) -> String {
+    theme_v2_root_css_vars(&v2_state.theme, &v2_state.env)
+}
+
+/// Renders the Android Customization Platform 2.0 adaptive HTML (16 slots, 6 reference extensions,
+/// Studio 2.0 mobile sheet, Extension Manager, and always-reachable Safe Mode / Recovery bar).
+#[must_use]
+pub fn render_android_customization_v2_html(v2_state: &MobileCustomizationV2State) -> String {
+    render_mobile_customization_v2_html(v2_state)
+}
+
+/// Renders the full Android skeleton DOM with Platform 2.0 Theme v2 tokens and active extensions,
+/// Studio 2.0, and Safe Mode bar mounted inside `#v8-customization-v2-host`.
+#[must_use]
+pub fn render_skeleton_with_customization_v2(
+    session: &AndroidAppSession,
+    v2_state: &MobileCustomizationV2State,
+) -> String {
+    let mut html = render_skeleton_html(session);
+    let v2_theme_css = render_android_theme_v2_css(v2_state);
+    let v2_html = render_android_customization_v2_html(v2_state);
+    html = html.replace(
+        "<style id=\"rust-theme-tokens\">",
+        &format!(
+            "<style id=\"rust-theme-v2-tokens\">{v2_theme_css}</style>\n<style id=\"rust-theme-tokens\">"
+        ),
+    );
+    html.replace(
+        "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\"></div>",
+        &format!(
+            "<div id=\"v8-customization-v2-host\" class=\"customization-v2-host\" aria-label=\"Customization Platform 2.0\">{v2_html}</div>"
+        ),
+    )
 }
