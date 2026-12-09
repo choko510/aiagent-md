@@ -239,6 +239,121 @@ class DeepAgentsRuntime:
         raw = res.get("tools")
         return [dict(item) for item in raw] if isinstance(raw, list) else []
 
+    def _load_feedback_prompt(self, claim: Claim) -> str:
+        """Deterministically loads active user/workspace/task feedback from PostgreSQL for ModelGateway context (R2-B)."""
+        try:
+            with self.db.conn() as c:
+                t_row = c.execute(
+                    "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id = %s::uuid AND id = %s::uuid",
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if t_row is None:
+                    return ""
+                ws_id = str(t_row["workspace_id"])
+                rows = c.execute(
+                    """
+                    SELECT scope, scope_id, entry_key, intent, value_json, active, version
+                      FROM (
+                        SELECT DISTINCT ON (scope, scope_id, entry_key)
+                          scope, scope_id, entry_key, intent, value_json, active, version
+                          FROM agent.feedback_learning_entries
+                         WHERE tenant_id = %s::uuid
+                           AND owner_user_id = %s::uuid
+                           AND workspace_id = %s::uuid
+                           AND (
+                             (scope = 'user' AND scope_id = %s)
+                             OR (scope = 'workspace' AND scope_id = %s)
+                             OR (scope = 'task' AND scope_id = %s)
+                           )
+                         ORDER BY scope, scope_id, entry_key, version DESC
+                      ) latest
+                     WHERE active = true
+                     ORDER BY CASE scope WHEN 'user' THEN 1 WHEN 'workspace' THEN 2 ELSE 5 END, entry_key
+                    """,
+                    (
+                        claim.tenant_id,
+                        claim.owner_user_id,
+                        ws_id,
+                        claim.owner_user_id,
+                        ws_id,
+                        claim.task_id,
+                    ),
+                ).fetchall()
+        except Exception:
+            return ""
+        if not rows:
+            return ""
+        resolved: dict[str, tuple[str, str, Any]] = {}
+        for r in rows:
+            resolved[str(r["entry_key"])] = (str(r["scope"]), str(r["intent"]), r["value_json"])
+        lines = ["[Active User Feedback Preferences — deterministic scope-resolved]"]
+        for k in sorted(resolved):
+            sc, intent, val = resolved[k]
+            lines.append(f"- ({sc}/{intent}) {k}: {val}")
+        return "\n".join(lines)
+
+    async def _load_canonical_memory_prompt(self, rc: RunCtx) -> str:
+        """Retrieve server-authorized canonical owner memories via ModelGateway RPC and format for system prompt (R9-03)."""
+        if not config.semantic_memory_availability_decision(profile=config.profile())[0]:
+            return ""
+        claim = rc.claim
+        ws_id = ""
+        query_text = ""
+        try:
+            with self.db.conn() as c:
+                trow = c.execute(
+                    "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id = %s::uuid AND id = %s::uuid",
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if trow is None:
+                    return ""
+                ws_id = str(trow["workspace_id"])
+                grow = c.execute(
+                    "SELECT goal_text FROM agent.task_goal_revisions"
+                    " WHERE tenant_id = %s::uuid AND task_id = %s::uuid"
+                    " ORDER BY revision DESC LIMIT 1",
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if grow is not None and str(grow["goal_text"] or "").strip():
+                    query_text = str(grow["goal_text"]).strip()
+                if not query_text:
+                    tx = control.transcript(c, claim.tenant_id, claim.run_id, "main")
+                    for entry in reversed(tx):
+                        if entry.get("kind") == "user" and str(entry.get("content") or "").strip():
+                            query_text = str(entry["content"]).strip()
+                            break
+        except Exception:
+            return ""
+        if not ws_id or not query_text:
+            return ""
+        try:
+            res = await rc.gw.model.call(
+                "memory.semantic.retrieve",
+                {
+                    "tenantId": claim.tenant_id,
+                    "ownerUserId": claim.owner_user_id,
+                    "workspaceId": ws_id,
+                    "query": query_text[:2000],
+                    "topK": 5,
+                    "billingTaskId": claim.task_id,
+                },
+            )
+        except Exception:
+            return ""
+        items = res.get("items") if isinstance(res, dict) else None
+        if not isinstance(items, list) or not items:
+            return ""
+        lines: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if txt:
+                lines.append(f"- {txt}")
+        if not lines:
+            return ""
+        return "[Canonical Owner Memory — server-authorized]\n" + "\n".join(lines)
+
     def _run_model(self, claim: Claim) -> str:
         try:
             with self.db.conn() as c:
@@ -323,9 +438,13 @@ class DeepAgentsRuntime:
             *([STUBS["connector_invoke_readonly"]] if connectors else []),
             *(STUBS[name] for name in cap_tools if name in STUBS),
         ]
+        feedback_prompt = self._load_feedback_prompt(claim)
+        canonical_memory_prompt = await self._load_canonical_memory_prompt(rc)
         prompt_parts = [
             p
             for p in (
+                feedback_prompt,
+                canonical_memory_prompt,
                 format_skill_catalog(skills) if skills else "",
                 format_multimodal_catalog(artifacts) if artifacts else "",
                 format_connector_catalog(connectors) if connectors else "",

@@ -285,7 +285,7 @@ def check_current(
         " coalesce(r.lease_expires_at > clock_timestamp(), false) AS lease_valid,"
         " r.cancel_requested, r.pause_requested, r.restore_incarnation,"
         " r.head_revision, r.allowed_models, r.token_budget, r.tokens_reserved, r.tokens_used, r.max_model_calls,"
-        " r.model_calls, r.max_tool_calls, t.goal_revision, t.owner_user_id, t.workspace_id, t.active_run_id,"
+        " r.model_calls, r.max_tool_calls, r.max_cost_micro_usd, t.goal_revision, t.owner_user_id, t.workspace_id, t.active_run_id,"
         " s.restore_incarnation AS current_incarnation"
         " FROM agent.runs r JOIN agent.tasks t ON t.tenant_id=r.tenant_id AND t.id=r.task_id"
         " CROSS JOIN agent.schema_control s"
@@ -859,8 +859,9 @@ def finish_segment(
             task_id=claim.task_id,
             run_id=claim.run_id,
         )
+        result_event_id: str | None = None
         if target in ("SUCCEEDED", "PARTIAL"):
-            append_event(
+            result_event_id = append_event(
                 c,
                 tenant_id=claim.tenant_id,
                 aggregate_type="task",
@@ -879,5 +880,40 @@ def finish_segment(
                 target,
                 result_text if target in ("SUCCEEDED", "PARTIAL") else None,
                 error_code,
+            )
+        from . import config as _cfg
+
+        if (
+            target == "SUCCEEDED"
+            and result_event_id is not None
+            and _cfg.memory_extraction_availability_decision(profile=_cfg.profile())[0]
+        ):
+            from aiagent_domain import sha256_hex as _sha256_hex
+            from psycopg.types.json import Jsonb as _Jsonb
+
+            sc_row = c.execute("SELECT restore_incarnation FROM agent.schema_control WHERE singleton").fetchone()
+            inc_val = int(sc_row["restore_incarnation"]) if sc_row is not None else claim.restore_incarnation
+            ext_body = {
+                "schemaVersion": "1.0",
+                "tenantId": claim.tenant_id,
+                "ownerUserId": str(task["owner_user_id"]),
+                "taskId": claim.task_id,
+                "runId": claim.run_id,
+                "goalRevision": claim.goal_revision,
+                "restoreIncarnation": inc_val,
+            }
+            c.execute(
+                "INSERT INTO agent.outbox_messages(tenant_id, id, topic, dedupe_key, event_id, safe_payload_json,"
+                " payload_sha256, restore_incarnation) VALUES (%s,%s,'memory_extract',%s,%s,%s,%s,%s)"
+                " ON CONFLICT DO NOTHING",
+                (
+                    claim.tenant_id,
+                    uuid7(),
+                    f"mem_extract:{claim.task_id}:{claim.run_id}",
+                    result_event_id,
+                    _Jsonb(ext_body),
+                    _sha256_hex(ext_body),
+                    inc_val,
+                ),
             )
         return target

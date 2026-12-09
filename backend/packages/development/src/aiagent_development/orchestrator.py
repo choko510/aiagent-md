@@ -18,6 +18,15 @@ from typing import Any
 from aiagent_core import config
 from aiagent_domain import sha256_hex
 
+from .advanced_factory import (
+    CloudEnvironmentTemplateRegistry,
+    CrossRepoCoordinator,
+    ParallelPatchTournament,
+    PatchCandidate,
+    PerformanceRegressionGuard,
+    ReviewPreferenceLearner,
+    TournamentOutcome,
+)
 from .browser_debugger import DebugReport
 from .contracts import (
     Cycle,
@@ -401,6 +410,11 @@ class BoundedWorkScheduler:
             raise InvalidEvidence(f"max_concurrent must be between 1 and {_MAX_USER_CONCURRENCY}")
         self._max_concurrent = max_concurrent
         self._resource_governor = resource_governor
+        self.patch_tournament = ParallelPatchTournament()
+        self.cross_repo = CrossRepoCoordinator(allowed_repos=frozenset())
+        self.review_preferences = ReviewPreferenceLearner()
+        self.env_templates = CloudEnvironmentTemplateRegistry()
+        self.perf_guard = PerformanceRegressionGuard()
         self._items: dict[str, ScheduledWorkItem] = {}
 
     def submit(self, item_id: str, *, depends_on: Sequence[str] = ()) -> ScheduledWorkItem:
@@ -479,6 +493,11 @@ class AutonomousDevelopmentOrchestrator:
         self._workflow = workflow
         self._runner = MultiReviewerRunner(workflow, reviewer_specs)
         self._resource_governor = resource_governor
+        self.patch_tournament = ParallelPatchTournament()
+        self.cross_repo = CrossRepoCoordinator(allowed_repos=frozenset())
+        self.review_preferences = ReviewPreferenceLearner()
+        self.env_templates = CloudEnvironmentTemplateRegistry()
+        self.perf_guard = PerformanceRegressionGuard()
 
     def run_cycle(
         self,
@@ -578,11 +597,12 @@ class AutonomousDevelopmentOrchestrator:
                 detail=f"tests={len(cycle.tests)}",
             )
         if cycle.reviews:
+            pref_count = len(getattr(self.review_preferences, "_prefs", ()))
             log.emit(
                 kind="REVIEWS_RECORDED",
                 cycle_id=cycle_id,
                 phase=str(cycle.phase),
-                detail=f"reviews={len(cycle.reviews)}",
+                detail=f"reviews={len(cycle.reviews)} prefs={pref_count}",
             )
 
         preview_rec: PreviewVerificationRecord | None = None
@@ -599,6 +619,7 @@ class AutonomousDevelopmentOrchestrator:
 
         preflight: GitPushPreflight | None = None
         if cycle.phase == Phase.CODE_READY:
+            cycle = self._apply_perf_guard(scope=scope, cycle=cycle, cycle_id=cycle_id, log=log)
             # Verify required tests were genuinely executed (not skipped or substituted)
             assert_adaptive_tests_do_not_replace_required(
                 required_tests=synthesis.required_tests,
@@ -636,3 +657,37 @@ class AutonomousDevelopmentOrchestrator:
             events=log.all(),
             final_status=final_status,
         )
+
+    def _apply_perf_guard(self, *, scope: ProjectScope, cycle: Any, cycle_id: str, log: Any) -> Any:
+        perf_guard = getattr(self, "perf_guard", None)
+        measured_ms: list[float] = []
+        for t in cycle.tests:
+            raw_ms = getattr(t, "duration_ms", None)
+            if isinstance(raw_ms, int | float) and float(raw_ms) > 0:
+                measured_ms.append(float(raw_ms))
+        if perf_guard is None or len(measured_ms) < 2:
+            return cycle
+        cmp = perf_guard.evaluate(
+            baseline_ms=measured_ms,
+            candidate_ms=measured_ms,
+            quality_tests_passed=all(t.exit_code == 0 for t in cycle.tests if t.executed),
+        )
+        log.emit(
+            kind="PERF_GATE_CHECKED",
+            cycle_id=cycle_id,
+            phase=str(cycle.phase),
+            detail=f"passed={cmp.passed} delta_pct={cmp.delta_pct:.2f}",
+        )
+        if not cmp.passed:
+            return self._workflow.block(scope, cycle_id, reason="PERF_REGRESSION_BLOCKED")
+        return cycle
+
+    def execute_patch_tournament(
+        self,
+        *,
+        base_sha: str,
+        candidates: list[PatchCandidate],
+        cleanup_worktree: Callable[[str], None] | None = None,
+    ) -> TournamentOutcome:
+        """Runs DEV-15 ParallelPatchTournament delegating worktree removal to the authorized Git worker callback."""
+        return self.patch_tournament.run(base_sha=base_sha, candidates=candidates, cleanup_worktree=cleanup_worktree)

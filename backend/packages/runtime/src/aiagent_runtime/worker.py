@@ -22,6 +22,7 @@ from aiagent_core.db import Database
 from aiagent_core.logging import log, setup
 from aiagent_core.migrate import check_compatible
 from aiagent_core.queue import Job, QueuePort
+from aiagent_core.recovery_observability import ObservabilityCostTracer, RestoreIncarnationFence
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.rpc import RpcClient
 from aiagent_core.service import Lifecycle
@@ -29,6 +30,11 @@ from pydantic import ValidationError
 
 from .adapter import DeepAgentsRuntime, SegmentOutcome
 from .agent import Gateways, fault
+from .middleware import BudgetGuardMiddleware, MiddlewareChain, MiddlewareContext, MiddlewarePhase
+from .outcome_check import ResultVerifier
+from .pipelines import PipelineCheckpoint, PipelineStep, SandboxToolPipeline
+from .planner import ExecutionPlan, ExplorationLoopGuard, GoalSpec, PlanStep
+from .subagent import SubagentCoordinator, SubagentLimits
 
 logger = logging.getLogger("aiagent.worker")
 MAX_REBUILDS = 2
@@ -53,11 +59,42 @@ class RuntimeWorker:
         self.governor = governor or ResourceGovernor()
         self.inflight: set[asyncio.Task[Any]] = set()
         self.recycle_reason: str | None = None
+        self.cost_tracer = ObservabilityCostTracer()
+        self.incarnation_fence = RestoreIncarnationFence()
+        self.result_verifier = ResultVerifier()
+        self.middleware_chain = MiddlewareChain([BudgetGuardMiddleware()])
+        self.loop_guard = ExplorationLoopGuard()
+        self.subagent_coordinator = SubagentCoordinator(parent_allowed_tools=frozenset(), limits=SubagentLimits())
+        self._plan_cls = (GoalSpec, PlanStep, ExecutionPlan)
+        self._pipeline_cls = (PipelineStep, PipelineCheckpoint, SandboxToolPipeline)
+        self._goal_reconcile_interval_s = 15.0
+        self._next_goal_reconcile_mono = 0.0
+
+    async def _maybe_reconcile_goals(self, *, force: bool = False) -> int:
+        import time
+
+        now_m = time.monotonic()
+        if not force and now_m < self._next_goal_reconcile_mono:
+            return 0
+        self._next_goal_reconcile_mono = now_m + self._goal_reconcile_interval_s
+        try:
+            return await asyncio.to_thread(self.reconcile_pending_goal_settlements)
+        except Exception as exc:
+            log(
+                logger,
+                logging.WARNING,
+                "periodic goal reconciliation failed",
+                worker=self.worker_id,
+                exc=type(exc).__name__,
+            )
+            return 0
 
     # ------------------------------------------------------------------ main loop
     async def run(self, stopping: asyncio.Event, *, max_jobs: int | None = None, idle_exit: bool = False) -> int:
         done = 0
+        await self._maybe_reconcile_goals(force=True)
         while not stopping.is_set():
+            await self._maybe_reconcile_goals(force=False)
             recycle, reason = self.governor.should_recycle()
             if recycle:
                 self.recycle_reason = reason
@@ -191,26 +228,35 @@ class RuntimeWorker:
                 except control.ScopeRevoked:
                     outcome = SegmentOutcome("REVOKED", detail="SCOPE_REVOKED")
                 else:
-                    outcome = SegmentOutcome("CANCELLED")
-                    streamed_chunks = 0
-
-                    def _on_delta(delta: str) -> None:
-                        nonlocal streamed_chunks
-                        if delta:
-                            streamed_chunks += 1
-
-                    sig = inspect.signature(self.runtime.run_segment)
-                    accepts_on_delta = "on_delta" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    mw_ctx = MiddlewareContext(
+                        run_id=claim.run_id,
+                        tenant_id=claim.tenant_id,
+                        phase=MiddlewarePhase.BEFORE_PLAN,
                     )
-                    for _ in range(MAX_REBUILDS + 1):
-                        if accepts_on_delta:
-                            outcome = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
-                        else:
-                            outcome = await self.runtime.run_segment(claim, profile)
-                        if outcome.status != "REBUILD":
-                            break
-                        log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)
+                    mw_decision = await self.middleware_chain.run(mw_ctx)
+                    if not mw_decision.allow:
+                        outcome = SegmentOutcome("BUDGET", detail=mw_decision.reason[:60] or "MIDDLEWARE_BLOCKED")
+                    else:
+                        outcome = SegmentOutcome("CANCELLED")
+                        streamed_chunks = 0
+
+                        def _on_delta(delta: str) -> None:
+                            nonlocal streamed_chunks
+                            if delta:
+                                streamed_chunks += 1
+
+                        sig = inspect.signature(self.runtime.run_segment)
+                        accepts_on_delta = "on_delta" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                        for _ in range(MAX_REBUILDS + 1):
+                            if accepts_on_delta:
+                                outcome = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
+                            else:
+                                outcome = await self.runtime.run_segment(claim, profile)
+                            if outcome.status != "REBUILD":
+                                break
+                            log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=outcome.detail)
             finally:
                 hb.cancel()
                 with contextlib.suppress(BaseException):
@@ -238,6 +284,128 @@ class RuntimeWorker:
         )
         return result
 
+    async def _run_post_task_memory_extraction(self, claim: control.Claim, *, final_text: str) -> int:
+        """Autonomous post-task Mem0 extraction via ModelGateway -> ManagedMem0Extractor -> PG (R5-2).
+
+        Fail-closed & default-OFF:
+        - Requires config.memory_extraction_availability_decision() == (True, ...).
+        - Requires server-verified canonical consent in agent.memory_consents ('managed_mem0').
+        - Uses pinned mem0ai==2.2.1 USER_MEMORY_EXTRACTION_PROMPT via ModelGateway stream='subagent:memory_extract'.
+        - Never breaks or fails the user's completed Task if extraction fails or is unavailable.
+        """
+        allowed, _reason = config.memory_extraction_availability_decision()
+        if not allowed or self.runtime is None or getattr(self.runtime, "gw", None) is None:
+            return 0
+        try:
+            from aiagent_memory.feedback_learning import FeedbackScope, PostgresFeedbackLearningStore
+            from aiagent_memory.managed_mem0 import (
+                ManagedMem0Extractor,
+                MemoryPolicyMode,
+                load_pinned_mem0_prompts,
+                normalize_mem0_raw_output,
+            )
+        except ImportError:
+            return 0
+
+        import json as _json
+
+        def _load_context() -> tuple[bool, str, str, dict[str, Any]]:
+            with self.db.conn() as c:
+                consent_row = c.execute(
+                    "SELECT agent.memory_consent_granted(%s::uuid, %s::uuid, %s) AS ok",
+                    (claim.tenant_id, claim.owner_user_id, "managed_mem0"),
+                ).fetchone()
+                if consent_row is None or not bool(consent_row["ok"]):
+                    return False, "", "", {}
+                t_row = c.execute(
+                    "SELECT workspace_id::text FROM agent.tasks WHERE tenant_id = %s::uuid AND id = %s::uuid",
+                    (claim.tenant_id, claim.task_id),
+                ).fetchone()
+                if t_row is None:
+                    return False, "", "", {}
+                ws_id = str(t_row["workspace_id"])
+                transcript_rows = control.transcript(c, claim.tenant_id, claim.run_id, "main")
+                lines: list[str] = []
+                for entry in transcript_rows[-12:]:
+                    kind = str(entry.get("kind", ""))
+                    content = str(entry.get("content") or "").strip()
+                    if kind in ("user", "assistant") and content:
+                        lines.append(f"{kind}: {content}")
+                if final_text.strip():
+                    lines.append(f"assistant: {final_text.strip()}")
+                existing = PostgresFeedbackLearningStore(c).resolve_deterministic(
+                    tenant_id=claim.tenant_id,
+                    owner_user_id=claim.owner_user_id,
+                    workspace_id=ws_id,
+                    scopes={FeedbackScope.USER: claim.owner_user_id, FeedbackScope.WORKSPACE: ws_id},
+                )
+                return True, ws_id, "\n".join(lines)[:8000], existing
+
+        try:
+            ok_consent, ws_id, conversation_text, existing = await asyncio.to_thread(_load_context)
+            if not ok_consent or not conversation_text.strip():
+                return 0
+            prompts = load_pinned_mem0_prompts(enabled=True)
+            system_prompt = prompts.get("user_extraction", "")
+            if not system_prompt:
+                return 0
+            body = {
+                "claim": claim.to_wire(),
+                "stream": "subagent:memory_extract",
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": conversation_text}],
+                "tools": [],
+                "model": getattr(self.runtime, "model", "fake-gateway"),
+                "streamDeltas": False,
+            }
+            result_data: dict[str, Any] | None = None
+            async for kind, data in self.runtime.gw.model.stream("model.complete", body):
+                if kind == "result" and isinstance(data, dict):
+                    result_data = data
+            if not result_data:
+                return 0
+            msg = result_data.get("message")
+            raw_content = str(msg.get("content", "")) if isinstance(msg, dict) else ""
+            del _json
+            raw_facts = normalize_mem0_raw_output(raw_content)
+            if not raw_facts:
+                return 0
+
+            autosave_ok, _ = config.semantic_autosave_availability_decision()
+            mode = MemoryPolicyMode.CONSENTED_AUTOSAVE if autosave_ok else MemoryPolicyMode.EXTRACT_CANDIDATES
+            extractor = ManagedMem0Extractor(mode=mode)
+            candidates = extractor.extract_candidates(
+                tenant_id=claim.tenant_id,
+                owner_user_id=claim.owner_user_id,
+                workspace_id=ws_id,
+                scope=FeedbackScope.USER,
+                scope_id=claim.owner_user_id,
+                source_ref=claim.task_id,
+                source_revision=max(1, claim.goal_revision),
+                consent_granted=True,
+                trusted_source=True,
+                raw_facts=[f for f in raw_facts if isinstance(f, dict)],
+                existing_entries=existing,
+            )
+            if not candidates:
+                return 0
+
+            def _persist() -> int:
+                with self.db.tx() as c:
+                    saved = extractor.apply_consented_candidates_to_pg(conn=c, candidates=candidates)
+                    return len(saved)
+
+            return await asyncio.to_thread(_persist)
+        except Exception as exc:
+            log(
+                logger,
+                logging.WARNING,
+                "post-task memory extraction skipped",
+                run=claim.run_id,
+                exc=type(exc).__name__,
+            )
+            return 0
+
     def _stale_reason(self, p: Any) -> str | None:
         if datetime.fromisoformat(p.expires_at.replace("Z", "+00:00")) < datetime.now(UTC):
             return "STALE_EXPIRED"
@@ -264,31 +432,338 @@ class RuntimeWorker:
         assert row is not None
         return str(row["profile_code"])
 
+    def _settle_persistent_goal_verified(
+        self,
+        *,
+        tenant_id: str,
+        goal_id: str | None,
+        task_id: str,
+        run_id: str,
+        skip_locked: bool = False,
+    ) -> str:
+        """DB-verified persistent goal settlement (R6-B: zero fake_claim, 5-state cost summary, atomic reservation release)."""
+        try:
+            with self.db.tx() as c:
+                run_row = c.execute(
+                    """
+                    SELECT status_code, result_text
+                      FROM agent.runs
+                     WHERE tenant_id = %s::uuid AND id = %s::uuid AND task_id = %s::uuid
+                    """,
+                    (tenant_id, run_id, task_id),
+                ).fetchone()
+                if run_row is None or str(run_row["status_code"]) not in (
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "BUDGET_EXHAUSTED",
+                    "EXPIRED",
+                    "PARTIAL",
+                ):
+                    return "SKIPPED"
+                db_terminal_status = str(run_row["status_code"])
+                lock_clause = "FOR UPDATE SKIP LOCKED" if skip_locked else "FOR UPDATE"
+                if goal_id is not None:
+                    g = c.execute(
+                        f"""
+                        SELECT id::text, owner_user_id::text, state, goal_kind, target_cycles, completed_cycles,
+                               lease_token, reserved_micro_usd, spent_micro_usd, budget_micro_usd,
+                               active_task_id, active_reservation_id::text, active_reservation_micro_usd,
+                               active_goal_revision, revision, eval_interval_seconds, cron_expr, achievement_criteria_json
+                          FROM agent.persistent_goals
+                         WHERE tenant_id = %s::uuid AND id = %s::uuid
+                         {lock_clause}
+                        """,
+                        (tenant_id, goal_id),
+                    ).fetchone()
+                else:
+                    g = c.execute(
+                        f"""
+                        SELECT id::text, owner_user_id::text, state, goal_kind, target_cycles, completed_cycles,
+                               lease_token, reserved_micro_usd, spent_micro_usd, budget_micro_usd,
+                               active_task_id, active_reservation_id::text, active_reservation_micro_usd,
+                               active_goal_revision, revision, eval_interval_seconds, cron_expr, achievement_criteria_json
+                          FROM agent.persistent_goals
+                         WHERE tenant_id = %s::uuid AND active_task_id = %s
+                         {lock_clause}
+                        """,
+                        (tenant_id, task_id),
+                    ).fetchone()
+                if g is None:
+                    return "SKIPPED"
+                gid = str(g["id"])
+                if str(g["active_task_id"] or "") != task_id:
+                    c.execute(
+                        """
+                        UPDATE agent.persistent_goal_pending_settlements
+                           SET settled_at = now(), error_reason = 'STALE_TASK_BINDING'
+                         WHERE tenant_id = %s::uuid AND goal_id = %s::uuid AND run_id = %s::uuid AND settled_at IS NULL
+                        """,
+                        (tenant_id, gid, run_id),
+                    )
+                    return "STALE"
+
+                summary = c.execute(
+                    "SELECT settlement_status, spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
+                    (tenant_id, run_id),
+                ).fetchone()
+                settlement_status = str(summary["settlement_status"]) if summary is not None else "ZERO_COST"
+                actual_spend = int(summary["spend_micro_usd"]) if summary is not None else 0
+
+                if settlement_status in ("UNKNOWN", "PENDING"):
+                    c.execute(
+                        """
+                        INSERT INTO agent.persistent_goal_pending_settlements (
+                          tenant_id, goal_id, run_id, task_id, terminal_status, error_reason,
+                          attempt_count, last_attempt_at, next_retry_at
+                        ) VALUES (
+                          %s::uuid, %s::uuid, %s::uuid, %s, %s, %s,
+                          1, now(), now() + interval '15 seconds'
+                        )
+                        ON CONFLICT (tenant_id, goal_id, run_id) DO UPDATE
+                           SET attempt_count = agent.persistent_goal_pending_settlements.attempt_count + 1,
+                               last_attempt_at = now(),
+                               next_retry_at = now() + make_interval(secs => LEAST(300, 15 * (agent.persistent_goal_pending_settlements.attempt_count + 1))),
+                               error_reason = EXCLUDED.error_reason
+                        """,
+                        (tenant_id, gid, run_id, task_id, db_terminal_status, f"COST_USAGE_{settlement_status}"),
+                    )
+                    return "DEFERRED"
+
+                settlement_key = f"run:{run_id}:{db_terminal_status}"
+                rel_res = max(0, int(g["active_reservation_micro_usd"] or g["reserved_micro_usd"] or 0))
+                ins = c.execute(
+                    """
+                    INSERT INTO agent.persistent_goal_settlements (
+                      tenant_id, goal_id, settlement_key, task_id, lease_token,
+                      reservation_id, released_reservation_micro_usd, actual_spend_micro_usd, settlement_status
+                    ) VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s::uuid, %s, %s, %s)
+                    ON CONFLICT (tenant_id, goal_id, settlement_key) DO NOTHING
+                    RETURNING settlement_key
+                    """,
+                    (
+                        tenant_id,
+                        gid,
+                        settlement_key,
+                        task_id,
+                        max(1, int(g["lease_token"])),
+                        g["active_reservation_id"],
+                        rel_res,
+                        max(0, actual_spend),
+                        settlement_status,
+                    ),
+                ).fetchone()
+                if ins is None:
+                    c.execute(
+                        """
+                        UPDATE agent.persistent_goal_pending_settlements
+                           SET settled_at = now()
+                         WHERE tenant_id = %s::uuid AND goal_id = %s::uuid AND run_id = %s::uuid AND settled_at IS NULL
+                        """,
+                        (tenant_id, gid, run_id),
+                    )
+                    return "ALREADY_SETTLED"
+
+                was_cancelled = str(g["state"]) == "cancelled"
+                stale_rev = g["active_goal_revision"] is not None and int(g["active_goal_revision"]) < int(
+                    g["revision"]
+                )
+                kind = str(g["goal_kind"])
+                ok_cycle = db_terminal_status == "SUCCEEDED" and not was_cancelled and not stale_rev
+                next_cycles = int(g["completed_cycles"]) + (1 if ok_cycle else 0)
+                target_cycles = int(g["target_cycles"]) if g["target_cycles"] is not None else None
+                achieved = False
+                if ok_cycle:
+                    if kind == "one_shot":
+                        res_text = str(run_row["result_text"] or "").strip()
+                        raw_criteria = (
+                            g["achievement_criteria_json"] if isinstance(g["achievement_criteria_json"], list) else []
+                        )
+                        if raw_criteria:
+                            # P1-05: Reject malformed/empty criteria; never auto-complete on empty expectedSubstring!
+                            valid_required = [
+                                str(crit.get("expectedSubstring", crit.get("keyword", ""))).strip()
+                                for crit in raw_criteria
+                                if isinstance(crit, dict) and crit.get("required", True)
+                            ]
+                            achieved = (
+                                bool(res_text)
+                                and bool(valid_required)
+                                and all(bool(tok) and tok.lower() in res_text.lower() for tok in valid_required)
+                            )
+                        else:
+                            achieved = bool(res_text)
+                    elif kind == "periodic" and target_cycles is not None and next_cycles >= target_cycles:
+                        achieved = True
+                new_spent = int(g["spent_micro_usd"]) + max(0, actual_spend)
+                new_reserved = max(0, int(g["reserved_micro_usd"]) - rel_res)
+                if was_cancelled:
+                    next_state = "cancelled"
+                elif achieved:
+                    next_state = "completed"
+                elif new_spent + new_reserved >= int(g["budget_micro_usd"]):
+                    next_state = "sleeping_budget"
+                else:
+                    next_state = str(g["state"])
+                next_progress = (
+                    1.0
+                    if achieved
+                    else (min(1.0, next_cycles / float(target_cycles)) if (target_cycles and ok_cycle) else 0.0)
+                )
+                from datetime import timedelta as _td
+
+                from aiagent_core.scheduler import next_after as _next_after
+
+                interval_s = (
+                    int(g["eval_interval_seconds"])
+                    if g["eval_interval_seconds"] is not None
+                    else (300 if kind == "periodic" else 60)
+                )
+                now_utc = datetime.now(UTC)
+                next_eval_dt = (
+                    _next_after(str(g["cron_expr"]), "UTC", now_utc)
+                    if g.get("cron_expr")
+                    else (now_utc + _td(seconds=interval_s))
+                )
+                c.execute(
+                    """
+                    UPDATE agent.persistent_goals
+                       SET active_task_id = NULL,
+                           active_reservation_id = NULL,
+                           active_reservation_micro_usd = 0,
+                           active_goal_revision = NULL,
+                           lease_expires_at = NULL,
+                           reserved_micro_usd = %s,
+                           spent_micro_usd = %s,
+                           progress = CASE WHEN %s THEN progress ELSE GREATEST(progress, %s) END,
+                           completed_cycles = %s,
+                           state = %s,
+                           next_eval_at = %s,
+                           updated_at = now()
+                     WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (
+                        new_reserved,
+                        new_spent,
+                        was_cancelled or stale_rev,
+                        next_progress,
+                        next_cycles,
+                        next_state,
+                        next_eval_dt,
+                        tenant_id,
+                        gid,
+                    ),
+                )
+                c.execute(
+                    """
+                    UPDATE agent.persistent_goal_pending_settlements
+                       SET settled_at = now()
+                     WHERE tenant_id = %s::uuid AND goal_id = %s::uuid AND run_id = %s::uuid AND settled_at IS NULL
+                    """,
+                    (tenant_id, gid, run_id),
+                )
+                return "SETTLED"
+        except Exception as exc:
+            log(
+                logger,
+                logging.WARNING,
+                "bound persistent goal settlement error",
+                task_id=task_id,
+                exc=type(exc).__name__,
+            )
+            return "DEFERRED"
+
+    def _settle_bound_persistent_goal(self, claim: control.Claim, terminal_status: str) -> None:
+        """Thin wrapper delegating to DB-verified settlement (R6-B)."""
+        del terminal_status
+        self._settle_persistent_goal_verified(
+            tenant_id=claim.tenant_id,
+            goal_id=None,
+            task_id=claim.task_id,
+            run_id=claim.run_id,
+            skip_locked=False,
+        )
+
+    def reconcile_pending_goal_settlements(self) -> int:
+        """Reconciles durable pending & SIGKILL-orphaned terminal goal settlements without fake_claim (R6-B B-01)."""
+        reconciled = 0
+        with self.db.conn() as c:
+            pending = c.execute(
+                """
+                SELECT tenant_id::text, goal_id::text, run_id::text, task_id
+                  FROM agent.persistent_goal_pending_settlements
+                 WHERE settled_at IS NULL
+                   AND (next_retry_at IS NULL OR next_retry_at <= now())
+                 ORDER BY created_at ASC
+                 LIMIT 50
+                """
+            ).fetchall()
+            orphaned = c.execute(
+                """
+                SELECT g.tenant_id::text AS tenant_id,
+                       g.id::text AS goal_id,
+                       r.id::text AS run_id,
+                       g.active_task_id AS task_id
+                  FROM agent.persistent_goals g
+                  JOIN agent.runs r
+                    ON r.tenant_id = g.tenant_id
+                   AND r.task_id::text = g.active_task_id
+                 WHERE g.active_task_id IS NOT NULL
+                   AND r.status_code IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'BUDGET_EXHAUSTED', 'EXPIRED', 'PARTIAL')
+                 ORDER BY r.created_at ASC
+                 LIMIT 50
+                """
+            ).fetchall()
+        seen: set[tuple[str, str, str]] = set()
+        for row in (*pending, *orphaned):
+            key = (str(row["tenant_id"]), str(row["goal_id"]), str(row["run_id"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            outcome = self._settle_persistent_goal_verified(
+                tenant_id=str(row["tenant_id"]),
+                goal_id=str(row["goal_id"]),
+                task_id=str(row["task_id"]),
+                run_id=str(row["run_id"]),
+                skip_locked=True,
+            )
+            if outcome == "SETTLED":
+                reconciled += 1
+        return reconciled
+
     def _finish(self, claim: control.Claim, o: SegmentOutcome, last_attempt: bool = False) -> str:
         fault("worker_before_finish")
         try:
             if o.status == "FINAL":
-                return control.finish_segment(self.db, claim, "SUCCEEDED", result_text=o.text)
+                res = control.finish_segment(self.db, claim, "SUCCEEDED", result_text=o.text)
+                self._settle_bound_persistent_goal(claim, "SUCCEEDED")
+                return res
             if o.status == "AWAITING_APPROVAL":
                 return control.finish_segment(self.db, claim, "WAITING_APPROVAL")
             if o.status == "UNKNOWN_EFFECT":
                 return control.finish_segment(self.db, claim, "WAITING_RECONCILIATION", error_code="UNKNOWN_EFFECT")
             if o.status == "CANCELLED":
-                return control.finish_segment(self.db, claim, "CANCELLED")
+                res = control.finish_segment(self.db, claim, "CANCELLED")
+                self._settle_bound_persistent_goal(claim, "CANCELLED")
+                return res
             if o.status == "PAUSED":
                 return control.finish_segment(self.db, claim, "PAUSED")
             if o.status == "REVOKED":
                 state = control.settle_stopped(self.db, claim.tenant_id, claim.run_id, revoked=True)
                 return "RETRY" if state == "SCOPE_RESTORED" else state
             if o.status == "BUDGET":
-                return control.finish_segment(self.db, claim, "BUDGET_EXHAUSTED", error_code="BUDGET_EXHAUSTED")
+                res = control.finish_segment(self.db, claim, "BUDGET_EXHAUSTED", error_code="BUDGET_EXHAUSTED")
+                self._settle_bound_persistent_goal(claim, "BUDGET_EXHAUSTED")
+                return res
             if o.status == "STALEGOAL":
                 control.release(self.db, claim)
                 return "STALE_GOAL"
             if o.status == "FENCEDOUT":
                 return "FENCED"
             if last_attempt:  # retries exhausted: the run must not stay RUNNING behind a dead-lettered job
-                return control.finish_segment(self.db, claim, "FAILED", error_code=(o.detail or "ERROR")[:60])
+                res = control.finish_segment(self.db, claim, "FAILED", error_code=(o.detail or "ERROR")[:60])
+                self._settle_bound_persistent_goal(claim, "FAILED")
+                return res
             control.release(self.db, claim)
             return "RETRY"  # ERROR / REBUILD exhausted: queue retry with backoff
         except control.Cancelled:

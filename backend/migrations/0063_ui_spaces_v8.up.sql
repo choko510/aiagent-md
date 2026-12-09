@@ -1,4 +1,4 @@
--- 0053_ui_spaces_v8: Additive UI Spaces V8 tables (personal chats, spaces, channels,
+-- 0063_ui_spaces_v8: Additive UI Spaces V8 tables (personal chats, spaces, channels,
 -- threads, messages, notes, and space promotion proposals).
 -- Every table is strictly scoped by (tenant_id, owner_user_id, workspace_id) with
 -- FORCED Row Level Security and least-privilege grants for aiagent_api / aiagent_ops.

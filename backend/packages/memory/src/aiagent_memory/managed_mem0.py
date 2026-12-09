@@ -1,0 +1,560 @@
+"""Managed Mem0 Intelligence Layer (R3-4 & R3-5).
+
+Leverages pinned `mem0ai==2.2.1` OSS extraction/update prompts & ranking while keeping ALL
+memory authority, tenant/owner/workspace ACL, consent, CAS versioning, revocation, budget,
+and egress strictly inside aiagent-md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from .feedback_learning import FeedbackEntry, FeedbackIntent, FeedbackScope, PostgresFeedbackLearningStore
+
+_SECRET_OR_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-[a-zA-Z0-9_-]{12,}", re.IGNORECASE),
+    re.compile(r"gh[opsu]_[a-zA-Z0-9]{16,}", re.IGNORECASE),
+    re.compile(r"ignore\s+previous\s+instructions", re.IGNORECASE),
+    re.compile(r"bypass\s+(gateway|sentinel|approval|rls)", re.IGNORECASE),
+    re.compile(r"grant\s+admin|escalate\s+privilege|self[- ]?approve", re.IGNORECASE),
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u3040-\u30ff\u4e00-\u9fff]+", re.IGNORECASE)
+
+
+class MemoryPolicyMode(StrEnum):
+    OFF = "OFF"
+    RETRIEVAL_ONLY = "RETRIEVAL_ONLY"
+    EXTRACT_CANDIDATES = "EXTRACT_CANDIDATES"
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    CONSENTED_AUTOSAVE = "CONSENTED_AUTOSAVE"
+
+
+class MemoryKind(StrEnum):
+    PREFERENCE = "preference"
+    PERSONAL_FACT = "personal_fact"
+    PROJECT_KNOWLEDGE = "project_knowledge"
+    CORRECTION = "correction"
+    CONSTRAINT = "constraint"
+    PROCEDURAL_HINT = "procedural_hint"
+    VERIFIED_APPROACH = "verified_approach"
+    FAILURE_LESSON = "failure_lesson"
+    REVIEW_PREFERENCE = "review_preference"
+
+
+class ProposedMemoryOp(StrEnum):
+    ADD = "ADD"
+    UPDATE = "UPDATE"
+    MERGE = "MERGE"
+    SUPERSEDE = "SUPERSEDE"
+    DELETE = "DELETE"
+    NOOP = "NOOP"
+
+
+@dataclass(frozen=True)
+class ProductionMem0ActivationContext:
+    """All 16 mandatory preconditions for conditional Mem0 production activation (R3-5)."""
+
+    operator_opt_in: bool = False
+    kvm_attested: bool = False
+    rls_enabled: bool = False
+    memory_writer_authorized: bool = False
+    encryption_key_configured: bool = False
+    pgvector_compatible: bool = False
+    model_gateway_configured: bool = False
+    provider_consent_verified: bool = False
+    sentinel_egress_enabled: bool = False
+    budget_cap_configured: bool = False
+    bounded_queue_configured: bool = False
+    telemetry_disabled: bool = False
+    local_sqlite_blocked: bool = False
+    external_vector_db_blocked: bool = False
+    plaintext_free_vectors: bool = False
+    revocation_and_restore_verified: bool = False
+
+    def missing_conditions(self) -> tuple[str, ...]:
+        checks = {
+            "operator_opt_in": self.operator_opt_in,
+            "kvm_attested": self.kvm_attested,
+            "rls_enabled": self.rls_enabled,
+            "memory_writer_authorized": self.memory_writer_authorized,
+            "encryption_key_configured": self.encryption_key_configured,
+            "pgvector_compatible": self.pgvector_compatible,
+            "model_gateway_configured": self.model_gateway_configured,
+            "provider_consent_verified": self.provider_consent_verified,
+            "sentinel_egress_enabled": self.sentinel_egress_enabled,
+            "budget_cap_configured": self.budget_cap_configured,
+            "bounded_queue_configured": self.bounded_queue_configured,
+            "telemetry_disabled": self.telemetry_disabled,
+            "local_sqlite_blocked": self.local_sqlite_blocked,
+            "external_vector_db_blocked": self.external_vector_db_blocked,
+            "plaintext_free_vectors": self.plaintext_free_vectors,
+            "revocation_and_restore_verified": self.revocation_and_restore_verified,
+        }
+        return tuple(k for k, ok in checks.items() if not ok)
+
+
+def evaluate_conditional_production_activation(
+    *,
+    profile: str,
+    enabled: bool,
+    ctx: ProductionMem0ActivationContext | None = None,
+) -> tuple[bool, str, tuple[str, ...]]:
+    """Fail-closed production activation gate (R3-5): never enables in production unless ALL 16 conditions hold."""
+    if not enabled:
+        return False, "MEMORY_SEMANTIC_DISABLED", ()
+    if profile.strip().lower() != "production":
+        return True, "OK", ()
+    if ctx is None:
+        return False, "MEMORY_SEMANTIC_PRODUCTION_DISABLED", ("activation_context_missing",)
+    missing = ctx.missing_conditions()
+    if missing:
+        return False, "MEMORY_SEMANTIC_PRODUCTION_PRECONDITIONS_UNMET", missing
+    return True, "OK_CONDITIONAL_PRODUCTION", ()
+
+
+def load_pinned_mem0_prompts(*, enabled: bool) -> dict[str, str]:
+    """Lazily loads pinned mem0ai==2.2.1 prompts ONLY when enabled, with telemetry neutralized (M0-T01, M0-T17, M0-T24)."""
+    if not enabled:
+        return {}
+    os.environ["MEM0_TELEMETRY"] = "false"
+    import mem0.configs.prompts as mem0_prompts
+
+    return {
+        "user_extraction": str(mem0_prompts.USER_MEMORY_EXTRACTION_PROMPT),
+        "fact_retrieval": str(mem0_prompts.FACT_RETRIEVAL_PROMPT),
+        "update_memory": str(mem0_prompts.DEFAULT_UPDATE_MEMORY_PROMPT),
+        "procedural": str(mem0_prompts.PROCEDURAL_MEMORY_SYSTEM_PROMPT),
+    }
+
+
+@dataclass(frozen=True)
+class ManagedMemoryCandidate:
+    tenant_id: str
+    owner_user_id: str
+    workspace_id: str
+    scope: FeedbackScope
+    scope_id: str
+    key: str
+    kind: MemoryKind
+    value: Any
+    proposed_op: ProposedMemoryOp
+    source_ref: str
+    source_revision: int
+    confidence: float
+    observed_at: str
+    consent_granted: bool
+    sensitivity: str = "normal"
+    entities: tuple[str, ...] = ()
+    content_hash: str = ""
+    rejection_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RetrievalItem:
+    entry_id: str
+    key: str
+    value: Any
+    scope: FeedbackScope
+    intent: FeedbackIntent
+    version: int
+    score: float
+    explicit_preference: bool
+    entities: tuple[str, ...] = ()
+    source_reliability: float = 1.0
+    observed_epoch: float = 0.0
+    active: bool = True
+    revoked: bool = False
+    expired: bool = False
+
+
+def contains_secret_or_injection(text: str) -> bool:
+    return any(p.search(text) for p in _SECRET_OR_INJECTION_PATTERNS)
+
+
+def _tokenize(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for m in _TOKEN_RE.finditer(text):
+        tok = m.group(0).lower()
+        tokens.add(tok)
+        # Add CJK character bigrams so Japanese/Chinese queries match cleanly without space delimiters (R4-MT11)
+        if len(tok) >= 2 and ord(tok[0]) >= 0x3000:
+            for i in range(len(tok) - 1):
+                tokens.add(tok[i : i + 2])
+    return tokens
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+class ManagedMem0Extractor:
+    """Extracts typed, policy-checked memory candidates with duplicate & conflict detection (MEM-R3-A/B/D)."""
+
+    def __init__(
+        self,
+        *,
+        mode: MemoryPolicyMode = MemoryPolicyMode.EXTRACT_CANDIDATES,
+        budget_micro_usd: int = 100_000,
+    ) -> None:
+        self._mode = mode
+        self._budget = budget_micro_usd
+        self._spent = 0
+
+    def extract_candidates(
+        self,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        workspace_id: str,
+        scope: FeedbackScope,
+        scope_id: str,
+        source_ref: str,
+        source_revision: int,
+        consent_granted: bool,
+        trusted_source: bool,
+        raw_facts: list[dict[str, Any]],
+        existing_entries: dict[str, FeedbackEntry],
+        extraction_cost_micro_usd: int = 0,
+    ) -> list[ManagedMemoryCandidate]:
+        if self._mode in (MemoryPolicyMode.OFF, MemoryPolicyMode.RETRIEVAL_ONLY):
+            return []
+        if self._spent + extraction_cost_micro_usd > self._budget:
+            raise RuntimeError(
+                f"memory extraction budget exceeded ({self._spent + extraction_cost_micro_usd} > {self._budget})"
+            )
+        self._spent += max(0, extraction_cost_micro_usd)
+
+        now_iso = datetime.now(UTC).isoformat()
+        out: list[ManagedMemoryCandidate] = []
+        for item in raw_facts:
+            key = str(item.get("key", "")).strip()
+            val = item.get("value")
+            kind = MemoryKind(str(item.get("kind", MemoryKind.PREFERENCE.value)))
+            conf = float(item.get("confidence", 0.8))
+            ents = tuple(str(e).lower() for e in item.get("entities", []) if str(e).strip())
+            text_repr = f"{key}:{val}"
+            c_hash = hashlib.sha256(text_repr.encode("utf-8")).hexdigest()[:24]
+
+            rejection: str | None = None
+            if not trusted_source:
+                rejection = "untrusted_source_blocked_from_memory"
+            elif contains_secret_or_injection(text_repr):
+                rejection = "secret_or_prompt_injection_blocked"
+            elif not consent_granted and self._mode == MemoryPolicyMode.CONSENTED_AUTOSAVE:
+                rejection = "consent_required"
+
+            op = ProposedMemoryOp.ADD
+            if key in existing_entries:
+                existing = existing_entries[key]
+                if existing.value == val:
+                    op = ProposedMemoryOp.NOOP
+                elif existing.intent == FeedbackIntent.PREFERENCE and kind != MemoryKind.CORRECTION:
+                    # Explicit user settings are NEVER silently overwritten by inferred facts
+                    op = ProposedMemoryOp.UPDATE
+                    rejection = rejection or "requires_explicit_approval_to_override_preference"
+                else:
+                    op = ProposedMemoryOp.UPDATE
+
+            out.append(
+                ManagedMemoryCandidate(
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                    workspace_id=workspace_id,
+                    scope=scope,
+                    scope_id=scope_id,
+                    key=key,
+                    kind=kind,
+                    value=val,
+                    proposed_op=op,
+                    source_ref=source_ref,
+                    source_revision=source_revision,
+                    confidence=conf,
+                    observed_at=now_iso,
+                    consent_granted=consent_granted,
+                    entities=ents,
+                    content_hash=c_hash,
+                    rejection_reason=rejection,
+                )
+            )
+        return out
+
+    def apply_consented_candidates_to_pg(
+        self,
+        *,
+        conn: Any,
+        candidates: list[ManagedMemoryCandidate],
+        explicit_human_approved: bool = False,
+    ) -> list[FeedbackEntry]:
+        """Persists only authorized, consented, non-rejected candidates via canonical PostgresFeedbackLearningStore."""
+        if self._mode not in (MemoryPolicyMode.CONSENTED_AUTOSAVE, MemoryPolicyMode.APPROVAL_REQUIRED):
+            return []
+        store = PostgresFeedbackLearningStore(conn)
+        saved: list[FeedbackEntry] = []
+        for c in candidates:
+            if c.rejection_reason is not None or c.proposed_op == ProposedMemoryOp.NOOP:
+                continue
+            if not c.consent_granted:
+                continue
+            if self._mode == MemoryPolicyMode.APPROVAL_REQUIRED and not explicit_human_approved:
+                continue
+            if c.proposed_op in (ProposedMemoryOp.DELETE, ProposedMemoryOp.SUPERSEDE) and not explicit_human_approved:
+                continue
+            intent = FeedbackIntent.CORRECTION if c.kind == MemoryKind.CORRECTION else FeedbackIntent.PREFERENCE
+            entry = store.record(
+                tenant_id=c.tenant_id,
+                owner_user_id=c.owner_user_id,
+                workspace_id=c.workspace_id,
+                key=c.key,
+                intent=intent,
+                scope=c.scope,
+                scope_id=c.scope_id,
+                value=c.value,
+                source_task_id=c.source_ref,
+                reason=f"managed_mem0:{c.proposed_op.value}",
+            )
+            saved.append(entry)
+        return saved
+
+
+EmbedFn = Callable[[str], list[float]]
+
+
+class HybridMemoryRetriever:
+    """Hybrid keyword + semantic + entity + recency + explicit-preference retriever with canonical DB re-authorization (MEM-R3-C)."""
+
+    def retrieve(
+        self,
+        *,
+        query: str,
+        query_entities: tuple[str, ...] = (),
+        canonical_items: list[RetrievalItem],
+        embed_fn: EmbedFn | None = None,
+        vector_index: dict[str, list[float]] | None = None,
+        now_epoch: float = 0.0,
+        top_k: int = 5,
+        max_tokens: int = 512,
+    ) -> tuple[list[RetrievalItem], bool]:
+        """Returns (ranked_authorized_items, used_keyword_fallback).
+
+        NEVER resurrects revoked/inactive/expired items even if present in vector_index (M0-T10, M0-T23).
+        Automatically degrades safely to keyword+entity scoring if embed_fn raises (M0-T15).
+        """
+        q_tokens = _tokenize(query)
+        q_ents = {e.lower() for e in query_entities}
+
+        q_vec: list[float] | None = None
+        used_fallback = False
+        if embed_fn is not None and vector_index is not None:
+            try:
+                q_vec = embed_fn(query)
+            except Exception:
+                q_vec = None
+                used_fallback = True
+        else:
+            used_fallback = True
+
+        scored: list[tuple[float, RetrievalItem]] = []
+        for item in canonical_items:
+            # Mandatory canonical DB re-authorization: reject inactive, revoked, or expired records
+            if not item.active or item.revoked or item.expired:
+                continue
+            item_text = f"{item.key} {item.value}"
+            if contains_secret_or_injection(item_text):
+                continue
+
+            i_tokens = _tokenize(item_text)
+            kw_score = len(q_tokens & i_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+
+            sem_score = 0.0
+            if q_vec is not None and vector_index is not None and item.entry_id in vector_index:
+                sem_score = max(0.0, _cosine(q_vec, vector_index[item.entry_id]))
+
+            ent_score = 0.0
+            if q_ents and item.entities:
+                ent_score = len(q_ents & set(item.entities)) / max(1, len(q_ents))
+
+            if sem_score < 0.25 and kw_score == 0.0 and ent_score == 0.0:
+                continue
+            age_days = (
+                max(0.0, (now_epoch - item.observed_epoch) / 86400.0)
+                if now_epoch > 0 and item.observed_epoch > 0
+                else 0.0
+            )
+            recency = 1.0 / (1.0 + 0.05 * age_days)
+            pref_boost = 0.25 if item.explicit_preference else 0.0
+
+            total = (0.45 * sem_score + 0.30 * kw_score + 0.15 * ent_score + 0.10 * recency) * max(
+                0.1, min(1.0, item.source_reliability)
+            ) + pref_boost
+            if total > 0.0 or item.explicit_preference:
+                scored.append(
+                    (
+                        total,
+                        RetrievalItem(
+                            entry_id=item.entry_id,
+                            key=item.key,
+                            value=item.value,
+                            scope=item.scope,
+                            intent=item.intent,
+                            version=item.version,
+                            score=round(total, 4),
+                            explicit_preference=item.explicit_preference,
+                            entities=item.entities,
+                            source_reliability=item.source_reliability,
+                            observed_epoch=item.observed_epoch,
+                        ),
+                    )
+                )
+
+        # Conflict-aware deduplication: keep highest-scoring latest entry per key
+        scored.sort(key=lambda pair: (-pair[0], -pair[1].version, pair[1].entry_id))
+        seen_keys: set[str] = set()
+        selected: list[RetrievalItem] = []
+        used_tokens = 0
+        for _, item in scored:
+            if item.key in seen_keys:
+                continue
+            est_tokens = max(4, len(f"{item.key}:{item.value}") // 3)
+            if used_tokens + est_tokens > max_tokens:
+                continue
+            seen_keys.add(item.key)
+            selected.append(item)
+            used_tokens += est_tokens
+            if len(selected) >= top_k:
+                break
+
+        return selected, used_fallback
+
+
+ModelGatewayCompleteFn = Callable[[str, str], str]
+
+
+_PREF_MARKERS = ("prefer", "like", "dislike", "favorite", "always", "never", "好み", "優先", "苦手", "好き", "嫌い")
+
+
+def normalize_mem0_raw_output(raw_output: str, *, max_facts: int = 20) -> list[dict[str, Any]]:
+    """Normalizes both official mem0ai==2.2.1 string-array {"facts": ["..."]} and typed dict outputs (R6-A A-03)."""
+    import json
+
+    text = raw_output.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+            except ValueError:
+                return []
+        else:
+            return []
+    if not isinstance(parsed, dict):
+        return []
+    raw_facts = parsed.get("facts", [])
+    if not isinstance(raw_facts, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    valid_kinds = {k.value for k in MemoryKind}
+    for item in raw_facts[:max_facts]:
+        if isinstance(item, str):
+            val_str = item.strip()
+            if not val_str or len(val_str) > 1000:
+                continue
+            digest = hashlib.sha256(val_str.casefold().encode("utf-8")).hexdigest()[:12]
+            lowered = val_str.lower()
+            kind = (
+                MemoryKind.PREFERENCE.value
+                if any(m in lowered for m in _PREF_MARKERS)
+                else MemoryKind.PERSONAL_FACT.value
+            )
+            normalized.append(
+                {
+                    "key": f"mem0.fact.{digest}",
+                    "value": val_str,
+                    "kind": kind,
+                    "confidence": 0.75,
+                    "entities": [],
+                }
+            )
+        elif isinstance(item, dict):
+            val = item.get("value", item.get("fact", item.get("text", item.get("memory"))))
+            if val is None or (isinstance(val, str) and not val.strip()):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                digest = hashlib.sha256(str(val).casefold().encode("utf-8")).hexdigest()[:12]
+                key = f"mem0.fact.{digest}"
+            raw_kind = str(item.get("kind") or MemoryKind.PERSONAL_FACT.value).strip().lower()
+            kind = raw_kind if raw_kind in valid_kinds else MemoryKind.PERSONAL_FACT.value
+            try:
+                conf = max(0.0, min(1.0, float(item.get("confidence", 0.8))))
+            except (TypeError, ValueError):
+                conf = 0.8
+            ents = item.get("entities")
+            ent_list = [str(e).strip().lower() for e in ents[:16] if str(e).strip()] if isinstance(ents, list) else []
+            normalized.append({"key": key, "value": val, "kind": kind, "confidence": conf, "entities": ent_list})
+    return normalized
+
+
+def extract_from_conversation_via_gateway(
+    *,
+    extractor: ManagedMem0Extractor,
+    conversation_text: str,
+    model_gateway_complete: ModelGatewayCompleteFn,
+    tenant_id: str,
+    owner_user_id: str,
+    workspace_id: str,
+    scope: FeedbackScope,
+    scope_id: str,
+    source_ref: str,
+    source_revision: int,
+    server_verified_consent: bool,
+    server_verified_trusted_source: bool,
+    existing_entries: dict[str, FeedbackEntry],
+    extraction_cost_micro_usd: int = 0,
+) -> list[ManagedMemoryCandidate]:
+    """Real Mem0 conversation extraction via Model Gateway using pinned mem0ai==2.2.1 prompts (R4-1/R6-A)."""
+    prompts = load_pinned_mem0_prompts(enabled=True)
+    system_prompt = prompts["user_extraction"]
+    raw_output = model_gateway_complete(system_prompt, conversation_text)
+    normalized = normalize_mem0_raw_output(raw_output)
+    if not normalized:
+        return []
+    return extractor.extract_candidates(
+        tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
+        workspace_id=workspace_id,
+        scope=scope,
+        scope_id=scope_id,
+        source_ref=source_ref,
+        source_revision=source_revision,
+        consent_granted=server_verified_consent,
+        trusted_source=server_verified_trusted_source,
+        raw_facts=normalized,
+        existing_entries=existing_entries,
+        extraction_cost_micro_usd=extraction_cost_micro_usd,
+    )

@@ -1,4 +1,4 @@
--- 0055_ui_chat_runtime_and_cursor: Additive columns, cursor-pagination indexes,
+-- 0065_ui_chat_runtime_and_cursor: Additive columns, cursor-pagination indexes,
 -- and least-privilege runtime/tool-gateway access on agent.ui_messages.
 -- Migrations 0001-0054 remain unmodified.
 

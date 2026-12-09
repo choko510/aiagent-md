@@ -108,6 +108,7 @@ def create_task_tx(
     token_budget: int | None = None,
     max_model_calls: int | None = None,
     max_tool_calls: int | None = None,
+    max_cost_micro_usd: int | None = None,
     allowed_models: list[str] | None = None,
     deadline_at: datetime | str | None = None,
     initial_history: list[dict[str, Any]] | None = None,
@@ -198,6 +199,12 @@ def create_task_tx(
         cols += ", max_tool_calls"
         placeholders += ",%s"
         vals.append(int(max_tool_calls))
+    if max_cost_micro_usd is not None:
+        if max_cost_micro_usd < 0:
+            raise CommandError("INVALID_BUDGET", 422)
+        cols += ", max_cost_micro_usd"
+        placeholders += ",%s"
+        vals.append(int(max_cost_micro_usd))
     c.execute(f"INSERT INTO agent.runs({cols}) VALUES ({placeholders})", tuple(vals))
     prev_snap: str | None = None
     for rev, (entry_cp_id, entry) in enumerate(zip(cp_ids, all_entries, strict=True), start=1):

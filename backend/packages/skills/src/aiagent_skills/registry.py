@@ -66,6 +66,7 @@ from .pinning import (
 )
 from .policy import validate_requested
 from .quarantine import QuarantineStore
+from .self_improvement import BoundedHookDispatcher, SelfImprovingSkillEngine
 from .validation import assert_manifest_consistent, assert_release_installable, build_release
 
 RunAuthorizer = Callable[[str, str, str], bool]
@@ -357,6 +358,39 @@ class SkillRegistry:
         self.run_authorizer = run_authorizer
         self.require_persisted_approval = require_persisted_approval
         self._lock = threading.RLock()
+
+        self.self_improvement = SelfImprovingSkillEngine()
+        self.hooks = BoundedHookDispatcher()
+
+    def record_experience_and_propose(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        skill_name: str,
+        pattern: str,
+        outcome_verified: bool,
+        steps: tuple[str, ...] = ("execute",),
+    ) -> dict[str, Any]:
+        """Production entry connecting SelfImprovingSkillEngine into SkillRegistry (R6-C C-03)."""
+        from .self_improvement import TaskExperience
+
+        exp = TaskExperience(
+            task_id=task_id,
+            tenant_id=tenant_id,
+            summary=pattern,
+            steps=steps,
+            requested_capabilities=frozenset(),
+            baseline_capabilities=frozenset(),
+            verified_success=outcome_verified,
+        )
+        cand = self.self_improvement.extract_candidate(name=skill_name, exp=exp, instructions=pattern)
+        return {
+            "recorded": True,
+            "candidateId": cand.candidate_id,
+            "skillName": cand.name,
+            "status": cand.status.value,
+        }
 
     def _receipt(
         self,

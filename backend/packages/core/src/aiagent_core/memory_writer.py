@@ -661,6 +661,11 @@ def revoke_memory_consent(db: Database, scope: Scope, *, recipient: str, tombsto
             " consent_basis,actor_user_id) VALUES (%s,%s,%s,%s,'revoked',%s,%s)",
             (scope.tenant_id, scope.user_id, recipient, revision, row["consent_basis"], scope.user_id),
         )
+        if recipient == "managed_mem0":
+            c.execute(
+                "SELECT agent.memory_extract_purge_owner_facts(%s::uuid, %s::uuid)",
+                (scope.tenant_id, scope.user_id),
+            )
         record_audit(
             c,
             tenant_id=scope.tenant_id,
@@ -1034,3 +1039,66 @@ def request_semantic_reindex(db: Database, scope: Scope, *, task_id: str | None 
         "status": "rebuilding" if enqueued > 0 else "idle",
         "embeddingModelVersion": model_version,
     }
+
+
+def persist_candidates_to_canonical_memory(
+    db: Database,
+    scope: Scope,
+    *,
+    task_id: str,
+    recipient: str,
+    candidates: list[Any],
+    ingest_put_fn: Any,
+    consent_basis: str = "approved_setting",
+    retention_days: int = 365,
+    tombstone_log: Any = None,
+) -> list[dict[str, Any]]:
+    """Canonical A-01 bridge: encrypts extracted Mem0 facts via ingest_put_fn and persists into agent.memory_records + agent.memory_index_jobs."""
+    from datetime import timedelta
+    from hashlib import sha256
+
+    now = datetime.now(UTC)
+    expires = now + timedelta(days=max(1, int(retention_days)))
+    persisted: list[dict[str, Any]] = []
+    for cand in candidates:
+        if getattr(cand, "rejection_reason", None) is not None:
+            continue
+        op = getattr(cand, "proposed_op", None)
+        if op is not None and str(getattr(op, "value", op)).upper() == "NOOP":
+            continue
+        if not bool(getattr(cand, "consent_granted", False)):
+            continue
+        text = f"{getattr(cand, 'key', '')}: {getattr(cand, 'value', '')}".strip()
+        if not text:
+            continue
+        digest = getattr(cand, "content_hash", "") or sha256(text.encode("utf-8")).hexdigest()[:24]
+        art_id = str(ingest_put_fn(text, task_id, f"mem0:{digest}"))
+        mem_id, epoch, created = create_memory_with_status(
+            db,
+            scope,
+            task_id=task_id,
+            source_ref=art_id,
+            projection_ref=art_id,
+            recipient=recipient,
+            observed_at=now,
+            expires_at=expires,
+            consent_basis=consent_basis,
+            idempotency_key=f"mem0:{task_id}:{digest}"[:200],
+        )
+        if created and tombstone_log is not None and hasattr(tombstone_log, "append_created"):
+            tombstone_log.append_created(
+                tenant_id=scope.tenant_id,
+                owner_user_id=scope.user_id,
+                task_id=task_id,
+                memory_id=mem_id,
+            )
+        persisted.append(
+            {
+                "memoryId": mem_id,
+                "artifactId": art_id,
+                "epoch": epoch,
+                "created": created,
+                "key": str(getattr(cand, "key", "")),
+            }
+        )
+    return persisted

@@ -1,4 +1,4 @@
-"""Real PostgreSQL integration tests for AI Customization Studio (`0054_ui_customization_releases`)."""
+"""Real PostgreSQL integration tests for AI Customization Studio (`0064_ui_customization_releases`)."""
 
 from __future__ import annotations
 
@@ -176,8 +176,8 @@ def test_migration_0054_down_up_roundtrip(pg: PgEnv) -> None:
     env = make_database("aiagent_ui54")
     try:
         os.environ["AIAGENT_ALLOW_DOWN"] = "1"
-        assert migrate.down(env.owner, 53) == [55, 54]
-        assert migrate.up(env.owner) == [54, 55]
+        assert migrate.down(env.owner, 63) == [65, 64]
+        assert migrate.up(env.owner) == [64, 65]
         with connect(env.owner) as c:
             migrate.check_compatible(c)
             for tbl in (

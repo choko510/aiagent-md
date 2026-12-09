@@ -1,4 +1,4 @@
--- 0054_ui_customization_releases: Additive AI Customization Studio drafts, releases,
+-- 0064_ui_customization_releases: Additive AI Customization Studio drafts, releases,
 -- workspace install slots, and revocation epoch fence (Tier 0 / Tier 1 only; WASM disabled).
 -- Every table is strictly scoped by (tenant_id, owner_user_id, workspace_id) with
 -- FORCED Row Level Security and least-privilege grants for aiagent_api / aiagent_ops.

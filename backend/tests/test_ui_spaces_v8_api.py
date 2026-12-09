@@ -871,8 +871,8 @@ def test_postgres_store_sets_owner_rls_config_in_tx() -> None:
 
 def test_migration_0053_structure_rls_and_down_order() -> None:
     mig_dir = migrate.default_dir()
-    up_path = mig_dir / "0053_ui_spaces_v8.up.sql"
-    down_path = mig_dir / "0053_ui_spaces_v8.down.sql"
+    up_path = mig_dir / "0063_ui_spaces_v8.up.sql"
+    down_path = mig_dir / "0063_ui_spaces_v8.down.sql"
     assert up_path.is_file()
     assert down_path.is_file()
 

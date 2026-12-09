@@ -1,4 +1,4 @@
-"""Real PostgreSQL integration tests for Spaces V8 (`0053_ui_spaces_v8` + `PostgresUiSpacesStore` + `/v1/ui/*`)."""
+"""Real PostgreSQL integration tests for Spaces V8 (`0063_ui_spaces_v8` + `PostgresUiSpacesStore` + `/v1/ui/*`)."""
 
 from __future__ import annotations
 

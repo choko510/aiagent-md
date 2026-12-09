@@ -665,9 +665,11 @@ def create_app(
 
     S = Annotated[Scope, Depends(scope)]
 
+    from .completion_routes import build_completion_router
     from .device_routes import build_device_router
 
     app.include_router(build_device_router(get_db, scope))
+    app.include_router(build_completion_router(get_db, scope))
 
     app.include_router(
         build_router(
