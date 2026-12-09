@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -588,11 +589,23 @@ def _collect_process_count_in_service(
     service: str,
     pattern: str,
 ) -> int | str:
+    py_script = (
+        "import pathlib, sys; pat = sys.argv[1].lower(); cnt = 0\n"
+        "for p in pathlib.Path('/proc').iterdir():\n"
+        "  if not p.name.isdigit(): continue\n"
+        "  try: cmd = (p / 'cmdline').read_bytes().replace(b'\\x00', b' ').decode('utf-8', 'ignore').lower()\n"
+        "  except OSError: continue\n"
+        "  if pat in cmd and 'cmdline' not in cmd: cnt += 1\n"
+        "print(cnt)"
+    )
     res = _run_cmd(
-        _compose_cmd(compose_files, project, "exec", "-T", service, "pgrep", "-fc", pattern),
+        _compose_cmd(compose_files, project, "exec", "-T", service, "python", "-c", py_script, pattern),
         timeout=10.0,
     )
-    return parse_pgrep_count(res.stdout, res.returncode)
+    if res.returncode != 0:
+        return UNAVAILABLE
+    tok = res.stdout.strip().splitlines()[-1].strip() if res.stdout.strip() else ""
+    return int(tok) if tok.isdigit() else UNAVAILABLE
 
 
 def _collect_phase_snapshot(
@@ -704,6 +717,116 @@ def _run_active_workload(
     }
 
 
+def _cold_bootstrap_isolation_attestation(compose_files: list[Path], project: str) -> None:
+    """Perform non-circular cold bootstrap isolation attestation before production `compose up`."""
+    compose_dir = compose_files[0].resolve().parent
+    iso_path = compose_dir / "isolation.json"
+    key_path = compose_dir / "secrets" / "attestation_hmac_key"
+    if not key_path.exists():
+        return
+    if not iso_path.exists():
+        iso_path.write_text("{}\n", encoding="utf-8")
+        os.chmod(iso_path, 0o644)
+
+    # Create containers without starting control services, then start cell for live probes.
+    up_ns = _run_cmd(_compose_cmd(compose_files, project, "up", "--no-start"), timeout=120.0)
+    if up_ns.returncode != 0:
+        raise RuntimeError(f"cold-bootstrap up --no-start failed: {up_ns.stderr.strip()}")
+    cell_up = _run_cmd(_compose_cmd(compose_files, project, "up", "-d", "--no-deps", "cell"), timeout=90.0)
+    if cell_up.returncode != 0:
+        raise RuntimeError(f"cold-bootstrap start cell failed: {cell_up.stderr.strip()}")
+
+    ps_proc = _run_cmd(_compose_cmd(compose_files, project, "ps", "-a", "-q"), timeout=30.0)
+    cids = [ln.strip() for ln in ps_proc.stdout.splitlines() if ln.strip()]
+    if not cids:
+        raise RuntimeError("cold-bootstrap found no containers")
+    insp_proc = _run_cmd(["docker", "inspect", *cids], timeout=30.0)
+    if insp_proc.returncode != 0:
+        raise RuntimeError(f"cold-bootstrap docker inspect failed: {insp_proc.stderr.strip()}")
+    raw_containers = json.loads(insp_proc.stdout)
+
+    pkg_dir = _REPO_ROOT / "backend" / "packages"
+    for p in sorted(pkg_dir.iterdir()):
+        src = p / "src"
+        if src.is_dir() and str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+    from aiagent_core import docker_attestation
+
+    containers: list[docker_attestation.ContainerInspection] = []
+    network_names: set[str] = set()
+    for item in raw_containers:
+        cfg = item.get("Config") or {}
+        hc = item.get("HostConfig") or {}
+        ns = item.get("NetworkSettings") or {}
+        labels = cfg.get("Labels") or {}
+        svc = str(labels.get("com.docker.compose.service") or item.get("Name", "").lstrip("/"))
+        nets = tuple(sorted((ns.get("Networks") or {}).keys()))
+        network_names.update(nets)
+        mounts: list[str] = []
+        secret_names: list[str] = []
+        for m in item.get("Mounts") or []:
+            mount_src = str(m.get("Source") or "")
+            mount_dst = str(m.get("Destination") or "")
+            if mount_dst.startswith("/run/secrets/"):
+                secret_names.append(mount_dst.removeprefix("/run/secrets/"))
+            else:
+                mounts.append(mount_src)
+        containers.append(
+            docker_attestation.ContainerInspection(
+                service=svc,
+                container_id=str(item.get("Id") or ""),
+                image_id=str(item.get("Image") or ""),
+                user=str(cfg.get("User") or ""),
+                privileged=bool(hc.get("Privileged")),
+                read_only_rootfs=bool(hc.get("ReadonlyRootfs")),
+                cap_drop=tuple(hc.get("CapDrop") or ()),
+                cap_add=tuple(hc.get("CapAdd") or ()),
+                security_opt=tuple(hc.get("SecurityOpt") or ()),
+                pid_mode=str(hc.get("PidMode") or ""),
+                ipc_mode=str(hc.get("IpcMode") or ""),
+                network_mode=str(hc.get("NetworkMode") or ""),
+                networks=nets,
+                mounts=tuple(mounts),
+                secrets=tuple(sorted(set(secret_names))),
+                memory_limit=int(hc.get("Memory") or 0),
+                pids_limit=int(hc.get("PidsLimit") or 0),
+            )
+        )
+
+    internal_nets: set[str] = set()
+    if network_names:
+        n_insp = _run_cmd(["docker", "network", "inspect", *sorted(network_names)], timeout=30.0)
+        if n_insp.returncode == 0:
+            for n in json.loads(n_insp.stdout):
+                if n.get("Internal") is True and n.get("Name"):
+                    internal_nets.add(str(n["Name"]))
+
+    probes = docker_attestation.probe_live_compose_isolation(
+        project,
+        containers=containers,
+        internal_networks=internal_nets,
+        compose_files=tuple(compose_files),
+    )
+    att = docker_attestation.evaluate_container_posture(
+        containers,
+        internal_networks=internal_nets,
+        direct_egress_blocked=probes["direct_egress_blocked"],
+        rpc_authenticated=probes["rpc_authenticated"],
+        landlock_enforced=probes["landlock_enforced"],
+        cgroup_enforced=probes["cgroup_enforced"],
+        workspace_isolated=probes["workspace_isolated"],
+        verifier="r1-07:bench-bootstrap",
+    )
+    use_sudo = os.name == "posix" and os.geteuid() != 0 and shutil.which("sudo") is not None
+    if use_sudo:
+        raw_hex = _run_cmd(["sudo", "cat", str(key_path)], timeout=15.0).stdout.strip()
+    else:
+        raw_hex = key_path.read_text(encoding="utf-8").strip()
+    signed_att = docker_attestation.sign_docker_attestation(att, bytes.fromhex(raw_hex))
+    iso_path.write_text(json.dumps(signed_att, indent=2) + "\n", encoding="utf-8")
+    os.chmod(iso_path, 0o644)
+
+
 def benchmark_profile(
     *,
     profile: str,
@@ -722,9 +845,13 @@ def benchmark_profile(
     started_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     startup_s: float | None = None
     if not skip_up_down:
-        up_res = _run_cmd(_compose_cmd(compose_files, project, "up", "-d"), timeout=300.0)
+        _cold_bootstrap_isolation_attestation(compose_files, project)
+        up_res = _run_cmd(_compose_cmd(compose_files, project, "up", "-d", "--wait"), timeout=300.0)
         if up_res.returncode != 0:
-            raise RuntimeError(f"docker compose up failed for {profile}: {up_res.stderr.strip()}")
+            logs = _run_cmd(_compose_cmd(compose_files, project, "logs", "--tail=40"), timeout=30.0)
+            raise RuntimeError(
+                f"docker compose up failed for {profile}: {up_res.stderr.strip()}\n{logs.stdout[-1500:]}"
+            )
     try:
         startup_s = _wait_for_readyz(api_base_url, timeout_s=180.0)
         idle_baseline = _collect_phase_snapshot(
@@ -809,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--api-token", default=None)
     parser.add_argument("--postgres-service", default="postgres")
-    parser.add_argument("--postgres-user", default="aiagent")
+    parser.add_argument("--postgres-user", default="postgres")
     parser.add_argument("--postgres-db", default="aiagent")
     parser.add_argument("--skip-up-down", action="store_true")
     parser.add_argument("--output-json", type=Path, default=None)

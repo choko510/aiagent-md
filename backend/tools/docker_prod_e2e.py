@@ -401,7 +401,7 @@ class ProdComposeE2EHarness:
                 "-subj",
                 "/CN=e2e-world",
                 "-addext",
-                "subjectAltName=DNS:e2e-world,IP:10.251.251.10",
+                "subjectAltName=DNS:e2e-world,IP:198.51.101.10",
                 "-keyout",
                 str(key_file),
                 "-out",
@@ -449,7 +449,6 @@ class ProdComposeE2EHarness:
                     "methods": ["POST", "GET"],
                     "identities": ["model_gateway"],
                     "needs_permit": False,
-                    "allow_private": ["10.251.251.10"],
                 },
                 "e2e-probe": {
                     "scheme": "http",
@@ -458,7 +457,6 @@ class ProdComposeE2EHarness:
                     "methods": ["GET"],
                     "identities": ["model_gateway"],
                     "needs_permit": False,
-                    "allow_private": ["10.251.251.10"],
                 },
             }
         }
@@ -792,10 +790,15 @@ class ProdComposeE2EHarness:
 
         return {"schemaVersion": applied, "loginRoles": found_roles}
 
+    def _diag_logs(self) -> str:
+        ps = self._dc("ps", "-a", timeout_s=20)
+        logs = self._dc("logs", "--tail=60", timeout_s=30)
+        return f"\n--- ps -a ---\n{ps.stdout.strip()}\n--- logs ---\n{(logs.stdout + logs.stderr).strip()}"
+
     def step_08_start_production_services(self) -> dict[str, Any]:
         up = self._dc("up", "-d", "--wait", *ALL_RUNTIME_SERVICES, timeout_s=300)
         if up.returncode != 0:
-            raise RuntimeError(f"production stack failed to start: {up.stderr.strip()}")
+            raise RuntimeError(f"production stack failed to start: {up.stderr.strip()}{self._diag_logs()}")
 
         ps = self._dc("ps", "-q", timeout_s=30)
         cids = [c.strip() for c in ps.stdout.splitlines() if c.strip()]
@@ -1201,7 +1204,7 @@ class ProdComposeE2EHarness:
             "    socket.getaddrinfo(h, 443); return False\n"
             "  except OSError:\n"
             "    return True\n"
-            "print(json.dumps({'inetBlocked': blocked('1.1.1.1', 443), 'e2eDirectBlocked': blocked('10.251.251.10', 8443), 'noDns': nodns('example.com')}))\n"
+            "print(json.dumps({'inetBlocked': blocked('1.1.1.1', 443), 'e2eDirectBlocked': blocked('198.51.101.10', 8443), 'noDns': nodns('example.com')}))\n"
         )
         direct_results: dict[str, dict[str, bool]] = {}
         for svc in ("runtime", "tool-gateway", "cell"):

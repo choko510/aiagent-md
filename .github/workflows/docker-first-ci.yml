@@ -154,10 +154,13 @@ jobs:
         run: |
           sudo sh deploy/scripts/gen-secrets.sh
           cp -n deploy/compose/egress.json.example deploy/compose/egress.json || true
+          printf '{}\n' > deploy/compose/isolation.json
+          chmod 644 deploy/compose/isolation.json
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent backend/.venv/bin/python backend/tools/docker_compose_bench.py \
             --profiles core-2g,standard-4g,expanded-8g \
             --duration-s 15 \
             --idle-reclaim-wait-s 5 \
+            --postgres-user postgres \
             --output-json /tmp/r1-07-compose-bench.json
           cat /tmp/r1-07-compose-bench.json
       - name: Upload R1-04 E2E & R1-07 Benchmark Evidence

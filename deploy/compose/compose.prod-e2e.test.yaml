@@ -9,6 +9,8 @@
 #
 # This overlay ONLY adds:
 # 1. Internal `e2e-egress` network (`internal: true`) attached ONLY to `sentinel` and `e2e-world`.
+#    Uses non-RFC1918 subnet `198.51.101.0/24` strictly on this isolated internal bridge so Sentinel's
+#    production `allow_private` prohibition and `is_public()` SSRF check remain 100% unmodified.
 # 2. Local test-only `e2e-world` server emulating Anthropic Messages API over HTTPS (`:8443`)
 #    plus an HTTP allowed-probe endpoint (`:8099`), reachable ONLY through `sentinel`.
 # 3. `model-gateway` configured with `AIAGENT_ANTHROPIC_URL=https://e2e-world:8443/v1/messages`
@@ -19,7 +21,7 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 10.251.251.0/24
+        - subnet: 198.51.101.0/24
 
 services:
   sentinel:
@@ -43,7 +45,7 @@ services:
     tmpfs: ["/tmp:size=16m,mode=1777"]
     networks:
       e2e-egress:
-        ipv4_address: 10.251.251.10
+        ipv4_address: 198.51.101.10
     volumes:
       - ${AIAGENT_E2E_MOCK_PROVIDER_FILE:-../../backend/tools/mock_llm_provider.py}:/opt/e2e/mock_llm_provider.py:ro
       - ${AIAGENT_E2E_TLS_CERT_FILE:-./e2e-tls/server.crt}:/run/e2e-tls/server.crt:ro
