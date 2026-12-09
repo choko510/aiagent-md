@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""Test-only local HTTP/HTTPS server emulating the Anthropic Messages API for R1-04 E2E.
+"""Test-only local HTTP/HTTPS server emulating the Anthropic Messages API for R1-04 / R3-04 E2E.
 
 Allows Production `model-gateway` (`AIAGENT_PROFILE=production`) to execute real
 `AnthropicProvider` HTTP/HTTPS calls through the `sentinel` Trusted Egress proxy
 without ever enabling `FakeModelProvider` in production.
+
+Supports deterministic R3-04 benchmark directives embedded in user messages:
+- `[BENCH_TOOL:sandbox_exec]`: emits a valid Anthropic SSE `tool_use` response
+  for `sandbox_exec` on the first turn (when no `tool_result` block is present),
+  then emits final assistant text (`"R3 benchmark agent completed tool execution."`)
+  with `stop_reason: "end_turn"` once `tool_result` is returned.
+- `[BENCH_DELAY_MS:<ms>]` (clamped `0..5000`): sleeps `ms/1000.0` before
+  completing the response so concurrent benchmark runs deterministically overlap
+  in `RUNNING` state.
 
 NEVER use this fixture as a substitute for live external provider verification;
 all reports emitted with this server MUST declare
@@ -14,8 +23,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import ssl
 import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -23,8 +34,63 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+PROVIDER_MODE = "local_test_fixture_via_sentinel"
+LIVE_EXTERNAL_PROVIDER_VERIFIED = False
 DEFAULT_MODELS: tuple[str, ...] = ("claude-sonnet-5-5", "claude-haiku-5-5")
 DEFAULT_RESPONSE_TEXT = "E2E fixture response: task acknowledged via Sentinel egress."
+BENCH_TOOL_MARKER = "[BENCH_TOOL:sandbox_exec]"
+BENCH_TOOL_NAME = "sandbox_exec"
+BENCH_TOOL_INPUT: dict[str, Any] = {
+    "argv": ["python", "-c", "print('r3-tool-ok')"],
+    "cwdRelative": ".",
+}
+BENCH_TOOL_FINAL_TEXT = "R3 benchmark agent completed tool execution."
+MAX_BENCH_DELAY_MS = 5000
+_BENCH_DELAY_RE = re.compile(r"\[BENCH_DELAY_MS:(-?\d+)\]")
+
+
+def extract_user_text(messages: list[dict[str, Any]]) -> str:
+    """Concatenate all text content from `role == 'user'` messages."""
+    parts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    txt = block.get("text")
+                    if isinstance(txt, str):
+                        parts.append(txt)
+    return "\n".join(parts)
+
+
+def has_tool_result(messages: list[dict[str, Any]]) -> bool:
+    """Return True if any message contains an Anthropic `tool_result` content block."""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    return True
+    return False
+
+
+def extract_bench_delay_ms(messages: list[dict[str, Any]]) -> int:
+    """Extract `[BENCH_DELAY_MS:<ms>]` directive from user text, clamped to `0..5000`."""
+    user_text = extract_user_text(messages)
+    match = _BENCH_DELAY_RE.search(user_text)
+    if not match:
+        return 0
+    try:
+        raw_ms = int(match.group(1))
+    except ValueError:
+        return 0
+    return max(0, min(MAX_BENCH_DELAY_MS, raw_ms))
 
 
 def build_anthropic_sse_events(
@@ -82,6 +148,86 @@ def build_anthropic_sse_events(
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": output_tokens},
+            },
+        ),
+        (
+            "message_stop",
+            {
+                "type": "message_stop",
+            },
+        ),
+    ]
+
+
+def build_anthropic_tool_use_sse_events(
+    *,
+    model: str,
+    tool_name: str = BENCH_TOOL_NAME,
+    tool_input: dict[str, Any] | None = None,
+    tool_use_id: str | None = None,
+    input_tokens: int = 48,
+    output_tokens: int = 24,
+    message_id: str | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Build a valid Anthropic Messages API streaming SSE `tool_use` event sequence."""
+    msg_id = message_id or f"msg_e2e_{uuid.uuid4().hex[:16]}"
+    tu_id = tool_use_id or f"toolu_r3_{uuid.uuid4().hex[:16]}"
+    effective_input = tool_input if tool_input is not None else dict(BENCH_TOOL_INPUT)
+    partial_json = json.dumps(effective_input, separators=(",", ":"))
+    return [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+                },
+            },
+        ),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": tu_id,
+                    "name": tool_name,
+                    "input": {},
+                },
+            },
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": partial_json,
+                },
+            },
+        ),
+        (
+            "content_block_stop",
+            {
+                "type": "content_block_stop",
+                "index": 0,
+            },
+        ),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None},
                 "usage": {"output_tokens": output_tokens},
             },
         ),
@@ -164,7 +310,11 @@ class _MockAnthropicHandler(BaseHTTPRequestHandler):
         if path == "/healthz":
             self._send_json(
                 HTTPStatus.OK,
-                {"status": "ok", "providerMode": "local_test_fixture_via_sentinel"},
+                {
+                    "status": "ok",
+                    "providerMode": PROVIDER_MODE,
+                    "liveExternalProviderVerified": LIVE_EXTERNAL_PROVIDER_VERIFIED,
+                },
             )
             return
         if path == "/allowed-probe":
@@ -257,6 +407,12 @@ class _MockAnthropicHandler(BaseHTTPRequestHandler):
             return
 
         stream = bool(payload.get("stream", False))
+        user_text = extract_user_text(messages)
+        tool_result_seen = has_tool_result(messages)
+        delay_ms = extract_bench_delay_ms(messages)
+        emit_tool_use = (BENCH_TOOL_MARKER in user_text) and not tool_result_seen
+        final_text = BENCH_TOOL_FINAL_TEXT if (BENCH_TOOL_MARKER in user_text and tool_result_seen) else self.server.response_text
+
         # Record only non-secret metadata (never log API keys or message contents).
         self.server.record_request(
             {
@@ -267,11 +423,22 @@ class _MockAnthropicHandler(BaseHTTPRequestHandler):
                 "stream": stream,
                 "messageCount": len(messages),
                 "hasApiKey": True,
+                "emitToolUse": emit_tool_use,
+                "toolResultSeen": tool_result_seen,
+                "delayMs": delay_ms,
             }
         )
 
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+
         if stream:
-            wire = encode_sse_stream(build_anthropic_sse_events(model=model, text=self.server.response_text))
+            events = (
+                build_anthropic_tool_use_sse_events(model=model)
+                if emit_tool_use
+                else build_anthropic_sse_events(model=model, text=final_text)
+            )
+            wire = encode_sse_stream(events)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -282,6 +449,30 @@ class _MockAnthropicHandler(BaseHTTPRequestHandler):
             return
 
         msg_id = f"msg_e2e_{uuid.uuid4().hex[:16]}"
+        if emit_tool_use:
+            tu_id = f"toolu_r3_{uuid.uuid4().hex[:16]}"
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tu_id,
+                            "name": BENCH_TOOL_NAME,
+                            "input": dict(BENCH_TOOL_INPUT),
+                        }
+                    ],
+                    "stop_reason": "tool_use",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 48, "output_tokens": 24},
+                },
+            )
+            return
+
         self._send_json(
             HTTPStatus.OK,
             {
@@ -289,7 +480,7 @@ class _MockAnthropicHandler(BaseHTTPRequestHandler):
                 "type": "message",
                 "role": "assistant",
                 "model": model,
-                "content": [{"type": "text", "text": self.server.response_text}],
+                "content": [{"type": "text", "text": final_text}],
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
                 "usage": {"input_tokens": 42, "output_tokens": 16},
@@ -319,7 +510,7 @@ def start_mock_server(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Test-only local Anthropic Messages API server for Production Compose E2E (R1-04)"
+        description="Test-only local Anthropic Messages API server for Production Compose E2E (R1-04 / R3-04)"
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8443, help="Primary HTTPS/HTTP listening port")

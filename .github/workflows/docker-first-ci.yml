@@ -143,7 +143,7 @@ jobs:
         run: |
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent sh deploy/docker/build.sh --all --verify-entrypoints
           docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}" | grep "^aiagent/"
-      - name: Run Real Production Compose E2E (R1-04 — 20 Steps, AIAGENT_PROFILE=production)
+      - name: Run Real Production Compose E2E (R1-04 / R3 — 21 Steps, AIAGENT_PROFILE=production)
         run: |
           backend/.venv/bin/python backend/tools/docker_prod_e2e.py \
             --profile core-2g \
@@ -172,13 +172,14 @@ jobs:
           TAG=ci AIAGENT_IMAGE_PREFIX=aiagent backend/.venv/bin/python backend/tools/docker_compose_bench.py \
             --profiles core-2g,standard-4g,expanded-8g \
             --workload-mode mixed \
-            --duration-s 15 \
+            --provider-fixture \
+            --duration-s 25 \
             --sample-interval-s 1.5 \
             --idle-reclaim-wait-s 5 \
             --postgres-user postgres \
             --output-json /tmp/r1-07-compose-bench.json
           cat /tmp/r1-07-compose-bench.json
-      - name: Upload R1-04 E2E, R2-05 Installer E2E & R2-06 Benchmark Evidence
+      - name: Upload R1/R2/R3 Real-Docker Evidence Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:

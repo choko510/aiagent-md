@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -47,7 +48,26 @@ from typing import Any
 
 PROVIDER_MODE = "local_test_fixture_key_only"
 LIVE_EXTERNAL_PROVIDER_VERIFIED = False
-EXPECTED_SCHEMA_VERSION = 62
+_MIGRATION_PREFIX_RE = re.compile(r"^(\d+)_.*\.up\.sql$")
+
+
+def discover_expected_schema_version(repo_root: Path | None = None, *, fallback: int = 62) -> int:
+    """Dynamically discover the highest migration integer in `backend/migrations/*.up.sql` (R3-05)."""
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    mig_dir = root / "backend" / "migrations"
+    if not mig_dir.is_dir():
+        return fallback
+    versions: list[int] = []
+    for entry in mig_dir.iterdir():
+        if not entry.is_file():
+            continue
+        m = _MIGRATION_PREFIX_RE.match(entry.name)
+        if m:
+            versions.append(int(m.group(1)))
+    return max(versions) if versions else fallback
+
+
+EXPECTED_SCHEMA_VERSION = discover_expected_schema_version()
 
 CLEAN_STATE_FORBIDDEN_PATHS: tuple[str, ...] = (
     "deploy/compose/secrets",
@@ -437,8 +457,9 @@ class UserFacingInstallerE2EHarness:
             "SELECT COALESCE(MAX(version), 0) FROM aiagent_meta.schema_migrations;",
             timeout_s=30,
         )
-        if mig.returncode != 0 or int(mig.stdout.strip()) != EXPECTED_SCHEMA_VERSION:
-            raise RuntimeError(f"expected schema version {EXPECTED_SCHEMA_VERSION}, got {mig.stdout.strip()!r}")
+        expected_ver = discover_expected_schema_version(self.workdir or self.repo_root)
+        if mig.returncode != 0 or int(mig.stdout.strip()) != expected_ver:
+            raise RuntimeError(f"expected schema version {expected_ver}, got {mig.stdout.strip()!r}")
 
         # Verify /healthz and /readyz return HTTP 200
         h_code, h_body = _http_request(f"{self.base_url}/healthz")
@@ -692,16 +713,45 @@ class UserFacingInstallerE2EHarness:
         if t_code != 200:
             raise RuntimeError(f"task {self.task_id} missing after aiagent-ops restart (HTTP {t_code})")
 
+        # renew-schedule --status (R3-02/R3-03 lifecycle verification)
+        sched_status_proc = self._run(
+            [ops_bin, "renew-schedule", "--status", "--project", self.project],
+            cwd=self.workdir,
+            env=env,
+            timeout_s=60,
+        )
+        if sched_status_proc.returncode != 0:
+            raise RuntimeError(
+                f"aiagent-ops renew-schedule --status failed: {sched_status_proc.stderr.strip()[-400:]}"
+            )
+
         return {
             "opsStopRc": stop_proc.returncode,
             "opsStartRc": start_proc.returncode,
             "opsRestartRc": rst_proc.returncode,
+            "opsRenewScheduleStatusRc": sched_status_proc.returncode,
             "readyzStatusAfterRestart": r_code,
             "taskReadableAfterRestart": True,
             "taskId": self.task_id,
         }
 
     def step_07_clean_teardown(self) -> dict[str, Any]:
+        uninstall_rc: int | None = None
+        if self.workdir is not None:
+            ops_path = self.workdir / "deploy" / "scripts" / "aiagent-ops"
+            if ops_path.is_file():
+                uninst = self._run(
+                    [str(ops_path), "renew-schedule", "--uninstall", "--project", self.project],
+                    cwd=self.workdir,
+                    env=self._base_env(),
+                    timeout_s=60,
+                )
+                uninstall_rc = uninst.returncode
+                if uninstall_rc != 0:
+                    raise RuntimeError(
+                        f"aiagent-ops renew-schedule --uninstall failed: {uninst.stderr.strip()[-400:]}"
+                    )
+
         down_rc = 0
         if self.workdir is not None and (self.workdir / "deploy" / "compose" / "compose.yaml").is_file():
             down = self._dc("down", "-v", "--remove-orphans", timeout_s=180)
@@ -721,7 +771,7 @@ class UserFacingInstallerE2EHarness:
                     removed_dir = rm.returncode == 0
                 if not removed_dir:
                     raise
-        return {"composeDownRc": down_rc, "workdirRemoved": removed_dir}
+        return {"opsRenewScheduleUninstallRc": uninstall_rc, "composeDownRc": down_rc, "workdirRemoved": removed_dir}
 
     def _step_dispatch(self) -> list[tuple[int, str, Any]]:
         return [

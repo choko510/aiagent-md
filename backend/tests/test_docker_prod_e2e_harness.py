@@ -37,10 +37,10 @@ mock_mod = _load_tool_module("mock_llm_provider")
 # ------------------------------------------------------------------ 20-step checklist & report contract
 def test_step_manifest_covers_all_20_mandatory_steps() -> None:
     manifest = e2e_mod.STEP_MANIFEST
-    assert len(manifest) == 20
-    assert [n for n, _ in manifest] == list(range(1, 21))
+    assert len(manifest) == 21
+    assert [n for n, _ in manifest] == list(range(1, 22))
     names = [name for _, name in manifest]
-    assert len(set(names)) == 20
+    assert len(set(names)) == 21
 
     harness = e2e_mod.ProdComposeE2EHarness(repo_root=REPO_ROOT)
     dispatch = harness._step_dispatch()
@@ -74,9 +74,9 @@ def test_build_report_schema_and_honesty_fields() -> None:
     assert report["providerMode"] == "local_test_fixture_via_sentinel"
     assert report["liveExternalProviderVerified"] is False
     assert report["ok"] is True
-    assert report["passedCount"] == 20
+    assert report["passedCount"] == 21
     assert report["failedCount"] == 0
-    assert len(report["steps"]) == 20
+    assert len(report["steps"]) == 21
     for idx, entry in enumerate(report["steps"], start=1):
         assert set(entry.keys()) == {"step", "name", "status", "durationS", "evidence"}
         assert entry["step"] == idx
@@ -90,7 +90,7 @@ def test_harness_run_all_success_and_cli_exit_zero(tmp_path: Path, monkeypatch: 
 
     report = harness.run_all()
     assert report["ok"] is True
-    assert report["passedCount"] == 20
+    assert report["passedCount"] == 21
     assert report["failedCount"] == 0
     assert report["providerMode"] == "local_test_fixture_via_sentinel"
     assert report["liveExternalProviderVerified"] is False
@@ -101,7 +101,7 @@ def test_harness_run_all_success_and_cli_exit_zero(tmp_path: Path, monkeypatch: 
     assert rc == 0
     saved = json.loads(out_file.read_text(encoding="utf-8"))
     assert saved["ok"] is True
-    assert saved["passedCount"] == 20
+    assert saved["passedCount"] == 21
 
 
 def test_harness_run_all_failure_runs_teardown_and_exits_nonzero(
@@ -117,7 +117,7 @@ def test_harness_run_all_failure_runs_teardown_and_exits_nonzero(
                 raise RuntimeError("attestation probe failed")
 
             monkeypatch.setattr(harness, fn.__name__, _boom)
-        elif step_num == 20:
+        elif step_num == 21:
 
             def _teardown() -> dict[str, Any]:
                 nonlocal teardown_called
@@ -131,11 +131,11 @@ def test_harness_run_all_failure_runs_teardown_and_exits_nonzero(
     report = harness.run_all()
     assert teardown_called is True
     assert report["ok"] is False
-    assert report["failedCount"] == 15  # steps 5..19
-    assert report["passedCount"] == 5  # steps 1..4 + step 20 teardown
+    assert report["failedCount"] == 16  # steps 5..20
+    assert report["passedCount"] == 5  # steps 1..4 + step 21 teardown
     assert report["steps"][4]["status"] == "FAIL"
     assert "attestation probe failed" in report["steps"][4]["evidence"]["error"]
-    assert report["steps"][19]["status"] == "PASS"
+    assert report["steps"][20]["status"] == "PASS"
 
     out_file = tmp_path / "fail-report.json"
     monkeypatch.setattr(e2e_mod, "ProdComposeE2EHarness", lambda **_kw: harness)

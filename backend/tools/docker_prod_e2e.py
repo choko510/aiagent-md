@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -55,7 +56,26 @@ import yaml  # type: ignore[import-untyped]
 PROVIDER_MODE = "local_test_fixture_via_sentinel"
 LIVE_EXTERNAL_PROVIDER_VERIFIED = False
 REQUIRED_IMAGES: tuple[str, ...] = ("api", "runtime", "gateways", "sentinel", "migrate", "cell")
-EXPECTED_SCHEMA_VERSION = 62
+_MIGRATION_PREFIX_RE = re.compile(r"^(\d+)_.*\.up\.sql$")
+
+
+def discover_expected_schema_version(repo_root: Path | None = None, *, fallback: int = 62) -> int:
+    """Dynamically discover the highest migration integer in `backend/migrations/*.up.sql` (R3-05)."""
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    mig_dir = root / "backend" / "migrations"
+    if not mig_dir.is_dir():
+        return fallback
+    versions: list[int] = []
+    for entry in mig_dir.iterdir():
+        if not entry.is_file():
+            continue
+        m = _MIGRATION_PREFIX_RE.match(entry.name)
+        if m:
+            versions.append(int(m.group(1)))
+    return max(versions) if versions else fallback
+
+
+EXPECTED_SCHEMA_VERSION = discover_expected_schema_version()
 EXPECTED_LOGIN_ROLES: tuple[str, ...] = (
     "aiagent_login_api",
     "aiagent_login_runtime",
@@ -98,7 +118,8 @@ STEP_MANIFEST: tuple[tuple[int, str], ...] = (
     (17, "graceful_stop"),
     (18, "restart_and_readyz"),
     (19, "data_persistence_after_restart"),
-    (20, "clean_teardown"),
+    (20, "verify_live_revocation_and_recovery"),
+    (21, "clean_teardown"),
 )
 
 
@@ -772,8 +793,9 @@ class ProdComposeE2EHarness:
         if ver.returncode != 0:
             raise RuntimeError(f"schema_migrations query failed: {ver.stderr.strip()}")
         applied = int(ver.stdout.strip())
-        if applied != EXPECTED_SCHEMA_VERSION:
-            raise RuntimeError(f"expected schema version {EXPECTED_SCHEMA_VERSION}, got {applied}")
+        expected_ver = discover_expected_schema_version(self.repo_root)
+        if applied != expected_ver:
+            raise RuntimeError(f"expected schema version {expected_ver}, got {applied}")
 
         roles_proc = self._dc(
             "exec",
@@ -1430,7 +1452,186 @@ class ProdComposeE2EHarness:
             "memoryId": self.memory_id,
         }
 
-    def step_20_clean_teardown(self) -> dict[str, Any]:
+    def _read_secret_file(self, path: Path) -> bytes:
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            proc = self._run(["sudo", "cat", str(path)], timeout_s=15)
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed reading secret {path.name}: {proc.stderr.strip()}") from None
+            return proc.stdout.encode("utf-8")
+
+    def step_20_verify_live_revocation_and_recovery(self) -> dict[str, Any]:
+        """Verify live fail-closed REVOKED attestation, operator diagnostics, recovery, and Ed25519 key separation."""
+        assert self.compose_dir is not None and self.bearer_token is not None
+        from aiagent_core import docker_attestation
+
+        att_dir_iso = self.compose_dir / "attestation" / "isolation.json"
+        root_iso = self.compose_dir / "isolation.json"
+        secrets_dir = self.compose_dir / "secrets"
+
+        # Support Ed25519 signing key if present alongside HMAC fallback.
+        signing_key_path = secrets_dir / "attestation_signing_key"
+        verify_key_path = secrets_dir / "attestation_verify_key"
+        hmac_key_path = secrets_dir / "attestation_hmac_key"
+
+        use_ed25519 = (
+            signing_key_path.exists()
+            and verify_key_path.exists()
+            and hasattr(docker_attestation, "load_ed25519_private_key")
+        )
+        hmac_key = bytes.fromhex(self._read_secret_file(hmac_key_path).decode("utf-8").strip())
+
+        existing_att: dict[str, Any] = {}
+        for cand in (att_dir_iso, root_iso):
+            if cand.is_file():
+                try:
+                    existing_att = json.loads(cand.read_text(encoding="utf-8"))
+                    break
+                except ValueError:
+                    pass
+
+        # 1. Atomically write a signed REVOKED attestation WITHOUT restarting services.
+        revoked_rec = docker_attestation.build_revoked_attestation(
+            "MANUAL_OPERATOR_REVOCATION",
+            failures=("r3_live_revocation_e2e_test",),
+            existing=existing_att,
+            signing_key=None if use_ed25519 else hmac_key,
+            verifier="r3:live-revocation-e2e",
+            diagnostic_summary="R3 live revocation and fail-closed recovery E2E check",
+        )
+        if use_ed25519:
+            priv_key = docker_attestation.load_ed25519_private_key(self._read_secret_file(signing_key_path))
+            revoked_rec = docker_attestation.sign_docker_attestation(revoked_rec, priv_key)
+
+        wrote_rev = docker_attestation.write_revocation_atomically(att_dir_iso, revoked_rec)
+        if not wrote_rev:
+            raise RuntimeError("failed atomically writing REVOKED attestation")
+        os.chmod(att_dir_iso, 0o644)
+        if root_iso.exists():
+            os.chmod(root_iso, 0o644)
+
+        auth_json = {
+            "Authorization": f"Bearer {self.bearer_token}",
+            "Content-Type": "application/json",
+        }
+
+        # 2. Verify POST /v1/tasks returns HTTP 503 (blocked fail-closed without service restart!).
+        rev_code, _, rev_body = _http_request(
+            f"{self.base_url}/v1/tasks",
+            method="POST",
+            headers=auth_json,
+            body=json.dumps({"schemaVersion": "1.0", "goal": "R3 revocation fail-closed probe"}).encode("utf-8"),
+        )
+        if rev_code != 503:
+            raise RuntimeError(
+                f"expected HTTP 503 on POST /v1/tasks during REVOKED attestation, got {rev_code}: "
+                f"{rev_body.decode('utf-8', 'replace')[:300]}"
+            )
+
+        # 3. Verify /healthz (HTTP 200) and diagnostic endpoints remain accessible for operator recovery.
+        hz_code, _, _ = _http_request(f"{self.base_url}/healthz")
+        if hz_code != 200:
+            raise RuntimeError(f"expected /healthz HTTP 200 during REVOKED state, got {hz_code}")
+        rz_code, _, _ = _http_request(f"{self.base_url}/readyz")
+        st_code, _, _ = _http_request(
+            f"{self.base_url}/v1/system/status",
+            headers={"Authorization": f"Bearer {self.bearer_token}"},
+        )
+
+        # 4. Re-attest to FULL_RUNTIME_VERIFIED (atomic replace) and verify POST /v1/tasks succeeds (201)!
+        full_containers, full_internal_nets = docker_attestation.inspect_running_compose_project(
+            self.project,
+            compose_files=self.compose_files,
+            docker_bin=self.docker_bin,
+        )
+        full_probes = docker_attestation.probe_live_compose_isolation(
+            self.project,
+            containers=full_containers,
+            internal_networks=full_internal_nets,
+            compose_files=self.compose_files,
+            docker_bin=self.docker_bin,
+            run_live_rpc_probe=True,
+        )
+        full_att = docker_attestation.evaluate_container_posture(
+            full_containers,
+            internal_networks=full_internal_nets,
+            direct_egress_blocked=full_probes["direct_egress_blocked"],
+            rpc_authenticated=full_probes["rpc_authenticated"],
+            landlock_enforced=full_probes["landlock_enforced"],
+            cgroup_enforced=full_probes["cgroup_enforced"],
+            workspace_isolated=full_probes["workspace_isolated"],
+            verifier="r3:live-recovery-e2e",
+            compose_project=self.project,
+            attestation_phase=docker_attestation.AttestationPhase.FULL_RUNTIME_VERIFIED.value,
+            probe_details=full_probes.get("details") if isinstance(full_probes.get("details"), dict) else None,
+        )
+        if use_ed25519:
+            priv_key = docker_attestation.load_ed25519_private_key(self._read_secret_file(signing_key_path))
+            pub_key = docker_attestation.load_ed25519_public_key(self._read_secret_file(verify_key_path))
+            signed_full = docker_attestation.sign_docker_attestation(full_att, priv_key)
+            f_ok, f_failures = docker_attestation.write_attestation_atomically(
+                att_dir_iso, signed_full, verify_key=pub_key
+            )
+        else:
+            signed_full = docker_attestation.sign_docker_attestation(full_att, hmac_key)
+            f_ok, f_failures = docker_attestation.write_attestation_atomically(
+                att_dir_iso, signed_full, verify_key=hmac_key
+            )
+        if not f_ok:
+            raise RuntimeError(f"failed re-attesting FULL_RUNTIME_VERIFIED: {', '.join(f_failures)}")
+        os.chmod(att_dir_iso, 0o644)
+        if root_iso.exists():
+            os.chmod(root_iso, 0o644)
+
+        rec_code, _, rec_body = _http_request(
+            f"{self.base_url}/v1/tasks",
+            method="POST",
+            headers=auth_json,
+            body=json.dumps({"schemaVersion": "1.0", "goal": "R3 recovery task check"}).encode("utf-8"),
+        )
+        if rec_code not in (200, 201):
+            raise RuntimeError(
+                f"expected POST /v1/tasks HTTP 201 after recovery re-attestation, got {rec_code}: "
+                f"{rec_body.decode('utf-8', 'replace')[:300]}"
+            )
+
+        # 5. Verify Ed25519 key separation: attestation_signing_key NOT in api or cell; attestation_verify_key IN api.
+        list_script = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "p = Path('/run/secrets')\n"
+            "print(json.dumps(sorted(x.name for x in p.iterdir()) if p.is_dir() else []))\n"
+        )
+        svc_secrets: dict[str, list[str]] = {}
+        for svc in ("api", "cell"):
+            proc = self._dc("exec", "-T", svc, "python", "-c", list_script, timeout_s=30)
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed listing /run/secrets on {svc}: {proc.stderr.strip()}")
+            svc_secrets[svc] = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        if "attestation_signing_key" in svc_secrets["api"]:
+            raise RuntimeError("Ed25519 key separation violated: attestation_signing_key present in api")
+        if "attestation_signing_key" in svc_secrets["cell"]:
+            raise RuntimeError("Ed25519 key separation violated: attestation_signing_key present in cell")
+        if "attestation_verify_key" not in svc_secrets["api"]:
+            raise RuntimeError(
+                f"Ed25519 key separation violated: attestation_verify_key missing in api ({svc_secrets['api']})"
+            )
+
+        return {
+            "revokedPostTasksStatus": rev_code,
+            "revokedHealthzStatus": hz_code,
+            "revokedReadyzStatus": rz_code,
+            "revokedSystemStatusCode": st_code,
+            "recoveredPostTasksStatus": rec_code,
+            "signingKeyAbsentInApi": "attestation_signing_key" not in svc_secrets["api"],
+            "signingKeyAbsentInCell": "attestation_signing_key" not in svc_secrets["cell"],
+            "verifyKeyPresentInApi": "attestation_verify_key" in svc_secrets["api"],
+            "usedEd25519": use_ed25519,
+        }
+
+    def step_21_clean_teardown(self) -> dict[str, Any]:
         down_rc = 0
         if self.compose_dir is not None and self.compose_files:
             down = self._dc("down", "-v", "--remove-orphans", timeout_s=180)
@@ -1473,7 +1674,8 @@ class ProdComposeE2EHarness:
             (17, "graceful_stop", self.step_17_graceful_stop),
             (18, "restart_and_readyz", self.step_18_restart_and_readyz),
             (19, "data_persistence_after_restart", self.step_19_data_persistence_after_restart),
-            (20, "clean_teardown", self.step_20_clean_teardown),
+            (20, "verify_live_revocation_and_recovery", self.step_20_verify_live_revocation_and_recovery),
+            (21, "clean_teardown", self.step_21_clean_teardown),
         ]
 
     def run_all(self) -> dict[str, Any]:
@@ -1483,7 +1685,7 @@ class ProdComposeE2EHarness:
         aborted_by: str | None = None
 
         for step_num, step_name, fn in self._step_dispatch():
-            if aborted_by is not None and step_num != 20:
+            if aborted_by is not None and step_name != "clean_teardown":
                 results.append(
                     StepResult(
                         step=step_num,
@@ -1494,7 +1696,7 @@ class ProdComposeE2EHarness:
                     )
                 )
                 continue
-            if aborted_by is not None and step_num == 20 and self.keep_on_failure:
+            if aborted_by is not None and step_name == "clean_teardown" and self.keep_on_failure:
                 results.append(
                     StepResult(
                         step=step_num,

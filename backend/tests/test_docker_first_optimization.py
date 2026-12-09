@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ def _load_tool_module(name: str, rel_path: str) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -592,3 +594,394 @@ def test_production_compose_and_overlays_preserve_security_and_features() -> Non
     assert 'AIAGENT_BROWSER_LIVE_OBSERVE_ENABLED: "0"' not in core_2g
     assert 'AIAGENT_WATCH_AUTO_DISPATCH_ENABLED: "0"' not in core_2g
     assert 'AIAGENT_EVENT_INGESTION_AUTO_WORKER: "0"' not in core_2g
+
+
+# ---------------------------------------------------------------------------
+# R3-04 & R3-05: Negative Controls, Peak Separation, Latency Categories,
+# Mock Provider tool_use SSE, Sweep-Line Concurrency, & Dynamic Schema Discovery
+# ---------------------------------------------------------------------------
+
+
+def _make_passing_mixed_report(bench: Any) -> dict[str, Any]:
+    return bench.aggregate_profile_report(
+        profile="core-2g",
+        project="aiagent-bench-r3",
+        compose_files=["deploy/compose/compose.yaml", "deploy/compose/compose.core-2g.yaml"],
+        startup_readyz_seconds=8.5,
+        idle_baseline={"totalContainerMemUsedBytes": 500_000_000},
+        active_workload={"totalContainerMemUsedBytes": 700_000_000},
+        post_idle_reclaim={"processCounts": {"chromiumInCell": 0}},
+        postgres_delta={"xactCommit": 120},
+        llm_usage={"executedCalls": 6, "inputTokens": 240, "outputTokens": 96, "totalTokens": 336},
+        docker_daemon_rss_bytes=bench.UNAVAILABLE,
+        disk_usage=[],
+        images=[],
+        containers=[
+            {"name": "aiagent-api-1", "service": "api", "oomKilled": False, "restartCount": 0, "exitCode": 0}
+        ],
+        benchmark_classification=bench.BenchmarkClass.MIXED_WORKLOAD_SOAK,
+        executed_classifications=[
+            bench.BenchmarkClass.IDLE_STACK_BENCHMARK,
+            bench.BenchmarkClass.AGENT_WORKLOAD_BENCHMARK,
+            bench.BenchmarkClass.MEMORY_WORKLOAD_BENCHMARK,
+            bench.BenchmarkClass.SANDBOX_WORKLOAD_BENCHMARK,
+            bench.BenchmarkClass.BROWSER_WORKLOAD_BENCHMARK,
+            bench.BenchmarkClass.CONCURRENT_WORKLOAD_BENCHMARK,
+            bench.BenchmarkClass.HTTP_READ_BENCHMARK,
+            bench.BenchmarkClass.MIXED_WORKLOAD_SOAK,
+        ],
+        workload_mode="mixed",
+        workload_phases={
+            "agentMemory": {
+                "classification": bench.AGENT_EXECUTION_BENCHMARK,
+                "memoryClassification": bench.MEMORY_API_BENCHMARK,
+                "status": bench.PhaseStatus.PASS.value,
+                "runState": "SUCCEEDED",
+                "leaseEpoch": 1,
+                "completedModelAttempts": 2,
+                "confirmedSandboxExecAttempts": 1,
+                "agentExecutionVerified": True,
+                "tombstoneLogVerified": True,
+            },
+            "sandbox": {"status": bench.PhaseStatus.PASS.value},
+            "browser": {"status": bench.PhaseStatus.PASS.value, "cgroupEnforced": True},
+            "concurrent": {
+                "classification": bench.CONCURRENT_AGENT_BENCHMARK,
+                "status": bench.PhaseStatus.PASS.value,
+                "maxSimultaneousRunning": 2,
+                "succeededCount": 4,
+                "failedCount": 0,
+                "cancelledCount": 0,
+                "nonTerminalCount": 0,
+            },
+            "httpRead": {"status": bench.PhaseStatus.PASS.value, "requestsSent": 12},
+        },
+        task_success_rate=1.0,
+        latency_ms=bench.compute_latency_percentiles([12.0, 25.0]),
+        latency_by_category_ms=bench.build_latency_by_category(
+            {
+                "httpAdmissionMs": [15.0, 20.0],
+                "httpReadMs": [5.0, 8.0],
+                "queueWaitMs": [45.0, 80.0],
+                "agentExecutionMs": [420.0],
+                "toolExecutionMs": [110.0],
+                "sandboxRpcMs": [130.0],
+                "browserDebugMs": [950.0],
+                "endToEndTaskMs": [650.0],
+            }
+        ),
+        provider_mode=bench.PROVIDER_MODE_FIXTURE,
+        live_external_provider_verified=False,
+    )
+
+
+def test_r3_04_benchmark_gate_positive_and_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _load_tool_module("docker_compose_bench_r3", "backend/tools/docker_compose_bench.py")
+
+    # Positive control: clean mixed report passes gate and main() exits 0
+    good = _make_passing_mixed_report(bench)
+    gate_ok = bench.evaluate_benchmark_gate(good)
+    assert gate_ok["ok"] is True
+    assert gate_ok["status"] == "PASS"
+    assert gate_ok["failures"] == []
+    assert good["providerMode"] == "local_test_fixture_via_sentinel"
+    assert good["liveExternalProviderVerified"] is False
+
+    out_ok = tmp_path / "bench-ok.json"
+    monkeypatch.setattr(bench, "benchmark_profile", lambda **_kw: good)
+    rc_ok = bench.main(["--profiles", "core-2g", "--workload-mode", "mixed", "--provider-fixture", "--output-json", str(out_ok)])
+    assert rc_ok == 0
+    saved_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    assert saved_ok["gate"]["ok"] is True
+    assert saved_ok["providerMode"] == "local_test_fixture_via_sentinel"
+    assert saved_ok["liveExternalProviderVerified"] is False
+
+    # Negative Control 1: Failed phase
+    r_fail_phase = json.loads(json.dumps(good))
+    r_fail_phase["workloadPhases"]["sandbox"]["status"] = bench.PhaseStatus.FAIL.value
+    g1 = bench.evaluate_benchmark_gate(r_fail_phase)
+    assert g1["ok"] is False
+    assert any("phase_failed:sandbox" in f for f in g1["failures"])
+
+    # Negative Control 2: NOT_VERIFIED required phase in mixed mode
+    r_not_ver = json.loads(json.dumps(good))
+    r_not_ver["workloadPhases"]["browser"]["status"] = bench.PhaseStatus.NOT_VERIFIED.value
+    g2 = bench.evaluate_benchmark_gate(r_not_ver)
+    assert g2["ok"] is False
+    assert any("required_phase_not_verified:browser" in f for f in g2["failures"])
+
+    # Negative Control 3: Failed Tombstone verification
+    r_tomb = json.loads(json.dumps(good))
+    r_tomb["workloadPhases"]["agentMemory"]["tombstoneLogVerified"] = False
+    g3 = bench.evaluate_benchmark_gate(r_tomb)
+    assert g3["ok"] is False
+    assert "tombstone_verification_failed" in g3["failures"]
+
+    # Negative Control 4: Failed Chromium reclaim
+    r_chrom = json.loads(json.dumps(good))
+    r_chrom["workloadMetrics"]["postIdleChromiumReclaimed"] = False
+    g4 = bench.evaluate_benchmark_gate(r_chrom)
+    assert g4["ok"] is False
+    assert "post_idle_chromium_not_reclaimed" in g4["failures"]
+
+    # Negative Control 5: OOM kill
+    r_oom = json.loads(json.dumps(good))
+    r_oom["reliabilitySummary"]["anyOomKilled"] = True
+    g5 = bench.evaluate_benchmark_gate(r_oom)
+    assert g5["ok"] is False
+    assert "container_oom_killed" in g5["failures"]
+
+    # Negative Control 6: Uncompleted Agent task (runState != SUCCEEDED)
+    r_uncomp = json.loads(json.dumps(good))
+    r_uncomp["workloadPhases"]["agentMemory"]["runState"] = "RUNNING"
+    g6 = bench.evaluate_benchmark_gate(r_uncomp)
+    assert g6["ok"] is False
+    assert any("agent_run_not_succeeded:RUNNING" in f for f in g6["failures"])
+
+    # Verify main() exits non-zero (1) on every negative control
+    for idx, bad_report in enumerate((r_fail_phase, r_not_ver, r_tomb, r_chrom, r_oom, r_uncomp), start=1):
+        out_bad = tmp_path / f"bench-bad-{idx}.json"
+        monkeypatch.setattr(bench, "benchmark_profile", lambda _r=bad_report, **_kw: _r)
+        rc_bad = bench.main(["--profiles", "core-2g", "--workload-mode", "mixed", "--output-json", str(out_bad)])
+        assert rc_bad == 1
+        saved_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+        assert saved_bad["gate"]["ok"] is False
+
+
+def test_r3_04_simultaneous_peaks_vs_lifetime_peak_sums_and_latency_categories() -> None:
+    bench = _load_tool_module("docker_compose_bench_peaks", "backend/tools/docker_compose_bench.py")
+
+    # Staggered peaks: container A peaks at t1 (300MB), container B peaks at t2 (400MB).
+    # Simultaneous peak = max(300+100, 100+400) = 500MB at t2,
+    # whereas lifetime peak sum = 300 + 400 = 700MB!
+    samples = [
+        {
+            "capturedAt": "2026-12-09T10:00:01Z",
+            "containers": [
+                {
+                    "name": "aiagent-api-1",
+                    "memUsedBytes": 300_000_000,
+                    "cpuPercent": 50.0,
+                    "pids": 20,
+                    "cgroup": {"memoryCurrentBytes": 290_000_000, "memoryPeakBytes": 320_000_000},
+                    "proc": {"rssBytes": 280_000_000, "pssBytes": 250_000_000, "threads": 16},
+                },
+                {
+                    "name": "aiagent-cell-1",
+                    "memUsedBytes": 100_000_000,
+                    "cpuPercent": 10.0,
+                    "pids": 8,
+                    "cgroup": {"memoryCurrentBytes": 95_000_000, "memoryPeakBytes": 110_000_000},
+                    "proc": {"rssBytes": 90_000_000, "pssBytes": 80_000_000, "threads": 6},
+                },
+            ],
+            "postgres": {"activeConnections": 4, "xactCommit": 10, "xactRollback": 0},
+            "processCounts": {"chromiumInToolGateway": 0, "chromiumInCell": 0, "sandboxSupervisorInCell": 1},
+        },
+        {
+            "capturedAt": "2026-12-09T10:00:03Z",
+            "containers": [
+                {
+                    "name": "aiagent-api-1",
+                    "memUsedBytes": 100_000_000,
+                    "cpuPercent": 15.0,
+                    "pids": 12,
+                    "cgroup": {"memoryCurrentBytes": 95_000_000, "memoryPeakBytes": 320_000_000},
+                    "proc": {"rssBytes": 90_000_000, "pssBytes": 80_000_000, "threads": 10},
+                },
+                {
+                    "name": "aiagent-cell-1",
+                    "memUsedBytes": 400_000_000,
+                    "cpuPercent": 80.0,
+                    "pids": 40,
+                    "cgroup": {"memoryCurrentBytes": 390_000_000, "memoryPeakBytes": 450_000_000},
+                    "proc": {"rssBytes": 380_000_000, "pssBytes": 360_000_000, "threads": 30},
+                },
+            ],
+            "postgres": {"activeConnections": 9, "xactCommit": 45, "xactRollback": 1},
+            "processCounts": {"chromiumInToolGateway": 0, "chromiumInCell": 5, "sandboxSupervisorInCell": 2},
+        },
+    ]
+
+    agg = bench.aggregate_continuous_samples(samples)
+    sim = agg["simultaneousPeaks"]
+    life = agg["lifetimePeakSums"]
+
+    assert sim["peakTimestamp"] == "2026-12-09T10:00:03Z"
+    assert sim["peakTotalContainerMemUsedBytes"] == 500_000_000
+    assert sim["peakTotalCgroupCurrentBytes"] == 485_000_000
+    assert sim["peakCgroupCurrentTimestamp"] == "2026-12-09T10:00:03Z"
+    assert life["sumOfPerContainerMemUsedPeakBytes"] == 700_000_000
+    assert life["sumOfPerContainerCgroupPeakBytes"] == 770_000_000
+    assert sim["peakTotalContainerMemUsedBytes"] < life["sumOfPerContainerMemUsedPeakBytes"]
+
+    # Latency categories cover all 8 distinct domains
+    cats = bench.build_latency_by_category(
+        {
+            "httpAdmissionMs": [10.0, 20.0],
+            "httpReadMs": [3.0, 5.0],
+            "queueWaitMs": [100.0],
+            "agentExecutionMs": [500.0],
+            "toolExecutionMs": [80.0],
+            "sandboxRpcMs": [90.0],
+            "browserDebugMs": [800.0],
+            "endToEndTaskMs": [650.0],
+        }
+    )
+    assert set(cats.keys()) == {
+        "httpAdmissionMs",
+        "httpReadMs",
+        "queueWaitMs",
+        "agentExecutionMs",
+        "toolExecutionMs",
+        "sandboxRpcMs",
+        "browserDebugMs",
+        "endToEndTaskMs",
+    }
+    assert cats["agentExecutionMs"]["p50"] == 500.0
+    assert cats["browserDebugMs"]["p95"] == 800.0
+
+    # Sweep-line concurrency calculation
+    sweep = bench.compute_sweep_line_concurrency(
+        [
+            {"taskId": "t1", "statusCode": "SUCCEEDED", "createdAtEpoch": 100.0, "startedAtEpoch": 100.2, "endedAtEpoch": 102.0},
+            {"taskId": "t2", "statusCode": "SUCCEEDED", "createdAtEpoch": 100.0, "startedAtEpoch": 100.4, "endedAtEpoch": 102.2},
+            {"taskId": "t3", "statusCode": "SUCCEEDED", "createdAtEpoch": 100.0, "startedAtEpoch": 101.0, "endedAtEpoch": 103.0},
+            {"taskId": "t4", "statusCode": "CANCELLED", "createdAtEpoch": 100.0, "startedAtEpoch": 102.5, "endedAtEpoch": 103.5},
+        ]
+    )
+    assert sweep["maxSimultaneousRunning"] == 3
+    assert sweep["succeededCount"] == 3
+    assert sweep["cancelledCount"] == 1
+    assert sweep["failedCount"] == 0
+    assert sweep["queueWaitMs"]["status"] == "VERIFIED"
+
+
+def test_r3_04_mock_llm_provider_bench_tool_use_sse_and_delay(tmp_path: Path) -> None:
+    import time
+
+    from aiagent_core.config import Secret
+    from aiagent_gateways.providers import AnthropicProvider
+
+    mock_mod = _load_tool_module("mock_llm_provider_r3", "backend/tools/mock_llm_provider.py")
+    assert mock_mod.PROVIDER_MODE == "local_test_fixture_via_sentinel"
+    assert mock_mod.LIVE_EXTERNAL_PROVIDER_VERIFIED is False
+
+    # Delay directive clamping
+    assert mock_mod.extract_bench_delay_ms([{"role": "user", "content": "[BENCH_DELAY_MS:1200] hi"}]) == 1200
+    assert mock_mod.extract_bench_delay_ms([{"role": "user", "content": "[BENCH_DELAY_MS:99999] hi"}]) == 5000
+    assert mock_mod.extract_bench_delay_ms([{"role": "user", "content": "[BENCH_DELAY_MS:-50] hi"}]) == 0
+
+    srv, _thread = mock_mod.start_mock_server("127.0.0.1", 0, request_log=tmp_path / "req.jsonl")
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        provider = AnthropicProvider(
+            Secret("sk-ant-r3-unit-key"),
+            proxy=None,
+            url=f"{base}/v1/messages",
+            external_recipient=False,
+        )
+
+        # Turn 1: [BENCH_TOOL:sandbox_exec] without tool_result -> tool_use SSE stream
+        async def _turn1() -> tuple[str | None, str, bool]:
+            tool_name: str | None = None
+            arg_chunks: list[str] = []
+            stopped = False
+            async for ev in provider.stream(
+                "claude-sonnet-5-5",
+                "sys",
+                [{"kind": "user", "content": "[BENCH_TOOL:sandbox_exec] run tool"}],
+                [],
+            ):
+                if ev.type == "tool_start":
+                    tool_name = ev.tool_name
+                elif ev.type == "tool_args":
+                    arg_chunks.append(ev.text)
+                elif ev.type == "stop":
+                    stopped = True
+            return tool_name, "".join(arg_chunks), stopped
+
+        t_name, raw_args, stopped = asyncio.run(_turn1())
+        assert t_name == "sandbox_exec"
+        assert json.loads(raw_args) == {"argv": ["python", "-c", "print('r3-tool-ok')"], "cwdRelative": "."}
+        assert stopped is True
+
+        # Turn 2: tool_result present -> final text + end_turn
+        async def _turn2() -> tuple[str, bool]:
+            texts: list[str] = []
+            stopped2 = False
+            async for ev in provider.stream(
+                "claude-sonnet-5-5",
+                "sys",
+                [
+                    {"kind": "user", "content": "[BENCH_TOOL:sandbox_exec] run tool"},
+                    {
+                        "kind": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "toolu_1",
+                                "name": "sandbox_exec",
+                                "args": {"argv": ["python", "-c", "print('r3-tool-ok')"], "cwdRelative": "."},
+                            }
+                        ],
+                    },
+                    {"kind": "tool", "tool_call_id": "toolu_1", "tool_name": "sandbox_exec", "content": "r3-tool-ok"},
+                ],
+                [],
+            ):
+                if ev.type == "text":
+                    texts.append(ev.text)
+                elif ev.type == "stop":
+                    stopped2 = True
+            return "".join(texts), stopped2
+
+        final_txt, stopped2 = asyncio.run(_turn2())
+        assert final_txt == "R3 benchmark agent completed tool execution."
+        assert stopped2 is True
+
+        # Turn 3: [BENCH_DELAY_MS:120] sleeps at least ~100ms
+        t0 = time.monotonic()
+
+        async def _turn3() -> str:
+            out: list[str] = []
+            async for ev in provider.stream(
+                "claude-sonnet-5-5",
+                "sys",
+                [{"kind": "user", "content": "[BENCH_DELAY_MS:120] overlap test"}],
+                [],
+            ):
+                if ev.type == "text":
+                    out.append(ev.text)
+            return "".join(out)
+
+        asyncio.run(_turn3())
+        assert (time.monotonic() - t0) >= 0.1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_r3_05_dynamic_schema_version_discovery(tmp_path: Path) -> None:
+    prod_e2e = _load_tool_module("docker_prod_e2e_r3", "backend/tools/docker_prod_e2e.py")
+    inst_e2e = _load_tool_module("docker_installer_e2e_r3", "backend/tools/docker_installer_e2e.py")
+
+    # Current repo has up to 0062_*.up.sql
+    assert prod_e2e.discover_expected_schema_version(REPO_ROOT) == 62
+    assert inst_e2e.discover_expected_schema_version(REPO_ROOT) == 62
+
+    # Compatible with #168's Schema 65 automatically
+    mig_dir = tmp_path / "backend" / "migrations"
+    mig_dir.mkdir(parents=True)
+    (mig_dir / "0062_base.up.sql").write_text("-- 62\n", encoding="utf-8")
+    (mig_dir / "0065_mobile_productization.up.sql").write_text("-- 65\n", encoding="utf-8")
+    (mig_dir / "0065_mobile_productization.down.sql").write_text("-- down\n", encoding="utf-8")
+    assert prod_e2e.discover_expected_schema_version(tmp_path) == 65
+    assert inst_e2e.discover_expected_schema_version(tmp_path) == 65
+
+    # Missing migrations dir falls back to 62
+    assert prod_e2e.discover_expected_schema_version(tmp_path / "nonexistent") == 62
+    assert inst_e2e.discover_expected_schema_version(tmp_path / "nonexistent") == 62
