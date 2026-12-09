@@ -12,7 +12,8 @@
 #     [--tag dev] \
 #     [--build-local] \
 #     [--dry-run] \
-#     [--no-start]
+#     [--no-start] \
+#     [--no-auto-renew]
 #
 # Safety invariants:
 # - Never overwrites existing secrets, egress.json, or PostgreSQL data.
@@ -38,6 +39,7 @@ PORT="${AIAGENT_PORT:-8080}"
 BUILD_LOCAL=0
 DRY_RUN=0
 NO_START=0
+NO_AUTO_RENEW=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,8 +53,9 @@ while [ $# -gt 0 ]; do
     --build-local) BUILD_LOCAL=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --no-start) NO_START=1 ;;
+    --no-auto-renew) NO_AUTO_RENEW=1 ;;
     -h|--help)
-      echo "Usage: sh deploy/scripts/install.sh [--profile core-2g|standard-4g|expanded-8g] [--port 8080] [--mode docker|kvm] [--project aiagent] [--docker-context ctx] [--image-prefix aiagent] [--tag dev] [--build-local] [--dry-run] [--no-start]"
+      echo "Usage: sh deploy/scripts/install.sh [--profile core-2g|standard-4g|expanded-8g] [--port 8080] [--mode docker|kvm] [--project aiagent] [--docker-context ctx] [--image-prefix aiagent] [--tag dev] [--build-local] [--dry-run] [--no-start] [--no-auto-renew]"
       exit 0
       ;;
     *) echo "install.sh: unknown option: $1" >&2; exit 2 ;;
@@ -157,6 +160,9 @@ if [ -x "$OPS_CLI" ] || [ -f "$SCRIPT_DIR/aiagent-ops.py" ]; then
   fi
   if [ "$NO_START" = "1" ]; then
     set -- "$@" --no-start
+  fi
+  if [ "$NO_AUTO_RENEW" = "1" ]; then
+    set -- "$@" --no-auto-renew
   fi
 
   echo "[aiagent-install] executing Cold Bootstrap state machine via aiagent-ops..."
