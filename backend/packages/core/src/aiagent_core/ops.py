@@ -2528,7 +2528,15 @@ def cold_bootstrap(
     ctrl_up = builder.compose("up", "-d", *CONTROL_PLANE_SERVICES)
     ctrl_res = exec_cmd(ctrl_up, eff_env, 240)
     if ctrl_res.returncode != 0:
-        msg = f"CONTROL_SERVICES_STARTING failed: {ctrl_res.stderr.strip()[-400:]}"
+        diag_logs = exec_cmd(
+            builder.compose("logs", "--tail", "25", "model-gateway", "tool-gateway"),
+            eff_env,
+            20,
+        )
+        diag_tail = (diag_logs.stdout or diag_logs.stderr or "").strip()[-800:]
+        msg = f"CONTROL_SERVICES_STARTING failed: {ctrl_res.stderr.strip()[-400:]}" + (
+            f" | gateway_logs: {diag_tail}" if diag_tail else ""
+        )
         transition("FAILED", {"stage": "CONTROL_SERVICES_STARTING", "reason": msg})
         raise OpsError(msg)
 
