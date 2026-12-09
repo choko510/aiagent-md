@@ -7,13 +7,15 @@ threat-model.md, and migration 0066_ui_customization_platform_v2.up.sql.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,11 +25,12 @@ from typing import Any, Protocol
 from aiagent_core.commands import Scope
 from aiagent_core.db import Database
 from aiagent_domain import uuid7
-from aiagent_domain.semver import SemVerError, matches_req, parse_semver
+from aiagent_domain.semver import SemVerError, compare_semver, matches_req, parse_semver
 from aiagent_domain.ui_ir import contrast_ratio
 from aiagent_domain.ui_ir_v2 import (
     CANONICAL_CAPABILITY_IDS,
     EXCLUSIVE_SLOT_IDS,
+    EXTENSION_ID_RE,
     HARD_ACTIVE_EXTENSIONS_CAP,
     MAX_EVENT_HOPS,
     MAX_EVENT_SUBS_PER_EXT,
@@ -38,6 +41,7 @@ from aiagent_domain.ui_ir_v2 import (
     MAX_KV_BYTES_PER_KEY,
     MAX_KV_KEYS_PER_EXT,
     MAX_NODES,
+    MAX_REPEAT_ITEMS_PER_NODE,
     PROTECTED_SLOT_PREFIXES,
     RESERVED_NAMESPACE_PREFIXES,
     SHARED_SLOT_IDS,
@@ -110,7 +114,13 @@ TRANSLATE_RATE_LIMIT_PER_MIN = 20
 
 SECRET_REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"ghp_[A-Za-z0-9]{16,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{16,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     re.compile(r"Bearer\s+[A-Za-z0-9._-]{8,}", re.IGNORECASE),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(api[_-]?key|password|passwd|secret|token)\s*[:=]\s*['\"]?[^\s'\",;]+", re.IGNORECASE),
 )
 
@@ -135,7 +145,72 @@ KV_FORBIDDEN_KEY_SUBSTRINGS: tuple[str, ...] = (
     "bearer",
     "private_key",
     "privatekey",
+    "access_key",
+    "client_secret",
 )
+
+_PROTO_POLLUTION_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+
+THEME_MANIFEST_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "schemaVersion",
+        "tier",
+        "extensionId",
+        "publisher",
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "minHostVersion",
+        "kind",
+        "platforms",
+        "permissions",
+        "colors",
+        "typography",
+        "spacing",
+        "radii",
+        "density",
+        "tokens",
+        "integrity",
+    }
+)
+
+ALLOWED_THEME_COLOR_KEYS: frozenset[str] = frozenset(
+    {
+        "background",
+        "surface",
+        "surfaceAlt",
+        "text",
+        "foreground",
+        "textMuted",
+        "primary",
+        "primaryFg",
+        "accent",
+        "accentFg",
+        "border",
+        "success",
+        "warning",
+        "danger",
+        "info",
+        "focusRing",
+    }
+)
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_THEME_UNSAFE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<\s*(script|iframe|object|embed|svg|style|link)\b", re.IGNORECASE),
+    re.compile(r"on[a-z]{2,20}\s*=", re.IGNORECASE),
+    re.compile(r"javascript\s*:", re.IGNORECASE),
+    re.compile(r"\beval\s*\(", re.IGNORECASE),
+    re.compile(r"https?://", re.IGNORECASE),
+    re.compile(r"\burl\s*\(", re.IGNORECASE),
+    re.compile(r"@import\b", re.IGNORECASE),
+    re.compile(r"data\s*:", re.IGNORECASE),
+)
+
+_ALLOWED_NAV_EXACT_ROUTES: frozenset[str] = frozenset({"/chat", "/workspace", "/settings", "/studio"})
+_ALLOWED_NAV_PREFIXES: tuple[str, ...] = ("/chat/", "/workspace/", "/settings/", "/studio/", "/ext/")
+_SAFE_NAV_ROUTE_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,255}$")
 
 CAPABILITY_APPROVAL_TIERS: dict[str, str] = {
     "context.usage.read": "never",
@@ -187,6 +262,131 @@ def _now_iso() -> str:
 
 def _utc_epoch_s() -> float:
     return time.monotonic()
+
+
+def _iso(v: Any) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.isoformat()
+    return str(v)
+
+
+def _normalize_semver_str(v: str) -> str:
+    s = v.strip()
+    parts = s.split(".")
+    if len(parts) == 2 and all(p.isdigit() for p in parts):
+        return f"{parts[0]}.{parts[1]}.0"
+    return s
+
+
+def _validate_theme_manifest_v2(extension_id: str, manifest: Mapping[str, Any]) -> None:
+    """Strict P1-1 validator for client-theme manifests (reserved prefix, token allowlist, contrast, no URLs/XSS)."""
+    if not isinstance(extension_id, str) or not EXTENSION_ID_RE.fullmatch(extension_id):
+        raise UiCustomizationV2Error("NAMESPACE_VIOLATION", 422, {"extensionId": extension_id})
+    if any(extension_id.lower().startswith(p) for p in RESERVED_NAMESPACE_PREFIXES):
+        raise UiCustomizationV2Error("NAMESPACE_VIOLATION", 422, {"extensionId": extension_id})
+    if not isinstance(manifest, Mapping):
+        raise UiCustomizationV2Error("INVALID_THEME_MANIFEST", 422)
+
+    if "schemaVersion" in manifest:
+        sv = manifest["schemaVersion"]
+        if type(sv) is not int or sv != 2:
+            raise UiCustomizationV2Error("INVALID_SCHEMA_VERSION", 422)
+    if "tier" in manifest:
+        tier = manifest["tier"]
+        if type(tier) is not int or tier not in (0, 1):
+            raise UiCustomizationV2Error("FORBIDDEN_TIER", 422)
+    if "extensionId" in manifest and manifest["extensionId"] != extension_id:
+        raise UiCustomizationV2Error("NAMESPACE_VIOLATION", 422, {"detail": "extensionId mismatch"})
+
+    for k in manifest:
+        if k not in THEME_MANIFEST_TOP_KEYS:
+            raise UiCustomizationV2Error("INVALID_THEME_MANIFEST", 422, {"unknownField": k})
+
+    # Recursive scan for prototype keys, HTML/JS injection, and external URLs
+    stack: list[Any] = [manifest]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    if k in _PROTO_POLLUTION_KEYS:
+                        raise UiCustomizationV2Error("INVALID_THEME_MANIFEST", 422, {"forbiddenKey": k})
+                    if any(pat.search(k) for pat in _THEME_UNSAFE_PATTERNS):
+                        raise UiCustomizationV2Error("UNSAFE_THEME_CONTENT", 422)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, str):
+            if any(pat.search(cur) for pat in _THEME_UNSAFE_PATTERNS):
+                raise UiCustomizationV2Error("UNSAFE_THEME_CONTENT", 422)
+
+    colors = manifest.get("colors")
+    if colors is None and isinstance(manifest.get("tokens"), Mapping):
+        colors = manifest["tokens"].get("colors") or manifest["tokens"]
+    if not isinstance(colors, Mapping) or not colors:
+        raise UiCustomizationV2Error("INVALID_THEME_MANIFEST", 422, {"detail": "colors mapping required"})
+
+    for ck, cv in colors.items():
+        if ck not in ALLOWED_THEME_COLOR_KEYS:
+            raise UiCustomizationV2Error("INVALID_THEME_TOKEN", 422, {"token": ck})
+        if not isinstance(cv, str) or not _HEX_COLOR_RE.fullmatch(cv):
+            raise UiCustomizationV2Error("THEME_INVALID_COLORS", 422, {"token": ck})
+
+    fg = colors.get("text") or colors.get("foreground")
+    bg = colors.get("background")
+    if isinstance(fg, str) and isinstance(bg, str):
+        try:
+            ratio = contrast_ratio(fg, bg)
+        except Exception as exc:
+            raise UiCustomizationV2Error("THEME_INVALID_COLORS", 422) from exc
+        if ratio < 4.5:
+            raise UiCustomizationV2Error(
+                "THEME_CONTRAST_TOO_LOW",
+                422,
+                {"contrastRatio": round(ratio, 2), "minContrastRatio": 4.5},
+            )
+
+
+def _estimate_expanded_surface_nodes(surf: Mapping[str, Any]) -> tuple[int, int]:
+    """Return (raw_node_count, expanded_node_count) accounting for repeat.maxItems."""
+    nodes = surf.get("nodes")
+    if not isinstance(nodes, list):
+        return 0, 0
+    raw_count = len(nodes)
+    node_map: dict[str, Mapping[str, Any]] = {}
+    for n in nodes:
+        if isinstance(n, Mapping) and isinstance(n.get("id"), str):
+            node_map[n["id"]] = n
+    root = surf.get("root")
+    if not isinstance(root, str) or root not in node_map:
+        return raw_count, raw_count
+
+    expanded = 0
+    visited_guard = 0
+    stack: list[tuple[str, int]] = [(root, 1)]
+    while stack:
+        nid, mult = stack.pop()
+        visited_guard += 1
+        if visited_guard > MAX_NODES * 4:
+            break
+        node = node_map.get(nid)
+        if node is None:
+            continue
+        expanded += mult
+        child_mult = mult
+        rep = node.get("repeat")
+        if isinstance(rep, Mapping):
+            mi = rep.get("maxItems", MAX_REPEAT_ITEMS_PER_NODE)
+            if type(mi) is int and mi >= 1:
+                child_mult = mult * mi
+        children = node.get("children")
+        if isinstance(children, list):
+            for cid in children:
+                if isinstance(cid, str):
+                    stack.append((cid, child_mult))
+    return raw_count, expanded
 
 
 # ---------------------------------------------------------------------------
@@ -259,60 +459,79 @@ def compose_configuration(
 ) -> dict[str, Any]:
     """Deterministic Platform 2.0 Compatibility Engine & Composition Planner.
 
-    Evaluates all 11 conflict categories from ``compatibility-matrix.md`` and
-    produces a deterministic ``CompositionPlan`` + ``snapshotSha256``.
+    Covers all 11 conflict categories from ``compatibility-matrix.md`` and
+    produces a canonical ``CompositionPlan`` with deterministic ``snapshotSha256``.
     """
     diagnostics: list[dict[str, Any]] = []
 
-    def add_diag(severity: DiagnosticSeverity, category: int, code: str, message: str, **extra: Any) -> None:
-        diagnostics.append(
-            {
-                "severity": severity.value,
-                "category": category,
-                "code": code,
-                "message": message,
-                **extra,
-            }
-        )
+    def add_diag(
+        severity: DiagnosticSeverity,
+        category: int,
+        code: str,
+        message: str,
+        **extra: Any,
+    ) -> None:
+        item = {
+            "severity": severity.value,
+            "category": category,
+            "code": code,
+            "message": message,
+        }
+        item.update(extra)
+        diagnostics.append(item)
 
-    sorted_releases = sorted(releases, key=lambda r: (str(r.get("extensionId", "")), str(r.get("releaseId", ""))))
+    sorted_releases = sorted(
+        releases,
+        key=lambda r: (str(r.get("extensionId", "")), str(r.get("releaseId", ""))),
+    )
 
-    # Category 10: Active extensions cap (soft 24 WARNING, hard 50 BLOCKED)
+    # Category 10: Active extension caps (soft 16, hard 24)
     if len(sorted_releases) > HARD_ACTIVE_EXTENSIONS_CAP:
         add_diag(
             DiagnosticSeverity.BLOCKED,
             10,
-            "ACTIVE_EXTENSIONS_HARD_CAP",
+            "HARD_ACTIVE_EXTENSIONS_CAP_EXCEEDED",
             f"active extensions {len(sorted_releases)} exceeds hard cap {HARD_ACTIVE_EXTENSIONS_CAP}",
         )
     elif len(sorted_releases) > SOFT_ACTIVE_EXTENSIONS_CAP:
         add_diag(
             DiagnosticSeverity.WARNING,
             10,
-            "ACTIVE_EXTENSIONS_SOFT_CAP",
+            "SOFT_ACTIVE_EXTENSIONS_CAP_EXCEEDED",
             f"active extensions {len(sorted_releases)} exceeds soft cap {SOFT_ACTIVE_EXTENSIONS_CAP}",
         )
 
-    # Category 3: Theme WCAG AA contrast floor
+    # Category 3: Theme exclusivity & WCAG AA 4.5:1 floor
     theme_sha: str | None = None
     if theme is not None:
-        theme_sha = str(theme.get("artifactSha256") or canonical_sha256(theme))
-        colors = theme.get("colors") or theme.get("artifact", {}).get("colors")
-        if isinstance(colors, Mapping):
-            fg = colors.get("text") or colors.get("foreground")
-            bg = colors.get("background")
-            if isinstance(fg, str) and isinstance(bg, str):
+        theme_manifest = theme.get("manifest") if isinstance(theme.get("manifest"), Mapping) else theme.get("artifact", theme)
+        theme_sha = str(theme.get("artifactSha256") or canonical_sha256(theme_manifest))
+        if isinstance(theme_manifest, Mapping):
+            t_ext_id = str(theme.get("extensionId") or theme_manifest.get("extensionId") or "")
+            if t_ext_id:
                 try:
-                    ratio = contrast_ratio(fg, bg)
-                    if ratio < 4.5:
-                        add_diag(
-                            DiagnosticSeverity.BLOCKED,
-                            3,
-                            "THEME_CONTRAST_TOO_LOW",
-                            f"theme text/background contrast {ratio:.2f}:1 below WCAG AA 4.5:1 floor",
-                        )
-                except Exception:
-                    add_diag(DiagnosticSeverity.BLOCKED, 3, "THEME_INVALID_COLORS", "invalid theme color format")
+                    _validate_theme_manifest_v2(t_ext_id, theme_manifest)
+                except UiCustomizationV2Error as exc:
+                    add_diag(DiagnosticSeverity.BLOCKED, 3, exc.code, str(exc.detail or exc.code))
+            else:
+                colors = theme_manifest.get("colors")
+                if isinstance(colors, Mapping):
+                    fg = colors.get("text") or colors.get("foreground")
+                    bg = colors.get("background")
+                    if isinstance(fg, str) and isinstance(bg, str):
+                        try:
+                            ratio = contrast_ratio(fg, bg)
+                            if ratio < 4.5:
+                                add_diag(
+                                    DiagnosticSeverity.BLOCKED,
+                                    3,
+                                    "THEME_CONTRAST_TOO_LOW",
+                                    f"theme text/background contrast {ratio:.2f}:1 below WCAG AA 4.5:1 floor",
+                                )
+                        except Exception:
+                            add_diag(DiagnosticSeverity.BLOCKED, 3, "THEME_INVALID_COLORS", "invalid theme color format")
+
+    norm_host_ver = _normalize_semver_str(host_policy_version)
 
     # Indexing structures for cross-extension checks
     ext_by_id: dict[str, dict[str, Any]] = {}
@@ -356,6 +575,25 @@ def compose_configuration(
             )
             continue
 
+        # Category 11 (P1-5): minHostVersion enforcement
+        mhv = manifest.get("minHostVersion")
+        if isinstance(mhv, str) and mhv.strip():
+            try:
+                if compare_semver(norm_host_ver, _normalize_semver_str(mhv)) < 0:
+                    add_diag(
+                        DiagnosticSeverity.BLOCKED,
+                        11,
+                        "HOST_VERSION_TOO_OLD",
+                        f"{ext_id} requires minHostVersion {mhv}, host is {host_policy_version}",
+                        extensionId=ext_id,
+                        minHostVersion=mhv,
+                        hostPolicyVersion=host_policy_version,
+                    )
+                    continue
+            except SemVerError as exc:
+                add_diag(DiagnosticSeverity.BLOCKED, 11, "INVALID_SEMVER", str(exc), extensionId=ext_id)
+                continue
+
         # Category 11: Platform compatibility
         plats = manifest.get("platforms")
         if isinstance(plats, list) and plats and platform not in plats:
@@ -373,7 +611,7 @@ def compose_configuration(
         if not isinstance(contributes, Mapping):
             contributes = {}
 
-        # Category 2 & 8 & 9 & 10: Slots & surface node counts
+        # Category 2 & 8 & 9 & 10: Slots & surface expanded node counts
         for slot in contributes.get("slots", []):
             slot_id = str(slot.get("slotId", ""))
             if any(slot_id.lower().startswith(p) for p in PROTECTED_SLOT_PREFIXES):
@@ -386,13 +624,21 @@ def compose_configuration(
             if slot_id in EXCLUSIVE_SLOT_IDS:
                 exclusive_claimants.setdefault(slot_id, []).append(ext_id)
 
-            # Node budget accounting
+            # Node budget accounting (P1-5: account for repeat expansion!)
             surf = slot.get("surface")
             if isinstance(surf, Mapping) and isinstance(surf.get("nodes"), list):
-                ncount = len(surf["nodes"])
-                if ncount > MAX_NODES:
+                raw_count, exp_count = _estimate_expanded_surface_nodes(surf)
+                if raw_count > MAX_NODES:
                     add_diag(DiagnosticSeverity.BLOCKED, 10, "MAX_NODES_EXCEEDED", f"{ext_id} exceeds {MAX_NODES} nodes", extensionId=ext_id)
-                global_nodes += ncount
+                if exp_count > MAX_EXPANDED_NODES_PER_SURFACE:
+                    add_diag(
+                        DiagnosticSeverity.BLOCKED,
+                        10,
+                        "REPEAT_EXPANSION_LIMIT_EXCEEDED",
+                        f"{ext_id} expanded nodes {exp_count} exceeds {MAX_EXPANDED_NODES_PER_SURFACE}",
+                        extensionId=ext_id,
+                    )
+                global_nodes += exp_count
             else:
                 global_nodes += 4  # conservative default for surfaceRef
 
@@ -860,9 +1106,8 @@ def _build_reference_extensions() -> dict[str, dict[str, Any]]:
 
 REFERENCE_EXTENSIONS: dict[str, dict[str, Any]] = _build_reference_extensions()
 
-
 # ---------------------------------------------------------------------------
-# 3. UiCustomizationV2Store Protocol + InMemory & Postgres Implementations
+# 3. UiCustomizationV2Store Protocol + InMemory & Standalone Postgres Stores
 # ---------------------------------------------------------------------------
 
 
@@ -887,6 +1132,7 @@ class UiCustomizationV2Store(Protocol):
         *,
         release_id: str,
         expected_artifact_sha256: str,
+        approved_capabilities: list[str] | None = None,
     ) -> dict[str, Any]: ...
     def activate_release(
         self,
@@ -895,6 +1141,8 @@ class UiCustomizationV2Store(Protocol):
         release_id: str,
         expected_artifact_sha256: str,
         expected_config_revision: int | None = None,
+        expected_revocation_epoch: int | None = None,
+        expected_snapshot_sha256: str | None = None,
         exclusive_owners: Mapping[str, str] | None = None,
         platform: str = "desktop_egui",
     ) -> dict[str, Any]: ...
@@ -968,11 +1216,13 @@ class UiCustomizationV2Store(Protocol):
 
 
 def _validate_kv_key_and_value(key: str, value: Any) -> int:
+    """Validate KV key and recursively scan nested dicts/lists for secret keys and secret value patterns (P0-4)."""
     if not isinstance(key, str) or not key or len(key) > 128:
         raise UiCustomizationV2Error("INVALID_KV_KEY", 422)
     low_k = key.lower()
-    if any(sub in low_k for sub in KV_FORBIDDEN_KEY_SUBSTRINGS):
+    if any(sub in low_k for sub in KV_FORBIDDEN_KEY_SUBSTRINGS) or key in _PROTO_POLLUTION_KEYS:
         raise UiCustomizationV2Error("UNSAFE_KV_KEY", 400, {"key": key})
+
     encoded = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(encoded) > MAX_KV_BYTES_PER_KEY:
         raise UiCustomizationV2Error(
@@ -980,10 +1230,51 @@ def _validate_kv_key_and_value(key: str, value: Any) -> int:
             413,
             {"bytes": len(encoded), "maxBytes": MAX_KV_BYTES_PER_KEY},
         )
-    low_v = encoded.decode("utf-8", errors="ignore").lower()
-    if any(pat.search(low_v) for pat in SECRET_REDACT_PATTERNS):
+
+    # Iterative recursive walk over all nested dicts, lists, keys, and string values
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            for nk, nv in cur.items():
+                if isinstance(nk, str):
+                    low_nk = nk.lower()
+                    if nk in _PROTO_POLLUTION_KEYS or any(sub in low_nk for sub in KV_FORBIDDEN_KEY_SUBSTRINGS):
+                        raise UiCustomizationV2Error("UNSAFE_KV_VALUE", 400, {"key": nk})
+                stack.append(nv)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, str):
+            if any(pat.search(cur) for pat in SECRET_REDACT_PATTERNS):
+                raise UiCustomizationV2Error("UNSAFE_KV_VALUE", 400)
+
+    raw_text = encoded.decode("utf-8", errors="ignore")
+    if any(pat.search(raw_text) for pat in SECRET_REDACT_PATTERNS):
         raise UiCustomizationV2Error("UNSAFE_KV_VALUE", 400)
     return len(encoded)
+
+
+def require_kv_capability(
+    store: UiCustomizationV2Store,
+    scope: Scope,
+    extension_id: str,
+    capability_id: str,
+) -> None:
+    """P0-4: Verify extension_id is ACTIVE and granted storage.kv.get / storage.kv.set."""
+    state = store.get_state(scope)
+    inst = next((i for i in state["installations"] if i["extensionId"] == extension_id), None)
+    if inst is None or not inst["enabled"] or inst["quarantined"] or not inst["activeReleaseId"]:
+        raise UiCustomizationV2Error("EXTENSION_NOT_ACTIVE", 403, {"extensionId": extension_id})
+    rel = store.get_release(scope, inst["activeReleaseId"])
+    if rel["status"] == "REVOKED":
+        raise UiCustomizationV2Error("RELEASE_REVOKED", 410)
+    granted = set(rel.get("approvedCapabilities") or rel.get("permissions", []))
+    if capability_id not in granted or capability_id not in set(rel.get("permissions", [])):
+        raise UiCustomizationV2Error(
+            "CAPABILITY_NOT_GRANTED",
+            403,
+            {"extensionId": extension_id, "capabilityId": capability_id},
+        )
 
 
 def _validate_device_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
@@ -999,6 +1290,26 @@ def _validate_device_overrides(overrides: dict[str, Any] | None) -> dict[str, An
     return copy.deepcopy(overrides)
 
 
+def _validate_release_inputs(extension_id: str, version: str, package_kind: str, manifest: dict[str, Any]) -> None:
+    if package_kind not in ("client-ui", "client-theme"):
+        raise UiCustomizationV2Error("INVALID_PACKAGE_KIND", 422)
+    try:
+        parse_semver(version)
+    except SemVerError as exc:
+        raise UiCustomizationV2Error("INVALID_SEMVER", 422, {"detail": str(exc)}) from exc
+
+    if package_kind == "client-ui":
+        mres = validate_manifest_v2(manifest)
+        if not mres.valid:
+            raise UiCustomizationV2Error(
+                mres.reject_code.value if mres.reject_code else "INVALID_MANIFEST",
+                422,
+                {"detail": mres.message},
+            )
+    else:
+        _validate_theme_manifest_v2(extension_id, manifest)
+
+
 @dataclass
 class _WorkspaceV2State:
     config_revision: int = 1
@@ -1010,7 +1321,7 @@ class _WorkspaceV2State:
     installations: dict[str, dict[str, Any]] = field(default_factory=dict)
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     snapshots_by_rev: dict[int, str] = field(default_factory=dict)
-    dependencies: list[tuple[str, str, str, str, bool]] = field(default_factory=list)  # (release_id, ext_id, dep_ext, range, opt)
+    dependencies: list[tuple[str, str, str, str, bool]] = field(default_factory=list)
     devices: dict[str, dict[str, Any]] = field(default_factory=dict)
     kv: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     marketplace: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -1053,6 +1364,18 @@ class InMemoryUiCustomizationV2Store:
             else:
                 ext_releases.append(rel)
         return ext_releases, active_theme
+
+    def _active_dependency_edges(self, ws: _WorkspaceV2State) -> list[tuple[str, str, bool]]:
+        """P1-4: Compute dependency edges strictly from currently ACTIVE installations."""
+        active_rel_ids: set[str] = set()
+        for inst in ws.installations.values():
+            if inst["enabled"] and not inst["quarantined"] and inst["activeReleaseId"]:
+                active_rel_ids.add(inst["activeReleaseId"])
+        return [
+            (ext, dep, opt)
+            for (rel_id, ext, dep, _, opt) in ws.dependencies
+            if rel_id in active_rel_ids
+        ]
 
     def _commit_snapshot(
         self,
@@ -1139,22 +1462,7 @@ class InMemoryUiCustomizationV2Store:
         install_source: str = "studio",
         events: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if package_kind not in ("client-ui", "client-theme"):
-            raise UiCustomizationV2Error("INVALID_PACKAGE_KIND", 422)
-        try:
-            parse_semver(version)
-        except SemVerError as exc:
-            raise UiCustomizationV2Error("INVALID_SEMVER", 422, {"detail": str(exc)}) from exc
-
-        if package_kind == "client-ui":
-            mres = validate_manifest_v2(manifest)
-            if not mres.valid:
-                raise UiCustomizationV2Error(
-                    mres.reject_code.value if mres.reject_code else "INVALID_MANIFEST",
-                    422,
-                    {"detail": mres.message},
-                )
-
+        _validate_release_inputs(extension_id, version, package_kind, manifest)
         artifact_sha = canonical_sha256(manifest)
         rel_id = uuid7()
         rel = {
@@ -1166,6 +1474,7 @@ class InMemoryUiCustomizationV2Store:
             "artifactSha256": artifact_sha,
             "manifest": copy.deepcopy(manifest),
             "permissions": list(manifest.get("permissions", [])),
+            "approvedCapabilities": [],
             "installSource": install_source,
             "events": copy.deepcopy(events) if events else None,
             "createdAt": _now_iso(),
@@ -1190,6 +1499,7 @@ class InMemoryUiCustomizationV2Store:
         *,
         release_id: str,
         expected_artifact_sha256: str,
+        approved_capabilities: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             ws = self._ws(scope)
@@ -1198,13 +1508,30 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error("NOT_FOUND", 404)
             if rel["status"] == "REVOKED":
                 raise UiCustomizationV2Error("RELEASE_REVOKED", 410)
-            if rel["artifactSha256"] != expected_artifact_sha256:
+            if rel["status"] != "PENDING_APPROVAL":
+                raise UiCustomizationV2Error(
+                    "INVALID_RELEASE_STATE",
+                    409,
+                    {"status": rel["status"], "requiredStatus": "PENDING_APPROVAL"},
+                )
+            if approved_capabilities is None or not isinstance(approved_capabilities, list):
+                raise UiCustomizationV2Error("APPROVED_CAPABILITIES_REQUIRED", 422)
+            req_caps = set(rel.get("permissions", []))
+            if set(approved_capabilities) != req_caps:
+                raise UiCustomizationV2Error(
+                    "CAPABILITY_APPROVAL_MISMATCH",
+                    409,
+                    {"requested": sorted(req_caps), "approved": sorted(set(approved_capabilities))},
+                )
+            recomputed = canonical_sha256(rel["manifest"])
+            if recomputed != rel["artifactSha256"] or recomputed != expected_artifact_sha256:
                 raise UiCustomizationV2Error(
                     "ARTIFACT_DIGEST_MISMATCH",
                     409,
-                    {"expected": expected_artifact_sha256, "actual": rel["artifactSha256"]},
+                    {"expected": expected_artifact_sha256, "actual": recomputed},
                 )
             rel["status"] = "APPROVED"
+            rel["approvedCapabilities"] = sorted(req_caps)
             rel["approvedAt"] = _now_iso()
             return copy.deepcopy(rel)
 
@@ -1215,12 +1542,31 @@ class InMemoryUiCustomizationV2Store:
         release_id: str,
         expected_artifact_sha256: str,
         expected_config_revision: int | None = None,
+        expected_revocation_epoch: int | None = None,
+        expected_snapshot_sha256: str | None = None,
         exclusive_owners: Mapping[str, str] | None = None,
         platform: str = "desktop_egui",
     ) -> dict[str, Any]:
+        if expected_config_revision is None or type(expected_config_revision) is not int:
+            raise UiCustomizationV2Error("EXPECTED_CONFIG_REVISION_REQUIRED", 422)
         with self._lock:
             ws = self._ws(scope)
             self._check_cas(ws, expected_config_revision)
+            if expected_revocation_epoch is not None and expected_revocation_epoch != ws.revocation_epoch:
+                raise UiCustomizationV2Error(
+                    "REVOCATION_EPOCH_CONFLICT",
+                    409,
+                    {"expectedRevocationEpoch": expected_revocation_epoch, "currentRevocationEpoch": ws.revocation_epoch},
+                )
+            if expected_snapshot_sha256 is not None:
+                cur_snap = ws.snapshots.get(ws.active_snapshot_id) if ws.active_snapshot_id else None
+                cur_sha = cur_snap["snapshotSha256"] if cur_snap else None
+                if cur_sha != expected_snapshot_sha256:
+                    raise UiCustomizationV2Error(
+                        "SNAPSHOT_DIGEST_CONFLICT",
+                        409,
+                        {"expectedSnapshotSha256": expected_snapshot_sha256, "currentSnapshotSha256": cur_sha},
+                    )
 
             rel = ws.releases.get(release_id)
             if rel is None:
@@ -1229,14 +1575,14 @@ class InMemoryUiCustomizationV2Store:
                 raise UiCustomizationV2Error("RELEASE_REVOKED", 410)
             if rel["status"] != "APPROVED" and rel["status"] != "ACTIVE":
                 raise UiCustomizationV2Error("APPROVAL_REQUIRED", 409)
-            if rel["artifactSha256"] != expected_artifact_sha256:
+            recomputed = canonical_sha256(rel["manifest"])
+            if recomputed != rel["artifactSha256"] or recomputed != expected_artifact_sha256:
                 raise UiCustomizationV2Error(
                     "ARTIFACT_DIGEST_MISMATCH",
                     409,
-                    {"expected": expected_artifact_sha256, "actual": rel["artifactSha256"]},
+                    {"expected": expected_artifact_sha256, "actual": recomputed},
                 )
 
-            # Stage candidate active set
             ext_id = rel["extensionId"]
             pkg_kind = rel["packageKind"]
             candidate_exts, candidate_theme = self._active_releases_list(ws)
@@ -1256,7 +1602,6 @@ class InMemoryUiCustomizationV2Store:
                 code = "USER_DECISION_REQUIRED" if plan["status"] == DiagnosticSeverity.USER_DECISION.value else "COMPOSITION_BLOCKED"
                 raise UiCustomizationV2Error(code, 409, {"plan": plan})
 
-            # Apply theme exclusivity if activating a theme
             if pkg_kind == "client-theme":
                 for other_inst in ws.installations.values():
                     if other_inst["packageKind"] == "client-theme" and other_inst["extensionId"] != ext_id:
@@ -1328,12 +1673,24 @@ class InMemoryUiCustomizationV2Store:
             inst = ws.installations.get(extension_id)
             if inst is None:
                 raise UiCustomizationV2Error("NOT_FOUND", 404)
+            edges = self._active_dependency_edges(ws)
+            cascade = compute_cascade_dependents(extension_id, edges)
             inst["enabled"] = False
             inst["revision"] += 1
+            for dep_ext in cascade:
+                dinst = ws.installations.get(dep_ext)
+                if dinst and dinst["enabled"]:
+                    dinst["enabled"] = False
+                    dinst["revision"] += 1
             active_exts, active_theme = self._active_releases_list(ws)
             plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=ws.host_policy_version)
             snap = self._commit_snapshot(ws, plan, theme_release_id=active_theme["releaseId"] if active_theme else None)
-            return {"configRevision": ws.config_revision, "disabled": extension_id, "snapshot": copy.deepcopy(snap)}
+            return {
+                "configRevision": ws.config_revision,
+                "disabled": extension_id,
+                "cascadeDisabled": cascade,
+                "snapshot": copy.deepcopy(snap),
+            }
 
     def quarantine_extension(
         self,
@@ -1349,14 +1706,14 @@ class InMemoryUiCustomizationV2Store:
             inst = ws.installations.get(extension_id)
             if inst is None:
                 raise UiCustomizationV2Error("NOT_FOUND", 404)
+            edges = self._active_dependency_edges(ws)
+            cascade = compute_cascade_dependents(extension_id, edges)
             inst["enabled"] = False
             inst["quarantined"] = True
             inst["quarantineReason"] = reason[:1000]
             inst["crashCount"] += 1
             inst["revision"] += 1
 
-            edges = [(ext, dep, opt) for (_, ext, dep, _, opt) in ws.dependencies]
-            cascade = compute_cascade_dependents(extension_id, edges)
             for dep_ext in cascade:
                 dinst = ws.installations.get(dep_ext)
                 if dinst and dinst["enabled"]:
@@ -1397,7 +1754,6 @@ class InMemoryUiCustomizationV2Store:
             if target_snap is None:
                 raise UiCustomizationV2Error("ROLLBACK_TARGET_NOT_FOUND", 404)
 
-            # Refuse rollback to any snapshot containing a revoked release
             restored_exts: list[dict[str, Any]] = []
             for ref in target_snap["activeReleases"]:
                 rel = ws.releases.get(ref["releaseId"])
@@ -1412,7 +1768,6 @@ class InMemoryUiCustomizationV2Store:
                     raise UiCustomizationV2Error("ROLLBACK_CONTAINS_REVOKED_RELEASE", 410)
                 restored_theme = trel
 
-            # Restore installation states
             active_map = {r["extensionId"]: r["releaseId"] for r in restored_exts}
             if restored_theme:
                 active_map[restored_theme["extensionId"]] = restored_theme["releaseId"]
@@ -1454,20 +1809,21 @@ class InMemoryUiCustomizationV2Store:
             rel = ws.releases.get(release_id)
             if rel is None:
                 raise UiCustomizationV2Error("NOT_FOUND", 404)
+            ext_id = rel["extensionId"]
+            edges = self._active_dependency_edges(ws)
+            cascade = compute_cascade_dependents(ext_id, edges)
+
             rel["status"] = "REVOKED"
             rel["revokedAt"] = _now_iso()
             rel["revokeReason"] = reason[:500]
             ws.revocation_epoch += 1
 
-            ext_id = rel["extensionId"]
             inst = ws.installations.get(ext_id)
             if inst is not None and inst["activeReleaseId"] == release_id:
                 inst["enabled"] = False
                 inst["activeReleaseId"] = None
                 inst["revision"] += 1
 
-            edges = [(ext, dep, opt) for (_, ext, dep, _, opt) in ws.dependencies]
-            cascade = compute_cascade_dependents(ext_id, edges)
             for dep_ext in cascade:
                 dinst = ws.installations.get(dep_ext)
                 if dinst and dinst["enabled"]:
@@ -1492,7 +1848,6 @@ class InMemoryUiCustomizationV2Store:
             rel = ws.releases.get(release_id)
             if rel is None:
                 raise UiCustomizationV2Error("NOT_FOUND", 404)
-            # Sanitized export: zero tenant/user/workspace IDs or secrets
             return {
                 "schemaVersion": 2,
                 "extensionId": rel["extensionId"],
@@ -1509,7 +1864,9 @@ class InMemoryUiCustomizationV2Store:
         if not isinstance(manifest, dict):
             raise UiCustomizationV2Error("INVALID_IMPORT_BUNDLE", 422)
         expected_sha = bundle.get("artifactSha256")
-        if expected_sha and canonical_sha256(manifest) != expected_sha:
+        if not isinstance(expected_sha, str) or not expected_sha.strip():
+            raise UiCustomizationV2Error("ARTIFACT_DIGEST_REQUIRED", 422)
+        if canonical_sha256(manifest) != expected_sha:
             raise UiCustomizationV2Error("ARTIFACT_DIGEST_MISMATCH", 409)
         return self.create_release(
             scope,
@@ -1662,6 +2019,8 @@ class InMemoryUiCustomizationV2Store:
             pkg = ws.marketplace.get(package_id)
             if pkg is None:
                 raise UiCustomizationV2Error("NOT_FOUND", 404)
+            if canonical_sha256(pkg["manifest"]) != pkg["artifactSha256"]:
+                raise UiCustomizationV2Error("ARTIFACT_DIGEST_MISMATCH", 409)
             return self.create_release(
                 scope,
                 extension_id=pkg["extensionId"],
@@ -1672,20 +2031,41 @@ class InMemoryUiCustomizationV2Store:
             )
 
 
-class PostgresUiCustomizationV2Store(InMemoryUiCustomizationV2Store):
-    """PostgreSQL 0066 CAS store locking ``agent.ui_workspace_config_head`` first.
+# ---------------------------------------------------------------------------
+# Standalone PostgreSQL 0066 Persistence Store (P0-1 & P1-6)
+# ---------------------------------------------------------------------------
 
-    Acquires ``SELECT ... FOR UPDATE`` on ``agent.ui_workspace_config_head`` inside
-    every mutating transaction under ``aiagent.tenant_id`` / ``aiagent.owner_user_id``
-    FORCED RLS session variables.
+_PG_TO_V2_STATUS: dict[str, str] = {
+    "PREVIEW_READY": "PENDING_APPROVAL",
+    "USER_APPROVED": "APPROVED",
+    "ACTIVE": "ACTIVE",
+    "REVOKED": "REVOKED",
+    "DISABLED": "DISABLED",
+    "QUARANTINED": "QUARANTINED",
+    "DRAFT": "PENDING_APPROVAL",
+}
+
+
+class PostgresUiCustomizationV2Store:
+    """Standalone PostgreSQL 0066 CAS store across all 7 tables + ui_customization_releases.
+
+    Enforces FORCED RLS (`aiagent.tenant_id` & `aiagent.owner_user_id`) and acquires
+    `SELECT ... FOR UPDATE` on `agent.ui_workspace_config_head` for all mutating operations.
     """
 
     def __init__(self, db: Database) -> None:
-        super().__init__()
         self._db = db
 
-    def _lock_head_pg(self, cur: Any, scope: Scope, expected_config_revision: int | None) -> tuple[int, int]:
+    def _set_owner_rls(self, cur: Any, scope: Scope) -> None:
         cur.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (scope.user_id,))
+
+    def _ensure_and_lock_head(
+        self,
+        cur: Any,
+        scope: Scope,
+        expected_config_revision: int | None = None,
+    ) -> dict[str, Any]:
+        self._set_owner_rls(cur, scope)
         cur.execute(
             """
             INSERT INTO agent.ui_workspace_config_head (tenant_id, owner_user_id, workspace_id)
@@ -1696,7 +2076,7 @@ class PostgresUiCustomizationV2Store(InMemoryUiCustomizationV2Store):
         )
         cur.execute(
             """
-            SELECT config_revision, revocation_epoch
+            SELECT config_revision, revocation_epoch, active_snapshot_id, lkg_snapshot_id, host_policy_version
             FROM agent.ui_workspace_config_head
             WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
             FOR UPDATE
@@ -1704,17 +2084,455 @@ class PostgresUiCustomizationV2Store(InMemoryUiCustomizationV2Store):
             (scope.tenant_id, scope.user_id, scope.workspace_id),
         )
         row = cur.fetchone()
-        if row is not None:
-            cur_rev = int(row["config_revision"])
-            cur_epoch = int(row["revocation_epoch"])
-            if expected_config_revision is not None and expected_config_revision != cur_rev:
-                raise UiCustomizationV2Error(
-                    "CONFIG_REVISION_CONFLICT",
-                    409,
-                    {"expectedConfigRevision": expected_config_revision, "currentConfigRevision": cur_rev},
+        if row is None:
+            raise UiCustomizationV2Error("WORKSPACE_NOT_FOUND", 404)
+        cur_rev = int(row["config_revision"])
+        if expected_config_revision is not None and expected_config_revision != cur_rev:
+            raise UiCustomizationV2Error(
+                "CONFIG_REVISION_CONFLICT",
+                409,
+                {"expectedConfigRevision": expected_config_revision, "currentConfigRevision": cur_rev},
+            )
+        return {
+            "config_revision": cur_rev,
+            "revocation_epoch": int(row["revocation_epoch"]),
+            "active_snapshot_id": str(row["active_snapshot_id"]) if row["active_snapshot_id"] else None,
+            "lkg_snapshot_id": str(row["lkg_snapshot_id"]) if row["lkg_snapshot_id"] else None,
+            "host_policy_version": str(row["host_policy_version"]),
+        }
+
+    def _row_to_release(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        manifest = row["artifact_json"] if isinstance(row["artifact_json"], dict) else {}
+        req_caps = list(row["requested_capabilities_json"] or [])
+        app_caps = list(row["approved_capabilities_json"] or [])
+        return {
+            "releaseId": str(row["id"]),
+            "extensionId": str(row["extension_id"]),
+            "version": str(row["version"]),
+            "packageKind": str(row["package_kind"]),
+            "status": _PG_TO_V2_STATUS.get(str(row["status"]), str(row["status"])),
+            "artifactSha256": str(row["artifact_sha256"] or ""),
+            "manifest": copy.deepcopy(manifest),
+            "permissions": req_caps,
+            "approvedCapabilities": app_caps,
+            "installSource": "studio",
+            "events": None,
+            "createdAt": _iso(row["created_at"]),
+            "approvedAt": _iso(row["approved_at"]),
+            "revokedAt": _iso(row["revoked_at"]),
+        }
+
+    def _row_to_installation(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "extensionId": str(row["extension_id"]),
+            "activeReleaseId": str(row["active_release_id"]) if row["active_release_id"] else None,
+            "lkgReleaseId": str(row["lkg_release_id"]) if row["lkg_release_id"] else None,
+            "previousReleaseId": str(row["previous_release_id"]) if row["previous_release_id"] else None,
+            "packageKind": str(row["package_kind"]),
+            "enabled": bool(row["enabled"]),
+            "quarantined": bool(row["quarantined"]),
+            "quarantineReason": row["quarantine_reason"],
+            "crashCount": int(row["crash_count"]),
+            "userSettings": copy.deepcopy(row["user_settings_json"] or {}),
+            "installSource": str(row["install_source"]),
+            "revision": int(row["revision"]),
+        }
+
+    def _row_to_snapshot(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "parentRevision": int(row["parent_revision"]),
+            "configRevision": int(row["config_revision"]),
+            "snapshotSha256": str(row["snapshot_sha256"]),
+            "themeReleaseId": str(row["theme_release_id"]) if row["theme_release_id"] else None,
+            "themeSha256": str(row["theme_sha256"]) if row["theme_sha256"] else None,
+            "activeReleases": copy.deepcopy(row["active_releases_json"] or []),
+            "compositionPlan": copy.deepcopy(row["composition_plan_json"] or {}),
+            "diagnostics": copy.deepcopy(row["diagnostics_json"] or []),
+            "hostPolicyVersion": str(row["host_policy_version"]),
+            "revocationEpoch": int(row["revocation_epoch"]),
+            "status": str(row["status"]),
+            "isLkg": bool(row["is_lkg"]),
+            "createdAt": _iso(row["created_at"]),
+            "activatedAt": _iso(row["activated_at"]),
+        }
+
+    def _fetch_snapshot(self, cur: Any, scope: Scope, snap_id: str | None) -> dict[str, Any] | None:
+        if not snap_id:
+            return None
+        cur.execute(
+            """
+            SELECT id, parent_revision, config_revision, snapshot_sha256, theme_release_id, theme_sha256,
+                   active_releases_json, composition_plan_json, diagnostics_json, host_policy_version,
+                   revocation_epoch, status, is_lkg, created_at, activated_at
+            FROM agent.ui_config_snapshots
+            WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+            """,
+            (scope.tenant_id, scope.user_id, scope.workspace_id, snap_id),
+        )
+        row = cur.fetchone()
+        return self._row_to_snapshot(row) if row is not None else None
+
+    def _fetch_active_releases_pg(self, cur: Any, scope: Scope) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        cur.execute(
+            """
+            SELECT r.id, r.extension_id, r.version, r.package_kind, r.status, r.artifact_json,
+                   r.artifact_sha256, r.requested_capabilities_json, r.approved_capabilities_json,
+                   r.created_at, r.approved_at, r.revoked_at, i.install_source
+            FROM agent.ui_extension_installations i
+            JOIN agent.ui_customization_releases r
+              ON r.id = i.active_release_id
+             AND r.tenant_id = i.tenant_id
+             AND r.owner_user_id = i.owner_user_id
+             AND r.workspace_id = i.workspace_id
+            WHERE i.tenant_id = %s AND i.owner_user_id = %s AND i.workspace_id = %s
+              AND i.enabled = true AND i.quarantined = false AND i.active_release_id IS NOT NULL
+              AND r.status <> 'REVOKED'
+            ORDER BY i.extension_id
+            """,
+            (scope.tenant_id, scope.user_id, scope.workspace_id),
+        )
+        ext_releases: list[dict[str, Any]] = []
+        active_theme: dict[str, Any] | None = None
+        for row in cur.fetchall():
+            rel = self._row_to_release(row)
+            rel["installSource"] = str(row["install_source"])
+            if rel["packageKind"] == "client-theme":
+                active_theme = rel
+            else:
+                ext_releases.append(rel)
+        return ext_releases, active_theme
+
+    def _fetch_active_dep_edges_pg(self, cur: Any, scope: Scope) -> list[tuple[str, str, bool]]:
+        """P1-4: Compute reverse-dependency edges strictly from currently ACTIVE installations."""
+        cur.execute(
+            """
+            SELECT i.extension_id, d.depends_on_extension_id, d.optional
+            FROM agent.ui_extension_installations i
+            JOIN agent.ui_release_dependencies d
+              ON d.release_id = i.active_release_id
+             AND d.tenant_id = i.tenant_id
+             AND d.owner_user_id = i.owner_user_id
+             AND d.workspace_id = i.workspace_id
+            WHERE i.tenant_id = %s AND i.owner_user_id = %s AND i.workspace_id = %s
+              AND i.enabled = true AND i.quarantined = false AND i.active_release_id IS NOT NULL
+            """,
+            (scope.tenant_id, scope.user_id, scope.workspace_id),
+        )
+        return [(str(r["extension_id"]), str(r["depends_on_extension_id"]), bool(r["optional"])) for r in cur.fetchall()]
+
+    def _commit_snapshot_pg(
+        self,
+        cur: Any,
+        scope: Scope,
+        head: dict[str, Any],
+        plan: dict[str, Any],
+        *,
+        theme_release_id: str | None,
+        status: str = "ACTIVE",
+        is_lkg: bool = False,
+    ) -> dict[str, Any]:
+        parent_rev = head["config_revision"]
+        new_rev = parent_rev + 1
+        snap_id = uuid7()
+        cur.execute(
+            """
+            INSERT INTO agent.ui_config_snapshots (
+              id, tenant_id, owner_user_id, workspace_id, parent_revision, config_revision,
+              snapshot_sha256, theme_release_id, theme_sha256, active_releases_json,
+              composition_plan_json, diagnostics_json, host_policy_version, revocation_epoch,
+              status, is_lkg, activated_at
+            )
+            VALUES (
+              %s, %s, %s, %s, %s, %s,
+              %s, %s, %s, %s::jsonb,
+              %s::jsonb, %s::jsonb, %s, %s,
+              %s, %s, now()
+            )
+            RETURNING id, parent_revision, config_revision, snapshot_sha256, theme_release_id, theme_sha256,
+                      active_releases_json, composition_plan_json, diagnostics_json, host_policy_version,
+                      revocation_epoch, status, is_lkg, created_at, activated_at
+            """,
+            (
+                snap_id,
+                scope.tenant_id,
+                scope.user_id,
+                scope.workspace_id,
+                parent_rev,
+                new_rev,
+                plan["snapshotSha256"],
+                theme_release_id,
+                plan["themeSha256"],
+                json.dumps(plan["activeReleases"]),
+                json.dumps(plan["slots"]),
+                json.dumps(plan["diagnostics"]),
+                head["host_policy_version"],
+                head["revocation_epoch"],
+                status,
+                is_lkg,
+            ),
+        )
+        snap = self._row_to_snapshot(cur.fetchone())
+        head["config_revision"] = new_rev
+        head["active_snapshot_id"] = snap_id
+        if is_lkg:
+            head["lkg_snapshot_id"] = snap_id
+        cur.execute(
+            """
+            UPDATE agent.ui_workspace_config_head
+            SET config_revision = %s,
+                revocation_epoch = %s,
+                active_snapshot_id = %s,
+                lkg_snapshot_id = %s,
+                updated_at = now()
+            WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+            """,
+            (
+                new_rev,
+                head["revocation_epoch"],
+                snap_id,
+                head["lkg_snapshot_id"],
+                scope.tenant_id,
+                scope.user_id,
+                scope.workspace_id,
+            ),
+        )
+        return snap
+
+    def get_state(self, scope: Scope) -> dict[str, Any]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT config_revision, revocation_epoch, active_snapshot_id, lkg_snapshot_id, host_policy_version
+                FROM agent.ui_workspace_config_head
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cfg_rev, rev_epoch, active_sid, lkg_sid, host_ver = 1, 1, None, None, "2.0"
+            else:
+                cfg_rev = int(row["config_revision"])
+                rev_epoch = int(row["revocation_epoch"])
+                active_sid = str(row["active_snapshot_id"]) if row["active_snapshot_id"] else None
+                lkg_sid = str(row["lkg_snapshot_id"]) if row["lkg_snapshot_id"] else None
+                host_ver = str(row["host_policy_version"])
+            active_snap = self._fetch_snapshot(cur, scope, active_sid)
+            lkg_snap = self._fetch_snapshot(cur, scope, lkg_sid)
+            cur.execute(
+                """
+                SELECT extension_id, active_release_id, lkg_release_id, previous_release_id,
+                       package_kind, enabled, quarantined, quarantine_reason, crash_count,
+                       user_settings_json, install_source, revision
+                FROM agent.ui_extension_installations
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                ORDER BY extension_id
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            installations = [self._row_to_installation(r) for r in cur.fetchall()]
+            return {
+                "schemaVersion": 2,
+                "configRevision": cfg_rev,
+                "revocationEpoch": rev_epoch,
+                "hostPolicyVersion": host_ver,
+                "activeSnapshotId": active_sid,
+                "lkgSnapshotId": lkg_sid,
+                "activeSnapshot": active_snap,
+                "lkgSnapshot": lkg_snap,
+                "installations": installations,
+                "policy": {
+                    "wasmEnabled": False,
+                    "softActiveExtensionsCap": SOFT_ACTIVE_EXTENSIONS_CAP,
+                    "hardActiveExtensionsCap": HARD_ACTIVE_EXTENSIONS_CAP,
+                },
+            }
+
+    def list_releases(self, scope: Scope, *, extension_id: str | None = None) -> list[dict[str, Any]]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            if extension_id is not None:
+                cur.execute(
+                    """
+                    SELECT id, extension_id, version, package_kind, status, artifact_json,
+                           artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                           created_at, approved_at, revoked_at
+                    FROM agent.ui_customization_releases
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id),
                 )
-            return cur_rev, cur_epoch
-        return 1, 1
+            else:
+                cur.execute(
+                    """
+                    SELECT id, extension_id, version, package_kind, status, artifact_json,
+                           artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                           created_at, approved_at, revoked_at
+                    FROM agent.ui_customization_releases
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id),
+                )
+            return [self._row_to_release(r) for r in cur.fetchall()]
+
+    def get_release(self, scope: Scope, release_id: str) -> dict[str, Any]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT id, extension_id, version, package_kind, status, artifact_json,
+                       artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                       created_at, approved_at, revoked_at
+                FROM agent.ui_customization_releases
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            return self._row_to_release(row)
+
+    def create_release(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        version: str,
+        package_kind: str,
+        manifest: dict[str, Any],
+        install_source: str = "studio",
+        events: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _validate_release_inputs(extension_id, version, package_kind, manifest)
+        artifact_sha = canonical_sha256(manifest)
+        rel_id = uuid7()
+        title = str(manifest.get("displayName") or extension_id).strip()[:256] or extension_id
+        perms = list(manifest.get("permissions", []))
+
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                INSERT INTO agent.ui_customization_releases (
+                  id, tenant_id, owner_user_id, workspace_id, package_kind, extension_id,
+                  version, title, status, artifact_json, artifact_sha256,
+                  requested_capabilities_json, approved_capabilities_json
+                )
+                VALUES (
+                  %s, %s, %s, %s, %s, %s,
+                  %s, %s, 'PREVIEW_READY', %s::jsonb, %s,
+                  %s::jsonb, '[]'::jsonb
+                )
+                RETURNING id, extension_id, version, package_kind, status, artifact_json,
+                          artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                          created_at, approved_at, revoked_at
+                """,
+                (
+                    rel_id,
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    package_kind,
+                    extension_id,
+                    version,
+                    title,
+                    json.dumps(manifest),
+                    artifact_sha,
+                    json.dumps(perms),
+                ),
+            )
+            rel = self._row_to_release(cur.fetchone())
+            rel["installSource"] = install_source
+            rel["events"] = copy.deepcopy(events) if events else None
+
+            deps = manifest.get("dependencies", {})
+            if isinstance(deps, Mapping):
+                for dep_ext, req_spec in deps.items():
+                    req_range = req_spec.get("range", "*") if isinstance(req_spec, Mapping) else str(req_spec)
+                    opt = bool(req_spec.get("optional", False)) if isinstance(req_spec, Mapping) else False
+                    cur.execute(
+                        """
+                        INSERT INTO agent.ui_release_dependencies (
+                          tenant_id, owner_user_id, workspace_id, release_id,
+                          depends_on_extension_id, version_range, optional
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (tenant_id, owner_user_id, workspace_id, release_id, depends_on_extension_id)
+                        DO UPDATE SET version_range = EXCLUDED.version_range, optional = EXCLUDED.optional
+                        """,
+                        (scope.tenant_id, scope.user_id, scope.workspace_id, rel_id, str(dep_ext), str(req_range), opt),
+                    )
+            return rel
+
+    def approve_release(
+        self,
+        scope: Scope,
+        *,
+        release_id: str,
+        expected_artifact_sha256: str,
+        approved_capabilities: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if approved_capabilities is None or not isinstance(approved_capabilities, list):
+            raise UiCustomizationV2Error("APPROVED_CAPABILITIES_REQUIRED", 422)
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT id, extension_id, version, package_kind, status, artifact_json,
+                       artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                       created_at, approved_at, revoked_at
+                FROM agent.ui_customization_releases
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                FOR UPDATE
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            rel = self._row_to_release(row)
+            if rel["status"] == "REVOKED":
+                raise UiCustomizationV2Error("RELEASE_REVOKED", 410)
+            if rel["status"] != "PENDING_APPROVAL":
+                raise UiCustomizationV2Error(
+                    "INVALID_RELEASE_STATE",
+                    409,
+                    {"status": rel["status"], "requiredStatus": "PENDING_APPROVAL"},
+                )
+            req_caps = set(rel.get("permissions", []))
+            if set(approved_capabilities) != req_caps:
+                raise UiCustomizationV2Error(
+                    "CAPABILITY_APPROVAL_MISMATCH",
+                    409,
+                    {"requested": sorted(req_caps), "approved": sorted(set(approved_capabilities))},
+                )
+            recomputed = canonical_sha256(rel["manifest"])
+            if recomputed != rel["artifactSha256"] or recomputed != expected_artifact_sha256:
+                raise UiCustomizationV2Error(
+                    "ARTIFACT_DIGEST_MISMATCH",
+                    409,
+                    {"expected": expected_artifact_sha256, "actual": recomputed},
+                )
+            cur.execute(
+                """
+                UPDATE agent.ui_customization_releases
+                SET status = 'USER_APPROVED',
+                    approved_capabilities_json = %s::jsonb,
+                    approved_at = now(),
+                    updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                RETURNING id, extension_id, version, package_kind, status, artifact_json,
+                          artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                          created_at, approved_at, revoked_at
+                """,
+                (json.dumps(sorted(req_caps)), scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+            )
+            return self._row_to_release(cur.fetchone())
 
     def activate_release(
         self,
@@ -1723,28 +2541,383 @@ class PostgresUiCustomizationV2Store(InMemoryUiCustomizationV2Store):
         release_id: str,
         expected_artifact_sha256: str,
         expected_config_revision: int | None = None,
+        expected_revocation_epoch: int | None = None,
+        expected_snapshot_sha256: str | None = None,
         exclusive_owners: Mapping[str, str] | None = None,
         platform: str = "desktop_egui",
     ) -> dict[str, Any]:
-        with self._db.tx(tenant=scope.tenant_id) as cur:
-            self._lock_head_pg(cur, scope, expected_config_revision)
-            res = super().activate_release(
-                scope,
-                release_id=release_id,
-                expected_artifact_sha256=expected_artifact_sha256,
-                expected_config_revision=expected_config_revision,
-                exclusive_owners=exclusive_owners,
-                platform=platform,
+        if expected_config_revision is None or type(expected_config_revision) is not int:
+            raise UiCustomizationV2Error("EXPECTED_CONFIG_REVISION_REQUIRED", 422)
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope, expected_config_revision)
+            if expected_revocation_epoch is not None and expected_revocation_epoch != head["revocation_epoch"]:
+                raise UiCustomizationV2Error(
+                    "REVOCATION_EPOCH_CONFLICT",
+                    409,
+                    {"expectedRevocationEpoch": expected_revocation_epoch, "currentRevocationEpoch": head["revocation_epoch"]},
+                )
+            if expected_snapshot_sha256 is not None:
+                cur_snap = self._fetch_snapshot(cur, scope, head["active_snapshot_id"])
+                cur_sha = cur_snap["snapshotSha256"] if cur_snap else None
+                if cur_sha != expected_snapshot_sha256:
+                    raise UiCustomizationV2Error(
+                        "SNAPSHOT_DIGEST_CONFLICT",
+                        409,
+                        {"expectedSnapshotSha256": expected_snapshot_sha256, "currentSnapshotSha256": cur_sha},
+                    )
+
+            cur.execute(
+                """
+                SELECT id, extension_id, version, package_kind, status, artifact_json,
+                       artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                       created_at, approved_at, revoked_at
+                FROM agent.ui_customization_releases
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
             )
+            row = cur.fetchone()
+            if row is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            rel = self._row_to_release(row)
+            if rel["status"] == "REVOKED":
+                raise UiCustomizationV2Error("RELEASE_REVOKED", 410)
+            if rel["status"] != "APPROVED" and rel["status"] != "ACTIVE":
+                raise UiCustomizationV2Error("APPROVAL_REQUIRED", 409)
+            recomputed = canonical_sha256(rel["manifest"])
+            if recomputed != rel["artifactSha256"] or recomputed != expected_artifact_sha256:
+                raise UiCustomizationV2Error(
+                    "ARTIFACT_DIGEST_MISMATCH",
+                    409,
+                    {"expected": expected_artifact_sha256, "actual": recomputed},
+                )
+
+            ext_id = rel["extensionId"]
+            pkg_kind = rel["packageKind"]
+            candidate_exts, candidate_theme = self._fetch_active_releases_pg(cur, scope)
+            if pkg_kind == "client-theme":
+                candidate_theme = rel
+            else:
+                candidate_exts = [r for r in candidate_exts if r["extensionId"] != ext_id] + [rel]
+
+            plan = compose_configuration(
+                candidate_exts,
+                theme=candidate_theme,
+                platform=platform,
+                exclusive_owners=exclusive_owners,
+                host_policy_version=head["host_policy_version"],
+            )
+            if not plan["canActivate"]:
+                code = "USER_DECISION_REQUIRED" if plan["status"] == DiagnosticSeverity.USER_DECISION.value else "COMPOSITION_BLOCKED"
+                raise UiCustomizationV2Error(code, 409, {"plan": plan})
+
+            if pkg_kind == "client-theme":
+                cur.execute(
+                    """
+                    UPDATE agent.ui_extension_installations
+                    SET enabled = false,
+                        previous_release_id = active_release_id,
+                        active_release_id = NULL,
+                        revision = revision + 1,
+                        updated_at = now()
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                      AND package_kind = 'client-theme' AND extension_id <> %s
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, ext_id),
+                )
+
+            cur.execute(
+                """
+                INSERT INTO agent.ui_extension_installations (
+                  tenant_id, owner_user_id, workspace_id, extension_id,
+                  active_release_id, package_kind, enabled, quarantined, quarantine_reason,
+                  install_source, revision
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, true, false, NULL, 'studio', 1)
+                ON CONFLICT (tenant_id, owner_user_id, workspace_id, extension_id)
+                DO UPDATE SET
+                  previous_release_id = agent.ui_extension_installations.active_release_id,
+                  active_release_id = EXCLUDED.active_release_id,
+                  enabled = true,
+                  quarantined = false,
+                  quarantine_reason = NULL,
+                  revision = agent.ui_extension_installations.revision + 1,
+                  updated_at = now()
+                RETURNING extension_id, active_release_id, lkg_release_id, previous_release_id,
+                          package_kind, enabled, quarantined, quarantine_reason, crash_count,
+                          user_settings_json, install_source, revision
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, ext_id, release_id, pkg_kind),
+            )
+            inst = self._row_to_installation(cur.fetchone())
+
+            cur.execute(
+                """
+                UPDATE agent.ui_customization_releases
+                SET status = 'ACTIVE', activated_at = now(), updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+            )
+
+            theme_rel_id = candidate_theme["releaseId"] if candidate_theme else None
+            snap = self._commit_snapshot_pg(cur, scope, head, plan, theme_release_id=theme_rel_id)
+            return {
+                "configRevision": head["config_revision"],
+                "revocationEpoch": head["revocation_epoch"],
+                "snapshot": snap,
+                "installation": inst,
+                "plan": plan,
+            }
+
+    def promote_lkg(self, scope: Scope, *, expected_config_revision: int | None = None) -> dict[str, Any]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope, expected_config_revision)
+            if not head["active_snapshot_id"]:
+                raise UiCustomizationV2Error("NO_ACTIVE_SNAPSHOT", 409)
+            cur.execute(
+                """
+                UPDATE agent.ui_config_snapshots
+                SET is_lkg = true, status = 'LKG'
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                RETURNING id, parent_revision, config_revision, snapshot_sha256, theme_release_id, theme_sha256,
+                          active_releases_json, composition_plan_json, diagnostics_json, host_policy_version,
+                          revocation_epoch, status, is_lkg, created_at, activated_at
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, head["active_snapshot_id"]),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise UiCustomizationV2Error("NO_ACTIVE_SNAPSHOT", 409)
+            snap = self._row_to_snapshot(row)
             cur.execute(
                 """
                 UPDATE agent.ui_workspace_config_head
-                SET config_revision = %s, active_snapshot_id = %s, updated_at = now()
+                SET lkg_snapshot_id = %s, updated_at = now()
                 WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
                 """,
-                (res["configRevision"], res["snapshot"]["id"], scope.tenant_id, scope.user_id, scope.workspace_id),
+                (snap["id"], scope.tenant_id, scope.user_id, scope.workspace_id),
             )
-            return res
+            cur.execute(
+                """
+                UPDATE agent.ui_extension_installations
+                SET lkg_release_id = active_release_id, updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND enabled = true AND active_release_id IS NOT NULL
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            return {"lkgSnapshotId": snap["id"], "configRevision": head["config_revision"], "snapshot": snap}
+
+    def disable_extension(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        expected_config_revision: int | None = None,
+    ) -> dict[str, Any]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope, expected_config_revision)
+            cur.execute(
+                """
+                SELECT extension_id FROM agent.ui_extension_installations
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id),
+            )
+            if cur.fetchone() is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            edges = self._fetch_active_dep_edges_pg(cur, scope)
+            cascade = compute_cascade_dependents(extension_id, edges)
+            to_disable = [extension_id, *cascade]
+            cur.execute(
+                """
+                UPDATE agent.ui_extension_installations
+                SET enabled = false, revision = revision + 1, updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND extension_id = ANY(%s)
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, to_disable),
+            )
+            active_exts, active_theme = self._fetch_active_releases_pg(cur, scope)
+            plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=head["host_policy_version"])
+            snap = self._commit_snapshot_pg(
+                cur,
+                scope,
+                head,
+                plan,
+                theme_release_id=active_theme["releaseId"] if active_theme else None,
+            )
+            return {
+                "configRevision": head["config_revision"],
+                "disabled": extension_id,
+                "cascadeDisabled": cascade,
+                "snapshot": snap,
+            }
+
+    def quarantine_extension(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        reason: str,
+        expected_config_revision: int | None = None,
+    ) -> dict[str, Any]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope, expected_config_revision)
+            cur.execute(
+                """
+                SELECT extension_id FROM agent.ui_extension_installations
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id),
+            )
+            if cur.fetchone() is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            edges = self._fetch_active_dep_edges_pg(cur, scope)
+            cascade = compute_cascade_dependents(extension_id, edges)
+            cur.execute(
+                """
+                UPDATE agent.ui_extension_installations
+                SET enabled = false,
+                    quarantined = true,
+                    quarantine_reason = %s,
+                    crash_count = crash_count + 1,
+                    revision = revision + 1,
+                    updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                """,
+                (reason[:1000], scope.tenant_id, scope.user_id, scope.workspace_id, extension_id),
+            )
+            if cascade:
+                cur.execute(
+                    """
+                    UPDATE agent.ui_extension_installations
+                    SET enabled = false, revision = revision + 1, updated_at = now()
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                      AND extension_id = ANY(%s)
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, cascade),
+                )
+            active_exts, active_theme = self._fetch_active_releases_pg(cur, scope)
+            plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=head["host_policy_version"])
+            snap = self._commit_snapshot_pg(
+                cur,
+                scope,
+                head,
+                plan,
+                theme_release_id=active_theme["releaseId"] if active_theme else None,
+            )
+            return {
+                "configRevision": head["config_revision"],
+                "quarantined": extension_id,
+                "cascadeDisabled": cascade,
+                "snapshot": snap,
+            }
+
+    def rollback(
+        self,
+        scope: Scope,
+        *,
+        confirm_reauth: bool,
+        target_revision: int | None = None,
+        expected_config_revision: int | None = None,
+    ) -> dict[str, Any]:
+        if not confirm_reauth:
+            raise UiCustomizationV2Error("REAUTH_REQUIRED", 403)
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope, expected_config_revision)
+            target_snap: dict[str, Any] | None = None
+            if target_revision is not None:
+                cur.execute(
+                    """
+                    SELECT id, parent_revision, config_revision, snapshot_sha256, theme_release_id, theme_sha256,
+                           active_releases_json, composition_plan_json, diagnostics_json, host_policy_version,
+                           revocation_epoch, status, is_lkg, created_at, activated_at
+                    FROM agent.ui_config_snapshots
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND config_revision = %s
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, target_revision),
+                )
+                row = cur.fetchone()
+                target_snap = self._row_to_snapshot(row) if row is not None else None
+            elif head["lkg_snapshot_id"]:
+                target_snap = self._fetch_snapshot(cur, scope, head["lkg_snapshot_id"])
+
+            if target_snap is None:
+                raise UiCustomizationV2Error("ROLLBACK_TARGET_NOT_FOUND", 404)
+
+            restored_exts: list[dict[str, Any]] = []
+            for ref in target_snap["activeReleases"]:
+                cur.execute(
+                    """
+                    SELECT id, extension_id, version, package_kind, status, artifact_json,
+                           artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                           created_at, approved_at, revoked_at
+                    FROM agent.ui_customization_releases
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, ref["releaseId"]),
+                )
+                rrow = cur.fetchone()
+                if rrow is None or str(rrow["status"]) == "REVOKED":
+                    raise UiCustomizationV2Error("ROLLBACK_CONTAINS_REVOKED_RELEASE", 410, {"releaseId": ref["releaseId"]})
+                restored_exts.append(self._row_to_release(rrow))
+
+            restored_theme: dict[str, Any] | None = None
+            if target_snap.get("themeReleaseId"):
+                cur.execute(
+                    """
+                    SELECT id, extension_id, version, package_kind, status, artifact_json,
+                           artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                           created_at, approved_at, revoked_at
+                    FROM agent.ui_customization_releases
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, target_snap["themeReleaseId"]),
+                )
+                trow = cur.fetchone()
+                if trow is None or str(trow["status"]) == "REVOKED":
+                    raise UiCustomizationV2Error("ROLLBACK_CONTAINS_REVOKED_RELEASE", 410)
+                restored_theme = self._row_to_release(trow)
+
+            active_map = {r["extensionId"]: r["releaseId"] for r in restored_exts}
+            if restored_theme:
+                active_map[restored_theme["extensionId"]] = restored_theme["releaseId"]
+
+            cur.execute(
+                """
+                UPDATE agent.ui_extension_installations
+                SET enabled = false, revision = revision + 1, updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id),
+            )
+            for ext_id, rel_id in active_map.items():
+                cur.execute(
+                    """
+                    UPDATE agent.ui_extension_installations
+                    SET enabled = true, active_release_id = %s, quarantined = false, updated_at = now()
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                    """,
+                    (rel_id, scope.tenant_id, scope.user_id, scope.workspace_id, ext_id),
+                )
+
+            plan = compose_configuration(restored_exts, theme=restored_theme, host_policy_version=head["host_policy_version"])
+            snap = self._commit_snapshot_pg(
+                cur,
+                scope,
+                head,
+                plan,
+                theme_release_id=restored_theme["releaseId"] if restored_theme else None,
+                status="ACTIVE",
+            )
+            return {
+                "configRevision": head["config_revision"],
+                "revocationEpoch": head["revocation_epoch"],
+                "rolledBackToRevision": target_snap["configRevision"],
+                "snapshot": snap,
+            }
 
     def revoke_release(
         self,
@@ -1754,42 +2927,543 @@ class PostgresUiCustomizationV2Store(InMemoryUiCustomizationV2Store):
         reason: str,
         expected_config_revision: int | None = None,
     ) -> dict[str, Any]:
-        with self._db.tx(tenant=scope.tenant_id) as cur:
-            self._lock_head_pg(cur, scope, expected_config_revision)
-            res = super().revoke_release(
-                scope,
-                release_id=release_id,
-                reason=reason,
-                expected_config_revision=expected_config_revision,
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope, expected_config_revision)
+            cur.execute(
+                """
+                SELECT id, extension_id, status
+                FROM agent.ui_customization_releases
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                FOR UPDATE
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            ext_id = str(row["extension_id"])
+            edges = self._fetch_active_dep_edges_pg(cur, scope)
+            cascade = compute_cascade_dependents(ext_id, edges)
+
+            head["revocation_epoch"] += 1
+            cur.execute(
+                """
+                UPDATE agent.ui_customization_releases
+                SET status = 'REVOKED',
+                    revoked_at = now(),
+                    quarantine_reason = %s,
+                    revocation_epoch = %s,
+                    updated_at = now()
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (reason[:500], head["revocation_epoch"], scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
             )
             cur.execute(
                 """
-                UPDATE agent.ui_workspace_config_head
-                SET config_revision = %s, revocation_epoch = %s, active_snapshot_id = %s, updated_at = now()
+                UPDATE agent.ui_extension_installations
+                SET enabled = false, active_release_id = NULL, revision = revision + 1, updated_at = now()
                 WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND extension_id = %s AND active_release_id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, ext_id, release_id),
+            )
+            if cascade:
+                cur.execute(
+                    """
+                    UPDATE agent.ui_extension_installations
+                    SET enabled = false, revision = revision + 1, updated_at = now()
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                      AND extension_id = ANY(%s)
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, cascade),
+                )
+
+            active_exts, active_theme = self._fetch_active_releases_pg(cur, scope)
+            plan = compose_configuration(active_exts, theme=active_theme, host_policy_version=head["host_policy_version"])
+            snap = self._commit_snapshot_pg(
+                cur,
+                scope,
+                head,
+                plan,
+                theme_release_id=active_theme["releaseId"] if active_theme else None,
+            )
+            return {
+                "revokedReleaseId": release_id,
+                "extensionId": ext_id,
+                "revocationEpoch": head["revocation_epoch"],
+                "configRevision": head["config_revision"],
+                "cascadeDisabled": cascade,
+                "snapshot": snap,
+            }
+
+    def export_release(self, scope: Scope, *, release_id: str) -> dict[str, Any]:
+        rel = self.get_release(scope, release_id)
+        return {
+            "schemaVersion": 2,
+            "extensionId": rel["extensionId"],
+            "version": rel["version"],
+            "packageKind": rel["packageKind"],
+            "artifactSha256": rel["artifactSha256"],
+            "manifest": copy.deepcopy(rel["manifest"]),
+        }
+
+    def import_release(self, scope: Scope, *, bundle: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(bundle, Mapping) or bundle.get("schemaVersion") != 2:
+            raise UiCustomizationV2Error("INVALID_IMPORT_BUNDLE", 422)
+        manifest = bundle.get("manifest")
+        if not isinstance(manifest, dict):
+            raise UiCustomizationV2Error("INVALID_IMPORT_BUNDLE", 422)
+        expected_sha = bundle.get("artifactSha256")
+        if not isinstance(expected_sha, str) or not expected_sha.strip():
+            raise UiCustomizationV2Error("ARTIFACT_DIGEST_REQUIRED", 422)
+        if canonical_sha256(manifest) != expected_sha:
+            raise UiCustomizationV2Error("ARTIFACT_DIGEST_MISMATCH", 409)
+        return self.create_release(
+            scope,
+            extension_id=str(bundle.get("extensionId") or manifest.get("extensionId", "")),
+            version=str(bundle.get("version") or manifest.get("version", "")),
+            package_kind=str(bundle.get("packageKind", "client-ui")),
+            manifest=manifest,
+            install_source="import",
+        )
+
+    def sync_device(
+        self,
+        scope: Scope,
+        *,
+        device_id: str,
+        platform: str,
+        applied_config_revision: int = 0,
+        applied_revocation_epoch: int = 0,
+        safe_mode_active: bool = False,
+        device_overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if platform not in ("windows", "web", "android", "ios"):
+            raise UiCustomizationV2Error("INVALID_PLATFORM", 422)
+        clean_overrides = _validate_device_overrides(device_overrides)
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            head = self._ensure_and_lock_head(cur, scope)
+            cur.execute(
+                """
+                INSERT INTO agent.ui_device_sync_state (
+                  tenant_id, owner_user_id, workspace_id, device_id, platform,
+                  applied_snapshot_id, applied_config_revision, applied_revocation_epoch,
+                  safe_mode_active, device_overrides_json, last_synced_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now(), now())
+                ON CONFLICT (tenant_id, owner_user_id, workspace_id, device_id)
+                DO UPDATE SET
+                  platform = EXCLUDED.platform,
+                  applied_snapshot_id = EXCLUDED.applied_snapshot_id,
+                  applied_config_revision = EXCLUDED.applied_config_revision,
+                  applied_revocation_epoch = EXCLUDED.applied_revocation_epoch,
+                  safe_mode_active = EXCLUDED.safe_mode_active,
+                  device_overrides_json = EXCLUDED.device_overrides_json,
+                  last_synced_at = now(),
+                  updated_at = now()
+                RETURNING device_id, platform, applied_snapshot_id, applied_config_revision,
+                          applied_revocation_epoch, safe_mode_active, device_overrides_json, last_synced_at
                 """,
                 (
-                    res["configRevision"],
-                    res["revocationEpoch"],
-                    res["snapshot"]["id"],
                     scope.tenant_id,
                     scope.user_id,
                     scope.workspace_id,
+                    device_id,
+                    platform,
+                    head["active_snapshot_id"],
+                    applied_config_revision,
+                    applied_revocation_epoch,
+                    safe_mode_active,
+                    json.dumps(clean_overrides),
                 ),
             )
-            return res
+            drow = cur.fetchone()
+            desired_snap = self._fetch_snapshot(cur, scope, head["active_snapshot_id"])
+            rec = {
+                "deviceId": str(drow["device_id"]),
+                "platform": str(drow["platform"]),
+                "appliedSnapshotId": str(drow["applied_snapshot_id"]) if drow["applied_snapshot_id"] else None,
+                "appliedConfigRevision": int(drow["applied_config_revision"]),
+                "appliedRevocationEpoch": int(drow["applied_revocation_epoch"]),
+                "safeModeActive": bool(drow["safe_mode_active"]),
+                "deviceOverrides": copy.deepcopy(drow["device_overrides_json"] or {}),
+                "lastSyncedAt": _iso(drow["last_synced_at"]),
+            }
+            return {
+                "device": rec,
+                "desiredConfigRevision": head["config_revision"],
+                "desiredRevocationEpoch": head["revocation_epoch"],
+                "mustPurgeRevokedState": applied_revocation_epoch < head["revocation_epoch"],
+                "desiredSnapshot": desired_snap,
+            }
+
+    def kv_get(self, scope: Scope, *, extension_id: str, key: str) -> dict[str, Any] | None:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT extension_id, storage_key, value_json, revision, updated_at
+                FROM agent.ui_extension_storage
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND extension_id = %s AND storage_key = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, key),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            val = row["value_json"]
+            val_bytes = len(json.dumps(val, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            return {
+                "extensionId": str(row["extension_id"]),
+                "key": str(row["storage_key"]),
+                "value": copy.deepcopy(val),
+                "bytes": val_bytes,
+                "revision": int(row["revision"]),
+                "updatedAt": _iso(row["updated_at"]),
+            }
+
+    def kv_set(
+        self,
+        scope: Scope,
+        *,
+        extension_id: str,
+        key: str,
+        value: Any,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        val_bytes = _validate_kv_key_and_value(key, value)
+        val_json_str = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            # P1-6: lock workspace head FOR UPDATE so 32-key & 64-KiB quota enforcement is strictly transactional
+            self._ensure_and_lock_head(cur, scope)
+            cur.execute(
+                """
+                SELECT storage_key, value_json, revision
+                FROM agent.ui_extension_storage
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                FOR UPDATE
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id),
+            )
+            rows = cur.fetchall()
+            existing_by_key = {str(r["storage_key"]): r for r in rows}
+            existing = existing_by_key.get(key)
+            if expected_revision is not None:
+                cur_rev = int(existing["revision"]) if existing else 0
+                if cur_rev != expected_revision:
+                    raise UiCustomizationV2Error(
+                        "KV_REVISION_CONFLICT",
+                        409,
+                        {"expectedRevision": expected_revision, "currentRevision": cur_rev},
+                    )
+            if existing is None and len(existing_by_key) >= MAX_KV_KEYS_PER_EXT:
+                raise UiCustomizationV2Error("KV_QUOTA_EXCEEDED", 413, {"maxKeys": MAX_KV_KEYS_PER_EXT})
+            other_bytes = sum(
+                len(json.dumps(r["value_json"], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                for k, r in existing_by_key.items()
+                if k != key
+            )
+            if other_bytes + val_bytes > MAX_KV_BYTES_PER_EXT:
+                raise UiCustomizationV2Error(
+                    "KV_QUOTA_EXCEEDED",
+                    413,
+                    {"totalBytes": other_bytes + val_bytes, "maxBytes": MAX_KV_BYTES_PER_EXT},
+                )
+            new_rev = (int(existing["revision"]) + 1) if existing else 1
+            cur.execute(
+                """
+                INSERT INTO agent.ui_extension_storage (
+                  tenant_id, owner_user_id, workspace_id, extension_id, storage_key,
+                  value_json, revision, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, now())
+                ON CONFLICT (tenant_id, owner_user_id, workspace_id, extension_id, storage_key)
+                DO UPDATE SET
+                  value_json = EXCLUDED.value_json,
+                  revision = EXCLUDED.revision,
+                  updated_at = now()
+                RETURNING extension_id, storage_key, value_json, revision, updated_at
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, key, val_json_str, new_rev),
+            )
+            row = cur.fetchone()
+            return {
+                "extensionId": str(row["extension_id"]),
+                "key": str(row["storage_key"]),
+                "value": copy.deepcopy(row["value_json"]),
+                "bytes": val_bytes,
+                "revision": int(row["revision"]),
+                "updatedAt": _iso(row["updated_at"]),
+            }
+
+    def kv_delete(self, scope: Scope, *, extension_id: str, key: str) -> bool:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._ensure_and_lock_head(cur, scope)
+            cur.execute(
+                """
+                DELETE FROM agent.ui_extension_storage
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND extension_id = %s AND storage_key = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, key),
+            )
+            return cur.rowcount > 0
+
+    def kv_list(self, scope: Scope, *, extension_id: str) -> list[dict[str, Any]]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT extension_id, storage_key, value_json, revision, updated_at
+                FROM agent.ui_extension_storage
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND extension_id = %s
+                ORDER BY storage_key ASC
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id),
+            )
+            out: list[dict[str, Any]] = []
+            for row in cur.fetchall():
+                val = row["value_json"]
+                val_bytes = len(json.dumps(val, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                out.append(
+                    {
+                        "extensionId": str(row["extension_id"]),
+                        "key": str(row["storage_key"]),
+                        "value": copy.deepcopy(val),
+                        "bytes": val_bytes,
+                        "revision": int(row["revision"]),
+                        "updatedAt": _iso(row["updated_at"]),
+                    }
+                )
+            return out
+
+    def publish_marketplace_package(
+        self,
+        scope: Scope,
+        *,
+        release_id: str,
+        visibility: str = "private",
+        license_name: str = "UNLICENSED",
+    ) -> dict[str, Any]:
+        if visibility not in ("private", "workspace", "curated"):
+            raise UiCustomizationV2Error("INVALID_VISIBILITY", 422)
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT id, extension_id, version, package_kind, status, artifact_json,
+                       artifact_sha256, requested_capabilities_json, approved_capabilities_json,
+                       created_at, approved_at, revoked_at
+                FROM agent.ui_customization_releases
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, release_id),
+            )
+            rrow = cur.fetchone()
+            if rrow is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            rel = self._row_to_release(rrow)
+            if rel["status"] == "REVOKED":
+                raise UiCustomizationV2Error("RELEASE_REVOKED", 410)
+            cur.execute(
+                """
+                SELECT id FROM agent.ui_extension_marketplace_packages
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                  AND extension_id = %s AND version = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, rel["extensionId"], rel["version"]),
+            )
+            if cur.fetchone() is not None:
+                raise UiCustomizationV2Error("PACKAGE_VERSION_EXISTS", 409)
+            pkg_id = uuid7()
+            publisher = str(rel["manifest"].get("publisher", "user"))[:256] or "user"
+            cur.execute(
+                """
+                INSERT INTO agent.ui_extension_marketplace_packages (
+                  id, tenant_id, owner_user_id, workspace_id, extension_id, version,
+                  package_kind, visibility, publisher, license, manifest_json, artifact_sha256
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                RETURNING id, extension_id, version, package_kind, visibility, publisher,
+                          license, manifest_json, artifact_sha256, published_at
+                """,
+                (
+                    pkg_id,
+                    scope.tenant_id,
+                    scope.user_id,
+                    scope.workspace_id,
+                    rel["extensionId"],
+                    rel["version"],
+                    rel["packageKind"],
+                    visibility,
+                    publisher,
+                    license_name[:128],
+                    json.dumps(rel["manifest"]),
+                    rel["artifactSha256"],
+                ),
+            )
+            prow = cur.fetchone()
+            return {
+                "id": str(prow["id"]),
+                "extensionId": str(prow["extension_id"]),
+                "version": str(prow["version"]),
+                "packageKind": str(prow["package_kind"]),
+                "visibility": str(prow["visibility"]),
+                "publisher": str(prow["publisher"]),
+                "license": str(prow["license"]),
+                "artifactSha256": str(prow["artifact_sha256"]),
+                "manifest": copy.deepcopy(prow["manifest_json"] or {}),
+                "publishedAt": _iso(prow["published_at"]),
+            }
+
+    def list_marketplace_packages(self, scope: Scope, *, visibility: str | None = None) -> list[dict[str, Any]]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            if visibility is not None:
+                cur.execute(
+                    """
+                    SELECT id, extension_id, version, package_kind, visibility, publisher,
+                           license, manifest_json, artifact_sha256, published_at
+                    FROM agent.ui_extension_marketplace_packages
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND visibility = %s
+                    ORDER BY published_at DESC
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id, visibility),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, extension_id, version, package_kind, visibility, publisher,
+                           license, manifest_json, artifact_sha256, published_at
+                    FROM agent.ui_extension_marketplace_packages
+                    WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s
+                    ORDER BY published_at DESC
+                    """,
+                    (scope.tenant_id, scope.user_id, scope.workspace_id),
+                )
+            return [
+                {
+                    "id": str(r["id"]),
+                    "extensionId": str(r["extension_id"]),
+                    "version": str(r["version"]),
+                    "packageKind": str(r["package_kind"]),
+                    "visibility": str(r["visibility"]),
+                    "publisher": str(r["publisher"]),
+                    "license": str(r["license"]),
+                    "artifactSha256": str(r["artifact_sha256"]),
+                    "manifest": copy.deepcopy(r["manifest_json"] or {}),
+                    "publishedAt": _iso(r["published_at"]),
+                }
+                for r in cur.fetchall()
+            ]
+
+    def install_marketplace_package(self, scope: Scope, *, package_id: str) -> dict[str, Any]:
+        with self._db.tx(tenant=scope.tenant_id) as conn, conn.cursor() as cur:
+            self._set_owner_rls(cur, scope)
+            cur.execute(
+                """
+                SELECT extension_id, version, package_kind, manifest_json, artifact_sha256
+                FROM agent.ui_extension_marketplace_packages
+                WHERE tenant_id = %s AND owner_user_id = %s AND workspace_id = %s AND id = %s
+                """,
+                (scope.tenant_id, scope.user_id, scope.workspace_id, package_id),
+            )
+            prow = cur.fetchone()
+            if prow is None:
+                raise UiCustomizationV2Error("NOT_FOUND", 404)
+            manifest = copy.deepcopy(prow["manifest_json"] or {})
+            if canonical_sha256(manifest) != str(prow["artifact_sha256"]):
+                raise UiCustomizationV2Error("ARTIFACT_DIGEST_MISMATCH", 409)
+            ext_id = str(prow["extension_id"])
+            ver = str(prow["version"])
+            pkg_kind = str(prow["package_kind"])
+        return self.create_release(
+            scope,
+            extension_id=ext_id,
+            version=ver,
+            package_kind=pkg_kind,
+            manifest=manifest,
+            install_source="marketplace",
+        )
 
 
 # ---------------------------------------------------------------------------
-# 4. StudioV2Service (Context-Aware NL Generate & CAS Patch)
+# 4. StudioV2Service (Context-Aware NL Generate & CAS Patch + Invoker Hook)
 # ---------------------------------------------------------------------------
+
+
+def _run_invoker_sync(invoker: Any, **kwargs: Any) -> dict[str, Any] | None:
+    try:
+        res = invoker.studio_complete(**kwargs)
+        if inspect.isawaitable(res):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is None:
+                res = asyncio.run(res)
+            else:
+                return None
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_manifest_from_llm_response(resp: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(resp, Mapping):
+        return None
+    if isinstance(resp.get("manifest"), dict):
+        return copy.deepcopy(resp["manifest"])
+    text = resp.get("text") or resp.get("content")
+    if isinstance(text, str) and text.strip():
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return None
+    return None
 
 
 class StudioV2Service:
-    """Studio 2.0 NL generator and CAS patcher with secret redaction & capability-delta fencing."""
+    """Studio 2.0 NL generator and CAS patcher with secret redaction, invoker hook, & capability-delta fencing."""
+
+    def __init__(self, *, invoker: Any | None = None) -> None:
+        self._invoker = invoker
 
     def list_reference_extensions(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(m) for _, m in sorted(REFERENCE_EXTENSIONS.items())]
+
+    def _try_llm_manifest(
+        self,
+        scope: Scope,
+        *,
+        prompt: str,
+        package_kind: str,
+        extension_id: str,
+        version: str,
+    ) -> dict[str, Any] | None:
+        if self._invoker is None:
+            return None
+        raw = _run_invoker_sync(
+            self._invoker,
+            tenant_id=scope.tenant_id,
+            owner_user_id=scope.user_id,
+            workspace_id=scope.workspace_id,
+            system="Generate a valid AI Customization Platform 2.0 JSON manifest.",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        cand = _extract_manifest_from_llm_response(raw)
+        if not isinstance(cand, dict):
+            return None
+        cand.setdefault("extensionId", extension_id)
+        cand.setdefault("version", version)
+        try:
+            _validate_release_inputs(str(cand["extensionId"]), str(cand["version"]), package_kind, cand)
+            return cand
+        except UiCustomizationV2Error:
+            return None
 
     def generate_v2(
         self,
@@ -1811,6 +3485,7 @@ class StudioV2Service:
                 raise UiCustomizationV2Error("UNSAFE_GENERATION_REQUEST", 403)
 
         sanitized_prompt = redact_prompt_secrets(prompt.strip())
+        generation_mode = "deterministic_template"
 
         if extension_id and extension_id in REFERENCE_EXTENSIONS:
             manifest = copy.deepcopy(REFERENCE_EXTENSIONS[extension_id])
@@ -1823,51 +3498,63 @@ class StudioV2Service:
             ext_id = extension_id or f"studio.ext-{uuid7()[:8]}"
             if any(ext_id.lower().startswith(p) for p in RESERVED_NAMESPACE_PREFIXES):
                 raise UiCustomizationV2Error("NAMESPACE_VIOLATION", 422)
-            display_name = redact_prompt_secrets(title or sanitized_prompt[:48] or "Custom Extension")
-            caps = list(requested_capabilities) if requested_capabilities is not None else ["ui.slot.workspace_panels", "usage.summary.read"]
-            mutation = "replace" if target_slot in EXCLUSIVE_SLOT_IDS else "append"
-            manifest = {
-                "schemaVersion": 2,
-                "tier": 1,
-                "extensionId": ext_id,
-                "publisher": ext_id.split(".")[0],
-                "name": ext_id.split(".")[1] if "." in ext_id else ext_id,
-                "displayName": display_name,
-                "version": version,
-                "minHostVersion": "2.0.0",
-                "kind": "ui-extension",
-                "platforms": ["desktop_egui", "web_wasm_dom", "android", "ios"],
-                "permissions": caps,
-                "contributes": {
-                    "slots": [
-                        {
-                            "contributionId": "main-widget",
-                            "slotId": target_slot,
-                            "mutation": mutation,
-                            "title": display_name,
-                            "surface": {
-                                "schemaVersion": 2,
-                                "catalog": "aiagent.rich.v2",
-                                "surfaceId": f"surf-{ext_id.replace('.', '-')}",
-                                "revision": 1,
-                                "root": "root",
+
+            llm_manifest = self._try_llm_manifest(
+                scope,
+                prompt=sanitized_prompt,
+                package_kind=package_kind,
+                extension_id=ext_id,
+                version=version,
+            )
+            if llm_manifest is not None:
+                manifest = llm_manifest
+                generation_mode = "llm_gateway"
+            else:
+                display_name = redact_prompt_secrets(title or sanitized_prompt[:48] or "Custom Extension")
+                caps = list(requested_capabilities) if requested_capabilities is not None else ["ui.slot.workspace_panels", "usage.summary.read"]
+                mutation = "replace" if target_slot in EXCLUSIVE_SLOT_IDS else "append"
+                manifest = {
+                    "schemaVersion": 2,
+                    "tier": 1,
+                    "extensionId": ext_id,
+                    "publisher": ext_id.split(".")[0],
+                    "name": ext_id.split(".")[1] if "." in ext_id else ext_id,
+                    "displayName": display_name,
+                    "version": version,
+                    "minHostVersion": "2.0.0",
+                    "kind": "ui-extension",
+                    "platforms": ["desktop_egui", "web_wasm_dom", "android", "ios"],
+                    "permissions": caps,
+                    "contributes": {
+                        "slots": [
+                            {
+                                "contributionId": "main-widget",
+                                "slotId": target_slot,
+                                "mutation": mutation,
                                 "title": display_name,
-                                "fallbackText": display_name,
-                                "actions": [],
-                                "nodes": [
-                                    {"id": "root", "kind": "Column", "children": ["t1"]},
-                                    {"id": "t1", "kind": "Text", "props": {"text": sanitized_prompt[:200]}},
-                                ],
-                            },
-                        }
-                    ]
-                },
-                "integrity": {
-                    "catalogId": "aiagent.rich.v2",
-                    "wasmAllowed": False,
-                    "scriptAllowed": False,
-                },
-            }
+                                "surface": {
+                                    "schemaVersion": 2,
+                                    "catalog": "aiagent.rich.v2",
+                                    "surfaceId": f"surf-{ext_id.replace('.', '-')}",
+                                    "revision": 1,
+                                    "root": "root",
+                                    "title": display_name,
+                                    "fallbackText": display_name,
+                                    "actions": [],
+                                    "nodes": [
+                                        {"id": "root", "kind": "Column", "children": ["t1"]},
+                                        {"id": "t1", "kind": "Text", "props": {"text": sanitized_prompt[:200]}},
+                                    ],
+                                },
+                            }
+                        ]
+                    },
+                    "integrity": {
+                        "catalogId": "aiagent.rich.v2",
+                        "wasmAllowed": False,
+                        "scriptAllowed": False,
+                    },
+                }
 
         rel = store.create_release(
             scope,
@@ -1877,7 +3564,11 @@ class StudioV2Service:
             manifest=manifest,
             install_source="studio",
         )
-        return {"release": rel, "sanitizedPrompt": sanitized_prompt}
+        return {
+            "release": rel,
+            "sanitizedPrompt": sanitized_prompt,
+            "generationMode": generation_mode,
+        }
 
     def patch_v2(
         self,
@@ -1933,22 +3624,97 @@ class StudioV2Service:
             "capabilityDelta": added_caps,
             "requiresReapproval": True,
             "permissionEscalated": bool(added_caps),
+            "generationMode": "deterministic_template",
         }
 
 
 # ---------------------------------------------------------------------------
-# 5. CapabilityDispatcherV2 (Authoritative Execution + Threat T-11 Controls)
+# 5. CapabilityRuntimeTracker & CapabilityDispatcherV2 (P0-2 & P0-3)
 # ---------------------------------------------------------------------------
 
 
-class CapabilityDispatcherV2:
-    """Authoritative backend capability dispatcher with digest, epoch, approval, and T-11 guards."""
+class CapabilityRuntimeTracker:
+    """Bounded, thread-safe tracker for T-11 rate-limit windows & idempotency records (P0-2)."""
 
-    def __init__(self, store: UiCustomizationV2Store) -> None:
-        self._store = store
+    def __init__(self, *, max_idempotency_entries: int = 4096, max_rate_limit_keys: int = 4096) -> None:
         self._lock = threading.RLock()
-        self._idempotency_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
-        self._translate_timestamps: dict[tuple[str, str], deque[float]] = {}
+        self._max_idem = max_idempotency_entries
+        self._max_rl = max_rate_limit_keys
+        self._idempotency: OrderedDict[tuple[str, str, str, str, str], dict[str, Any]] = OrderedDict()
+        self._rate_limits: OrderedDict[tuple[str, str, str], deque[float]] = OrderedDict()
+
+    def get_idempotent(self, key: tuple[str, str, str, str, str]) -> dict[str, Any] | None:
+        with self._lock:
+            val = self._idempotency.get(key)
+            if val is None:
+                return None
+            self._idempotency.move_to_end(key)
+            return copy.deepcopy(val)
+
+    def put_idempotent(self, key: tuple[str, str, str, str, str], envelope: dict[str, Any]) -> None:
+        with self._lock:
+            self._idempotency[key] = copy.deepcopy(envelope)
+            self._idempotency.move_to_end(key)
+            while len(self._idempotency) > self._max_idem:
+                self._idempotency.popitem(last=False)
+
+    def check_and_record_rate_limit(
+        self,
+        key: tuple[str, str, str],
+        *,
+        limit_per_min: int,
+        window_s: float = 60.0,
+    ) -> None:
+        now = _utc_epoch_s()
+        with self._lock:
+            dq = self._rate_limits.get(key)
+            if dq is None:
+                dq = deque()
+                self._rate_limits[key] = dq
+            else:
+                self._rate_limits.move_to_end(key)
+            while dq and now - dq[0] > window_s:
+                dq.popleft()
+            if len(dq) >= limit_per_min:
+                raise UiCustomizationV2Error("RATE_LIMITED", 429, {"limitPerMin": limit_per_min})
+            dq.append(now)
+            while len(self._rate_limits) > self._max_rl:
+                self._rate_limits.popitem(last=False)
+
+
+def _validate_navigation_route(route: Any) -> str:
+    """P0-3: Strict internal route allowlist for ui.navigation.open."""
+    if not isinstance(route, str) or not route.strip():
+        raise UiCustomizationV2Error("INVALID_NAVIGATION_ROUTE", 400, {"route": route})
+    r = route.strip()
+    if ".." in r or "//" in r or not _SAFE_NAV_ROUTE_RE.fullmatch(r):
+        raise UiCustomizationV2Error("INVALID_NAVIGATION_ROUTE", 400, {"route": r})
+    if r in _ALLOWED_NAV_EXACT_ROUTES or any(r.startswith(p) for p in _ALLOWED_NAV_PREFIXES):
+        return r
+    raise UiCustomizationV2Error("INVALID_NAVIGATION_ROUTE", 400, {"route": r})
+
+
+class CapabilityDispatcherV2:
+    """Authoritative backend capability dispatcher with digest, epoch, approval, T-11, & real service hooks."""
+
+    def __init__(
+        self,
+        store: UiCustomizationV2Store,
+        *,
+        tracker: CapabilityRuntimeTracker | None = None,
+        context_service: Any | None = None,
+        usage_service: Any | None = None,
+        translate_service: Any | None = None,
+        chat_service: Any | None = None,
+        agent_service: Any | None = None,
+    ) -> None:
+        self._store = store
+        self._tracker = tracker or CapabilityRuntimeTracker()
+        self._context_service = context_service
+        self._usage_service = usage_service
+        self._translate_service = translate_service
+        self._chat_service = chat_service
+        self._agent_service = agent_service
 
     def execute(
         self,
@@ -2000,20 +3766,25 @@ class CapabilityDispatcherV2:
             if not idempotency_key or not idempotency_key.strip():
                 raise UiCustomizationV2Error("IDEMPOTENCY_KEY_REQUIRED", 400, {"capabilityId": capability_id})
             idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
-            with self._lock:
-                cached = self._idempotency_cache.get(idem_k)
-                if cached is not None:
-                    return copy.deepcopy(cached)
+            cached = self._tracker.get_idempotent(idem_k)
+            if cached is not None:
+                return cached
 
         body = payload or {}
         result: dict[str, Any]
 
         if capability_id == "context.usage.read":
-            result = {"usedTokens": 4200, "maxTokens": 128000, "usagePct": 3.28}
+            if self._context_service is None:
+                raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
+            result = dict(self._context_service.read_usage(scope, body))
         elif capability_id == "context.compact.run":
-            result = {"compacted": True, "savedTokens": 1800, "idempotencyKey": idempotency_key}
+            if self._context_service is None:
+                raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
+            result = dict(self._context_service.compact(scope, body, idempotency_key=idempotency_key))
         elif capability_id == "usage.summary.read":
-            result = {"sessionUsd": 0.14, "monthUsd": 4.82, "requests": 19}
+            if self._usage_service is None:
+                raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
+            result = dict(self._usage_service.read_summary(scope, body))
         elif capability_id == "chat.message.translate":
             text = body.get("text")
             target_lang = str(body.get("targetLanguage", "ja"))
@@ -2026,30 +3797,30 @@ class CapabilityDispatcherV2:
                     413,
                     {"bytes": raw_bytes, "maxBytes": TRANSLATE_MAX_INPUT_BYTES},
                 )
-            # Threat T-11: per-(user, extension) sliding window rate limit
-            rl_key = (scope.user_id, extension_id)
-            now = _utc_epoch_s()
-            with self._lock:
-                dq = self._translate_timestamps.setdefault(rl_key, deque())
-                while dq and now - dq[0] > 60.0:
-                    dq.popleft()
-                if len(dq) >= TRANSLATE_RATE_LIMIT_PER_MIN:
-                    raise UiCustomizationV2Error("RATE_LIMITED", 429, {"limitPerMin": TRANSLATE_RATE_LIMIT_PER_MIN})
-                dq.append(now)
-            # Strictly non-agentic isolated transform (zero tools, zero memory)
-            result = {
-                "translatedText": f"[{target_lang}] {text[:TRANSLATE_MAX_OUTPUT_TOKENS]}",
-                "targetLanguage": target_lang,
-                "nonAgentic": True,
-                "maxOutputTokens": TRANSLATE_MAX_OUTPUT_TOKENS,
-            }
+            if self._translate_service is None:
+                raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
+            # Threat T-11: per-(tenant, user, extension) sliding window rate limit
+            rl_key = (scope.tenant_id, scope.user_id, extension_id)
+            self._tracker.check_and_record_rate_limit(rl_key, limit_per_min=TRANSLATE_RATE_LIMIT_PER_MIN)
+            result = dict(
+                self._translate_service.translate(
+                    scope,
+                    text=text,
+                    target_language=target_lang,
+                    max_output_tokens=TRANSLATE_MAX_OUTPUT_TOKENS,
+                )
+            )
         elif capability_id == "chat.messages.send":
             msg = body.get("text")
             if not isinstance(msg, str) or not msg.strip():
                 raise UiCustomizationV2Error("INVALID_MESSAGE_TEXT", 422)
-            result = {"queued": True, "messageId": uuid7(), "idempotencyKey": idempotency_key}
+            if self._chat_service is None:
+                raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
+            result = dict(self._chat_service.send_message(scope, text=msg, payload=body, idempotency_key=idempotency_key))
         elif capability_id == "agent.task.read":
-            result = {"activeTasks": [{"id": "task-1", "status": "running", "progress": 60}]}
+            if self._agent_service is None:
+                raise UiCustomizationV2Error("CAPABILITY_UNAVAILABLE", 501, {"capabilityId": capability_id})
+            result = dict(self._agent_service.read_tasks(scope, body))
         elif capability_id == "storage.kv.get":
             key = str(body.get("key", ""))
             entry = self._store.kv_get(scope, extension_id=extension_id, key=key)
@@ -2065,11 +3836,13 @@ class CapabilityDispatcherV2:
             )
             result = {"saved": True, "entry": entry}
         elif capability_id == "ui.navigation.open":
-            route = str(body.get("route", "/"))
-            result = {"navigateTo": route}
+            route = _validate_navigation_route(body.get("route"))
+            result = {"intent": "ui.navigation.open", "navigateTo": route}
         elif capability_id == "ui.composer.insert":
-            snippet = str(body.get("text", ""))
-            result = {"insertedChars": len(snippet)}
+            snippet = body.get("text", "")
+            if not isinstance(snippet, str) or len(snippet.encode("utf-8")) > 8192:
+                raise UiCustomizationV2Error("INVALID_COMPOSER_SNIPPET", 422)
+            result = {"intent": "ui.composer.insert", "text": snippet, "insertedChars": len(snippet)}
         else:
             raise UiCustomizationV2Error("CAPABILITY_FORBIDDEN", 403)
 
@@ -2082,6 +3855,5 @@ class CapabilityDispatcherV2:
         }
         if tier == "user_confirm" and idempotency_key:
             idem_k = (scope.tenant_id, scope.user_id, scope.workspace_id, extension_id, idempotency_key.strip())
-            with self._lock:
-                self._idempotency_cache[idem_k] = copy.deepcopy(envelope)
+            self._tracker.put_idempotent(idem_k, envelope)
         return envelope

@@ -1680,6 +1680,44 @@ def _validate_node_props_v2(
                 raise _RejectErrorV2(RejectCodeV2.INVALID_PROPS, "CodeBlock.maxLines must be int 1..200")
 
 
+_PROTO_POLLUTION_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def _scan_nested_cui_t18_and_proto(
+    value: Any,
+    *,
+    context: str,
+    skip_keys: frozenset[str] = frozenset(),
+) -> None:
+    """Iteratively scan nested dicts/lists for prototype-pollution keys and CUI-T18 HTML/JS injection."""
+    stack: list[tuple[Any, str | None]] = [(value, None)]
+    while stack:
+        cur, parent_key = stack.pop()
+        if isinstance(cur, Mapping):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    if k in _PROTO_POLLUTION_KEYS:
+                        raise _RejectErrorV2(
+                            RejectCodeV2.UNSAFE_BINDING_PATH,
+                            f"forbidden key '{k}' in {context}",
+                        )
+                    if _has_html_or_code_injection(k):
+                        raise _RejectErrorV2(
+                            RejectCodeV2.HTML_INJECTION_FORBIDDEN,
+                            f"HTML/code injection forbidden in key of {context}",
+                        )
+                stack.append((v, k if isinstance(k, str) else None))
+        elif isinstance(cur, list):
+            for item in cur:
+                stack.append((item, parent_key))
+        elif isinstance(cur, str):
+            if parent_key not in skip_keys and _has_html_or_code_injection(cur):
+                raise _RejectErrorV2(
+                    RejectCodeV2.HTML_INJECTION_FORBIDDEN,
+                    f"HTML/code injection forbidden in {context}",
+                )
+
+
 def validate_surface_v2(payload: str | bytes | Mapping[str, Any]) -> ValidationResultV2:
     """Validate a UI IR v1 or v2 surface (strict integer schemaVersion 1 | 2)."""
     try:
@@ -1758,6 +1796,7 @@ def validate_surface_v2(payload: str | bytes | Mapping[str, Any]) -> ValidationR
                 raise _RejectErrorV2(
                     RejectCodeV2.DATA_MODEL_TOO_LARGE, f"dataModel exceeds {MAX_DATA_MODEL_BYTES_UTF8} bytes"
                 )
+            _scan_nested_cui_t18_and_proto(dm, context="dataModel")
 
         if "localState" in obj:
             ls = obj["localState"]
@@ -1767,6 +1806,7 @@ def validate_surface_v2(payload: str | bytes | Mapping[str, Any]) -> ValidationR
                 raise _RejectErrorV2(
                     RejectCodeV2.DATA_MODEL_TOO_LARGE, f"localState exceeds {MAX_LOCAL_STATE_BYTES_UTF8} bytes"
                 )
+            _scan_nested_cui_t18_and_proto(ls, context="localState")
 
         if "settingsSchema" in obj:
             _validate_settings_schema(obj["settingsSchema"])
@@ -1937,6 +1977,11 @@ def validate_surface_v2(payload: str | bytes | Mapping[str, Any]) -> ValidationR
                 allow_item=rdepth > 0,
                 expr_counter=expr_counter,
                 children_count=len(children),
+            )
+            _scan_nested_cui_t18_and_proto(
+                node.get("props", {}),
+                context=f"node {nid}.props",
+                skip_keys=frozenset({"code"}) if kind == "CodeBlock" else frozenset(),
             )
 
             dfs_stack.append((nid, depth, rdepth, mult, False))
@@ -2127,10 +2172,32 @@ def validate_manifest_v2(payload: str | bytes | Mapping[str, Any]) -> Validation
                 deps = obj[dep_key]
                 if not isinstance(deps, Mapping):
                     raise _RejectErrorV2(RejectCodeV2.INVALID_MANIFEST, f"{dep_key} must be a mapping")
-                for dep_id, req_str in deps.items():
+                for dep_id, req_spec in deps.items():
                     if not isinstance(dep_id, str) or not EXTENSION_ID_RE.fullmatch(dep_id):
                         raise _RejectErrorV2(RejectCodeV2.NAMESPACE_VIOLATION, f"invalid {dep_key} id: {dep_id!r}")
-                    if not isinstance(req_str, str):
+                    if isinstance(req_spec, str):
+                        req_str = req_spec
+                    elif dep_key == "dependencies" and isinstance(req_spec, Mapping):
+                        allowed_dep_fields = {"range", "optional"}
+                        for fk in req_spec:
+                            if fk not in allowed_dep_fields:
+                                raise _RejectErrorV2(
+                                    RejectCodeV2.UNKNOWN_FIELD,
+                                    f"unknown dependency field for {dep_id}: {fk}",
+                                )
+                        req_val = req_spec.get("range")
+                        if not isinstance(req_val, str):
+                            raise _RejectErrorV2(
+                                RejectCodeV2.INVALID_SEMVER,
+                                f"invalid {dep_key} range for {dep_id}",
+                            )
+                        if "optional" in req_spec and type(req_spec["optional"]) is not bool:
+                            raise _RejectErrorV2(
+                                RejectCodeV2.INVALID_MANIFEST,
+                                f"dependency optional flag for {dep_id} must be boolean",
+                            )
+                        req_str = req_val
+                    else:
                         raise _RejectErrorV2(RejectCodeV2.INVALID_SEMVER, f"invalid {dep_key} range for {dep_id}")
                     try:
                         parse_req(req_str)

@@ -599,3 +599,194 @@ def test_migration_0066_snapshot_cas_and_storage_cap(pg: PgEnv, dbs: dict[str, D
                 """,
                 (tid, uid, wid, too_large_payload),
             )
+
+
+def test_0066_head_snapshot_foreign_keys_enforced(
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+) -> None:
+    """P1-6: ui_workspace_config_head.active_snapshot_id & lkg_snapshot_id FKs reference ui_config_snapshots(id)."""
+    tid, uid, wid = tenant["tenantId"], tenant["userId"], tenant["workspaceId"]
+
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with _api_tx(dbs["api"], tid, uid) as c:
+            c.execute(
+                """
+                INSERT INTO agent.ui_workspace_config_head
+                  (tenant_id, owner_user_id, workspace_id, active_snapshot_id)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (tid, uid, wid, uuid7()),
+            )
+
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with _api_tx(dbs["api"], tid, uid) as c:
+            c.execute(
+                """
+                INSERT INTO agent.ui_workspace_config_head
+                  (tenant_id, owner_user_id, workspace_id, lkg_snapshot_id)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (tid, uid, wid, uuid7()),
+            )
+
+
+def test_postgres_ui_customization_v2_store_full_persistence_and_rls(
+    dbs: dict[str, Database],
+    tenant: dict[str, str],
+    pg: PgEnv,
+) -> None:
+    """P0-1 & P1-6: Standalone PostgresUiCustomizationV2Store persists across all 7 tables + RLS."""
+    from aiagent_core.commands import Scope
+    from aiagent_core.ui_customization_v2 import (
+        InMemoryUiCustomizationV2Store,
+        PostgresUiCustomizationV2Store,
+        REFERENCE_EXTENSIONS,
+        UiCustomizationV2Error,
+    )
+
+    assert not issubclass(PostgresUiCustomizationV2Store, InMemoryUiCustomizationV2Store)
+
+    tid1, uid1, wid1 = tenant["tenantId"], tenant["userId"], tenant["workspaceId"]
+    t2 = admin.provision_tenant(pg.owner)
+    tid2, uid2, wid2 = t2["tenantId"], t2["userId"], t2["workspaceId"]
+
+    s1 = Scope(tenant_id=tid1, user_id=uid1, workspace_id=wid1)
+    s2 = Scope(tenant_id=tid2, user_id=uid2, workspace_id=wid2)
+
+    store = PostgresUiCustomizationV2Store(dbs["api"])
+
+    # 1. Create, approve, activate base extension
+    base_rel = store.create_release(
+        s1,
+        extension_id="ext.cost-tracker",
+        version="1.0.0",
+        package_kind="client-ui",
+        manifest=REFERENCE_EXTENSIONS["ext.cost-tracker"],
+    )
+    approved = store.approve_release(
+        s1,
+        release_id=base_rel["releaseId"],
+        expected_artifact_sha256=base_rel["artifactSha256"],
+        approved_capabilities=base_rel["permissions"],
+    )
+    assert approved["status"] == "APPROVED"
+
+    # Stale CAS fails with 409
+    with pytest.raises(UiCustomizationV2Error) as exc_cas:
+        store.activate_release(
+            s1,
+            release_id=base_rel["releaseId"],
+            expected_artifact_sha256=base_rel["artifactSha256"],
+            expected_config_revision=99,
+        )
+    assert exc_cas.value.http_status == 409
+
+    act1 = store.activate_release(
+        s1,
+        release_id=base_rel["releaseId"],
+        expected_artifact_sha256=base_rel["artifactSha256"],
+        expected_config_revision=1,
+    )
+    assert act1["configRevision"] == 2
+
+    # 2. Fresh store instance reads back exact persisted state from PostgreSQL (zero in-memory state)
+    fresh_store = PostgresUiCustomizationV2Store(dbs["api"])
+    st = fresh_store.get_state(s1)
+    assert st["configRevision"] == 2
+    assert st["activeSnapshotId"] == act1["snapshot"]["id"]
+    assert any(i["extensionId"] == "ext.cost-tracker" and i["enabled"] for i in st["installations"])
+
+    # Cross-tenant isolation via FORCED RLS
+    assert fresh_store.list_releases(s2) == []
+    with pytest.raises(UiCustomizationV2Error) as exc_rls:
+        fresh_store.get_release(s2, base_rel["releaseId"])
+    assert exc_rls.value.http_status == 404
+
+    # 3. Dependent extension + LKG + disable cascade + rollback + revoke cascade
+    child_manifest = {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "acme.pg-child",
+        "publisher": "acme",
+        "name": "pg-child",
+        "displayName": "PG Child",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": ["desktop_egui", "web_wasm_dom", "android", "ios"],
+        "permissions": ["ui.slot.home_widgets"],
+        "dependencies": {"ext.cost-tracker": "^1.0.0"},
+        "contributes": {
+            "slots": [{"contributionId": "pg-c", "slotId": "home.widgets", "mutation": "append", "title": "PG Child"}]
+        },
+        "integrity": {"catalogId": "aiagent.rich.v2", "wasmAllowed": False, "scriptAllowed": False},
+    }
+    c_rel = fresh_store.create_release(
+        s1,
+        extension_id="acme.pg-child",
+        version="1.0.0",
+        package_kind="client-ui",
+        manifest=child_manifest,
+    )
+    fresh_store.approve_release(
+        s1,
+        release_id=c_rel["releaseId"],
+        expected_artifact_sha256=c_rel["artifactSha256"],
+        approved_capabilities=c_rel["permissions"],
+    )
+    act2 = fresh_store.activate_release(
+        s1,
+        release_id=c_rel["releaseId"],
+        expected_artifact_sha256=c_rel["artifactSha256"],
+        expected_config_revision=2,
+    )
+    assert act2["configRevision"] == 3
+
+    lkg = fresh_store.promote_lkg(s1, expected_config_revision=3)
+    assert lkg["lkgSnapshotId"] == act2["snapshot"]["id"]
+
+    dis = fresh_store.disable_extension(s1, extension_id="ext.cost-tracker", expected_config_revision=3)
+    assert dis["cascadeDisabled"] == ["acme.pg-child"]
+    assert dis["configRevision"] == 4
+
+    rb = fresh_store.rollback(s1, confirm_reauth=True, expected_config_revision=4)
+    assert rb["configRevision"] == 5
+    assert rb["rolledBackToRevision"] == 3
+
+    rev = fresh_store.revoke_release(s1, release_id=base_rel["releaseId"], reason="pg_test", expected_config_revision=5)
+    assert rev["revocationEpoch"] == 2
+    assert rev["cascadeDisabled"] == ["acme.pg-child"]
+
+    # 4. Device sync persistence & revocation purge flag
+    ds = fresh_store.sync_device(
+        s1,
+        device_id="pg-dev-1",
+        platform="web",
+        applied_config_revision=2,
+        applied_revocation_epoch=1,
+        device_overrides={"density": "compact"},
+    )
+    assert ds["mustPurgeRevokedState"] is True
+    assert ds["desiredRevocationEpoch"] == 2
+
+    # 5. Transactional KV persistence & 64 KiB / 32-key quota enforcement
+    kv1 = fresh_store.kv_set(s1, extension_id="ext.quick-prompts", key="p1", value={"text": "hello"})
+    assert kv1["revision"] == 1
+    assert fresh_store.kv_get(s1, extension_id="ext.quick-prompts", key="p1")["value"] == {"text": "hello"}
+    assert len(fresh_store.kv_list(s1, extension_id="ext.quick-prompts")) == 1
+    assert fresh_store.kv_delete(s1, extension_id="ext.quick-prompts", key="p1") is True
+
+    # 32-key quota in PG
+    for i in range(32):
+        fresh_store.kv_set(s1, extension_id="acme.pg-kv", key=f"k_{i}", value=i)
+    with pytest.raises(UiCustomizationV2Error) as exc_kv:
+        fresh_store.kv_set(s1, extension_id="acme.pg-kv", key="k_32", value=32)
+    assert exc_kv.value.http_status == 413
+
+    # 6. Marketplace publish, list, and install persistence
+    pkg = fresh_store.publish_marketplace_package(s1, release_id=c_rel["releaseId"], visibility="workspace", license_name="MIT")
+    assert len(fresh_store.list_marketplace_packages(s1, visibility="workspace")) == 1
+    installed = fresh_store.install_marketplace_package(s1, package_id=pkg["id"])
+    assert installed["extensionId"] == "acme.pg-child"
+    assert installed["status"] == "PENDING_APPROVAL"

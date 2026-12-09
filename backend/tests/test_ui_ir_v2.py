@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -299,3 +300,137 @@ def test_negative_threat_cases_golden_corpus() -> None:
 
         assert not res.valid, f"threat case {cid} unexpectedly passed"
         assert res.reject_code == expected, f"threat case {cid}: got {res.reject_code}, expected {expected}"
+
+
+# ---------------------------------------------------------------------------
+# 7. P1-2 Nested CUI-T18 & Prototype Pollution + P1-5 Object Optional Deps
+# ---------------------------------------------------------------------------
+
+
+def test_p1_2_nested_cui_t18_and_prototype_pollution_rejected() -> None:
+    # Nested XSS in Select options
+    surf_select = {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "surf-nested-xss-select",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "ok",
+        "actions": [],
+        "nodes": [
+            {
+                "id": "root",
+                "kind": "Select",
+                "props": {
+                    "label": "Choose",
+                    "options": [{"value": "a", "label": "<script>alert(1)</script>"}],
+                },
+            }
+        ],
+    }
+    res_sel = validate_surface_v2(surf_select)
+    assert not res_sel.valid
+    assert res_sel.reject_code == RejectCodeV2.HTML_INJECTION_FORBIDDEN
+
+    # Nested XSS in Table rows
+    surf_table = {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "surf-nested-xss-table",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "ok",
+        "actions": [],
+        "nodes": [
+            {
+                "id": "root",
+                "kind": "Table",
+                "props": {
+                    "columns": [{"key": "name", "label": "Name"}],
+                    "rows": [{"name": "javascript:alert(1)"}],
+                },
+            }
+        ],
+    }
+    res_tbl = validate_surface_v2(surf_table)
+    assert not res_tbl.valid
+    assert res_tbl.reject_code == RejectCodeV2.HTML_INJECTION_FORBIDDEN
+
+    # Nested XSS in dataModel & localState
+    surf_dm = {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "surf-nested-xss-dm",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "ok",
+        "dataModel": {"nested": {"payload": '<img src=x onerror="alert(1)">'}},
+        "actions": [],
+        "nodes": [{"id": "root", "kind": "Text", "props": {"text": "Safe"}}],
+    }
+    res_dm = validate_surface_v2(surf_dm)
+    assert not res_dm.valid
+    assert res_dm.reject_code == RejectCodeV2.HTML_INJECTION_FORBIDDEN
+
+    # Prototype pollution key in localState
+    surf_proto = {
+        "schemaVersion": 2,
+        "catalog": "aiagent.rich.v2",
+        "surfaceId": "surf-proto-ls",
+        "revision": 1,
+        "root": "root",
+        "fallbackText": "ok",
+        "localState": {"nested": {"__proto__": {"isAdmin": True}}},
+        "actions": [],
+        "nodes": [{"id": "root", "kind": "Text", "props": {"text": "Safe"}}],
+    }
+    res_proto = validate_surface_v2(surf_proto)
+    assert not res_proto.valid
+    assert res_proto.reject_code == RejectCodeV2.UNSAFE_BINDING_PATH
+
+
+def test_p1_5_manifest_object_form_optional_dependencies() -> None:
+    manifest = {
+        "schemaVersion": 2,
+        "tier": 1,
+        "extensionId": "acme.opt-dep",
+        "publisher": "acme",
+        "name": "opt-dep",
+        "displayName": "Optional Dep",
+        "version": "1.0.0",
+        "minHostVersion": "2.0.0",
+        "kind": "ui-extension",
+        "platforms": ["desktop_egui"],
+        "permissions": ["ui.slot.workspace_panels"],
+        "dependencies": {
+            "acme.base-kit": {"range": "^1.0.0", "optional": True},
+            "acme.core-kit": ">=1.0.0",
+        },
+        "contributes": {
+            "slots": [
+                {
+                    "contributionId": "panel-1",
+                    "slotId": "workspace.panels",
+                    "mutation": "append",
+                    "title": "Panel",
+                }
+            ]
+        },
+        "integrity": {"catalogId": "aiagent.rich.v2", "wasmAllowed": False, "scriptAllowed": False},
+    }
+    ok = validate_manifest_v2(manifest)
+    assert ok.valid, ok.message
+
+    # Non-boolean optional must be rejected
+    bad_opt = copy.deepcopy(manifest)
+    bad_opt["dependencies"]["acme.base-kit"]["optional"] = "yes"
+    res_bad = validate_manifest_v2(bad_opt)
+    assert not res_bad.valid
+    assert res_bad.reject_code == RejectCodeV2.INVALID_MANIFEST
+
+    # Unknown dependency key must be rejected
+    bad_key = copy.deepcopy(manifest)
+    bad_key["dependencies"]["acme.base-kit"]["extra"] = 1
+    res_key = validate_manifest_v2(bad_key)
+    assert not res_key.valid
+    assert res_key.reject_code == RejectCodeV2.UNKNOWN_FIELD
