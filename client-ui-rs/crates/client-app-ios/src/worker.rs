@@ -4185,7 +4185,7 @@ mod loopback_worker {
                     state,
                 },
                 ChatSseEvent::MessageFinal { message } => SseEventKind::MessageFinal {
-                    message: Box::new(map_message_dto(message)),
+                    message: Box::new(map_message_dto(*message)),
                 },
                 ChatSseEvent::Unknown { event, .. } => {
                     if event.as_deref() == Some("heartbeat") || event.as_deref() == Some("ping") {

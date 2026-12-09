@@ -576,9 +576,7 @@ def test_response_contracts_validate_backend_envelopes_and_reject_malformed_payl
         check=True,
     )
     # 6b. MCP credential bind request contract (valid vs empty secret)
-    BindMcpCredentialRequest.model_validate(
-        {"headerName": "X-API-Key", "secret": "r11-test-credential"}
-    )
+    BindMcpCredentialRequest.model_validate({"headerName": "X-API-Key", "secret": "r11-test-credential"})
     with pytest.raises(ValidationError):
         BindMcpCredentialRequest.model_validate({"headerName": "X-API-Key", "secret": ""})
 

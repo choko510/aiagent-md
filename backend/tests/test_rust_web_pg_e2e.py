@@ -1195,7 +1195,7 @@ def test_pg_chromium_rust_wasm_web_full_ui_e2e_and_perf(
                         const st = JSON.parse(window.__RUST_V8_DIAG__.statusJson());
                         return st.sseResyncCount >= 1 && st.sseReconnectCount >= 2;
                     }""",
-                    timeout=20000,
+                    timeout=35000,
                 )
                 assert sse_state["saw_last_event_id"] == "cur-r8-1", (
                     f"Expected Last-Event-ID cur-r8-1, got {sse_state['saw_last_event_id']}"

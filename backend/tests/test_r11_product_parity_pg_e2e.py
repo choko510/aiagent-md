@@ -763,9 +763,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                     toctou_mutations.append(f"{req.method} {req.url}")
 
             page.on("request", _track_toctou)
-            page.locator(
-                "li.v8-skill-row:has-text('hf02-skill-a') button[data-ws-confirm-kind='skill_remove']"
-            ).click()
+            page.locator("li.v8-skill-row:has-text('hf02-skill-a') button[data-ws-confirm-kind='skill_remove']").click()
             _assert_confirm_modal_has_summary_and_sha256(page)
             # Switch workspace tab -> bumps active_request_generation and clears pending_confirmation fail-closed
             page.click("button[data-workspace-tab='settings']")
@@ -798,9 +796,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP')", timeout=15_000)
 
             # Approve -> Pin -> Enable -> Disable
-            page.locator(
-                "li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_approve']"
-            ).click()
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_approve']").click()
             _assert_confirm_modal_has_summary_and_sha256(page)
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('approved')", timeout=15_000)
@@ -876,9 +872,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('v2.0.0')", timeout=15_000)
 
             # Re-approve -> Re-enable (clears upgrade Sentinel revocation) -> Verify (mcp_verify) -> Re-pin
-            page.locator(
-                "li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_approve']"
-            ).click()
+            page.locator("li.v8-mcp-row:has-text('HF05 Local MCP') button[data-ws-confirm-kind='mcp_approve']").click()
             _assert_confirm_modal_has_summary_and_sha256(page)
             page.click("button[data-ws-confirm-execute='1']")
             page.wait_for_selector("li.v8-mcp-row:has-text('HF05 Local MCP'):has-text('approved')", timeout=15_000)
@@ -1056,9 +1050,7 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
         expected_ui_flows = {f for f in manifest["requiredFlowIds"] if f != "R11-NEG-UNAUTH-401-AND-CSRF-403"}
         missing = expected_ui_flows - passed_flows
         extra = passed_flows - expected_ui_flows
-        assert not missing and not extra, (
-            f"Flow manifest mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
-        )
+        assert not missing and not extra, f"Flow manifest mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
     finally:
         server.should_exit = True
         th.join(timeout=5.0)

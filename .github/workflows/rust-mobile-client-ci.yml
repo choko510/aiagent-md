@@ -238,7 +238,7 @@ jobs:
           DOCKER_BUILDKIT=1 docker build \
             -f deploy/docker/Dockerfile \
             --target runtime-base \
-            --build-arg PACKAGES="aiagent-api aiagent-core" \
+            --build-arg PACKAGES="aiagent-api aiagent-core aiagent-browser aiagent-gateways aiagent-mcp-adapter aiagent-memory" \
             -t aiagent/api:ci-smoke \
             .
       - name: Start fresh PG15, run migrations, launch backend container & verify restart persistence
