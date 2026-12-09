@@ -33,6 +33,11 @@ param(
     [switch]$BuildLocal,
     [switch]$DryRun,
     [switch]$NoStart,
+    [switch]$NoAutoRenew,
+    [ValidateSet("print", "install", "uninstall", "status")]
+    [string]$ScheduleAction = "print",
+    [int]$IntervalHours = 6,
+    [int]$MinRemainingSeconds = 7200,
     [string]$BackupFile = ""
 )
 
@@ -215,8 +220,95 @@ try {
         }
     }
 
+    function Resolve-PythonExe {
+        $venvPy = Join-Path $RepoRoot "backend\.venv\Scripts\python.exe"
+        if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
+            return $venvPy
+        }
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+        if ($pyCmd) { return $pyCmd.Source }
+        throw "Python 3.10+ is required to run aiagent-ops."
+    }
+
+    function Get-RenewalTaskName {
+        return "AIAgentAttestationRenew-$EffProject"
+    }
+
+    function Register-RenewalScheduledTask {
+        param([string]$EffectiveContext = "default", [string]$DeploymentIdentity = "")
+        if ($IntervalHours -lt 1 -or $IntervalHours -gt 24) {
+            throw "Invalid IntervalHours '$IntervalHours': must be between 1 and 24."
+        }
+        $taskName = Get-RenewalTaskName
+        $pyExe = Resolve-PythonExe
+        $opsScript = Join-Path $PSScriptRoot "aiagent-ops.py"
+        $argList = @(
+            "`"$opsScript`"",
+            "attest-renew",
+            "--repo-root", "`"$RepoRoot`"",
+            "--project", $EffProject,
+            "--docker-context", $EffectiveContext
+        )
+        if ($DeploymentIdentity) {
+            $argList += @("--expected-deployment-identity", $DeploymentIdentity)
+        }
+        $argList += @("--min-remaining-seconds", "$MinRemainingSeconds")
+        $argString = ($argList -join " ")
+        if ($DryRun) {
+            Write-Host "[aiagent-win] [dry-run] Would register ScheduledTask '$taskName' every ${IntervalHours}h: $pyExe $argString"
+            return
+        }
+        $actionObj = New-ScheduledTaskAction -Execute $pyExe -Argument $argString -WorkingDirectory $RepoRoot
+        $triggerObj = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours $IntervalHours)
+        Register-ScheduledTask -TaskName $taskName -Action $actionObj -Trigger $triggerObj -Description "Periodic aiagent-md Docker isolation attestation renewal ($EffProject)" -Force | Out-Null
+        Write-Host "[aiagent-win] Registered ScheduledTask '$taskName' (interval=${IntervalHours}h, minRemaining=${MinRemainingSeconds}s)."
+    }
+
+    function Unregister-RenewalScheduledTask {
+        $taskName = Get-RenewalTaskName
+        if ($DryRun) {
+            Write-Host "[aiagent-win] [dry-run] Would unregister ScheduledTask '$taskName'"
+            return
+        }
+        $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+            Write-Host "[aiagent-win] Unregistered ScheduledTask '$taskName'."
+        } else {
+            Write-Host "[aiagent-win] ScheduledTask '$taskName' is not installed."
+        }
+    }
+
+    function Get-RenewalScheduledTaskStatus {
+        $taskName = Get-RenewalTaskName
+        $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Write-Host "[aiagent-win] ScheduledTask '$taskName': installed (State=$($existing.State))."
+        } else {
+            Write-Host "[aiagent-win] ScheduledTask '$taskName': not installed."
+        }
+    }
+
     if ($Action -eq "renew-schedule") {
-        Invoke-AiagentOps -OpsArgs @("renew-schedule", "--format", "windows", "--print")
+        $schedCtx = if ($EffContext) { $EffContext } else { "default" }
+        $depId = if ($SavedState -and $SavedState.deploymentIdentity) { "$($SavedState.deploymentIdentity)" } else { "" }
+        switch ($ScheduleAction) {
+            "print" {
+                $printArgs = @("renew-schedule", "--format", "windows", "--project", $EffProject, "--interval-hours", "$IntervalHours", "--min-remaining-seconds", "$MinRemainingSeconds", "--print")
+                if ($EffContext) { $printArgs += @("--docker-context", $EffContext) }
+                Invoke-AiagentOps -OpsArgs $printArgs
+            }
+            "install" {
+                Register-RenewalScheduledTask -EffectiveContext $schedCtx -DeploymentIdentity $depId
+            }
+            "uninstall" {
+                Unregister-RenewalScheduledTask
+            }
+            "status" {
+                Get-RenewalScheduledTaskStatus
+            }
+        }
         exit 0
     }
 
@@ -297,7 +389,20 @@ try {
             if ($BuildLocal) { $bootArgs += "--build-local" }
             if ($DryRun) { $bootArgs += "--dry-run" }
             if ($NoStart) { $bootArgs += "--no-start" }
+            if ($NoAutoRenew) { $bootArgs += "--no-auto-renew" }
             Invoke-AiagentOps -OpsArgs $bootArgs
+            if ($EffMode -eq "docker" -and -not $NoStart) {
+                if ($NoAutoRenew) {
+                    Write-Warning "[aiagent-win] Automatic attestation renewal is disabled (-NoAutoRenew); isolation.json expires in 24h and runtime will fail closed unless renewed via 'install.ps1 -Action attest-renew' or '-Action renew-schedule -ScheduleAction install'."
+                } else {
+                    $latestState = $SavedState
+                    if (Test-Path -LiteralPath $StateFile -PathType Leaf) {
+                        try { $latestState = Get-Content -LiteralPath $StateFile -Raw -Encoding utf8 | ConvertFrom-Json } catch {}
+                    }
+                    $depId = if ($latestState -and $latestState.deploymentIdentity) { "$($latestState.deploymentIdentity)" } else { "" }
+                    Register-RenewalScheduledTask -EffectiveContext $activeCtx -DeploymentIdentity $depId
+                }
+            }
         }
         "start" {
             Invoke-AiagentOps -OpsArgs @("start", "--project", $EffProject)

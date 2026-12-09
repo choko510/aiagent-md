@@ -899,58 +899,140 @@ def test_r2_07_precedence_no_silent_switch_and_state_validation(tmp_path: Path) 
 # ==============================================================================
 
 
+def _make_drift_mock_runner(
+    *,
+    engine_id: str = "engine-1234",
+    compose_config_json: str | None = None,
+    services: tuple[str, ...] = (*docker_attestation.CONTROL_SERVICES, "cell"),
+    cid_suffix: str = "abcdef1234567890",
+    img_suffix: str = "0001234567890",
+    fail_inspect: bool = False,
+):
+    import subprocess
+
+    cfg_json = compose_config_json or _make_mock_compose_config_json()
+    commands_seen: list[list[str]] = []
+
+    def runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        commands_seen.append(cmd)
+        norm = [cmd[0], *cmd[3:]] if len(cmd) >= 3 and cmd[1] == "--context" else cmd
+        if fail_inspect:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="docker daemon unreachable")
+        if norm[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ID": engine_id, "Name": "docker-host", "OSType": "linux"}), stderr=""
+            )
+        if "config" in norm and "--format" in norm:
+            return subprocess.CompletedProcess(cmd, 0, stdout=cfg_json, stderr="")
+        if "ps" in norm and "-q" in norm:
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(f"{s}-id" for s in services) + "\n", stderr="")
+        if len(norm) >= 2 and norm[1] == "inspect":
+            raw_items = json.loads(_make_docker_inspect_json(services))
+            for item in raw_items:
+                svc = item["Config"]["Labels"]["com.docker.compose.service"]
+                item["Id"] = f"{svc}-{cid_suffix}"
+                item["Image"] = f"sha256:{svc}{img_suffix}"
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(raw_items), stderr="")
+        if len(norm) >= 3 and norm[1] == "network" and norm[2] == "inspect":
+            nets = [
+                {"Name": "aiagent_db", "Internal": True},
+                {"Name": "aiagent_rpc", "Internal": True},
+                {"Name": "aiagent_sandbox_rpc", "Internal": True},
+                {"Name": "aiagent_egress", "Internal": False},
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(nets), stderr="")
+        if "exec" in norm and "cell" in norm:
+            script = norm[-1]
+            if "rofs_denied" in script:
+                out = json.dumps({"rofs_denied": True, "landlock": True, "lsm": "landlock"})
+            elif "memory_max" in script:
+                out = json.dumps(
+                    {
+                        "cgroup_v2": True,
+                        "memory_max": "805306368",
+                        "pids_max": "256",
+                        "cpu_max": "100000 100000",
+                        "limits_ok": True,
+                    }
+                )
+            elif "ipv6_blocked" in script:
+                out = json.dumps(
+                    {
+                        "ipv4_blocked": True,
+                        "ipv6_blocked": True,
+                        "dns_blocked": True,
+                        "metadata_blocked": True,
+                        "host_gateway_blocked": True,
+                        "all_blocked": True,
+                    }
+                )
+            elif "cross_task_ok" in script:
+                out = json.dumps(
+                    {"ws_dir": True, "no_sock": True, "cross_task_ok": True, "leaked_secrets": [], "ok": True}
+                )
+            elif "unauth_rejected" in script:
+                out = json.dumps({"unauth_rejected": True})
+            else:
+                out = "{}"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    return runner, commands_seen
+
+
 def test_r2_08_attest_renew_and_renewal_schedule(tmp_path: Path) -> None:
     paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
-    containers = [
-        docker_attestation.ContainerInspection(
-            service=svc,
-            container_id=f"{svc}-111111111111",
-            image_id="sha256:1234567890abcdef",
-            user="10001:10001" if svc != "cell" else "0:0",
-            privileged=False,
-            read_only_rootfs=True,
-            cap_drop=("ALL",),
-            cap_add=() if svc != "cell" else ("SETUID", "SETGID", "SYS_ADMIN", "CHOWN", "KILL"),
-            security_opt=("no-new-privileges:true",) if svc != "cell" else ("seccomp=../docker/seccomp-cell.json",),
-            pid_mode="",
-            ipc_mode="",
-            network_mode="aiagent_rpc",
-            networks=("aiagent_db", "aiagent_rpc", "aiagent_egress")
-            if svc == "sentinel"
-            else (("aiagent_sandbox_rpc",) if svc == "cell" else ("aiagent_db", "aiagent_rpc")),
-            mounts=(),
-            secrets=("sandbox_rpc_key",) if svc == "cell" else (),
-            memory_limit=512 * 1024 * 1024,
-            pids_limit=256,
-        )
-        for svc in (*docker_attestation.CONTROL_SERVICES, "cell")
-    ]
-    att = docker_attestation.evaluate_container_posture(
-        containers,
-        internal_networks={"aiagent_db", "aiagent_rpc", "aiagent_sandbox_rpc"},
-        direct_egress_blocked=True,
-        rpc_authenticated=True,
-        landlock_enforced=True,
-        cgroup_enforced=True,
-        workspace_isolated=True,
-        ttl_seconds=86400,
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-r208-sched",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-1234",
+        profile="production",
     )
-    key = bytes.fromhex((paths.secrets_dir / "attestation_hmac_key").read_text(encoding="utf-8").strip())
-    signed = docker_attestation.sign_docker_attestation(att, key)
-    paths.isolation_file.write_text(json.dumps(signed), encoding="utf-8")
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
 
-    # Skip renewal when remaining TTL >= min_remaining_seconds
-    skipped = ops.renew_docker_attestation(paths, min_remaining_seconds=3600)
-    assert skipped["ok"] is True and skipped["renewed"] is False and skipped["reason"] == "ttl_sufficient"
+    drift_runner, cmds = _make_drift_mock_runner(engine_id="engine-1234")
+    # Issue an initial full-runtime attestation that matches the live runner
+    init_res = ops.run_docker_attest(
+        paths,
+        project="aiagent",
+        phase="full-runtime",
+        state=state,
+        ttl_seconds=86400,
+        docker_bin="docker",
+        runner=drift_runner,
+    )
+    assert init_res["ok"] is True
+    cmds.clear()
+
+    # Stage A drift check ALWAYS runs even when remaining TTL >= min_remaining_seconds;
+    # skips Stage B only because no drift was detected AND TTL is sufficient.
+    skipped = ops.renew_docker_attestation(
+        paths,
+        min_remaining_seconds=3600,
+        docker_bin="docker",
+        runner=drift_runner,
+    )
+    assert skipped["ok"] is True
+    assert skipped["renewed"] is False
+    assert skipped["driftDetected"] is False
+    assert skipped["reason"] == "no_drift_and_ttl_sufficient"
+    assert any("info" in c for c in cmds), "Stage A drift check must run docker info even when TTL is healthy"
+    assert not any("exec" in c for c in cmds), (
+        "Stage B active probes should be skipped when no drift and TTL sufficient"
+    )
 
     # Generate host-side renewal schedule snippets (systemd, cron, windows)
     sched = ops.generate_renewal_schedule(paths, fmt="all", interval_hours=6, min_remaining_seconds=7200)
     assert sched["ok"] is True
     assert sched["agentDockerAccessGranted"] is False
     assert "aiagent-ops attest-renew" in sched["snippets"]["systemd"]["serviceUnit"]
+    assert "--expected-deployment-identity dep-r208-sched" in sched["snippets"]["systemd"]["serviceUnit"]
     assert "OnUnitActiveSec=6h" in sched["snippets"]["systemd"]["timerUnit"]
     assert "0 */6 * * *" in sched["snippets"]["cron"]["entry"]
+    assert ".attest-renew-aiagent.log" in sched["snippets"]["cron"]["entry"]
     assert "Register-ScheduledTask" in sched["snippets"]["windows"]["powershell"]
+    assert "AIAgentAttestationRenew-aiagent" in sched["snippets"]["windows"]["powershell"]
 
 
 def test_r2_08_restart_and_update_lifecycle_fail_closed(tmp_path: Path) -> None:
@@ -1011,3 +1093,348 @@ def test_r2_08_restart_and_update_lifecycle_fail_closed(tmp_path: Path) -> None:
             readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
         )
     assert len([c for c in cmds if "up" in c]) == recreate_cmds_before
+
+
+# ==============================================================================
+# R3-03: Lightweight Automatic Attestation Lifecycle & Two-Stage Drift Check
+# ==============================================================================
+
+
+def test_r3_03_deployment_state_generations_and_compose_env_bindings(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+
+    # Backward-compatible from_dict defaults when older state file lacks R3-03 fields
+    legacy = ops.DeploymentState.from_dict(
+        {
+            "schemaVersion": "1.0",
+            "deploymentIdentity": "dep-legacy-01",
+            "composeProject": "aiagent",
+            "dockerEngineId": "engine-xyz",
+        }
+    )
+    assert legacy.deploymentGeneration == 1
+    assert legacy.attestationGeneration == 0
+    assert legacy.autoRenewEnabled is True
+    assert legacy.autoRenewBackend == ""
+    assert legacy.autoRenewIntervalHours == 6
+
+    # Write effectiveComposeSha256 into isolation.json and verify _compose_env_for exports mandatory runtime bindings
+    paths.isolation_file.write_text(
+        json.dumps({"effectiveComposeSha256": "deadbeef" * 8}),
+        encoding="utf-8",
+    )
+    env = ops._compose_env_for(paths, "production", state=legacy)
+    assert env["AIAGENT_ENGINE_IDENTITY"] == "engine-xyz"
+    assert env["AIAGENT_EFFECTIVE_COMPOSE_SHA256"] == "deadbeef" * 8
+
+
+def test_r3_03_two_stage_renew_drift_triggers_renewal_and_inspection_error_revokes(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-r303-drift",
+        composeProject="aiagent",
+        dockerContext="default",
+        dockerEngineId="engine-1234",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    runner_v1, _ = _make_drift_mock_runner(engine_id="engine-1234", cid_suffix="1111111111111111")
+    init_res = ops.run_docker_attest(
+        paths,
+        project="aiagent",
+        phase="full-runtime",
+        state=state,
+        ttl_seconds=86400,
+        docker_bin="docker",
+        runner=runner_v1,
+    )
+    assert init_res["ok"] is True
+    assert init_res["attestationGeneration"] == 1
+    saved_after_init = ops.load_deployment_state(paths.effective_deploy_state_file)
+    assert saved_after_init is not None and saved_after_init.attestationGeneration == 1
+
+    # 1. Wrong expected_deployment_identity fails closed without touching attestation
+    mismatch = ops.renew_docker_attestation(
+        paths,
+        expected_deployment_identity="dep-WRONG",
+        min_remaining_seconds=3600,
+        docker_bin="docker",
+        runner=runner_v1,
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["reason"] == "deployment_identity_mismatch"
+
+    # 2. Container ID drift while TTL is still ~24h MUST trigger Stage B full renewal & bump attestationGeneration
+    runner_drifted, cmds_drift = _make_drift_mock_runner(engine_id="engine-1234", cid_suffix="9999999999999999")
+    renewed = ops.renew_docker_attestation(
+        paths,
+        min_remaining_seconds=3600,
+        docker_bin="docker",
+        runner=runner_drifted,
+    )
+    assert renewed["ok"] is True
+    assert renewed["renewed"] is True
+    assert renewed["driftDetected"] is True
+    assert renewed["reason"] == "drift_detected"
+    assert renewed["attestation"]["attestationGeneration"] == 2
+    assert any("exec" in c for c in cmds_drift), "Stage B active probes must run on drift"
+    saved_after_renew = ops.load_deployment_state(paths.effective_deploy_state_file)
+    assert saved_after_renew is not None and saved_after_renew.attestationGeneration == 2
+
+    # 3. Live inspection failure MUST fail closed and write REVOKED (TRANSIENT_INSPECTION_FAILURE)
+    runner_err, _ = _make_drift_mock_runner(fail_inspect=True)
+    failed = ops.renew_docker_attestation(
+        paths,
+        min_remaining_seconds=3600,
+        docker_bin="docker",
+        runner=runner_err,
+    )
+    assert failed["ok"] is False
+    assert failed["renewed"] is False
+    assert failed["revoked"] is True
+    assert failed["failureReason"] == docker_attestation.AttestationFailureReason.TRANSIENT_INSPECTION_FAILURE.value
+    iso_after_fail = json.loads(paths.isolation_file.read_text(encoding="utf-8"))
+    assert iso_after_fail["revoked"] is True
+    assert iso_after_fail["attestationPhase"] == "REVOKED"
+    assert iso_after_fail["revokedReason"] == "TRANSIENT_INSPECTION_FAILURE"
+
+
+def test_r3_03_renew_schedule_systemd_user_and_crontab_idempotent(tmp_path: Path) -> None:
+    import subprocess
+
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-sched-01",
+        composeProject="proj-alpha",
+        dockerContext="prod-ctx",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    xdg_dir = tmp_path / "xdg"
+    test_env = {"XDG_CONFIG_HOME": str(xdg_dir), "HOME": str(tmp_path)}
+
+    # --- 1. systemd-user backend (mocked systemctl --user) ---
+    systemd_cmds: list[list[str]] = []
+
+    def systemd_runner(cmd: list[str], env: dict[str, str] | None, timeout: int) -> subprocess.CompletedProcess[str]:
+        systemd_cmds.append(cmd)
+        if cmd[:3] == ["systemctl", "--user", "show-environment"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="HOME=/tmp/test\n", stderr="")
+        if cmd[:3] == ["systemctl", "--user", "is-active"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+        if cmd[:2] == ["crontab", "-l"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no crontab for user")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    inst_sys = ops.install_renewal_schedule(
+        paths,
+        state=state,
+        fmt="auto",
+        interval_hours=4,
+        min_remaining_seconds=3600,
+        runner=systemd_runner,
+        env=test_env,
+    )
+    assert inst_sys["ok"] is True
+    assert inst_sys["backend"] == "systemd-user"
+    svc_file = Path(inst_sys["servicePath"])
+    tmr_file = Path(inst_sys["timerPath"])
+    assert svc_file.is_file() and tmr_file.is_file()
+    svc_content = svc_file.read_text(encoding="utf-8")
+    assert "--project proj-alpha" in svc_content
+    assert "--docker-context prod-ctx" in svc_content
+    assert "--expected-deployment-identity dep-sched-01" in svc_content
+    assert "--min-remaining-seconds 3600" in svc_content
+    assert "OnUnitActiveSec=4h" in tmr_file.read_text(encoding="utf-8")
+
+    st_sys = ops.renewal_schedule_status(paths, state=state, runner=systemd_runner, env=test_env)
+    assert st_sys["installed"] is True
+    assert st_sys["backend"] == "systemd-user"
+    assert st_sys["systemd"]["active"] is True
+
+    uni_sys = ops.uninstall_renewal_schedule(paths, state=state, fmt="auto", runner=systemd_runner, env=test_env)
+    assert uni_sys["ok"] is True and "systemd-user" in uni_sys["removed"]
+    assert not svc_file.exists() and not tmr_file.exists()
+
+    # --- 2. crontab fallback backend (idempotent, zero duplicate lines) ---
+    crontab_store = {"text": "0 3 * * * /usr/local/bin/unrelated-job\n"}
+
+    def cron_runner(cmd: list[str], env: dict[str, str] | None, timeout: int) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "systemctl":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Failed to connect to bus")
+        if cmd == ["crontab", "-l"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=crontab_store["text"], stderr="")
+        if len(cmd) == 2 and cmd[0] == "crontab":
+            crontab_store["text"] = Path(cmd[1]).read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    c1 = ops.install_renewal_schedule(
+        paths, state=state, fmt="auto", interval_hours=6, runner=cron_runner, env=test_env
+    )
+    c2 = ops.install_renewal_schedule(
+        paths, state=state, fmt="auto", interval_hours=6, runner=cron_runner, env=test_env
+    )
+    assert c1["ok"] is True and c1["backend"] == "crontab"
+    assert c2["ok"] is True and c2["backend"] == "crontab"
+    marker = "# aiagent-attest-renew:proj-alpha"
+    marker_lines = [ln for ln in crontab_store["text"].splitlines() if marker in ln]
+    assert len(marker_lines) == 1, f"expected zero duplicate crontab entries, got {marker_lines}"
+    assert "/usr/local/bin/unrelated-job" in crontab_store["text"]
+    assert ".attest-renew-proj-alpha.log" in marker_lines[0]
+
+    st_cron = ops.renewal_schedule_status(paths, state=state, runner=cron_runner, env=test_env)
+    assert st_cron["installed"] is True
+    assert st_cron["backend"] == "crontab"
+    assert st_cron["crontab"]["entryCount"] == 1
+
+    uni_cron = ops.uninstall_renewal_schedule(paths, state=state, fmt="auto", runner=cron_runner, env=test_env)
+    assert uni_cron["ok"] is True and "crontab" in uni_cron["removed"]
+    assert marker not in crontab_store["text"]
+    assert "/usr/local/bin/unrelated-job" in crontab_store["text"]
+
+
+def test_r3_03_restart_and_update_bump_deployment_generation_and_revoke_before_recreate(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-gen-bump",
+        deploymentMode="docker",
+        resourceProfile="core-2g",
+        composeProject="prod-gen",
+        composeOverlays=("compose.core-2g.yaml",),
+        dockerContext="prod-ctx",
+        port=8095,
+        profile="production",
+        dockerEngineId="engine-1234",
+        deploymentGeneration=1,
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+    paths.isolation_file.write_text(
+        json.dumps({"mode": "docker", "attestationPhase": "full-runtime"}), encoding="utf-8"
+    )
+
+    revoked_seen_before_up: list[dict[str, object]] = []
+    base_runner, _ = _make_healthy_mock_runner(tmp_path / "deploy" / "compose")
+
+    def observing_runner(cmd, env, timeout):
+        if "up" in cmd and "-d" in cmd:
+            assert paths.isolation_file.is_file(), "isolation.json must be revoked atomically (not unlinked)"
+            revoked_seen_before_up.append(json.loads(paths.isolation_file.read_text(encoding="utf-8")))
+        return base_runner(cmd, env, timeout)
+
+    rst = ops.restart_services(
+        paths,
+        state=state,
+        runner=observing_runner,
+        attest_fn=lambda *a, **kw: {"ok": True, "phase": "full-runtime", "failures": [], "attestationGeneration": 2},
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert rst["ok"] is True
+    assert rst["deploymentGeneration"] == 2
+    assert len(revoked_seen_before_up) == 1
+    assert revoked_seen_before_up[0]["revoked"] is True
+    assert revoked_seen_before_up[0]["revokedReason"] == "CONTAINER_RECREATED"
+    persisted_after_rst = ops.load_deployment_state(paths.effective_deploy_state_file)
+    assert persisted_after_rst is not None and persisted_after_rst.deploymentGeneration == 2
+
+    upd = ops.update_deployment(
+        paths,
+        state=persisted_after_rst,
+        runner=observing_runner,
+        attest_fn=lambda *a, **kw: {"ok": True, "phase": "full-runtime", "failures": [], "attestationGeneration": 3},
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert upd["ok"] is True
+    assert upd["deploymentState"]["deploymentGeneration"] == 3
+    assert len(revoked_seen_before_up) == 2
+    assert revoked_seen_before_up[1]["revoked"] is True
+    assert revoked_seen_before_up[1]["revokedReason"] == "CONTAINER_RECREATED"
+    persisted_after_upd = ops.load_deployment_state(paths.effective_deploy_state_file)
+    assert persisted_after_upd is not None and persisted_after_upd.deploymentGeneration == 3
+
+
+def test_r3_03_cold_bootstrap_no_auto_renew_emits_warning_and_persists_disabled(tmp_path: Path) -> None:
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    runner, cmds = _make_healthy_mock_runner(tmp_path / "deploy" / "compose")
+
+    res = ops.cold_bootstrap(
+        paths,
+        min_disk_bytes=1,
+        auto_renew=False,
+        runner=runner,
+        readyz_probe_fn=lambda _url: (200, {"ready": True}, None),
+    )
+    assert res["ok"] is True
+    assert res["state"] == "READY"
+    assert res["deploymentState"]["autoRenewEnabled"] is False
+    assert res["deploymentState"]["autoRenewBackend"] == "disabled"
+    assert any("24h" in w and "fail closed" in w for w in res["warnings"])
+    assert not any(c[0] in ("systemctl", "crontab") for c in cmds)
+    saved = ops.load_deployment_state(paths.effective_deploy_state_file)
+    assert saved is not None
+    assert saved.autoRenewEnabled is False
+    assert saved.autoRenewBackend == "disabled"
+
+
+def test_r3_03_repair_runs_renew_unconditionally_and_uninstall_revokes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+
+    paths = _setup_bootstrap_fixture(tmp_path, with_provider_key=True, populate_all_secrets=True)
+    state = ops.DeploymentState(
+        deploymentIdentity="dep-rep-uni",
+        composeProject="proj-rep",
+        dockerContext="default",
+        dockerEngineId="engine-1234",
+        profile="production",
+    )
+    ops.save_deployment_state(paths.effective_deploy_state_file, state)
+
+    # 1. repair runs renew_docker_attestation unconditionally even if isolation.json looks healthy
+    renew_called: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        platform_doctor,
+        "run_platform_doctor",
+        lambda **kw: {"overallStatus": "SUPPORTED", "checks": []},
+    )
+    monkeypatch.setattr(
+        ops,
+        "renew_docker_attestation",
+        lambda *a, **kw: renew_called.append(kw) or {"ok": True, "renewed": False, "driftDetected": False},
+    )
+    rc_rep = ops.main(["--repo-root", str(tmp_path), "repair", "--json"])
+    assert rc_rep == 0
+    assert len(renew_called) == 1
+    assert renew_called[0]["expected_deployment_identity"] == "dep-rep-uni"
+    capsys.readouterr()
+
+    # 2. uninstall --confirm uninstalls renewal schedule AND revokes isolation.json
+    paths.isolation_file.write_text(
+        json.dumps({"mode": "docker", "attestationPhase": "full-runtime"}), encoding="utf-8"
+    )
+    unsched_called: list[str] = []
+    monkeypatch.setattr(
+        ops,
+        "verify_docker_engine_identity",
+        lambda *a, **kw: {"engineId": "engine-1234"},
+    )
+    monkeypatch.setattr(
+        ops,
+        "uninstall_renewal_schedule",
+        lambda *a, **kw: unsched_called.append(str(kw.get("project"))) or {"ok": True, "removed": ["crontab"]},
+    )
+    monkeypatch.setattr(
+        ops,
+        "_run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    rc_uni = ops.main(["--repo-root", str(tmp_path), "uninstall", "--confirm", "--json"])
+    assert rc_uni == 0
+    uni_out = json.loads(capsys.readouterr().out)
+    assert unsched_called == ["proj-rep"]
+    assert uni_out["attestationRevocation"]["revoked"] is True
+    iso_revoked = json.loads(paths.isolation_file.read_text(encoding="utf-8"))
+    assert iso_revoked["revoked"] is True
