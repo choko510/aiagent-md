@@ -457,10 +457,12 @@ fn workspace_links_panel_renders_all_destinations_and_explicit_non_parity_except
     });
     assert!(!full.shapes.is_empty());
     assert_eq!(tel.rendered_destinations, 4);
-    assert_eq!(tel.exception_notices_shown, 1);
+    assert_eq!(tel.companion_notices_shown, 1);
     assert_eq!(
-        state.classic_web_url("/ntlint/rules").as_deref(),
-        Some("https://app.example.com/ntlint/rules")
+        state
+            .rust_web_url("/?tab=console&sub=development")
+            .as_deref(),
+        Some("https://app.example.com/?tab=console&sub=development")
     );
     full.drop_without_applying_deltas();
 }
@@ -527,8 +529,8 @@ fn r2_panels_additional_contracts_and_lifecycle_transitions() {
 
     // WorkspaceDestination classic_web_exception_path & NativeStatusImplemented
     assert_eq!(
-        WorkspaceDestination::Console.classic_web_exception_path(),
-        Some("/console/settings")
+        WorkspaceDestination::Console.rust_web_path(),
+        "/?tab=console&sub=tasks"
     );
     let mut ws = WorkspaceLinksState::default();
     ws.entries[0].parity_status = workspace_links::DestinationParityStatus::NativeStatusImplemented;

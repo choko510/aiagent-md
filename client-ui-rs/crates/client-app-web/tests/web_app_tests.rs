@@ -1,9 +1,9 @@
 use client_app_web::browser_adapter::{
     AttachmentPickPolicy, BrowserAdapterError, BrowserCapabilities, BrowserImeAdapter,
     BrowserObserveAdapter, BrowserSseAction, BrowserSseAdapter, BrowserSupportDecision,
-    CLASSIC_REACT_FALLBACK_PATH, DeepLinkTarget, FetchCredentialsMode, HttpMethod,
-    ObjectUrlRegistry, PickedFileCandidate, build_same_origin_fetch_plan, evaluate_browser_support,
-    parse_deep_link, prepare_clipboard_text, prepare_safe_download, validate_picked_files,
+    DeepLinkTarget, FetchCredentialsMode, HttpMethod, ObjectUrlRegistry, PickedFileCandidate,
+    STATIC_RECOVERY_PATH, build_same_origin_fetch_plan, evaluate_browser_support, parse_deep_link,
+    prepare_clipboard_text, prepare_safe_download, validate_picked_files,
 };
 use client_app_web::browser_executor::{
     apply_activity_response, apply_approval_outcome_unknown, apply_auth_session_response,
@@ -580,7 +580,7 @@ fn cui_t18_negative_tests_reject_dynamic_wasm_eval_inline_style_and_script_injec
 }
 
 #[test]
-fn browser_capability_fallback_routes_unsupported_browsers_to_classic_react() {
+fn browser_capability_fallback_routes_unsupported_browsers_to_static_recovery() {
     let full = BrowserCapabilities::modern_supported();
     assert_eq!(
         evaluate_browser_support(&full),
@@ -593,9 +593,9 @@ fn browser_capability_fallback_routes_unsupported_browsers_to_classic_react() {
     };
     assert_eq!(
         evaluate_browser_support(&no_wasm),
-        BrowserSupportDecision::FallbackToClassicReact {
+        BrowserSupportDecision::FallbackToStaticRecovery {
             missing_features: vec!["WebAssembly".to_owned()],
-            fallback_path: CLASSIC_REACT_FALLBACK_PATH.to_owned(),
+            fallback_path: STATIC_RECOVERY_PATH.to_owned(),
         }
     );
 
@@ -607,11 +607,11 @@ fn browser_capability_fallback_routes_unsupported_browsers_to_classic_react() {
         web_socket: false,
     };
     match evaluate_browser_support(&legacy) {
-        BrowserSupportDecision::FallbackToClassicReact {
+        BrowserSupportDecision::FallbackToStaticRecovery {
             missing_features,
             fallback_path,
         } => {
-            assert_eq!(fallback_path, "/");
+            assert_eq!(fallback_path, "/recovery");
             assert_eq!(missing_features.len(), 4);
         }
         BrowserSupportDecision::Supported => panic!("legacy browser must fall back to /"),

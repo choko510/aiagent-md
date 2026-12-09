@@ -1410,7 +1410,7 @@ impl DesktopAppState {
                                 WorkspaceLinksAction::NavigateNative(dest) => {
                                     self.workspace_links.active_destination = Some(dest);
                                 }
-                                WorkspaceLinksAction::OpenClassicWebException { url, .. } => {
+                                WorkspaceLinksAction::OpenRustWebSurface { url, .. } => {
                                     self.status_notice = format!("Trusted workspace link ready: {url}");
                                 }
                             }

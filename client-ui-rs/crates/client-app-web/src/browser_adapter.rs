@@ -33,8 +33,8 @@ pub const DEFAULT_MAX_BATCH_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_MAX_BATCH_FILES: usize = 10;
 /// Maximum clipboard payload size (1 MiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
-/// Classic React fallback route when browser lacks required WASM/ESM/Stream capabilities.
-pub const CLASSIC_REACT_FALLBACK_PATH: &str = "/";
+/// Static React-free recovery route when browser lacks required WASM/ESM/Stream capabilities.
+pub const STATIC_RECOVERY_PATH: &str = "/recovery";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserAdapterError {
@@ -966,7 +966,7 @@ fn sanitize_path_segment(seg: &str) -> Result<String, BrowserAdapterError> {
 }
 
 // ============================================================================
-// 9. Browser Capability Detection & Classic React `/` Fallback Decision
+// 9. Browser Capability Detection & React-free `/recovery` Fallback Decision
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -996,13 +996,13 @@ impl BrowserCapabilities {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BrowserSupportDecision {
     Supported,
-    FallbackToClassicReact {
+    FallbackToStaticRecovery {
         missing_features: Vec<String>,
         fallback_path: String,
     },
 }
 
-/// Evaluates browser capabilities and routes unsupported browsers to the `/` classic React fallback.
+/// Evaluates browser capabilities and routes unsupported browsers to the `/recovery` static recovery page.
 #[must_use]
 pub fn evaluate_browser_support(caps: &BrowserCapabilities) -> BrowserSupportDecision {
     let mut missing = Vec::new();
@@ -1021,9 +1021,9 @@ pub fn evaluate_browser_support(caps: &BrowserCapabilities) -> BrowserSupportDec
     if missing.is_empty() {
         BrowserSupportDecision::Supported
     } else {
-        BrowserSupportDecision::FallbackToClassicReact {
+        BrowserSupportDecision::FallbackToStaticRecovery {
             missing_features: missing,
-            fallback_path: CLASSIC_REACT_FALLBACK_PATH.to_owned(),
+            fallback_path: STATIC_RECOVERY_PATH.to_owned(),
         }
     }
 }
