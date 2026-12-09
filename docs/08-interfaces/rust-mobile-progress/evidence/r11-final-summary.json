@@ -1,5 +1,5 @@
 {
-  "campaign": "R11-Final",
+  "campaign": "R11-Final-Hotfix",
   "repository": "https://github.com/choko510/aiagent-md",
   "prNumber": 168,
   "branch": "integration/rust-mobile-r5-final",
@@ -16,51 +16,90 @@
     "reactPreRemovalFixed": "fc233984087634fbbaafdb8491576db7b00517ec",
     "r10Head": "08c8169ec002080392e91491052452cca2cb8005",
     "r11Head": "61b53ecfdc52387872747facd51b7b557815a959",
-    "r11FinalRound1": "05ed030d88c8caba075e88961976844197fa23a7",
-    "r11FinalRound2": "4f7b3d2785bdd9daa23d35d726bf80aa1914b69f",
-    "pr169Head": "da6b595b24c7d0415231ab4b07ed17243fe74621"
+    "r11FinalPreHotfix": "8ae5c2873ab785012c34ed0002bfd59a8bcd8efe",
+    "hotfixBatch2CoreWeb": "01975edd8590f6588e320f9ee11963b19afda611",
+    "hotfixBatch3And4AcceptanceCi": "79f5e646e32b065f3f16b4901234c5e74c5f959c",
+    "hotfixRound1Remediation": "b6a7d4b529eb4937389f2ad92e0ac056dbf392c6",
+    "hotfixCiAlignment": "de465d9f05612a0a42e2647c12ddde45223b2ee8",
+    "pr169Head": "f286d37bb1d02598922a075e0c95b0dcb2b42ed8"
+  },
+  "wasmBundle": {
+    "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
+    "rawBytes": 2389694,
+    "gzipBytes": 575853,
+    "sha256": "cbb655aae6381dd5e0d37c395bcf2f114979c10fe573c11855e077228ce7d7af"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
-    "cargoTestWorkspaceLocked": "PASS",
-    "ruffCheck": "PASS",
+    "cargoTestWorkspaceLocked": {
+      "status": "PASS",
+      "passed": 259,
+      "failed": 0,
+      "ignored": 0
+    },
+    "cargoCheckIosCrossTarget": "PASS",
+    "ruffCheckAndFormat": "PASS",
     "r11ContractAndPg15E2E": {
-      "passed": 10,
+      "passed": 8,
       "failed": 0,
       "skipped": 0,
-      "durationSec": 42.8
+      "requiredFlows": 19
     },
-    "soak60m": {
-      "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-final-soak-60m.json",
-      "durationSec": 3601.8,
-      "totalCycles": 1458,
-      "latencyP50Ms": 463.67,
-      "latencyP95Ms": 532.19,
-      "domNodesStart": 170,
-      "domNodesEnd": 159,
-      "jsHeapUsedStartBytes": 3458040,
-      "jsHeapUsedEndBytes": 3335630,
-      "chromiumRssStartKb": 442684,
-      "chromiumRssEndKb": 405680,
-      "pageErrorsCount": 0,
-      "consoleErrorsCount": 1,
-      "summaryPassedFlag": false,
-      "note": "1 console error occurred at t=1.8s startup; 0 new console or page errors across remaining 1457 cycles / 3600s"
+    "dockerSelfhostingSmokeCi": "PASS",
+    "pr169IsolatedIntegration": {
+      "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf08-pr169-integration.json",
+      "pr169BranchModified": false,
+      "passed": 64,
+      "failed": 1,
+      "soleFailureReason": "PR #169 hardcoded schema == 62 vs PR #168 schema 65 (recorded in rebase_followups_for_pr169)"
+    },
+    "legacyRegressionLedger": {
+      "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf06-legacy-regression-ledger.md",
+      "deletedTestFunctionsAudited": 20,
+      "covered": 10,
+      "retiredReactOnly": 1,
+      "missingCoverage": 9
+    },
+    "soak": {
+      "legacy60mArtifact": {
+        "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-final-soak-60m.json",
+        "preservedUntouched": true,
+        "durationSec": 3601.8,
+        "totalCycles": 1458,
+        "pageErrorsCount": 0,
+        "consoleErrorsCount": 1,
+        "summaryPassedFlag": false,
+        "rootCause": "Pre-login GET /v1/auth/session probe returned expected HTTP 401 before login submit; 0 post-login errors across 1457 cycles / 3600s"
+      },
+      "reproducibleRunnerVerify": {
+        "runner": "client-ui-rs/scripts/run_r11_soak.py",
+        "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf07-soak-verify.json",
+        "headSha": "de465d9f05612a0a42e2647c12ddde45223b2ee8",
+        "durationSec": 20.77,
+        "iterations": 7,
+        "preLoginConsoleErrors": 1,
+        "postLoginConsoleErrors": 0,
+        "pageErrors": 0,
+        "http5xxCount": 0,
+        "reloadsVerified": 3,
+        "verdict": "PASS"
+      },
+      "full60mOnFinalHead": "NOT_RUN_ON_FINAL_HEAD"
     }
   },
   "independentReview": {
-    "reviewerA": {
-      "round2": "FAIL (2 P0, 3 P1, 1 P2)",
-      "round3": "PASS (0 P0, 0 P1, 0 P2)"
+    "hotfixRound1": {
+      "headSha": "79f5e646e32b065f3f16b4901234c5e74c5f959c",
+      "reviewerA": "NEEDS_FIX (2 P1, 5 P2)",
+      "reviewerB": "NEEDS_FIX (2 P1, 2 P2)",
+      "reviewerC": "NEEDS_FIX (3 P0, 4 P2)"
     },
-    "reviewerB": {
-      "round2": "FAIL (2 P1, 2 P2)",
-      "round3": "PASS (0 P0, 0 P1, 0 P2)"
-    },
-    "reviewerC": {
-      "round2": "PASS (0 P0, 0 P1, 0 P2)",
-      "round3": "PASS (unchanged)"
+    "hotfixRound2": {
+      "headSha": "b6a7d4b529eb4937389f2ad92e0ac056dbf392c6",
+      "reviewerA": "ACCEPT (0 P0, 0 P1, 0 P2)",
+      "reviewerB": "ACCEPT (0 P0, 0 P1, 0 P2)",
+      "reviewerC": "ACCEPT (0 P0, 0 P1, 0 P2)"
     }
   }
 }
