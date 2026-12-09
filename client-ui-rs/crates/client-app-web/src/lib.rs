@@ -13,6 +13,7 @@
 pub mod browser_adapter;
 pub mod browser_executor;
 pub mod cui_t18_guard;
+pub mod customization_v2_ui;
 pub mod dom_patch;
 pub mod workspace;
 pub mod workspace_contracts;
@@ -346,6 +347,7 @@ pub struct WebAppController {
     pub approval_disclosures: BTreeMap<String, (bool, String)>,
     pub last_synced_draft_key: Option<String>,
     pub target_drafts: BTreeMap<String, String>,
+    pub customization_v2: customization_v2_ui::WebCustomizationV2Runtime,
 }
 
 impl Default for WebAppController {
@@ -418,6 +420,7 @@ impl WebAppController {
             approval_disclosures: BTreeMap::new(),
             last_synced_draft_key: None,
             target_drafts: BTreeMap::new(),
+            customization_v2: customization_v2_ui::WebCustomizationV2Runtime::new_empty(),
         }
     }
 
@@ -6373,6 +6376,24 @@ mod wasm_entry {
     pub fn web_app_cui_t18_status_json() -> String {
         CONTROLLER.with(|c| {
             serde_json::to_string(&c.borrow().cui_t18.status()).unwrap_or_else(|_| "{}".to_owned())
+        })
+    }
+
+    #[wasm_bindgen]
+    pub fn web_app_render_v2_slots_html() -> String {
+        CONTROLLER.with(|c| c.borrow().customization_v2.render_slots_html())
+    }
+
+    #[wasm_bindgen]
+    pub fn web_app_apply_theme_v2_cssom() -> Result<usize, JsValue> {
+        let win = web_sys::window().ok_or_else(|| JsValue::from_str("window unavailable"))?;
+        let doc = win
+            .document()
+            .ok_or_else(|| JsValue::from_str("document unavailable"))?;
+        CONTROLLER.with(|c| {
+            let resolved = c.borrow().customization_v2.resolved_theme_v2.clone();
+            crate::customization_v2_ui::apply_theme_v2_cssom(&doc, &resolved)
+                .map_err(|e| JsValue::from_str(&e))
         })
     }
 }

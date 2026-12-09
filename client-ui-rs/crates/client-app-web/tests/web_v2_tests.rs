@@ -1,0 +1,377 @@
+//! Web Platform 2.0 tests: CUI-T18 guard (v2 declarative allow + Guest WASM/script/inline-style block),
+//! CSP-safe CSSOM Theme v2 applicator, 6 reference extensions rendering simultaneously across 16 slots,
+//! Studio 2.0 / Extension Manager / Safe Mode / Bisect HTML output, and `/v1/ui/v2/*` DTO serialization.
+
+use client_app_web::WebAppController;
+use client_app_web::cui_t18_guard::{CuiT18Policy, CuiT18Violation, WasmSourceKind};
+use client_app_web::customization_v2_ui::{
+    ExtensionManagerWebState, SafeModeBisectWebState, StudioV2WebState, WebCustomizationV2Runtime,
+    apply_theme_v2_cssom, is_safe_cssom_property, render_extension_manager_html,
+    render_safe_mode_bisect_html, render_studio_v2_html,
+};
+use client_core::{
+    Capabilities, CompatibilityDiagnostic, ConflictCategory, DiagnosticSeverity,
+    all_reference_extensions,
+};
+use client_theme::{SemanticTokensV2, ThemeLayerPatchV2, resolve_theme_v2};
+use client_transport::{
+    ActivateV2Request, CapabilityExecuteV2Request, ComposeV2Request, DeviceSyncV2Request,
+    ExtensionInstallationDto, ExtensionStoragePutRequest, ImportExtensionV2Request,
+    MarketplacePackageV2Dto, PromoteLkgV2Request, ROUTE_UI_V2_ACTIVATE,
+    ROUTE_UI_V2_CAPABILITIES_EXECUTE, ROUTE_UI_V2_COMPOSE, ROUTE_UI_V2_IMPORT,
+    ROUTE_UI_V2_INSTALLATIONS, ROUTE_UI_V2_MARKETPLACE_PACKAGES, ROUTE_UI_V2_PROMOTE_LKG,
+    ROUTE_UI_V2_ROLLBACK, ROUTE_UI_V2_STATE, ROUTE_UI_V2_STUDIO_GENERATE, ROUTE_UI_V2_STUDIO_PATCH,
+    ReleaseApproveV2Request, ReleaseReasonV2Request, RollbackV2Request, StudioV2GenerateRequest,
+    StudioV2PatchRequest, WorkspaceConfigHeadDto, route_ui_v2_extension_storage_key,
+    route_ui_v2_release_approve, route_ui_v2_release_disable, route_ui_v2_release_export,
+    route_ui_v2_release_quarantine, route_ui_v2_release_revoke, route_ui_v2_sync_device,
+};
+use client_transport::client_ui_model::SlotId;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+#[test]
+fn cui_t18_guard_allows_v2_declarative_and_blocks_wasm_script_eval_inline_style() {
+    let policy = CuiT18Policy::default();
+
+    // Declarative v2 package kinds & manifests allowed
+    assert!(policy.verify_studio_package_kind("client-theme").is_ok());
+    assert!(policy.verify_studio_package_kind("client-ui").is_ok());
+    assert!(policy.verify_studio_package_kind("manifest-v2").is_ok());
+    assert!(matches!(
+        policy.verify_studio_package_kind("wasm-guest"),
+        Err(CuiT18Violation::UntrustedPackageKind { .. })
+    ));
+
+    for manifest in all_reference_extensions() {
+        assert!(policy.verify_declarative_manifest_v2(&manifest).is_ok());
+    }
+
+    // Tier 2 (Guest WASM) rejected fail-closed
+    let mut tier2 = all_reference_extensions().remove(0);
+    tier2.tier = 2;
+    assert!(matches!(
+        policy.verify_declarative_manifest_v2(&tier2),
+        Err(CuiT18Violation::DynamicGuestWasmForbidden { .. })
+    ));
+
+    // wasm_guest_enabled capability flag rejected fail-closed
+    let caps = Capabilities {
+        wasm_guest_enabled: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        policy.verify_capabilities(&caps),
+        Err(CuiT18Violation::CapabilityEscalationAttempt { .. })
+    ));
+
+    // Runtime guest WASM bytes rejected
+    assert!(matches!(
+        policy.verify_wasm_load(&WasmSourceKind::RuntimeGeneratedBytes { byte_len: 128 }, None),
+        Err(CuiT18Violation::DynamicGuestWasmForbidden { .. })
+    ));
+
+    // eval / <script> / <iframe> / javascript: / inline style= / on*= rejected
+    assert!(policy.audit_js_glue_source("eval('1+1')", None).is_err());
+    assert!(policy.audit_strict_csp_html("<script>alert(1)</script>").is_err());
+    assert!(policy.audit_strict_csp_html("<iframe src='x'></iframe>").is_err());
+    assert!(policy.audit_strict_csp_html("<a href='javascript:void(0)'>x</a>").is_err());
+    assert!(policy.audit_strict_csp_html("<div style=\"color:red\">x</div>").is_err());
+    assert!(policy.audit_strict_csp_html("<button onclick=\"x()\">x</button>").is_err());
+}
+
+#[test]
+fn cssom_theme_v2_applicator_is_csp_safe_and_updates_tokens() {
+    let mut active_props: BTreeMap<String, String> = BTreeMap::new();
+    let (dark, _) = resolve_theme_v2(&SemanticTokensV2::builtin_dark(), None, None, None, true);
+    let diff1 = apply_theme_v2_cssom(&mut active_props, &dark);
+    assert!(!diff1.set_properties.is_empty());
+    assert!(active_props.contains_key("--aiagent-background"));
+    assert!(active_props.contains_key("--aiagent-foreground"));
+    assert!(active_props.keys().all(|k| k.starts_with("--aiagent-")));
+
+    // Second apply with a valid accent patch only diffs changed properties
+    let patch = ThemeLayerPatchV2 {
+        accent: Some("#7C3AED".to_string()),
+        ..Default::default()
+    };
+    let (patched, _) =
+        resolve_theme_v2(&SemanticTokensV2::builtin_dark(), Some(&patch), None, None, true);
+    let diff2 = apply_theme_v2_cssom(&mut active_props, &patched);
+    assert!(diff2.set_properties.contains_key("--aiagent-accent"));
+    assert_eq!(active_props.get("--aiagent-accent").map(String::as_str), Some("#7C3AED"));
+
+    // Reject unsafe CSSOM injection attempts
+    assert!(!is_safe_cssom_property("--other-var", "#fff"));
+    assert!(!is_safe_cssom_property("--aiagent-bg", "url(https://evil.test/x)"));
+    assert!(!is_safe_cssom_property("--aiagent-bg", "#fff; background: red"));
+    assert!(!is_safe_cssom_property("--aiagent-bg", "javascript:alert(1)"));
+}
+
+#[test]
+fn web_dom_renders_all_16_slots_and_6_reference_extensions_under_strict_csp() {
+    let mut ctrl = WebAppController::new();
+    assert_eq!(ctrl.customization_v2.candidates.len(), 0);
+
+    let plan = ctrl
+        .customization_v2
+        .load_reference_extensions(&ctrl.cui_t18)
+        .expect("6 reference extensions must pass CUI-T18");
+    assert!(!plan.has_blocked);
+    assert!(plan.can_auto_activate);
+    assert_eq!(plan.active_extension_ids.len(), 6);
+
+    let html = ctrl.customization_v2.render_slots_html();
+    // Strictly passes CUI-T18 + strict CSP (zero style=, zero on*=, zero <script>)
+    assert!(
+        ctrl.cui_t18.audit_strict_csp_html(&html).is_ok(),
+        "rendered HTML violated strict CSP: {html}"
+    );
+
+    // All 16 stable slots present in DOM
+    for slot in SlotId::ALL {
+        let marker = format!(r#"data-slot="{}""#, slot.as_str());
+        assert!(html.contains(&marker), "missing slot marker {marker}");
+    }
+
+    // All 6 reference extensions + mandatory provenance badges + 44px touch targets present
+    for ext_id in [
+        "ext.context-meter",
+        "ext.cost-tracker",
+        "ext.message-translator",
+        "ext.quick-prompts",
+        "ext.agent-progress",
+        "ext.custom-home",
+    ] {
+        assert!(html.contains(ext_id), "missing rendered extension {ext_id}");
+    }
+    assert!(html.contains("[Extension: Context Meter]"));
+    assert!(html.contains("[Extension: Custom Home]"));
+    assert!(html.contains("v2-touch-44"));
+}
+
+#[test]
+fn studio_v2_extension_manager_and_safe_mode_bisect_html_pass_strict_csp() {
+    let policy = CuiT18Policy::default();
+
+    // 1. Studio 2.0 HTML (with CAS patch, diff, diagnostics, and digest-bound approve)
+    let studio_state = StudioV2WebState {
+        prompt: "Add a compact context meter <script>alert(1)</script>".to_string(),
+        base_release_id: Some("rel-base-1".to_string()),
+        expected_base_artifact_sha256: Some("a".repeat(64)),
+        candidate_extension_id: Some("ext.context-meter".to_string()),
+        candidate_artifact_sha256: Some("b".repeat(64)),
+        diff_lines: vec!["+ slot: chat.header.widgets".to_string()],
+        diagnostics: vec![CompatibilityDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            category: ConflictCategory::CpuRamRenderNetBudget,
+            code: "ACTIVE_EXTENSIONS_SOFT_CAP_EXCEEDED".to_string(),
+            message: "25 active extensions".to_string(),
+            extensions: vec!["ext.context-meter".to_string()],
+            slot: None,
+            suggested_resolution: None,
+        }],
+        preview_html: WebCustomizationV2Runtime::new_empty().render_slots_html(),
+    };
+    let studio_html = render_studio_v2_html(&studio_state);
+    assert!(policy.audit_strict_csp_html(&studio_html).is_ok());
+    assert!(studio_html.contains("CAS Patch"));
+    assert!(studio_html.contains("Approve Digest"));
+    assert!(studio_html.contains(&"b".repeat(64)));
+
+    // 2. Extension Manager / Marketplace / Sync / Rollback HTML
+    let mgr_state = ExtensionManagerWebState {
+        head: Some(WorkspaceConfigHeadDto {
+            config_revision: 4,
+            revocation_epoch: 2,
+            active_snapshot_id: Some("snap-4".to_string()),
+            lkg_snapshot_id: Some("snap-3".to_string()),
+            host_policy_version: "2.0".to_string(),
+            updated_at: None,
+        }),
+        installations: vec![ExtensionInstallationDto {
+            extension_id: "ext.context-meter".to_string(),
+            package_kind: "client-ui".to_string(),
+            active_release_id: Some("rel-1".to_string()),
+            lkg_release_id: Some("rel-1".to_string()),
+            previous_release_id: None,
+            enabled: true,
+            pinned_version: Some("1.0.0".to_string()),
+            auto_update_policy: "manual".to_string(),
+            install_source: "studio".to_string(),
+            quarantined: false,
+            quarantine_reason: None,
+            crash_count: 0,
+            revision: 4,
+        }],
+        marketplace_packages: vec![MarketplacePackageV2Dto {
+            id: "pkg-1".to_string(),
+            extension_id: "ext.cost-tracker".to_string(),
+            version: "1.0.0".to_string(),
+            package_kind: "client-ui".to_string(),
+            visibility: "curated".to_string(),
+            publisher: "aiagent-reference".to_string(),
+            license: "Apache-2.0".to_string(),
+            artifact_sha256: "c".repeat(64),
+            manifest: json!({}),
+            published_at: None,
+        }],
+        applied_snapshot_sha256: Some("d".repeat(64)),
+    };
+    let mgr_html = render_extension_manager_html(&mgr_state);
+    assert!(policy.audit_strict_csp_html(&mgr_html).is_ok());
+    assert!(mgr_html.contains("Revision 4"));
+    assert!(mgr_html.contains("Promote LKG"));
+    assert!(mgr_html.contains("Rollback"));
+    assert!(mgr_html.contains("ext.cost-tracker"));
+
+    // 3. Safe Mode & Extension Bisect HTML
+    let safe_state = SafeModeBisectWebState {
+        safe_mode_active: true,
+        consecutive_failures: 3,
+        reason: Some("3 consecutive startup failures".to_string()),
+        bisect_active: true,
+        bisect_testing_extensions: vec!["ext.alpha".to_string(), "ext.beta".to_string()],
+        bisect_culprit: Some("ext.beta".to_string()),
+    };
+    let safe_html = render_safe_mode_bisect_html(&safe_state);
+    assert!(policy.audit_strict_csp_html(&safe_html).is_ok());
+    assert!(safe_html.contains(r#"data-protected-shell="true""#));
+    assert!(safe_html.contains("Restore Standard UI"));
+    assert!(safe_html.contains("Extension Bisect Active"));
+    assert!(safe_html.contains("Culprit isolated: <strong>ext.beta</strong>"));
+}
+
+#[test]
+fn transport_v2_routes_and_dtos_serialize_cleanly() {
+    assert_eq!(ROUTE_UI_V2_STATE, "/v1/ui/v2/state");
+    assert_eq!(ROUTE_UI_V2_INSTALLATIONS, "/v1/ui/v2/installations");
+    assert_eq!(ROUTE_UI_V2_COMPOSE, "/v1/ui/v2/compose");
+    assert_eq!(ROUTE_UI_V2_ACTIVATE, "/v1/ui/v2/activate");
+    assert_eq!(ROUTE_UI_V2_PROMOTE_LKG, "/v1/ui/v2/promote-lkg");
+    assert_eq!(ROUTE_UI_V2_ROLLBACK, "/v1/ui/v2/rollback");
+    assert_eq!(ROUTE_UI_V2_STUDIO_GENERATE, "/v1/ui/v2/studio/generate");
+    assert_eq!(ROUTE_UI_V2_STUDIO_PATCH, "/v1/ui/v2/studio/patch");
+    assert_eq!(ROUTE_UI_V2_IMPORT, "/v1/ui/v2/import");
+    assert_eq!(
+        ROUTE_UI_V2_MARKETPLACE_PACKAGES,
+        "/v1/ui/v2/marketplace/packages"
+    );
+    assert_eq!(
+        ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+        "/v1/ui/v2/capabilities/execute"
+    );
+
+    assert_eq!(
+        route_ui_v2_release_approve("r1"),
+        "/v1/ui/v2/releases/r1/approve"
+    );
+    assert_eq!(
+        route_ui_v2_release_disable("r1"),
+        "/v1/ui/v2/releases/r1/disable"
+    );
+    assert_eq!(
+        route_ui_v2_release_quarantine("r1"),
+        "/v1/ui/v2/releases/r1/quarantine"
+    );
+    assert_eq!(
+        route_ui_v2_release_revoke("r1"),
+        "/v1/ui/v2/releases/r1/revoke"
+    );
+    assert_eq!(
+        route_ui_v2_release_export("r1"),
+        "/v1/ui/v2/releases/r1/export"
+    );
+    assert_eq!(route_ui_v2_sync_device("dev-1"), "/v1/ui/v2/sync/dev-1");
+    assert_eq!(
+        route_ui_v2_extension_storage_key("ext.quick-prompts", "prefs"),
+        "/v1/ui/v2/extensions/ext.quick-prompts/storage/prefs"
+    );
+
+    // Round-trip key request DTOs
+    let compose_json = serde_json::to_string(&ComposeV2Request {
+        platform: "web".to_string(),
+        viewport_width_px: Some(1280),
+        candidate_release_ids: vec!["rel-1".to_string()],
+        exclusive_slot_owners: BTreeMap::new(),
+    })
+    .unwrap();
+    assert!(compose_json.contains("candidateReleaseIds"));
+
+    let activate_json = serde_json::to_string(&ActivateV2Request {
+        expected_config_revision: 1,
+        expected_snapshot_sha256: "a".repeat(64),
+        release_ids: vec!["rel-1".to_string()],
+        exclusive_slot_owners: BTreeMap::new(),
+    })
+    .unwrap();
+    assert!(activate_json.contains("expectedConfigRevision"));
+
+    let _ = serde_json::to_string(&PromoteLkgV2Request {
+        expected_config_revision: 2,
+        snapshot_id: "snap-2".to_string(),
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&RollbackV2Request {
+        expected_config_revision: 2,
+        target_snapshot_id: Some("snap-1".to_string()),
+        confirm_reauth: true,
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&StudioV2GenerateRequest {
+        package_kind: "client-ui".to_string(),
+        prompt: "Build cost tracker".to_string(),
+        extension_id: Some("ext.cost-tracker".to_string()),
+        version: Some("1.0.0".to_string()),
+        generation_mode: Some("llm".to_string()),
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&StudioV2PatchRequest {
+        base_release_id: "rel-1".to_string(),
+        expected_base_artifact_sha256: "b".repeat(64),
+        prompt: "Add compact toggle".to_string(),
+        version: Some("1.1.0".to_string()),
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&ReleaseApproveV2Request {
+        expected_artifact_sha256: "b".repeat(64),
+        approved_capabilities: vec!["context.usage.read".to_string()],
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&ReleaseReasonV2Request {
+        expected_config_revision: 2,
+        reason: "quarantine".to_string(),
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&ImportExtensionV2Request {
+        package_kind: "client-ui".to_string(),
+        manifest: json!({"schemaVersion": 2}),
+        expected_artifact_sha256: None,
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&DeviceSyncV2Request {
+        platform: "web".to_string(),
+        applied_config_revision: 2,
+        applied_revocation_epoch: 1,
+        applied_snapshot_id: Some("snap-2".to_string()),
+        safe_mode_active: false,
+        device_overrides: BTreeMap::new(),
+    })
+    .unwrap();
+    let _ = serde_json::to_string(&ExtensionStoragePutRequest {
+        value: json!({"compact": true}),
+        expected_revision: Some(0),
+    })
+    .unwrap();
+    let cap_json = serde_json::to_string(&CapabilityExecuteV2Request {
+        extension_id: "ext.context-meter".to_string(),
+        release_sha256: "c".repeat(64),
+        capability_id: "context.usage.read".to_string(),
+        revocation_epoch: 1,
+        payload: json!({}),
+        idempotency_key: Some("idem-1".to_string()),
+        approval_binding_sha256: None,
+    })
+    .unwrap();
+    assert!(cap_json.contains("capabilityId"));
+}

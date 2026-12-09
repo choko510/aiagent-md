@@ -1,4 +1,7 @@
+pub use client_ui_model;
+
 pub mod auth;
+pub mod customization_v2;
 pub mod dto;
 pub mod error;
 /// Legacy pure-Rust read-only TCP/HTTP/1.1 transport isolated for backward compatibility and tests.
@@ -67,3 +70,19 @@ pub use sse::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub use sse_client::ProductSseStream;
 pub use sse_client::{ChatSseEvent, DurableSseState, SseDisconnectReason, SseReconnectPolicy};
+
+pub use customization_v2::{
+    ActivateV2Request, CapabilityExecuteV2Request, CapabilityExecuteV2Response, ComposeV2Request,
+    ComposeV2Response, CompositionDiagnosticDto, ConfigSnapshotDto, DeviceSyncV2Request,
+    DeviceSyncV2Response, ExtensionInstallationDto, ExtensionStorageEntryDto,
+    ExtensionStoragePutRequest, ImportExtensionV2Request, MarketplacePackageV2Dto,
+    PlatformV2StateDto, PromoteLkgV2Request, ROUTE_UI_V2_ACTIVATE, ROUTE_UI_V2_CAPABILITIES_EXECUTE,
+    ROUTE_UI_V2_COMPOSE, ROUTE_UI_V2_IMPORT, ROUTE_UI_V2_INSTALLATIONS,
+    ROUTE_UI_V2_MARKETPLACE_PACKAGES, ROUTE_UI_V2_PROMOTE_LKG, ROUTE_UI_V2_ROLLBACK,
+    ROUTE_UI_V2_STATE, ROUTE_UI_V2_STUDIO_GENERATE, ROUTE_UI_V2_STUDIO_PATCH,
+    ReleaseApproveV2Request, ReleaseExportV2Response, ReleaseReasonV2Request,
+    RollbackV2Request, StudioV2GenerateRequest, StudioV2GenerateResponse, StudioV2PatchRequest,
+    WorkspaceConfigHeadDto, route_ui_v2_extension_storage_key, route_ui_v2_release_approve,
+    route_ui_v2_release_disable, route_ui_v2_release_export, route_ui_v2_release_quarantine,
+    route_ui_v2_release_revoke, route_ui_v2_sync_device,
+};
