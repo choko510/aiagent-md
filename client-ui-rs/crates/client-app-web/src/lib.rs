@@ -2285,6 +2285,7 @@ mod wasm_entry {
     thread_local! {
         static CONTROLLER: RefCell<WebAppController> = RefCell::new(WebAppController::new());
         static MOUNTED_HANDLES: RefCell<Option<MountedDomHandles>> = const { RefCell::new(None) };
+        static PENDING_SKILL_ZIP: RefCell<Option<(u64, web_sys::File)>> = const { RefCell::new(None) };
     }
 
     fn with_controller(f: &mut dyn FnMut(&mut WebAppController)) {
@@ -3447,12 +3448,25 @@ mod wasm_entry {
         }
         if id == "v8-skill-stage-zip-form" {
             ev.prevent_default();
-            if let Some(doc) = web_sys::window().and_then(|w| w.document())
-                && let Some(el) = doc.get_element_by_id("v8-skill-zip-file")
-                && let Ok(input) = el.dyn_into::<HtmlInputElement>()
-                && let Some(files) = input.files()
-                && let Some(file) = files.get(0)
-            {
+            let current_epoch = CONTROLLER.with(|c| c.borrow().state.session.scope.session_epoch);
+            let live_file = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|doc| doc.get_element_by_id("v8-skill-zip-file"))
+                .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+                .and_then(|input| input.files())
+                .and_then(|files| files.get(0));
+            let file_opt = live_file.or_else(|| {
+                PENDING_SKILL_ZIP.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .filter(|(epoch, _)| *epoch == current_epoch)
+                        .map(|(_, f)| f.clone())
+                })
+            });
+            if let Some(file) = file_opt {
+                PENDING_SKILL_ZIP.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
                 let fname = file.name();
                 let ab_promise = file.array_buffer();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -4089,6 +4103,19 @@ mod wasm_entry {
                 });
                 patch_dom();
             }
+            return;
+        }
+        if target.id() == "v8-skill-zip-file" {
+            let current_epoch = CONTROLLER.with(|c| c.borrow().state.session.scope.session_epoch);
+            let picked = target
+                .dyn_into::<HtmlInputElement>()
+                .ok()
+                .and_then(|input| input.files())
+                .and_then(|files| files.get(0))
+                .map(|file| (current_epoch, file));
+            PENDING_SKILL_ZIP.with(|slot| {
+                *slot.borrow_mut() = picked;
+            });
             return;
         }
         if target.id() != "v8-file-input" {

@@ -345,7 +345,14 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
                 zf.writestr("SKILL.md", skill_md)
 
             page.set_input_files("#v8-skill-zip-file", str(skill_zip))
-            page.click("#v8-skill-stage-zip-form button[type='submit']")
+            with page.expect_response(
+                lambda r: "/v1/extensions/skills/ingest" in r.url and r.request.method == "POST",
+                timeout=15_000,
+            ) as zip_resp:
+                page.click("#v8-skill-stage-zip-form button[type='submit']")
+            assert zip_resp.value.status in (200, 201, 202), (
+                f"Skill ZIP ingest failed: {zip_resp.value.status} {zip_resp.value.text()}"
+            )
             page.wait_for_selector("#v8-skill-ingest-job", timeout=15_000)
             assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
 
