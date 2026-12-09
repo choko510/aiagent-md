@@ -3173,6 +3173,7 @@ mod wasm_entry {
                                 Ok((
                                     WorkspaceOperationIntent::SkillEnable {
                                         installation_id: sk.id.clone(),
+                                        release_id: sk.release_id.clone(),
                                         record_version: sk.record_version,
                                         content_digest: sk.content_digest.clone(),
                                         policy_revision: sk.policy_revision.clone(),
@@ -3235,6 +3236,10 @@ mod wasm_entry {
                                             if scan_blocking {
                                                 Err(format!(
                                                     "Blocked ({kind}): target release '{rel_id}' failed security scan"
+                                                ))
+                                            } else if cand_name.trim().is_empty() {
+                                                Err(format!(
+                                                    "Protocol error ({kind}): target release '{rel_id}' is missing required skill name"
                                                 ))
                                             } else if let Err(err) = crate::workspace_contracts::verify_skill_target_belongs_to_installation(
                                                 sk,
@@ -3476,6 +3481,7 @@ mod wasm_entry {
                                     WorkspaceOperationIntent::McpEnable {
                                         provider_id: slug,
                                         record_version: p.record_version,
+                                        manifest_digest: p.manifest_digest.clone(),
                                         schema_digest: p.schema_digest.clone(),
                                     },
                                     rows,
@@ -4119,7 +4125,13 @@ mod wasm_entry {
         }
         if id == "v8-skill-stage-zip-form" {
             ev.prevent_default();
-            let current_epoch = CONTROLLER.with(|c| c.borrow().state.session.scope.session_epoch);
+            let (current_epoch, current_gen) = CONTROLLER.with(|c| {
+                let ctrl = c.borrow();
+                (
+                    ctrl.state.session.scope.session_epoch,
+                    ctrl.state.workspace.active_request_generation,
+                )
+            });
             let live_file = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|doc| doc.get_element_by_id("v8-skill-zip-file"))
@@ -4142,10 +4154,12 @@ mod wasm_entry {
                 let ab_promise = file.array_buffer();
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(ab_promise).await {
-                        let still_same_epoch = CONTROLLER.with(|c| {
-                            c.borrow().state.session.scope.session_epoch == current_epoch
+                        let fence_ok = CONTROLLER.with(|c| {
+                            let ctrl = c.borrow();
+                            ctrl.state.session.scope.session_epoch == current_epoch
+                                && ctrl.state.workspace.active_request_generation == current_gen
                         });
-                        if !still_same_epoch {
+                        if !fence_ok {
                             PENDING_SKILL_ZIP.with(|slot| {
                                 *slot.borrow_mut() = None;
                             });
@@ -4190,6 +4204,7 @@ mod wasm_entry {
                 let url = read_input(&doc, "v8-mcp-reg-url");
                 let pinned_ver = read_input(&doc, "v8-mcp-reg-version");
                 let _transport = read_input(&doc, "v8-mcp-reg-transport");
+                let auth_mode = read_input(&doc, "v8-mcp-auth-mode");
                 let provider_id: String = name
                     .chars()
                     .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' })
@@ -4204,12 +4219,17 @@ mod wasm_entry {
                         None
                     }
                 });
+                let auth_mode_opt = if auth_mode.is_empty() {
+                    Some("none")
+                } else {
+                    Some(auth_mode.as_str())
+                };
                 match crate::workspace_contracts::build_mcp_register_request(
                     &provider_id,
                     &name,
                     &url,
                     if pinned_ver.is_empty() { "1.0.0" } else { &pinned_ver },
-                    Some("none"),
+                    auth_mode_opt,
                     discovered_tools_json.as_deref(),
                 ) {
                     Ok(body_val) => {
@@ -4244,16 +4264,23 @@ mod wasm_entry {
                 let secret = read_input(&doc, "v8-mcp-cred-secret");
                 // Immediately clear secret input from DOM
                 clear_input(&doc, "v8-mcp-cred-secret");
-                if !key.is_empty() && !secret.is_empty() {
-                    let body = serde_json::json!({ "headerName": key, "secret": secret }).to_string();
-                    wasm_net::spawn_workspace_json_post(
-                        "mcp_credentials".to_owned(),
-                        client_transport::routes::route_mcp_provider_action(&pid, "credentials"),
-                        body,
-                        "marketplace",
-                        with_controller,
-                        patch_dom,
-                    );
+                match crate::workspace_contracts::build_mcp_credential_bind_request(&key, &secret) {
+                    Ok(body_val) => {
+                        wasm_net::spawn_workspace_json_post(
+                            "mcp_credentials".to_owned(),
+                            client_transport::routes::route_mcp_provider_action(&pid, "credentials"),
+                            body_val.to_string(),
+                            "marketplace",
+                            with_controller,
+                            patch_dom,
+                        );
+                    }
+                    Err(err) => {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().state.workspace.error_banner = Some(err);
+                        });
+                        patch_dom();
+                    }
                 }
             }
             return;
@@ -4858,6 +4885,13 @@ mod wasm_entry {
                 && let Some(files) = input.files()
                 && let Some(file) = files.get(0)
             {
+                let (captured_epoch, captured_gen) = CONTROLLER.with(|c| {
+                    let ctrl = c.borrow();
+                    (
+                        ctrl.state.session.scope.session_epoch,
+                        ctrl.state.workspace.active_request_generation,
+                    )
+                });
                 let fname = file.name();
                 let mime = {
                     let m = file.type_();
@@ -4866,6 +4900,14 @@ mod wasm_entry {
                 let ab_promise = file.array_buffer();
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Ok(ab) = wasm_bindgen_futures::JsFuture::from(ab_promise).await {
+                        let fence_ok = CONTROLLER.with(|c| {
+                            let ctrl = c.borrow();
+                            ctrl.state.session.scope.session_epoch == captured_epoch
+                                && ctrl.state.workspace.active_request_generation == captured_gen
+                        });
+                        if !fence_ok {
+                            return;
+                        }
                         let bytes = js_sys::Uint8Array::new(&ab).to_vec();
                         wasm_net::spawn_multimodal_workspace_upload(
                             fname,
@@ -4998,6 +5040,13 @@ mod wasm_entry {
             input.set_value("");
             return;
         }
+        let (captured_epoch, captured_channel_id) = CONTROLLER.with(|c| {
+            let ctrl = c.borrow();
+            (
+                ctrl.state.session.scope.session_epoch,
+                ctrl.state.chat.channel_id.clone(),
+            )
+        });
         let t = now_ms();
         for i in 0..files.length() {
             if let Some(file) = files.get(i) {
@@ -5008,8 +5057,17 @@ mod wasm_entry {
                     file.type_()
                 };
                 let idem = format!("upload-{}-{t}-{i}", wasm_net::boot_nonce());
+                let expected_channel_id = captured_channel_id.clone();
                 spawn_local(async move {
                     if let Ok(buf_val) = JsFuture::from(file.array_buffer()).await {
+                        let fence_ok = CONTROLLER.with(|c| {
+                            let ctrl = c.borrow();
+                            ctrl.state.session.scope.session_epoch == captured_epoch
+                                && ctrl.state.chat.channel_id == expected_channel_id
+                        });
+                        if !fence_ok {
+                            return;
+                        }
                         let bytes = Uint8Array::new(&buf_val).to_vec();
                         wasm_net::spawn_upload_attachment(
                             fname,

@@ -869,11 +869,20 @@ pub fn verify_skill_target_belongs_to_installation(
         });
     }
     let installed_name = installed.name.trim();
+    if installed_name.is_empty() {
+        return Err(ContractError::MissingRequiredField {
+            operation: op,
+            field: "installedSkillName",
+        });
+    }
     let candidate_name = target_skill_name.trim();
-    if !installed_name.is_empty()
-        && !candidate_name.is_empty()
-        && !installed_name.eq_ignore_ascii_case(candidate_name)
-    {
+    if candidate_name.is_empty() {
+        return Err(ContractError::MissingRequiredField {
+            operation: op,
+            field: "targetSkillName",
+        });
+    }
+    if !installed_name.eq_ignore_ascii_case(candidate_name) {
         return Err(ContractError::InvalidContractValue {
             operation: op,
             field: "targetSkillName",
@@ -1183,6 +1192,28 @@ pub fn build_mcp_pin_request(
         "expectedRecordVersion": rev,
         "expectedSchemaDigest": schema,
         "tools": normalized_tools,
+    }))
+}
+
+/// Builds `POST /v1/mcp/providers/{providerId}/credentials` payload (`BindMcpCredentialRequest`).
+pub fn build_mcp_credential_bind_request(
+    header_name: &str,
+    secret: &str,
+) -> Result<Value, String> {
+    let clean_header = header_name.trim();
+    if clean_header.is_empty() {
+        return Err(
+            "Protocol error (mcp_bind_credentials): missing required field 'headerName'".to_owned(),
+        );
+    }
+    if secret.trim().is_empty() {
+        return Err(
+            "Protocol error (mcp_bind_credentials): missing required field 'secret'".to_owned(),
+        );
+    }
+    Ok(json!({
+        "headerName": clean_header,
+        "secret": secret,
     }))
 }
 
@@ -2387,6 +2418,43 @@ mod tests {
             )
             .is_err()
         );
+
+        // Reject empty or whitespace target_skill_name fail-closed.
+        assert!(
+            verify_skill_target_belongs_to_installation(&installed, "", "rel-2", SAMPLE_SHA_2)
+                .is_err()
+        );
+        assert!(
+            verify_skill_target_belongs_to_installation(&installed, "   ", "rel-2", SAMPLE_SHA_2)
+                .is_err()
+        );
+
+        // Reject empty installed skill name fail-closed.
+        let mut unnamed_installed = installed.clone();
+        unnamed_installed.name = "   ".to_owned();
+        assert!(
+            verify_skill_target_belongs_to_installation(
+                &unnamed_installed,
+                "repo-auditor",
+                "rel-2",
+                SAMPLE_SHA_2,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hf05_mcp_credential_bind_request_validates_and_matches_backend_contract() {
+        let payload = build_mcp_credential_bind_request("  X-API-Key  ", "secret-token-value")
+            .expect("valid credential bind payload");
+        assert_eq!(payload["headerName"], "X-API-Key");
+        assert_eq!(payload["secret"], "secret-token-value");
+        assert_eq!(payload.as_object().unwrap().len(), 2);
+
+        assert!(build_mcp_credential_bind_request("", "secret-token-value").is_err());
+        assert!(build_mcp_credential_bind_request("   ", "secret-token-value").is_err());
+        assert!(build_mcp_credential_bind_request("Authorization", "").is_err());
+        assert!(build_mcp_credential_bind_request("Authorization", "   ").is_err());
     }
 
     #[test]

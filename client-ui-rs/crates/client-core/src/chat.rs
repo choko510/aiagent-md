@@ -1305,13 +1305,26 @@ impl ChatTimelineState {
             return;
         }
 
-        // Layer 3: Reject unseen run ONLY if its decoded stream cursor is at or below
-        // the evicted finalized cursor floor. Never compare `run_id` lexicographically.
-        if !self.active_streams.contains_key(&input.run_id)
+        // Layer 3: Reject any run without an accepted cursor yet (including an empty
+        // `run.state` placeholder) if its decoded stream cursor is at or below the
+        // evicted finalized cursor floor. Never compare `run_id` lexicographically.
+        let has_no_accepted_cursor = self
+            .active_streams
+            .get(&input.run_id)
+            .and_then(|b| b.last_decoded_cursor.as_ref())
+            .is_none();
+        if has_no_accepted_cursor
             && let (Some(cur), Some(floor)) =
                 (&decoded_cursor, &self.evicted_finalized_cursor_floor)
             && cur <= floor
         {
+            if self
+                .active_streams
+                .get(&input.run_id)
+                .is_some_and(|b| b.accumulated_text.is_empty() && b.last_decoded_cursor.is_none())
+            {
+                self.active_streams.remove(&input.run_id);
+            }
             return;
         }
 
@@ -2179,5 +2192,47 @@ mod r11_chat_tests {
         // Deleting a persisted message decrements Layer 1 cleanly
         tl.delete_message("m-done");
         assert!(!tl.finalized_runs_in_timeline.contains_key("run-done"));
+    }
+
+    #[test]
+    fn hf01_stale_run_state_placeholder_followed_by_stale_delta_rejected_by_floor() {
+        let mut tl = ChatTimelineState::default();
+        // Finalize enough runs to evict run-00000 and advance evicted_finalized_cursor_floor.
+        for i in 0..=(MAX_RECENT_FINALIZED_RUNS + 2) {
+            let rid = format!("run-{i:05}");
+            let cur = make_cursor(&ts_for_tick(i + 1), &format!("att-{i:05}"), 1);
+            tl.apply_stream_delta(StreamDeltaInput {
+                run_id: rid.clone(),
+                task_id: None,
+                reply_to_message_id: None,
+                chunk_id: format!("c-{i}"),
+                seq: 1,
+                delta: String::new(),
+                cursor: Some(cur),
+            });
+            tl.apply_run_state(rid, None, "SUCCEEDED".to_owned());
+        }
+        assert!(!tl.finalized_run_ids.contains("run-00000"));
+        assert!(tl.evicted_finalized_cursor_floor.is_some());
+
+        // Stale non-terminal run.state creates an empty placeholder with no accepted cursor.
+        tl.apply_run_state("run-00000".to_owned(), None, "RUNNING".to_owned());
+        assert!(tl.active_streams.contains_key("run-00000"));
+
+        // Stale run.delta at or below the evicted floor must be rejected and clean up the placeholder.
+        let stale_cur = make_cursor(&ts_for_tick(1), "att-00000", 1);
+        tl.apply_stream_delta(StreamDeltaInput {
+            run_id: "run-00000".to_owned(),
+            task_id: None,
+            reply_to_message_id: None,
+            chunk_id: "c-stale".to_owned(),
+            seq: 2,
+            delta: "zombie-resurrection".to_owned(),
+            cursor: Some(stale_cur),
+        });
+        assert!(
+            !tl.active_streams.contains_key("run-00000"),
+            "stale run.delta <= floor must reject and remove empty run.state placeholder"
+        );
     }
 }

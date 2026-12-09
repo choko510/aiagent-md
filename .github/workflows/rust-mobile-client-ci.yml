@@ -140,7 +140,7 @@ jobs:
           import xml.etree.ElementTree as ET
           from tests.test_rust_web_pg_e2e import REQUIRED_R8_FLOW_IDS
 
-          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 5)):
+          for xml_path, min_tests in (("/tmp/rust-web-pg-e2e.xml", 1), ("/tmp/r11-e2e.xml", 8)):
               root = ET.parse(xml_path).getroot()
               suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
               total = sum(int(s.attrib.get("tests", 0)) for s in suites)
@@ -264,11 +264,11 @@ jobs:
 
           OWNER_DSN="postgresql://postgres:smoke_pg_pw@aiagent-smoke-pg:5432/aiagent"
           API_PW="smoke_api_login_pw"
-          API_DSN="postgresql://aiagent_api:${API_PW}@aiagent-smoke-pg:5432/aiagent"
+          API_DSN="postgresql://aiagent_login_api:${API_PW}@aiagent-smoke-pg:5432/aiagent"
 
           docker run --rm \
             --network aiagent-smoke-net \
-            -e AIAGENT_PROFILE=dev \
+            -e AIAGENT_PROFILE=development \
             -e AIAGENT_MIGRATE_DSN="${OWNER_DSN}" \
             -e AIAGENT_LOGIN_API_PASSWORD="${API_PW}" \
             aiagent/api:ci-smoke \
@@ -276,7 +276,7 @@ jobs:
 
           TENANT_OUT="$(docker run --rm \
             --network aiagent-smoke-net \
-            -e AIAGENT_PROFILE=dev \
+            -e AIAGENT_PROFILE=development \
             -e AIAGENT_MIGRATE_DSN="${OWNER_DSN}" \
             aiagent/api:ci-smoke \
             python -m aiagent_core.admin tenant)"
@@ -288,7 +288,7 @@ jobs:
             --network aiagent-smoke-net \
             -p 127.0.0.1:18080:8080 \
             -v /tmp/docker-selfhost-wasm/opt/aiagent/rust-web-dist:/opt/aiagent/rust-web-dist:ro \
-            -e AIAGENT_PROFILE=dev \
+            -e AIAGENT_PROFILE=development \
             -e AIAGENT_API_DSN="${API_DSN}" \
             -e AIAGENT_API_HOST=0.0.0.0 \
             -e AIAGENT_API_PORT=8080 \
@@ -373,8 +373,8 @@ jobs:
           status, chat_res = req_json("POST", "/v1/ui/chats", {"title": "HF-08 Docker Smoke Chat"}, {"X-CSRF-Token": csrf})
           assert status == 201, f"POST /v1/ui/chats failed: {status}"
           chat_obj = chat_res.get("chat") or chat_res
-          channel_id = chat_obj.get("channelId") or chat_obj.get("id")
-          assert channel_id, f"Missing channelId in chat response: {chat_res}"
+          channel_id = chat_obj.get("defaultChannelId")
+          assert channel_id, f"Missing defaultChannelId in chat response: {chat_res}"
 
           status, msg_res = req_json(
               "POST",

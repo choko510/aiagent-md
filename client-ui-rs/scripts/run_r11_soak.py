@@ -348,7 +348,7 @@ async def _run_soak(args: argparse.Namespace) -> dict[str, Any]:
                             }
                         )
                     ctype = (resp.headers.get("content-type") or "").lower()
-                    if "text/event-stream" in ctype or "/stream" in resp.url or "/events" in resp.url:
+                    if "text/event-stream" in ctype:
                         sse_stream_seen = True
 
                 page.on("console", _on_console)

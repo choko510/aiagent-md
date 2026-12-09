@@ -1756,6 +1756,33 @@ pub fn apply_messages_page_response(
         ctrl.state
             .chat
             .hydrate_page(items, active_runs, page_info, preserve_older);
+    // Mirror hydrated active streams with provisional text into `stream-{run_id}` rows.
+    let hydrated_thread_id = ctrl.state.chat.thread_id.clone();
+    let hydrated_stream_msgs: Vec<ChatMessage> = ctrl
+        .state
+        .chat
+        .active_streams
+        .values()
+        .filter(|buf| !buf.accumulated_text.is_empty())
+        .map(|buf| ChatMessage {
+            id: format!("stream-{}", buf.run_id),
+            channel_id: channel_id.to_owned(),
+            thread_id: hydrated_thread_id.clone(),
+            role: MessageRole::Assistant,
+            content: buf.accumulated_text.clone(),
+            created_at: "streaming".to_owned(),
+            updated_at: None,
+            reply_to_message_id: buf.reply_to_message_id.clone(),
+            run_id: Some(buf.run_id.clone()),
+            delivery_status: DeliveryStatus::Sending,
+            artifact_ids: Vec::new(),
+            ui_surface: None,
+            pinned: false,
+        })
+        .collect();
+    for stream_msg in hydrated_stream_msgs {
+        ctrl.state.chat.upsert_message(stream_msg);
+    }
     if !preserve_older
         && let Some(cursor) = recommended_cursor
     {
@@ -5030,6 +5057,9 @@ pub mod wasm_net {
         Unknown {
             reason: String,
         },
+        Cancelled {
+            reason: String,
+        },
     }
 
     fn fence_alive(with_ctrl: ControllerAccessor, epoch: u64, req_gen: u64) -> bool {
@@ -5167,6 +5197,12 @@ pub mod wasm_net {
                     .state
                     .idempotency
                     .mark_unknown(&handle.scoped_op, reason.clone(), now);
+            }
+            WsIdemSettlement::Cancelled { reason } => {
+                let _ = c
+                    .state
+                    .idempotency
+                    .mark_cancelled(&handle.scoped_op, reason.clone(), now);
             }
         });
     }
@@ -5597,6 +5633,26 @@ pub mod wasm_net {
                         );
                         return;
                     }
+                    if candidate_name.trim().is_empty() {
+                        if let Some(ref handle) = idem_handle {
+                            ws_idem_settle(
+                                with_ctrl,
+                                handle,
+                                WsIdemSettlement::FailedDefinitive {
+                                    http_status: None,
+                                    reason: format!("target release '{chosen_rel}' is missing required skill name"),
+                                },
+                            );
+                        }
+                        set_workspace_error(
+                            with_ctrl,
+                            epoch,
+                            req_gen,
+                            format!("Protocol error ({action}): target release '{chosen_rel}' is missing required skill name"),
+                            patch_ui,
+                        );
+                        return;
+                    }
                     if let Err(err) = crate::workspace_contracts::verify_skill_target_belongs_to_installation(
                         sk,
                         &candidate_name,
@@ -5674,8 +5730,7 @@ pub mod wasm_net {
                                 ws_idem_settle(
                                     with_ctrl,
                                     handle,
-                                    WsIdemSettlement::FailedRetryable {
-                                        http_status: None,
+                                    WsIdemSettlement::Cancelled {
                                         reason: "session epoch or workspace generation changed before follow-up".to_owned(),
                                     },
                                 );
@@ -6403,10 +6458,98 @@ pub mod wasm_net {
                     let mut should_refresh_mkt = false;
                     let mut should_refresh_console = false;
                     let mut protocol_err: Option<String> = None;
+
+                    // Parse and validate 2xx contract bodies BEFORE entering the req_gen-fenced
+                    // UI mutation closure so `ProtocolErrorAfterPossibleCommit` is recorded even
+                    // if the user switched tabs while the request was in flight (HF-04).
+                    let mut parsed_skill_job: Option<(
+                        client_core::product_workspace::SkillIngestJobSnapshot,
+                        Option<client_core::product_workspace::SkillReleaseSnapshot>,
+                    )> = None;
+                    let mut parsed_skill_files: Option<Vec<client_core::product_workspace::StagedSkillFileEntry>> = None;
+                    let mut parsed_skill_approval: Option<crate::workspace_contracts::ParsedSkillApproval> = None;
+                    let mut parsed_skill_history: Option<Vec<client_core::product_workspace::SkillVersionEntry>> = None;
+                    let mut parsed_mcp_verify: Option<(String, client_core::product_workspace::McpDiscoverySnapshot)> = None;
+                    let mut parsed_mm_job: Option<crate::workspace_contracts::ParsedMultimodalJob> = None;
+                    let mut parsed_mm_context: Option<crate::workspace_contracts::ParsedMultimodalContext> = None;
+
+                    match post_kind {
+                        "skill_job" => {
+                            match crate::workspace_contracts::parse_skill_ingest_response(&raw, "marketplace") {
+                                Ok(snap) => {
+                                    let rel_snap =
+                                        crate::workspace_contracts::parse_skill_release_snapshot(&raw).ok();
+                                    parsed_skill_job = Some((snap, rel_snap));
+                                }
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        "skill_files" => {
+                            match crate::workspace_contracts::parse_skill_files_response(&raw) {
+                                Ok(files) => parsed_skill_files = Some(files),
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        "skill_approved" => {
+                            match crate::workspace_contracts::parse_skill_approval_response(&raw) {
+                                Ok(parsed) => parsed_skill_approval = Some(parsed),
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        "skill_history" => {
+                            match crate::workspace_contracts::parse_skill_history_response(&raw) {
+                                Ok(vers) => parsed_skill_history = Some(vers),
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        "mcp_verify" => {
+                            let (slug, endpoint) = mcp_provider
+                                .as_ref()
+                                .map(|p| {
+                                    let s = if p.provider_id.is_empty() {
+                                        p.id.clone()
+                                    } else {
+                                        p.provider_id.clone()
+                                    };
+                                    (s, p.endpoint.clone())
+                                })
+                                .unwrap_or_else(|| (target_id.clone(), String::new()));
+                            match crate::workspace_contracts::parse_mcp_discovery_snapshot(
+                                Some(&slug),
+                                &endpoint,
+                                &raw,
+                            ) {
+                                Ok(snap) => parsed_mcp_verify = Some((slug, snap)),
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        "mm_job" => {
+                            match crate::workspace_contracts::parse_multimodal_job_response(&raw) {
+                                Ok(parsed) => parsed_mm_job = Some(parsed),
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        "mm_context" => {
+                            match crate::workspace_contracts::parse_multimodal_context_response(&raw) {
+                                Ok(parsed) => parsed_mm_context = Some(parsed),
+                                Err(err) => protocol_err = Some(err.to_string()),
+                            }
+                        }
+                        _ => {}
+                    }
+
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch != epoch
                             || c.state.workspace.active_request_generation != req_gen
                         {
+                            return;
+                        }
+                        if let Some(ref err_msg) = protocol_err {
+                            c.state.workspace.feedback_banner = None;
+                            c.state.workspace.error_banner = Some(err_msg.clone());
+                            if post_kind == "skill_history" {
+                                c.state.workspace.selected_skill_id = Some(target_id.clone());
+                            }
                             return;
                         }
                         c.state.workspace.feedback_banner = Some(format!("{action} completed ({status})"));
@@ -6421,99 +6564,49 @@ pub mod wasm_net {
                                     crate::workspace_hub::parse_marketplace_catalog_json(&raw);
                             }
                             "skill_job" => {
-                                match crate::workspace_contracts::parse_skill_ingest_response(&raw, "marketplace") {
-                                    Ok(snap) => {
-                                        c.state.workspace.active_ingest_job = Some(snap);
-                                        if let Ok(rel_snap) =
-                                            crate::workspace_contracts::parse_skill_release_snapshot(&raw)
-                                        {
-                                            c.state
-                                                .workspace
-                                                .staged_releases_by_id
-                                                .insert(rel_snap.release_id.clone(), rel_snap);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
+                                if let Some((snap, rel_snap_opt)) = parsed_skill_job.take() {
+                                    c.state.workspace.active_ingest_job = Some(snap);
+                                    if let Some(rel_snap) = rel_snap_opt {
+                                        c.state
+                                            .workspace
+                                            .staged_releases_by_id
+                                            .insert(rel_snap.release_id.clone(), rel_snap);
                                     }
                                 }
                             }
                             "skill_files" => {
-                                match crate::workspace_contracts::parse_skill_files_response(&raw) {
-                                    Ok(files) => c.state.workspace.staged_files = files,
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                if let Some(files) = parsed_skill_files.take() {
+                                    c.state.workspace.staged_files = files;
                                 }
                             }
                             "skill_approved" => {
-                                match crate::workspace_contracts::parse_skill_approval_response(&raw) {
-                                    Ok(parsed) => {
-                                        if let Some(ref mut job) = c.state.workspace.active_ingest_job {
-                                            job.approval_id = Some(parsed.approval_id);
-                                            job.expires_at = parsed.expires_at;
-                                            job.policy_revision = parsed.policy_revision;
-                                            job.status = "APPROVED".to_owned();
-                                        }
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                if let Some(parsed) = parsed_skill_approval.take()
+                                    && let Some(ref mut job) = c.state.workspace.active_ingest_job
+                                {
+                                    job.approval_id = Some(parsed.approval_id);
+                                    job.expires_at = parsed.expires_at;
+                                    job.policy_revision = parsed.policy_revision;
+                                    job.status = "APPROVED".to_owned();
                                 }
                             }
                             "skill_history" => {
                                 c.state.workspace.selected_skill_id = Some(target_id.clone());
-                                match crate::workspace_contracts::parse_skill_history_response(&raw) {
-                                    Ok(vers) => {
-                                        c.state
-                                            .workspace
-                                            .skill_history_by_installation
-                                            .insert(target_id.clone(), vers.clone());
-                                        c.state.workspace.skill_versions = vers;
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                if let Some(vers) = parsed_skill_history.take() {
+                                    c.state
+                                        .workspace
+                                        .skill_history_by_installation
+                                        .insert(target_id.clone(), vers.clone());
+                                    c.state.workspace.skill_versions = vers;
                                 }
                             }
                             "mcp_verify" => {
-                                let (slug, endpoint) = mcp_provider
-                                    .as_ref()
-                                    .map(|p| {
-                                        let s = if p.provider_id.is_empty() {
-                                            p.id.clone()
-                                        } else {
-                                            p.provider_id.clone()
-                                        };
-                                        (s, p.endpoint.clone())
-                                    })
-                                    .unwrap_or_else(|| (target_id.clone(), String::new()));
-                                match crate::workspace_contracts::parse_mcp_discovery_snapshot(
-                                    Some(&slug),
-                                    &endpoint,
-                                    &raw,
-                                ) {
-                                    Ok(snap) => {
-                                        c.state.workspace.mcp_discovery_generation =
-                                            c.state.workspace.mcp_discovery_generation.saturating_add(1);
-                                        c.state
-                                            .workspace
-                                            .mcp_discovery_by_provider
-                                            .insert(slug, snap);
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                if let Some((slug, snap)) = parsed_mcp_verify.take() {
+                                    c.state.workspace.mcp_discovery_generation =
+                                        c.state.workspace.mcp_discovery_generation.saturating_add(1);
+                                    c.state
+                                        .workspace
+                                        .mcp_discovery_by_provider
+                                        .insert(slug, snap);
                                 }
                             }
                             "task_detail" => {
@@ -6585,62 +6678,48 @@ pub mod wasm_net {
                                     });
                             }
                             "mm_job" => {
-                                match crate::workspace_contracts::parse_multimodal_job_response(&raw) {
-                                    Ok(parsed) => {
-                                        let jid = parsed.job_id.clone();
-                                        let art_id = parsed
-                                            .artifact_id
-                                            .clone()
-                                            .or_else(|| {
-                                                c.state
-                                                    .workspace
-                                                    .multimodal_artifact
-                                                    .as_ref()
-                                                    .map(|a| a.artifact_id.clone())
-                                            })
-                                            .unwrap_or_else(|| target_id.clone());
-                                        if let Some(ref mut art) = c.state.workspace.multimodal_artifact {
-                                            art.active_job_id = Some(jid.clone());
-                                            art.parse_status = parsed.status.clone();
-                                        }
-                                        c.state.workspace.multimodal_jobs.retain(|j| j.job_id != jid);
-                                        c.state.workspace.multimodal_jobs.push(
-                                            client_core::product_workspace::MultimodalJobItem {
-                                                job_id: jid,
-                                                artifact_id: art_id,
-                                                status: parsed.status,
-                                                summary: if parsed.summary.is_empty() {
-                                                    "Parse job updated".to_owned()
-                                                } else {
-                                                    parsed.summary
-                                                },
+                                if let Some(parsed) = parsed_mm_job.take() {
+                                    let jid = parsed.job_id.clone();
+                                    let art_id = parsed
+                                        .artifact_id
+                                        .clone()
+                                        .or_else(|| {
+                                            c.state
+                                                .workspace
+                                                .multimodal_artifact
+                                                .as_ref()
+                                                .map(|a| a.artifact_id.clone())
+                                        })
+                                        .unwrap_or_else(|| target_id.clone());
+                                    if let Some(ref mut art) = c.state.workspace.multimodal_artifact {
+                                        art.active_job_id = Some(jid.clone());
+                                        art.parse_status = parsed.status.clone();
+                                    }
+                                    c.state.workspace.multimodal_jobs.retain(|j| j.job_id != jid);
+                                    c.state.workspace.multimodal_jobs.push(
+                                        client_core::product_workspace::MultimodalJobItem {
+                                            job_id: jid,
+                                            artifact_id: art_id,
+                                            status: parsed.status,
+                                            summary: if parsed.summary.is_empty() {
+                                                "Parse job updated".to_owned()
+                                            } else {
+                                                parsed.summary
                                             },
-                                        );
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                        },
+                                    );
                                 }
                             }
                             "mm_context" => {
-                                match crate::workspace_contracts::parse_multimodal_context_response(&raw) {
-                                    Ok(parsed) => {
-                                        if let Some(ref mut art) = c.state.workspace.multimodal_artifact {
-                                            art.preview_chunks = parsed.chunks;
-                                            art.anchored_count = parsed.anchored_count;
-                                            art.unverified_count = parsed.unverified_count;
-                                            art.parse_status = "PARSED".to_owned();
-                                            if parsed.job_id.is_some() {
-                                                art.active_job_id = parsed.job_id;
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
+                                if let Some(parsed) = parsed_mm_context.take()
+                                    && let Some(ref mut art) = c.state.workspace.multimodal_artifact
+                                {
+                                    art.preview_chunks = parsed.chunks;
+                                    art.anchored_count = parsed.anchored_count;
+                                    art.unverified_count = parsed.unverified_count;
+                                    art.parse_status = "PARSED".to_owned();
+                                    if parsed.job_id.is_some() {
+                                        art.active_job_id = parsed.job_id;
                                     }
                                 }
                             }
@@ -6763,7 +6842,6 @@ pub mod wasm_net {
         let epoch = cur_epoch;
         let req_gen = cur_gen;
         let action_label = conf.action_kind.clone();
-        let summary_rows = conf.summary_rows.clone();
         let intent_id = conf.intent_id.clone();
 
         spawn_local(async move {
@@ -6773,13 +6851,6 @@ pub mod wasm_net {
             };
             let check_seg = |s: &str| -> Result<(), &'static str> {
                 client_transport::routes::validate_segment(s).map(|_| ())
-            };
-            let lookup_summary = |key: &str| -> Option<String> {
-                summary_rows
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                    .map(|(_, v)| v.trim().to_owned())
-                    .filter(|s| !s.is_empty())
             };
 
             let logical_id = format!("confirmed:{intent_id}:{epoch}:{req_gen}:{computed_sha}");
@@ -6816,21 +6887,18 @@ pub mod wasm_net {
             let approval_spec = match &intent {
                 WorkspaceOperationIntent::SkillEnable {
                     installation_id,
+                    release_id,
                     record_version,
                     content_digest,
                     ..
-                } => {
-                    let release_id = lookup_summary("Release ID")
-                        .unwrap_or_else(|| installation_id.clone());
-                    Some(SkillApprovalSpec {
-                        sub_action: "enable",
-                        rel_id: release_id,
-                        digest: content_digest.clone(),
-                        rec_ver: *record_version,
-                        inst_id: installation_id.clone(),
-                        target_rel: None,
-                    })
-                }
+                } => Some(SkillApprovalSpec {
+                    sub_action: "enable",
+                    rel_id: release_id.clone(),
+                    digest: content_digest.clone(),
+                    rec_ver: *record_version,
+                    inst_id: installation_id.clone(),
+                    target_rel: None,
+                }),
                 WorkspaceOperationIntent::SkillUpdate {
                     installation_id,
                     target_release_id,
@@ -6925,8 +6993,7 @@ pub mod wasm_net {
                             ws_idem_settle(
                                 with_ctrl,
                                 &idem,
-                                WsIdemSettlement::FailedRetryable {
-                                    http_status: None,
+                                WsIdemSettlement::Cancelled {
                                     reason: "session epoch or workspace generation changed before follow-up".to_owned(),
                                 },
                             );
@@ -7187,15 +7254,14 @@ pub mod wasm_net {
                     WorkspaceOperationIntent::McpEnable {
                         provider_id,
                         record_version,
+                        manifest_digest,
                         schema_digest,
                     } => check_seg(provider_id)
                         .map_err(|e| e.to_owned())
                         .and_then(|()| {
-                            let manifest_digest = lookup_summary("Manifest Digest")
-                                .unwrap_or_else(|| schema_digest.clone());
                             crate::workspace_contracts::build_mcp_approve_or_enable_request(
                                 *record_version,
-                                &manifest_digest,
+                                manifest_digest,
                                 schema_digest,
                             )
                             .map(|v| {
@@ -7537,10 +7603,26 @@ pub mod wasm_net {
                     let mut should_refresh_mkt = false;
                     let mut should_refresh_console = false;
                     let mut protocol_err: Option<String> = None;
+
+                    // Parse and validate 2xx contract bodies BEFORE entering the req_gen-fenced
+                    // UI mutation closure (HF-04).
+                    let mut parsed_skill_approval: Option<crate::workspace_contracts::ParsedSkillApproval> = None;
+                    if post_kind == "skill_approved" {
+                        match crate::workspace_contracts::parse_skill_approval_response(&raw) {
+                            Ok(parsed) => parsed_skill_approval = Some(parsed),
+                            Err(err) => protocol_err = Some(err.to_string()),
+                        }
+                    }
+
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch != epoch
                             || c.state.workspace.active_request_generation != req_gen
                         {
+                            return;
+                        }
+                        if let Some(ref err_msg) = protocol_err {
+                            c.state.workspace.feedback_banner = None;
+                            c.state.workspace.error_banner = Some(err_msg.clone());
                             return;
                         }
                         c.state.workspace.feedback_banner =
@@ -7554,22 +7636,13 @@ pub mod wasm_net {
                         }
                         match post_kind {
                             "skill_approved" => {
-                                match crate::workspace_contracts::parse_skill_approval_response(&raw) {
-                                    Ok(parsed) => {
-                                        if let Some(ref mut job) =
-                                            c.state.workspace.active_ingest_job
-                                        {
-                                            job.approval_id = Some(parsed.approval_id);
-                                            job.expires_at = parsed.expires_at;
-                                            job.policy_revision = parsed.policy_revision;
-                                            job.status = "APPROVED".to_owned();
-                                        }
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                if let Some(parsed) = parsed_skill_approval.take()
+                                    && let Some(ref mut job) = c.state.workspace.active_ingest_job
+                                {
+                                    job.approval_id = Some(parsed.approval_id);
+                                    job.expires_at = parsed.expires_at;
+                                    job.policy_revision = parsed.policy_revision;
+                                    job.status = "APPROVED".to_owned();
                                 }
                             }
                             "mm_revoked" => {
@@ -7698,82 +7771,99 @@ pub mod wasm_net {
                         .unwrap_or_else(|| "{}".to_owned());
                     let mut same_epoch = false;
                     let mut protocol_err: Option<String> = None;
+
+                    // Parse and validate 2xx contract bodies BEFORE entering the req_gen-fenced
+                    // UI mutation closure (HF-04).
+                    let mut parsed_skill_job: Option<(
+                        client_core::product_workspace::SkillIngestJobSnapshot,
+                        Option<client_core::product_workspace::SkillReleaseSnapshot>,
+                    )> = None;
+                    let mut parsed_mcp_discover: Option<(
+                        crate::workspace_contracts::ParsedMcpDiscovery,
+                        Option<client_core::product_workspace::McpDiscoverySnapshot>,
+                    )> = None;
+                    let mut parsed_mcp_upgrade_discover: Option<client_core::product_workspace::McpDiscoverySnapshot> = None;
+
+                    if refresh_target == "skill_job" {
+                        match crate::workspace_contracts::parse_skill_ingest_response(&raw, &label) {
+                            Ok(snap) => {
+                                let rel_snap =
+                                    crate::workspace_contracts::parse_skill_release_snapshot(&raw).ok();
+                                parsed_skill_job = Some((snap, rel_snap));
+                            }
+                            Err(err) => protocol_err = Some(err.to_string()),
+                        }
+                    } else if refresh_target == "mcp_discover" {
+                        match crate::workspace_contracts::parse_mcp_discover_response(&raw) {
+                            Ok(disc) => {
+                                let adhoc_snap =
+                                    crate::workspace_contracts::parse_mcp_discovery_snapshot(None, "", &raw).ok();
+                                parsed_mcp_discover = Some((disc, adhoc_snap));
+                            }
+                            Err(err) => protocol_err = Some(err.to_string()),
+                        }
+                    } else if refresh_target == "mcp_upgrade_discover" {
+                        let mut draft_meta: (Option<String>, String) = (None, String::new());
+                        with_ctrl(&mut |c| {
+                            if let Some(d) = c.state.workspace.mcp_upgrade_draft.as_ref() {
+                                draft_meta = (Some(d.provider_id.clone()), d.endpoint_url.clone());
+                            }
+                        });
+                        match crate::workspace_contracts::parse_mcp_discovery_snapshot(
+                            draft_meta.0.as_deref(),
+                            &draft_meta.1,
+                            &raw,
+                        ) {
+                            Ok(snap) => parsed_mcp_upgrade_discover = Some(snap),
+                            Err(err) => protocol_err = Some(err.to_string()),
+                        }
+                    }
+
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch == epoch
                             && c.state.workspace.active_request_generation == req_gen
                         {
                             same_epoch = true;
+                            if let Some(ref err_msg) = protocol_err {
+                                c.state.workspace.feedback_banner = None;
+                                c.state.workspace.error_banner = Some(err_msg.clone());
+                                return;
+                            }
                             c.state.workspace.feedback_banner = Some(format!("{label} succeeded ({status})"));
                             c.state.workspace.error_banner = None;
                             if refresh_target == "skill_job" {
-                                match crate::workspace_contracts::parse_skill_ingest_response(&raw, &label) {
-                                    Ok(snap) => {
-                                        c.state.workspace.active_ingest_job = Some(snap);
-                                        if let Ok(rel_snap) =
-                                            crate::workspace_contracts::parse_skill_release_snapshot(&raw)
-                                        {
-                                            c.state
-                                                .workspace
-                                                .staged_releases_by_id
-                                                .insert(rel_snap.release_id.clone(), rel_snap);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
+                                if let Some((snap, rel_snap_opt)) = parsed_skill_job.take() {
+                                    c.state.workspace.active_ingest_job = Some(snap);
+                                    if let Some(rel_snap) = rel_snap_opt {
+                                        c.state
+                                            .workspace
+                                            .staged_releases_by_id
+                                            .insert(rel_snap.release_id.clone(), rel_snap);
                                     }
                                 }
                             } else if refresh_target == "mcp_discover" {
-                                match crate::workspace_contracts::parse_mcp_discover_response(&raw) {
-                                    Ok(disc) => {
-                                        c.state.workspace.mcp_discovered_tools = disc.tool_names;
-                                        c.state.workspace.mcp_discovered_tools_json = disc.tools_json;
-                                        c.state.workspace.mcp_discovered_schema_digest =
-                                            if disc.schema_digest.is_empty() { None } else { Some(disc.schema_digest) };
-                                        c.state.workspace.mcp_discovered_provider_id =
-                                            if disc.provider_id.is_empty() { None } else { Some(disc.provider_id) };
-                                        c.state.workspace.mcp_discovered_endpoint_url =
-                                            if disc.endpoint_url.is_empty() { None } else { Some(disc.endpoint_url) };
-                                        if let Ok(snap) =
-                                            crate::workspace_contracts::parse_mcp_discovery_snapshot(None, "", &raw)
-                                        {
-                                            c.state.workspace.mcp_discovery_generation =
-                                                c.state.workspace.mcp_discovery_generation.saturating_add(1);
-                                            c.state.workspace.mcp_adhoc_discovery = Some(snap);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
-                                }
-                            } else if refresh_target == "mcp_upgrade_discover" {
-                                let (draft_pid, draft_ep) = c
-                                    .state
-                                    .workspace
-                                    .mcp_upgrade_draft
-                                    .as_ref()
-                                    .map(|d| (Some(d.provider_id.clone()), d.endpoint_url.clone()))
-                                    .unwrap_or_else(|| (None, String::new()));
-                                match crate::workspace_contracts::parse_mcp_discovery_snapshot(
-                                    draft_pid.as_deref(),
-                                    &draft_ep,
-                                    &raw,
-                                ) {
-                                    Ok(snap) => {
+                                if let Some((disc, adhoc_snap_opt)) = parsed_mcp_discover.take() {
+                                    c.state.workspace.mcp_discovered_tools = disc.tool_names;
+                                    c.state.workspace.mcp_discovered_tools_json = disc.tools_json;
+                                    c.state.workspace.mcp_discovered_schema_digest =
+                                        if disc.schema_digest.is_empty() { None } else { Some(disc.schema_digest) };
+                                    c.state.workspace.mcp_discovered_provider_id =
+                                        if disc.provider_id.is_empty() { None } else { Some(disc.provider_id) };
+                                    c.state.workspace.mcp_discovered_endpoint_url =
+                                        if disc.endpoint_url.is_empty() { None } else { Some(disc.endpoint_url) };
+                                    if let Some(snap) = adhoc_snap_opt {
                                         c.state.workspace.mcp_discovery_generation =
                                             c.state.workspace.mcp_discovery_generation.saturating_add(1);
-                                        if let Some(ref mut draft) = c.state.workspace.mcp_upgrade_draft {
-                                            draft.discovered = Some(snap);
-                                        }
+                                        c.state.workspace.mcp_adhoc_discovery = Some(snap);
                                     }
-                                    Err(err) => {
-                                        protocol_err = Some(err.to_string());
-                                        c.state.workspace.feedback_banner = None;
-                                        c.state.workspace.error_banner = Some(err.to_string());
-                                    }
+                                }
+                            } else if refresh_target == "mcp_upgrade_discover"
+                                && let Some(snap) = parsed_mcp_upgrade_discover.take()
+                            {
+                                c.state.workspace.mcp_discovery_generation =
+                                    c.state.workspace.mcp_discovery_generation.saturating_add(1);
+                                if let Some(ref mut draft) = c.state.workspace.mcp_upgrade_draft {
+                                    draft.discovered = Some(snap);
                                 }
                             }
                         }
@@ -7922,8 +8012,7 @@ pub mod wasm_net {
                 ws_idem_settle(
                     with_ctrl,
                     &idem,
-                    WsIdemSettlement::FailedRetryable {
-                        http_status: None,
+                    WsIdemSettlement::Cancelled {
                         reason: "session epoch or workspace generation changed".to_owned(),
                     },
                 );
@@ -7935,8 +8024,7 @@ pub mod wasm_net {
                     ws_idem_settle(
                         with_ctrl,
                         &idem,
-                        WsIdemSettlement::FailedRetryable {
-                            http_status: None,
+                        WsIdemSettlement::Cancelled {
                             reason: "session epoch or workspace generation changed".to_owned(),
                         },
                     );
@@ -7987,8 +8075,7 @@ pub mod wasm_net {
                 ws_idem_settle(
                     with_ctrl,
                     &idem,
-                    WsIdemSettlement::FailedRetryable {
-                        http_status: None,
+                    WsIdemSettlement::Cancelled {
                         reason: "session epoch or workspace generation changed".to_owned(),
                     },
                 );

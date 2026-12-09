@@ -606,6 +606,7 @@ pub enum WorkspaceOperationIntent {
     },
     SkillEnable {
         installation_id: String,
+        release_id: String,
         record_version: i64,
         content_digest: String,
         policy_revision: String,
@@ -649,6 +650,7 @@ pub enum WorkspaceOperationIntent {
     McpEnable {
         provider_id: String,
         record_version: i64,
+        manifest_digest: String,
         schema_digest: String,
     },
     McpUpgrade {

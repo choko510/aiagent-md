@@ -423,9 +423,8 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
         let entries: &[SkillVersionEntry] = ws
             .skill_history_by_installation
             .get(sid)
-            .filter(|v| !v.is_empty())
             .map(Vec::as_slice)
-            .unwrap_or(&ws.skill_versions);
+            .unwrap_or(&[]);
         if entries.is_empty() {
             String::new()
         } else {
@@ -762,6 +761,11 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
              <select id=\"v8-mcp-reg-transport\" aria-label=\"Transport\">\
                <option value=\"streamable_http\">Streamable HTTP</option>\
                <option value=\"sse\">SSE</option>\
+             </select>\
+             <select id=\"v8-mcp-auth-mode\" name=\"authMode\" aria-label=\"Auth Mode\">\
+               <option value=\"none\" selected>Auth: None</option>\
+               <option value=\"bearer\">Auth: Bearer Token</option>\
+               <option value=\"api_key_header\">Auth: API Key Header</option>\
              </select>\
              <button type=\"submit\" class=\"v8-btn\">MCPプロバイダ登録</button>\
            </form>\

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any
 import pytest
 from aiagent_api.marketplace_routes import (
     ApproveMcpProviderRequest,
+    BindMcpCredentialRequest,
     DisableMcpProviderRequest,
     DiscoverMcpEndpointRequest,
     EnableMcpProviderRequest,
@@ -573,5 +575,16 @@ def test_response_contracts_validate_backend_envelopes_and_reject_malformed_payl
         text=True,
         check=True,
     )
+    # 6b. MCP credential bind request contract (valid vs empty secret)
+    BindMcpCredentialRequest.model_validate(
+        {"headerName": "X-API-Key", "secret": "r11-test-credential"}
+    )
+    with pytest.raises(ValidationError):
+        BindMcpCredentialRequest.model_validate({"headerName": "X-API-Key", "secret": ""})
+
     assert "test result: ok." in proc.stdout
     assert "0 failed" in proc.stdout
+    match = re.search(r"(\d+) passed; 0 failed", proc.stdout)
+    assert match is not None, f"Unexpected cargo test summary: {proc.stdout}"
+    assert int(match.group(1)) >= 1, f"Zero Rust contract tests ran: {proc.stdout}"
+    assert "hf05_mcp_credential_bind_request_validates_and_matches_backend_contract" in proc.stdout
