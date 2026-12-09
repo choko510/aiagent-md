@@ -4,12 +4,16 @@
 
 use aiagent_device_exec::{
     execute_batch_blocking, execute_native_operation, BatchItem, BatchRequest, CacheScopeKey,
-    FileContentProvider, NativeExecConfig, NativeOperation, ProcessRunner, ProcessSpec,
-    ReadFileRequest, ScopedWorkspaceCache, SearchTextRequest, WorkspacePathFence,
+    FileContentProvider, NativeExecConfig, NativeOperation, ReadFileRequest, ScopedWorkspaceCache,
+    SearchTextRequest, WorkspacePathFence,
 };
+#[cfg(unix)]
+use aiagent_device_exec::{ProcessRunner, ProcessSpec};
 use std::fs;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 fn main() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -338,7 +338,12 @@ impl ScopedWorkspaceCache {
             Arc::new(move |event| {
                 if let Some(cache) = weak_cache.upgrade() {
                     match event {
-                        WatchEvent::Changed | WatchEvent::OverflowOrError => {
+                        WatchEvent::Changed => {
+                            // Evict cached entries while keeping the active watcher alive.
+                            cache.invalidate_scope_entries(&scope_clone);
+                        }
+                        WatchEvent::OverflowOrError => {
+                            // Fail closed: evict entries and detach overflowed/errored watcher.
                             cache.invalidate_scope(&scope_clone);
                         }
                     }
@@ -349,6 +354,14 @@ impl ScopedWorkspaceCache {
             .write()
             .insert(scope.clone(), Arc::clone(&watcher));
         watcher
+    }
+
+    /// Invalidates cached shard entries for `scope` while keeping any active directory watcher attached.
+    pub fn invalidate_scope_entries(&self, scope: &CacheScopeKey) {
+        for shard in &self.shards {
+            shard.lru.write().retain_scopes(|s| s != scope);
+        }
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Invalidates all entries for a single workspace scope (workspace switch, watcher overflow, mutation).
@@ -517,7 +530,15 @@ fn read_from_disk_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
-    let file = fs::File::open(path)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts
+        .open(path)
         .map_err(|e| NativeError::Io(format!("open {}: {e}", path.display())))?;
     let mut buf = Vec::new();
     let mut handle = file.take((max_bytes as u64).saturating_add(1));

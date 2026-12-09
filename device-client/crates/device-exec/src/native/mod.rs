@@ -68,7 +68,15 @@ impl FileContentProvider for DirectFsProvider {
         max_bytes: usize,
     ) -> Result<(Arc<Vec<u8>>, bool), NativeError> {
         use std::io::Read;
-        let file = std::fs::File::open(verified_path)
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = open_opts
+            .open(verified_path)
             .map_err(|e| NativeError::Io(format!("open {}: {e}", verified_path.display())))?;
         let meta = file
             .metadata()

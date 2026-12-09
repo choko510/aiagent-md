@@ -77,7 +77,10 @@ impl Drop for DirWatcher {
         self.active.store(false, Ordering::Release);
         crate::windows::runner::signal_event(&self.stop_event);
         if let Some(handle) = self.thread.lock().take() {
-            let _ = handle.join();
+            // Never self-join if the watcher thread drops the last Arc<DirWatcher>.
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -90,7 +93,7 @@ mod win32_watcher {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -150,7 +153,6 @@ mod win32_watcher {
         let stop_flag_bg = Arc::clone(&stop_flag);
         let stop_ev_bg = Arc::clone(&stop_event);
 
-        active.store(true, Ordering::Release);
         let join = std::thread::Builder::new()
             .name("device-exec-dir-watcher".to_owned())
             .spawn(move || {
@@ -160,7 +162,9 @@ mod win32_watcher {
                     on_event(WatchEvent::OverflowOrError);
                     return;
                 };
-                let mut buf = vec![0u8; 64 * 1024];
+                // ReadDirectoryChangesW requires a DWORD-aligned buffer.
+                let mut buf = vec![0u32; 16 * 1024];
+                let buf_byte_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
                 let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -178,7 +182,7 @@ mod win32_watcher {
                         ReadDirectoryChangesW(
                             dir_handle.raw(),
                             buf.as_mut_ptr() as *mut c_void,
-                            buf.len() as u32,
+                            buf_byte_len,
                             1, // watch subtree
                             notify_filter,
                             &mut bytes_returned,
@@ -207,6 +211,12 @@ mod win32_watcher {
                         break;
                     }
                     if wait != WAIT_OBJECT_0 {
+                        // Cancel & drain pending overlapped I/O before dropping stack `ov` and `buf`.
+                        unsafe {
+                            CancelIoEx(dir_handle.raw(), &ov);
+                            let mut dummy: u32 = 0;
+                            let _ = GetOverlappedResult(dir_handle.raw(), &ov, &mut dummy, 1);
+                        }
                         active_bg.store(false, Ordering::Release);
                         epoch_bg.fetch_add(1, Ordering::AcqRel);
                         on_event(WatchEvent::OverflowOrError);
@@ -218,13 +228,16 @@ mod win32_watcher {
                         unsafe { GetOverlappedResult(dir_handle.raw(), &ov, &mut transferred, 0) };
                     if res == 0 {
                         let err = unsafe { GetLastError() };
+                        if err == ERROR_IO_INCOMPLETE {
+                            unsafe {
+                                CancelIoEx(dir_handle.raw(), &ov);
+                                let mut dummy: u32 = 0;
+                                let _ = GetOverlappedResult(dir_handle.raw(), &ov, &mut dummy, 1);
+                            }
+                        }
                         active_bg.store(false, Ordering::Release);
                         epoch_bg.fetch_add(1, Ordering::AcqRel);
-                        if err == ERROR_NOTIFY_ENUM_DIR {
-                            on_event(WatchEvent::OverflowOrError);
-                        } else {
-                            on_event(WatchEvent::OverflowOrError);
-                        }
+                        on_event(WatchEvent::OverflowOrError);
                         break;
                     }
 
@@ -240,6 +253,9 @@ mod win32_watcher {
                 active_bg.store(false, Ordering::Release);
             })
             .ok();
+        if join.is_some() {
+            active.store(true, Ordering::Release);
+        }
 
         DirWatcher {
             root,

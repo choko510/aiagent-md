@@ -815,7 +815,12 @@ pub(crate) fn run_pinned_win32(
             if err == WAIT_TIMEOUT_WIN32 {
                 continue;
             }
-            break;
+            unsafe {
+                TerminateJobObject(job.raw(), 1);
+            }
+            return Err(ProcessError::SpawnFailed(format!(
+                "GetQueuedCompletionStatus failed: error {err}"
+            )));
         }
 
         match completion_key {

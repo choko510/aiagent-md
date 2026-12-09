@@ -124,6 +124,11 @@ pub fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, ExecSe
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
     let mut file: File = opts
         .open(path)
         .map_err(|e| ExecSecurityError::BinaryVerificationFailed(e.to_string()))?;
