@@ -373,19 +373,12 @@ class UserFacingInstallerE2EHarness:
         secrets_dir = self.workdir / "deploy" / "compose" / "secrets"
         anth_path = secrets_dir / "anthropic_api_key"
         anth_key = f"sk-ant-r2-installer-fixture-{secrets.token_hex(16)}"
-        use_sudo = os.name == "posix" and os.geteuid() != 0 and shutil.which("sudo") is not None
-        if use_sudo:
-            w_proc = self._run(
-                [
-                    "sudo",
-                    "sh",
-                    "-c",
-                    f"printf '%s' '{anth_key}' > '{anth_path}' && chown 0:10001 '{anth_path}' && chmod 0440 '{anth_path}'",
-                ],
-                timeout_s=30,
-            )
-            if w_proc.returncode != 0:
-                raise RuntimeError(f"failed populating local fixture anthropic_api_key: {w_proc.stderr.strip()}")
+        # Preserve the owner and least-privilege POSIX ACLs set by gen-secrets.sh
+        # so both the non-root operator (aiagent-ops) and container services can read it.
+        if anth_path.exists() and not os.access(anth_path, os.W_OK) and os.name == "posix" and os.geteuid() == 0:
+            os.chmod(anth_path, 0o640)
+            anth_path.write_text(anth_key, encoding="utf-8")
+            os.chmod(anth_path, 0o440)
         else:
             anth_path.write_text(anth_key, encoding="utf-8")
 

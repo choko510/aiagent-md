@@ -1181,7 +1181,7 @@ def verify_production_preflight(
     eff_env = env if env is not None else dict(os.environ)
     failures: list[str] = []
 
-    att = verify_attestation_file(paths.isolation_file)
+    att = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
     if not att["complete"]:
         missing_att = [k for k, ok in att["checks"].items() if not ok]
         failures.append(f"isolation attestation invalid ({att['status']}): {', '.join(missing_att)}")
@@ -1349,7 +1349,7 @@ def doctor(
             "Install docker-compose-v2.",
         )
 
-    att = verify_attestation_file(paths.isolation_file)
+    att = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
     add(
         "isolation_attestation",
         att["complete"] if is_prod else True,
@@ -1413,7 +1413,7 @@ def plan(
 
     secrets_present = (paths.secrets_dir / "migrate_dsn").is_file()
     web_built = (paths.web_dist_dir / "index.html").is_file()
-    att = verify_attestation_file(paths.isolation_file)
+    att = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
 
     pending_migrations: list[int] | None = None
     db_initialized = False
@@ -2750,7 +2750,7 @@ def status(
     eff_env = env if env is not None else dict(os.environ)
     prof = resolve_profile(profile)
     is_prod = prof == "production"
-    att = verify_attestation_file(paths.isolation_file)
+    att = verify_attestation_file(paths.isolation_file, secrets_dir=paths.secrets_dir)
 
     schema_info: dict[str, Any] = {
         "dbReachable": False,
@@ -3511,7 +3511,7 @@ def restart_services(
     if stop_res.returncode != 0:
         raise OpsError(f"restart stop failed (rc={stop_res.returncode}): {stop_res.stderr.strip()[-400:]}")
 
-    start_res = exec_cmd(builder.compose("up", "-d"), eff_env, 240)
+    start_res = exec_cmd(builder.compose("up", "-d", "--wait"), eff_env, 240)
     if start_res.returncode != 0:
         raise OpsError(f"restart start failed (rc={start_res.returncode}): {start_res.stderr.strip()[-400:]}")
 
