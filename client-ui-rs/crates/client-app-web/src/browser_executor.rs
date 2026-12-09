@@ -4460,7 +4460,6 @@ pub mod wasm_net {
             let extra_routes: &[&str] = match sub {
                 client_core::ConsoleSubTab::Automation => &[
                     client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS,
-                    client_transport::routes::ROUTE_NOTIFICATIONS_OUTBOX,
                 ],
                 client_core::ConsoleSubTab::Development => &[
                     client_transport::routes::ROUTE_DEVELOPMENT_CYCLES,
@@ -4473,7 +4472,23 @@ pub mod wasm_net {
                     && let Ok((status, Some(val))) = execute_api_json::<serde_json::Value>(&req).await
                     && (200..300).contains(&status)
                 {
-                    let raw = val.to_string();
+                    let raw = if *extra == client_transport::routes::ROUTE_DEVELOPMENT_CYCLES {
+                        let arr = val
+                            .get("cycles")
+                            .or_else(|| val.get("items"))
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                        serde_json::json!({ "cycles": arr }).to_string()
+                    } else if *extra == client_transport::routes::ROUTE_NOTIFICATIONS_BINDINGS {
+                        let arr = val
+                            .get("bindings")
+                            .or_else(|| val.get("items"))
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                        serde_json::json!({ "bindings": arr }).to_string()
+                    } else {
+                        val.to_string()
+                    };
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.session_epoch == epoch
                             && c.state.workspace.active_request_generation == req_gen
@@ -4502,7 +4517,7 @@ pub mod wasm_net {
                 csrf = c.csrf_token_str().map(str::to_owned);
                 epoch = c.state.session.scope.session_epoch;
             });
-            let body = serde_json::json!({ "goal": goal }).to_string();
+            let body = serde_json::json!({ "schemaVersion": "1.0", "goal": goal }).to_string();
             if let Ok(req) = build_workspace_api_request(
                 &origin,
                 HttpMethod::Post,
@@ -5208,6 +5223,7 @@ pub mod wasm_net {
                         HttpMethod::Post,
                         client_transport::routes::ROUTE_TASKS.to_owned(),
                         Some(serde_json::json!({
+                            "schemaVersion": "1.0",
                             "goal": format!("Analyze multimodal artifact {target_id}"),
                             "artifact_ids": [target_id]
                         }).to_string()),

@@ -3822,7 +3822,14 @@ mod wasm_entry {
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !url.is_empty() && !event_types.is_empty() {
-                    let body = serde_json::json!({ "target_url": url, "event_types": event_types }).to_string();
+                    let body = serde_json::json!({
+                        "provider": "webhook",
+                        "transport": "signed_webhook",
+                        "providerStableIdentity": url,
+                        "displayHint": url,
+                        "goalTemplate": "Handle incoming webhook event",
+                        "eventTypes": event_types,
+                    }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "event_sub_create".to_owned(),
                         client_transport::routes::ROUTE_EVENTS_SUBSCRIPTIONS.to_owned(),
@@ -3843,7 +3850,12 @@ mod wasm_entry {
                 clear_input(&doc, "v8-dev-project-name");
                 clear_input(&doc, "v8-dev-project-repo");
                 if !name.is_empty() && !repo.is_empty() {
-                    let body = serde_json::json!({ "name": name, "repo_url": repo, "repository_url": repo }).to_string();
+                    let body = serde_json::json!({
+                        "name": name,
+                        "repository": repo,
+                        "defaultBranch": "main",
+                        "framework": "web",
+                    }).to_string();
                     wasm_net::spawn_workspace_json_post(
                         "dev_project_create".to_owned(),
                         client_transport::routes::ROUTE_DEVELOPMENT_PROJECTS.to_owned(),
@@ -3896,12 +3908,13 @@ mod wasm_entry {
                 clear_input(&doc, "v8-console-task-deadline");
                 if !goal.is_empty() {
                     let mut obj = serde_json::Map::new();
+                    obj.insert("schemaVersion".to_owned(), serde_json::Value::String("1.0".to_owned()));
                     obj.insert("goal".to_owned(), serde_json::Value::String(goal));
                     if !profile.is_empty() {
                         obj.insert("profile".to_owned(), serde_json::Value::String(profile));
                     }
                     if !deadline.is_empty() {
-                        obj.insert("deadline_at".to_owned(), serde_json::Value::String(deadline));
+                        obj.insert("deadlineAt".to_owned(), serde_json::Value::String(deadline));
                     }
                     wasm_net::spawn_workspace_json_post(
                         "task_create".to_owned(),

@@ -664,7 +664,7 @@ fn render_development_subtab(ws: &ProductWorkspaceState) -> String {
            <h3>Development / ntlint Projects</h3>\
            <form id=\"v8-dev-project-form\" class=\"v8-inline-form\">\
              <input id=\"v8-dev-project-name\" type=\"text\" placeholder=\"プロジェクト名\" required />\
-             <input id=\"v8-dev-project-repo\" type=\"url\" placeholder=\"リポジトリURL (https://...)\" required />\
+             <input id=\"v8-dev-project-repo\" type=\"text\" placeholder=\"リポジトリURL (https://...)\" required />\
              <button type=\"submit\" class=\"v8-btn\">プロジェクト作成</button>\
            </form>\
            <ul class=\"v8-list\">{proj_rows}</ul>\
@@ -700,7 +700,8 @@ pub fn parse_console_tasks_json(raw: &str) -> Vec<ConsoleTaskSummary> {
                 .and_then(|v| v.as_str())?
                 .to_owned();
             let goal = item
-                .get("goal")
+                .get("goalSummary")
+                .or_else(|| item.get("goal"))
                 .or_else(|| item.get("title"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("(untitled)")
@@ -1282,12 +1283,14 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                 .take(100)
                 .filter_map(|v| {
                     let id = v
-                        .get("subscription_id")
+                        .get("subscriptionId")
+                        .or_else(|| v.get("subscription_id"))
                         .or_else(|| v.get("id"))
                         .and_then(|x| x.as_str())?
                         .to_owned();
                     let event_types = v
-                        .get("event_types")
+                        .get("eventTypes")
+                        .or_else(|| v.get("event_types"))
                         .and_then(|x| x.as_array())
                         .map(|a| {
                             a.iter()
@@ -1298,15 +1301,21 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                     Some(EventSubscriptionItem {
                         id,
                         target_url: v
-                            .get("target_url")
+                            .get("displayHint")
+                            .or_else(|| v.get("providerStableIdentity"))
+                            .or_else(|| v.get("target_url"))
                             .or_else(|| v.get("url"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
                             .to_owned(),
                         event_types,
-                        enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                        enabled: v
+                            .get("enabled")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or_else(|| v.get("status").and_then(|x| x.as_str()) != Some("paused")),
                         status: v
                             .get("status")
+                            .or_else(|| v.get("state"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("active")
                             .to_owned(),
@@ -1351,12 +1360,14 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
             }
         }
         ConsoleSubTab::Development => {
+            if val.get("cycles").is_none() || val.get("projects").is_some() {
             ws.dev_projects = arr_of(&["projects", "items"])
                 .into_iter()
                 .take(100)
                 .filter_map(|v| {
                     let id = v
-                        .get("project_id")
+                        .get("projectId")
+                        .or_else(|| v.get("project_id"))
                         .or_else(|| v.get("id"))
                         .and_then(|x| x.as_str())?
                         .to_owned();
@@ -1368,7 +1379,8 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                             .unwrap_or(&id)
                             .to_owned(),
                         repo_url: v
-                            .get("repo_url")
+                            .get("repository")
+                            .or_else(|| v.get("repo_url"))
                             .or_else(|| v.get("repository_url"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
@@ -1381,6 +1393,7 @@ pub fn apply_console_subtab_payload(ws: &mut ProductWorkspaceState, sub: Console
                     })
                 })
                 .collect();
+            }
             let cycs = arr_of(&["cycles"]);
             if !cycs.is_empty() {
                 ws.dev_cycles = cycs

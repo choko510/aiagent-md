@@ -1,7 +1,7 @@
 # Multi-stage React-free Rust/WASM Web Client builder (R10)
 # Compatible with PR #169 Docker-first self-hosting (zero Node.js / npm / React).
 # Supports both linux/amd64 and linux/arm64 hosts via TARGETARCH.
-FROM rust:1.86-slim-bookworm AS rust-web-builder
+FROM rust:1.88-slim-bookworm AS rust-web-builder
 
 ARG WASM_BINDGEN_VERSION=0.2.130
 ARG TARGETARCH
