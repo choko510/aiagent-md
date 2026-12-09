@@ -280,6 +280,8 @@ class RuntimeWorker:
                     await hb
         finally:
             self.governor.release(run_lease, run_id=claim.run_id, lease_epoch=claim.lease_epoch)
+        if not attestation_revoked and not config.check_untrusted_admission_allowed("runtime_worker").allowed:
+            attestation_revoked = True
         if attestation_revoked:
             await asyncio.to_thread(control.release, self.db, claim)
             await asyncio.to_thread(self.queue.nack, job, "ATTESTATION_REVOKED", min_delay_s=5.0)
@@ -806,8 +808,12 @@ class RuntimeWorker:
         *,
         segment_task: asyncio.Task[Any] | None = None,
     ) -> None:
+        lease_interval = self.lease_s / 3
+        check_interval = min(1.0, lease_interval)
+        loop = asyncio.get_running_loop()
+        last_lease_hb = loop.time()
         while True:
-            await asyncio.sleep(self.lease_s / 3)
+            await asyncio.sleep(check_interval)
             admit = config.check_untrusted_admission_allowed("runtime_worker")
             if not admit.allowed:
                 log(
@@ -822,6 +828,10 @@ class RuntimeWorker:
                 if segment_task is not None and not segment_task.done():
                     segment_task.cancel()
                 return
+            now_mono = loop.time()
+            if now_mono - last_lease_hb < lease_interval:
+                continue
+            last_lease_hb = now_mono
             ok_run = await asyncio.to_thread(control.heartbeat, self.db, claim, lease_s=self.lease_s)
             ok_job = await asyncio.to_thread(self.queue.heartbeat, job, self.lease_s)
             if not ok_run:
