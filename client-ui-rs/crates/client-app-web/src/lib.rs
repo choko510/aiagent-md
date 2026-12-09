@@ -713,7 +713,7 @@ impl WebAppController {
     /// explicit virtualization benchmarks & host tests (never invoked on production startup).
     pub fn seed_synthetic_10k_messages(&mut self, channel_id: &str) {
         self.state.chat.channel_id = Some(channel_id.to_owned());
-        self.state.chat.messages.clear();
+        self.state.chat.clear_messages();
         self.state.chat.messages.reserve(10_000);
         for i in 0..10_000usize {
             let role = if i % 2 == 0 {

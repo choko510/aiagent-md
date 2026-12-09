@@ -1792,8 +1792,6 @@ def _check_not_revoked_or_quarantined(status: str) -> None:
         raise UiCustomizationError("RELEASE_QUARANTINED", 409)
 
 
-
-
 def _validate_activation_preconditions(
     rel: Mapping[str, Any],
     *,

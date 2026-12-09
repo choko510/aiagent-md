@@ -1466,11 +1466,7 @@ def test_r8_final_f3_03_production_runtime_sse_streaming_stress(
                     live_sse_deltas_observed = len(unique_client_deltas) > 0
                     sha_chain_match = (
                         expected_sha == provider_norm_sha == pg_chunks_sha == pg_final_sha == dom_sha
-                    ) and (
-                        client_sse_sha is not None
-                        and client_sse_sha == expected_sha
-                        and live_sse_deltas_observed
-                    )
+                    ) and (client_sse_sha is not None and client_sse_sha == expected_sha and live_sse_deltas_observed)
 
                     mem = await page.evaluate(_sample_browser_memory_js())
                     rss = read_chromium_rss_bytes()

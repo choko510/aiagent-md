@@ -122,7 +122,9 @@ def test_pg_rust_ios_transport_contract_harness(
 
         t2_req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/tasks",
-            data=json.dumps({"schemaVersion": "1.0", "goal": "foreign tenant task for F1-05", "model": "fake-gateway"}).encode("utf-8"),
+            data=json.dumps(
+                {"schemaVersion": "1.0", "goal": "foreign tenant task for F1-05", "model": "fake-gateway"}
+            ).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {t2['token']}",
                 "Content-Type": "application/json",

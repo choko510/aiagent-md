@@ -483,7 +483,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.session.scope.channel_id = None;
             state.chat.channel_id = None;
             state.chat.thread_id = None;
-            state.chat.messages.clear();
+            state.chat.clear_messages();
             state.chat.active_streams.clear();
             Vec::new()
         }
@@ -493,7 +493,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.session.scope.channel_id = main_channel.clone();
             state.chat.channel_id = main_channel.clone();
             state.chat.thread_id = None;
-            state.chat.messages.clear();
+            state.chat.clear_messages();
             state.chat.active_streams.clear();
             if let Some(channel_id) = main_channel {
                 let epoch = state.session.scope.session_epoch;
@@ -526,7 +526,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.session.scope.channel_id = Some(channel_id.clone());
             state.chat.channel_id = Some(channel_id.clone());
             state.chat.thread_id = None;
-            state.chat.messages.clear();
+            state.chat.clear_messages();
             state.chat.active_streams.clear();
             let epoch = state.session.scope.session_epoch;
             vec![
@@ -555,7 +555,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.session.scope.channel_id = Some(channel_id.clone());
             state.chat.channel_id = Some(channel_id.clone());
             state.chat.thread_id = None;
-            state.chat.messages.clear();
+            state.chat.clear_messages();
             state.chat.active_streams.clear();
             let epoch = state.session.scope.session_epoch;
             vec![

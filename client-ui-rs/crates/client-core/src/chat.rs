@@ -533,6 +533,28 @@ impl ChatTimelineState {
         self.refresh_search_matches();
     }
 
+    /// Clears all loaded messages and keeps `index_by_id` and `search_matches` synchronized.
+    pub fn clear_messages(&mut self) {
+        self.messages.clear();
+        self.index_by_id.clear();
+        self.management.search_matches.clear();
+    }
+
+    fn resolve_index_by_id(&mut self, message_id: &str) -> Option<usize> {
+        if let Some(&idx) = self.index_by_id.get(message_id) {
+            if self.messages.get(idx).is_some_and(|m| m.id == message_id) {
+                return Some(idx);
+            }
+            self.rebuild_index();
+            return self.index_by_id.get(message_id).copied();
+        }
+        if self.index_by_id.len() != self.messages.len() {
+            self.rebuild_index();
+            return self.index_by_id.get(message_id).copied();
+        }
+        None
+    }
+
     /// Upserts a single message while keeping `(created_at, id)` ascending order and deduplication.
     /// Removes a message (e.g. optimistic or streaming placeholder) and rebuilds `index_by_id`
     /// so subsequent `upsert_message` calls never observe stale indices.
@@ -540,10 +562,7 @@ impl ChatTimelineState {
         let before = self.messages.len();
         self.messages.retain(|m| m.id != message_id);
         if self.messages.len() != before {
-            self.index_by_id.clear();
-            for (idx, m) in self.messages.iter().enumerate() {
-                self.index_by_id.insert(m.id.clone(), idx);
-            }
+            self.rebuild_index();
         }
     }
 
@@ -551,7 +570,7 @@ impl ChatTimelineState {
         if self.management.deleted_message_ids.contains(&msg.id) {
             return;
         }
-        if let Some(&idx) = self.index_by_id.get(&msg.id) {
+        if let Some(idx) = self.resolve_index_by_id(&msg.id) {
             let order_unchanged = self.messages[idx].created_at == msg.created_at;
             self.messages[idx] = msg;
             if order_unchanged {
@@ -666,7 +685,7 @@ impl ChatTimelineState {
     }
 
     pub fn toggle_pin_message(&mut self, message_id: &str) {
-        if let Some(&idx) = self.index_by_id.get(message_id) {
+        if let Some(idx) = self.resolve_index_by_id(message_id) {
             let pinned = !self.messages[idx].pinned;
             self.messages[idx].pinned = pinned;
             if pinned {

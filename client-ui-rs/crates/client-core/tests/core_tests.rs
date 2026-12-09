@@ -1501,3 +1501,60 @@ fn artifact_preview_enforces_size_limit_fail_closed() {
         }
     );
 }
+
+#[test]
+fn clear_messages_and_channel_switch_never_leave_stale_index_by_id() {
+    let mut state = AppState::default();
+    login_default(&mut state);
+    state.chat.upsert_message(sample_message(
+        "m-1",
+        "ch-1",
+        "2026-12-07T00:00:01Z",
+        "first",
+    ));
+    state.chat.upsert_message(sample_message(
+        "m-2",
+        "ch-1",
+        "2026-12-07T00:00:02Z",
+        "second",
+    ));
+
+    // Switching channel clears both messages and index_by_id
+    reduce(
+        &mut state,
+        Action::SelectChannel {
+            space_id: "sp-1".into(),
+            channel_id: "ch-2".into(),
+        },
+    );
+    assert!(state.chat.messages.is_empty());
+
+    // Re-upserting a previously seen message ID (index was 1) must not panic
+    state.chat.upsert_message(sample_message(
+        "m-2",
+        "ch-2",
+        "2026-12-07T00:00:03Z",
+        "re-upserted",
+    ));
+    assert_eq!(state.chat.messages.len(), 1);
+    assert_eq!(state.chat.messages[0].id, "m-2");
+
+    // Defensive guard: even if an external caller clears messages directly,
+    // upsert_message and toggle_pin_message rebuild index_by_id without panicking.
+    state.chat.upsert_message(sample_message(
+        "m-3",
+        "ch-2",
+        "2026-12-07T00:00:04Z",
+        "third",
+    ));
+    state.chat.messages.clear();
+    state.chat.toggle_pin_message("m-3");
+    state.chat.upsert_message(sample_message(
+        "m-3",
+        "ch-2",
+        "2026-12-07T00:00:05Z",
+        "recovered",
+    ));
+    assert_eq!(state.chat.messages.len(), 1);
+    assert_eq!(state.chat.messages[0].content, "recovered");
+}
