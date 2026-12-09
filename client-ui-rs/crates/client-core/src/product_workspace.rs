@@ -173,7 +173,7 @@ pub struct MarketplaceCatalogItem {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledSkillItem {
     pub id: String,
@@ -181,20 +181,42 @@ pub struct InstalledSkillItem {
     pub version: String,
     pub enabled: bool,
     pub status: String,
+    #[serde(default)]
+    pub release_id: String,
+    #[serde(default)]
+    pub record_version: i64,
+    #[serde(default)]
+    pub content_digest: String,
+    #[serde(default)]
+    pub policy_revision: String,
+    #[serde(default)]
+    pub pending_approval_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpProviderItem {
     pub id: String,
+    #[serde(default)]
+    pub provider_id: String,
     pub name: String,
     pub endpoint: String,
     pub enabled: bool,
     pub approved: bool,
     pub status: String,
+    #[serde(default)]
+    pub pinned_version: String,
+    #[serde(default)]
+    pub record_version: i64,
+    #[serde(default)]
+    pub manifest_digest: String,
+    #[serde(default)]
+    pub schema_digest: String,
+    #[serde(default)]
+    pub pinned_tools_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultimodalArtifactSummary {
     pub artifact_id: String,
@@ -206,6 +228,10 @@ pub struct MultimodalArtifactSummary {
     pub unverified_count: usize,
     pub preview_chunks: Vec<String>,
     pub last_answer: Option<String>,
+    #[serde(default)]
+    pub active_job_id: Option<String>,
+    #[serde(default)]
+    pub citations: Vec<String>,
 }
 
 /// Safe-Start & Emergency Stop runtime state (Rust-only, no React fallback).
@@ -597,6 +623,12 @@ pub struct SkillIngestJobSnapshot {
     pub approval_id: Option<String>,
     pub risk_level: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub content_digest: Option<String>,
+    #[serde(default)]
+    pub policy_revision: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,9 +647,13 @@ pub struct StagedFilePreview {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillVersionEntry {
+    #[serde(default)]
+    pub release_id: String,
+    #[serde(default)]
+    pub content_digest: String,
     pub version: String,
     pub status: String,
     pub installed_at: String,
@@ -916,6 +952,10 @@ pub struct ProductWorkspaceState {
     pub mcp_providers: Vec<McpProviderItem>,
     pub selected_mcp_id: Option<String>,
     pub mcp_discovered_tools: Vec<String>,
+    pub mcp_discovered_tools_json: String,
+    pub mcp_discovered_schema_digest: Option<String>,
+    pub mcp_discovered_provider_id: Option<String>,
+    pub mcp_discovered_endpoint_url: Option<String>,
     // Console: Browser & Live
     pub browser_sessions: Vec<BrowserSessionItem>,
     pub live_sessions: Vec<LiveSessionItem>,
@@ -999,6 +1039,10 @@ impl ProductWorkspaceState {
         self.mcp_providers.clear();
         self.selected_mcp_id = None;
         self.mcp_discovered_tools.clear();
+        self.mcp_discovered_tools_json.clear();
+        self.mcp_discovered_schema_digest = None;
+        self.mcp_discovered_provider_id = None;
+        self.mcp_discovered_endpoint_url = None;
         self.browser_sessions.clear();
         self.live_sessions.clear();
         self.extraction_records.clear();
@@ -1095,6 +1139,7 @@ mod tests {
             unverified_count: 0,
             preview_chunks: vec!["Confidential".into()],
             last_answer: Some("Answer".into()),
+                    ..Default::default()
         });
         ws.system_status.schema_version = Some(65);
         ws.purge();

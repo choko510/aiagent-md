@@ -487,6 +487,8 @@ pub const MAX_REVOKED_OBJECT_URLS: usize = 256;
 #[serde(rename_all = "snake_case")]
 pub struct IosSecurityEffectsBatch {
     #[serde(default)]
+    pub session_instance_id: Option<String>,
+    #[serde(default)]
     pub generation: u64,
     pub purge_secret_store: bool,
     pub purge_all_kv: bool,
@@ -500,6 +502,8 @@ pub struct IosSecurityEffectsBatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct IosSecurityEffectsAck {
+    #[serde(default)]
+    pub session_instance_id: Option<String>,
     #[serde(default)]
     pub generation: Option<u64>,
     #[serde(default)]
@@ -3034,6 +3038,7 @@ impl IosSession {
     #[must_use]
     pub fn pending_security_effects(&self) -> IosSecurityEffectsBatch {
         IosSecurityEffectsBatch {
+            session_instance_id: Some(self.session_instance_id.as_u64().to_string()),
             generation: self.security_effects_generation,
             purge_secret_store: self.pending_secret_store_purge,
             purge_all_kv: self.pending_full_kv_purge,
@@ -3044,9 +3049,15 @@ impl IosSession {
     }
 
     /// Clears only the security/resource-cleanup effects explicitly acknowledged as completed
-    /// by the host. Rejects stale ACKs whose `generation` is older than the current
-    /// `security_effects_generation` so a delayed ACK cannot erase a newer purge request.
+    /// by the host. Rejects stale ACKs whose `generation` or `session_instance_id` does not
+    /// match the current session so a delayed ACK from an older generation or previous session
+    /// cannot erase a newer purge request.
     pub fn ack_security_effects(&mut self, ack: &IosSecurityEffectsAck) -> IosSecurityEffectsBatch {
+        if let Some(ref ack_sid) = ack.session_instance_id
+            && ack_sid != &self.session_instance_id.as_u64().to_string()
+        {
+            return self.pending_security_effects();
+        }
         if self.security_effects_generation > 0
             && ack.generation != Some(self.security_effects_generation)
         {
@@ -3115,6 +3126,7 @@ mod r11_security_effect_fencing_tests {
 
         // Stale ACK for gen1 must be rejected.
         let after_stale = session.ack_security_effects(&IosSecurityEffectsAck {
+            session_instance_id: Some(session.session_instance_id.as_u64().to_string()),
             generation: Some(gen1),
             purged_secret_store: true,
             purged_all_kv: true,
@@ -3127,6 +3139,7 @@ mod r11_security_effect_fencing_tests {
 
         // Matching gen2 ACK clears effects.
         let after_current = session.ack_security_effects(&IosSecurityEffectsAck {
+            session_instance_id: Some(session.session_instance_id.as_u64().to_string()),
             generation: Some(gen2),
             purged_secret_store: true,
             purged_all_kv: false,
@@ -3150,10 +3163,44 @@ mod r11_security_effect_fencing_tests {
         assert!(batch.revoke_object_urls.is_empty());
 
         let cleared = session.ack_security_effects(&IosSecurityEffectsAck {
+            session_instance_id: batch.session_instance_id.clone(),
             generation: Some(batch.generation),
             acknowledged_url_overflow: true,
             ..Default::default()
         });
         assert!(!cleared.revoked_object_urls_overflowed);
+    }
+
+    #[test]
+    fn stale_session_instance_id_ack_is_rejected() {
+        let mut session = IosSession::new("https://example.test").expect("valid https session");
+        session.enqueue_kv_purge_prefix("tenant_a:");
+        session.pending_secret_store_purge = true;
+        let batch = session.pending_security_effects();
+        assert!(batch.session_instance_id.is_some());
+
+        let after_wrong_sid = session.ack_security_effects(&IosSecurityEffectsAck {
+            session_instance_id: Some("ios-session-stale-999".to_owned()),
+            generation: Some(batch.generation),
+            purged_secret_store: true,
+            purged_all_kv: true,
+            purged_kv_prefixes: vec!["tenant_a:".to_owned()],
+            revoked_object_urls: Vec::new(),
+            acknowledged_url_overflow: false,
+        });
+        assert!(after_wrong_sid.purge_secret_store);
+        assert_eq!(after_wrong_sid.purge_kv_prefixes, vec!["tenant_a:".to_owned()]);
+
+        let after_valid_sid = session.ack_security_effects(&IosSecurityEffectsAck {
+            session_instance_id: batch.session_instance_id.clone(),
+            generation: Some(batch.generation),
+            purged_secret_store: true,
+            purged_all_kv: false,
+            purged_kv_prefixes: vec!["tenant_a:".to_owned()],
+            revoked_object_urls: Vec::new(),
+            acknowledged_url_overflow: false,
+        });
+        assert!(!after_valid_sid.purge_secret_store);
+        assert!(after_valid_sid.purge_kv_prefixes.is_empty());
     }
 }

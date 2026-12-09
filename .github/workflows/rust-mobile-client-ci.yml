@@ -7,7 +7,7 @@ on:
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
-      - "backend/tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
@@ -20,7 +20,7 @@ on:
       - "backend/packages/api/src/aiagent_api/app.py"
       - "backend/tests/test_rust_web_route.py"
       - "backend/tests/test_rust_web_pg_e2e.py"
-      - "backend/tests/test_r11_product_parity_pg_e2e.py"
+      - "backend/tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py"
       - "backend/tests/r11_required_flows.json"
       - "backend/tests/test_rust_web_scale_and_soak_pg.py"
       - "backend/tests/test_ui_wave4_mobile_and_policy_e2e.py"
@@ -127,7 +127,7 @@ jobs:
           uv run pytest tests/test_ui_wave4_mobile_and_policy_e2e.py -k "test_cui_t18_structured_dependency_audit_regressions" -v
           uv run playwright install chromium --with-deps
           uv run pytest tests/test_rust_web_pg_e2e.py -v -rs --junitxml=/tmp/rust-web-pg-e2e.xml
-          uv run pytest tests/test_r11_product_parity_pg_e2e.py -v -rs
+          uv run pytest tests/test_r11_final_api_contracts.py tests/test_r11_product_parity_pg_e2e.py -v -rs
           uv run python - << 'PYEOF'
           import json
           import pathlib
@@ -189,6 +189,30 @@ jobs:
           unzip -l "$APK" | grep "lib/arm64-v8a/libclient_app_android.so"
           unzip -l "$APK" | grep "lib/x86_64/libclient_app_android.so"
           ls -lh "$APK"
+
+  docker-rust-web-smoke:
+    name: Docker Real Build (Dockerfile.rust-web) & Clean Self-Host Smoke (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Rust/WASM production bundle via Dockerfile.rust-web
+        run: |
+          mkdir -p /tmp/docker-rust-web-out
+          DOCKER_BUILDKIT=1 docker build \
+            -f deploy/docker/Dockerfile.rust-web \
+            --target rust-web-dist \
+            --output type=local,dest=/tmp/docker-rust-web-out \
+            .
+          DIST="/tmp/docker-rust-web-out/opt/aiagent/rust-web-dist"
+          ls -la "$DIST" "$DIST/pkg"
+          test -f "$DIST/index.html"
+          test -f "$DIST/bootstrap.mjs"
+          test -f "$DIST/app.css"
+          test -f "$DIST/pkg/client_app_web.js"
+          test -f "$DIST/pkg/client_app_web_bg.wasm"
+          ! grep -qi "react-dom" "$DIST/index.html"
+          ! grep -q "/assets/index-" "$DIST/index.html"
+          gzip -c "$DIST/pkg/client_app_web_bg.wasm" | wc -c
 
   rust-windows-release:
     name: Windows Release Build & Unsigned Packaging (Opt-in / Dispatch)

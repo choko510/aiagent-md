@@ -451,6 +451,12 @@ pub struct ChatTimelineState {
     /// never lexicographic).
     finalized_run_ids: BTreeSet<String>,
     finalized_run_order: VecDeque<String>,
+    /// Eviction-advancing monotonic watermark for finalized runs evicted past 256.
+    /// Prevents delayed/replayed deltas or states for old UUIDv7/ordered runs (>256, >1000)
+    /// from resurrecting phantom streams while keeping tombstone memory O(1) bounded.
+    pub evicted_finalized_watermark_run_id: Option<String>,
+    /// Monotonic stream epoch incremented on channel clear/switch or full snapshot resync.
+    pub stream_epoch: u64,
     pub draft_text: String,
     pub ime_guard: ImeCompositionGuard,
     pub selected_model: Option<String>,
@@ -545,6 +551,10 @@ impl ChatTimelineState {
         self.messages.clear();
         self.index_by_id.clear();
         self.management.search_matches.clear();
+        self.finalized_run_ids.clear();
+        self.finalized_run_order.clear();
+        self.evicted_finalized_watermark_run_id = None;
+        self.stream_epoch = self.stream_epoch.saturating_add(1);
     }
 
     fn resolve_index_by_id(&mut self, message_id: &str) -> Option<usize> {
@@ -623,6 +633,19 @@ impl ChatTimelineState {
         self.refresh_search_matches();
     }
 
+    fn is_run_finalized_or_below_watermark(&self, run_id: &str) -> bool {
+        if self.finalized_run_ids.contains(run_id) {
+            return true;
+        }
+        if !self.active_streams.contains_key(run_id)
+            && let Some(ref wm) = self.evicted_finalized_watermark_run_id
+            && run_id <= wm.as_str()
+        {
+            return true;
+        }
+        false
+    }
+
     fn record_finalized_run(&mut self, run_id: &str) {
         if self.finalized_run_ids.contains(run_id) {
             return;
@@ -630,6 +653,13 @@ impl ChatTimelineState {
         while self.finalized_run_order.len() >= 256 {
             if let Some(oldest) = self.finalized_run_order.pop_front() {
                 self.finalized_run_ids.remove(&oldest);
+                let advance = match &self.evicted_finalized_watermark_run_id {
+                    None => true,
+                    Some(cur) => oldest.as_str() > cur.as_str(),
+                };
+                if advance {
+                    self.evicted_finalized_watermark_run_id = Some(oldest);
+                }
             }
         }
         self.finalized_run_ids.insert(run_id.to_owned());
@@ -637,7 +667,7 @@ impl ChatTimelineState {
     }
 
     pub fn apply_stream_delta(&mut self, input: StreamDeltaInput) {
-        if self.finalized_run_ids.contains(&input.run_id) {
+        if self.is_run_finalized_or_below_watermark(&input.run_id) {
             return;
         }
         let entry = self
@@ -677,7 +707,7 @@ impl ChatTimelineState {
 
     pub fn apply_run_state(&mut self, run_id: String, task_id: Option<String>, state: String) {
         let parsed = RunStatus::parse(&state);
-        if self.finalized_run_ids.contains(&run_id) {
+        if self.is_run_finalized_or_below_watermark(&run_id) {
             return;
         }
         if parsed.is_terminal() {
@@ -795,6 +825,10 @@ impl ChatTimelineState {
         self.active_streams.clear();
         self.finalized_run_ids.clear();
         self.finalized_run_order.clear();
+        self.evicted_finalized_watermark_run_id = None;
+        self.stream_epoch = self.stream_epoch.saturating_add(1);
+        self.evicted_finalized_watermark_run_id = None;
+        self.stream_epoch = self.stream_epoch.saturating_add(1);
         self.draft_text.clear();
         self.ime_guard = ImeCompositionGuard::default();
         self.selected_model = None;
@@ -834,5 +868,63 @@ mod r11_chat_tests {
             cursor: None,
         });
         assert!(!timeline.active_streams.contains_key("run_a_newest"));
+    }
+
+    #[test]
+    fn r11_final_07a_over_1000_finalized_runs_never_resurrect_while_bounded_and_concurrent_active_survives() {
+        let mut tl = ChatTimelineState::default();
+        tl.apply_stream_delta(StreamDeltaInput {
+            run_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+            task_id: None,
+            reply_to_message_id: None,
+            chunk_id: "c-live-1".to_owned(),
+            seq: 1,
+            delta: "still running".to_owned(),
+            cursor: None,
+        });
+
+        for i in 1..=1050usize {
+            let rid = format!("01900000-0000-7000-8000-{i:012}");
+            tl.apply_run_state(rid, None, "SUCCEEDED".to_owned());
+        }
+        assert_eq!(tl.finalized_run_ids.len(), 256);
+        assert!(tl.evicted_finalized_watermark_run_id.is_some());
+
+        for old_i in [1usize, 42, 257, 500, 794] {
+            let old_rid = format!("01900000-0000-7000-8000-{old_i:012}");
+            tl.apply_stream_delta(StreamDeltaInput {
+                run_id: old_rid.clone(),
+                task_id: None,
+                reply_to_message_id: None,
+                chunk_id: format!("stale-{old_i}"),
+                seq: 99,
+                delta: "ghost resurrection".to_owned(),
+                cursor: None,
+            });
+            tl.apply_run_state(old_rid.clone(), None, "RUNNING".to_owned());
+            assert!(
+                !tl.active_streams.contains_key(&old_rid),
+                "Evicted finalized run {old_rid} resurrected!"
+            );
+        }
+
+        tl.apply_stream_delta(StreamDeltaInput {
+            run_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+            task_id: None,
+            reply_to_message_id: None,
+            chunk_id: "c-live-2".to_owned(),
+            seq: 2,
+            delta: " + more".to_owned(),
+            cursor: None,
+        });
+        assert_eq!(
+            tl.active_streams["01900000-0000-7000-8000-000000000000"].accumulated_text,
+            "still running + more"
+        );
+
+        let prev_epoch = tl.stream_epoch;
+        tl.clear_messages();
+        assert_eq!(tl.stream_epoch, prev_epoch + 1);
+        assert!(tl.evicted_finalized_watermark_run_id.is_none());
     }
 }

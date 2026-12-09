@@ -203,6 +203,7 @@ fn render_skill_ingest_section(ws: &ProductWorkspaceState) -> String {
              <button type=\"submit\" class=\"v8-btn\">GitHubからステージ</button>\
            </form>\
            <form id=\"v8-skill-stage-clawhub-form\" class=\"v8-inline-form\">\
+             <input id=\"v8-skill-clawhub-owner\" type=\"text\" placeholder=\"ClawHub Owner Handle\" required />\
              <input id=\"v8-skill-clawhub-slug\" type=\"text\" placeholder=\"ClawHub スキルID / slug\" required />\
              <input id=\"v8-skill-clawhub-ver\" type=\"text\" placeholder=\"バージョン (任意)\" />\
              <button type=\"submit\" class=\"v8-btn\">ClawHubからステージ</button>\
@@ -224,17 +225,24 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
         rows.push_str("<li class=\"v8-muted\">インストール済みスキルはありません。</li>");
     } else {
         for sk in &ws.installed_skills {
-            let toggle_action = if sk.enabled {
-                "skill_disable"
+            let toggle_btn = if sk.enabled {
+                format!(
+                    "<button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_disable\" data-target-id=\"{id}\">無効化</button>",
+                    id = escape_html(&sk.id),
+                )
             } else {
-                "skill_enable"
+                format!(
+                    "<button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_enable\" data-target-id=\"{id}\" data-confirm-title=\"スキル有効化の確認\" data-confirm-detail=\"スキル {name} (rev {rev}) を承認して有効化しますか？\">有効化</button>",
+                    id = escape_html(&sk.id),
+                    name = escape_html(&sk.name),
+                    rev = sk.record_version,
+                )
             };
-            let toggle_label = if sk.enabled { "無効化" } else { "有効化" };
             rows.push_str(&format!(
-                "<li class=\"v8-skill-row\" data-skill-id=\"{id}\">\
-                   <strong>{name}</strong> v{ver} [{status}]\
-                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"{toggle_action}\" data-target-id=\"{id}\">{toggle_label}</button>\
-                   <button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_update\" data-target-id=\"{id}\">更新</button>\
+                "<li class=\"v8-skill-row\" data-skill-id=\"{id}\" data-record-version=\"{rev}\">\
+                   <strong>{name}</strong> v{ver} [{status}] (rev {rev})\
+                   {toggle_btn}\
+                   <button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_update\" data-target-id=\"{id}\" data-confirm-title=\"スキル更新の確認\" data-confirm-detail=\"スキル {name} を最新リリースへ承認・更新しますか？\">更新</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"skill_history\" data-target-id=\"{id}\">履歴</button>\
                    <button type=\"button\" class=\"v8-btn\" data-ws-confirm-kind=\"skill_remove\" data-target-id=\"{id}\" data-confirm-title=\"スキル削除の確認\" data-confirm-detail=\"スキル {name} を削除しますか？\">削除</button>\
                    <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-confirm-kind=\"skill_revoke\" data-target-id=\"{id}\" data-confirm-title=\"スキル失効の確認\" data-confirm-detail=\"スキル {name} を即時失効させますか？\">失効 (Revoke)</button>\
@@ -243,6 +251,7 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
                 name = escape_html(&sk.name),
                 ver = escape_html(&sk.version),
                 status = escape_html(&sk.status),
+                rev = sk.record_version,
             ));
         }
     }
@@ -260,7 +269,7 @@ fn render_installed_skills_section(ws: &ProductWorkspaceState) -> String {
                 escape_html(&v.status),
                 escape_html(&v.installed_at),
                 escape_html(sid),
-                escape_html(&v.version),
+                escape_html(if v.release_id.is_empty() { &v.version } else { &v.release_id }),
                 escape_html(&v.version),
             ));
         }
@@ -303,7 +312,7 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
                    <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mcp_select_cred\" data-target-id=\"{id}\">認証情報</button>\
                    <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-confirm-kind=\"mcp_revoke\" data-target-id=\"{id}\" data-confirm-title=\"MCP失効\" data-confirm-detail=\"プロバイダ {name} を失効しますか？\">失効</button>\
                  </li>",
-                id = escape_html(&p.id),
+                id = escape_html(if p.provider_id.is_empty() { &p.id } else { &p.provider_id }),
                 name = escape_html(&p.name),
                 ep = escape_html(&p.endpoint),
                 status = escape_html(&p.status),
@@ -346,6 +355,7 @@ fn render_mcp_providers_section(ws: &ProductWorkspaceState) -> String {
            <form id=\"v8-mcp-register-form\" class=\"v8-inline-form\">\
              <input id=\"v8-mcp-reg-name\" type=\"text\" placeholder=\"プロバイダ名\" required />\
              <input id=\"v8-mcp-reg-url\" type=\"url\" placeholder=\"エンドポイントURL (https://...)\" required />\
+             <input id=\"v8-mcp-reg-version\" type=\"text\" value=\"1.0.0\" placeholder=\"ピン留めバージョン (例: 1.0.0)\" required />\
              <select id=\"v8-mcp-reg-transport\" aria-label=\"Transport\">\
                <option value=\"streamable_http\">Streamable HTTP</option>\
                <option value=\"sse\">SSE</option>\
@@ -473,244 +483,25 @@ pub fn parse_marketplace_detail_json(raw: &str) -> Option<MarketplaceDetailSnaps
 
 #[must_use]
 pub fn parse_skill_ingest_job_json(raw: &str, default_source: &str) -> Option<SkillIngestJobSnapshot> {
-    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    let job = val.get("job").unwrap_or(&val);
-    let job_id = job
-        .get("job_id")
-        .or_else(|| job.get("jobId"))
-        .or_else(|| job.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("ingest-job")
-        .to_owned();
-    let stage_id = job
-        .get("release_id")
-        .or_else(|| job.get("releaseId"))
-        .or_else(|| job.get("stage_id"))
-        .or_else(|| val.get("release_id"))
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    Some(SkillIngestJobSnapshot {
-        job_id,
-        source_type: job
-            .get("source_type")
-            .or_else(|| job.get("source"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(default_source)
-            .to_owned(),
-        status: job
-            .get("status")
-            .or_else(|| job.get("state"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("STAGED")
-            .to_owned(),
-        stage_id,
-        approval_id: job
-            .get("approval_id")
-            .or_else(|| val.get("approval_id"))
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned),
-        risk_level: job
-            .get("risk_level")
-            .or_else(|| job.get("risk"))
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned),
-        error: job
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned),
-    })
+    crate::workspace_contracts::parse_skill_ingest_response(raw, default_source).ok()
 }
 
 #[must_use]
 pub fn parse_staged_files_json(raw: &str) -> Vec<StagedSkillFileEntry> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
-    let arr = val
-        .get("files")
-        .or_else(|| val.get("items"))
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(200)
-        .filter_map(|item| {
-            let path = item
-                .as_str()
-                .or_else(|| item.get("path").and_then(|v| v.as_str()))?
-                .to_owned();
-            let size_bytes = item
-                .get("size_bytes")
-                .or_else(|| item.get("size"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let sha256 = item
-                .get("sha256")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            Some(StagedSkillFileEntry {
-                path,
-                size_bytes,
-                sha256,
-            })
-        })
-        .collect()
+    crate::workspace_contracts::parse_skill_files_response(raw).unwrap_or_default()
 }
 
 #[must_use]
 pub fn parse_installed_skills_json(raw: &str) -> Vec<InstalledSkillItem> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
-    let arr = val
-        .get("installations")
-        .or_else(|| val.get("skills"))
-        .or_else(|| val.get("items"))
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(200)
-        .filter_map(|item| {
-            let id = item
-                .get("installation_id")
-                .or_else(|| item.get("id"))
-                .or_else(|| item.get("skill_id"))
-                .and_then(|v| v.as_str())?
-                .to_owned();
-            let name = item
-                .get("name")
-                .or_else(|| item.get("slug"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(&id)
-                .to_owned();
-            let version = item
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("1.0.0")
-                .to_owned();
-            let enabled = item
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or(if enabled { "enabled" } else { "disabled" })
-                .to_owned();
-            Some(InstalledSkillItem {
-                id,
-                name,
-                version,
-                enabled,
-                status,
-            })
-        })
-        .collect()
+    crate::workspace_contracts::parse_skill_installations_response(raw).unwrap_or_default()
 }
 
 #[must_use]
 pub fn parse_skill_versions_json(raw: &str) -> Vec<SkillVersionEntry> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
-    let arr = val
-        .get("history")
-        .or_else(|| val.get("versions"))
-        .or_else(|| val.get("items"))
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(50)
-        .map(|item| SkillVersionEntry {
-            version: item
-                .get("version")
-                .or_else(|| item.get("release_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("1.0.0")
-                .to_owned(),
-            status: item
-                .get("status")
-                .or_else(|| item.get("action"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("recorded")
-                .to_owned(),
-            installed_at: item
-                .get("installed_at")
-                .or_else(|| item.get("created_at"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned(),
-            active: item.get("active").and_then(|v| v.as_bool()).unwrap_or(false),
-        })
-        .collect()
+    crate::workspace_contracts::parse_skill_history_response(raw).unwrap_or_default()
 }
 
 #[must_use]
 pub fn parse_mcp_providers_json(raw: &str) -> Vec<McpProviderItem> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
-    let arr = val
-        .get("providers")
-        .or_else(|| val.get("items"))
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(200)
-        .filter_map(|item| {
-            let id = item
-                .get("id")
-                .or_else(|| item.get("provider_id"))
-                .and_then(|v| v.as_str())?
-                .to_owned();
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&id)
-                .to_owned();
-            let endpoint = item
-                .get("endpoint")
-                .or_else(|| item.get("url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let enabled = item
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let approved = item
-                .get("approved")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("registered")
-                .to_owned();
-            Some(McpProviderItem {
-                id,
-                name,
-                endpoint,
-                enabled,
-                approved,
-                status,
-            })
-        })
-        .collect()
+    crate::workspace_contracts::parse_mcp_providers_response(raw).unwrap_or_default()
 }

@@ -34,12 +34,23 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
                 .collect::<Vec<_>>()
                 .join("")
         };
+        let citations_html = if art.citations.is_empty() {
+            String::new()
+        } else {
+            let items = art
+                .citations
+                .iter()
+                .map(|c| format!("<li>{}</li>", escape_html(c)))
+                .collect::<Vec<_>>()
+                .join("");
+            format!("<ul class=\"v8-list v8-mm-citations\">{items}</ul>")
+        };
         let answer_html = art
             .last_answer
             .as_deref()
             .map(|a| {
                 format!(
-                    "<div class=\"v8-mm-answer\"><h4>Grounded Answer</h4><p>{}</p></div>",
+                    "<div class=\"v8-mm-answer\"><h4>Grounded Answer</h4><p>{}</p>{citations_html}</div>",
                     escape_html(a)
                 )
             })
@@ -51,6 +62,7 @@ pub fn render_multimodal_tab_html(ws: &ProductWorkspaceState) -> String {
                  <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mm_create_job\" data-target-id=\"{aid}\">解析ジョブ作成</button>\
                  <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mm_load_context\" data-target-id=\"{aid}\">コンテキスト読込</button>\
                  <button type=\"button\" class=\"v8-btn\" data-ws-action=\"mm_handoff_task\" data-target-id=\"{aid}\">タスクへ引き継ぎ</button>\
+                 <button type=\"button\" class=\"v8-btn v8-danger\" data-ws-confirm-kind=\"mm_revoke_artifact\" data-target-id=\"{aid}\" data-confirm-title=\"成果物失効の確認\" data-confirm-detail=\"成果物 {fname} を失効・削除しますか？\">失効 (Revoke)</button>\
                </div>\
                <ul class=\"v8-list\">{chunks}</ul>\
                <form id=\"v8-multimodal-ask-form\" data-artifact-id=\"{aid}\" class=\"v8-inline-form\">\

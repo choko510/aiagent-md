@@ -780,6 +780,7 @@ final class RustSessionBridge: ObservableObject {
               let effects = dict["pending_security_effects"] as? [String: Any] else {
             return
         }
+        let sessionInstanceId = effects["session_instance_id"] as? String
         let generation = (effects["generation"] as? NSNumber)?.uint64Value
         let purgeSecret = (effects["purge_secret_store"] as? Bool) ?? false
         let purgeAllKv = (effects["purge_all_kv"] as? Bool) ?? false
@@ -791,12 +792,21 @@ final class RustSessionBridge: ObservableObject {
         }
 
         var ackDict: [String: Any] = [:]
+        var metaCount = 0
+        if let sessionInstanceId, !sessionInstanceId.isEmpty {
+            ackDict["session_instance_id"] = sessionInstanceId
+            metaCount += 1
+        }
         if let generation {
             ackDict["generation"] = generation
+            metaCount += 1
         }
         if purgeSecret {
-            if KeychainSecretStore.purgeAll() {
+            do {
+                try KeychainSecretStore().purgeAll()
                 ackDict["purged_secret_store"] = true
+            } catch {
+                // Fail-closed: omit purged_secret_store so Rust retains the pending purge for retry.
             }
         }
         if purgeAllKv {
@@ -819,20 +829,38 @@ final class RustSessionBridge: ObservableObject {
             }
             ackDict["purged_kv_prefixes"] = prefixes
         }
-        if urlsOverflowed {
-            ackDict["acknowledged_url_overflow"] = true
-        } else if !urls.isEmpty {
-            // Blob/object URLs in WKWebView are revoked by session tear-down / URL cleanup.
-            ackDict["revoked_object_urls"] = urls
+        if urlsOverflowed || !urls.isEmpty {
+            // Notify WKWebView host on MainActor to revoke blob/object URLs deterministically.
+            Task { @MainActor in
+                NotificationCenter.default.post(
+                    name: Notification.Name("AiAgentRevokeObjectUrls"),
+                    object: nil,
+                    userInfo: [
+                        "urls": urls,
+                        "overflowed": urlsOverflowed,
+                    ]
+                )
+            }
+            if urlsOverflowed {
+                ackDict["acknowledged_url_overflow"] = true
+            } else {
+                ackDict["revoked_object_urls"] = urls
+            }
         }
-        guard ackDict.count > (generation == nil ? 0 : 1),
+        guard ackDict.count > metaCount,
               let ackData = try? JSONSerialization.data(withJSONObject: ackDict),
               let ackJSON = String(data: ackData, encoding: .utf8) else {
             return
         }
         ackJSON.withCString { cStr in
             if let ackPtr = aiagent_ios_ack_security_effects_json(handle, cStr) {
-                aiagent_ios_free_string(ackPtr)
+                defer { aiagent_ios_free_string(ackPtr) }
+                let ackResp = String(cString: ackPtr)
+                if let respData = ackResp.data(using: .utf8),
+                   let respObj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   (respObj["ok"] as? Bool) == false {
+                    // Leave remaining effects pending for next poll cycle if Rust rejected a stale ACK.
+                }
             }
         }
     }

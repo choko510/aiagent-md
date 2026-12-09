@@ -15,6 +15,7 @@ pub mod browser_executor;
 pub mod cui_t18_guard;
 pub mod dom_patch;
 pub mod workspace;
+pub mod workspace_contracts;
 pub mod workspace_hub;
 
 use crate::browser_adapter::{
@@ -3398,26 +3399,35 @@ mod wasm_entry {
         if id == "v8-skill-stage-clawhub-form" {
             ev.prevent_default();
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let owner = read_input(&doc, "v8-skill-clawhub-owner");
                 let slug = read_input(&doc, "v8-skill-clawhub-slug");
                 let ver = read_input(&doc, "v8-skill-clawhub-ver");
-                clear_input(&doc, "v8-skill-clawhub-slug");
-                clear_input(&doc, "v8-skill-clawhub-ver");
-                if !slug.is_empty() {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("sourceKind".to_owned(), serde_json::Value::String("clawhub".to_owned()));
-                    obj.insert("slug".to_owned(), serde_json::Value::String(slug));
-                    if !ver.is_empty() {
-                        obj.insert("version".to_owned(), serde_json::Value::String(ver));
+                let _ = ver;
+                match crate::workspace_contracts::build_skill_ingest_source_request(
+                    "clawhub",
+                    &slug,
+                    Some(&owner),
+                    Some(&slug),
+                ) {
+                    Ok(body_val) => {
+                        clear_input(&doc, "v8-skill-clawhub-owner");
+                        clear_input(&doc, "v8-skill-clawhub-slug");
+                        clear_input(&doc, "v8-skill-clawhub-ver");
+                        wasm_net::spawn_workspace_json_post(
+                            "clawhub".to_owned(),
+                            "/v1/extensions/skills/ingest-source".to_owned(),
+                            body_val.to_string(),
+                            "skill_job",
+                            with_controller,
+                            patch_dom,
+                        );
                     }
-                    let body = serde_json::Value::Object(obj).to_string();
-                    wasm_net::spawn_workspace_json_post(
-                        "clawhub".to_owned(),
-                        "/v1/extensions/skills/ingest-source".to_owned(),
-                        body,
-                        "skill_job",
-                        with_controller,
-                        patch_dom,
-                    );
+                    Err(err) => {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                        });
+                        patch_dom();
+                    }
                 }
             }
             return;
@@ -3464,30 +3474,48 @@ mod wasm_entry {
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 let name = read_input(&doc, "v8-mcp-reg-name");
                 let url = read_input(&doc, "v8-mcp-reg-url");
-                let transport = read_input(&doc, "v8-mcp-reg-transport");
-                clear_input(&doc, "v8-mcp-reg-name");
-                clear_input(&doc, "v8-mcp-reg-url");
-                if !name.is_empty() && !url.is_empty() {
-                    let provider_id: String = name
-                        .chars()
-                        .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '_' })
-                        .collect();
-                    let provider_id = if provider_id.len() < 3 { format!("mcp_{provider_id}") } else { provider_id };
-                    let _ = transport;
-                    let body = serde_json::json!({
-                        "providerId": provider_id,
-                        "displayName": name,
-                        "sourceKind": "manual",
-                        "endpointUrl": url
-                    }).to_string();
-                    wasm_net::spawn_workspace_json_post(
-                        "mcp_register".to_owned(),
-                        client_transport::routes::ROUTE_MCP_PROVIDERS.to_owned(),
-                        body,
-                        "marketplace",
-                        with_controller,
-                        patch_dom,
-                    );
+                let pinned_ver = read_input(&doc, "v8-mcp-reg-version");
+                let _transport = read_input(&doc, "v8-mcp-reg-transport");
+                let provider_id: String = name
+                    .chars()
+                    .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' })
+                    .collect();
+                let provider_id = provider_id.trim_matches('-').to_owned();
+                let provider_id = if provider_id.len() < 3 { format!("mcp-{provider_id}") } else { provider_id };
+                let discovered_tools_json = CONTROLLER.with(|c| {
+                    let ws = &c.borrow().state.workspace;
+                    if !ws.mcp_discovered_tools_json.is_empty() {
+                        Some(ws.mcp_discovered_tools_json.clone())
+                    } else {
+                        None
+                    }
+                });
+                match crate::workspace_contracts::build_mcp_register_request(
+                    &provider_id,
+                    &name,
+                    &url,
+                    if pinned_ver.is_empty() { "1.0.0" } else { &pinned_ver },
+                    Some("none"),
+                    discovered_tools_json.as_deref(),
+                ) {
+                    Ok(body_val) => {
+                        clear_input(&doc, "v8-mcp-reg-name");
+                        clear_input(&doc, "v8-mcp-reg-url");
+                        wasm_net::spawn_workspace_json_post(
+                            "mcp_register".to_owned(),
+                            client_transport::routes::ROUTE_MCP_PROVIDERS.to_owned(),
+                            body_val.to_string(),
+                            "marketplace",
+                            with_controller,
+                            patch_dom,
+                        );
+                    }
+                    Err(err) => {
+                        CONTROLLER.with(|c| {
+                            c.borrow_mut().state.workspace.error_banner = Some(err.to_string());
+                        });
+                        patch_dom();
+                    }
                 }
             }
             return;

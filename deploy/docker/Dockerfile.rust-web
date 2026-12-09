@@ -1,7 +1,7 @@
 # Multi-stage React-free Rust/WASM Web Client builder (R10)
 # Compatible with PR #169 Docker-first self-hosting (zero Node.js / npm / React).
 # Supports both linux/amd64 and linux/arm64 hosts via TARGETARCH.
-FROM rust:1.88-slim-bookworm AS rust-web-builder
+FROM rust:1-slim-bookworm AS rust-web-builder
 
 ARG WASM_BINDGEN_VERSION=0.2.130
 ARG TARGETARCH
@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        else \
          WB_TARGET=""; \
        fi \
-    && if [ -n "${WB_TARGET}" ] && curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TARGET}.tar.gz" \
+    && if [ -n "${WB_TARGET}" ] && curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TARGET}.tar.gz" \
          | tar -xz -C /usr/local/bin --strip-components=1 "wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TARGET}/wasm-bindgen"; then \
          true; \
        else \

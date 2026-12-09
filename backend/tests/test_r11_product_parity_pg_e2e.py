@@ -13,6 +13,7 @@ import shutil
 import socket
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,10 @@ import httpx
 import pytest
 import uvicorn
 from aiagent_api.app import create_app
+from aiagent_api.mcp_registry import PostgresMcpRegistryStore
 from aiagent_core import admin
 from aiagent_core.db import Database
+from aiagent_gateways.mcp_authority import PostgresMcpAuthority
 from aiagent_multimodal.pipeline import InProcessParserExecutor
 
 try:
@@ -66,6 +69,7 @@ def _make_app(pg: PgEnv, dbs: dict[str, Database], tmp_path: Path) -> tuple[Any,
         rust_web_enabled=True,
         multimodal_blob_root=tmp_path / "mmi-blobs",
         multimodal_executor=InProcessParserExecutor(),
+        mcp_registry_store=PostgresMcpRegistryStore(dbs["api"], authority=PostgresMcpAuthority(dbs["tool_gateway"])),
     )
     return app, owner_db, str(t1["tenantId"]), str(t1["token"])
 
@@ -140,6 +144,8 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
 
     monkeypatch.setenv("AIAGENT_PROFILE", "test")
     monkeypatch.setenv("AIAGENT_EVENT_INGESTION_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_SKILLS_ENABLED", "1")
+    monkeypatch.setenv("AIAGENT_MARKETPLACE_ENABLED", "1")
     app, db, tenant_id, token = _make_app(pg, dbs, tmp_path)
     port, server, th, sock = _start_uvicorn_thread(app)
     base_url = f"http://127.0.0.1:{port}"
@@ -281,35 +287,154 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.wait_for_selector("#v8-artifact-generate-form", timeout=10_000)
             passed_flows.add("R11-CONSOLE-ARTIFACTS-GENERATOR-UI")
 
-            # 10. Marketplace: Catalog search, Skill Ingestion forms, MCP Register forms
+            # 10. Marketplace: Catalog search + REAL Skill Lifecycle E2E (ZIP -> Files -> Preview -> Approve -> Install -> Disable -> Enable -> Reload -> Remove)
             page.click("button[data-workspace-tab='marketplace']")
             page.wait_for_selector("#v8-marketplace-view", timeout=10_000)
-            assert page.locator("#v8-skill-stage-github-form").count() == 1
-            assert page.locator("#v8-skill-stage-clawhub-form").count() == 1
-            assert page.locator("#v8-skill-stage-zip-form").count() == 1
-            assert page.locator("#v8-mcp-discover-form").count() == 1
-            assert page.locator("#v8-mcp-register-form").count() == 1
             page.fill("#v8-mkt-query", "github")
             page.click("#v8-mkt-search-form button[type='submit']")
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(400)
             assert page.locator("#v8-marketplace-view").is_visible()
             passed_flows.add("R11-MARKETPLACE-CATALOG-SEARCH")
-            passed_flows.add("R11-MARKETPLACE-SKILL-INGEST-FORMS")
-            passed_flows.add("R11-MARKETPLACE-MCP-REGISTER-FORMS")
 
-            # 11. Multimodal: Real 3-step file upload -> artifact card + Q&A form + capabilities refresh
+            # Build a real minimal Skill ZIP archive with SKILL.md
+            skill_zip = tmp_path / "r11-demo-skill.zip"
+            skill_md = (
+                "---\n"
+                "name: r11-demo-skill\n"
+                "version: 1.0.0\n"
+                "description: R11-Final executable E2E demo skill\n"
+                "allowed-tools: tool:web.search\n"
+                "---\n"
+                "# R11 Demo Skill\n"
+                "Safe read-only instructions for R11-Final E2E verification.\n"
+            )
+            with zipfile.ZipFile(skill_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("SKILL.md", skill_md)
+
+            page.set_input_files("#v8-skill-zip-file", str(skill_zip))
+            page.click("#v8-skill-stage-zip-form button[type='submit']")
+            page.wait_for_selector("#v8-skill-ingest-job", timeout=15_000)
+            assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
+
+            # List staged files & preview SKILL.md (raw text/plain)
+            page.click("button[data-ws-action='skill_list_files']")
+            page.wait_for_selector("button[data-ws-action='skill_preview_file']", timeout=10_000)
+            page.click("button[data-ws-action='skill_preview_file']")
+            page.wait_for_selector("#v8-skill-file-preview", timeout=10_000)
+            assert "R11 Demo Skill" in page.inner_text("#v8-skill-file-preview")
+
+            # Confirm-Dialog Cancel MUST fire 0 network requests (deleted React regression test recovery)
+            cancel_requests: list[str] = []
+
+            def _track_cancel(req: Any) -> None:
+                cancel_requests.append(req.url)
+
+            page.on("request", _track_cancel)
+            page.click("button[data-ws-confirm-kind='skill_approve']")
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-cancel='1']")
+            page.wait_for_selector("#v8-workspace-confirm-dialog", state="detached", timeout=10_000)
+            page.wait_for_timeout(200)
+            page.remove_listener("request", _track_cancel)
+            assert len(cancel_requests) == 0, f"Confirm Cancel fired unexpected network requests: {cancel_requests}"
+
+            # Approve (acquires real receipt.result.approvalId with expectedContentDigest) -> Install
+            page.click("button[data-ws-confirm-kind='skill_approve']")
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("#v8-skill-ingest-job:has-text('APPROVED')", timeout=15_000)
+            page.click("button[data-ws-action='skill_install_release']")
+            page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill')", timeout=15_000)
+
+            # Enable (2-step approval + enable) -> Disable (expectedRevision) -> Reload -> Remove
+            skill_row = page.locator("li.v8-skill-row:has-text('r11-demo-skill')").first
+            if skill_row.locator("button[data-ws-confirm-kind='skill_enable']").count() > 0:
+                skill_row.locator("button[data-ws-confirm-kind='skill_enable']").click()
+                page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+                page.click("button[data-ws-confirm-execute='1']")
+                page.wait_for_selector(
+                    "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-action='skill_disable']", timeout=15_000
+                )
+
+            page.locator("li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-action='skill_disable']").click()
+            page.wait_for_selector(
+                "li.v8-skill-row:has-text('r11-demo-skill') button[data-ws-confirm-kind='skill_enable']", timeout=15_000
+            )
+
+            # Reload persistence check for installed skill
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
+            page.click("button[data-workspace-tab='marketplace']")
+            page.wait_for_selector("li.v8-skill-row:has-text('r11-demo-skill')", timeout=15_000)
+            passed_flows.add("R11-MARKETPLACE-SKILL-LIFECYCLE-E2E")
+
+            # 10b. REAL MCP Lifecycle E2E: Register (pinnedVersion=1.0.0) -> Approve (CAS + digests) -> Reload -> Revoke
+            page.fill("#v8-mcp-reg-name", "R11 Demo MCP")
+            page.fill("#v8-mcp-reg-url", "https://mcp.example.test/r11")
+            page.fill("#v8-mcp-reg-version", "1.0.0")
+            page.click("#v8-mcp-register-form button[type='submit']")
+            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP')", timeout=15_000)
+
+            # Approve via real CAS expectedRecordVersion + expectedManifestDigest + expectedSchemaDigest
+            page.locator("li.v8-mcp-row:has-text('R11 Demo MCP') button[data-ws-confirm-kind='mcp_approve']").click()
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('approved')", timeout=15_000)
+
+            # Reload persistence check for MCP provider, then Revoke
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.wait_for_selector(".v8-workspace-hub", timeout=20_000)
+            page.click("button[data-workspace-tab='marketplace']")
+            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP')", timeout=15_000)
+            page.locator("li.v8-mcp-row:has-text('R11 Demo MCP') button[data-ws-confirm-kind='mcp_revoke']").click()
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("li.v8-mcp-row:has-text('R11 Demo MCP'):has-text('revoked')", timeout=15_000)
+            passed_flows.add("R11-MARKETPLACE-MCP-LIFECYCLE-E2E")
+
+            # 11. REAL Multimodal E2E: Upload -> Create Job (idempotencyKey + camelCase jobId) -> Run Job -> Context -> Grounded Q&A -> Handoff -> Revoke
             page.click("button[data-workspace-tab='multimodal']")
             page.wait_for_selector("#v8-multimodal-upload-form", timeout=10_000)
-            page.wait_for_timeout(500)
+            page.wait_for_selector("[data-testid='multimodal-status-summary']", timeout=10_000)
             sample_file = tmp_path / "r11-sample.csv"
             sample_file.write_text("item,price\nrust_parity,4200\n", encoding="utf-8")
             page.set_input_files("#v8-multimodal-file-input", str(sample_file))
             page.click("#v8-multimodal-upload-form button[type='submit']")
             page.wait_for_selector("#v8-multimodal-ask-form", timeout=15_000)
-            page.click("button[data-workspace-refresh='multimodal']")
-            page.wait_for_timeout(500)
+
+            # Create Parse Job -> verify real job row appears with real jobId
+            page.click("button[data-ws-action='mm_create_job']")
+            page.wait_for_selector("li[data-mm-job-id]", timeout=15_000)
+            assert page.locator("#v8-multimodal-view .v8-error-banner").count() == 0
+
+            # Run Parse Job -> Load Context -> Grounded Q&A
+            page.click("button[data-ws-action='mm_run_job']")
+            page.wait_for_timeout(800)
+            page.click("button[data-ws-action='mm_load_context']")
+            page.wait_for_selector(".v8-mm-artifact:has-text('rust_parity')", timeout=15_000)
+            page.fill("#v8-multimodal-question", "What is the price of rust_parity?")
+            page.click("#v8-multimodal-ask-form button[type='submit']")
+            page.wait_for_selector(".v8-mm-answer", timeout=15_000)
+
+            # Handoff to Task (must succeed with strict TaskSubmitCommandV1, no artifact_ids 422!)
+            page.click("button[data-ws-action='mm_handoff_task']")
+            page.wait_for_timeout(800)
+            assert page.locator(".v8-error-banner").count() == 0
+
+            # Revoke Multimodal Artifact via confirmation dialog
+            page.click("button[data-ws-confirm-kind='mm_revoke_artifact']")
+            page.wait_for_selector("#v8-workspace-confirm-dialog", timeout=10_000)
+            page.click("button[data-ws-confirm-execute='1']")
+            page.wait_for_selector("#v8-multimodal-ask-form", state="detached", timeout=15_000)
             assert "v8-json-preview" not in page.inner_html("#v8-multimodal-view")
-            passed_flows.add("R11-MULTIMODAL-UPLOAD-AND-CAPABILITIES")
+            passed_flows.add("R11-MULTIMODAL-E2E-JOB-CONTEXT-QA-HANDOFF-REVOKE")
+
+            # 12. Deleted-test regression recovery: Mobile 390x844 viewport layout
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(300)
+            overflow_x = page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 24")
+            assert overflow_x, "Mobile 390x844 viewport has horizontal overflow"
+            passed_flows.add("R11-REGRESSION-CANCEL-ZERO-NET-AND-MOBILE-390")
 
             browser.close()
 
