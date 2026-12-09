@@ -22,16 +22,16 @@
   },
   "wasmBundle": {
     "path": "client-ui-rs/dist/rust-web/pkg/client_app_web_bg.wasm",
-    "rawBytes": 2747464,
-    "gzipBytes": 660973,
-    "sha256": "9d5f81a588b6ae2b33237d1cde30ac1c78213a29a3db8168506e6fe15ec988ca"
+    "rawBytes": 2752585,
+    "gzipBytes": 662113,
+    "sha256": "01fd576faac5ba41fa9a203dbe38a54c71c55f406a4aa408c4cb2c7c75069e0f"
   },
   "verification": {
     "cargoClippyWasm": "PASS",
     "cargoClippyWorkspace": "PASS",
     "cargoTestWorkspaceLocked": {
       "status": "PASS",
-      "passed": 276,
+      "passed": 277,
       "failed": 0,
       "ignored": 0
     },
@@ -63,7 +63,11 @@
       "failClosedOnStorageFaultOrCorruptJson": true,
       "missingStorageNeverUnlocksInMemoryOp": true,
       "chatSubmitDraftAndAll11RemainingMutationsWrapped": true,
-      "crossFamilyBackendReceiptLookupApiNote": "Client supports explicit reconcile_outcome settlement; generic cross-family backend receipt-lookup API is a separate backend contract follow-up."
+      "crossFamilyBackendReceiptLookupApiNote": "Client supports explicit reconcile_outcome settlement; generic cross-family backend receipt-lookup API is a separate backend contract follow-up.",
+      "chatSubmitDraftRepeatedMessageGenerationProgression": true,
+      "preDispatchStorageSyncBeforeSubmitDraft": true,
+      "deadClearStaleUnknownNotInStorageRemoved": true,
+      "postAwaitSettleEpochFenced": true
     },
     "cursorlessRunStateClosure": {
       "status": "CLOSED",
@@ -72,7 +76,8 @@
       "historyBoundedAt": 256,
       "delayedCursorlessResurrectionBlocked": true,
       "sseRunStateCursorWiredAcrossCoreRuntimeAndroidIos": true,
-      "unknownCursorlessAfterEvictionTriggersAuthoritativeSnapshot": true
+      "unknownCursorlessAfterEvictionTriggersAuthoritativeSnapshot": true,
+      "webLiveSseNeedsAuthoritativeSnapshotWired": true
     },
     "legacyRegressionLedger": {
       "evidenceFile": "docs/08-interfaces/rust-mobile-progress/evidence/r11-hf06-legacy-regression-ledger.md",
@@ -131,6 +136,7 @@
   "independentReview": {
     "closureRound1": "NEEDS_FIX (all P0/P1/P2 findings remediated)",
     "closureRound2": "NEEDS_FIX + external P1-01/P1-02/P2-01 (all findings remediated)",
-    "closureRound3": "PENDING_CI_GREEN"
+    "closureRound3": "NEEDS_FIX (1 P1 + 5 P2 findings remediated)",
+    "closureRound4": "PENDING_CI_GREEN"
   }
 }

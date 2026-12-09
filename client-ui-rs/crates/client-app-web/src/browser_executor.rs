@@ -1937,6 +1937,15 @@ pub fn apply_studio_state_response(
     true
 }
 
+/// Result of applying a single live [`ChatSseEvent`] to [`WebAppController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChatSseApplyResult {
+    /// `true` when chat state changed for the active stream.
+    pub changed: bool,
+    /// `true` when a cursor-less `RunState` after Layer-2 eviction requires an authoritative snapshot reload.
+    pub needs_authoritative_snapshot: bool,
+}
+
 /// Applies a live parsed [`ChatSseEvent`] (`MessageDelta`, `RunState`, `MessageFinal`)
 /// into `WebAppController` chat state if `session_epoch` matches.
 pub fn apply_chat_sse_event(
@@ -1946,13 +1955,14 @@ pub fn apply_chat_sse_event(
     event: ChatSseEvent,
 ) -> bool {
     let stream_epoch = ctrl.state.chat.stream_epoch;
-    apply_chat_sse_event_with_stream_epoch(
+    let res = apply_chat_sse_event_with_stream_epoch(
         ctrl,
         session_epoch,
         stream_epoch,
         channel_id,
         event,
-    )
+    );
+    res.changed || res.needs_authoritative_snapshot
 }
 
 pub fn apply_chat_sse_event_with_stream_epoch(
@@ -1961,7 +1971,7 @@ pub fn apply_chat_sse_event_with_stream_epoch(
     expected_stream_epoch: u64,
     channel_id: &str,
     event: ChatSseEvent,
-) -> bool {
+) -> ChatSseApplyResult {
     if !ctrl
         .state
         .session
@@ -1969,12 +1979,12 @@ pub fn apply_chat_sse_event_with_stream_epoch(
         .matches_session_epoch(session_epoch)
         || ctrl.state.chat.stream_epoch != expected_stream_epoch
     {
-        return false;
+        return ChatSseApplyResult::default();
     }
     if let Some(active_ch) = ctrl.state.chat.channel_id.as_deref()
         && active_ch != channel_id
     {
-        return false;
+        return ChatSseApplyResult::default();
     }
     match event {
         ChatSseEvent::MessageDelta {
@@ -2024,7 +2034,10 @@ pub fn apply_chat_sse_event_with_stream_epoch(
                 };
                 ctrl.state.chat.upsert_message(stream_msg);
             }
-            true
+            ChatSseApplyResult {
+                changed: true,
+                needs_authoritative_snapshot: false,
+            }
         }
         ChatSseEvent::RunState {
             run_id,
@@ -2032,23 +2045,30 @@ pub fn apply_chat_sse_event_with_stream_epoch(
             state,
             cursor,
         } => {
-            ctrl.state.chat.apply_run_state_with_epoch_and_cursor(
+            let outcome = ctrl.state.chat.apply_run_state_with_epoch_and_cursor(
                 expected_stream_epoch,
                 run_id,
                 task_id,
                 state,
                 cursor,
             );
-            true
+            ChatSseApplyResult {
+                changed: outcome == client_core::RunStateApplyOutcome::Applied,
+                needs_authoritative_snapshot: outcome
+                    == client_core::RunStateApplyOutcome::NeedsAuthoritativeSnapshot,
+            }
         }
         ChatSseEvent::MessageFinal { message } => {
             let chat_msg = dto_to_chat_message(&message);
             ctrl.state
                 .chat
                 .apply_message_final_with_epoch(expected_stream_epoch, chat_msg);
-            true
+            ChatSseApplyResult {
+                changed: true,
+                needs_authoritative_snapshot: false,
+            }
         }
-        ChatSseEvent::Unknown { .. } => false,
+        ChatSseEvent::Unknown { .. } => ChatSseApplyResult::default(),
     }
 }
 
@@ -2341,6 +2361,29 @@ pub fn begin_workspace_idempotent_op(
     })
 }
 
+/// Settles a chat `SendMessage` operation as `Succeeded` and advances `completed_gen` for its
+/// base logical ID (stripping `:attempt=<N>`) ONLY when `mark_succeeded` succeeds.
+pub fn settle_chat_message_succeeded_in_controller(
+    ctrl: &mut WebAppController,
+    logical_op_id: &str,
+    now_ms: u64,
+) -> bool {
+    if ctrl
+        .state
+        .idempotency
+        .mark_succeeded(logical_op_id, now_ms)
+        .is_ok()
+    {
+        let base_op_id = logical_op_id
+            .rsplit_once(":attempt=")
+            .map_or(logical_op_id, |(base, _)| base);
+        let _ = ctrl.state.idempotency.allocate_generation(base_op_id, now_ms);
+        true
+    } else {
+        false
+    }
+}
+
 /// Settles a tracked logical workspace mutation in `AppState::idempotency`.
 ///
 /// Advances `completed_gen` ONLY on confirmed `Succeeded` so a subsequent legitimate new
@@ -2354,14 +2397,17 @@ pub fn settle_workspace_idempotent_op(
 ) {
     match settlement {
         WorkspaceIdempotencySettlement::Succeeded => {
-            let _ = ctrl
+            if ctrl
                 .state
                 .idempotency
-                .mark_succeeded(&handle.scoped_op, now_ms);
-            let _ = ctrl
-                .state
-                .idempotency
-                .allocate_generation(&handle.base_id, now_ms);
+                .mark_succeeded(&handle.scoped_op, now_ms)
+                .is_ok()
+            {
+                let _ = ctrl
+                    .state
+                    .idempotency
+                    .allocate_generation(&handle.base_id, now_ms);
+            }
         }
         WorkspaceIdempotencySettlement::ProtocolErrorAfterPossibleCommit {
             http_status,
@@ -3277,6 +3323,12 @@ pub mod wasm_net {
                                 );
                             });
                             patch_ui();
+                        } else {
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(session_epoch) {
+                                    c.state.chat.authoritative_resync_pending = false;
+                                }
+                            });
                         }
                     }
                     Effect::CreatePersonalChatAndPostMessage {
@@ -4039,28 +4091,55 @@ pub mod wasm_net {
                     let bytes = Uint8Array::new(&value).to_vec();
                     if let Ok(frames) = parser.push_bytes(&bytes) {
                         let mut changed = false;
+                        let mut needs_authoritative_snapshot = false;
                         let now_ms = web_sys::window()
                             .and_then(|w| w.performance())
                             .map(|p| p.now() as u64)
                             .unwrap_or(0);
                         for frame in frames {
                             with_ctrl(&mut |c| {
-                                if let Ok(evt) = c.sse.on_frame(&frame, now_ms)
-                                    && apply_chat_sse_event_with_stream_epoch(
+                                if let Ok(evt) = c.sse.on_frame(&frame, now_ms) {
+                                    let res = apply_chat_sse_event_with_stream_epoch(
                                         c,
                                         session_epoch,
                                         expected_stream_epoch,
                                         &channel_id,
                                         evt,
-                                    )
-                                {
-                                    changed = true;
+                                    );
+                                    if res.changed {
+                                        changed = true;
+                                    }
+                                    if res.needs_authoritative_snapshot {
+                                        needs_authoritative_snapshot = true;
+                                    }
                                 }
                             });
                         }
                         if changed {
                             consecutive_idle_eofs = 0;
                             patch_ui();
+                        }
+                        if needs_authoritative_snapshot {
+                            let mut resync_effect: Option<Effect> = None;
+                            with_ctrl(&mut |c| {
+                                if c.state.session.scope.matches_session_epoch(session_epoch)
+                                    && c.state.chat.stream_epoch == expected_stream_epoch
+                                    && !c.state.chat.authoritative_resync_pending
+                                {
+                                    c.state.chat.authoritative_resync_pending = true;
+                                    resync_effect = Some(Effect::FetchChannelMessages {
+                                        session_epoch,
+                                        channel_id: channel_id.clone(),
+                                        thread_id: c.state.chat.thread_id.clone(),
+                                        before: None,
+                                        after: None,
+                                    });
+                                }
+                            });
+                            if let Some(eff) = resync_effect {
+                                consecutive_idle_eofs = 0;
+                                spawn_execute_effects(vec![eff], with_ctrl, patch_ui);
+                            }
                         }
                     }
                 }
@@ -6845,7 +6924,7 @@ pub mod wasm_net {
     ) {
         let now = ws_now_ms();
         with_ctrl(&mut |c| {
-            let _ = c.state.idempotency.mark_succeeded(logical_op_id, now);
+            let _ = settle_chat_message_succeeded_in_controller(c, logical_op_id, now);
         });
         let _ = persist_unresolved_idempotency_to_storage(with_ctrl, Some(logical_op_id));
     }
@@ -10246,7 +10325,6 @@ pub mod wasm_net {
                                 .and_then(|s| s.as_str())
                                 .map(ToOwned::to_owned)
                         });
-                    ws_idem_settle(with_ctrl, &idem_handle, WsIdemSettlement::Succeeded);
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.matches_session_epoch(epoch) {
                             same_epoch = true;
@@ -10263,6 +10341,7 @@ pub mod wasm_net {
                         }
                     });
                     if same_epoch {
+                        ws_idem_settle(with_ctrl, &idem_handle, WsIdemSettlement::Succeeded);
                         if let Some(doc) = web_sys::window().and_then(|w| w.document())
                             && let Some(el) = doc.get_element_by_id("v8-console-task-goal")
                             && let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>()
@@ -10291,7 +10370,6 @@ pub mod wasm_net {
                     }
                 }
                 Ok((status, text)) => {
-                    ws_idem_settle_http_error(with_ctrl, &idem_handle, status, &text);
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.matches_session_epoch(epoch) {
                             same_epoch = true;
@@ -10308,15 +10386,11 @@ pub mod wasm_net {
                             }
                         }
                     });
+                    if same_epoch {
+                        ws_idem_settle_http_error(with_ctrl, &idem_handle, status, &text);
+                    }
                 }
                 Err(e) => {
-                    ws_idem_settle(
-                        with_ctrl,
-                        &idem_handle,
-                        WsIdemSettlement::Unknown {
-                            reason: e.clone(),
-                        },
-                    );
                     with_ctrl(&mut |c| {
                         if c.state.session.scope.matches_session_epoch(epoch) {
                             same_epoch = true;
@@ -10327,6 +10401,15 @@ pub mod wasm_net {
                             ));
                         }
                     });
+                    if same_epoch {
+                        ws_idem_settle(
+                            with_ctrl,
+                            &idem_handle,
+                            WsIdemSettlement::Unknown {
+                                reason: e.clone(),
+                            },
+                        );
+                    }
                 }
             }
             if same_epoch {

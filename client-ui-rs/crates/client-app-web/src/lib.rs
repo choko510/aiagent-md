@@ -670,17 +670,27 @@ impl WebAppController {
         shift_key: bool,
         now_ms: u64,
     ) -> (bool, Vec<Effect>) {
-        let _ = self.dispatch(Action::UpdateDraft {
-            text: draft_text.to_owned(),
-        });
         if !self
             .ime
             .should_submit_on_enter(event_is_composing, key_code, shift_key, now_ms)
         {
+            let _ = self.dispatch(Action::UpdateDraft {
+                text: draft_text.to_owned(),
+            });
             return (false, Vec::new());
         }
         if draft_text.trim().is_empty() {
+            let _ = self.dispatch(Action::UpdateDraft {
+                text: draft_text.to_owned(),
+            });
             return (false, Vec::new());
+        }
+        if let Some(reason) = self.state.idempotency.storage_fault() {
+            let message = format!(
+                "idempotency storage fault: {reason}; reload or re-authenticate before retrying"
+            );
+            self.last_notice = Some(message.clone());
+            return (false, vec![Effect::EmitNotice { message }]);
         }
         let target = self
             .state
@@ -704,7 +714,31 @@ impl WebAppController {
             attachment_ids.join(",")
         );
         let content_sha = client_transport::sha256_hex(fingerprint.as_bytes());
-        let op_id = format!("web-msg-{target}-{content_sha}");
+        let base_op_id = format!("web-msg-{target}-{content_sha}");
+        if let Some(existing) = self.state.idempotency.find_unresolved_for_base(&base_op_id) {
+            let message = match existing.outcome {
+                client_core::OperationOutcome::Pending => format!(
+                    "operation '{}' is already in flight (key {})",
+                    existing.logical_op_id, existing.idempotency_key
+                ),
+                client_core::OperationOutcome::ProtocolErrorAfterPossibleCommit {
+                    http_status,
+                    ..
+                } => format!(
+                    "operation '{}' encountered HTTP {} after possible commit; reconciliation required (key {})",
+                    existing.logical_op_id, http_status, existing.idempotency_key
+                ),
+                _ => "message delivery status is UNKNOWN; reconciliation required before retry"
+                    .to_owned(),
+            };
+            self.last_notice = Some(message.clone());
+            return (false, vec![Effect::EmitNotice { message }]);
+        }
+        let _ = self.dispatch(Action::UpdateDraft {
+            text: draft_text.to_owned(),
+        });
+        let attempt_gen = self.state.idempotency.current_generation(&base_op_id);
+        let op_id = format!("{base_op_id}:attempt={attempt_gen}");
         let effects = self.dispatch(Action::SubmitDraft {
             logical_op_id: op_id,
             now_ms,
@@ -740,6 +774,9 @@ impl WebAppController {
                         pinned: false,
                     });
                     submitted = true;
+                }
+                Effect::EmitNotice { message } => {
+                    self.last_notice = Some(message.clone());
                 }
                 _ => {}
             }
@@ -5681,12 +5718,16 @@ mod wasm_entry {
             {
                 let draft = textarea.value();
                 let t = now_ms();
+                let _ = wasm_net::restore_unresolved_idempotency_from_storage(with_controller);
                 let (submitted, effects) = CONTROLLER.with(|c| {
                     c.borrow_mut()
                         .handle_composer_enter_with_effects(&draft, false, 13, false, t)
                 });
                 if submitted {
                     textarea.set_value("");
+                    patch_dom();
+                    wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+                } else if !effects.is_empty() {
                     patch_dom();
                     wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
                 }
@@ -6090,6 +6131,7 @@ mod wasm_entry {
                     && let Some(ta) = el.dyn_ref::<HtmlTextAreaElement>()
                 {
                     let t = now_ms();
+                    let _ = wasm_net::restore_unresolved_idempotency_from_storage(with_controller);
                     let (submitted, effects) = CONTROLLER.with(|c| {
                         c.borrow_mut().handle_composer_enter_with_effects(
                             &ta.value(),
@@ -6102,6 +6144,10 @@ mod wasm_entry {
                     if submitted {
                         ev.prevent_default();
                         ta.set_value("");
+                        patch_dom();
+                        wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
+                    } else if !effects.is_empty() {
+                        ev.prevent_default();
                         patch_dom();
                         wasm_net::spawn_execute_effects(effects, with_controller, patch_dom);
                     }

@@ -2764,3 +2764,204 @@ fn p1_02_missing_storage_record_never_unlocks_in_memory_unresolved_lock_and_expl
     .expect("next generation allowed after explicit settlement");
     assert!(h_next.scoped_op.ends_with(":attempt=1"));
 }
+
+#[test]
+fn r3_chat_submit_draft_repeated_message_generation_and_fail_closed_lock() {
+    use client_app_web::browser_executor::{
+        merge_and_encode_unresolved_snapshots, settle_chat_message_succeeded_in_controller,
+        sync_unresolved_snapshots_from_storage_json,
+    };
+    use client_core::Effect;
+
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    ctrl.state
+        .navigation
+        .transition_home_to_chat("chat-repeat".to_owned(), "ch-repeat".to_owned());
+    ctrl.state.chat.channel_id = Some("ch-repeat".to_owned());
+
+    // 1. First send of "ok" succeeds with :attempt=0
+    let (submitted1, effects1) = ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_000);
+    assert!(submitted1, "first send must succeed");
+    let op_id_0 = match effects1.as_slice() {
+        [Effect::PostMessage { logical_op_id, .. }] => logical_op_id.clone(),
+        other => panic!("expected single PostMessage effect, got {other:?}"),
+    };
+    assert!(
+        op_id_0.ends_with(":attempt=0"),
+        "expected :attempt=0, got {op_id_0}"
+    );
+    assert_eq!(ctrl.state.chat.messages.len(), 1);
+
+    // 2. While :attempt=0 is still Pending, a 2nd send of "ok" is blocked fail-closed with a visible notice
+    let (submitted_pending, effects_pending) =
+        ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_050);
+    assert!(!submitted_pending, "second send while Pending must be blocked");
+    assert!(
+        matches!(effects_pending.as_slice(), [Effect::EmitNotice { .. }]),
+        "expected EmitNotice when blocked while Pending, got {effects_pending:?}"
+    );
+    assert!(
+        ctrl.last_notice.is_some(),
+        "visible notice must be recorded on controller"
+    );
+    assert_eq!(ctrl.state.chat.messages.len(), 1);
+
+    // 3. Settle :attempt=0 as Succeeded -> advances completed_gen to 1
+    assert!(settle_chat_message_succeeded_in_controller(
+        &mut ctrl, &op_id_0, 1_100
+    ));
+    let persisted = merge_and_encode_unresolved_snapshots(None, &ctrl, Some(&op_id_0))
+        .expect("encode persisted state")
+        .expect("completed_gen must be persisted");
+
+    // 4. Sending "ok" again now uses :attempt=1 and succeeds cleanly!
+    let (submitted2, effects2) = ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_200);
+    assert!(submitted2, "second send after first succeeded must succeed");
+    let op_id_1 = match effects2.as_slice() {
+        [Effect::PostMessage { logical_op_id, .. }] => logical_op_id.clone(),
+        other => panic!("expected single PostMessage effect, got {other:?}"),
+    };
+    assert!(
+        op_id_1.ends_with(":attempt=1"),
+        "expected :attempt=1, got {op_id_1}"
+    );
+    assert_eq!(ctrl.state.chat.messages.len(), 2);
+
+    // 5. Mark :attempt=1 Unknown -> 3rd send of "ok" is blocked fail-closed with a visible UNKNOWN notice
+    ctrl.state
+        .idempotency
+        .mark_unknown(&op_id_1, "network drop".to_owned(), 1_250)
+        .expect("mark_unknown");
+    ctrl.last_notice = None;
+    let (submitted_unknown, effects_unknown) =
+        ctrl.handle_composer_enter_with_effects("ok", false, 13, false, 1_300);
+    assert!(!submitted_unknown, "send while Unknown must be blocked");
+    assert!(
+        matches!(effects_unknown.as_slice(), [Effect::EmitNotice { .. }]),
+        "expected EmitNotice when blocked while Unknown, got {effects_unknown:?}"
+    );
+    assert!(
+        ctrl.last_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("UNKNOWN")),
+        "notice must explain UNKNOWN lock: {:?}",
+        ctrl.last_notice
+    );
+    assert_eq!(ctrl.state.chat.messages.len(), 2);
+
+    // 6. After reload, synced completed_gen ensures next send starts at :attempt=1 and corrupt JSON blocks pre-mutation
+    let mut reloaded = authed_controller("tenant-a", "user-1", "ws-1");
+    reloaded
+        .state
+        .navigation
+        .transition_home_to_chat("chat-repeat".to_owned(), "ch-repeat".to_owned());
+    reloaded.state.chat.channel_id = Some("ch-repeat".to_owned());
+    let _ = sync_unresolved_snapshots_from_storage_json(&mut reloaded, Some(&persisted), 1_400)
+        .expect("sync completed_gen");
+    let (submitted_reloaded, effects_reloaded) =
+        reloaded.handle_composer_enter_with_effects("ok", false, 13, false, 1_500);
+    assert!(submitted_reloaded);
+    match effects_reloaded.as_slice() {
+        [Effect::PostMessage { logical_op_id, .. }] => {
+            assert!(
+                logical_op_id.ends_with(":attempt=1"),
+                "reloaded send must use :attempt=1, got {logical_op_id}"
+            );
+        }
+        other => panic!("expected PostMessage, got {other:?}"),
+    }
+
+    // Corrupt JSON storage fault blocks before mutating draft_text or pushing optimistic message
+    let mut faulted = authed_controller("tenant-a", "user-1", "ws-1");
+    faulted
+        .state
+        .navigation
+        .transition_home_to_chat("chat-repeat".to_owned(), "ch-repeat".to_owned());
+    faulted.state.chat.channel_id = Some("ch-repeat".to_owned());
+    faulted.state.chat.draft_text = "keep-me".to_owned();
+    assert!(sync_unresolved_snapshots_from_storage_json(&mut faulted, Some("{corrupt"), 1_600).is_err());
+    let (submitted_fault, effects_fault) =
+        faulted.handle_composer_enter_with_effects("new-msg", false, 13, false, 1_650);
+    assert!(!submitted_fault);
+    assert!(matches!(effects_fault.as_slice(), [Effect::EmitNotice { .. }]));
+    assert_eq!(faulted.state.chat.draft_text, "keep-me");
+    assert!(faulted.state.chat.messages.is_empty());
+}
+
+#[test]
+fn r3_web_sse_needs_authoritative_snapshot_and_settle_not_found_no_gen_bump() {
+    use client_transport::sse_client::ChatSseEvent;
+    use client_app_web::browser_executor::{
+        WorkspaceIdempotencyHandle, WorkspaceIdempotencySettlement,
+        apply_chat_sse_event_with_stream_epoch, settle_workspace_idempotent_op,
+    };
+    use client_transport::SseFrame;
+
+    // 1. apply_chat_sse_event_with_stream_epoch propagates NeedsAuthoritativeSnapshot after >256 evictions
+    let mut ctrl = authed_controller("tenant-a", "user-1", "ws-1");
+    ctrl.state.chat.channel_id = Some("ch-sse".to_owned());
+    let session_epoch = ctrl.state.session.scope.session_epoch;
+    let stream_epoch = ctrl.state.chat.stream_epoch;
+
+    for i in 1..=270u64 {
+        let mins = (i / 60) % 60;
+        let secs = i % 60;
+        let cur = format!(
+            "2026-12-09T00:{mins:02}:{secs:02}.000000+00:00|att-{i:04}|{i}"
+        );
+        let frame = SseFrame {
+            event: Some("run.state".to_owned()),
+            id: Some(cur),
+            data: format!(r#"{{"runId":"evict-run-{i}","state":"COMPLETED"}}"#),
+            retry_ms: None,
+        };
+        let ev = ChatSseEvent::from_frame(&frame).expect("parse terminal run.state");
+        let res = apply_chat_sse_event_with_stream_epoch(
+            &mut ctrl,
+            session_epoch,
+            stream_epoch,
+            "ch-sse",
+            ev,
+        );
+        assert!(res.changed);
+        assert!(!res.needs_authoritative_snapshot);
+    }
+
+    let cursorless_frame = SseFrame {
+        event: Some("run.state".to_owned()),
+        id: None,
+        data: r#"{"runId":"brand-new-run","state":"RUNNING"}"#.to_owned(),
+        retry_ms: None,
+    };
+    let ev_cursorless = ChatSseEvent::from_frame(&cursorless_frame).expect("parse cursorless");
+    let res = apply_chat_sse_event_with_stream_epoch(
+        &mut ctrl,
+        session_epoch,
+        stream_epoch,
+        "ch-sse",
+        ev_cursorless,
+    );
+    assert!(
+        res.needs_authoritative_snapshot,
+        "cursor-less RUNNING run after >256 evictions must signal needs_authoritative_snapshot"
+    );
+
+    // 2. settle_workspace_idempotent_op must NOT bump completed_gen when mark_succeeded returns NotFound
+    let phantom = WorkspaceIdempotencyHandle {
+        base_id: "ws:phantom:op".to_owned(),
+        scoped_op: "ws:phantom:op:attempt=0".to_owned(),
+        key: "idem-phantom-00000000000000000000000000000000".to_owned(),
+    };
+    assert_eq!(ctrl.state.idempotency.current_generation("ws:phantom:op"), 0);
+    settle_workspace_idempotent_op(
+        &mut ctrl,
+        &phantom,
+        &WorkspaceIdempotencySettlement::Succeeded,
+        2_000,
+    );
+    assert_eq!(
+        ctrl.state.idempotency.current_generation("ws:phantom:op"),
+        0,
+        "NotFound settlement must never allocate_generation"
+    );
+}
